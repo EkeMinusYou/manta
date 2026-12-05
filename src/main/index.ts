@@ -1,5 +1,6 @@
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
+import { createBot, listBots, type CreateBotInput } from './bots'
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -30,6 +31,9 @@ function createWindow(): void {
 }
 
 void app.whenReady().then(() => {
+  ipcMain.handle('bots:list', () => listBots())
+  ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+
   createWindow()
 
   app.on('activate', () => {

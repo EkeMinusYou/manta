@@ -35,6 +35,107 @@ body {
   opacity: 0.6;
 }
 
+.bot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.bot-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+
+.bot-item:hover {
+  background: rgba(128, 128, 128, 0.15);
+}
+
+.bot-item.selected {
+  background: rgba(128, 128, 128, 0.25);
+}
+
+.bot-name {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.bot-agent {
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.new-bot-button {
+  padding: 8px 10px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
+.bot-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bot-form input,
+.bot-form select,
+.bot-form button {
+  padding: 7px 9px;
+  font-size: 13px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+}
+
+.bot-form button {
+  cursor: pointer;
+}
+
+.bot-form button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.form-error {
+  font-size: 12px;
+  color: #d33;
+}
+
+.chat-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+}
+
+.chat-bot-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.chat-bot-meta {
+  font-size: 12px;
+  opacity: 0.6;
+}
+
 .chat {
   flex: 1;
   display: flex;
