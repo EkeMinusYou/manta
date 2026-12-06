@@ -57,6 +57,12 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - Bot が積む側の規約を G1 とセットで入れた：memory/<topic>.md（トピック別、Orca の規約）と memory/YYYY-MM-DD.md（日次）。日次ファイルはセッション開始時（と Bot 作成時）に当日分が無ければ見出し（`# YYYY-MM-DD`）だけを作り、既存分には一切触れない（追記は Bot の仕事）。
 - ホスト側の蓄積は Manta では conversation.jsonl が担っている（ホーム直下。Orca の memory/journal/YYYY-MM.md と役割は同じだが置き場所と形式が違う）。MEMORY.md 変更履歴は stage 1B で実装した（ホーム外 `<MANTA_HOME>/memory-history/<bot UUID>.json`、90 日・1000 行、著者 chat/kept。下記 stage-1B メモ）。取り消し（Undo）と事実の forget は段階3残りで実装した（設定の記憶グループ。下記の段階3メモ参照）。残る未実装は夜間 Tidy-up（memory/archive.md への退避）で、状態は「部分」。
 
+実装メモ（2026-12-06、段階4：目的シード・firstRun・日次メモリ規約の決定）：
+- 目的シードを Orca の proposalSoul の骨格に揃えた（`purposeSoulSeed`）： `# <名前>` ＋目的段落＋ `## How I work`（Watches/Does/Reports の埋め草ブレット）＋ `## Never`（Orca の READ_ONLY_START 文をそのまま）。Manta の目的入力は1行文のため、How I work の中身は Bot が初回に自分で書く前提の埋め草にした（記録済みの適応）。Bot 管理バッチのメモにある「Manta のシードは最小形で節を持たない」はこの段で失効した。firstRun の初回ルール側も、SOUL.md の書き直し指示がこの節構成（How I work を保ち、Never はそのまま）を名指しするよう合わせた。
+- `firstRun` は目的の有無によらず全 Bot が持つようになった（Orca の newBotRecord と同じ。従来は目的付きだけ）。所有者の最初の送信で終わる扱いは従来どおり。
+- 日次メモリ規約の決定（台帳の争点に決着）： Manta 独自の「モデルが書く memory/YYYY-MM-DD.md」規約は**廃止**し、Orca に揃えた。根拠： Orca の日付付きメモリ成果物はホストが書く項目ジャーナル（memory/journal/YYYY-MM.md）であり、モデルが日次ファイルを書く規約は Orca に無い。Manta のホスト側蓄積は conversation.jsonl と schedule-runs.jsonl が既に担っている。したがって日次ファイルの自動作成（`ensureBotMemoryFiles`）と、プリアンブル／ポインタでの名指しをやめた。既存の日次ファイルは所有者のデータなので消さない（新規作成と広告だけを止める）。トピック別ファイル（memory/<topic>.md）の規約は Orca にもあるため存置。
+- `workspace/` 残渣の掃除： Bot 作成時の workspace/ サブフォルダ作成をやめ、ポインタ文からも外した（cwd は G1 で Bot ホームへ移行済みで、workspace/ は誰も使っていない残渣だった）。既存フォルダは所有者のデータとして残す。
+
 ## 2. チャット体験
 
 | 項目 | Orca Bot の基準 | 状態 |
@@ -73,7 +79,7 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | 作業中表示 | 応答中であることが分かる | 部分（…表示のみ） |
 | エラーの提示 | ログイン切れ等の失敗が理由とともに表示される | 済 |
 | 失敗の種別案内 | 未ログインならログイン導線、といった失敗の種類に応じた案内が出る | 部分 |
-| 利用上限の検知 | 利用上限で止まったことが分かり、リセット後に自動で続けられる | 部分（検知と案内まで。下記の実装メモ参照） |
+| 利用上限の検知 | 利用上限で止まったことが分かり、リセット後に自動で続けられる | 部分（同一アカウントでの自動継続まで実装。自動切替は持たない。下記の段階4メモ参照） |
 | 会話の永続化 | アプリを再起動しても会話が残る | 部分 |
 | セッション再開 | アプリ再起動後も文脈を引き継いで話せる | 部分 |
 
@@ -174,6 +180,14 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - ジャーナル完全性（journal.ts）： 上記のジャーナルメモの新契約どおり。加えて、途切れた末尾への追記が断片と新しい行を糊付けして2行まとめて壊す事故を防ぐため、追記前に末尾を修復する（最終行が完全な JSON なら改行で終端し、断片なら最後の完全な行の終わりまで切り戻す。完全な行には触れない）。拒否はプロセス内で Bot ごとに一度だけエラー行として画面へ出し、会話は継続する。対象は会話ジャーナルだけ（schedules の実行履歴と bots の readRecord にも同じ読み飛ばしパターンが残っており、フォローアップとして台帳に記録）。
 - 検証： スタブ `security` CLI のフィクスチャで判定14件（キーチェーンのみ／ファイルのみ／refresh のみ／キーチェーン優先／キーチェーン使用不可＋ファイル／削除で項目も消える）、キュー永続化ドライバ16件（再起動を越えた中身・順序・保持・取り除き・破棄・クラッシュ後の再開順序）、ジャーナルドライバ19件（正常／途切れた末尾＋修復／途中破損の表面化と追記拒否・ファイル無傷／未知の形の行／末尾の未知行）を全件確認。strict tsc とビルド、ui-check のスクリーンショット回帰も通過。実機での確定は次回パッケージ更新時： 特にキーチェーン分岐は、所有者が実 Claude ログインを作るまでは実物で証明できない（フィクスチャ止まり＝この3件とも状態は「部分」の根拠の一つ）。
 
+実装メモ（2026-12-06、再構築 段階4 — 行動の残件束）：
+- ジャーナル記録の完全化（台帳項目7の残件）： 道具行は summary だけでなく呼び出し ID・入力（開始 detail）・出力（終了 detail）を記録し、復元した履歴の道具行がライブ表示と同じ detail を持つようになった。承認と質問の判断も記録する： 解決のたびに system 行（「承認リクエスト： <道具> — <要約> → 許可／常に許可／拒否／閉じられた」＋フィードバックがあればその文）として、道具名・判断種別・質問の帰結を構造化フィールド付きで残す。新しい role は作らず既存行への加算フィールドにした（旧読み手の完全性チェックを壊さないため。Orca の会話記録が tool-call 項目と承認の主題・回答を保持する形に対応）。
+- 利用上限後の自動継続（台帳項目13／G8 の線引きの訂正）： 上限で止まったターンにリセット時刻が分かっている場合、同じ Bot・同じアカウントのまま、リセット後に続きの作業を促すユーザー行を自動で送る（Orca の `bot-usage-limit-stop.ts` の usageLimitContinue が本質。AUTO_CONTINUE の文面はホスト生成行としてジャーナルに `autoContinue` フラグ付きで残り、画面でもバブルに「使用量制限のリセット後に自動再開」のタグが出る）。意図は queue.jsonl の行（continue-scheduled／fired／cancelled）として永続化され、再起動を越えても復元・再武装される。所有者自身の送信が来たら意図は取り消される（会話の主導権は所有者にある、というチャット適応）。一時停止中の Bot では意図は失効する。**別アカウントへの自動切替は引き続き持たない**（全体アクティブポインタ前提のため。G8 メモの「自動継続も含め検知と案内まで」という旧文はこの段で失効し、正しくは「自動切替は持たない／同一アカウントの自動継続は持つ」）。状態は「部分」のまま： 実機の実アカウントで上限→リセット→継続の往復が未確認のため。
+- 失敗検知の再アンカー（failures.ts）： 上限検知は Orca の行パーサどおり行全体にアンカーした（旧形式 `Claude AI usage limit reached|<epoch>` は行全体一致、`You've hit your … limit` は行頭アンカー）。文中に上限らしき語を含む散文を上限と誤分類する発明パターンは削除した。stderr 末尾だけから読む分類（classifyCrash）は、認証らしい語が末尾に現れただけでは not_authenticated に倒さない（上限・レート系は末尾でも信頼する。プロバイダーのエラーチャネルは従来どおり全文分類）。
+- 承認の深掘りの残件： (1) 常に許可の道具全体 fallback の抑止 — プロバイダーが suggestions を一切提示しなかったリクエストでは、道具全体ルールを発明して提示しない（Claude は suggestions がある場合だけ保存・提示し、Codex の MCP elicitation と agy も同じ扱いに揃えた）。(2) ExitPlanMode の拒否文面とフィードバック — 拒否文面を Orca の `claude-structured-prompt-replies.ts` の文そのままに差し替え（計画： 「keep planning」形／通常： 「User denied this action.」／フィードバック付きは「…and said:\n<文>」）。承認カードに任意のフィードバック欄が付き、拒否と一緒に送れる。フィードバックの伝達路は Claude の PermissionResult deny message だけ（Codex のワイヤ応答は decision 列挙、agy はオプション選択しか無いため、他プロバイダーでは欄の文はジャーナル記録にのみ残る。記録済みの制約）。
+- preload 型の単一出所（台帳項目13）： レンダラーの `types.ts` の手写し型を廃し、preload の `MantaApi` と main の型を type-only 再輸出する形に一本化した（型の正は preload／main のみ）。あわせて tsconfig.web.json の `composite: true` を外した（ビルドは project reference を使わず `-p` 単位の検査が正であり、composite のファイル一覧制約が単一出所化と衝突するため。Orca の単一 tsconfig 構成と同じ方向）。
+- 検証： strict tsc（node/web）＋ビルド通過。新規ドライバ driver-stage4.js 50/50（上限の行アンカー分類・deny 文面3形の原文一致・ジャーナル記録の往復（道具入出力／承認判断／質問帰結／autoContinue）・自動継続（fake SDK で上限停止→意図の永続化→リセット後に同一 Bot へ1回だけ配送・所有者送信での取消・再起動相当の復元配送）・スケジューラの run-now／precheck／cancel の往復・実行履歴と派遣記録の破損表面化・目的シード骨格・firstRun 全 Bot・workspace/ 非作成・ワーカー定義アカウントの参照解決）。ui-check は全ショット再取得（承認カードのフィードバック欄、スケジュール行の今すぐ実行／検証ボタンが新規に写る）。回帰は全ドライバ通過（stage1a 3種、stage1b 3種、stage2 sdk／workers／sched／threads／login、stage3ui）。なお stage2sdk／stage2threads のドライバ期待値はこの段の仕様変更（deny 文面の Orca 原文化、runScheduled の settle を outcome 文字列化）に追随して更新した。状態は各項目とも「部分」のまま： 実機往復が未確認のため。
+
 ## 3. アカウントとログイン
 
 | 項目 | Orca Bot の基準 | 状態 |
@@ -258,6 +272,10 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - ドライバで見つけた実バグ： `send --interrupt` 経路で、割り込み前に読んだ古いインスタンス複製のまま follow-up を開始し、worktree を二重に切って失敗していた（settle 側が書いた taskCount / sessionId を stale 複製が踏む）。割り込みの settle 後にインスタンスを再読するよう修正（sendToWorker / stopWorker / discardWorker の3箇所）。stage1b-uuid ドライバの worktree パス期待値も、葉が派遣 ID からワーカー ID に変わったため追随した（bot UUID でキーする検証意図は不変）。
 - 検証： strict tsc＋ビルド通過。driver-stage2workers.js 67/67： fake SDK・fake codex（app-server）・fake agy（ACP）相手に CLI を実サブプロセスで駆動し、起動→follow-up で同一セッション再開（3プロバイダーとも）→ worker-read → discard で worktree / ブランチ消滅、UI 派遣の回帰、worktree 分離、フェイクが記録した env によるアカウント分離（CODEX_HOME / CLAUDE_CONFIG_DIR / HOME）、同時上限の拒否、busy 拒否と --interrupt、stop→send での再開、ジャーナルの workerId、キューの wake タグ永続化、stale 状態の settle を確認。回帰： stage1a 19/14/16、stage1b 19/7/32、stage2sdk 54、ui-check 全ショット再取得。実機（実 CLI・実アカウント・実リポジトリで Bot 自身が派遣する往復）が未確認のため、状態は「部分」のまま。
 
+実装メモ（2026-12-06、段階4：ワーカー ask ラベルの正直化＋記録の完全性）：
+- ask ラベル： ワーカーは無人で動くため、ask の実態はプロバイダーで違う。設定面のワーカー定義フォームと定義行のラベルを実態に合わせた： Codex は「Ask（ワークスペース内は書込可・外は自動拒否）」、Claude／Antigravity は「Ask（無人時は自動拒否）」。ワーカー節の説明文にもこの違いを明記した。根っこの直し（ワーカーの承認要求を Bot のチャット承認面へルーティングする）は M 規模の別作業として台帳に残す（現状の無人意味論自体は v1 メモどおり意図的）。
+- 派遣記録の完全性： ジャーナル完全性（段階1A）と同じ読み飛ばしパターンが派遣記録とワーカー実体の読みにもあったため、状態プローブ（ok／missing／corrupt）を導入した。読み取れない記録は一覧から黙って消えず、失敗マーカー（ファイルの mtime を時刻とし、破損の旨を記す）として並ぶ。読み取りでファイルを書き換えることはしない。
+
 ## 5. スケジュール実行
 
 | 項目 | Orca Bot の基準 | 状態 |
@@ -279,6 +297,13 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - 式とタイムゾーン： トリガーに `weekdays`（平日プリセット）と `custom`（式）を追加した。式は Orca 自身の方言そのもの — 5フィールド cron（vixie/POSIX 意味論。日フィールドの制限判定は字句的で、両方制限時は OR）と、RRULE 部分集合（FREQ=HOURLY|DAILY|WEEKLY、BYDAY は weekly のみ、BYHOUR / BYMINUTE、no-op 部分は落として ignoredPart として記録）— で、評価エンジンは Orca の scheduling モジュール6本を `src/main/schedule-occurrences.ts` に統合移植した（MIT・出典ヘッダ付き。適応は import 統合とバイト長ヘルパの置換のみ）。新規入力は Orca の厳密ゲート（strictInput 解析、cron の実在可能性、RRULE の ignoredPart 拒否）を通し、保存済み式の読みは legacy cadence（非 strict）で読む（Orca の isRunnableAutomationSchedule と同じ二層）。daily / weekdays / weekly は内部で同じ RRULE に変換して評価するため、ゾーン無指定時は従来の手計算と同一の壁時計で発火し続ける。タイムゾーンは定義ごとに任意で持ち、指定があればその壁時計で読み（Orca の「所有者が名付けたゾーンは全ホストで保持」に対応する Manta 訳： サーバ権威が無いため、保存されたゾーンは常に所有者指定として扱う）、無指定はホストの時計。既存の schedules.json（ゾーン・grace 字段なし）はそのまま発火する。
 - 実行の会話分離： 発火は Bot の本体会話ではなく、実行ごとの専用スレッドで走る（Orca の bot automation の既定 `--runs-in new` ＝ 実行ごとに Bot ホーム内の新規会話、に対応）。`src/main/journal.ts` に会話スコープ（ConversationScope）を入れ、スレッドのジャーナルとプロバイダーセッション状態は Bot フォルダの `threads/<threadId>.jsonl` / `.session.json` に分離した（本体のジャーナル・session.json・送信キュー・firstRun には触れない）。SessionManager.runScheduled が実行を担い、本体のリスナーへは承認・質問リクエストとその解決だけを転送する（所有者は本体チャットで答える。応答は本体セッション優先→スレッドセッションへルーティング）。MEMORY ガードは実行開始時にスナップショットを取り、出典 `schedule "<名前>"` でタグ付けする（v1 が本体ターンで付けていたのと同じ出典が、スレッド実行でも付く）。完了の確定は実行ごとのコールバックに替えた（v1 のセッションイベント観測による推測＝台帳 C 項目3.6 が fragile としていた方式は撤去。noteSessionEvent は削除）。所有者への見せ方： スケジュールイベントのブロードキャスト＋設定面の実行履歴（新 IPC `schedules:runs`）＋履歴行からのスレッド会話表示（新 IPC `bots:threadHistory`）。Orca の `--results-to chat` による本体への書き戻しは移植していない（本体のターンを再び生やすため。記録済みの逸脱）。設定面のフォームには平日・式の選択肢と任意のタイムゾーン欄、スケジュールごとの履歴展開を追加した（既存の行解剖学の範囲内）。
 - 検証： driver-stage2sched.js 30/30（偽時計＋スタブセッション： grace 内の起動時発火が1回だけ・slot と threadId を持つ実行記録・grace 超過の skipped-missed と前進・interval の複数ミスが最新スロットで1回・cron '30 9 * * *' の UTC 指定が JST ホストで正しい瞬間に発火し次回も UTC・RRULE weekly の Asia/Tokyo 次回計算と発火・weekdays の金→月・一時停止の skipped-paused・once の grace 内発火と超過時の無効化・grace 境界の算術）。driver-stage2threads.js 17/17（fake SDK： スレッドのジャーナルに予定行＋返信がスケジュールタグ付きで入り、本体のジャーナルと session.json が無変更、本体リスナーへ実行イベントが漏れない、MEMORY の削除事実の復元と `schedule "…"` 出典タグ、履歴への出典記録）。回帰： stage1a 19/14/16、stage1b 19/7/32、stage2sdk 54、stage2workers 67、ui-check 全ショット再取得（28 のスケジュールタグ描画も維持）。状態は「部分」のまま： 実機（Mac 常駐で実時刻に起き、実 CLI がスレッドで応え、再起動をまたいで grace が効く往復）が未確認。
+
+実装メモ（2026-12-06、段階4： run-now / precheck / cancel-run＋実行履歴の完全性）：
+- 今すぐ実行（run-now）： 設定面のスケジュール行から即時発火できる。Orca の `automations run` と同じく、手動発火はケイデンスを消費しない（lastRunAt / nextRunAt / enabled は触らず、実行中であることとスレッド ID だけを記録する）。一時停止中の Bot・実行中のスケジュール・不明なスケジュールは理由付きで拒否する。新 IPC `schedules:runNow`。
+- 検証（precheck）： 保存前に定義だけを検証し、最初の発火時刻まで返す（新 IPC `schedules:precheck`、設定フォームの「検証」ボタン）。**名前の衝突について記録**： Orca の `--precheck` は定義検証ではなく「実行前にシェルコマンドを走らせ、終了コード 0 のときだけ進む」ゲートである。同名だが別物なので、Manta の precheck は定義検証として実装し、Orca のシェルゲートは未移植の別機能として台帳に残す。
+- 実行の取り消し（cancel-run）： 実行中のスケジュールの行から取り消せる（Orca の `automations cancel-run`）。実行スレッドのセッションを止め、その実行のコールバック経由で記録が 'cancelled' に確定する。セッションが既に無いのに記録だけ running の場合は、その場で 'cancelled' に確定させる。新 IPC `schedules:cancelRun`。runScheduled の settle は outcome（done／failed／cancelled）の文字列に一般化した。
+- 実行履歴の完全性： schedule-runs.jsonl にジャーナル完全性（段階1A）と同じ契約を適用した（途切れた末尾は許容、それ以外の読めない行は破損として数え、一覧に1件のマーカー行として表面化し、そのファイルへの追記は ScheduleRunsIntegrityError で拒否する。Scheduler の記録経路はこの拒否を捕まえても実行の確定を止めない）。新 IPC は `schedules:runNow` / `schedules:precheck` / `schedules:cancelRun` の3本。
+- 検証： driver-stage4.js のスケジュール節（precheck の可否判定と次回時刻、run-now の発火とケイデンス不変・実行中の二重発火拒否、cancel-run の 'cancelled' 確定、破損した実行履歴のマーカー表面化と追記拒否、途切れた末尾の許容）。回帰： stage2sched 30/30・threads 17/17 は settle の outcome 化に追随して更新し全通過。状態は「部分」のまま： 実機の常駐実行が未確認のため。
 
 ## 6. パッケージングと配布
 

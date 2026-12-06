@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir, getBot, listBots, type BotDefinition } from './bots'
+import { repairJsonlTail } from './journal'
 import {
   buildAutomationRrule,
   cronHasPossibleOccurrence,
@@ -70,6 +71,7 @@ export type ScheduleRunStatus =
   | 'running'
   | 'done'
   | 'failed'
+  | 'cancelled'
   | 'skipped-paused'
   | 'skipped-missed'
 
@@ -126,7 +128,13 @@ export interface ScheduleRunRecord {
   /** When the slot came due (the firing or skip moment). */
   firedAt: string
   finishedAt?: string
-  status: Exclude<ScheduleRunStatus, 'running'>
+  /**
+   * How the firing ended. 'corrupt' is never stored: it is the
+   * load-time marker loadScheduleRuns synthesises when the history
+   * file holds lines this build cannot read (see the integrity
+   * contract at loadScheduleRuns).
+   */
+  status: Exclude<ScheduleRunStatus, 'running'> | 'corrupt'
   detail?: string
   /** The conversation thread the run executed in, when it fired. */
   threadId?: string
@@ -236,6 +244,7 @@ const RUN_STATUSES: readonly string[] = [
   'running',
   'done',
   'failed',
+  'cancelled',
   'skipped-paused',
   'skipped-missed'
 ]
@@ -338,6 +347,95 @@ function validateTrigger(trigger: ScheduleTrigger, now: Date): ScheduleTrigger {
   return normalized
 }
 
+/** A schedule input after validation, with its inherited fields resolved. */
+interface ValidatedScheduleInput {
+  name: string
+  prompt: string
+  trigger: ScheduleTrigger
+  timezone?: string
+  grace?: number
+}
+
+/**
+ * Validate one schedule input the way saving does (name, prompt,
+ * trigger under the strict new-input gate, a known timezone, a sane
+ * grace), resolving the fields an input may inherit from the stored
+ * schedule it edits (`kept`): an omitted zone/grace keeps the stored
+ * value; an explicit null zone clears back to the host's clock.
+ * Throws the same errors setBotSchedules throws.
+ */
+function validateScheduleInput(
+  input: ScheduleInput,
+  kept: ScheduleDefinition | undefined,
+  now: Date
+): ValidatedScheduleInput {
+  if (!input) throw new Error('Invalid schedule entry')
+  const name = typeof input.name === 'string' ? input.name.trim() : ''
+  if (!name || name.length > NAME_MAX_LENGTH) {
+    throw new Error(`Invalid schedule name: up to ${NAME_MAX_LENGTH} characters`)
+  }
+  const prompt = typeof input.prompt === 'string' ? input.prompt : ''
+  if (!prompt.trim()) throw new Error(`Schedule "${name}" needs a prompt`)
+  if (prompt.length > PROMPT_MAX_LENGTH) {
+    throw new Error(`Schedule prompt is too long: up to ${PROMPT_MAX_LENGTH} characters`)
+  }
+  const trigger = validateTrigger(input.trigger, now)
+  const timezone =
+    input.timezone === undefined ? kept?.timezone : (input.timezone ?? undefined)
+  if (timezone !== undefined && !isKnownTimeZone(timezone)) {
+    throw new Error(unknownTimeZoneMessage(timezone))
+  }
+  const grace =
+    input.missedRunGraceMinutes === undefined
+      ? kept?.missedRunGraceMinutes
+      : input.missedRunGraceMinutes
+  if (grace !== undefined && (!Number.isInteger(grace) || grace < 0)) {
+    throw new Error('Missed-run grace must be a whole number of minutes, 0 or more')
+  }
+  return {
+    name,
+    prompt,
+    trigger,
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(grace !== undefined ? { grace } : {})
+  }
+}
+
+/** The outcome of validating a schedule definition before saving it. */
+export type SchedulePrecheckResult =
+  | { ok: true; nextRunAt: string | null }
+  | { ok: false; error: string }
+
+/**
+ * Precheck a schedule definition (the settings form's 検証）: the
+ * same validation saving applies, plus the first firing the
+ * definition would produce. Nothing is written. This is definition
+ * validation — not Orca's `--precheck`, which is a shell command
+ * gate run before scheduled firings (exit 0 = proceed); Manta's
+ * schedules carry no such command, and the shared name is recorded
+ * in BENCHMARK §5 rather than silently equated.
+ */
+export function precheckSchedule(
+  input: ScheduleInput,
+  now: Date = new Date()
+): SchedulePrecheckResult {
+  try {
+    const validated = validateScheduleInput(input, undefined, now)
+    const next = computeNextRun(
+      {
+        trigger: validated.trigger,
+        createdAt: now.toISOString(),
+        lastRunAt: null,
+        ...(validated.timezone ? { timezone: validated.timezone } : {})
+      },
+      now
+    )
+    return { ok: true, nextRunAt: next?.toISOString() ?? null }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 /**
  * Replace a bot's schedules with the given list (the settings surface
  * edits the whole list, the way projects and workers are edited). An
@@ -354,35 +452,14 @@ export function setBotSchedules(
   const existing = new Map(listSchedules(botName).map((s) => [s.id, s]))
   const schedules: ScheduleDefinition[] = []
   for (const input of inputs) {
-    if (!input) throw new Error('Invalid schedule entry')
-    const name = typeof input.name === 'string' ? input.name.trim() : ''
-    if (!name || name.length > NAME_MAX_LENGTH) {
-      throw new Error(`Invalid schedule name: up to ${NAME_MAX_LENGTH} characters`)
-    }
-    const prompt = typeof input.prompt === 'string' ? input.prompt : ''
-    if (!prompt.trim()) throw new Error(`Schedule "${name}" needs a prompt`)
-    if (prompt.length > PROMPT_MAX_LENGTH) {
-      throw new Error(`Schedule prompt is too long: up to ${PROMPT_MAX_LENGTH} characters`)
-    }
-    const trigger = validateTrigger(input.trigger, now)
-    const kept = input.id ? existing.get(input.id) : undefined
+    const kept = input?.id ? existing.get(input.id) : undefined
+    const { name, prompt, trigger, timezone, grace } = validateScheduleInput(
+      input,
+      kept,
+      now
+    )
     if (kept && schedules.some((s) => s.id === kept.id)) {
       throw new Error(`Duplicate schedule id: ${kept.id}`)
-    }
-    // The zone and grace ride along with the trigger: an input that
-    // omits them keeps the stored values; an explicit null zone clears
-    // back to the host's clock.
-    const timezone =
-      input.timezone === undefined ? kept?.timezone : (input.timezone ?? undefined)
-    if (timezone !== undefined && !isKnownTimeZone(timezone)) {
-      throw new Error(unknownTimeZoneMessage(timezone))
-    }
-    const grace =
-      input.missedRunGraceMinutes === undefined
-        ? kept?.missedRunGraceMinutes
-        : input.missedRunGraceMinutes
-    if (grace !== undefined && (!Number.isInteger(grace) || grace < 0)) {
-      throw new Error('Missed-run grace must be a whole number of minutes, 0 or more')
     }
     const sameTrigger =
       kept !== undefined &&
@@ -587,55 +664,128 @@ export function missedBeyondGrace(
   return nowMs - slotMs > graceMs + LATE_START_TOLERANCE_MS
 }
 
-function appendRunRecord(botName: string, record: ScheduleRunRecord): void {
-  appendFileSync(scheduleRunsPath(botName), JSON.stringify(record) + '\n')
+/** Thrown by appendRunRecord when the run-history file is corrupt (see below). */
+export class ScheduleRunsIntegrityError extends Error {
+  constructor(botName: string) {
+    super(
+      `Schedule run history for bot "${botName}" contains unreadable lines; ` +
+        'refusing to append so the damage is not compounded.'
+    )
+    this.name = 'ScheduleRunsIntegrityError'
+  }
+}
+
+/**
+ * Run-history integrity, under the conversation journal's contract
+ * (journal.ts): a torn FINAL line (unterminated and unparseable) is a
+ * crash mid-append and is dropped silently; any other unreadable
+ * line — unparseable mid-file, or JSON that is not a run record — is
+ * corruption. Loading then keeps every readable record and appends
+ * ONE marker record (status 'corrupt', no schedule id) so the owner
+ * sees the history is damaged; appendRunRecord refuses to write into
+ * the file again rather than pile records onto history this build
+ * cannot read. The file itself is never rewritten; a torn tail is
+ * repaired before an append, exactly like the journal's. (An earlier
+ * version of this loader silently skipped bad lines under a comment
+ * claiming the journal did the same — it does not, and has not since
+ * the journal's integrity contract landed.)
+ *
+ * The verdict is computed once per file per process and cached: this
+ * process is the file's only writer, and its own appends are valid
+ * by construction.
+ */
+const runHistoryVerdicts = new Map<string, boolean>()
+
+function scanRunHistory(path: string): { records: ScheduleRunRecord[]; corruptCount: number } {
+  const records: ScheduleRunRecord[] = []
+  let corruptCount = 0
+  if (!existsSync(path)) return { records, corruptCount }
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    return { records, corruptCount }
+  }
+  const lines = raw.split('\n')
+  const tornTailIndex = raw.endsWith('\n') || raw === '' ? -1 : lines.length - 1
+  lines.forEach((line, index) => {
+    if (!line.trim()) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      if (index !== tornTailIndex) corruptCount += 1
+      return
+    }
+    if (!isRecordValue(parsed)) {
+      corruptCount += 1
+      return
+    }
+    const status = parsed['status']
+    if (
+      typeof parsed['scheduleId'] === 'string' &&
+      typeof parsed['name'] === 'string' &&
+      typeof parsed['firedAt'] === 'string' &&
+      (status === 'done' ||
+        status === 'failed' ||
+        status === 'cancelled' ||
+        status === 'skipped-paused' ||
+        status === 'skipped-missed')
+    ) {
+      records.push({
+        scheduleId: parsed['scheduleId'],
+        name: parsed['name'],
+        firedAt: parsed['firedAt'],
+        ...(typeof parsed['finishedAt'] === 'string'
+          ? { finishedAt: parsed['finishedAt'] }
+          : {}),
+        status,
+        ...(typeof parsed['detail'] === 'string' ? { detail: parsed['detail'] } : {}),
+        ...(typeof parsed['threadId'] === 'string' && parsed['threadId']
+          ? { threadId: parsed['threadId'] }
+          : {})
+      })
+    } else {
+      corruptCount += 1
+    }
+  })
+  return { records, corruptCount }
+}
+
+function runHistoryIsCorrupt(path: string): boolean {
+  let verdict = runHistoryVerdicts.get(path)
+  if (verdict === undefined) {
+    verdict = scanRunHistory(path).corruptCount > 0
+    runHistoryVerdicts.set(path, verdict)
+  }
+  return verdict
+}
+
+export function appendRunRecord(botName: string, record: ScheduleRunRecord): void {
+  const path = scheduleRunsPath(botName)
+  if (runHistoryIsCorrupt(path)) throw new ScheduleRunsIntegrityError(botName)
+  repairJsonlTail(path)
+  appendFileSync(path, JSON.stringify(record) + '\n')
 }
 
 /** The newest run records for a bot (oldest first within the window). */
 export function loadScheduleRuns(botName: string, limit: number = RUNS_READ_CAP): ScheduleRunRecord[] {
   const path = scheduleRunsPath(botName)
-  if (!existsSync(path)) return []
-  let raw: string
-  try {
-    raw = readFileSync(path, 'utf8')
-  } catch {
-    return []
+  const scan = scanRunHistory(path)
+  runHistoryVerdicts.set(path, scan.corruptCount > 0)
+  const records = scan.records.slice(-limit)
+  if (scan.corruptCount > 0) {
+    records.push({
+      scheduleId: '',
+      name: '',
+      firedAt: '',
+      status: 'corrupt',
+      detail:
+        `実行履歴の一部が読み取れませんでした（読み取れない行が ${scan.corruptCount} 行あります）。` +
+        '履歴をこれ以上壊さないため、このファイルへの記録を停止しています。'
+    })
   }
-  const records: ScheduleRunRecord[] = []
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue
-    try {
-      const parsed: unknown = JSON.parse(line)
-      if (!isRecordValue(parsed)) continue
-      const status = parsed['status']
-      if (
-        typeof parsed['scheduleId'] === 'string' &&
-        typeof parsed['name'] === 'string' &&
-        typeof parsed['firedAt'] === 'string' &&
-        (status === 'done' ||
-          status === 'failed' ||
-          status === 'skipped-paused' ||
-          status === 'skipped-missed')
-      ) {
-        records.push({
-          scheduleId: parsed['scheduleId'],
-          name: parsed['name'],
-          firedAt: parsed['firedAt'],
-          ...(typeof parsed['finishedAt'] === 'string'
-            ? { finishedAt: parsed['finishedAt'] }
-            : {}),
-          status,
-          ...(typeof parsed['detail'] === 'string' ? { detail: parsed['detail'] } : {}),
-          ...(typeof parsed['threadId'] === 'string' && parsed['threadId']
-            ? { threadId: parsed['threadId'] }
-            : {})
-        })
-      }
-    } catch {
-      // Torn or corrupt line: skip it, like the conversation journal does.
-    }
-  }
-  return records.slice(-limit)
+  return records
 }
 
 interface PendingRun {
@@ -721,7 +871,7 @@ export class Scheduler {
         if (schedule.lastRunStatus === 'running') {
           schedule.lastRunStatus = 'failed'
           changed = true
-          appendRunRecord(bot.name, {
+          this.recordRun(bot.name, {
             scheduleId: schedule.id,
             name: schedule.name,
             firedAt: schedule.lastRunAt ?? now.toISOString(),
@@ -808,7 +958,7 @@ export class Scheduler {
     now: Date,
     status: 'skipped-paused' | 'skipped-missed'
   ): void {
-    appendRunRecord(bot.name, {
+    this.recordRun(bot.name, {
       scheduleId: schedule.id,
       name: schedule.name,
       firedAt: slot.toISOString(),
@@ -826,33 +976,97 @@ export class Scheduler {
   }
 
   /**
+   * Run one schedule NOW, by hand (Orca's `automations run`): the
+   * prompt fires immediately in its own thread, bypassing the due
+   * judgement entirely — a disabled schedule can be test-run, and a
+   * paused bot refuses (its schedules never fire while paused). The
+   * manual run does not consume the cadence: lastRunAt, nextRunAt
+   * and enabled are untouched, only the run status and thread move.
+   * Throws for an unknown bot/schedule, a paused bot, or a run of
+   * the same schedule already in flight. Returns the bot's fresh
+   * schedule list.
+   */
+  runNow(botName: string, scheduleId: string): ScheduleSummary[] {
+    const bot = this.getBotFn(botName)
+    if (!bot) throw new Error(`Unknown bot: ${botName}`)
+    if (bot.paused) throw new Error('この Bot は一時停止中です。再開すると実行できます。')
+    const schedules = listSchedules(botName)
+    const schedule = schedules.find((s) => s.id === scheduleId)
+    if (!schedule) throw new Error(`Unknown schedule: ${scheduleId}`)
+    if (schedule.lastRunStatus === 'running') {
+      throw new Error('このスケジュールは既に実行中です。')
+    }
+    const now = this.nowFn()
+    this.fire(bot, schedule, schedules, now, now, true)
+    return listSchedules(botName)
+  }
+
+  /**
+   * Cancel a schedule's run that is still in flight (Orca's
+   * `automations cancel-run`): the run's thread session is stopped
+   * and its record settles as 'cancelled'. A run whose session is
+   * already gone (its record still says 'running') is settled in
+   * place. Returns false when the schedule has no run in flight.
+   */
+  cancelRun(botName: string, scheduleId: string): boolean {
+    const schedules = listSchedules(botName)
+    const schedule = schedules.find((s) => s.id === scheduleId)
+    if (!schedule || schedule.lastRunStatus !== 'running') return false
+    const threadId = schedule.lastThreadId ?? null
+    if (threadId && this.sessions.cancelThread(botName, threadId)) {
+      // The run's own settle callback writes the record.
+      return true
+    }
+    // No live session holds the run: settle the record here.
+    if (threadId) this.pending.delete(threadId)
+    this.recordRun(botName, {
+      scheduleId: schedule.id,
+      name: schedule.name,
+      firedAt: schedule.lastRunAt ?? this.nowFn().toISOString(),
+      finishedAt: this.nowFn().toISOString(),
+      status: 'cancelled',
+      detail: '所有者が取り消しました。',
+      ...(threadId ? { threadId } : {})
+    })
+    schedule.lastRunStatus = 'cancelled'
+    writeSchedules(botName, schedules)
+    this.emit(botName, schedules)
+    return true
+  }
+
+  /**
    * Fire one schedule: the prompt runs in its own conversation
    * thread via SessionManager.runScheduled. The schedule's state is
    * persisted before the run starts, so a run that settles quickly
    * (even synchronously) always finds its 'running' marker on disk.
+   * A `manual` firing (runNow) leaves the cadence fields alone: it
+   * neither consumes a one-shot nor shifts the next slot.
    */
   private fire(
     bot: BotDefinition,
     schedule: ScheduleDefinition,
     schedules: ScheduleDefinition[],
     slot: Date,
-    now: Date
+    now: Date,
+    manual = false
   ): void {
-    schedule.lastRunAt = now.toISOString()
-    schedule.lastRunStatus = 'running'
-    if (schedule.trigger.kind === 'once') {
-      // A one-shot disables itself as it fires (Orca's --once).
-      schedule.enabled = false
-      schedule.nextRunAt = null
-    } else {
-      schedule.nextRunAt = computeNextRun(schedule, now)?.toISOString() ?? null
+    if (!manual) {
+      schedule.lastRunAt = now.toISOString()
+      if (schedule.trigger.kind === 'once') {
+        // A one-shot disables itself as it fires (Orca's --once).
+        schedule.enabled = false
+        schedule.nextRunAt = null
+      } else {
+        schedule.nextRunAt = computeNextRun(schedule, now)?.toISOString() ?? null
+      }
     }
+    schedule.lastRunStatus = 'running'
     writeSchedules(bot.name, schedules)
     const threadId = this.sessions.runScheduled(
       bot,
       { id: schedule.id, name: schedule.name },
       schedule.prompt,
-      (failed) => this.finalizeRun(threadId, failed)
+      (outcome) => this.finalizeRun(threadId, outcome)
     )
     schedule.lastThreadId = threadId
     this.pending.set(threadId, {
@@ -867,24 +1081,50 @@ export class Scheduler {
   }
 
   /** A fired run's turn ended: write its history record and settle the status. */
-  private finalizeRun(threadId: string, failed: boolean): void {
+  private finalizeRun(threadId: string, outcome: 'done' | 'failed' | 'cancelled'): void {
     const run = this.pending.get(threadId)
     if (!run) return
     this.pending.delete(threadId)
-    appendRunRecord(run.botName, {
+    this.recordRun(run.botName, {
       scheduleId: run.scheduleId,
       name: run.name,
       firedAt: run.slotAt,
       finishedAt: this.nowFn().toISOString(),
-      status: failed ? 'failed' : 'done',
+      status: outcome,
+      ...(outcome === 'cancelled' ? { detail: '所有者が取り消しました。' } : {}),
       threadId: run.threadId
     })
     const schedules = listSchedules(run.botName)
     const schedule = schedules.find((s) => s.id === run.scheduleId)
     if (schedule && schedule.lastRunStatus === 'running') {
-      schedule.lastRunStatus = failed ? 'failed' : 'done'
+      schedule.lastRunStatus = outcome
       writeSchedules(run.botName, schedules)
       this.emit(run.botName, schedules)
+    }
+  }
+
+  /** Bots whose run-history refusal has already been logged this run. */
+  private runHistoryRefusalsNoted = new Set<string>()
+
+  /**
+   * Append a run record, honouring the history's integrity contract:
+   * when the file is corrupt, appendRunRecord refuses and the refusal
+   * is logged once per bot — recording stops, but the scheduler's
+   * settling continues (schedules.json still advances; the load-time
+   * marker in loadScheduleRuns tells the owner why the history went
+   * quiet).
+   */
+  private recordRun(botName: string, record: ScheduleRunRecord): void {
+    try {
+      appendRunRecord(botName, record)
+    } catch (error) {
+      if (!(error instanceof ScheduleRunsIntegrityError)) throw error
+      if (!this.runHistoryRefusalsNoted.has(botName)) {
+        this.runHistoryRefusalsNoted.add(botName)
+        console.error(
+          `schedule run history for bot "${botName}" is unreadable; recording stopped`
+        )
+      }
     }
   }
 

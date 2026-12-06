@@ -7,11 +7,13 @@
  * Orca types its failures the same way (its failure copy has separate
  * not-signed-in / usage-limit / CLI-missing wordings); Manta classifies
  * here, in main, and the renderer only renders the guidance for the
- * kind. Classification is detection only: nothing here retries a turn
- * or switches an account. Orca's automatic account switch on usage
- * limits builds on a global active-account pointer, which Manta
- * deliberately does not have (AGENTS.md invariants) — the Manta answer
- * is to say what happened and point at the manual account switcher.
+ * kind. Classification itself never retries a turn or switches an
+ * account. What a classified usage limit DOES drive is the session
+ * manager's auto-continue: the stopped work resumes after the reset
+ * on the SAME account (sessions.ts). Orca's automatic account SWITCH
+ * on usage limits builds on a global active-account pointer, which
+ * Manta deliberately does not have (AGENTS.md invariants) — Manta
+ * continues in place instead of switching.
  *
  * Patterns are conservative and evidence-based (see the table in
  * failure-guidance-result.md): a text that matches nothing stays
@@ -72,9 +74,17 @@ function saneResetsAt(value: number, now: number): number | undefined {
 // reset after "try again at" instead of "resets".
 // ---------------------------------------------------------------------------
 
-const LEGACY_LIMIT = /Claude AI usage limit reached\|(\d{9,11})\b/i
-const HIT_LIMIT = /you(?:'|’)ve (?:hit|reached) your (?:[\w-]+ )*limit\b/i
-const USAGE_LIMIT_PHRASE = /usage limit (?:reached|exceeded|hit)\b/i
+// Anchored the way Orca's claude-limit-line.ts anchors them: the
+// legacy line must BE the whole (trimmed) line, and a "hit your …
+// limit" line must START with the words. These parsers are only for
+// text a provider sent as a limit error — never for prose that merely
+// mentions a limit — so matchUsageLimit applies them per line: a blob
+// (an error string, a stderr tail) counts only when one of its lines
+// is itself a limit line. An earlier unanchored form (plus an
+// invented "usage limit reached|exceeded|hit" phrase) matched model
+// prose summarising a limit and misclassified ordinary turns.
+const LEGACY_LIMIT = /^Claude AI usage limit reached\|(\d{9,11})\s*$/i
+const HIT_LIMIT = /^You(?:'|’)ve hit your (?:[\w-]+ )*limit\b/i
 const RESET_LEAD =
   /\b(?:resets|try again at)\s+(?:([A-Z][a-z]{2}) (\d{1,2}), (?:(\d{4}), )?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?/i
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
@@ -159,20 +169,30 @@ function limitResetAt(text: string, now: number): number | undefined {
 /**
  * Whether a failure text is a usage-limit stop, and the reset it names
  * (epoch ms) when it names one. Null when the text is not a limit line.
+ * The text is scanned line by line and a line counts only when it IS
+ * a limit line (see the anchoring note above); the reset is read from
+ * that same line — a "resets …" phrase elsewhere in the blob is not
+ * this stop's reset.
  */
 export function matchUsageLimit(
   text: string,
   now: number = Date.now()
 ): { resetsAt?: number } | null {
-  const legacy = LEGACY_LIMIT.exec(text)
-  if (legacy) {
-    const resetsAt = saneResetsAt(Number(legacy[1]) * 1000, now)
-    return resetsAt ? { resetsAt } : {}
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const legacy = LEGACY_LIMIT.exec(line)
+    if (legacy) {
+      const resetsAt = saneResetsAt(Number(legacy[1]) * 1000, now)
+      return resetsAt ? { resetsAt } : {}
+    }
+    if (HIT_LIMIT.test(line)) {
+      const parsed = limitResetAt(line, now)
+      const resetsAt = parsed !== undefined ? saneResetsAt(parsed, now) : undefined
+      return resetsAt ? { resetsAt } : {}
+    }
   }
-  if (!HIT_LIMIT.test(text) && !USAGE_LIMIT_PHRASE.test(text)) return null
-  const parsed = limitResetAt(text, now)
-  const resetsAt = parsed !== undefined ? saneResetsAt(parsed, now) : undefined
-  return resetsAt ? { resetsAt } : {}
+  return null
 }
 
 // ---------------------------------------------------------------------------
@@ -238,13 +258,24 @@ export function classifySpawnError(err: unknown): FailureInfo {
 }
 
 /**
- * Classify a process that died mid-turn: its last output may itself
- * name the real cause (a limit line or an auth failure printed on the
- * way down), and only when it names nothing is the failure the crash.
+ * Classify a process that died mid-turn. A crash tail is not a
+ * provider error channel: its lines are whatever the process printed
+ * on the way down, so only the unambiguous shapes are trusted from
+ * it — a whole-line usage-limit stop (anchored, see matchUsageLimit)
+ * or a rate-limit shape. An auth-pattern match in a tail proves
+ * nothing (a 401 in a stack trace, "refresh token" in a log line, the
+ * CLI narrating a retry): it is demoted to the crash it rode in on,
+ * with the tail itself as the detail the callers attach. Real auth
+ * failures arrive on the providers' error channels, where
+ * classifyFailureText applies in full; the account's judged login
+ * status (auth.ts) is the other place sign-in health lives.
  */
 export function classifyCrash(text: string): FailureInfo {
   const classified = classifyFailureText(text)
-  return classified.kind === 'unknown' ? { kind: 'crashed' } : classified
+  if (classified.kind === 'unknown' || classified.kind === 'not_authenticated') {
+    return { kind: 'crashed' }
+  }
+  return classified
 }
 
 // ---------------------------------------------------------------------------

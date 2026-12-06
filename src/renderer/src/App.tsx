@@ -96,6 +96,8 @@ type ChatItem =
       scheduleName?: string
       /** User lines that are a worker-completion wake: the worker definition's name. */
       workerWakeName?: string
+      /** User lines that are the host's auto-continue after a usage limit reset. */
+      autoContinue?: boolean
     }
   | {
       kind: 'tool'
@@ -154,6 +156,8 @@ function scheduleStatusLabel(schedule: ScheduleSummary): string {
       return '完了'
     case 'failed':
       return '失敗'
+    case 'cancelled':
+      return '取り消し'
     case 'skipped-paused':
       return '一時停止のためスキップ'
     case 'skipped-missed':
@@ -1422,6 +1426,16 @@ export default function App(): React.JSX.Element {
   const [approvalDetailsOpen, setApprovalDetailsOpen] = useState<Record<string, boolean>>(
     {}
   )
+  /** Deny feedback being written on an approval card, by request id. */
+  const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
+  /** The schedule form's precheck result (validation before saving). */
+  const [schedPrecheck, setSchedPrecheck] = useState<
+    | { ok: true; nextRunAt: string | null }
+    | { ok: false; error: string }
+    | null
+  >(null)
+  /** A schedule run-now / cancel error from the main process, shown in settings. */
+  const [schedActionError, setSchedActionError] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   /** Whether the transcript follows new content (Orca's scroll-follow). */
   const followRef = useRef(true)
@@ -1534,6 +1548,11 @@ export default function App(): React.JSX.Element {
                   id: `history-${index}`,
                   tool: entry.toolName ?? 'tool',
                   summary: entry.text,
+                  // The recorded detail, with the live rows' precedence:
+                  // the call's output when there is one, else its input.
+                  ...((entry.toolOutput ?? entry.toolInput)
+                    ? { detail: entry.toolOutput ?? entry.toolInput }
+                    : {}),
                   state: entry.failed ? 'failed' : 'completed',
                   open: false
                 })
@@ -1555,6 +1574,7 @@ export default function App(): React.JSX.Element {
                   text: entry.text,
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
                   ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
+                  ...(entry.autoContinue ? { autoContinue: true } : {}),
                   ...(entry.failureKind
                     ? {
                         failure: {
@@ -1652,7 +1672,8 @@ export default function App(): React.JSX.Element {
               role: 'user',
               text: event.text,
               ...(event.scheduleName ? { scheduleName: event.scheduleName } : {}),
-              ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {})
+              ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {}),
+              ...(event.autoContinue ? { autoContinue: true } : {})
             },
             { kind: 'message', role: 'assistant', text: '' }
           ]
@@ -2144,7 +2165,8 @@ export default function App(): React.JSX.Element {
 
   const handleApproval = async (
     requestId: string,
-    decision: ApprovalDecision
+    decision: ApprovalDecision,
+    feedback?: string
   ): Promise<void> => {
     if (!current) return
     const botName = current.name
@@ -2155,7 +2177,12 @@ export default function App(): React.JSX.Element {
       ...prev,
       [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
     }))
-    await window.manta.respondApproval(botName, requestId, decision)
+    setApprovalFeedback((prev) => {
+      const next = { ...prev }
+      delete next[requestId]
+      return next
+    })
+    await window.manta.respondApproval(botName, requestId, decision, feedback)
   }
 
   const handleAnswerQuestion = async (
@@ -2329,15 +2356,14 @@ export default function App(): React.JSX.Element {
       : {})
   })
 
-  const handleAddSchedule = async (): Promise<void> => {
-    if (!current || !schedName.trim() || !schedPrompt.trim()) return
-    setSettingsError(null)
+  /** The schedule-add form's fields as a ScheduleInput (null: a local problem was reported). */
+  const buildScheduleFormInput = (): ScheduleInput | null => {
     let trigger: ScheduleTrigger
     if (schedKind === 'interval') {
       const every = Number(schedInterval)
       if (!Number.isInteger(every) || every < 1) {
         setSettingsError('間隔は1以上の整数（分）で指定してください。')
-        return
+        return null
       }
       trigger = { kind: 'interval', everyMinutes: every }
     } else if (schedKind === 'daily') {
@@ -2349,13 +2375,13 @@ export default function App(): React.JSX.Element {
     } else if (schedKind === 'custom') {
       if (!schedExpression.trim()) {
         setSettingsError('式を指定してください（cron 5フィールド、または RRULE）。')
-        return
+        return null
       }
       trigger = { kind: 'custom', expression: schedExpression.trim() }
     } else {
       if (!schedOnceAt) {
         setSettingsError('一回限りの実行日時を指定してください。')
-        return
+        return null
       }
       trigger = { kind: 'once', at: new Date(schedOnceAt).toISOString() }
     }
@@ -2364,24 +2390,70 @@ export default function App(): React.JSX.Element {
       schedKind === 'weekdays' ||
       schedKind === 'weekly' ||
       schedKind === 'custom'
+    return {
+      name: schedName.trim(),
+      prompt: schedPrompt,
+      trigger,
+      enabled: true,
+      ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {})
+    }
+  }
+
+  const handleAddSchedule = async (): Promise<void> => {
+    if (!current || !schedName.trim() || !schedPrompt.trim()) return
+    setSettingsError(null)
+    const input = buildScheduleFormInput()
+    if (!input) return
     try {
-      await saveSchedules([
-        ...currentSchedules.map(scheduleToInput),
-        {
-          name: schedName.trim(),
-          prompt: schedPrompt,
-          trigger,
-          enabled: true,
-          ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {})
-        }
-      ])
+      await saveSchedules([...currentSchedules.map(scheduleToInput), input])
       setSchedName('')
       setSchedPrompt('')
       setSchedOnceAt('')
       setSchedExpression('')
       setSchedTimezone('')
+      setSchedPrecheck(null)
     } catch (err) {
       settingsFail(err)
+    }
+  }
+
+  /** Validate the form's definition before saving (main's precheck: save-time rules + first firing). */
+  const handlePrecheckSchedule = async (): Promise<void> => {
+    if (!current || !schedName.trim() || !schedPrompt.trim()) return
+    setSettingsError(null)
+    const input = buildScheduleFormInput()
+    if (!input) return
+    try {
+      setSchedPrecheck(await window.manta.precheckSchedule(current.name, input))
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Run one schedule immediately (cadence untouched); errors surface in the settings list. */
+  const handleRunScheduleNow = async (id: string): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setSchedActionError(null)
+    try {
+      const saved = await window.manta.runScheduleNow(botName, id)
+      setSchedules((prev) => ({ ...prev, [botName]: saved }))
+    } catch (err) {
+      setSchedActionError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /** Cancel one schedule's run that is still in flight. */
+  const handleCancelScheduleRun = async (id: string): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setSchedActionError(null)
+    try {
+      await window.manta.cancelScheduleRun(botName, id)
+      const saved = await window.manta.listSchedules(botName)
+      setSchedules((prev) => ({ ...prev, [botName]: saved }))
+    } catch (err) {
+      setSchedActionError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -2397,7 +2469,11 @@ export default function App(): React.JSX.Element {
     setThreadView(null)
     try {
       const runs = await window.manta.listScheduleRuns(current.name)
-      setSchedRuns(runs.filter((run) => run.scheduleId === id))
+      // The corrupt-history marker belongs to no schedule; it shows
+      // under every expansion, as the file-level fact it is.
+      setSchedRuns(
+        runs.filter((run) => run.scheduleId === id || run.status === 'corrupt')
+      )
     } catch {
       setSchedRuns([])
     }
@@ -2937,13 +3013,13 @@ export default function App(): React.JSX.Element {
                     </SettingsGroup>
                     <SettingsGroup
                       title="ワーカー"
-                      description="ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。"
+                      description="ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。ワーカーは無人で動くため、Ask の意味はエージェントごとに違います：Claude と Antigravity は確認が要る操作を自動で拒否し、Codex はワークスペース内の書込まで進みます（外への操作は自動拒否）。"
                     >
                       {current.workers.map((worker) => (
                         <SettingsRow
                           key={worker.name}
                           label={worker.name}
-                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${worker.permissionMode === 'full' ? 'Full access' : 'Ask'} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
+                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${worker.permissionMode === 'full' ? 'Full access' : worker.agent === 'codex' ? 'Ask（ワークスペース内書込可）' : 'Ask（無人時は自動拒否）'} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
                         >
                           <Button
                             size="xs"
@@ -2993,7 +3069,13 @@ export default function App(): React.JSX.Element {
                               setWorkerPermission(value as PermissionMode)
                             }
                             options={[
-                              { value: 'ask', label: 'Ask（無人時は自動拒否）' },
+                              {
+                                value: 'ask',
+                                label:
+                                  workerAgent === 'codex'
+                                    ? 'Ask（ワークスペース内は書込可・外は自動拒否）'
+                                    : 'Ask（無人時は自動拒否）'
+                              },
                               { value: 'full', label: 'Full access' }
                             ]}
                           />
@@ -3023,6 +3105,11 @@ export default function App(): React.JSX.Element {
                       title="スケジュール"
                       description="時刻になると、その Bot の専用スレッドでプロンプトが実行されます（チャット本体には入りません）。一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間に過ぎた分は、猶予（既定12時間）以内なら最新の1回だけ実行し、それより古い分はスキップとして記録されます。"
                     >
+                      {schedActionError && (
+                        <div className="px-3 pb-1 text-[13px] text-destructive">
+                          {schedActionError}
+                        </div>
+                      )}
                       {currentSchedules.map((schedule) => (
                         <div key={schedule.id} className="flex flex-col">
                           <SettingsRow
@@ -3034,6 +3121,25 @@ export default function App(): React.JSX.Element {
                               onCheckedChange={() => void handleToggleSchedule(schedule.id)}
                               aria-label="スケジュールの有効・無効"
                             />
+                            {schedule.lastRunStatus === 'running' ? (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                onClick={() => void handleCancelScheduleRun(schedule.id)}
+                              >
+                                実行を取り消し
+                              </Button>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                onClick={() => void handleRunScheduleNow(schedule.id)}
+                              >
+                                今すぐ実行
+                              </Button>
+                            )}
                             <Button
                               size="xs"
                               variant="ghost"
@@ -3061,16 +3167,26 @@ export default function App(): React.JSX.Element {
                               {schedRuns.map((run, index) => (
                                 <div key={index} className="flex flex-col gap-1">
                                   <div className="flex items-center gap-2 text-[13px] text-foreground">
-                                    <span>{formatDateTime(run.firedAt)}</span>
-                                    <span className="text-muted-foreground">
-                                      {run.status === 'done'
-                                        ? '完了'
-                                        : run.status === 'failed'
-                                          ? '失敗'
-                                          : run.status === 'skipped-paused'
-                                            ? '一時停止のためスキップ'
-                                            : 'アプリ停止中に経過'}
-                                    </span>
+                                    {run.status === 'corrupt' ? (
+                                      <span className="text-muted-foreground">
+                                        {run.detail}
+                                      </span>
+                                    ) : (
+                                      <>
+                                        <span>{formatDateTime(run.firedAt)}</span>
+                                        <span className="text-muted-foreground">
+                                          {run.status === 'done'
+                                            ? '完了'
+                                            : run.status === 'failed'
+                                              ? '失敗'
+                                              : run.status === 'cancelled'
+                                                ? '取り消し'
+                                                : run.status === 'skipped-paused'
+                                                  ? '一時停止のためスキップ'
+                                                  : 'アプリ停止中に経過'}
+                                        </span>
+                                      </>
+                                    )}
                                     {run.threadId && (
                                       <Button
                                         size="xs"
@@ -3207,6 +3323,15 @@ export default function App(): React.JSX.Element {
                           />
                           <Button
                             size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handlePrecheckSchedule()}
+                            disabled={!schedName.trim() || !schedPrompt.trim()}
+                          >
+                            検証
+                          </Button>
+                          <Button
+                            size="xs"
                             variant="secondary"
                             onClick={() => void handleAddSchedule()}
                             disabled={!schedName.trim() || !schedPrompt.trim()}
@@ -3214,6 +3339,13 @@ export default function App(): React.JSX.Element {
                             スケジュールを追加
                           </Button>
                         </div>
+                        {schedPrecheck && (
+                          <div className="text-[13px] text-muted-foreground">
+                            {schedPrecheck.ok
+                              ? `検証 OK：次回は ${schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : '（なし）'}`
+                              : `検証エラー：${schedPrecheck.error}`}
+                          </div>
+                        )}
                       </div>
                     </SettingsGroup>
                     <SettingsGroup title="権限">
@@ -3549,6 +3681,12 @@ export default function App(): React.JSX.Element {
                               ワーカー「{item.workerWakeName}」
                             </div>
                           )}
+                          {item.autoContinue && (
+                            <div className="message-auto-continue mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
+                              <Clock className="size-3" />
+                              使用量制限のリセット後に自動再開
+                            </div>
+                          )}
                           <div className="break-words whitespace-pre-wrap">{item.text}</div>
                         </div>
                       </div>
@@ -3627,6 +3765,19 @@ export default function App(): React.JSX.Element {
                               )}
                             </div>
                           )}
+                          <div className="pl-5">
+                            <Input
+                              className="h-7 text-[13px]"
+                              value={approvalFeedback[approval.requestId] ?? ''}
+                              onChange={(e) =>
+                                setApprovalFeedback((prev) => ({
+                                  ...prev,
+                                  [approval.requestId]: e.target.value
+                                }))
+                              }
+                              placeholder="拒否の理由（任意）— Claude では Bot にそのまま伝わります"
+                            />
+                          </div>
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
                             <Button
                               size="xs"
@@ -3652,7 +3803,11 @@ export default function App(): React.JSX.Element {
                               variant="ghost"
                               className="text-muted-foreground"
                               onClick={() =>
-                                void handleApproval(approval.requestId, 'deny')
+                                void handleApproval(
+                                  approval.requestId,
+                                  'deny',
+                                  approvalFeedback[approval.requestId]
+                                )
                               }
                             >
                               拒否

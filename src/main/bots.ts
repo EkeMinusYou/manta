@@ -112,9 +112,11 @@ export interface BotDefinition {
    */
   paused: boolean
   /**
-   * True from creation (when a purpose was given) until the owner's
-   * first message is handled: the bot is in its first-run setup, gets
-   * the first-run preamble rules, and is owed a creation kickoff.
+   * True from creation until the owner's first message is handled:
+   * the bot is in its first-run setup, gets the first-run preamble
+   * rules, and is owed a creation kickoff. Every new bot starts in
+   * its first run (Orca's newBotRecord sets firstRun: true for every
+   * bot, purpose or not).
    */
   firstRun: boolean
   /** How many times the creation kickoff has been sent (0, 1, or 2). */
@@ -133,8 +135,8 @@ export interface CreateBotInput {
   account: string
   /**
    * Optional one-line statement of what this bot is for. When given, it
-   * becomes SOUL.md's first paragraph (Orca's proposal seed does the
-   * same) and the bot starts in first-run mode.
+   * seeds SOUL.md in Orca's proposalSoul shape (the purpose under the
+   * name, then the How I work / Never section skeleton).
    */
   purpose?: string
 }
@@ -219,39 +221,9 @@ export function legacyBotAccountDir(name: string): string {
   return join(botDir(name), 'account')
 }
 
-/** Where the bot's own agent process runs. Bots never run inside projects. */
-export function botWorkspaceDir(name: string): string {
-  return join(botDir(name), 'workspace')
-}
-
-/** The bot's memory folder: topic files and daily notes live here. */
+/** The bot's memory folder: topic files live here. */
 export function botMemoryDir(name: string): string {
   return join(botDir(name), 'memory')
-}
-
-/** Local date as YYYY-MM-DD (the shape memory file names use). */
-export function botMemoryDate(date: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
-/** The bot's running notes file for a day: memory/YYYY-MM-DD.md. */
-export function dailyMemoryPath(name: string, date: Date = new Date()): string {
-  return join(botMemoryDir(name), `${botMemoryDate(date)}.md`)
-}
-
-/**
- * Make sure the memory folder and today's daily notes file exist, and
- * return today's daily file path. An existing daily file is never touched:
- * it is the bot's to append to.
- */
-export function ensureBotMemoryFiles(bot: BotDefinition, date: Date = new Date()): string {
-  mkdirSync(botMemoryDir(bot.name), { recursive: true })
-  const daily = dailyMemoryPath(bot.name, date)
-  if (!existsSync(daily)) {
-    writeFileSync(daily, `# ${botMemoryDate(date)}\n`)
-  }
-  return daily
 }
 
 /**
@@ -268,10 +240,9 @@ export function botAgentsPointer(bot: BotDefinition): string {
     `You are ${bot.name}, a bot that runs in Manta. This folder is your home.`,
     '',
     '- SOUL.md says who you are and how you work. Change it only when your owner asks.',
-    "- MEMORY.md is your memory: one line per fact, newest first, each new line dated. Details go in memory/<topic>.md; the day's running notes go in memory/YYYY-MM-DD.md (today's file is named in your session instructions).",
+    '- MEMORY.md is your memory: one line per fact, newest first, each new line dated. Details go in memory/<topic>.md.',
     '- Manta records MEMORY.md changes after each conversation with their source. A fact line removed during a conversation is put back; ask your owner when a fact should be retired.',
     '- Keep memory current, and never store secrets in it.',
-    '- workspace/ is scratch space for work in progress.',
     '- ./manta is the app\u2019s command line for delegating work to your workers; your session instructions describe it under "Delegating work".',
     '- bot.json, conversation.jsonl and session.json are Manta\u2019s own files; edits to them are replaced or ignored.',
     '',
@@ -513,6 +484,44 @@ export function normalizePurpose(purpose: string | undefined): string | null {
   return oneLine.slice(0, PURPOSE_MAX_LENGTH)
 }
 
+/**
+ * Orca's read-only start (bot-proposal.ts's READ_ONLY_START): the one
+ * fixed line of every purpose-seeded SOUL.md's Never section. A new
+ * bot reads and reports until its owner widens its mandate.
+ */
+const READ_ONLY_START =
+  'Change anything (comments, labels, pull requests, posts anywhere but here) until my owner says I can. I start by reading and reporting only.'
+
+/**
+ * SOUL.md seeded from a purpose, in Orca's proposalSoul shape: the
+ * name, the purpose as one line, a "How I work" section, and a
+ * "Never" section holding the read-only start. Orca's seed fills
+ * Watches / Does / Reports from structured proposal fields; Manta's
+ * creation form takes only the one-line purpose, so those bullets
+ * are left as fill-in lines the bot completes during its first run
+ * (the first-run rules in sessions.ts name the same sections) — the
+ * skeleton and the Never line are Orca's, the fill-ins are the
+ * recorded adaptation.
+ */
+export function purposeSoulSeed(name: string, purpose: string): string {
+  return [
+    `# ${name}`,
+    '',
+    purpose,
+    '',
+    '## How I work',
+    '',
+    '- Watches: (to be filled in during the first run)',
+    '- Does: (to be filled in during the first run)',
+    '- Reports: (to be filled in during the first run)',
+    '',
+    '## Never',
+    '',
+    `- ${READ_ONLY_START}`,
+    ''
+  ].join('\n')
+}
+
 export function createBot(input: CreateBotInput): BotDefinition {
   if (!isValidBotName(input.name)) {
     throw new Error(
@@ -553,10 +562,10 @@ export function createBot(input: CreateBotInput): BotDefinition {
     account: input.account,
     model: null,
     paused: false,
-    // A purpose given at creation is what makes this a first run: the
-    // bot gets the kickoff and the first-run preamble rules. Without a
-    // purpose, creation behaves exactly as before.
-    firstRun: purpose !== null,
+    // Every new bot starts in its first run (Orca's newBotRecord):
+    // it gets the kickoff and the first-run preamble rules, whether
+    // or not a purpose was given.
+    firstRun: true,
     kickoffCount: 0,
     projects: [],
     defaultProject: null,
@@ -565,28 +574,32 @@ export function createBot(input: CreateBotInput): BotDefinition {
   }
 
   mkdirSync(join(dir, 'memory'), { recursive: true })
-  mkdirSync(join(dir, 'workspace'), { recursive: true })
   writeBot(bot)
   // Seed wording follows Orca's bot home seeds: the soul seed tells the
   // owner what to write, the memory seed states the one-fact-per-line
-  // format the loader expects. A purpose, when given, becomes SOUL.md's
-  // first paragraph instead of the starter line (Orca's proposalSoul
-  // puts the purpose there, so listings can show what the bot is for).
+  // format the loader expects. A purpose, when given, seeds SOUL.md in
+  // Orca's proposalSoul shape (see purposeSoulSeed below).
   writeFileSync(
     join(dir, 'SOUL.md'),
     purpose
-      ? `# ${input.name}\n\n${purpose}\n`
+      ? purposeSoulSeed(input.name, purpose)
       : `# ${input.name}\n\nDescribe ${input.name} here: what it is for, how it talks, and what it must never do.\n`
   )
   writeFileSync(
     join(dir, 'MEMORY.md'),
     `# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n`
   )
-  // The home is complete from the start: today's daily notes file exists,
-  // and the generated pointer files are in place (for a Codex bot the
-  // session later replaces AGENTS.md with its full instructions; an
-  // Antigravity bot's session writes its GEMINI.md the same way).
-  ensureBotMemoryFiles(bot)
+  // The home is complete from the start: the generated pointer files
+  // are in place (for a Codex bot the session later replaces
+  // AGENTS.md with its full instructions; an Antigravity bot's
+  // session writes its GEMINI.md the same way). There is no
+  // workspace/ subfolder: the home itself is the bot's workspace
+  // (Orca has no such folder either), and no daily notes file is
+  // pre-created — the model-written memory/YYYY-MM-DD.md convention
+  // was dropped in favour of Orca's shape, where the dated artefact
+  // is host-written (Manta's conversation journal and schedule run
+  // history play that role). Daily files a bot already wrote stay
+  // where they are; they are the bot's own notes.
   writeBotHomePointers(bot)
   if (bot.agent === 'codex' || bot.agent === 'antigravity') {
     writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))

@@ -1,36 +1,79 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
+import type { AccountIdentity, LoginStatus } from '../main/auth'
 import type {
-  BotMemoryFactView,
-  BotMemoryHistoryView
-} from '../main/bot-memory'
-import type { BotSummary, CreateBotInput, WorkerDefinitionInput } from '../main/bots'
-import type { JournalMessage } from '../main/journal'
-import type { LoginEvent, LoginTarget } from '../main/login'
-import type { ScheduleInput, ScheduleRunRecord, ScheduleSummary } from '../main/schedules'
-import type {
-  ApprovalDecision,
-  PermissionRule,
-  QuestionAnswers,
-  SessionEvent
-} from '../main/sessions'
-import type { DispatchSummary } from '../main/workers'
-
-export type {
-  ApprovalDecision,
+  BotMemoryAuthor,
   BotMemoryFactView,
   BotMemoryHistoryView,
-  DispatchSummary,
-  JournalMessage,
-  LoginEvent,
-  LoginTarget,
+  BotMemoryLine
+} from '../main/bot-memory'
+import type {
+  AgentKind,
+  BotSummary,
+  CreateBotInput,
+  PermissionMode,
+  ProjectKind,
+  ProjectRef,
+  WorkerDefinition,
+  WorkerDefinitionInput,
+  WorkerPlacement
+} from '../main/bots'
+import type { FailureInfo, FailureKind } from '../main/failures'
+import type { JournalMessage } from '../main/journal'
+import type { LoginEvent, LoginTarget } from '../main/login'
+import type {
+  ScheduleInput,
+  SchedulePrecheckResult,
+  ScheduleRunRecord,
+  ScheduleRunStatus,
+  ScheduleSummary,
+  ScheduleTrigger
+} from '../main/schedules'
+import type {
+  ApprovalDecision,
   PermissionRule,
   QuestionAnswers,
+  QuestionPrompt,
+  SessionEvent
+} from '../main/sessions'
+import type { DispatchStatus, DispatchSummary } from '../main/workers'
+
+export type {
+  AccountIdentity,
+  AccountSummary,
+  AgentKind,
+  ApprovalDecision,
+  BotMemoryAuthor,
+  BotMemoryFactView,
+  BotMemoryHistoryView,
+  BotMemoryLine,
+  BotSummary,
+  CreateAccountInput,
+  CreateBotInput,
+  DispatchStatus,
+  DispatchSummary,
+  FailureInfo,
+  FailureKind,
+  JournalMessage,
+  LoginEvent,
+  LoginStatus,
+  LoginTarget,
+  PermissionMode,
+  PermissionRule,
+  ProjectKind,
+  ProjectRef,
+  QuestionAnswers,
+  QuestionPrompt,
   ScheduleInput,
+  SchedulePrecheckResult,
   ScheduleRunRecord,
+  ScheduleRunStatus,
   ScheduleSummary,
+  ScheduleTrigger,
   SessionEvent,
-  WorkerDefinitionInput
+  WorkerDefinition,
+  WorkerDefinitionInput,
+  WorkerPlacement
 }
 
 export interface BotMemorySurface {
@@ -85,7 +128,8 @@ export interface MantaApi {
   respondApproval: (
     botName: string,
     requestId: string,
-    decision: ApprovalDecision
+    decision: ApprovalDecision,
+    feedback?: string
   ) => Promise<void>
   respondQuestion: (
     botName: string,
@@ -118,6 +162,9 @@ export interface MantaApi {
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
   listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
+  runScheduleNow: (botName: string, scheduleId: string) => Promise<ScheduleSummary[]>
+  precheckSchedule: (botName: string, input: ScheduleInput) => Promise<SchedulePrecheckResult>
+  cancelScheduleRun: (botName: string, scheduleId: string) => Promise<boolean>
   getThreadHistory: (botName: string, threadId: string) => Promise<JournalMessage[]>
   onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
@@ -164,8 +211,14 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:removeQueued', botName, index) as Promise<void>,
   releaseQueue: (botName) =>
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
-  respondApproval: (botName, requestId, decision) =>
-    ipcRenderer.invoke('session:approval', botName, requestId, decision) as Promise<void>,
+  respondApproval: (botName, requestId, decision, feedback) =>
+    ipcRenderer.invoke(
+      'session:approval',
+      botName,
+      requestId,
+      decision,
+      feedback
+    ) as Promise<void>,
   respondQuestion: (botName, requestId, answers) =>
     ipcRenderer.invoke('session:question', botName, requestId, answers) as Promise<void>,
   dismissQuestion: (botName, requestId) =>
@@ -204,6 +257,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('schedules:set', botName, schedules) as Promise<ScheduleSummary[]>,
   listScheduleRuns: (botName) =>
     ipcRenderer.invoke('schedules:runs', botName) as Promise<ScheduleRunRecord[]>,
+  runScheduleNow: (botName, scheduleId) =>
+    ipcRenderer.invoke('schedules:runNow', botName, scheduleId) as Promise<ScheduleSummary[]>,
+  precheckSchedule: (botName, input) =>
+    ipcRenderer.invoke(
+      'schedules:precheck',
+      botName,
+      input
+    ) as Promise<SchedulePrecheckResult>,
+  cancelScheduleRun: (botName, scheduleId) =>
+    ipcRenderer.invoke('schedules:cancelRun', botName, scheduleId) as Promise<boolean>,
   getThreadHistory: (botName, threadId) =>
     ipcRenderer.invoke('bots:threadHistory', botName, threadId) as Promise<JournalMessage[]>,
   onScheduleEvent: (callback) => {

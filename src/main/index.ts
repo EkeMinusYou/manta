@@ -40,8 +40,10 @@ import {
   Scheduler,
   listSchedules,
   loadScheduleRuns,
+  precheckSchedule,
   setBotSchedules,
   type ScheduleInput,
+  type SchedulePrecheckResult,
   type ScheduleRunRecord,
   type ScheduleSummary
 } from './schedules'
@@ -202,6 +204,17 @@ void app.whenReady().then(() => {
   // launch-time choice.
   ipcMain.handle('bots:delete', (_event, botName: string): { archivedTo: string } => {
     const bot = findBot(botName)
+    // Delete guard: a bot whose workers are mid-run is not archived
+    // from under them — their records and worktrees live in the bot's
+    // folder, and a run settling into the archived folder would
+    // resurrect it as a phantom. (Orca deletes a bot's automations
+    // before the bot for the same reason: nothing may still be
+    // running when the teardown starts.)
+    if (workers.hasLiveRuns(botName)) {
+      throw new Error(
+        'ワーカーが実行中のため削除できません。タスクが終わってから削除してください。'
+      )
+    }
     sessions.disposeBot(botName)
     const archivedTo = deleteBot(botName)
     removeBotMemoryHistory(bot.id)
@@ -283,6 +296,16 @@ void app.whenReady().then(() => {
     }
   )
   ipcMain.handle('accounts:delete', async (_event, target: LoginTarget) => {
+    // Delete guard: an account with a login flow in flight is not
+    // deleted mid-flow — the flow writes credentials into the very
+    // folder deletion removes. (deleteAccount itself refuses while
+    // any bot — or any bot's worker definition — references the
+    // account.)
+    if (logins.isRunning(target)) {
+      throw new Error(
+        'ログイン処理中のため削除できません。ログインが終わってから削除してください。'
+      )
+    }
     await deleteAccount(target.provider, target.name)
   })
   ipcMain.handle('accounts:login', (_event, target: LoginTarget) => {
@@ -308,11 +331,18 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'session:approval',
-    (_event, botName: string, requestId: string, decision: ApprovalDecision) => {
+    (
+      _event,
+      botName: string,
+      requestId: string,
+      decision: ApprovalDecision,
+      feedback?: string
+    ) => {
       sessions.respondApproval(
         findBot(botName),
         requestId,
-        decision === 'allow' || decision === 'allow_always' ? decision : 'deny'
+        decision === 'allow' || decision === 'allow_always' ? decision : 'deny',
+        typeof feedback === 'string' && feedback ? feedback : undefined
       )
     }
   )
@@ -428,6 +458,36 @@ void app.whenReady().then(() => {
     findBot(botName)
     return loadScheduleRuns(botName)
   })
+  // Run a schedule immediately (Orca's `automations run`): fires in
+  // its own thread now, cadence untouched. Throws for a paused bot or
+  // a run already in flight; the settings surface shows the error.
+  ipcMain.handle(
+    'schedules:runNow',
+    (_event, botName: string, scheduleId: string): ScheduleSummary[] => {
+      findBot(botName)
+      if (!scheduler) throw new Error('Scheduler is not running')
+      return scheduler.runNow(botName, scheduleId)
+    }
+  )
+  // Validate a schedule definition before saving (the form's 検証）:
+  // the save-time validation plus the first firing it would produce.
+  ipcMain.handle(
+    'schedules:precheck',
+    (_event, botName: string, input: ScheduleInput): SchedulePrecheckResult => {
+      findBot(botName)
+      return precheckSchedule(input)
+    }
+  )
+  // Cancel a schedule's run that is still in flight (Orca's
+  // `automations cancel-run`); answers whether a run was cancelled.
+  ipcMain.handle(
+    'schedules:cancelRun',
+    (_event, botName: string, scheduleId: string): boolean => {
+      findBot(botName)
+      if (!scheduler) throw new Error('Scheduler is not running')
+      return scheduler.cancelRun(botName, scheduleId)
+    }
+  )
   // One scheduled run's conversation thread, read from its own journal
   // stream under the bot's threads/ folder (journal.ts scopes).
   ipcMain.handle(
@@ -440,6 +500,11 @@ void app.whenReady().then(() => {
   )
 
   scheduler?.start()
+
+  // Restart survival for the chat side: rebuild every bot's run state
+  // from its queue log and re-arm any usage-limit auto-continue that
+  // was pending when the app closed (sessions.restoreContinues).
+  sessions.restoreContinues(listBots())
 
   // The bot-facing CLI: point the generated `./manta` launchers at
   // this build's CLI script (the packaged resources copy, or the dev

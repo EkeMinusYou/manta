@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   writeFileSync
 } from 'node:fs'
 import { join } from 'node:path'
@@ -318,15 +319,77 @@ function isDispatchRecord(value: unknown): value is DispatchRecord {
   )
 }
 
-function readRecord(botName: string, id: string): DispatchRecord | null {
-  const path = dispatchPath(botName, id)
-  if (!existsSync(path)) return null
+/**
+ * Record-file integrity (the journal's contract, applied to the
+ * single-file records here): a record file that exists but does not
+ * parse — or parses into something that is not a record — is
+ * CORRUPT, which is a different fact from MISSING, and the two must
+ * not be silently equated. Reads that only need the record keep the
+ * null-for-both convenience (readRecord / readInstance), but the
+ * state probes distinguish, and the listings surface a corrupt file
+ * as a failed marker entry instead of dropping it from history. A
+ * corrupt file is never rewritten by a read path: repair is the
+ * owner's, with the marker as the signpost. (Writes go through
+ * writeJsonFileAtomic, so corruption means an interrupted replace
+ * or a hand edit — rare, but silent loss was the bug.)
+ */
+type RecordFileState<T> = { state: 'ok'; value: T } | { state: 'missing' } | { state: 'corrupt' }
+
+function readRecordFile<T>(
+  path: string,
+  isValue: (value: unknown) => value is T
+): RecordFileState<T> {
+  if (!existsSync(path)) return { state: 'missing' }
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    return isDispatchRecord(parsed) ? parsed : null
+    return isValue(parsed) ? { state: 'ok', value: parsed } : { state: 'corrupt' }
   } catch {
-    return null
+    return { state: 'corrupt' }
   }
+}
+
+/** The state of one dispatch record file (missing / corrupt / ok). */
+export function dispatchRecordState(
+  botName: string,
+  id: string
+): RecordFileState<DispatchRecord> {
+  return readRecordFile(dispatchPath(botName, id), isDispatchRecord)
+}
+
+function readRecord(botName: string, id: string): DispatchRecord | null {
+  const result = dispatchRecordState(botName, id)
+  return result.state === 'ok' ? result.value : null
+}
+
+/** The marker summary a corrupt dispatch record file surfaces as in listings. */
+function corruptDispatchSummary(botName: string, id: string): DispatchSummary {
+  const owner = getBot(botName)
+  let at = new Date().toISOString()
+  try {
+    at = statSync(dispatchPath(botName, id)).mtime.toISOString()
+  } catch {
+    // The file vanished between the scan and the stat; the marker
+    // still names the loss, with now as its time.
+  }
+  return toSummary({
+    id,
+    botId: owner?.id ?? '',
+    botName,
+    workerName: '',
+    agent: owner?.agent ?? 'claude-code',
+    account: '',
+    projectPath: '',
+    projectName: '',
+    placement: 'current',
+    effectivePlacement: 'current',
+    workdir: '',
+    task: '（読み取れないタスク記録）',
+    status: 'failed',
+    createdAt: at,
+    finishedAt: at,
+    errorMessage: 'タスク記録のファイルが読み取れませんでした（破損しています）。',
+    failure: { kind: 'unknown' }
+  })
 }
 
 function isWorkerInstance(value: unknown): value is WorkerInstance {
@@ -344,14 +407,46 @@ function isWorkerInstance(value: unknown): value is WorkerInstance {
   )
 }
 
+/** The state of one worker instance file (missing / corrupt / ok). */
+export function workerInstanceState(
+  botName: string,
+  id: string
+): RecordFileState<WorkerInstance> {
+  return readRecordFile(workerPath(botName, id), isWorkerInstance)
+}
+
 function readInstance(botName: string, id: string): WorkerInstance | null {
-  const path = workerPath(botName, id)
-  if (!existsSync(path)) return null
+  const result = workerInstanceState(botName, id)
+  return result.state === 'ok' ? result.value : null
+}
+
+/** The marker summary a corrupt worker instance file surfaces as in listings. */
+function corruptWorkerSummary(botName: string, id: string): WorkerSummary {
+  const owner = getBot(botName)
+  let at = new Date().toISOString()
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    return isWorkerInstance(parsed) ? parsed : null
+    at = statSync(workerPath(botName, id)).mtime.toISOString()
   } catch {
-    return null
+    // As with the dispatch marker: the loss is named either way.
+  }
+  return {
+    id,
+    botId: owner?.id ?? '',
+    botName,
+    workerName: '（読み取れないワーカー記録）',
+    agent: owner?.agent ?? 'claude-code',
+    account: '',
+    projectPath: '',
+    projectName: '',
+    placement: 'current',
+    effectivePlacement: 'current',
+    workdir: '',
+    origin: 'ui',
+    oneShot: false,
+    status: 'closed',
+    taskCount: 0,
+    createdAt: at,
+    updatedAt: at
   }
 }
 
@@ -1746,7 +1841,30 @@ export class WorkerManager {
       }
       summaries.push(this.toWorkerSummary(worker))
     }
+    // Corrupt instance files surface as closed markers, like corrupt
+    // dispatch records do in listDispatches — never silently dropped.
+    const dir = workersDir(botName)
+    if (existsSync(dir)) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+        const id = entry.name.slice(0, -'.json'.length)
+        if (workerInstanceState(botName, id).state === 'corrupt') {
+          summaries.push(corruptWorkerSummary(botName, id))
+        }
+      }
+    }
     return summaries
+  }
+
+  /**
+   * Whether any worker task is live for a bot right now. The bot
+   * delete guard (index.ts) refuses to archive a bot whose workers
+   * are mid-run: their records and worktrees live in the bot's
+   * folder, and a run settling into an archived folder would
+   * resurrect it as a phantom.
+   */
+  hasLiveRuns(botName: string): boolean {
+    return this.liveCountForBot(botName) > 0
   }
 
   /** Read one worker back with its whole task history (worker-read). */
@@ -1807,10 +1925,18 @@ export class WorkerManager {
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
+    const markers: DispatchSummary[] = []
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-      const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
-      if (!record) continue
+      const id = entry.name.slice(0, -'.json'.length)
+      const state = dispatchRecordState(botName, id)
+      if (state.state === 'corrupt') {
+        // Surfaced, not dropped — and never rewritten by this read.
+        markers.push(corruptDispatchSummary(botName, id))
+        continue
+      }
+      if (state.state !== 'ok') continue
+      const record = state.value
       const owner = getBot(botName)
       const matches = record.botId
         ? owner !== null && record.botId === owner.id
@@ -1836,7 +1962,9 @@ export class WorkerManager {
         this.emit(record)
       }
     }
-    return records.map(toSummary)
+    const summaries = [...records.map(toSummary), ...markers]
+    summaries.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return summaries
   }
 
   /**

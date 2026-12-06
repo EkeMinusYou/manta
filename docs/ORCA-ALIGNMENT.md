@@ -31,10 +31,13 @@ as a bug.
   open real-machine check; if it does, this separation does not hold.
 - **agy login status is token-file presence only** (provisional, same
   open check as above). (DESIGN §2, BENCHMARK §3.)
-- **PTY is a python3 stdlib bridge, not node-pty.** No Electron
-  native-rebuild pipeline yet; revisit when the packaging foundation
-  firms up. (DESIGN §2, BENCHMARK §3/§6.) Note: this justifies the
-  *mechanism*, not the need for a PTY login — see the rebuild list.
+- **PTY login apparatus — retired** (UI port build 2, 2026-12-06):
+  the python3 stdlib PTY bridge justified here justified a mechanism
+  that no longer exists. `agy acp --login` runs over pipes (measured
+  on the real CLI), so the PTY bridge, xterm dependencies, and this
+  deviation are all gone; agy login is a pipe-based child process
+  like the other providers'. Kept in the list as the record of the
+  decision's history.
 - **Persistent always-allow is a per-bot `permissions.json`.** Orca has
   no persistent store (session scope only); BENCHMARK §2 requires
   grants to survive restarts, and writing them into Claude's settings
@@ -49,7 +52,10 @@ as a bug.
   the part that matters — asks through the app-server channel.
   (BENCHMARK §2, app-server implementation memo.)
 - **No automatic account switch on usage limit** (it presumes a global
-  active pointer). Detection + guidance only. (BENCHMARK §2 G8.)
+  active pointer). Same-account auto-continue after the reset **is**
+  implemented (stage 4; BENCHMARK §2 stage-4 memo) — Orca's
+  usageLimitContinue translated to the queued-intent model; only the
+  cross-account switch is not held. (BENCHMARK §2 G8.)
 - **Conversation journal is a per-bot `conversation.jsonl`**, not
   SQLite; the folder-is-the-record shape applies to bot definitions too.
   (journal.ts header, BENCHMARK §1/§2.)
@@ -183,19 +189,38 @@ Settle those before rebuilding.
    interleaved writes in order, pending cap). Remaining: a
    real-machine round trip against real agy / Codex app-server —
    status stays 部分 until then.
-7. **Journal integrity**: stop silently skipping invalid lines
+7. ~~**Journal integrity**: stop silently skipping invalid lines
    (distinguish a torn final line from mid-file corruption), and record
    tool inputs/outputs and approval decisions, not just summaries.
-   (S–M)
-   **Integrity half done 2026-12-06** (stage 1A; BENCHMARK §2,
-   stage-1A memo): a torn final line is dropped quietly; any other
-   unreadable or foreign-shaped line is surfaced in place as a system
-   marker and appends refuse (`JournalIntegrityError`), so history is
-   never silently dropped or compounded. Appends also repair a torn
-   tail instead of gluing onto it. Driver 19/19. **Still open**: the
-   recording half — tool inputs/outputs and approval decisions in the
-   journal. Follow-ups with the same skip pattern outside this item's
-   scope: `schedules.ts` run history and `bots.ts` `readRecord`.
+   (S–M)~~
+   **Done 2026-12-06** (integrity half in stage 1A, recording half in
+   stage 4; BENCHMARK §2 stage-1A + stage-4 memos). Integrity: a torn
+   final line is dropped quietly; any other unreadable or
+   foreign-shaped line is surfaced in place as a system marker and
+   appends refuse (`JournalIntegrityError`), so history is never
+   silently dropped or compounded; appends repair a torn tail first.
+   Recording: tool lines now carry the call id plus the bounded
+   input/output detail the live rows show, and approval/question
+   decisions are journaled as system record lines with structured
+   fields (`approvalTool`/`approvalDecision`/`questionOutcome`) —
+   additive fields on existing roles, so old readers' integrity
+   checks are untouched. The same silent-skip follow-ups named here
+   are also closed: `schedules.ts` run history has the same contract
+   (torn tail tolerated, corruption surfaced as one marker record,
+   appends refuse with `ScheduleRunsIntegrityError`), and the
+   workers' record reads (`readRecord`/`readInstance` in workers.ts)
+   gained ok/missing/corrupt probes — corrupt dispatch and worker
+   files list as failed markers instead of vanishing, and reads never
+   rewrite them. (The ledger's "`bots.ts` readRecord" is the same
+   pattern in workers.ts — bots.ts has no record reader of its own.)
+   Drivers: stage1a journal 19/19, stage4 50/50 (recording round-trip
+   + both follow-ups). Journal pagination: **decision recorded** —
+   Manta does not cap the journal read (Orca caps at 1000 by
+   recency); journals are per-bot append-only files the owner can
+   inspect whole, and the read cost is linear in a file the owner's
+   own usage produced. Revisit if a real journal passes ~10k lines.
+   Remaining: the real-machine round trip only — status stays 部分
+   until then.
 8. **MEMORY.md host protections**: change history outside the home,
    source tagging, put-back of lines removed outside a forget action.
    (M; tidy-up later, L)
@@ -317,9 +342,22 @@ Settle those before rebuilding.
     fragile path) to per-run callbacks. Drivers 30/30 + 17/17;
     regressions green (stage1a 19/14/16, stage1b 19/7/32,
     stage2sdk 54, stage2workers 67, ui-check capture).
-    **Remaining**: run-now / precheck / cancel-run (part C item
-    3.10) are still unimplemented, and the real-machine round trip
-    (a resident Mac run across a restart) is unproven — the status
+    **Run-now / precheck / cancel-run done 2026-12-06** (stage 4;
+    BENCHMARK §5 stage-4 memo). Run-now fires a schedule immediately
+    without consuming its cadence (Orca's `automations run` shape);
+    cancel-run stops the run's thread session and settles its record
+    as 'cancelled' (the settle callback generalized from a boolean
+    to a done/failed/cancelled outcome); both are settings-row
+    actions behind new IPC (`schedules:runNow` / `schedules:cancelRun`).
+    Precheck validates a definition before saving and reports its
+    first firing (`schedules:precheck`). **Recorded name collision**:
+    Orca's `--precheck` is a shell-command gate (exit 0 = proceed),
+    not definition validation — Manta's precheck is the validation
+    the ledger asked for, and Orca's shell gate stays unported as a
+    separate feature (see the closing list). Driver-stage4 covers
+    the round trips; stage2sched/threads expectations moved with the
+    outcome signature. Remaining: the real-machine round trip (a
+    resident Mac run across a restart) is unproven — the status
     stays 部分 until then.
 12. **UI foundation**: design tokens (port the needed subset of Orca's
     `main.css`; Tailwind v4 + the shadcn primitives actually used),
@@ -342,8 +380,13 @@ Settle those before rebuilding.
     settings surface also landed with item 8's groups (facts +
     history). **Still open**: the `App.tsx` split, a SOUL viewer,
     the full-width transcript row model, focus-visible states,
-    prompt submit-holds, and a BENCHMARK UI section.
-13. **Small bundle**: suppress the tool-wide always-allow fallback
+    prompt submit-holds, and a BENCHMARK UI section. (Stage 4 added
+    only the small surfaces its items needed — the approval feedback
+    field, the schedule run-now/cancel/precheck controls, the
+    auto-continue bubble tag — inside the existing anatomy; the
+    structural remainder is unchanged and carried into the closing
+    list below.)
+13. ~~**Small bundle**: suppress the tool-wide always-allow fallback
     when the provider offered no suggestions; ExitPlanMode denial
     copy + deny feedback text; re-anchor failure regexes to Orca's
     forms and stop classifying raw stderr tails as auth failures;
@@ -356,7 +399,74 @@ Settle those before rebuilding.
     the parsed credential~~ (done 2026-12-06, stage-3 remainder — the
     token file is a JSON credential and Orca's codec reads it; see
     BENCHMARK §3); single source for the preload/renderer
-    bridge types. (mostly S)
+    bridge types. (mostly S)~~
+    **Done 2026-12-06** (stage 4; BENCHMARK §1/§2/§4/§5 stage-4
+    memos). Item by item: the tool-wide always-allow fallback is no
+    longer invented when a provider offered no suggestions (Claude,
+    Codex MCP elicitation, agy aligned); deny copy is Orca's verbatim
+    strings (`claudeDenyMessage`, incl. the ExitPlanMode keep-planning
+    form) and the approval card carries an optional feedback field —
+    delivered to the model only on Claude's PermissionResult channel,
+    journaled everywhere (recorded constraint for Codex/agy wire
+    shapes); failure regexes are re-anchored to whole lines per
+    Orca's limit-line parser, the invented prose pattern is deleted,
+    and `classifyCrash` no longer promotes a tail-only auth word to
+    not_authenticated; same-account auto-continue is implemented on
+    the persistent queue (intent rows survive restart; the owner's
+    own send cancels; paused bots let it lapse — see the deviation
+    entry above); the purpose seed carries Orca's proposalSoul
+    skeleton (How I work fill-ins are the recorded adaptation for
+    Manta's one-line purpose input); the invented model-written
+    daily-memory convention is **dropped in favour of Orca's shape**
+    (host-written accumulation = conversation.jsonl +
+    schedule-runs.jsonl; existing daily files are the owner's data
+    and stay); `workspace/` is no longer created or advertised
+    (existing folders stay); `firstRun` is set for every new bot;
+    worker ask labels now state the per-provider unattended reality,
+    with approval routing into the chat panel carried into the
+    closing list as an M item; delete guards refuse deleting a bot
+    with live worker runs and an account with a login in flight, and
+    `referencingBots` now also counts worker-definition accounts;
+    the preload/renderer bridge types are single-sourced (renderer
+    `types.ts` is type-only re-exports of preload/main; the web
+    tsconfig's `composite` flag was dropped for it — builds never
+    used project references). Driver-stage4 50/50; ui-check shots
+    cover the new surfaces. Statuses stay 部分 until the
+    real-machine round trips.
+
+## After stage 4 — what remains open, and why
+
+The rebuild list above is now closed except for the pieces listed
+here. Everything implemented remains 部分 until its real-machine
+round trip on the owner's Mac (AGENTS.md rule) — that is the single
+largest open item, and it is the owner's smoke path, not code:
+
+- **Real-machine round trips** for every stage 1–4 item: the `test`
+  bot's in-place UUID migration, a rename against real data, a real
+  Claude login proving the Keychain branch, two real agy logins
+  proving/disproving agy Keychain precedence (the physical-separation
+  question), real agy identity display, a real in-app Codex ask-mode
+  approval round trip, a resident schedule firing across a restart,
+  MEMORY put-back with a real CLI, a real usage-limit stop →
+  auto-continue on the real account.
+- **MEMORY tidy-up (L)** — Orca's nightly bot-driven rewrite job has
+  no home in Manta yet (no scheduler-of-bots surface for it).
+- **App.tsx split (L)** — the renderer is still one file; Orca's
+  seams are known but the split is a dedicated refactor.
+- **SOUL viewer** — settings show MEMORY facts/history but not a
+  SOUL.md view/edit surface.
+- **U14: runtime validation at the IPC boundary** — preload/main
+  trust renderer inputs by type only; no runtime schema checks.
+- **Orca's shell `--precheck`** — a different feature from Manta's
+  definition-validation precheck (see item 11); unported.
+- **Worker approval routing (M)** — worker ask-mode still resolves
+  unattended (now honestly labelled); routing a worker's approval
+  into the bot's chat approval panel is unimplemented.
+- **Focus-visible verification** — the ported primitives carry
+  Orca's styles, but no capture pass has verified focus states.
+- **Developer ID signing / notarization** — an owner procedure
+  (certificate), not code; v1 stays ad-hoc signed, matching Orca's
+  non-release posture (recorded deviation).
 
 ## Known BENCHMARK misattributions (found by this inventory)
 
@@ -364,6 +474,10 @@ Settle those before rebuilding.
   as Orca-derived; Orca's dated memory file is the host-written
   `memory/journal/YYYY-MM.md` item journal, which the model never
   writes.
+  **Resolved 2026-12-06** (stage 4): the convention is dropped, not
+  re-attributed — Manta no longer creates or advertises a
+  model-written daily file; host-side accumulation is
+  conversation.jsonl + schedule-runs.jsonl. See item 13.
 - "No catch-up" for missed schedule runs is justified by Orca Cloud's
   offline queueing, but Orca's grace catch-up
   (`run_once_within_grace`) is local host behaviour. The same

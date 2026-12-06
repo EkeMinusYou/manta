@@ -176,7 +176,7 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
  * Names of the bots that reference this account. Read straight from the
  * bot folders so this module needs no runtime import from bots.ts.
  */
-function referencingBots(provider: AgentKind, name: string): string[] {
+export function referencingBots(provider: AgentKind, name: string): string[] {
   const dir = join(mantaHome(), 'bots')
   if (!existsSync(dir)) return []
   const names: string[] = []
@@ -185,8 +185,25 @@ function referencingBots(provider: AgentKind, name: string): string[] {
     try {
       const parsed = JSON.parse(
         readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
-      ) as { agent?: unknown; account?: unknown }
-      if (parsed.agent === provider && parsed.account === name) names.push(entry.name)
+      ) as { agent?: unknown; account?: unknown; workers?: unknown }
+      if (parsed.agent === provider && parsed.account === name) {
+        names.push(entry.name)
+        continue
+      }
+      // Worker definitions reference accounts too (a worker runs on
+      // its own definition's account, which may differ from the bot's):
+      // an account a bot's worker uses is as referenced as the bot's
+      // own, and deleting it would strand the worker the same way.
+      if (Array.isArray(parsed.workers)) {
+        const usedByWorker = parsed.workers.some(
+          (worker) =>
+            typeof worker === 'object' &&
+            worker !== null &&
+            (worker as { agent?: unknown }).agent === provider &&
+            (worker as { account?: unknown }).account === name
+        )
+        if (usedByWorker) names.push(entry.name)
+      }
     } catch {
       // An unreadable bot.json cannot be shown to reference the account.
     }

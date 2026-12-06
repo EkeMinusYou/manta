@@ -102,6 +102,42 @@ export interface JournalMessage {
   toolName?: string
   failed?: boolean
   /**
+   * Tool entries only: the call's correlation id and its recorded
+   * input / output — the same capped heads the live tool row showed
+   * (input JSON capped at the approval detail's 2000 chars, output at
+   * the tool detail cap of 4000), so a reopened conversation shows
+   * what the tool was asked and what it returned, the way Orca's
+   * conversation records carry a tool call's input and bounded
+   * output payload. Optional and additive — older readers simply
+   * ignore them.
+   */
+  toolCallId?: string
+  toolInput?: string
+  toolOutput?: string
+  /**
+   * System entries that record an approval decision (written when the
+   * owner answers a tool-approval prompt): the tool that was asked
+   * about and the decision taken ('allow' | 'deny' | 'allow_always' |
+   * 'dismissed'). The line's `text` is the human-readable record; the
+   * fields let a reader filter or restyle it. A record exists so a
+   * reopened conversation shows what was approved — the live prompt
+   * itself is transient. Optional and additive.
+   */
+  approvalTool?: string
+  approvalDecision?: string
+  /**
+   * System entries that record an AskUserQuestion outcome: 'answered'
+   * or 'dismissed'. The line's `text` carries the questions asked.
+   * Optional and additive.
+   */
+  questionOutcome?: string
+  /**
+   * User entries only: this message is the host's auto-continue after
+   * a usage limit reset (sessions.ts), not something the owner typed.
+   * Optional and additive.
+   */
+  autoContinue?: boolean
+  /**
    * Assistant entries only: the turn was stopped by the owner, so this
    * text is the partial reply as it stood when the stop landed. Optional
    * and additive — older readers simply ignore it.
@@ -180,7 +216,7 @@ export function appendJournal(
  * row). Without this, the next append would glue onto the fragment and
  * corrupt two lines at once. Complete rows are never touched.
  */
-function repairJsonlTail(path: string): void {
+export function repairJsonlTail(path: string): void {
   if (!existsSync(path)) return
   let raw: string
   try {
@@ -236,6 +272,25 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   }
   if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
   if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
+  if (typeof parsed.toolCallId === 'string' && parsed.toolCallId) {
+    message.toolCallId = parsed.toolCallId
+  }
+  if (typeof parsed.toolInput === 'string' && parsed.toolInput) {
+    message.toolInput = parsed.toolInput
+  }
+  if (typeof parsed.toolOutput === 'string' && parsed.toolOutput) {
+    message.toolOutput = parsed.toolOutput
+  }
+  if (typeof parsed.approvalTool === 'string' && parsed.approvalTool) {
+    message.approvalTool = parsed.approvalTool
+  }
+  if (typeof parsed.approvalDecision === 'string' && parsed.approvalDecision) {
+    message.approvalDecision = parsed.approvalDecision
+  }
+  if (typeof parsed.questionOutcome === 'string' && parsed.questionOutcome) {
+    message.questionOutcome = parsed.questionOutcome
+  }
+  if (typeof parsed.autoContinue === 'boolean') message.autoContinue = parsed.autoContinue
   if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
   if (
     typeof parsed.failureKind === 'string' &&
@@ -409,6 +464,13 @@ export function loadProviderSession(
  * - `cleared`     — the queue was dropped wholesale (session disposal:
  *                   queued messages must not leak into a replacement
  *                   session, e.g. after an account switch)
+ * - `continue-scheduled` / `continue-fired` / `continue-cancelled` —
+ *                   a usage-limit auto-continue intent (sessions.ts):
+ *                   the stopped work is to resume at `fireAt` on the
+ *                   same account. The intent lives in this log so it
+ *                   survives a restart like the queue does; scheduling
+ *                   a new intent supersedes an unfired older one, and
+ *                   `cleared` drops it with the queue.
  *
  * Every mutation appends its row BEFORE the in-memory change, so the
  * log is never behind the state it describes. Loading folds the rows:
@@ -425,6 +487,17 @@ export interface PersistedQueuedMessage {
   schedule?: { id: string; name: string }
   /** The worker whose completion woke the bot with this message, when it is one. */
   worker?: { id: string; name: string }
+  /** This message is a usage-limit auto-continue, when it is one. */
+  autoContinue?: boolean
+}
+
+/** A pending usage-limit auto-continue intent (see the header). */
+export interface PendingContinue {
+  id: string
+  /** The stopped work's continuation message, delivered at fire time. */
+  text: string
+  /** ISO timestamp of the usage limit's reset — when to fire. */
+  fireAt: string
 }
 
 export type SendQueueEvent =
@@ -434,6 +507,9 @@ export type SendQueueEvent =
   | { kind: 'held' }
   | { kind: 'released' }
   | { kind: 'cleared' }
+  | { kind: 'continue-scheduled'; intent: PendingContinue }
+  | { kind: 'continue-fired'; id: string }
+  | { kind: 'continue-cancelled'; id: string }
 
 export function queuePath(botName: string): string {
   return join(botDir(botName), 'queue.jsonl')
@@ -452,8 +528,18 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
       row['workerId'] = event.message.worker.id
       row['workerName'] = event.message.worker.name
     }
-  } else if (event.kind === 'handed-over' || event.kind === 'removed') {
+    if (event.message.autoContinue) row['autoContinue'] = true
+  } else if (
+    event.kind === 'handed-over' ||
+    event.kind === 'removed' ||
+    event.kind === 'continue-fired' ||
+    event.kind === 'continue-cancelled'
+  ) {
     row['id'] = event.id
+  } else if (event.kind === 'continue-scheduled') {
+    row['id'] = event.intent.id
+    row['text'] = event.intent.text
+    row['fireAt'] = event.intent.fireAt
   }
   repairJsonlTail(queuePath(botName))
   appendFileSync(queuePath(botName), JSON.stringify(row) + '\n')
@@ -503,6 +589,7 @@ export function loadSendQueue(botName: string): {
         ) {
           message.worker = { id: parsed['workerId'], name: parsed['workerName'] }
         }
+        if (parsed['autoContinue'] === true) message.autoContinue = true
         result.items.push(message)
         break
       }
@@ -529,6 +616,56 @@ export function loadSendQueue(botName: string): {
 
 function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Fold the queue log's auto-continue rows: the latest scheduled intent
+ * that was neither fired, cancelled, nor dropped by a `cleared` row —
+ * or null when no continuation is pending. Scheduling a new intent
+ * supersedes an unfired older one (each limit stop names a newer
+ * reset than the stop before it).
+ */
+export function loadPendingContinue(botName: string): PendingContinue | null {
+  const path = queuePath(botName)
+  if (!existsSync(path)) return null
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    return null
+  }
+  let pending: PendingContinue | null = null
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecordLike(parsed)) continue
+    const id = typeof parsed['id'] === 'string' ? parsed['id'] : ''
+    switch (parsed['kind']) {
+      case 'continue-scheduled': {
+        const text = parsed['text']
+        const fireAt = parsed['fireAt']
+        if (id && typeof text === 'string' && typeof fireAt === 'string') {
+          pending = { id, text, fireAt }
+        }
+        break
+      }
+      case 'continue-fired':
+      case 'continue-cancelled':
+        if (pending && pending.id === id) pending = null
+        break
+      case 'cleared':
+        pending = null
+        break
+      default:
+        break
+    }
+  }
+  return pending
 }
 
 export function saveProviderSession(
