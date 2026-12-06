@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
+import { FAILURE_KINDS, type FailureKind } from './failures'
 
 /**
  * Per-bot conversation persistence. Everything lives inside the bot's own
@@ -40,6 +41,14 @@ export interface JournalMessage {
    * and additive — older readers simply ignore it.
    */
   stopped?: boolean
+  /**
+   * System entries for a failed turn only: the classified failure kind
+   * (see failures.ts) and, for a usage limit, when it resets. The chat
+   * restores its kind-specific guidance from these. Optional and
+   * additive — older readers simply ignore them.
+   */
+  failureKind?: FailureKind
+  failureResetsAt?: string
 }
 
 export function journalPath(botName: string): string {
@@ -91,6 +100,15 @@ export function loadJournal(botName: string): JournalMessage[] {
         if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
         if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
         if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
+        if (
+          typeof parsed.failureKind === 'string' &&
+          (FAILURE_KINDS as readonly string[]).includes(parsed.failureKind)
+        ) {
+          message.failureKind = parsed.failureKind as FailureKind
+        }
+        if (typeof parsed.failureResetsAt === 'string' && parsed.failureResetsAt) {
+          message.failureResetsAt = parsed.failureResetsAt
+        }
         messages.push(message)
       }
     } catch {

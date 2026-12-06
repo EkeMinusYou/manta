@@ -66,6 +66,23 @@ export interface QuestionPrompt {
 
 export type QuestionAnswers = Record<string, string | string[]>
 
+/** The classified kind of a failed turn (see main's failures.ts). */
+export type FailureKind =
+  | 'not_authenticated'
+  | 'usage_limit'
+  | 'rate_limit'
+  | 'cli_missing'
+  | 'crashed'
+  | 'unknown'
+
+export interface FailureInfo {
+  kind: FailureKind
+  /** ISO timestamp of when a usage limit resets, when known. */
+  resetsAt?: string
+  /** Expandable detail for the live chat (a crashed process's stderr tail). */
+  detail?: string
+}
+
 /** One persisted conversation line, as read back from the bot's journal. */
 export interface JournalMessage {
   role: 'user' | 'assistant' | 'system' | 'tool'
@@ -76,12 +93,15 @@ export interface JournalMessage {
   failed?: boolean
   /** Assistant lines only: the turn was stopped, so this text is partial. */
   stopped?: boolean
+  /** Failed-turn system lines only: the classified failure kind and reset. */
+  failureKind?: FailureKind
+  failureResetsAt?: string
 }
 
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; failure?: FailureInfo }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
   | { type: 'user_message'; text: string }

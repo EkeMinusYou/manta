@@ -11,6 +11,12 @@ import {
   writeBotHomePointers,
   type BotDefinition
 } from './bots'
+import {
+  classifyCrash,
+  classifyFailureText,
+  classifySpawnError,
+  type FailureInfo
+} from './failures'
 import { appendJournal, loadProviderSession, saveProviderSession } from './journal'
 import {
   addPermissionRules,
@@ -21,6 +27,7 @@ import {
 } from './permissions'
 
 export type { PermissionRule }
+export type { FailureInfo, FailureKind } from './failures'
 
 export type ApprovalDecision = 'allow' | 'deny' | 'allow_always'
 
@@ -44,7 +51,18 @@ export type QuestionAnswers = Record<string, string | string[]>
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
-  | { type: 'error'; message: string }
+  | {
+      /**
+       * A failed turn (or a process that failed trying). `failure` is
+       * the classified kind (failures.ts): the chat renders guidance
+       * for it, and the journal records the kind on the system line.
+       * Absent only for host-generated messages that carry no provider
+       * failure (e.g. the Codex stall timeout).
+       */
+      type: 'error'
+      message: string
+      failure?: FailureInfo
+    }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
   | {
@@ -451,6 +469,13 @@ class ClaudeSession implements BotSession {
   private silenced = new WeakSet<ChildProcess>()
   /** Tool calls announced in the stream whose result has not arrived yet. */
   private pendingTools = new Map<string, { tool: string; summary: string }>()
+  /**
+   * The reset of a usage limit the CLI announced this turn via a
+   * rate_limit_event with status "rejected" (rate_limit_info.resetsAt,
+   * epoch seconds), as an ISO string. Enriches the turn's failure when
+   * the error text itself names no reset; cleared at each send.
+   */
+  private limitResetsAt: string | null = null
   /** True between the owner's stop and the turn's finalization. */
   private stopping = false
   /** Grace timer for an interrupt the CLI never answers; kills the child. */
@@ -467,7 +492,11 @@ class ClaudeSession implements BotSession {
     if (this.child && !this.child.killed) return this.child
     const binary = resolveAgentBinary('claude-code')
     if (!binary) {
-      this.emit({ type: 'error', message: 'Claude Code (claude) was not found on this machine.' })
+      this.emit({
+        type: 'error',
+        message: 'Claude Code (claude) was not found on this machine.',
+        failure: { kind: 'cli_missing' }
+      })
       this.emit({ type: 'turn_end' })
       return null
     }
@@ -526,7 +555,7 @@ class ClaudeSession implements BotSession {
         return
       }
       this.turnActive = false
-      this.emit({ type: 'error', message: String(err) })
+      this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
       this.emit({ type: 'turn_end' })
     })
     child.on('exit', (code) => {
@@ -553,13 +582,15 @@ class ClaudeSession implements BotSession {
       if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
       if (!this.disposed && this.turnActive) {
         // The process died mid-turn without a result: say so, with what it
-        // printed last, instead of the reply silently stopping.
+        // printed last, instead of the reply silently stopping. The tail
+        // rides as the failure's expandable detail (the journal keeps it
+        // inline); its own text may name the real cause, which outranks
+        // the bare fact of the crash.
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
-          message:
-            `Claude Code process exited unexpectedly (code ${code ?? 'unknown'}).` +
-            (tail ? `\n${tail}` : '')
+          message: `Claude Code process exited unexpectedly (code ${code ?? 'unknown'}).`,
+          failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
         })
       }
       this.turnActive = false
@@ -602,6 +633,7 @@ class ClaudeSession implements BotSession {
       message?: { role?: string; content?: unknown }
       is_error?: boolean
       result?: unknown
+      rate_limit_info?: { status?: string; resetsAt?: number }
     }
     try {
       msg = JSON.parse(line) as typeof msg
@@ -611,6 +643,15 @@ class ClaudeSession implements BotSession {
     if (msg.type === 'system' && typeof msg.session_id === 'string' && msg.session_id) {
       // The init message names the provider session; keep it for resume.
       this.learnSessionId(msg.session_id)
+    }
+    if (msg.type === 'rate_limit_event') {
+      // A rejected limit window is announced before the turn's error
+      // result arrives; keep its reset (epoch seconds) for the failure
+      // classification below, whose text may name no reset of its own.
+      const info = msg.rate_limit_info
+      if (info?.status === 'rejected' && typeof info.resetsAt === 'number' && info.resetsAt > 0) {
+        this.limitResetsAt = new Date(info.resetsAt * 1000).toISOString()
+      }
     }
     if (msg.type === 'control_request') {
       this.handleControlRequest(msg.request_id, msg.request)
@@ -652,10 +693,13 @@ class ClaudeSession implements BotSession {
         // the session: retry fresh before surfacing anything.
         if (this.tryResumeFallback()) return
         this.turnActive = false
-        this.emit({
-          type: 'error',
-          message: typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
-        })
+        const message =
+          typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
+        const failure = classifyFailureText(message)
+        if (failure.kind === 'usage_limit' && !failure.resetsAt && this.limitResetsAt) {
+          failure.resetsAt = this.limitResetsAt
+        }
+        this.emit({ type: 'error', message, failure })
       } else {
         this.turnActive = false
         if (typeof msg.session_id === 'string' && msg.session_id) {
@@ -997,6 +1041,7 @@ class ClaudeSession implements BotSession {
     this.turnActive = true
     this.pendingText = text
     this.textThisTurn = false
+    this.limitResetsAt = null
     this.writeLine({
       type: 'user',
       message: { role: 'user', content: [{ type: 'text', text }] }
@@ -1170,7 +1215,11 @@ class CodexSession implements BotSession {
   send(text: string): void {
     const binary = resolveAgentBinary('codex')
     if (!binary) {
-      this.emit({ type: 'error', message: 'Codex (codex) was not found on this machine.' })
+      this.emit({
+        type: 'error',
+        message: 'Codex (codex) was not found on this machine.',
+        failure: { kind: 'cli_missing' }
+      })
       this.emit({ type: 'turn_end' })
       return
     }
@@ -1238,7 +1287,7 @@ class CodexSession implements BotSession {
     child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
     child.on('error', (err) => {
       this.clearTimer()
-      this.emit({ type: 'error', message: String(err) })
+      this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
       this.emit({ type: 'turn_end' })
     })
     child.on('exit', (code) => {
@@ -1259,16 +1308,25 @@ class CodexSession implements BotSession {
         // A failed resume (the provider forgot the stored thread) retries
         // the turn on a fresh thread instead of reporting an error.
         if (code !== 0 && this.tryResumeFallback()) return
+        let reported = false
         if (this.heldError !== null) {
-          this.emit({ type: 'error', message: this.heldError })
+          // The turn's own error line, held while a resume failure was
+          // still possible, is the failure: classify and release it
+          // instead of adding the generic exit line below as well.
+          this.emit({
+            type: 'error',
+            message: this.heldError,
+            failure: classifyFailureText(this.heldError)
+          })
           this.heldError = null
+          reported = true
         }
-        if (code !== 0) {
+        if (code !== 0 && !reported) {
           const tail = this.stderrTail.trim()
           this.emit({
             type: 'error',
-            message:
-              `Codex exited with code ${code ?? 'unknown'}.` + (tail ? `\n${tail}` : '')
+            message: `Codex exited with code ${code ?? 'unknown'}.`,
+            failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
           })
         }
         this.emit({ type: 'turn_end' })
@@ -1417,6 +1475,7 @@ class CodexSession implements BotSession {
       thread_id?: string
       item?: CodexItem
       message?: string
+      error?: { message?: string }
     }
     try {
       msg = JSON.parse(line) as typeof msg
@@ -1451,7 +1510,36 @@ class CodexSession implements BotSession {
       this.resumeRetried = false
       this.heldError = null
       this.emit({ type: 'turn_end' })
+    } else if (msg.type === 'turn.failed') {
+      // The turn's terminal failure (verified against the real CLI: an
+      // unauthenticated run ends with turn.failed carrying the final
+      // 401 line). While a resume failure is still possible, hold its
+      // message like an error line — the exit handler decides; either
+      // way the exit adds no generic line of its own afterwards.
+      const message =
+        typeof msg.error?.message === 'string' && msg.error.message
+          ? msg.error.message
+          : 'Codex reported that the turn failed.'
+      if (this.turnWasResume && !this.resumeRetried && !this.textThisTurn) {
+        this.heldError = message
+      } else {
+        this.sawTurnEnd = true
+        this.clearTimer()
+        this.currentText = null
+        this.resumeRetried = false
+        this.emit({ type: 'error', message, failure: classifyFailureText(message) })
+        this.emit({ type: 'turn_end' })
+      }
     } else if (msg.type === 'error' && typeof msg.message === 'string') {
+      // "Reconnecting... N/5" lines are the CLI retrying a dropped
+      // connection — progress, not the failure (verified against the
+      // real CLI's unauthenticated run, which repeats them before the
+      // final error). They show as notices; the turn's actual failure
+      // arrives as the last error line or as turn.failed.
+      if (msg.message.startsWith('Reconnecting')) {
+        this.emit({ type: 'notice', message: msg.message })
+        return
+      }
       // While a resume failure is still possible, hold the error line: if
       // the exit turns out to be the provider forgetting the thread, the
       // turn is retried fresh and this line would only confuse. The exit
@@ -1459,7 +1547,7 @@ class CodexSession implements BotSession {
       if (this.turnWasResume && !this.resumeRetried && !this.textThisTurn) {
         this.heldError = msg.message
       } else {
-        this.emit({ type: 'error', message: msg.message })
+        this.emit({ type: 'error', message: msg.message, failure: classifyFailureText(msg.message) })
       }
     }
   }
@@ -1586,7 +1674,22 @@ export class SessionManager {
         flushAssistant()
         appendJournal(bot.name, {
           role: 'system',
-          text: event.message,
+          // A classified failure records its kind (and a usage limit's
+          // reset) so restored history renders the same guidance. The
+          // crash detail rides split out in the live event; the journal
+          // keeps it inline, as the record of what the process printed.
+          text:
+            event.type === 'error' && event.failure?.detail
+              ? `${event.message}\n${event.failure.detail}`
+              : event.message,
+          ...(event.type === 'error' && event.failure
+            ? {
+                failureKind: event.failure.kind,
+                ...(event.failure.resetsAt
+                  ? { failureResetsAt: event.failure.resetsAt }
+                  : {})
+              }
+            : {}),
           at: new Date().toISOString()
         })
         break

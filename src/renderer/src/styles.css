@@ -661,6 +661,36 @@ body {
   background: transparent;
 }
 
+/* The kind-specific next step under a failed turn's system line. */
+.failure-guidance {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: inherit;
+}
+
+.failure-detail {
+  max-width: 100%;
+  text-align: left;
+}
+
+.failure-detail summary {
+  cursor: pointer;
+}
+
+.failure-detail pre {
+  margin: 4px 0 0;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  opacity: 0.85;
+}
+
 /* Assistant bubbles hold rendered Markdown, which brings its own spacing. */
 .message.assistant {
   white-space: normal;

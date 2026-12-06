@@ -6,6 +6,7 @@ import type {
   AgentKind,
   ApprovalDecision,
   BotSummary,
+  FailureInfo,
   JournalMessage,
   LoginTarget,
   PermissionMode,
@@ -16,7 +17,13 @@ import type {
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
 type ChatItem =
-  | { kind: 'message'; role: 'user' | 'assistant' | 'system'; text: string }
+  | {
+      kind: 'message'
+      role: 'user' | 'assistant' | 'system'
+      text: string
+      /** System lines for a failed turn: the classified failure, when any. */
+      failure?: FailureInfo
+    }
   | {
       kind: 'tool'
       id: string
@@ -31,6 +38,93 @@ type ToolItem = Extract<ChatItem, { kind: 'tool' }>
 
 function systemItem(text: string): ChatItem {
   return { kind: 'message', role: 'system', text }
+}
+
+/** A usage limit's reset in the reader's clock: the time alone today, else with its date. */
+function formatResetAt(iso: string): string {
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return iso
+  const sameDay = at.toDateString() === new Date().toDateString()
+  return new Intl.DateTimeFormat('ja-JP', sameDay
+    ? { hour: 'numeric', minute: '2-digit' }
+    : { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+  ).format(at)
+}
+
+/**
+ * The kind-specific next step under a failed turn's system line
+ * (BENCHMARK §2, audit G8). Guidance only: nothing here retries the
+ * turn or switches the account — signing in again is the owner's click
+ * on the button, and the account switch stays the header's manual
+ * select, exactly as the copy says.
+ */
+function FailureGuidance(props: {
+  failure: FailureInfo
+  agent: AgentKind
+  account: string
+  loginActive: boolean
+  onLogin: () => void
+}): React.JSX.Element | null {
+  const { failure } = props
+  switch (failure.kind) {
+    case 'not_authenticated':
+      return (
+        <div className="failure-guidance">
+          <span>
+            ログインが切れているようです。この Bot のアカウント（{props.account}）でログインし直してください。
+          </span>
+          <button
+            className="header-button"
+            onClick={props.onLogin}
+            disabled={props.loginActive}
+          >
+            {props.loginActive ? 'ログイン中…' : 'ログインし直す'}
+          </button>
+        </div>
+      )
+    case 'usage_limit':
+      return (
+        <div className="failure-guidance">
+          <span>
+            利用上限に達しました。
+            {failure.resetsAt
+              ? `${formatResetAt(failure.resetsAt)} ごろリセットされます。リセット後にメッセージを送ると続けられます。`
+              : 'リセット後にメッセージを送ると続けられます。'}
+            急ぐ場合は、上のアカウント切替で別のアカウントに切り替えることもできます（自動では切り替わりません）。
+          </span>
+        </div>
+      )
+    case 'rate_limit':
+      return (
+        <div className="failure-guidance">
+          <span>
+            短時間にリクエストが集中し、レート制限にかかりました。少し待ってから送り直してください。
+          </span>
+        </div>
+      )
+    case 'cli_missing':
+      return (
+        <div className="failure-guidance">
+          <span>
+            {agentLabel(props.agent)} の CLI がこのマシンに見つかりません。インストールしてから送り直してください。
+          </span>
+        </div>
+      )
+    case 'crashed':
+      return (
+        <div className="failure-guidance">
+          <span>エージェントのプロセスが異常終了しました。</span>
+          {failure.detail && (
+            <details className="failure-detail">
+              <summary>最後の出力（stderr）</summary>
+              <pre>{failure.detail}</pre>
+            </details>
+          )}
+        </div>
+      )
+    default:
+      return null
+  }
 }
 
 function appendSystem(list: ChatItem[], text: string): ChatItem[] {
@@ -386,7 +480,21 @@ export default function App(): React.JSX.Element {
                       state: entry.failed ? 'failed' : 'completed',
                       open: false
                     }
-                  : { kind: 'message', role: entry.role, text: entry.text }
+                  : {
+                      kind: 'message',
+                      role: entry.role,
+                      text: entry.text,
+                      ...(entry.failureKind
+                        ? {
+                            failure: {
+                              kind: entry.failureKind,
+                              ...(entry.failureResetsAt
+                                ? { resetsAt: entry.failureResetsAt }
+                                : {})
+                            }
+                          }
+                        : {})
+                    }
               )
             }
           })
@@ -482,7 +590,15 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'error') {
         setMessages((prev) => ({
           ...prev,
-          [botName]: appendSystem(closeRunningTools(prev[botName] ?? []), event.message)
+          [botName]: [
+            ...closeRunningTools(prev[botName] ?? []),
+            {
+              kind: 'message',
+              role: 'system',
+              text: event.message,
+              ...(event.failure ? { failure: event.failure } : {})
+            }
+          ]
         }))
         setBusy((prev) => ({ ...prev, [botName]: false }))
       } else if (event.type === 'notice') {
@@ -1074,6 +1190,15 @@ export default function App(): React.JSX.Element {
                       <MarkdownMessage text={item.text} />
                     ) : (
                       item.text || (item.role === 'assistant' && currentBusy ? '…' : '')
+                    )}
+                    {item.role === 'system' && item.failure && current && (
+                      <FailureGuidance
+                        failure={item.failure}
+                        agent={current.agent}
+                        account={current.account}
+                        loginActive={currentLogin?.active ?? false}
+                        onLogin={() => void handleLogin()}
+                      />
                     )}
                   </div>
                 )
