@@ -140,6 +140,49 @@ export interface JournalMessage {
   /** Worker lines only: the dispatch this line belongs to, and its status then. */
   dispatchId?: string
   workerStatus?: string
+  /** Schedule-fired user lines only: the schedule's id and display name. */
+  scheduleId?: string
+  scheduleName?: string
+}
+
+/** When a schedule fires (main's schedules.ts; Orca's automation presets). */
+export type ScheduleTrigger =
+  | { kind: 'interval'; everyMinutes: number }
+  | { kind: 'daily'; time: string }
+  | { kind: 'weekly'; dayOfWeek: number; time: string }
+  | { kind: 'once'; at: string }
+
+export type ScheduleRunStatus =
+  | 'running'
+  | 'done'
+  | 'failed'
+  | 'skipped-paused'
+  | 'skipped-missed'
+
+/** One of a bot's schedules, with its runtime state (main's schedules.ts). */
+export interface ScheduleSummary {
+  id: string
+  name: string
+  prompt: string
+  trigger: ScheduleTrigger
+  enabled: boolean
+  createdAt: string
+  lastRunAt: string | null
+  lastRunStatus: ScheduleRunStatus | null
+  nextRunAt: string | null
+}
+
+export interface ScheduleInput {
+  id?: string
+  name: string
+  prompt: string
+  trigger: ScheduleTrigger
+  enabled?: boolean
+}
+
+export interface ScheduleEventPayload {
+  botName: string
+  schedules: ScheduleSummary[]
 }
 
 export type DispatchStatus = 'running' | 'done' | 'failed'
@@ -182,7 +225,7 @@ export type SessionEvent =
   | { type: 'error'; message: string; failure?: FailureInfo }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
-  | { type: 'user_message'; text: string }
+  | { type: 'user_message'; text: string; scheduleId?: string; scheduleName?: string }
   | { type: 'queue'; items: string[]; held: boolean }
   | {
       type: 'tool'
@@ -276,6 +319,9 @@ export interface MantaBridge {
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
+  listSchedules: (botName: string) => Promise<ScheduleSummary[]>
+  setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
+  onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
   onWorkerEvent: (callback: (payload: WorkerEventPayload) => void) => () => void

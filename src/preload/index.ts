@@ -3,6 +3,7 @@ import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { BotSummary, CreateBotInput, WorkerDefinitionInput } from '../main/bots'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
+import type { ScheduleInput, ScheduleSummary } from '../main/schedules'
 import type {
   ApprovalDecision,
   PermissionRule,
@@ -19,6 +20,8 @@ export type {
   LoginTarget,
   PermissionRule,
   QuestionAnswers,
+  ScheduleInput,
+  ScheduleSummary,
   SessionEvent,
   WorkerDefinitionInput
 }
@@ -31,6 +34,11 @@ export interface SessionEventPayload {
 export interface WorkerEventPayload {
   botName: string
   dispatch: DispatchSummary
+}
+
+export interface ScheduleEventPayload {
+  botName: string
+  schedules: ScheduleSummary[]
 }
 
 export interface LoginEventPayload {
@@ -91,6 +99,9 @@ export interface MantaApi {
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
+  listSchedules: (botName: string) => Promise<ScheduleSummary[]>
+  setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
+  onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
   onWorkerEvent: (callback: (payload: WorkerEventPayload) => void) => () => void
@@ -167,6 +178,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('workers:list', botName) as Promise<DispatchSummary[]>,
   discardDispatch: (botName, dispatchId) =>
     ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
+  listSchedules: (botName) =>
+    ipcRenderer.invoke('schedules:list', botName) as Promise<ScheduleSummary[]>,
+  setSchedules: (botName, schedules) =>
+    ipcRenderer.invoke('schedules:set', botName, schedules) as Promise<ScheduleSummary[]>,
+  onScheduleEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: ScheduleEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('schedule:event', handler)
+    return () => ipcRenderer.removeListener('schedule:event', handler)
+  },
   onSessionEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: SessionEventPayload): void =>
       callback(payload)

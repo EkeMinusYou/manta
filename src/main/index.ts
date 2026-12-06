@@ -26,15 +26,37 @@ import { loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
+  Scheduler,
+  listSchedules,
+  setBotSchedules,
+  type ScheduleInput,
+  type ScheduleSummary
+} from './schedules'
+import {
   SessionManager,
   type ApprovalDecision,
   type QuestionAnswers
 } from './sessions'
 import { WorkerManager, type DispatchSummary } from './workers'
 
+// The scheduler observes session events to settle its fired runs; it
+// is created after the session manager, so the listener goes through
+// this late-bound reference.
+let scheduler: Scheduler | null = null
+
 const sessions = new SessionManager((botName, event) => {
+  scheduler?.noteSessionEvent(botName, event)
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('session:event', { botName, event })
+  }
+})
+
+scheduler = new Scheduler({
+  sessions,
+  onEvent: (botName, schedules) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send('schedule:event', { botName, schedules })
+    }
   }
 })
 
@@ -283,6 +305,22 @@ void app.whenReady().then(() => {
       return removePermissionRule(botName, index)
     }
   )
+  // Schedules (BENCHMARK §5): per-bot definitions in the bot folder,
+  // edited as a whole list from the settings surface; the scheduler
+  // re-reads them from disk on every pass, so edits apply at once.
+  ipcMain.handle('schedules:list', (_event, botName: string): ScheduleSummary[] => {
+    findBot(botName)
+    return listSchedules(botName)
+  })
+  ipcMain.handle(
+    'schedules:set',
+    (_event, botName: string, inputs: ScheduleInput[]): ScheduleSummary[] => {
+      findBot(botName)
+      return setBotSchedules(botName, inputs)
+    }
+  )
+
+  scheduler?.start()
 
   createWindow()
 
@@ -292,6 +330,7 @@ void app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  scheduler?.stop()
   sessions.disposeAll()
   logins.disposeAll()
   workers.disposeAll()

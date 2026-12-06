@@ -42,6 +42,14 @@ export interface JournalMessage {
   dispatchId?: string
   workerStatus?: string
   /**
+   * User entries that came from a schedule firing (schedules.ts) only:
+   * the schedule's id and display name, so restored history can tag the
+   * bubble the way the live chat did. Optional and additive — older
+   * readers simply ignore them.
+   */
+  scheduleId?: string
+  scheduleName?: string
+  /**
    * Tool entries (role 'tool') only: the tool's display name, and whether
    * the call failed. One journal line is written per completed tool call,
    * with `text` holding the one-line summary — enough for restored history
@@ -129,6 +137,12 @@ export function loadJournal(botName: string): JournalMessage[] {
         }
         if (typeof parsed.workerStatus === 'string' && parsed.workerStatus) {
           message.workerStatus = parsed.workerStatus
+        }
+        if (typeof parsed.scheduleId === 'string' && parsed.scheduleId) {
+          message.scheduleId = parsed.scheduleId
+        }
+        if (typeof parsed.scheduleName === 'string' && parsed.scheduleName) {
+          message.scheduleName = parsed.scheduleName
         }
         messages.push(message)
       }

@@ -18,6 +18,9 @@ import type {
   PermissionRule,
   QuestionAnswers,
   QuestionPrompt,
+  ScheduleInput,
+  ScheduleSummary,
+  ScheduleTrigger,
   WorkerPlacement
 } from './types'
 
@@ -29,6 +32,8 @@ type ChatItem =
       text: string
       /** System lines for a failed turn: the classified failure, when any. */
       failure?: FailureInfo
+      /** User lines fired by a schedule: the schedule's display name. */
+      scheduleName?: string
     }
   | {
       kind: 'tool'
@@ -54,6 +59,54 @@ type ToolItem = Extract<ChatItem, { kind: 'tool' }>
 
 function systemItem(text: string): ChatItem {
   return { kind: 'message', role: 'system', text }
+}
+
+const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土']
+
+/** A schedule's trigger as one human line (e.g. 毎日 09:00). */
+function scheduleTriggerLabel(trigger: ScheduleTrigger): string {
+  switch (trigger.kind) {
+    case 'interval':
+      return trigger.everyMinutes % 60 === 0
+        ? `${trigger.everyMinutes / 60}時間ごと`
+        : `${trigger.everyMinutes}分ごと`
+    case 'daily':
+      return `毎日 ${trigger.time}`
+    case 'weekly':
+      return `毎週${WEEKDAY_LABELS[trigger.dayOfWeek] ?? '?'}曜 ${trigger.time}`
+    case 'once':
+      return `${formatDateTime(trigger.at)} に1回`
+  }
+}
+
+/** A run status as the settings list shows it. */
+function scheduleStatusLabel(schedule: ScheduleSummary): string {
+  switch (schedule.lastRunStatus) {
+    case 'running':
+      return '実行中'
+    case 'done':
+      return '完了'
+    case 'failed':
+      return '失敗'
+    case 'skipped-paused':
+      return '一時停止のためスキップ'
+    case 'skipped-missed':
+      return 'アプリ停止中に経過'
+    default:
+      return '未実行'
+  }
+}
+
+/** An ISO timestamp in the reader's clock, with its date. */
+function formatDateTime(iso: string): string {
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return iso
+  return new Intl.DateTimeFormat('ja-JP', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  }).format(at)
 }
 
 /** A usage limit's reset in the reader's clock: the time alone today, else with its date. */
@@ -666,6 +719,16 @@ export default function App(): React.JSX.Element {
   const [dispatchProject, setDispatchProject] = useState('')
   const [dispatchTask, setDispatchTask] = useState('')
   const [dispatchError, setDispatchError] = useState<string | null>(null)
+  /** Schedules per bot, loaded from the main process like dispatches. */
+  const [schedules, setSchedules] = useState<Record<string, ScheduleSummary[]>>({})
+  /** The settings surface's schedule-add form state. */
+  const [schedName, setSchedName] = useState('')
+  const [schedPrompt, setSchedPrompt] = useState('')
+  const [schedKind, setSchedKind] = useState<ScheduleTrigger['kind']>('daily')
+  const [schedInterval, setSchedInterval] = useState('60')
+  const [schedTime, setSchedTime] = useState('09:00')
+  const [schedDay, setSchedDay] = useState('1')
+  const [schedOnceAt, setSchedOnceAt] = useState('')
   /** The settings surface's project/worker editing state. */
   const [projectPath, setProjectPath] = useState('')
   const [workerName, setWorkerName] = useState('')
@@ -717,6 +780,17 @@ export default function App(): React.JSX.Element {
         // Cards are a convenience display; the records are in main.
       }
     }
+    // The bot's schedules, for the settings section. The scheduler
+    // fires outside session events, so — like dispatches — the list is
+    // loaded on refresh and kept current by schedule events.
+    for (const bot of botList) {
+      try {
+        const list = await window.manta.listSchedules(bot.name)
+        setSchedules((prev) => ({ ...prev, [bot.name]: list }))
+      } catch {
+        // The section is a convenience display; the records are in main.
+      }
+    }
     // Load each bot's persisted conversation once. A bot that already has
     // in-memory messages (a live session this run) is left alone: those
     // messages are in the journal too, and replacing them would duplicate.
@@ -756,6 +830,7 @@ export default function App(): React.JSX.Element {
                   kind: 'message',
                   role: entry.role,
                   text: entry.text,
+                  ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
                   ...(entry.failureKind
                     ? {
                         failure: {
@@ -811,6 +886,13 @@ export default function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
+    const off = window.manta.onScheduleEvent(({ botName, schedules: list }) => {
+      setSchedules((prev) => ({ ...prev, [botName]: list }))
+    })
+    return off
+  }, [])
+
+  useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
       if (event.type === 'user_message') {
         // A message was dispatched to the agent (at once, or from the
@@ -820,7 +902,12 @@ export default function App(): React.JSX.Element {
           ...prev,
           [botName]: [
             ...(prev[botName] ?? []),
-            { kind: 'message', role: 'user', text: event.text },
+            {
+              kind: 'message',
+              role: 'user',
+              text: event.text,
+              ...(event.scheduleName ? { scheduleName: event.scheduleName } : {})
+            },
             { kind: 'message', role: 'assistant', text: '' }
           ]
         }))
@@ -1024,6 +1111,7 @@ export default function App(): React.JSX.Element {
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
+  const currentSchedules = current ? (schedules[current.name] ?? []) : []
   /** The dispatch form's effective choices (fall back to the first option). */
   const effectiveDispatchWorker =
     current && current.workers.some((worker) => worker.name === dispatchWorker)
@@ -1427,6 +1515,85 @@ export default function App(): React.JSX.Element {
         current.workers.filter((worker) => worker.name !== workerName)
       )
       await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Replace the current bot's schedules wholesale (the settings form's model). */
+  const saveSchedules = async (next: ScheduleInput[]): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    const saved = await window.manta.setSchedules(botName, next)
+    setSchedules((prev) => ({ ...prev, [botName]: saved }))
+  }
+
+  const scheduleToInput = (schedule: ScheduleSummary): ScheduleInput => ({
+    id: schedule.id,
+    name: schedule.name,
+    prompt: schedule.prompt,
+    trigger: schedule.trigger,
+    enabled: schedule.enabled
+  })
+
+  const handleAddSchedule = async (): Promise<void> => {
+    if (!current || !schedName.trim() || !schedPrompt.trim()) return
+    setSettingsError(null)
+    let trigger: ScheduleTrigger
+    if (schedKind === 'interval') {
+      const every = Number(schedInterval)
+      if (!Number.isInteger(every) || every < 1) {
+        setSettingsError('間隔は1以上の整数（分）で指定してください。')
+        return
+      }
+      trigger = { kind: 'interval', everyMinutes: every }
+    } else if (schedKind === 'daily') {
+      trigger = { kind: 'daily', time: schedTime }
+    } else if (schedKind === 'weekly') {
+      trigger = { kind: 'weekly', dayOfWeek: Number(schedDay), time: schedTime }
+    } else {
+      if (!schedOnceAt) {
+        setSettingsError('一回限りの実行日時を指定してください。')
+        return
+      }
+      trigger = { kind: 'once', at: new Date(schedOnceAt).toISOString() }
+    }
+    try {
+      await saveSchedules([
+        ...currentSchedules.map(scheduleToInput),
+        { name: schedName.trim(), prompt: schedPrompt, trigger, enabled: true }
+      ])
+      setSchedName('')
+      setSchedPrompt('')
+      setSchedOnceAt('')
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleRemoveSchedule = async (id: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await saveSchedules(
+        currentSchedules.filter((schedule) => schedule.id !== id).map(scheduleToInput)
+      )
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleToggleSchedule = async (id: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await saveSchedules(
+        currentSchedules.map((schedule) =>
+          schedule.id === id
+            ? { ...scheduleToInput(schedule), enabled: !schedule.enabled }
+            : scheduleToInput(schedule)
+        )
+      )
     } catch (err) {
       settingsFail(err)
     }
@@ -1925,6 +2092,116 @@ export default function App(): React.JSX.Element {
                   ワーカーは Bot と別のエージェント・アカウントで動けます。Git
                   リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。
                 </div>
+                <div className="settings-section">スケジュール</div>
+                {currentSchedules.map((schedule) => (
+                  <div key={schedule.id} className="settings-row">
+                    <span className="settings-label">{schedule.name}</span>
+                    <span className="settings-state">
+                      {scheduleTriggerLabel(schedule.trigger)} ·{' '}
+                      {schedule.enabled ? '有効' : '無効'}
+                      {' · '}前回：
+                      {schedule.lastRunAt
+                        ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）`
+                        : '未実行'}
+                      {' · '}次回：
+                      {schedule.enabled && schedule.nextRunAt
+                        ? formatDateTime(schedule.nextRunAt)
+                        : '—'}
+                    </span>
+                    <span className="chat-header-spacer" />
+                    <button
+                      className="header-button"
+                      onClick={() => void handleToggleSchedule(schedule.id)}
+                    >
+                      {schedule.enabled ? '無効にする' : '有効にする'}
+                    </button>
+                    <button
+                      className="header-button"
+                      onClick={() => void handleRemoveSchedule(schedule.id)}
+                    >
+                      削除
+                    </button>
+                  </div>
+                ))}
+                {currentSchedules.map((schedule) => (
+                  <div key={`prompt-${schedule.id}`} className="settings-note">
+                    {schedule.name}：{schedule.prompt}
+                  </div>
+                ))}
+                <div className="settings-row">
+                  <span className="settings-label">追加</span>
+                  <input
+                    value={schedName}
+                    onChange={(e) => setSchedName(e.target.value)}
+                    placeholder="schedule-name"
+                  />
+                  <select
+                    value={schedKind}
+                    onChange={(e) => setSchedKind(e.target.value as ScheduleTrigger['kind'])}
+                  >
+                    <option value="interval">間隔</option>
+                    <option value="daily">毎日</option>
+                    <option value="weekly">毎週</option>
+                    <option value="once">一回限り</option>
+                  </select>
+                  {schedKind === 'interval' && (
+                    <>
+                      <input
+                        value={schedInterval}
+                        onChange={(e) => setSchedInterval(e.target.value)}
+                        placeholder="分"
+                        inputMode="numeric"
+                      />
+                      <span className="settings-state">分ごと</span>
+                    </>
+                  )}
+                  {(schedKind === 'daily' || schedKind === 'weekly') && (
+                    <input
+                      type="time"
+                      value={schedTime}
+                      onChange={(e) => setSchedTime(e.target.value)}
+                    />
+                  )}
+                  {schedKind === 'weekly' && (
+                    <select
+                      value={schedDay}
+                      onChange={(e) => setSchedDay(e.target.value)}
+                    >
+                      {WEEKDAY_LABELS.map((label, day) => (
+                        <option key={day} value={day}>
+                          {label}曜
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {schedKind === 'once' && (
+                    <input
+                      type="datetime-local"
+                      value={schedOnceAt}
+                      onChange={(e) => setSchedOnceAt(e.target.value)}
+                    />
+                  )}
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label" />
+                  <input
+                    value={schedPrompt}
+                    onChange={(e) => setSchedPrompt(e.target.value)}
+                    placeholder="実行するプロンプト"
+                  />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleAddSchedule()}
+                    disabled={!schedName.trim() || !schedPrompt.trim()}
+                  >
+                    スケジュールを追加
+                  </button>
+                </div>
+                <div className="settings-note">
+                  スケジュールの時刻になると、その Bot
+                  のチャットにプロンプトが送られます。実行中は通常の送信と同じくキューに入り、一時停止中の
+                  Bot では実行されずスキップが記録されます。アプリを閉じていた間の分は取り戻さず、次回から再開します。
+                </div>
                 <div className="settings-row">
                   <span className="settings-label">削除</span>
                   {!deleteConfirm ? (
@@ -1989,6 +2266,11 @@ export default function App(): React.JSX.Element {
                   )
                 ) : (
                   <div key={index} className={`message ${item.role}`}>
+                    {item.scheduleName && (
+                      <div className="message-schedule">
+                        スケジュール「{item.scheduleName}」
+                      </div>
+                    )}
                     {item.role === 'assistant' && item.text ? (
                       <MarkdownMessage text={item.text} />
                     ) : (

@@ -87,6 +87,13 @@ export type SessionEvent =
        */
       type: 'user_message'
       text: string
+      /**
+       * Present when the message came from a schedule firing
+       * (schedules.ts): the chat tags the bubble with the schedule's
+       * name, and the journal line carries the same fields.
+       */
+      scheduleId?: string
+      scheduleName?: string
     }
   | {
       /**
@@ -3099,12 +3106,25 @@ class AgySession implements BotSession {
  * the queue held, and whether the turn in flight was stopped (its
  * journaled reply is marked as such).
  */
+/** One message waiting in a bot's send queue, with its origin tag. */
+interface QueuedMessage {
+  text: string
+  /** The schedule that fired this message, when it came from one. */
+  schedule?: { id: string; name: string }
+}
+
 interface BotRunState {
   bot: BotDefinition
   busy: boolean
-  queue: string[]
+  queue: QueuedMessage[]
   holdQueue: boolean
   stopRequested: boolean
+}
+
+/** Options for a send that does not come straight from the composer. */
+export interface SendOptions {
+  /** The schedule firing this message (schedules.ts), if any. */
+  schedule?: { id: string; name: string }
 }
 
 export class SessionManager {
@@ -3131,7 +3151,7 @@ export class SessionManager {
     if (!state) return
     this.listener(botName, {
       type: 'queue',
-      items: [...state.queue],
+      items: state.queue.map((item) => item.text),
       held: state.holdQueue
     })
   }
@@ -3226,7 +3246,7 @@ export class SessionManager {
    * released by sending again: the new message joins the back of the
    * queue and everything flows in order.
    */
-  send(bot: BotDefinition, text: string): void {
+  send(bot: BotDefinition, text: string, options?: SendOptions): void {
     if (bot.paused) {
       // A paused bot does not answer (BENCHMARK §1): the send is refused
       // with a live notice — nothing is journaled, queued, or delivered.
@@ -3253,20 +3273,21 @@ export class SessionManager {
       }
     }
     const state = this.stateFor(bot)
+    const item: QueuedMessage = { text, ...(options?.schedule ? { schedule: options.schedule } : {}) }
     if (state.busy) {
-      state.queue.push(text)
+      state.queue.push(item)
       this.emitQueue(bot.name)
       return
     }
     if (state.queue.length > 0) {
-      state.queue.push(text)
+      state.queue.push(item)
       state.holdQueue = false
       this.emitQueue(bot.name)
       this.dispatchNext(bot.name)
       return
     }
     state.holdQueue = false
-    this.deliver(state, text)
+    this.deliver(state, item)
   }
 
   private getSession(bot: BotDefinition): BotSession {
@@ -3296,15 +3317,24 @@ export class SessionManager {
   }
 
   /** Hand one message to the agent now: journal it, show it, send it. */
-  private deliver(state: BotRunState, text: string): void {
+  private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
     appendJournal(state.bot.name, {
       role: 'user',
-      text,
+      text: item.text,
+      ...(item.schedule
+        ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
+        : {}),
       at: new Date().toISOString()
     })
-    this.listener(state.bot.name, { type: 'user_message', text })
-    this.getSession(state.bot).send(text)
+    this.listener(state.bot.name, {
+      type: 'user_message',
+      text: item.text,
+      ...(item.schedule
+        ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
+        : {})
+    })
+    this.getSession(state.bot).send(item.text)
   }
 
   /** Dispatch the queue's front message when the bot is free to take it. */
