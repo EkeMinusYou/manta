@@ -15,6 +15,7 @@ import {
   type BotSummary,
   type CreateBotInput
 } from './bots'
+import { loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { SessionManager, type ApprovalDecision } from './sessions'
 
@@ -77,6 +78,12 @@ void app.whenReady().then(() => {
     listBots().map((bot) => ({ ...bot, loginStatus: getLoginStatus(bot.agent, bot.account) }))
   )
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  // The persisted conversation, read back from the bot's journal so the
+  // chat survives app restarts.
+  ipcMain.handle('bots:history', (_event, botName: string): JournalMessage[] => {
+    findBot(botName)
+    return loadJournal(botName)
+  })
   ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
     const bot = updateBotAccount(botName, accountName)
     // The live session still runs with the old account's environment.

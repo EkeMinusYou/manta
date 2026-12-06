@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveAgentBinary, spawnPath } from './agents'
 import { agentEnv, botDir, botWorkspaceDir, type BotDefinition } from './bots'
+import { appendJournal, loadProviderSession, saveProviderSession } from './journal'
 
 export type ApprovalDecision = 'allow' | 'deny'
 
@@ -10,6 +11,7 @@ export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
   | { type: 'error'; message: string }
+  | { type: 'notice'; message: string }
   | { type: 'exit' }
   | {
       type: 'approval_request'
@@ -108,6 +110,11 @@ function approvalDetail(input: Record<string, unknown>): string {
  * folder of the account assigned to the bot, so login state stays with the
  * account and sessions stay per bot.
  */
+/** Shown when a stored provider session turns out to be gone and the turn is retried fresh. */
+const RESUME_RESTARTED_NOTICE =
+  'The previous session could not be resumed, so the context was restarted. ' +
+  'Your conversation history is unchanged.'
+
 class ClaudeSession implements BotSession {
   private child: ChildProcess | null = null
   private buffer = ''
@@ -119,6 +126,19 @@ class ClaudeSession implements BotSession {
   private disposed = false
   /** requestId → the tool input as received, echoed back as updatedInput on allow. */
   private pendingApprovals = new Map<string, Record<string, unknown>>()
+  /** The provider session id, learned from the CLI and persisted per bot. */
+  private sessionId: string | null = null
+  private sessionIdLoaded = false
+  /** Whether the current child was spawned with --resume. */
+  private spawnResumed = false
+  /** A failed resume is retried fresh at most once per incident. */
+  private resumeRetried = false
+  /** The user text of the turn in flight, so a failed resume can re-send it. */
+  private pendingText: string | null = null
+  /** Whether any assistant text has been emitted for the turn in flight. */
+  private textThisTurn = false
+  /** Children whose exit was already handled by the resume fallback. */
+  private silenced = new WeakSet<ChildProcess>()
 
   constructor(
     private bot: BotDefinition,
@@ -152,6 +172,16 @@ class ClaudeSession implements BotSession {
     }
     const instructions = botInstructions(this.bot)
     if (instructions) args.push('--append-system-prompt', instructions)
+    if (!this.sessionIdLoaded) {
+      this.sessionId = loadProviderSession(this.bot.name).claudeSessionId ?? null
+      this.sessionIdLoaded = true
+    }
+    // Resume the provider conversation when a previous run left a session
+    // id behind (app restart, or this process died earlier). The journal in
+    // the bot folder is the record either way; this only restores the
+    // agent's own context.
+    this.spawnResumed = this.sessionId !== null
+    if (this.sessionId) args.push('--resume', this.sessionId)
 
     this.stderrTail = ''
     const child = spawn(binary, args, {
@@ -165,16 +195,21 @@ class ClaudeSession implements BotSession {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
     })
     child.on('error', (err) => {
+      if (this.silenced.has(child)) return
       this.turnActive = false
       this.emit({ type: 'error', message: String(err) })
       this.emit({ type: 'turn_end' })
     })
     child.on('exit', (code) => {
+      if (this.silenced.has(child)) return
       if (this.child === child) this.child = null
       for (const requestId of this.pendingApprovals.keys()) {
         this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
       }
       this.pendingApprovals.clear()
+      // A resume the provider no longer knows fails before any reply: retry
+      // the turn on a fresh session instead of reporting an error.
+      if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
       if (!this.disposed && this.turnActive) {
         // The process died mid-turn without a result: say so, with what it
         // printed last, instead of the reply silently stopping.
@@ -212,6 +247,7 @@ class ClaudeSession implements BotSession {
     let msg: {
       type?: string
       request_id?: string
+      session_id?: string
       request?: {
         subtype?: string
         tool_name?: string
@@ -227,6 +263,10 @@ class ClaudeSession implements BotSession {
     } catch {
       return
     }
+    if (msg.type === 'system' && typeof msg.session_id === 'string' && msg.session_id) {
+      // The init message names the provider session; keep it for resume.
+      this.learnSessionId(msg.session_id)
+    }
     if (msg.type === 'control_request') {
       this.handleControlRequest(msg.request_id, msg.request)
     } else if (msg.type === 'control_cancel_request') {
@@ -240,17 +280,70 @@ class ClaudeSession implements BotSession {
       msg.event.delta?.type === 'text_delta' &&
       typeof msg.event.delta.text === 'string'
     ) {
+      this.textThisTurn = true
       this.emit({ type: 'text', text: msg.event.delta.text })
     } else if (msg.type === 'result') {
-      this.turnActive = false
       if (msg.is_error) {
+        // An error result on a resumed spawn may mean the provider forgot
+        // the session: retry fresh before surfacing anything.
+        if (this.tryResumeFallback()) return
+        this.turnActive = false
         this.emit({
           type: 'error',
           message: typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
         })
+      } else {
+        this.turnActive = false
+        if (typeof msg.session_id === 'string' && msg.session_id) {
+          this.learnSessionId(msg.session_id)
+        }
+        this.pendingText = null
+        this.resumeRetried = false
       }
       this.emit({ type: 'turn_end' })
     }
+  }
+
+  /** Record the provider session id (in memory and on disk) when it changes. */
+  private learnSessionId(id: string): void {
+    if (this.sessionId === id) return
+    this.sessionId = id
+    this.sessionIdLoaded = true
+    saveProviderSession(this.bot.name, { claudeSessionId: id })
+  }
+
+  /**
+   * If the current spawn resumed a stored session and the turn failed
+   * before any assistant text arrived, the likeliest cause is that the
+   * provider no longer knows that session. Forget the stored id, tell the
+   * user the context restarted (the journal is untouched), and re-send the
+   * pending message on a fresh session. Runs at most once per incident.
+   */
+  private tryResumeFallback(): boolean {
+    if (
+      !this.spawnResumed ||
+      this.resumeRetried ||
+      this.textThisTurn ||
+      this.disposed ||
+      this.pendingText === null
+    ) {
+      return false
+    }
+    this.resumeRetried = true
+    this.sessionId = null
+    saveProviderSession(this.bot.name, { claudeSessionId: undefined })
+    const old = this.child
+    if (old) {
+      // Its exit is expected now and must not surface as an error or an
+      // 'exit' event (the retried turn is already under way by then).
+      this.silenced.add(old)
+      if (this.child === old) this.child = null
+      old.kill()
+    }
+    this.turnActive = false
+    this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+    this.send(this.pendingText)
+    return true
   }
 
   /**
@@ -321,6 +414,8 @@ class ClaudeSession implements BotSession {
     const child = this.ensure()
     if (!child) return
     this.turnActive = true
+    this.pendingText = text
+    this.textThisTurn = false
     this.writeLine({
       type: 'user',
       message: { role: 'user', content: [{ type: 'text', text }] }
@@ -347,6 +442,7 @@ const CODEX_TURN_TIMEOUT_MS = 120_000
 
 class CodexSession implements BotSession {
   private threadId: string | null = null
+  private threadIdLoaded = false
   private running: ChildProcess | null = null
   private buffer = ''
   private sawTurnEnd = false
@@ -355,6 +451,16 @@ class CodexSession implements BotSession {
   private stderrTail = ''
   /** Set by dispose(): the exit it causes is expected and stays silent. */
   private disposed = false
+  /** The user text of the turn in flight, so a failed resume can re-send it. */
+  private currentText: string | null = null
+  /** Whether the turn in flight resumed a stored thread. */
+  private turnWasResume = false
+  /** Whether any assistant text has been emitted for the turn in flight. */
+  private textThisTurn = false
+  /** A failed resume is retried fresh at most once per incident. */
+  private resumeRetried = false
+  /** An error line held back while a resume failure is still possible. */
+  private heldError: string | null = null
 
   constructor(
     private bot: BotDefinition,
@@ -387,6 +493,15 @@ class CodexSession implements BotSession {
       this.emit({ type: 'turn_end' })
       return
     }
+    if (!this.threadIdLoaded) {
+      // Resume the thread a previous run left behind, if any.
+      this.threadId = loadProviderSession(this.bot.name).codexThreadId ?? null
+      this.threadIdLoaded = true
+    }
+    this.currentText = text
+    this.turnWasResume = this.threadId !== null
+    this.textThisTurn = false
+    this.heldError = null
     const workspace = botWorkspaceDir(this.bot.name)
     const instructions = botInstructions(this.bot)
     if (instructions) {
@@ -444,6 +559,13 @@ class CodexSession implements BotSession {
       this.clearTimer()
       if (this.running === child) this.running = null
       if (!this.sawTurnEnd && !this.disposed) {
+        // A failed resume (the provider forgot the stored thread) retries
+        // the turn on a fresh thread instead of reporting an error.
+        if (code !== 0 && this.tryResumeFallback()) return
+        if (this.heldError !== null) {
+          this.emit({ type: 'error', message: this.heldError })
+          this.heldError = null
+        }
         if (code !== 0) {
           const tail = this.stderrTail.trim()
           this.emit({
@@ -455,6 +577,32 @@ class CodexSession implements BotSession {
         this.emit({ type: 'turn_end' })
       }
     })
+  }
+
+  /**
+   * If this turn resumed a stored thread and the process failed before any
+   * assistant text arrived, the likeliest cause is that the provider no
+   * longer knows that thread. Forget the stored id, tell the user the
+   * context restarted (the journal is untouched), and re-send the pending
+   * message on a fresh thread. Runs at most once per incident.
+   */
+  private tryResumeFallback(): boolean {
+    if (
+      !this.turnWasResume ||
+      this.resumeRetried ||
+      this.textThisTurn ||
+      this.disposed ||
+      this.currentText === null
+    ) {
+      return false
+    }
+    this.resumeRetried = true
+    this.threadId = null
+    saveProviderSession(this.bot.name, { codexThreadId: undefined })
+    this.heldError = null
+    this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+    this.send(this.currentText)
+    return true
   }
 
   private onData(chunk: Buffer): void {
@@ -482,16 +630,30 @@ class CodexSession implements BotSession {
     }
     if (msg.type === 'thread.started' && typeof msg.thread_id === 'string') {
       this.threadId = msg.thread_id
+      this.threadIdLoaded = true
+      saveProviderSession(this.bot.name, { codexThreadId: msg.thread_id })
     } else if (msg.type === 'item.completed' && msg.item?.type === 'agent_message') {
       if (typeof msg.item.text === 'string' && msg.item.text) {
+        this.textThisTurn = true
         this.emit({ type: 'text', text: msg.item.text })
       }
     } else if (msg.type === 'turn.completed') {
       this.sawTurnEnd = true
       this.clearTimer()
+      this.currentText = null
+      this.resumeRetried = false
+      this.heldError = null
       this.emit({ type: 'turn_end' })
     } else if (msg.type === 'error' && typeof msg.message === 'string') {
-      this.emit({ type: 'error', message: msg.message })
+      // While a resume failure is still possible, hold the error line: if
+      // the exit turns out to be the provider forgetting the thread, the
+      // turn is retried fresh and this line would only confuse. The exit
+      // handler releases it when no fallback happens.
+      if (this.turnWasResume && !this.resumeRetried && !this.textThisTurn) {
+        this.heldError = msg.message
+      } else {
+        this.emit({ type: 'error', message: msg.message })
+      }
     }
   }
 
@@ -505,13 +667,64 @@ class CodexSession implements BotSession {
 
 export class SessionManager {
   private sessions = new Map<string, BotSession>()
+  /** Assistant text accumulated per bot during the turn in flight. */
+  private turnText = new Map<string, string>()
 
   constructor(private listener: Listener) {}
 
+  /**
+   * Mirror a session event into the bot's conversation journal. User
+   * messages are recorded in send(); here the assistant's final text is
+   * written once per turn (at turn_end, or just before an error line that
+   * ends the turn), and error/notice lines become system entries — the
+   * same lines the chat shows, in the same order.
+   */
+  private journalEvent(bot: BotDefinition, event: SessionEvent): void {
+    const flushAssistant = (): void => {
+      const text = (this.turnText.get(bot.name) ?? '').trim()
+      this.turnText.delete(bot.name)
+      if (text) {
+        appendJournal(bot.name, {
+          role: 'assistant',
+          text,
+          at: new Date().toISOString()
+        })
+      }
+    }
+    switch (event.type) {
+      case 'text':
+        // Claude streams deltas that concatenate; Codex emits one event
+        // per completed message, so separate those with a blank line.
+        this.turnText.set(
+          bot.name,
+          (this.turnText.get(bot.name) ?? '') + event.text + (bot.agent === 'codex' ? '\n\n' : '')
+        )
+        break
+      case 'turn_end':
+        flushAssistant()
+        break
+      case 'error':
+      case 'notice':
+        flushAssistant()
+        appendJournal(bot.name, {
+          role: 'system',
+          text: event.message,
+          at: new Date().toISOString()
+        })
+        break
+      default:
+        break
+    }
+  }
+
   send(bot: BotDefinition, text: string): void {
+    appendJournal(bot.name, { role: 'user', text, at: new Date().toISOString() })
     let session = this.sessions.get(bot.name)
     if (!session) {
-      const emit: Emit = (event) => this.listener(bot.name, event)
+      const emit: Emit = (event) => {
+        this.journalEvent(bot, event)
+        this.listener(bot.name, event)
+      }
       session =
         bot.agent === 'claude-code' ? new ClaudeSession(bot, emit) : new CodexSession(bot, emit)
       this.sessions.set(bot.name, session)
@@ -536,6 +749,7 @@ export class SessionManager {
    */
   disposeBot(botName: string): void {
     const session = this.sessions.get(botName)
+    this.turnText.delete(botName)
     if (!session) return
     session.dispose()
     this.sessions.delete(botName)
@@ -544,5 +758,6 @@ export class SessionManager {
   disposeAll(): void {
     for (const session of this.sessions.values()) session.dispose()
     this.sessions.clear()
+    this.turnText.clear()
   }
 }

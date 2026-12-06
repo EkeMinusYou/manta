@@ -1,10 +1,11 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { BotSummary, CreateBotInput } from '../main/bots'
+import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
 import type { ApprovalDecision, SessionEvent } from '../main/sessions'
 
-export type { ApprovalDecision, LoginEvent, LoginTarget, SessionEvent }
+export type { ApprovalDecision, JournalMessage, LoginEvent, LoginTarget, SessionEvent }
 
 export interface SessionEventPayload {
   botName: string
@@ -20,6 +21,7 @@ export interface MantaApi {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>
   sendLoginInput: (botName: string, text: string) => Promise<void>
@@ -44,6 +46,8 @@ const api: MantaApi = {
   version: '0.0.1',
   listBots: () => ipcRenderer.invoke('bots:list') as Promise<BotSummary[]>,
   createBot: (input) => ipcRenderer.invoke('bots:create', input) as Promise<BotSummary>,
+  getHistory: (botName) =>
+    ipcRenderer.invoke('bots:history', botName) as Promise<JournalMessage[]>,
   setBotAccount: (botName, accountName) =>
     ipcRenderer.invoke('bots:setAccount', botName, accountName) as Promise<BotSummary>,
   startLogin: (botName) => ipcRenderer.invoke('bots:login', botName) as Promise<void>,

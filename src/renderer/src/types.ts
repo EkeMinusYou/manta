@@ -46,10 +46,18 @@ export interface LoginTarget {
 
 export type ApprovalDecision = 'allow' | 'deny'
 
+/** One persisted conversation line, as read back from the bot's journal. */
+export interface JournalMessage {
+  role: 'user' | 'assistant' | 'system'
+  text: string
+  at: string
+}
+
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
   | { type: 'error'; message: string }
+  | { type: 'notice'; message: string }
   | { type: 'exit' }
   | {
       type: 'approval_request'
@@ -79,6 +87,7 @@ export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>
   sendLoginInput: (botName: string, text: string) => Promise<void>

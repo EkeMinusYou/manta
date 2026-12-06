@@ -4,6 +4,7 @@ import type {
   AgentKind,
   ApprovalDecision,
   BotSummary,
+  JournalMessage,
   LoginTarget,
   PermissionMode
 } from './types'
@@ -126,6 +127,8 @@ export default function App(): React.JSX.Element {
   const [draft, setDraft] = useState('')
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const botsRef = useRef<BotSummary[]>([])
+  /** Bots whose persisted history has already been loaded into memory. */
+  const historyLoadedRef = useRef<Set<string>>(new Set())
 
   const refresh = useCallback(async () => {
     const [botList, accountList] = await Promise.all([
@@ -136,6 +139,28 @@ export default function App(): React.JSX.Element {
     setBots(botList)
     setAccounts(accountList)
     setSelected((current) => current ?? botList[0]?.name ?? null)
+    // Load each bot's persisted conversation once. A bot that already has
+    // in-memory messages (a live session this run) is left alone: those
+    // messages are in the journal too, and replacing them would duplicate.
+    for (const bot of botList) {
+      if (historyLoadedRef.current.has(bot.name)) continue
+      historyLoadedRef.current.add(bot.name)
+      try {
+        const history: JournalMessage[] = await window.manta.getHistory(bot.name)
+        if (history.length > 0) {
+          setMessages((prev) => {
+            if ((prev[bot.name] ?? []).length > 0) return prev
+            return {
+              ...prev,
+              [bot.name]: history.map((entry) => ({ role: entry.role, text: entry.text }))
+            }
+          })
+        }
+      } catch {
+        // History is a convenience; a failed load just starts the chat empty.
+        historyLoadedRef.current.delete(bot.name)
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -161,6 +186,11 @@ export default function App(): React.JSX.Element {
           [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
         }))
         setBusy((prev) => ({ ...prev, [botName]: false }))
+      } else if (event.type === 'notice') {
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
+        }))
       } else if (event.type === 'approval_request') {
         setApprovals((prev) => {
           const list = prev[botName] ?? []
