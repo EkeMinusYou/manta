@@ -96,9 +96,18 @@ Settle those before rebuilding.
    real-machine round trip (the status stays 部分 until then, per
    the AGENTS.md rule), and the one-shot worker runner in workers.ts
    still uses `codex exec` — that is item 10's surface, not this one.
-2. **Claude login status: add the macOS Keychain branch** Orca reads
+2. ~~**Claude login status: add the macOS Keychain branch** Orca reads
    first (`Claude Code-credentials-<sha256(dir)[:8]>`), and delete
-   Keychain items when an account is deleted. (M/S, after probes)
+   Keychain items when an account is deleted. (M/S, after probes)~~
+   **Done 2026-12-06** (stage 1A; BENCHMARK §2, stage-1A memo).
+   `src/main/keychain.ts` ports Orca's naming, read order
+   (Keychain first, file fallback), presence semantics
+   (access or refresh token), and delete-on-account-removal;
+   `getLoginStatus` is async throughout. Verified against a stubbed
+   `security` CLI fixture (14/14). Remaining: the real-machine round
+   trip with an actual Claude login — the Keychain branch cannot be
+   fully proven until the owner creates one, so the status stays
+   部分 until then.
 3. **Login completion must require the credential to have changed**,
    plus per-provider login deadlines and validated sign-in URLs; guard
    against two local accounts holding the same real identity. (S–M)
@@ -106,14 +115,30 @@ Settle those before rebuilding.
    (Orca splits all three). Rename/delete/name rules/worktree orphans
    are all downstream of collapsing them. Do this before any CLI
    surface hard-codes name addressing. (L)
-5. **Persist the send queue** (Orca journals it). Queued messages
-   currently vanish silently on restart. (M)
+5. ~~**Persist the send queue** (Orca journals it). Queued messages
+   currently vanish silently on restart. (M)~~
+   **Done 2026-12-06** (stage 1A; BENCHMARK §2, stage-1A memo).
+   The queue is journalled write-ahead to the bot folder's
+   `queue.jsonl` with Orca's handover semantics (a submission with
+   no handover row is still queued); hold state persists too, and
+   restore + in-order resume happen on first touch (`bots:history`).
+   Driver 16/16 (restart, crash, removal, dispose). Remaining: the
+   real-machine restart round trip — status stays 部分 until then.
 6. **Harden the ACP peer** — line cap, request timeout, write queue,
    as in Orca's transport limits. (M)
 7. **Journal integrity**: stop silently skipping invalid lines
    (distinguish a torn final line from mid-file corruption), and record
    tool inputs/outputs and approval decisions, not just summaries.
    (S–M)
+   **Integrity half done 2026-12-06** (stage 1A; BENCHMARK §2,
+   stage-1A memo): a torn final line is dropped quietly; any other
+   unreadable or foreign-shaped line is surfaced in place as a system
+   marker and appends refuse (`JournalIntegrityError`), so history is
+   never silently dropped or compounded. Appends also repair a torn
+   tail instead of gluing onto it. Driver 19/19. **Still open**: the
+   recording half — tool inputs/outputs and approval decisions in the
+   journal. Follow-ups with the same skip pattern outside this item's
+   scope: `schedules.ts` run history and `bots.ts` `readRecord`.
 8. **MEMORY.md host protections**: change history outside the home,
    source tagging, put-back of lines removed outside a forget action.
    (M; tidy-up later, L)

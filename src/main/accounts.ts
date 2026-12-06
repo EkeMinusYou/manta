@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AccountIdentity, LoginStatus } from './auth'
 import type { AgentKind } from './bots'
+import { deleteClaudeKeychainCredentials } from './keychain'
 
 /**
  * Accounts are first-class in Manta (DESIGN.md §2): the app manages several
@@ -166,7 +167,7 @@ function referencingBots(provider: AgentKind, name: string): string[] {
   return names.sort()
 }
 
-export function deleteAccount(provider: AgentKind, name: string): void {
+export async function deleteAccount(provider: AgentKind, name: string): Promise<void> {
   if (!accountExists(provider, name)) {
     throw new Error(`Unknown account: ${provider}/${name}`)
   }
@@ -176,7 +177,18 @@ export function deleteAccount(provider: AgentKind, name: string): void {
       `Account ${provider}/${name} is still used by bot(s): ${users.join(', ')}`
     )
   }
-  rmSync(accountDir(provider, name), { recursive: true, force: true })
+  const dir = accountDir(provider, name)
+  if (provider === 'claude-code') {
+    // A Claude login may live in the macOS Keychain, scoped by a hash
+    // of this folder's path — removing only the folder would leave the
+    // credential behind, and an account recreated at the same path
+    // would silently resurrect the "deleted" login. Orca deletes the
+    // scoped items before removing the folder
+    // (removeClaudeAccountFolder); the deletion is best-effort and
+    // never blocks the removal.
+    await deleteClaudeKeychainCredentials(dir)
+  }
+  rmSync(dir, { recursive: true, force: true })
 }
 
 /**

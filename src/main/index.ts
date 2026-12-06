@@ -84,10 +84,10 @@ function botTarget(botName: string): LoginTarget {
 }
 
 /** A bot definition dressed as its summary (login state + identity). */
-function botSummary(bot: ReturnType<typeof findBot>): BotSummary {
+async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> {
   return {
     ...bot,
-    loginStatus: getLoginStatus(bot.agent, bot.account),
+    loginStatus: await getLoginStatus(bot.agent, bot.account),
     identity: getAccountIdentity(bot.agent, bot.account)
   }
 }
@@ -124,7 +124,9 @@ void app.whenReady().then(() => {
   // Login state is judged in the main process at list time, from the
   // credential files inside each account's folder. A bot's status is the
   // status of the account it references.
-  ipcMain.handle('bots:list', (): BotSummary[] => listBots().map(botSummary))
+  ipcMain.handle('bots:list', (): Promise<BotSummary[]> =>
+    Promise.all(listBots().map(botSummary))
+  )
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
   // Bot administration (BENCHMARK §1): delete archives the bot's folder
   // under the trash dir (the account is untouched); rename moves the
@@ -135,14 +137,17 @@ void app.whenReady().then(() => {
     sessions.disposeBot(botName)
     return { archivedTo: deleteBot(botName) }
   })
-  ipcMain.handle('bots:rename', (_event, botName: string, newName: string): BotSummary => {
-    findBot(botName)
-    sessions.disposeBot(botName)
-    return botSummary(renameBot(botName, newName))
-  })
+  ipcMain.handle(
+    'bots:rename',
+    (_event, botName: string, newName: string): Promise<BotSummary> => {
+      findBot(botName)
+      sessions.disposeBot(botName)
+      return botSummary(renameBot(botName, newName))
+    }
+  )
   ipcMain.handle(
     'bots:setModel',
-    (_event, botName: string, model: string | null): BotSummary => {
+    (_event, botName: string, model: string | null): Promise<BotSummary> => {
       const bot = updateBotModel(botName, model)
       sessions.disposeBot(botName)
       return botSummary(bot)
@@ -150,7 +155,7 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'bots:setPaused',
-    (_event, botName: string, paused: boolean): BotSummary => {
+    (_event, botName: string, paused: boolean): Promise<BotSummary> => {
       // No session drop: pausing refuses new sends and leaves a running
       // turn (and the session) exactly as it is.
       return botSummary(updateBotPaused(botName, paused))
@@ -164,7 +169,10 @@ void app.whenReady().then(() => {
   // The persisted conversation, read back from the bot's journal so the
   // chat survives app restarts.
   ipcMain.handle('bots:history', (_event, botName: string): JournalMessage[] => {
-    findBot(botName)
+    const bot = findBot(botName)
+    // Opening the chat is also where a send queue persisted across a
+    // restart is restored, shown, and resumed (sessions.syncQueue).
+    sessions.syncQueue(bot)
     return loadJournal(botName)
   })
   ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
@@ -184,23 +192,28 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:loginCancel', (_event, botName: string) => {
     logins.cancel(botTarget(botName))
   })
-  ipcMain.handle('accounts:list', (): AccountSummary[] =>
-    listAccounts().map((account) => ({
-      ...account,
-      loginStatus: getLoginStatus(account.provider, account.name),
-      identity: getAccountIdentity(account.provider, account.name)
-    }))
+  ipcMain.handle('accounts:list', (): Promise<AccountSummary[]> =>
+    Promise.all(
+      listAccounts().map(async (account) => ({
+        ...account,
+        loginStatus: await getLoginStatus(account.provider, account.name),
+        identity: getAccountIdentity(account.provider, account.name)
+      }))
+    )
   )
-  ipcMain.handle('accounts:create', (_event, input: CreateAccountInput): AccountSummary => {
-    const account = createAccount(input)
-    return {
-      ...account,
-      loginStatus: getLoginStatus(account.provider, account.name),
-      identity: getAccountIdentity(account.provider, account.name)
+  ipcMain.handle(
+    'accounts:create',
+    async (_event, input: CreateAccountInput): Promise<AccountSummary> => {
+      const account = createAccount(input)
+      return {
+        ...account,
+        loginStatus: await getLoginStatus(account.provider, account.name),
+        identity: getAccountIdentity(account.provider, account.name)
+      }
     }
-  })
-  ipcMain.handle('accounts:delete', (_event, target: LoginTarget) => {
-    deleteAccount(target.provider, target.name)
+  )
+  ipcMain.handle('accounts:delete', async (_event, target: LoginTarget) => {
+    await deleteAccount(target.provider, target.name)
   })
   ipcMain.handle('accounts:login', (_event, target: LoginTarget) => {
     logins.start(target)
@@ -253,11 +266,11 @@ void app.whenReady().then(() => {
       botName: string,
       projects: Array<{ path: string; name?: string }>,
       defaultProject?: string | null
-    ): BotSummary => botSummary(updateBotProjects(botName, projects, defaultProject))
+    ): Promise<BotSummary> => botSummary(updateBotProjects(botName, projects, defaultProject))
   )
   ipcMain.handle(
     'bots:setWorkers',
-    (_event, botName: string, input: WorkerDefinitionInput[]): BotSummary =>
+    (_event, botName: string, input: WorkerDefinitionInput[]): Promise<BotSummary> =>
       botSummary(updateBotWorkers(botName, input))
   )
   // Worker dispatch (BENCHMARK §4): run a task on a registered project

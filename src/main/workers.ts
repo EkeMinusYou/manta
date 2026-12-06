@@ -28,7 +28,22 @@ import {
   isAgyFailureNotice,
   type FailureInfo
 } from './failures'
-import { appendJournal } from './journal'
+import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
+
+/**
+ * Journal a worker line, honouring the journal's integrity contract:
+ * when the conversation journal is unreadable, appendJournal refuses
+ * and the worker flow carries on without the line (the dispatch record
+ * and the live event still carry the outcome; the refusal itself is
+ * surfaced by the session side and by the journal's load marker).
+ */
+function journalWorkerLine(botName: string, entry: JournalMessage): void {
+  try {
+    appendJournal(botName, entry)
+  } catch (error) {
+    if (!(error instanceof JournalIntegrityError)) throw error
+  }
+}
 
 /**
  * Workers and orchestration (DESIGN.md §7, BENCHMARK §4).
@@ -687,7 +702,7 @@ export class WorkerManager {
       createdAt: new Date().toISOString()
     }
     writeRecord(record)
-    appendJournal(bot.name, {
+    journalWorkerLine(bot.name, {
       role: 'worker',
       text: spec,
       dispatchId: record.id,
@@ -747,7 +762,7 @@ export class WorkerManager {
         record.resultFile = file
       }
       writeRecord(record)
-      appendJournal(bot.name, {
+      journalWorkerLine(bot.name, {
         role: 'worker',
         text:
           result.length <= RESULT_INLINE_CAP
@@ -768,7 +783,7 @@ export class WorkerManager {
         record.failure = { kind: 'unknown' }
       }
       writeRecord(record)
-      appendJournal(bot.name, {
+      journalWorkerLine(bot.name, {
         role: 'worker',
         text: record.errorMessage,
         dispatchId: record.id,
@@ -804,7 +819,7 @@ export class WorkerManager {
         record.errorMessage = 'アプリの再起動で中断されました。'
         record.failure = { kind: 'unknown' }
         writeRecord(record)
-        appendJournal(botName, {
+        journalWorkerLine(botName, {
           role: 'worker',
           text: record.errorMessage,
           dispatchId: record.id,

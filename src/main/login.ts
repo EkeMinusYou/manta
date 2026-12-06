@@ -117,11 +117,13 @@ export class LoginManager {
     if (this.processes.has(key)) return
     const binary = resolveAgentBinary(target.provider)
     if (!binary) {
-      this.emit(target, {
-        type: 'done',
-        ok: false,
-        status: getLoginStatus(target.provider, target.name),
-        message: `${AGENT_LABEL[target.provider]} was not found on this machine, so the login cannot start.`
+      void getLoginStatus(target.provider, target.name).then((status) => {
+        this.emit(target, {
+          type: 'done',
+          ok: false,
+          status,
+          message: `${AGENT_LABEL[target.provider]} was not found on this machine, so the login cannot start.`
+        })
       })
       return
     }
@@ -151,17 +153,20 @@ export class LoginManager {
       if (settled) return
       settled = true
       this.processes.delete(key)
-      const status = getLoginStatus(target.provider, target.name)
       const wasCancelled = this.cancelled.delete(key)
-      this.emit(target, {
-        type: 'done',
-        ok: status.loggedIn,
-        status,
-        message: status.loggedIn
-          ? 'ログインできました。'
-          : wasCancelled
-            ? 'ログインをキャンセルしました。'
-            : failureMessage
+      // The re-judgement is async since the Claude judgement may probe
+      // the Keychain; the 'done' event simply lands when it resolves.
+      void getLoginStatus(target.provider, target.name).then((status) => {
+        this.emit(target, {
+          type: 'done',
+          ok: status.loggedIn,
+          status,
+          message: status.loggedIn
+            ? 'ログインできました。'
+            : wasCancelled
+              ? 'ログインをキャンセルしました。'
+              : failureMessage
+        })
       })
     }
     proc.on('error', (error) => finish(`ログインを開始できませんでした: ${error.message}`))

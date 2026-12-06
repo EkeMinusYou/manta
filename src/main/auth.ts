@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { accountDir } from './accounts'
 import type { AgentKind } from './bots'
+import { probeClaudeKeychain } from './keychain'
 
 export interface LoginStatus {
   loggedIn: boolean
@@ -38,13 +39,27 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false }
  * expiry is not the login's expiry when a refresh token exists, and
  * without one it is still the CLI, not a clock, that gets the last word.
  *
- * - Claude Code: `<account>/.credentials.json` carries
- *   `claudeAiOauth.accessToken`.
+ * - Claude Code: on macOS the login lives in the Keychain first — a
+ *   scoped item `Claude Code-credentials-<sha256(dir)[:8]>` (see
+ *   keychain.ts) — and `<account>/.credentials.json` is the fallback,
+ *   which is the read order Orca's readClaudeOAuthCredentials uses
+ *   (src/main/rate-limits/providers/claude/claude-oauth-credentials.ts:
+ *   scoped Keychain, then file; the unsuffixed legacy item belongs to
+ *   the system-default login and is never read for an account). Either
+ *   store's `claudeAiOauth` counts by presence of an access token OR a
+ *   refresh token: Orca's parse tracks refreshable credentials as a
+ *   login in their own right ("a file with no token must not hide a
+ *   refreshable … Keychain login"), because the CLI mints a fresh
+ *   access token from the refresh token on use.
  * - Codex: `<account>/auth.json`, either `OPENAI_API_KEY` (API-key auth)
  *   or `tokens.access_token` (ChatGPT OAuth).
  * - Antigravity: `<account>/.gemini/antigravity-cli/antigravity-oauth-token`
  *   exists (the account folder is agy's HOME). Provisional — see
  *   agyStatus below.
+ *
+ * Judging is asynchronous because the Keychain probe is a subprocess
+ * (Orca's reads are async for the same reason); the file-only providers
+ * simply resolve immediately.
  */
 function readJsonFile(path: string): unknown {
   try {
@@ -81,12 +96,61 @@ function jwtPayload(token: unknown): Record<string, unknown> | null {
   }
 }
 
-function claudeStatus(accountDir: string): LoginStatus {
-  const data = readJsonFile(join(accountDir, '.credentials.json'))
-  if (!isRecord(data)) return NOT_LOGGED_IN
+/**
+ * Presence inside one Claude credentials payload (the JSON text of
+ * `.credentials.json`, or of the Keychain item — both stores carry the
+ * same shape). Returns null when the text is not that shape at all.
+ * Only the presence of the two token fields is read; the values stay
+ * inside this module.
+ */
+function claudeCredentialPresence(raw: string): { access: boolean; refresh: boolean } | null {
+  let data: unknown
+  try {
+    data = JSON.parse(raw) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(data)) return null
   const oauth = data['claudeAiOauth']
-  if (!isRecord(oauth)) return NOT_LOGGED_IN
-  return { loggedIn: nonEmptyString(oauth['accessToken']) }
+  if (!isRecord(oauth)) return null
+  return {
+    access: nonEmptyString(oauth['accessToken']),
+    refresh: nonEmptyString(oauth['refreshToken'])
+  }
+}
+
+function readTextFile(path: string): string | null {
+  try {
+    if (!existsSync(path)) return null
+    return readFileSync(path, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+async function claudeStatus(dir: string): Promise<LoginStatus> {
+  // Keychain first on darwin (probeClaudeKeychain resolves 'absent'
+  // immediately on other platforms, and whenever no item exists).
+  const probe = await probeClaudeKeychain(dir)
+  if (probe.kind === 'found') {
+    const presence = claudeCredentialPresence(probe.payload)
+    // An item stored under Claude's scoped service name IS a stored
+    // credential; if its payload no longer parses as the shape this
+    // build knows, presence is still the honest verdict — health is
+    // arbitrated by real failures (failures.ts), never by this guess.
+    if (!presence) return { loggedIn: true }
+    return { loggedIn: presence.access || presence.refresh }
+  }
+  // 'absent', or 'unavailable' (locked keychain, security failure):
+  // the file decides. An unavailable probe with an empty file reads
+  // signed-out here, and a genuinely healthy login behind it surfaces
+  // through the real-failure channel instead — the same arbitration
+  // Orca's stale-sign-in warning relies on.
+  const raw = readTextFile(join(dir, '.credentials.json'))
+  if (raw === null) return NOT_LOGGED_IN
+  const presence = claudeCredentialPresence(raw)
+  if (!presence) return NOT_LOGGED_IN
+  return { loggedIn: presence.access || presence.refresh }
 }
 
 function codexStatus(accountDir: string): LoginStatus {
@@ -125,7 +189,10 @@ function agyStatus(accountDirPath: string): LoginStatus {
   return { loggedIn: existsSync(tokenPath) }
 }
 
-export function getLoginStatus(provider: AgentKind, accountName: string): LoginStatus {
+export async function getLoginStatus(
+  provider: AgentKind,
+  accountName: string
+): Promise<LoginStatus> {
   const dir = accountDir(provider, accountName)
   switch (provider) {
     case 'claude-code':

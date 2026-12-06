@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
@@ -22,6 +22,27 @@ import { FAILURE_KINDS, type FailureKind } from './failures'
  * Manta's per-bot state is already plain files in the bot folder, the
  * journal is only ever appended to and read back whole, and a file the
  * owner can open and read beats a database at this scale.
+ *
+ * Integrity contract (Orca's journal header, agent-session-journal-types.ts:
+ * "Append-only rows are upcast on read, never rewritten; unreadable
+ * versions/kinds must refuse writes rather than be skipped or compacted
+ * away"). Translated to this format:
+ * - A torn FINAL line (the file does not end with a newline and the last
+ *   line does not parse) is a crash mid-append: it never became a row,
+ *   so the next append first drops the fragment (the "lose at most the
+ *   line being written" promise, made durable) and readers drop it
+ *   silently, as before.
+ * - Any other unreadable line — unparseable mid-file, or JSON that is
+ *   not a journal message (a foreign kind, e.g. written by another
+ *   format) — is corruption. Loading then keeps every readable line,
+ *   surfaces ONE system marker where the damage starts (never silently
+ *   drops history), and appendJournal refuses to write into the file
+ *   again (JournalIntegrityError) rather than pile new rows onto a
+ *   journal this build cannot read. The file itself is never rewritten
+ *   or compacted; repair is the owner's, with the marker as the signpost.
+ * The verdict is computed once per bot per process and cached: this
+ * process is the journal's only writer, and its own appends are valid
+ * by construction.
  */
 
 export interface JournalMessage {
@@ -77,10 +98,66 @@ export function journalPath(botName: string): string {
   return join(botDir(botName), 'conversation.jsonl')
 }
 
+/** Thrown by appendJournal when the journal on disk is unreadable (see header). */
+export class JournalIntegrityError extends Error {
+  constructor(botName: string) {
+    super(
+      `Conversation journal for bot "${botName}" contains unreadable lines; ` +
+        'refusing to append so the damage is not compounded.'
+    )
+    this.name = 'JournalIntegrityError'
+  }
+}
+
+const integrityVerdicts = new Map<string, boolean>()
+
 export function appendJournal(botName: string, entry: JournalMessage): void {
+  if (journalIsCorrupt(botName)) throw new JournalIntegrityError(botName)
   // A single append write per line: readers tolerate a torn final line, so
   // a crash mid-append can lose at most the line being written.
+  repairJsonlTail(journalPath(botName))
   appendFileSync(journalPath(botName), JSON.stringify(entry) + '\n')
+}
+
+/**
+ * Make a JSONL file safe to append to after a crash mid-append. When
+ * the file ends without a newline, its final segment is either a
+ * complete line that lost only its terminator (terminate it) or a torn
+ * fragment of the line being written (drop it — it never became a
+ * row). Without this, the next append would glue onto the fragment and
+ * corrupt two lines at once. Complete rows are never touched.
+ */
+function repairJsonlTail(path: string): void {
+  if (!existsSync(path)) return
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    return
+  }
+  if (raw === '' || raw.endsWith('\n')) return
+  const cut = raw.lastIndexOf('\n')
+  const tail = cut >= 0 ? raw.slice(cut + 1) : raw
+  let parses = true
+  try {
+    JSON.parse(tail)
+  } catch {
+    parses = false
+  }
+  if (parses) {
+    appendFileSync(path, '\n')
+  } else {
+    writeFileSync(path, cut >= 0 ? raw.slice(0, cut + 1) : '')
+  }
+}
+
+function journalIsCorrupt(botName: string): boolean {
+  let verdict = integrityVerdicts.get(botName)
+  if (verdict === undefined) {
+    verdict = scanJournal(botName).corruptCount > 0
+    integrityVerdicts.set(botName, verdict)
+  }
+  return verdict
 }
 
 function isJournalMessage(value: unknown): value is JournalMessage {
@@ -96,60 +173,107 @@ function isJournalMessage(value: unknown): value is JournalMessage {
   )
 }
 
+/** Normalise one parsed line into a JournalMessage, or null when it is not one. */
+function toJournalMessage(parsed: unknown): JournalMessage | null {
+  if (!isJournalMessage(parsed)) return null
+  const message: JournalMessage = {
+    role: parsed.role,
+    text: parsed.text,
+    at: typeof parsed.at === 'string' ? parsed.at : ''
+  }
+  if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
+  if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
+  if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
+  if (
+    typeof parsed.failureKind === 'string' &&
+    (FAILURE_KINDS as readonly string[]).includes(parsed.failureKind)
+  ) {
+    message.failureKind = parsed.failureKind as FailureKind
+  }
+  if (typeof parsed.failureResetsAt === 'string' && parsed.failureResetsAt) {
+    message.failureResetsAt = parsed.failureResetsAt
+  }
+  if (typeof parsed.dispatchId === 'string' && parsed.dispatchId) {
+    message.dispatchId = parsed.dispatchId
+  }
+  if (typeof parsed.workerStatus === 'string' && parsed.workerStatus) {
+    message.workerStatus = parsed.workerStatus
+  }
+  if (typeof parsed.scheduleId === 'string' && parsed.scheduleId) {
+    message.scheduleId = parsed.scheduleId
+  }
+  if (typeof parsed.scheduleName === 'string' && parsed.scheduleName) {
+    message.scheduleName = parsed.scheduleName
+  }
+  return message
+}
+
+interface JournalScan {
+  /** Every readable message, in file order. */
+  messages: JournalMessage[]
+  /** Unreadable lines that are NOT a torn final line (see header). */
+  corruptCount: number
+  /** Index into `messages` where the first corrupt line sits. */
+  firstCorruptAt: number
+}
+
 /**
- * Read the whole journal back. Lines that do not parse — above all a torn
- * final line from a crash mid-append — are skipped, never fatal.
+ * Read and classify the whole journal. A torn final line (unterminated
+ * and unparseable) is the only line dropped without a word; every other
+ * unreadable line counts as corruption (see the header contract).
  */
-export function loadJournal(botName: string): JournalMessage[] {
+function scanJournal(botName: string): JournalScan {
+  const scan: JournalScan = { messages: [], corruptCount: 0, firstCorruptAt: -1 }
   const path = journalPath(botName)
-  if (!existsSync(path)) return []
+  if (!existsSync(path)) return scan
   let raw: string
   try {
     raw = readFileSync(path, 'utf8')
   } catch {
-    return []
+    return scan
   }
-  const messages: JournalMessage[] = []
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue
+  const lines = raw.split('\n')
+  const tornTailIndex = raw.endsWith('\n') || raw === '' ? -1 : lines.length - 1
+  const noteCorrupt = (): void => {
+    if (scan.corruptCount === 0) scan.firstCorruptAt = scan.messages.length
+    scan.corruptCount += 1
+  }
+  lines.forEach((line, index) => {
+    if (!line.trim()) return
+    let parsed: unknown
     try {
-      const parsed: unknown = JSON.parse(line)
-      if (isJournalMessage(parsed)) {
-        const message: JournalMessage = {
-          role: parsed.role,
-          text: parsed.text,
-          at: typeof parsed.at === 'string' ? parsed.at : ''
-        }
-        if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
-        if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
-        if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
-        if (
-          typeof parsed.failureKind === 'string' &&
-          (FAILURE_KINDS as readonly string[]).includes(parsed.failureKind)
-        ) {
-          message.failureKind = parsed.failureKind as FailureKind
-        }
-        if (typeof parsed.failureResetsAt === 'string' && parsed.failureResetsAt) {
-          message.failureResetsAt = parsed.failureResetsAt
-        }
-        if (typeof parsed.dispatchId === 'string' && parsed.dispatchId) {
-          message.dispatchId = parsed.dispatchId
-        }
-        if (typeof parsed.workerStatus === 'string' && parsed.workerStatus) {
-          message.workerStatus = parsed.workerStatus
-        }
-        if (typeof parsed.scheduleId === 'string' && parsed.scheduleId) {
-          message.scheduleId = parsed.scheduleId
-        }
-        if (typeof parsed.scheduleName === 'string' && parsed.scheduleName) {
-          message.scheduleName = parsed.scheduleName
-        }
-        messages.push(message)
-      }
+      parsed = JSON.parse(line)
     } catch {
-      // Torn or corrupt line: skip it and keep the rest of the history.
+      if (index !== tornTailIndex) noteCorrupt()
+      return
     }
+    const message = toJournalMessage(parsed)
+    if (message) scan.messages.push(message)
+    else noteCorrupt()
+  })
+  return scan
+}
+
+/**
+ * Read the whole journal back for display. Readable lines all survive;
+ * when the file is corrupt, one system marker is spliced in where the
+ * damage starts so the owner sees that history is missing and that
+ * recording has stopped (appendJournal refuses — see the header). The
+ * marker is synthesised here and never written to the file.
+ */
+export function loadJournal(botName: string): JournalMessage[] {
+  const scan = scanJournal(botName)
+  integrityVerdicts.set(botName, scan.corruptCount > 0)
+  if (scan.corruptCount === 0) return scan.messages
+  const marker: JournalMessage = {
+    role: 'system',
+    text:
+      `会話履歴の一部が読み取れませんでした（読み取れない行が ${scan.corruptCount} 行あります）。` +
+      '履歴をこれ以上壊さないため、このファイルへの記録を停止しています。',
+    at: ''
   }
+  const messages = [...scan.messages]
+  messages.splice(scan.firstCorruptAt, 0, marker)
   return messages
 }
 
@@ -195,6 +319,135 @@ export function loadProviderSession(botName: string): ProviderSessionState {
  * `undefined` is removed (used when a provider reports it no longer knows
  * the stored session and the handle must be forgotten).
  */
+/**
+ * ─── Send queue persistence (`queue.jsonl`) ──────────────────────────
+ *
+ * Orca persists pending sends as write-ahead journal rows: a submission
+ * accepted for later handover, with no handover recorded yet, IS still
+ * queued — a restart folds the rows and the queue is simply still there
+ * (agent-session-journal-types.ts, AgentJournalSubmission). Manta's
+ * send queue used to live only in SessionManager memory, so a restart
+ * silently dropped every waiting message. It is now journaled the same
+ * way, in an append-only event log next to the conversation journal:
+ *
+ * - `queued`      — a message entered the queue (id, text, schedule tag)
+ * - `handed-over` — the queue's front was dispatched to the agent
+ * - `removed`     — the owner took one message out of the queue
+ * - `held`        — a stop held the queue
+ * - `released`    — the hold was released (owner action, or a new send)
+ * - `cleared`     — the queue was dropped wholesale (session disposal:
+ *                   queued messages must not leak into a replacement
+ *                   session, e.g. after an account switch)
+ *
+ * Every mutation appends its row BEFORE the in-memory change, so the
+ * log is never behind the state it describes. Loading folds the rows:
+ * queued minus handed-over/removed/cleared, in file order, plus the
+ * last hold state. Rows are never rewritten. The fold tolerates a torn
+ * final line like the conversation journal's reader; other malformed
+ * rows are skipped (this log is single-writer bookkeeping — the
+ * integrity contract above belongs to the conversation journal).
+ */
+export interface PersistedQueuedMessage {
+  id: string
+  text: string
+  /** The schedule that fired this message, when it came from one. */
+  schedule?: { id: string; name: string }
+}
+
+export type SendQueueEvent =
+  | { kind: 'queued'; message: PersistedQueuedMessage }
+  | { kind: 'handed-over'; id: string }
+  | { kind: 'removed'; id: string }
+  | { kind: 'held' }
+  | { kind: 'released' }
+  | { kind: 'cleared' }
+
+export function queuePath(botName: string): string {
+  return join(botDir(botName), 'queue.jsonl')
+}
+
+export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
+  const row: Record<string, unknown> = { kind: event.kind, at: new Date().toISOString() }
+  if (event.kind === 'queued') {
+    row['id'] = event.message.id
+    row['text'] = event.message.text
+    if (event.message.schedule) {
+      row['scheduleId'] = event.message.schedule.id
+      row['scheduleName'] = event.message.schedule.name
+    }
+  } else if (event.kind === 'handed-over' || event.kind === 'removed') {
+    row['id'] = event.id
+  }
+  repairJsonlTail(queuePath(botName))
+  appendFileSync(queuePath(botName), JSON.stringify(row) + '\n')
+}
+
+/** Fold the queue event log back into the waiting queue and its hold state. */
+export function loadSendQueue(botName: string): {
+  items: PersistedQueuedMessage[]
+  held: boolean
+} {
+  const result: { items: PersistedQueuedMessage[]; held: boolean } = { items: [], held: false }
+  const path = queuePath(botName)
+  if (!existsSync(path)) return result
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    return result
+  }
+  const lines = raw.split('\n')
+  lines.forEach((line) => {
+    if (!line.trim()) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      // Unparseable row (a torn final line above all): skip it.
+      return
+    }
+    if (!isRecordLike(parsed)) return
+    const kind = parsed['kind']
+    const id = typeof parsed['id'] === 'string' ? parsed['id'] : ''
+    switch (kind) {
+      case 'queued': {
+        const text = parsed['text']
+        if (!id || typeof text !== 'string') return
+        const message: PersistedQueuedMessage = { id, text }
+        if (
+          typeof parsed['scheduleId'] === 'string' &&
+          typeof parsed['scheduleName'] === 'string'
+        ) {
+          message.schedule = { id: parsed['scheduleId'], name: parsed['scheduleName'] }
+        }
+        result.items.push(message)
+        break
+      }
+      case 'handed-over':
+      case 'removed':
+        result.items = result.items.filter((item) => item.id !== id)
+        break
+      case 'held':
+        result.held = true
+        break
+      case 'released':
+        result.held = false
+        break
+      case 'cleared':
+        result.items = []
+        result.held = false
+        break
+      default:
+        break
+    }
+  })
+  return result
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 export function saveProviderSession(
   botName: string,
   patch: Partial<ProviderSessionState>

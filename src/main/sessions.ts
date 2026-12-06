@@ -27,9 +27,13 @@ import {
 } from './failures'
 import {
   appendJournal,
+  appendQueueEvent,
+  JournalIntegrityError,
   loadJournal,
   loadProviderSession,
-  saveProviderSession
+  loadSendQueue,
+  saveProviderSession,
+  type JournalMessage
 } from './journal'
 import {
   addPermissionRules,
@@ -3987,9 +3991,18 @@ class AgySession implements BotSession {
  * flight, the messages waiting behind it (FIFO), whether a stop left
  * the queue held, and whether the turn in flight was stopped (its
  * journaled reply is marked as such).
+ *
+ * The queue and its hold state are journaled to `queue.jsonl` in the
+ * bot's folder (see journal.ts): every mutation is written ahead, and
+ * the run state below is rebuilt by folding that log the first time
+ * the bot is touched after a restart — a queued message survives the
+ * app closing, the way Orca's pending submissions survive in its
+ * journal. Only `busy`/`stopRequested` are purely live state.
  */
 /** One message waiting in a bot's send queue, with its origin tag. */
 interface QueuedMessage {
+  /** Stable id; the key the persisted queue events address. */
+  id: string
   text: string
   /** The schedule that fired this message, when it came from one. */
   schedule?: { id: string; name: string }
@@ -4020,12 +4033,52 @@ export class SessionManager {
   private stateFor(bot: BotDefinition): BotRunState {
     let state = this.runStates.get(bot.name)
     if (!state) {
-      state = { bot, busy: false, queue: [], holdQueue: false, stopRequested: false }
+      // First touch after a restart: rebuild the queue (and its hold)
+      // from the persisted event log before anything reads it.
+      const persisted = loadSendQueue(bot.name)
+      state = {
+        bot,
+        busy: false,
+        queue: persisted.items.map((item) => ({
+          id: item.id,
+          text: item.text,
+          ...(item.schedule ? { schedule: item.schedule } : {})
+        })),
+        holdQueue: persisted.held,
+        stopRequested: false
+      }
       this.runStates.set(bot.name, state)
     } else {
       state.bot = bot
     }
     return state
+  }
+
+  /** Bots whose journal-refusal notice has already been shown this run. */
+  private journalRefusalsNoted = new Set<string>()
+
+  /**
+   * Append to the conversation journal, honouring its integrity
+   * contract: when the journal on disk is unreadable, appendJournal
+   * refuses (JournalIntegrityError) and the refusal — not the entry —
+   * is what surfaces, once per bot per run, as an error line in the
+   * chat. The conversation itself continues; only recording stops.
+   */
+  private journalAppend(botName: string, entry: JournalMessage): void {
+    try {
+      appendJournal(botName, entry)
+    } catch (error) {
+      if (!(error instanceof JournalIntegrityError)) throw error
+      if (!this.journalRefusalsNoted.has(botName)) {
+        this.journalRefusalsNoted.add(botName)
+        this.listener(botName, {
+          type: 'error',
+          message:
+            '会話履歴のファイルに読み取れない行があるため、記録を停止しています。' +
+            '履歴を守るための措置で、会話そのものは続けられます。'
+        })
+      }
+    }
   }
 
   private emitQueue(botName: string): void {
@@ -4050,7 +4103,7 @@ export class SessionManager {
       const text = (this.turnText.get(bot.name) ?? '').trim()
       this.turnText.delete(bot.name)
       if (text) {
-        appendJournal(bot.name, {
+        this.journalAppend(bot.name, {
           role: 'assistant',
           text,
           // A turn the owner stopped keeps its partial reply, marked as
@@ -4079,7 +4132,7 @@ export class SessionManager {
         // tool output is not journaled — the summary is the record.
         if (event.phase === 'end') {
           flushAssistant()
-          appendJournal(bot.name, {
+          this.journalAppend(bot.name, {
             role: 'tool',
             text: event.summary,
             toolName: event.tool,
@@ -4094,7 +4147,7 @@ export class SessionManager {
       case 'error':
       case 'notice':
         flushAssistant()
-        appendJournal(bot.name, {
+        this.journalAppend(bot.name, {
           role: 'system',
           // A classified failure records its kind (and a usage limit's
           // reset) so restored history renders the same guidance. The
@@ -4155,20 +4208,32 @@ export class SessionManager {
       }
     }
     const state = this.stateFor(bot)
-    const item: QueuedMessage = { text, ...(options?.schedule ? { schedule: options.schedule } : {}) }
+    const item: QueuedMessage = {
+      id: randomUUID(),
+      text,
+      ...(options?.schedule ? { schedule: options.schedule } : {})
+    }
     if (state.busy) {
+      appendQueueEvent(bot.name, { kind: 'queued', message: item })
       state.queue.push(item)
       this.emitQueue(bot.name)
       return
     }
     if (state.queue.length > 0) {
+      appendQueueEvent(bot.name, { kind: 'queued', message: item })
       state.queue.push(item)
-      state.holdQueue = false
+      if (state.holdQueue) {
+        appendQueueEvent(bot.name, { kind: 'released' })
+        state.holdQueue = false
+      }
       this.emitQueue(bot.name)
       this.dispatchNext(bot.name)
       return
     }
-    state.holdQueue = false
+    if (state.holdQueue) {
+      appendQueueEvent(bot.name, { kind: 'released' })
+      state.holdQueue = false
+    }
     this.deliver(state, item)
   }
 
@@ -4201,7 +4266,7 @@ export class SessionManager {
   /** Hand one message to the agent now: journal it, show it, send it. */
   private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
-    appendJournal(state.bot.name, {
+    this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
       ...(item.schedule
@@ -4225,6 +4290,7 @@ export class SessionManager {
     if (!state || state.busy || state.holdQueue) return
     const next = state.queue.shift()
     if (next === undefined) return
+    appendQueueEvent(botName, { kind: 'handed-over', id: next.id })
     this.emitQueue(botName)
     this.deliver(state, next)
   }
@@ -4239,6 +4305,7 @@ export class SessionManager {
     const state = this.runStates.get(bot.name)
     if (!state || !state.busy) return
     state.holdQueue = true
+    appendQueueEvent(bot.name, { kind: 'held' })
     state.stopRequested = true
     this.emitQueue(bot.name)
     this.sessions.get(bot.name)?.stop?.()
@@ -4248,7 +4315,8 @@ export class SessionManager {
   removeQueued(bot: BotDefinition, index: number): void {
     const state = this.runStates.get(bot.name)
     if (!state || index < 0 || index >= state.queue.length) return
-    state.queue.splice(index, 1)
+    const [removed] = state.queue.splice(index, 1)
+    if (removed) appendQueueEvent(bot.name, { kind: 'removed', id: removed.id })
     this.emitQueue(bot.name)
   }
 
@@ -4256,9 +4324,27 @@ export class SessionManager {
   releaseQueue(bot: BotDefinition): void {
     const state = this.runStates.get(bot.name)
     if (!state) return
+    if (state.holdQueue) appendQueueEvent(bot.name, { kind: 'released' })
     state.holdQueue = false
     this.emitQueue(bot.name)
     this.dispatchNext(bot.name)
+  }
+
+  /**
+   * Restore a bot's persisted send queue after a restart and show it:
+   * called when the bot's chat is opened (bots:history). The run state
+   * is rebuilt from the event log by stateFor; this emits the snapshot
+   * the renderer renders from, and — unless a stop left the queue
+   * held — resumes dispatch in order. A held queue stays held across
+   * the restart, honestly, until the owner releases it, removes items,
+   * or sends again.
+   */
+  syncQueue(bot: BotDefinition): void {
+    const state = this.stateFor(bot)
+    this.emitQueue(bot.name)
+    if (state.queue.length > 0 && !state.holdQueue && !state.busy) {
+      this.dispatchNext(bot.name)
+    }
   }
 
   /**
@@ -4304,7 +4390,13 @@ export class SessionManager {
   disposeBot(botName: string): void {
     // The queue belongs to the session being dropped: queued messages
     // must not leak into the session that replaces it (e.g. after an
-    // account switch respawns the agent with a new environment).
+    // account switch respawns the agent with a new environment). The
+    // persisted log gets the same word — a 'cleared' row — so the drop
+    // survives a restart too instead of resurrecting the queue.
+    const persisted = loadSendQueue(botName)
+    if (persisted.items.length > 0 || persisted.held) {
+      appendQueueEvent(botName, { kind: 'cleared' })
+    }
     if (this.runStates.delete(botName)) {
       this.listener(botName, { type: 'queue', items: [], held: false })
     }
@@ -4337,7 +4429,7 @@ export class SessionManager {
     }
     const updated = markKickoffSent(bot.name)
     state.bot = updated
-    appendJournal(bot.name, {
+    this.journalAppend(bot.name, {
       role: 'system',
       text: KICKOFF_JOURNAL_LINE,
       at: new Date().toISOString()
