@@ -122,6 +122,11 @@ export function loadJournal(botName: string): JournalMessage[] {
 export interface ProviderSessionState {
   claudeSessionId?: string
   codexThreadId?: string
+  /**
+   * Antigravity's ACP session id (the print-mode era stored a
+   * `--conversation` id in this slot; an id the ACP agent does not
+   * know is simply forgotten on the next session open).
+   */
   agyConversationId?: string
 }
 

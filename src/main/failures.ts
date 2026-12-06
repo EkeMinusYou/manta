@@ -246,3 +246,163 @@ export function classifyCrash(text: string): FailureInfo {
   const classified = classifyFailureText(text)
   return classified.kind === 'unknown' ? { kind: 'crashed' } : classified
 }
+
+// ---------------------------------------------------------------------------
+// Antigravity (ACP) failure shapes.
+//
+// agy reports many failures not as prompt errors but as standalone
+// "⚠ …" reply chunks that end the turn, and its prompt errors carry
+// Google's own wordings. The patterns below are ported from Orca's
+// antigravity dialect and its helpers (Orca is MIT; see
+// acp-dialects/antigravity-dialect.ts, antigravity-quota-notice.ts,
+// antigravity-executor-error.ts and provider-reset-wait.ts in Orca's
+// repo): only chunks that are wholly one of agy's notices count —
+// model prose that merely mentions a quota is the reply, not a
+// failure.
+// ---------------------------------------------------------------------------
+
+/**
+ * The wait a notice names after a reset lead ("Resets in 2h30m0s",
+ * "Please retry in 5 minutes"), in ms; undefined when it names none.
+ * Ported from Orca's provider-reset-wait.ts.
+ */
+const RESET_LEAD_RELATIVE = /\b(?:resets? (?:in|after)|retry in)\s+/i
+const RESET_PART =
+  /^(\d{1,9}(?:\.\d{1,12})?)\s*(milliseconds?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])(?:\s*,)?(?:\s*and)?\s*/i
+const RESET_UNIT_MS: Record<string, number> = {
+  ms: 1,
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000
+}
+
+function resetUnitMs(unit: string): number {
+  const lower = unit.toLowerCase()
+  if (lower === 'ms' || lower.startsWith('milli')) return RESET_UNIT_MS['ms']!
+  if (lower.startsWith('mi') || lower === 'm') return RESET_UNIT_MS['m']!
+  return RESET_UNIT_MS[lower[0]!]!
+}
+
+export function relativeResetWaitMs(text: string): number | undefined {
+  const lead = RESET_LEAD_RELATIVE.exec(text)
+  if (!lead) return undefined
+  let rest = text.slice(lead.index + lead[0].length)
+  let total = 0
+  let parts = 0
+  for (let part = RESET_PART.exec(rest); part && parts < 6; part = RESET_PART.exec(rest)) {
+    total += Number(part[1]) * resetUnitMs(part[2]!)
+    parts += 1
+    rest = rest.slice(part[0].length)
+  }
+  return parts > 0 && Number.isFinite(total) && total > 0 ? total : undefined
+}
+
+/** Words that say an Antigravity account or model ran out of quota (Orca's ANTIGRAVITY_QUOTA_WORDS). */
+const AGY_QUOTA_WORDS =
+  /individual quota reached|exhausted your (?:quota|capacity) on this model|RESOURCE_EXHAUSTED|exceeded your current quota|quota exceeded for|usage limit reached/i
+
+/**
+ * Whether a text is an agy quota stop, and the reset it names when it
+ * names one: agy names relative waits ("Resets in 2h30m0s"), made
+ * absolute against `now`. Null when the text names no quota.
+ */
+export function matchAgyQuota(
+  text: string,
+  now: number = Date.now()
+): { resetsAt?: number } | null {
+  if (!AGY_QUOTA_WORDS.test(text)) return null
+  const wait = relativeResetWaitMs(text)
+  if (wait === undefined) return {}
+  const resetsAt = saneResetsAt(now + wait, now)
+  return resetsAt ? { resetsAt } : {}
+}
+
+// agy's own quota notice lines, e.g. "⚠ Individual quota reached.
+// Please upgrade your subscription to increase your limits. Resets in
+// 2h30m0s." Only these leads are agy's; a longer chunk is the model's.
+const AGY_QUOTA_NOTICE_LEAD =
+  /^\u26a0 (?:Individual quota reached|You have exhausted your (?:quota|capacity) on this model)\b/
+const AGY_NOTICE_MAX_LENGTH = 2_048
+const BLANK_LINE = /\r?\n[ \t]*\r?\n/
+const AGY_RPC_STATUS_NOTICE =
+  /^\u26a0 (?:CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code (?:[45]\d{2}|[1-9]|1[0-6])\)(?::(?: |$|\r?\n)|$)/
+const AGY_EXECUTOR_NOTICE =
+  /^\u26a0 (?:(?:agent executor error|failed to construct executor|request failed \(code [45]\d{2}\)|request failed with status [45]\d{2}):(?: |$|\r?\n)|request failed with empty body \(code [45]\d{2}\)$)/
+const AGY_EXECUTOR_API_ERROR =
+  /^(\u26a0 agent executor error: [^\n]*?Error (\d{3}), Message: ([^\n]*?)), Status: ([A-Z_]+)(?:, Details: ([^\n]*))?$/
+const AGY_TURN_FAILURE_NOTICE =
+  /^(?:API key not valid\. Please pass a valid API key\.|Agent execution error: failed to create Gemini client: [^\n]*|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*)$/
+
+/**
+ * Whether a reply chunk is wholly one of agy's failure notices (a
+ * quota stop, a Google RPC / executor failure, or one of the dialect's
+ * turn-failure lines), as opposed to the model's own prose.
+ */
+export function isAgyFailureNotice(text: string): boolean {
+  if (text.length > 16_384) return false
+  const notice = text.trim()
+  if (AGY_QUOTA_NOTICE_LEAD.test(notice)) {
+    return text.length <= AGY_NOTICE_MAX_LENGTH && !notice.includes('\n')
+  }
+  if (!notice.startsWith('\u26a0 ') || BLANK_LINE.test(notice)) {
+    return AGY_TURN_FAILURE_NOTICE.test(notice)
+  }
+  return (
+    AGY_RPC_STATUS_NOTICE.test(notice) ||
+    AGY_EXECUTOR_NOTICE.test(notice) ||
+    AGY_TURN_FAILURE_NOTICE.test(notice)
+  )
+}
+
+/**
+ * Classify a chunk already known to be an agy failure notice: the
+ * human message (Google's own sentence for an executor API error, the
+ * notice itself otherwise) and its failure kind — a quota when the
+ * notice names one, else whatever the shared classifier reads.
+ */
+export function classifyAgyNotice(
+  text: string,
+  now: number = Date.now()
+): { message: string; failure: FailureInfo } {
+  const notice = text.trim()
+  const quota = matchAgyQuota(notice, now)
+  if (quota) {
+    return {
+      message: notice.replace(/^\u26a0\s*/, ''),
+      failure: {
+        kind: 'usage_limit',
+        ...(quota.resetsAt ? { resetsAt: new Date(quota.resetsAt).toISOString() } : {})
+      }
+    }
+  }
+  const apiError = AGY_EXECUTOR_API_ERROR.exec(notice)
+  if (apiError) {
+    const sentence = apiError[3]!.trim()
+    return {
+      message: sentence || notice,
+      failure: { ...classifyFailureText(notice), detail: notice }
+    }
+  }
+  return { message: notice.replace(/^\u26a0\s*/, ''), failure: classifyFailureText(notice) }
+}
+
+// agy drops a session it cannot rebuild (and for a few other shapes);
+// the dialect's sessionLost / sessionLostNotice tests, as one text
+// predicate the ACP session applies to prompt-error words and to
+// failure notices alike.
+const AGY_MISSING_PLAN_MODEL =
+  /^(?:\u26a0 )?failed to construct executor: plan model not specified(?:; you must specify a valid model)?$/
+const AGY_UNKNOWN_PLACEHOLDER_MODEL = /\bunknown model key MODEL_PLACEHOLDER_[A-Za-z0-9_]+\b/
+
+/** Whether a text says the ACP session it names is gone and must be reopened fresh. */
+export function isAgySessionLostText(text: string, sessionId: string | null): boolean {
+  if (sessionId && text.includes(`Session not found: ${sessionId}`)) return true
+  if (text.includes('Failed to rebuild agent: ')) return true
+  if (AGY_UNKNOWN_PLACEHOLDER_MODEL.test(text)) return true
+  if (AGY_MISSING_PLAN_MODEL.test(text.trim())) return true
+  return (
+    text.includes('Corrupted thought signature') &&
+    /\b(?:INVALID_ARGUMENT|code 400|Error 400)\b/.test(text)
+  )
+}

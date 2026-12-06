@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
@@ -11,10 +11,15 @@ import {
   writeBotHomePointers,
   type BotDefinition
 } from './bots'
+import { AcpPeer, AcpRpcError } from './acp'
 import {
+  classifyAgyNotice,
   classifyCrash,
   classifyFailureText,
   classifySpawnError,
+  isAgyFailureNotice,
+  isAgySessionLostText,
+  matchAgyQuota,
   type FailureInfo
 } from './failures'
 import { appendJournal, loadProviderSession, saveProviderSession } from './journal'
@@ -23,6 +28,7 @@ import {
   findMatchingRule,
   loadPermissionRules,
   ruleLabel,
+  ruleSubject,
   type PermissionRule
 } from './permissions'
 
@@ -1573,64 +1579,570 @@ class CodexSession implements BotSession {
   }
 }
 
+/** A promise the host settles later — an ACP request the owner must answer first. */
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+/** Flatten an ACP error's `data` into words for classification (bounded, strings only). */
+function acpDataWords(data: unknown, depth = 0): string {
+  if (typeof data === 'string') return data.slice(0, 4000)
+  if (depth > 3 || data === null || data === undefined) return ''
+  if (Array.isArray(data)) {
+    return data
+      .map((item) => acpDataWords(item, depth + 1))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 4000)
+  }
+  if (isRecord(data)) {
+    return Object.values(data)
+      .map((item) => acpDataWords(item, depth + 1))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 4000)
+  }
+  return ''
+}
+
 /**
- * Antigravity CLI (agy) runs as one long-lived process per bot, speaking
- * stream-json in print mode — the Claude shape — with these differences,
- * all grounded in what is actually recorded about agy 1.5.25 (DESIGN.md;
- * its fine protocol details are NOT publicly documented and several
- * points below are provisional until the real-machine check):
+ * agy's command-field variants in a tool call's rawInput/rawOutput,
+ * normalized the way Orca's antigravity dialect normalizes them
+ * (CommandLine/command_line/commandLine, the Cwd spellings,
+ * combinedOutput, exitCode).
+ */
+function acpCommandFields(raw: unknown): { command?: string; cwd?: string } {
+  if (!isRecord(raw)) return {}
+  const pick = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      if (typeof raw[key] === 'string' && raw[key]) return raw[key] as string
+    }
+    return undefined
+  }
+  const command = pick('CommandLine', 'command_line', 'commandLine', 'command')
+  const cwd = pick('Cwd', 'WorkingDirectory', 'working_dir', 'workingDir', 'cwd')
+  return {
+    ...(command ? { command } : {}),
+    ...(cwd ? { cwd } : {})
+  }
+}
+
+function acpOutputText(raw: unknown): string {
+  if (typeof raw === 'string') return capToolDetail(raw)
+  if (isRecord(raw)) {
+    const combined =
+      typeof raw['combinedOutput'] === 'string'
+        ? raw['combinedOutput']
+        : typeof raw['combined_output'] === 'string'
+          ? raw['combined_output']
+          : undefined
+    if (combined !== undefined) return capToolDetail(combined)
+    if (typeof raw['stdout'] === 'string') return capToolDetail(raw['stdout'])
+  }
+  return ''
+}
+
+/** Text carried by a tool call's content blocks (text blocks only), capped. */
+function acpContentText(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (!isRecord(block)) continue
+    if (block['type'] === 'content' && isRecord(block['content'])) {
+      const inner = block['content']
+      if (inner['type'] === 'text' && typeof inner['text'] === 'string') {
+        parts.push(inner['text'])
+      }
+    }
+  }
+  return capToolDetail(parts.join('\n'))
+}
+
+interface AcpToolVocabulary {
+  /** The tool name Manta's permission rules and summaries speak (Claude's vocabulary). */
+  ruleToolName: string
+  /** The input in that vocabulary, for rule matching and summaries. */
+  input: Record<string, unknown>
+  /** The name shown in tool rows and the approval card (agy's own name/kind). */
+  displayName: string
+}
+
+/**
+ * Map an ACP tool call onto the vocabulary Manta's rules and summaries
+ * already speak: a command execution is a Bash call with {command}, a
+ * file edit/read is an Edit/Read with {file_path}, and so on — the same
+ * normalization Orca's dialect applies to agy's field variants, taken
+ * one step further so stored always-allow rules evaluate identically
+ * for every provider. Anything unrecognized keeps agy's own name and
+ * raw input (a content-scoped rule then simply never matches it, which
+ * is the conservative outcome).
+ */
+function acpToolVocabulary(toolCall: Record<string, unknown>): AcpToolVocabulary {
+  const rawInput = isRecord(toolCall['rawInput']) ? toolCall['rawInput'] : {}
+  const kind = typeof toolCall['kind'] === 'string' ? toolCall['kind'] : undefined
+  const name =
+    typeof toolCall['name'] === 'string' && toolCall['name'] ? toolCall['name'] : undefined
+  const displayName = name ?? kind ?? 'tool'
+  const fields = acpCommandFields(rawInput)
+  if (fields.command) {
+    return {
+      ruleToolName: 'Bash',
+      input: { command: fields.command, ...(fields.cwd ? { cwd: fields.cwd } : {}) },
+      displayName
+    }
+  }
+  const pick = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      if (typeof rawInput[key] === 'string' && rawInput[key]) return rawInput[key] as string
+    }
+    return undefined
+  }
+  const path = pick('file_path', 'path', 'filePath', 'file')
+  if (kind === 'edit' && path) {
+    return { ruleToolName: 'Edit', input: { file_path: path }, displayName }
+  }
+  if (kind === 'read' && path) {
+    return { ruleToolName: 'Read', input: { file_path: path }, displayName }
+  }
+  if (kind === 'search') {
+    const pattern = pick('pattern', 'query', 'search', 'text')
+    if (pattern) return { ruleToolName: 'Grep', input: { pattern }, displayName }
+  }
+  if (kind === 'fetch') {
+    const url = pick('url')
+    if (url) return { ruleToolName: 'WebFetch', input: { url }, displayName }
+  }
+  return { ruleToolName: name ?? kind ?? 'tool', input: rawInput, displayName }
+}
+
+/** The one-line summary of an ACP tool call: agy's own title when it sent one. */
+function acpToolSummary(
+  toolCall: Record<string, unknown>,
+  vocab: AcpToolVocabulary
+): string {
+  const title = typeof toolCall['title'] === 'string' ? toolCall['title'].trim() : ''
+  if (title) return title
+  return approvalSummary(vocab.ruleToolName, vocab.input)
+}
+
+/** The capped JSON detail of an ACP tool call's raw input, for rows and prompts. */
+function acpToolDetail(toolCall: Record<string, unknown>): string {
+  return approvalDetail(isRecord(toolCall['rawInput']) ? toolCall['rawInput'] : {})
+}
+
+interface AcpPermissionOption {
+  optionId: string
+  name: string
+  kind: string
+  /** The `agy.security.warning` text this option carries, when it does. */
+  warning?: string
+}
+
+function parseAcpOptions(raw: unknown): AcpPermissionOption[] {
+  if (!Array.isArray(raw)) return []
+  const options: AcpPermissionOption[] = []
+  for (const option of raw) {
+    if (!isRecord(option)) continue
+    if (typeof option['optionId'] !== 'string' || !option['optionId']) continue
+    let warning: string | undefined
+    if (isRecord(option['_meta']) && isRecord(option['_meta']['agy.security.warning'])) {
+      const meta = option['_meta']['agy.security.warning']
+      const text =
+        (typeof meta['message'] === 'string' && meta['message'].trim()) ||
+        (typeof meta['title'] === 'string' && meta['title'].trim()) ||
+        ''
+      if (text) warning = text.slice(0, 512)
+    }
+    options.push({
+      optionId: option['optionId'],
+      name:
+        typeof option['name'] === 'string' && option['name']
+          ? option['name']
+          : option['optionId'],
+      kind: typeof option['kind'] === 'string' ? option['kind'] : '',
+      ...(warning ? { warning } : {})
+    })
+  }
+  return options
+}
+
+/** A pending ACP permission request, held until the owner answers (or it is dismissed). */
+interface PendingAcpApproval {
+  toolCallId: string
+  vocab: AcpToolVocabulary
+  allowOnceId?: string
+  allowAlwaysId?: string
+  rejectId?: string
+  /** The rule stored for this bot if the owner picks 常に許可. */
+  persistRule?: PermissionRule
+  settle: (result: unknown) => void
+}
+
+/** One field of an elicitation form, aligned with the question it was shown as. */
+interface AcpFormField {
+  key: string
+  otherKey?: string
+  type: string
+  choices?: { value: string; label: string }[]
+  hasOtherChoice: boolean
+  /** The prompt this field was shown as; null when beyond the display cap. */
+  prompt: QuestionPrompt | null
+  /** A plain text field (the NOT_SHOWN fill applies to these past the cap). */
+  plainText: boolean
+}
+
+/** A pending ACP question: an interaction_ permission request, or a form elicitation. */
+type PendingAcpQuestion =
+  | {
+      flavor: 'interaction'
+      questionText: string
+      options: AcpPermissionOption[]
+      settle: (result: unknown) => void
+    }
+  | {
+      flavor: 'form'
+      fields: AcpFormField[]
+      settle: (result: unknown) => void
+    }
+
+/** How many questions one form may put on the panel at once (Orca caps grouped prompts the same way). */
+const ACP_FORM_QUESTION_CAP = 6
+const ACP_FORM_NOT_SHOWN = `Not shown to the user: Manta shows at most ${ACP_FORM_QUESTION_CAP} questions at once. Ask again.`
+const ACP_QUESTION_FORM_MESSAGE = /^The agent has (?:a question|\d+ questions)\.$/
+/** agy's empty-reply retry notice (the dialect's RETRY_NOTICE): provider noise, not reply text. */
+const ACP_RETRY_NOTICE = /^\s*\u26a0 (Model produced invalid output\.)\s*$/
+/** How long a session/cancel gets to settle the prompt before the tree is killed. */
+const AGY_STOP_GRACE_MS = 3000
+
+/**
+ * Parse an elicitation form's properties into panel questions plus the
+ * field map the reply is built from — Orca's form presentation reduced
+ * to Manta's panel: enum/oneOf fields become options, arrays become
+ * multi-select, booleans become Yes/No, and a field with no choices is
+ * answered with the panel's free-text box. A `<key>_other`-style text
+ * companion is folded into its field instead of being asked separately.
+ */
+function parseAcpFormFields(
+  properties: Record<string, unknown>,
+  required: ReadonlySet<string>,
+  message: string
+): AcpFormField[] {
+  const isTextCompanion = (candidate: string): boolean => {
+    const other = properties[candidate]
+    if (!isRecord(other)) return false
+    return (
+      other['type'] === 'string' &&
+      !other['enum'] &&
+      !other['oneOf'] &&
+      other['format'] === undefined &&
+      !required.has(candidate)
+    )
+  }
+  const choicesOf = (
+    property: Record<string, unknown>
+  ): { value: string; label: string; description?: string }[] | undefined => {
+    if (property['type'] === 'boolean') {
+      return [
+        { value: 'true', label: 'Yes' },
+        { value: 'false', label: 'No' }
+      ]
+    }
+    const items = isRecord(property['items']) ? property['items'] : {}
+    const oneOf = property['type'] === 'array' ? items['oneOf'] : property['oneOf']
+    const anyOf = property['type'] === 'array' ? items['anyOf'] : undefined
+    const listed = Array.isArray(oneOf) ? oneOf : Array.isArray(anyOf) ? anyOf : undefined
+    if (listed) {
+      const choices: { value: string; label: string; description?: string }[] = []
+      for (const choice of listed) {
+        if (!isRecord(choice) || typeof choice['const'] !== 'string') continue
+        choices.push({
+          value: choice['const'],
+          label:
+            typeof choice['title'] === 'string' && choice['title']
+              ? choice['title']
+              : choice['const'],
+          ...(typeof choice['description'] === 'string'
+            ? { description: choice['description'] }
+            : {})
+        })
+      }
+      return choices
+    }
+    const values = property['type'] === 'array' ? items['enum'] : property['enum']
+    if (Array.isArray(values)) {
+      return values
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => ({ value, label: value }))
+    }
+    return undefined
+  }
+
+  const otherKeys = new Map<string, string>()
+  const otherChoiceKeys = new Set<string>()
+  for (const [key, raw] of Object.entries(properties)) {
+    if (!isRecord(raw)) continue
+    const choices = choicesOf(raw)
+    if (choices?.some((choice) => choice.value === 'other') && isTextCompanion(`${key}_other`)) {
+      otherKeys.set(key, `${key}_other`)
+      otherChoiceKeys.add(key)
+      continue
+    }
+    if (
+      required.has(key) ||
+      (raw['type'] !== 'string' && raw['type'] !== 'array') ||
+      !(raw['enum'] || raw['oneOf'] || raw['type'] === 'array')
+    ) {
+      continue
+    }
+    const suffix = ['__other', '_custom', '_other'].find((candidate) =>
+      isTextCompanion(key + candidate)
+    )
+    if (suffix) otherKeys.set(key, key + suffix)
+  }
+  const companions = new Set(otherKeys.values())
+
+  const fields: AcpFormField[] = []
+  let asked = 0
+  for (const [key, raw] of Object.entries(properties)) {
+    if (companions.has(key) || !isRecord(raw)) continue
+    const type = typeof raw['type'] === 'string' ? raw['type'] : 'string'
+    if (!['string', 'array', 'boolean', 'number', 'integer'].includes(type)) continue
+    const choices = choicesOf(raw)
+    const title = typeof raw['title'] === 'string' ? raw['title'] : undefined
+    const description =
+      typeof raw['description'] === 'string' ? raw['description'] : undefined
+    let prompt: QuestionPrompt | null = null
+    if (asked < ACP_FORM_QUESTION_CAP) {
+      asked += 1
+      // The form's message is shared context: it opens the first card —
+      // except agy's question forms, whose message is only a count and
+      // whose fields carry the real questions (the dialect blanks it).
+      const shared =
+        message && !ACP_QUESTION_FORM_MESSAGE.test(message) && asked === 1 ? [message] : []
+      const own = [title, description].filter(Boolean) as string[]
+      prompt = {
+        question: [...new Set([...shared, ...own])].join('\n\n') || key,
+        ...(title ? { header: title } : {}),
+        multiSelect: type === 'array',
+        options: (choices ?? []).map((choice) => ({
+          label: choice.label,
+          ...(choice.description ? { description: choice.description } : {})
+        }))
+      }
+    }
+    fields.push({
+      key,
+      ...(otherKeys.get(key) ? { otherKey: otherKeys.get(key) } : {}),
+      type,
+      ...(choices ? { choices } : {}),
+      hasOtherChoice: otherChoiceKeys.has(key),
+      prompt,
+      plainText: !choices
+    })
+  }
+  return fields
+}
+
+/** A form field's text answer as its schema value (a number field sends a number when it reads as one). */
+function acpFormTextValue(type: string, text: string): string | number {
+  if (type !== 'number' && type !== 'integer') return text
+  const value = Number(text)
+  return (type === 'integer' ? Number.isInteger(value) : Number.isFinite(value))
+    ? value
+    : text
+}
+
+/**
+ * Build an elicitation reply's content from the owner's answers (keyed
+ * by question text, the panel's convention): a picked option sends its
+ * schema value, free text goes to the field's `_other` companion when
+ * it has one and is otherwise the field's write-in value, and a skipped
+ * field is simply left out. Mirrors Orca's form reply mapping.
+ */
+function buildAcpFormContent(
+  fields: AcpFormField[],
+  answers: QuestionAnswers
+): Record<string, unknown> {
+  const content: Record<string, unknown> = {}
+  for (const field of fields) {
+    if (!field.prompt) {
+      // Past the display cap: a plain text field gets the not-shown
+      // note (Orca's move); anything else is left out entirely.
+      if (field.plainText) content[field.key] = ACP_FORM_NOT_SHOWN
+      if (field.otherKey) content[field.otherKey] = ACP_FORM_NOT_SHOWN
+      continue
+    }
+    const raw = answers[field.prompt.question]
+    if (raw === undefined) continue
+    const values = Array.isArray(raw) ? raw : [raw]
+    if (!field.choices) {
+      const text = values.join(' ')
+      if (text) content[field.key] = acpFormTextValue(field.type, text)
+      continue
+    }
+    const consts: string[] = []
+    const extras: string[] = []
+    for (const value of values) {
+      const choice = field.choices.find((candidate) => candidate.label === value)
+      if (choice) consts.push(choice.value)
+      else if (value) extras.push(value)
+    }
+    if (field.type === 'array') {
+      const list = [...consts]
+      if (extras.length > 0) {
+        if (field.otherKey) {
+          if (field.hasOtherChoice) list.push('other')
+          content[field.otherKey] = extras.join(' ')
+        } else {
+          list.push(...extras)
+        }
+      }
+      if (list.length > 0) content[field.key] = list
+    } else if (consts.length > 0) {
+      content[field.key] =
+        field.type === 'boolean' ? consts[0] === 'true' : consts[0]
+      if (extras.length > 0 && field.otherKey) {
+        content[field.otherKey] = extras.join(' ')
+      }
+    } else if (extras.length > 0) {
+      if (field.otherKey) {
+        if (field.hasOtherChoice) content[field.key] = 'other'
+        content[field.otherKey] = extras.join(' ')
+      } else {
+        content[field.key] = extras[0]!
+      }
+    }
+  }
+  return content
+}
+
+/**
+ * Antigravity CLI (agy) runs as one long-lived process per bot speaking
+ * ACP — the Agent Client Protocol, JSON-RPC 2.0 over stdio with NDJSON
+ * framing — via `agy acp`. Manta originally drove agy through print
+ * mode's stream-json, which has no permission channel at all (ask mode
+ * had to degrade to plan-only); ACP is the route Orca takes, and it
+ * carries everything the other providers have: streamed replies, tool
+ * calls, `session/request_permission` approvals, and questions. The
+ * protocol shapes and the agy-specific behaviors below are grounded in
+ * Orca's ACP implementation and its antigravity dialect (the owner's
+ * Orca-first rule); the fine details remain provisional until the
+ * real-machine check, like the rest of agy's support.
  *
  * - The account is pinned by HOME (accountEnv): agy's state lives under
  *   $HOME/.gemini/, so the account folder is the process HOME. The bot
- *   home is still the cwd, so the bot reads and updates its own files.
- * - Persona goes through GEMINI.md in the bot home, rewritten at spawn:
- *   agy reads GEMINI.md context files (its rules channel), and no
- *   --append-system-prompt equivalent is recorded for it. The account
- *   side's ~/.gemini/GEMINI.md is never written — it is shared by every
- *   bot on that account, so per-bot persona does not belong there.
- * - Conversations resume with --conversation <id>; the id is learned
- *   from the stream (init/result messages) and persisted in session.json
- *   like the other providers' handles.
- * - Permissions: full mode is --dangerously-skip-permissions. Print mode
- *   has NO interactive approval channel (no can_use_tool equivalent is
- *   recorded), so ask mode maps to --mode plan — the only recorded mode
- *   that cannot execute anything — instead of faking approvals. An ask
- *   agy bot plans; executing is what full mode is for. (BENCHMARK §2.)
- * - Stop kills the process tree (no interrupt channel is recorded);
- *   the next send respawns and resumes the conversation.
- * - Stream shapes are parsed tolerantly: text deltas when they come,
- *   complete-message text blocks when they don't, and a string result
- *   as the last resort, so a turn still answers if agy's print mode
- *   turns out not to stream partials.
+ *   home is the session cwd, so the bot reads and updates its own files.
+ * - Launch args follow Orca's launch spec: `acp`, plus
+ *   --dangerously-skip-permissions in full mode. Ask mode is plain
+ *   `agy acp`: approvals arrive as session/request_permission.
+ * - Persona: when initialize advertises agy's system-prompt capability
+ *   (agentCapabilities._meta.antigravity.systemPrompt.append), the
+ *   bot's instructions ride on session/new's _meta
+ *   (antigravity.systemPrompt.append — Orca's delivery, kept with the
+ *   session, so a reopened conversation is not re-appended) and a
+ *   Manta-written GEMINI.md is removed so the text is not delivered
+ *   twice. Otherwise the instructions go to the bot home's GEMINI.md,
+ *   agy's context-file channel, as before. The account side's
+ *   ~/.gemini/GEMINI.md is never written — it is shared by every bot
+ *   on that account.
+ * - Resume: the ACP session id is persisted in session.json (the
+ *   agyConversationId slot). A stored id is reopened with session/load
+ *   when the agent advertises loadSession, else session/resume; the
+ *   history a load replays is swallowed (Manta's journal is the
+ *   record). An id the provider no longer knows is forgotten and the
+ *   turn proceeds on a fresh session with the standard notice; the
+ *   dialect's session-loss shapes (see failures.ts) get the same
+ *   fallback when they surface mid-conversation.
+ * - Permissions: session/request_permission is routed into the same
+ *   approval flow as Claude's can_use_tool — stored always-allow rules
+ *   first (an auto-allow selects allow_once, so Manta's store stays
+ *   the only persistent grant), then the owner's card, whose
+ *   常に許可 answers with agy's allow_always option and stores the
+ *   rule this call defines. Options carrying an `agy.security.warning`
+ *   show the warning on the card. In full mode a permission request is
+ *   answered allow_once at once (Orca's full-access handler does the
+ *   same) — except questions, which are never auto-approved.
+ * - Questions arrive two ways: as request_permission whose toolCallId
+ *   starts with `interaction_` (the answer must select exactly one
+ *   offered option; free text cannot be carried, so an unmappable
+ *   answer cancels), and as elicitation/create form requests (Manta
+ *   declares the form capability; fields map to the question panel and
+ *   answers map back to schema values).
+ * - Stop is session/cancel: the prompt settles as cancelled and the
+ *   partial reply stands. A cancel the agent ignores for the grace
+ *   period falls back to the process-tree kill (the Codex pattern).
+ * - Failures: agy reports many failures as standalone "⚠ …" reply
+ *   chunks (quota stops, executor errors) rather than prompt errors;
+ *   those are classified in failures.ts (the dialect's notice shapes)
+ *   and end the turn as errors instead of streaming as reply text.
+ *   Prompt RPC errors classify the same way, with "Authentication
+ *   required" (-32000) read as not_authenticated.
+ *
+ * Deliberately not ported from Orca's dialect: subagent/child-session
+ * relays, model families and effort options, compaction and usage
+ * updates, plan updates, slash-command handling, and the poisoned-model
+ * session replacement machinery (its session-loss shapes ARE covered
+ * by the generic fallback). fs/terminal client capabilities are not
+ * declared, so agy cannot ask this host to read files or run commands
+ * on its behalf.
  */
 class AgySession implements BotSession {
   private child: ChildProcess | null = null
-  private buffer = ''
+  private peer: AcpPeer | null = null
   /** The child's last stderr output, kept so an unexpected exit can say why. */
   private stderrTail = ''
-  /** True between a send and its result; an exit inside that window is a failure. */
+  /** True between a send and its settlement; an exit inside that window is a failure. */
   private turnActive = false
+  /** The turn in flight has been finalized (exactly-once settlement across async paths). */
+  private turnSettled = true
   /** Set by dispose(): an exit it causes is expected and stays silent. */
   private disposed = false
-  /** The provider conversation id, learned from the CLI and persisted per bot. */
-  private conversationId: string | null = null
-  private conversationIdLoaded = false
-  /** Whether the current child was spawned with --conversation. */
+  /** The ACP session id, learned from session/new and persisted per bot. */
+  private sessionId: string | null = null
+  private sessionIdLoaded = false
+  /** Whether the live session was opened by load/resume of the stored id. */
   private spawnResumed = false
   /** A failed resume is retried fresh at most once per incident. */
   private resumeRetried = false
-  /** The user text of the turn in flight, so a failed resume can re-send it. */
+  /** The stored session turned out to be gone during the handshake; the turn gets the notice. */
+  private lostStoredSession = false
+  /** Why the handshake failed, for the send waiting on it to report. */
+  private handshakeError: unknown = null
+  /** The user text of the turn in flight, so a lost session can re-send it. */
   private pendingText: string | null = null
   /** Whether any assistant text has been emitted for the turn in flight. */
   private textThisTurn = false
-  /** Whether this process ever streamed a text delta (see handleContentBlocks). */
-  private sawStreamDelta = false
-  /** Children whose exit was already handled by the resume fallback. */
-  private silenced = new WeakSet<ChildProcess>()
-  /** Tool calls announced in the stream whose result has not arrived yet. */
+  /** True while a session/load call is in flight: its history replay is swallowed. */
+  private replaying = false
+  /** A failure notice seen in this turn's reply chunks, applied when the prompt settles. */
+  private turnFailure: { message: string; failure: FailureInfo } | null = null
+  /** A reply notice said the session is lost: it is dropped when the turn settles. */
+  private sessionLost = false
+  /** requestId → the pending permission request, held until the owner answers. */
+  private pendingApprovals = new Map<string, PendingAcpApproval>()
+  /** requestId → a pending question (interaction_ request or form elicitation). */
+  private pendingQuestions = new Map<string, PendingAcpQuestion>()
+  /** Tool call ids a stored rule auto-allowed; their tool rows carry the note. */
+  private autoAllowedTools = new Set<string>()
+  /** Tool calls announced in updates whose completion has not arrived yet. */
   private pendingTools = new Map<string, { tool: string; summary: string }>()
-  /** True between the owner's stop (the tree kill) and the exit landing. */
-  private stopped = false
+  /** Children whose exit was already handled by the session-loss fallback. */
+  private silenced = new WeakSet<ChildProcess>()
+  /** True between the owner's stop and the turn's finalization. */
+  private stopping = false
+  /** Grace timer for a cancel the agent never honors; kills the tree. */
+  private stopTimer: NodeJS.Timeout | null = null
+  /** Counter for host-side request ids (approvals and questions). */
+  private requestCounter = 0
 
   constructor(
     private bot: BotDefinition,
@@ -1661,46 +2173,17 @@ class AgySession implements BotSession {
       this.emit({ type: 'turn_end' })
       return null
     }
-    const args = [
-      '-p',
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json'
-    ]
-    if (this.bot.permissionMode === 'full') {
-      args.push('--dangerously-skip-permissions')
-    } else {
-      // No approval channel exists in print mode: ask maps to the plan
-      // mode, which cannot execute (see the class comment).
-      args.push('--mode', 'plan')
-    }
-    if (!this.conversationIdLoaded) {
-      this.conversationId = loadProviderSession(this.bot.name).agyConversationId ?? null
-      this.conversationIdLoaded = true
-    }
-    // Resume the provider conversation when a previous run left an id
-    // behind. The journal in the bot folder is the record either way;
-    // this only restores the agent's own context.
-    this.spawnResumed = this.conversationId !== null
-    if (this.conversationId) args.push('--conversation', this.conversationId)
-
-    // The home the agent is about to run in: today's daily notes file
-    // exists, and GEMINI.md carries the bot's instructions (agy's
-    // context-file channel — the Codex AGENTS.md pattern).
-    ensureBotMemoryFiles(this.bot)
-    const instructions = botInstructions(this.bot)
-    if (instructions) {
-      writeFileSync(join(botDir(this.bot.name), 'GEMINI.md'), instructions + '\n')
-    }
+    // Orca's launch spec for agy ACP: the skip-permissions flag is the
+    // only difference full mode makes; ask mode relies on the
+    // request_permission channel.
+    const args = ['acp']
+    if (this.bot.permissionMode === 'full') args.push('--dangerously-skip-permissions')
     this.stderrTail = ''
-    this.sawStreamDelta = false
     const child = spawn(binary, args, {
       cwd: botDir(this.bot.name),
       env: baseEnv(this.bot),
       detached: true
     })
-    child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
     // stderr is drained (an unread pipe can fill and block the child) and
     // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -1709,41 +2192,46 @@ class AgySession implements BotSession {
     child.on('error', (err) => {
       if (this.silenced.has(child)) return
       if (this.child === child) this.child = null
-      // A spawn error while a stop is landing is the stop, not a failure.
-      if (this.stopped && !this.disposed) {
-        this.stopped = false
-        this.turnActive = false
-        this.pendingText = null
-        this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
-        this.emit({ type: 'turn_end' })
+      this.peer?.close()
+      this.peer = null
+      if (this.stopping && !this.disposed) {
+        this.finishStop()
         return
       }
       this.turnActive = false
+      this.turnSettled = true
       this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
       this.emit({ type: 'turn_end' })
     })
     child.on('exit', (code) => {
       if (this.silenced.has(child)) return
       if (this.child === child) this.child = null
-      // The process died because the owner stopped the turn: that is the
-      // stop landing, not a failure — no error, no resume fallback (the
-      // stored conversation is still valid; the next send resumes it).
-      if (this.stopped && !this.disposed) {
-        this.stopped = false
-        this.turnActive = false
-        this.pendingText = null
-        this.pendingTools.clear()
-        this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
-        this.emit({ type: 'turn_end' })
+      // Reject the in-flight prompt and any handshake step; the turn's
+      // own settlement paths see turnSettled (set below) and stay out.
+      this.peer?.close()
+      this.peer = null
+      if (this.stopping && !this.disposed) {
+        this.finishStop()
         return
       }
+      for (const [requestId, pending] of this.pendingApprovals) {
+        pending.settle({ outcome: { outcome: 'cancelled' } })
+        this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+      }
+      this.pendingApprovals.clear()
+      for (const [requestId, pending] of this.pendingQuestions) {
+        pending.settle(
+          pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
+        )
+        this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+      }
+      this.pendingQuestions.clear()
       this.pendingTools.clear()
-      // A resume the provider no longer knows fails before any reply:
-      // retry the turn on a fresh conversation instead of erroring.
-      if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
-      if (!this.disposed && this.turnActive) {
-        // The process died mid-turn without a result: say so, with what
-        // it printed last, instead of the reply silently stopping.
+      if (!this.disposed && this.turnActive && !this.turnSettled) {
+        // The process died mid-turn without settling the prompt: say
+        // so, with what it printed last, instead of the reply silently
+        // stopping.
+        this.turnSettled = true
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
@@ -1755,183 +2243,201 @@ class AgySession implements BotSession {
       this.emit({ type: 'exit' })
     })
     this.child = child
+    const peer = new AcpPeer(child, {
+      onRequest: (method, params) => this.handleAgentRequest(method, params),
+      onNotification: (method, params) => this.handleNotification(method, params)
+    })
+    this.peer = peer
+    // Kick off initialize + session open; send() awaits its outcome.
+    void this.handshake(child, peer)
     return child
   }
 
-  private writeLine(value: unknown): void {
-    this.child?.stdin?.write(JSON.stringify(value) + '\n')
-  }
+  /** The handshake promise for the current child, and the child it belongs to. */
+  private readyPromise: Promise<boolean> | null = null
+  private readyChild: ChildProcess | null = null
 
-  private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString('utf8')
-    let index = this.buffer.indexOf('\n')
-    while (index >= 0) {
-      const line = this.buffer.slice(0, index)
-      this.buffer = this.buffer.slice(index + 1)
-      if (line.trim()) this.handleLine(line)
-      index = this.buffer.indexOf('\n')
-    }
-  }
+  /**
+   * initialize + session open for a fresh child. Resolves true when a
+   * session is open and prompts may flow; false when the child went
+   * away or the open failed (handshakeError says why, for the send
+   * waiting on it). Runs once per child.
+   */
+  private handshake(child: ChildProcess, peer: AcpPeer): Promise<boolean> {
+    if (this.readyPromise && this.readyChild === child) return this.readyPromise
+    this.readyChild = child
+    this.handshakeError = null
+    const run = (async (): Promise<boolean> => {
+      try {
+        const initialized = await peer.call('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: { elicitation: { form: {} } },
+          clientInfo: { name: 'Manta', version: '1' }
+        })
+        if (this.disposed || this.child !== child) return false
+        const caps = isRecord(initialized) ? initialized['agentCapabilities'] : undefined
+        const meta = isRecord(caps) ? caps['_meta'] : undefined
+        const agyMeta = isRecord(meta) ? meta['antigravity'] : undefined
+        const systemPrompt = isRecord(agyMeta) ? agyMeta['systemPrompt'] : undefined
+        const takesSystemPrompt =
+          isRecord(systemPrompt) && systemPrompt['append'] === true
 
-  private handleLine(line: string): void {
-    let msg: {
-      type?: string
-      conversation_id?: string
-      conversationId?: string
-      session_id?: string
-      event?: { type?: string; delta?: { type?: string; text?: string } }
-      message?: { role?: string; content?: unknown }
-      is_error?: boolean
-      result?: unknown
-    }
-    try {
-      msg = JSON.parse(line) as typeof msg
-    } catch {
-      return
-    }
-    // The conversation id may ride on the init message or on results;
-    // the field's exact name is one of the provisional points, so the
-    // recorded variants are all accepted.
-    const conversationId =
-      (typeof msg.conversation_id === 'string' && msg.conversation_id) ||
-      (typeof msg.conversationId === 'string' && msg.conversationId) ||
-      (typeof msg.session_id === 'string' && msg.session_id) ||
-      null
-    if (conversationId) this.learnConversationId(conversationId)
-
-    if (
-      msg.type === 'stream_event' &&
-      msg.event?.type === 'content_block_delta' &&
-      msg.event.delta?.type === 'text_delta' &&
-      typeof msg.event.delta.text === 'string'
-    ) {
-      this.sawStreamDelta = true
-      this.textThisTurn = true
-      this.emit({ type: 'text', text: msg.event.delta.text })
-    } else if (
-      (msg.type === 'assistant' || msg.type === 'user') &&
-      Array.isArray(msg.message?.content)
-    ) {
-      // Complete messages carry the tool blocks; their text blocks are
-      // used only when this process never streams deltas (below).
-      this.handleContentBlocks(msg.message.content, msg.type)
-    } else if (msg.type === 'result') {
-      if (msg.is_error) {
-        // An error result on a resumed spawn may mean the provider
-        // forgot the conversation: retry fresh before surfacing it.
-        if (this.tryResumeFallback()) return
-        this.turnActive = false
-        const message =
-          typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
-        this.emit({ type: 'error', message, failure: classifyFailureText(message) })
-      } else {
-        this.turnActive = false
-        // If nothing streamed this turn, a string result is the reply.
-        if (!this.textThisTurn && typeof msg.result === 'string' && msg.result) {
-          this.textThisTurn = true
-          this.emit({ type: 'text', text: msg.result })
+        // The home the agent is about to run in: today's daily notes
+        // file exists, and the persona is in place — in GEMINI.md when
+        // that is the channel, removed from it when _meta carries the
+        // text instead (so the instructions are not delivered twice).
+        ensureBotMemoryFiles(this.bot)
+        const instructions = botInstructions(this.bot)
+        const geminiPath = join(botDir(this.bot.name), 'GEMINI.md')
+        if (takesSystemPrompt) {
+          if (
+            existsSync(geminiPath) &&
+            readFileSync(geminiPath, 'utf8') === instructions + '\n'
+          ) {
+            rmSync(geminiPath)
+          }
+        } else if (instructions) {
+          writeFileSync(geminiPath, instructions + '\n')
         }
-        this.pendingText = null
-        this.resumeRetried = false
+
+        if (!this.sessionIdLoaded) {
+          this.sessionId = loadProviderSession(this.bot.name).agyConversationId ?? null
+          this.sessionIdLoaded = true
+        }
+        const storedId = this.sessionId
+        let opened = false
+        if (storedId) {
+          const loadCap = isRecord(caps) && caps['loadSession'] === true
+          const sessionCaps = isRecord(caps) ? caps['sessionCapabilities'] : undefined
+          const resumeCap = isRecord(sessionCaps) && sessionCaps['resume'] != null
+          if (loadCap) opened = await this.tryOpenStored(peer, 'session/load', storedId)
+          if (!opened && resumeCap) {
+            opened = await this.tryOpenStored(peer, 'session/resume', storedId)
+          }
+          if (this.disposed || this.child !== child) return false
+          if (opened) {
+            this.spawnResumed = true
+          } else {
+            // The provider no longer knows the stored session: forget
+            // it and open fresh; the turn is told via the notice.
+            this.sessionId = null
+            saveProviderSession(this.bot.name, { agyConversationId: undefined })
+            this.lostStoredSession = true
+          }
+        }
+        if (!opened) {
+          const params: Record<string, unknown> = {
+            cwd: botDir(this.bot.name),
+            mcpServers: []
+          }
+          if (takesSystemPrompt && instructions) {
+            params['_meta'] = { antigravity: { systemPrompt: { append: instructions } } }
+          }
+          const result = await peer.call('session/new', params)
+          if (this.disposed || this.child !== child) return false
+          const newId =
+            isRecord(result) && typeof result['sessionId'] === 'string'
+              ? result['sessionId']
+              : null
+          if (!newId) {
+            throw new AcpRpcError(-32603, 'Antigravity did not return a session id.')
+          }
+          this.learnSessionId(newId)
+          this.spawnResumed = false
+        }
+        return true
+      } catch (error) {
+        if (this.disposed || this.child !== child) return false
+        this.handshakeError = error
+        return false
       }
-      this.emit({ type: 'turn_end' })
+    })()
+    this.readyPromise = run
+    return run
+  }
+
+  /** Try to reopen the stored session; false when the agent refuses or errors. */
+  private async tryOpenStored(
+    peer: AcpPeer,
+    method: 'session/load' | 'session/resume',
+    sessionId: string
+  ): Promise<boolean> {
+    // A load replays the session's history as session/update
+    // notifications; they are swallowed while the call is in flight —
+    // Manta's journal is the record, and the replay is not new reply.
+    this.replaying = method === 'session/load'
+    try {
+      await peer.call(method, {
+        sessionId,
+        cwd: botDir(this.bot.name),
+        mcpServers: []
+      })
+      return true
+    } catch {
+      return false
+    } finally {
+      this.replaying = false
     }
   }
 
-  /** Record the provider conversation id (in memory and on disk) when it changes. */
-  private learnConversationId(id: string): void {
-    if (this.conversationId === id) return
-    this.conversationId = id
-    this.conversationIdLoaded = true
+  /** Record the ACP session id (in memory and on disk) when it changes. */
+  private learnSessionId(id: string): void {
+    if (this.sessionId === id) return
+    this.sessionId = id
+    this.sessionIdLoaded = true
     saveProviderSession(this.bot.name, { agyConversationId: id })
   }
 
   /**
-   * If the current spawn resumed a stored conversation and the turn
-   * failed before any assistant text arrived, the likeliest cause is
-   * that the provider no longer knows that conversation. Forget the
-   * stored id, tell the user the context restarted (the journal is
-   * untouched), and re-send the pending message on a fresh conversation.
-   * Runs at most once per incident.
+   * Forget the stored session and drop the process: the next send
+   * respawns and opens a fresh session. Used when the agent reports
+   * the session is gone (the dialect's session-loss shapes).
    */
-  private tryResumeFallback(): boolean {
-    if (
-      !this.spawnResumed ||
-      this.resumeRetried ||
-      this.textThisTurn ||
-      this.disposed ||
-      this.pendingText === null
-    ) {
-      return false
-    }
-    this.resumeRetried = true
-    this.conversationId = null
+  private dropSession(): void {
+    this.sessionLost = false
+    this.sessionId = null
     saveProviderSession(this.bot.name, { agyConversationId: undefined })
-    const old = this.child
-    if (old) {
-      // Its exit is expected now and must not surface as an error or an
-      // 'exit' event (the retried turn is already under way by then).
-      this.silenced.add(old)
-      if (this.child === old) this.child = null
-      old.kill()
+    const child = this.child
+    if (child) {
+      this.silenced.add(child)
+      if (this.child === child) this.child = null
+      this.peer?.close()
+      this.peer = null
+      this.readyPromise = null
+      this.readyChild = null
+      this.killTree(child)
     }
-    this.turnActive = false
-    this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
-    this.send(this.pendingText)
-    return true
   }
 
-  /**
-   * Turn the tool blocks of complete stream messages into tool events
-   * (the Claude normalization, minus the approval channel agy does not
-   * have): a tool_use block starts a row, its tool_result ends it. Text
-   * blocks are emitted only when this process never streams partial
-   * deltas, so the reply still arrives whole instead of not at all.
-   */
-  private handleContentBlocks(content: unknown[], from: 'assistant' | 'user'): void {
-    for (const block of content) {
-      if (!isRecord(block)) continue
-      if (from === 'assistant' && block['type'] === 'text') {
-        if (!this.sawStreamDelta && typeof block['text'] === 'string' && block['text']) {
-          this.textThisTurn = true
-          this.emit({ type: 'text', text: block['text'] })
+  /** Classify an ACP-side failure (handshake or prompt) into the chat's error shape. */
+  private classifyAcpError(error: unknown): { message: string; failure: FailureInfo } {
+    const words =
+      error instanceof AcpRpcError
+        ? `${error.message}\n${acpDataWords(error.data)}`
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    // agy answers "Authentication required" alone (error -32000): the
+    // account behind this bot is not signed in.
+    if (
+      error instanceof AcpRpcError &&
+      (error.code === -32000 || /^authentication required/i.test(error.message.trim()))
+    ) {
+      return { message: error.message, failure: { kind: 'not_authenticated' } }
+    }
+    const quota = matchAgyQuota(words)
+    if (quota) {
+      return {
+        message: error instanceof Error ? error.message : String(error),
+        failure: {
+          kind: 'usage_limit',
+          ...(quota.resetsAt ? { resetsAt: new Date(quota.resetsAt).toISOString() } : {})
         }
-      } else if (from === 'assistant' && block['type'] === 'tool_use') {
-        const id = typeof block['id'] === 'string' ? block['id'] : ''
-        if (!id || this.pendingTools.has(id)) continue
-        const tool =
-          typeof block['name'] === 'string' && block['name'] ? block['name'] : 'tool'
-        const input = isRecord(block['input']) ? block['input'] : {}
-        const summary = approvalSummary(tool, input)
-        this.pendingTools.set(id, { tool, summary })
-        this.emit({
-          type: 'tool',
-          phase: 'start',
-          id,
-          tool,
-          summary,
-          detail: approvalDetail(input)
-        })
-      } else if (from === 'user' && block['type'] === 'tool_result') {
-        const id = typeof block['tool_use_id'] === 'string' ? block['tool_use_id'] : ''
-        const pending = id ? this.pendingTools.get(id) : undefined
-        if (!pending) continue
-        this.pendingTools.delete(id)
-        // A tool result proves the session is alive and producing
-        // output; a later failure in this turn is not a forgotten-
-        // resume case.
-        this.textThisTurn = true
-        const detail = toolResultText(block['content'])
-        this.emit({
-          type: 'tool',
-          phase: 'end',
-          id,
-          tool: pending.tool,
-          summary: pending.summary,
-          ...(detail ? { detail } : {}),
-          failed: block['is_error'] === true
-        })
       }
+    }
+    return {
+      message: error instanceof Error ? error.message : String(error),
+      failure: classifyFailureText(words)
     }
   }
 
@@ -1939,39 +2445,576 @@ class AgySession implements BotSession {
     const child = this.ensure()
     if (!child) return
     this.turnActive = true
+    this.turnSettled = false
     this.pendingText = text
     this.textThisTurn = false
-    this.writeLine({
-      type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] }
+    this.turnFailure = null
+    this.sessionLost = false
+    void this.runTurn(text)
+  }
+
+  private async runTurn(text: string): Promise<void> {
+    const ready = this.readyPromise
+    const ok = ready ? await ready : false
+    if (this.disposed || this.turnSettled) return
+    if (!ok) {
+      // The handshake failed (or the process went away, which the exit
+      // handler already reported if it settled the turn).
+      this.turnSettled = true
+      this.turnActive = false
+      const { message, failure } = this.classifyAcpError(
+        this.handshakeError ?? new Error('Antigravity session could not be opened.')
+      )
+      this.emit({ type: 'error', message, failure })
+      this.emit({ type: 'turn_end' })
+      // A child that survived its failed handshake would fail every
+      // later send the same way; drop it so the next send respawns and
+      // retries the open (the stored session id is untouched).
+      const child = this.child
+      if (child && !child.killed) {
+        this.silenced.add(child)
+        this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(child)
+      }
+      return
+    }
+    if (this.stopping) {
+      this.finishStop()
+      return
+    }
+    if (this.lostStoredSession) {
+      this.lostStoredSession = false
+      this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+    }
+    const peer = this.peer
+    const sessionId = this.sessionId
+    if (!peer || !sessionId) {
+      this.turnSettled = true
+      this.turnActive = false
+      this.emit({
+        type: 'error',
+        message: 'Antigravity session could not be opened.',
+        failure: { kind: 'unknown' }
+      })
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    try {
+      const result = await peer.call('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text }]
+      })
+      this.finishTurn(result)
+    } catch (error) {
+      this.failTurn(error)
+    }
+  }
+
+  /** Settle a prompt that answered: apply the turn's failure notice, if any, then end. */
+  private finishTurn(result: unknown): void {
+    if (this.turnSettled) return
+    if (this.stopping) {
+      this.finishStop()
+      return
+    }
+    this.turnSettled = true
+    this.turnActive = false
+    const stopReason =
+      isRecord(result) && typeof result['stopReason'] === 'string'
+        ? result['stopReason']
+        : 'end_turn'
+    if (this.turnFailure) {
+      const { message, failure } = this.turnFailure
+      this.turnFailure = null
+      this.emit({ type: 'error', message, failure })
+      if (this.sessionLost) this.dropSession()
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    if (stopReason === 'refusal') {
+      this.emit({
+        type: 'error',
+        message: 'Antigravity declined to answer this message (refusal).',
+        failure: { kind: 'unknown' }
+      })
+      if (this.sessionLost) this.dropSession()
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    this.pendingText = null
+    this.resumeRetried = false
+    if (this.sessionLost) this.dropSession()
+    this.emit({ type: 'turn_end' })
+  }
+
+  /** Settle a prompt that failed with an RPC error (or a closed connection). */
+  private failTurn(error: unknown): void {
+    if (this.turnSettled) return
+    if (this.stopping) {
+      this.finishStop()
+      return
+    }
+    this.turnSettled = true
+    this.turnActive = false
+    const words =
+      error instanceof AcpRpcError
+        ? `${error.message}\n${acpDataWords(error.data)}`
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    // A stored session the provider no longer knows fails before any
+    // reply: forget it and re-send the turn on a fresh session instead
+    // of reporting an error (the other providers' fallback, with the
+    // dialect's session-loss shapes as the trigger).
+    if (
+      this.spawnResumed &&
+      !this.resumeRetried &&
+      !this.textThisTurn &&
+      this.pendingText !== null &&
+      isAgySessionLostText(words, this.sessionId)
+    ) {
+      this.resumeRetried = true
+      this.dropSession()
+      this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+      this.send(this.pendingText)
+      return
+    }
+    if (isAgySessionLostText(words, this.sessionId)) this.dropSession()
+    const { message, failure } = this.classifyAcpError(error)
+    this.emit({ type: 'error', message, failure })
+    this.emit({ type: 'turn_end' })
+  }
+
+  private handleNotification(method: string, params: unknown): void {
+    if (method !== 'session/update') return
+    if (this.replaying) return
+    const record = isRecord(params) ? params : {}
+    if (
+      typeof record['sessionId'] === 'string' &&
+      this.sessionId &&
+      record['sessionId'] !== this.sessionId
+    ) {
+      return
+    }
+    const update = isRecord(record['update']) ? record['update'] : {}
+    this.handleUpdate(update)
+  }
+
+  private handleUpdate(update: Record<string, unknown>): void {
+    switch (update['sessionUpdate']) {
+      case 'agent_message_chunk': {
+        const content = isRecord(update['content']) ? update['content'] : {}
+        if (content['type'] !== 'text' || typeof content['text'] !== 'string') return
+        const text = content['text']
+        // A chunk that is wholly one of agy's failure notices is the
+        // turn's failure, not its reply (the dialect reads them the
+        // same way); it is applied when the prompt settles.
+        if (isAgyFailureNotice(text)) {
+          this.turnFailure = classifyAgyNotice(text)
+          if (isAgySessionLostText(text, this.sessionId)) this.sessionLost = true
+          return
+        }
+        if (ACP_RETRY_NOTICE.test(text)) return
+        this.textThisTurn = true
+        this.emit({ type: 'text', text })
+        return
+      }
+      case 'tool_call':
+      case 'tool_call_update':
+        this.handleToolUpdate(update)
+        return
+      default:
+        // Thoughts, plans, usage, mode/config updates: not displayed.
+        return
+    }
+  }
+
+  /**
+   * Turn ACP tool_call / tool_call_update updates into tool events: the
+   * first sighting starts the row, a completed/failed status ends it.
+   * The summary and detail follow the same normalization as the other
+   * providers (the dialect's command-field variants included).
+   */
+  private handleToolUpdate(update: Record<string, unknown>): void {
+    const id = typeof update['toolCallId'] === 'string' ? update['toolCallId'] : ''
+    if (!id) return
+    const status = typeof update['status'] === 'string' ? update['status'] : undefined
+    let pending = this.pendingTools.get(id)
+    if (!pending) {
+      const vocab = acpToolVocabulary(update)
+      const summary = acpToolSummary(update, vocab)
+      pending = { tool: vocab.displayName, summary }
+      this.pendingTools.set(id, pending)
+      this.emit({
+        type: 'tool',
+        phase: 'start',
+        id,
+        tool: pending.tool,
+        summary,
+        detail: acpToolDetail(update)
+      })
+    }
+    if (status !== 'completed' && status !== 'failed') return
+    this.pendingTools.delete(id)
+    // A tool result proves the session is alive and producing output;
+    // a later failure in this turn is not a lost-session case.
+    this.textThisTurn = true
+    let detail = acpOutputText(update['rawOutput']) || acpContentText(update['content'])
+    if (this.autoAllowedTools.delete(id)) {
+      detail = detail ? `${AUTO_ALLOWED_NOTE}\n${detail}` : AUTO_ALLOWED_NOTE
+    }
+    this.emit({
+      type: 'tool',
+      phase: 'end',
+      id,
+      tool: pending.tool,
+      summary: pending.summary,
+      ...(detail ? { detail } : {}),
+      failed: status === 'failed'
     })
   }
 
   /**
-   * Stop the turn in flight. No interrupt channel is recorded for agy's
-   * print mode, so stopping is the process-tree kill (the Codex
-   * pattern); the exit handler recognizes the stop and finalizes the
-   * turn (notice + turn_end) instead of reporting the kill as a
-   * failure. The next send respawns and resumes the conversation.
+   * Requests from the agent. Only the two Manta answers exist —
+   * permissions and form elicitation; everything else (fs, terminal,
+   * url elicitation, …) is refused -32601, since none of those
+   * capabilities were declared at initialize.
    */
-  stop(): void {
-    if (this.disposed || !this.turnActive) return
-    const child = this.child
-    if (!child) {
-      this.turnActive = false
-      this.pendingText = null
-      this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
-      this.emit({ type: 'turn_end' })
+  private async handleAgentRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === 'session/request_permission') return this.handlePermissionRequest(params)
+    if (method === 'elicitation/create') return this.handleElicitation(params)
+    throw new AcpRpcError(-32601, `Method not found: ${method}`)
+  }
+
+  /**
+   * session/request_permission: agy asks before running a tool, and
+   * the reply selects one of its offered options. Routed into the same
+   * approval flow as Claude's can_use_tool (see the class comment);
+   * `interaction_` tool calls are questions, handled separately and
+   * never auto-approved.
+   */
+  private handlePermissionRequest(params: unknown): Promise<unknown> {
+    const request = isRecord(params) ? params : {}
+    const toolCall = isRecord(request['toolCall']) ? request['toolCall'] : {}
+    const options = parseAcpOptions(request['options'])
+    const toolCallId =
+      typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : ''
+    if (!toolCallId || options.length === 0) {
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    if (
+      typeof request['sessionId'] === 'string' &&
+      this.sessionId &&
+      request['sessionId'] !== this.sessionId
+    ) {
+      throw new AcpRpcError(-32602, 'ACP request belongs to an unknown session')
+    }
+
+    if (toolCallId.startsWith('interaction_')) {
+      const questionText =
+        typeof toolCall['title'] === 'string' && toolCall['title']
+          ? toolCall['title']
+          : 'Question'
+      const requestId = `agy-q-${++this.requestCounter}`
+      const d = deferred<unknown>()
+      this.pendingQuestions.set(requestId, {
+        flavor: 'interaction',
+        questionText,
+        options,
+        settle: d.resolve
+      })
+      this.emit({
+        type: 'question_request',
+        requestId,
+        questions: [
+          {
+            question: questionText,
+            multiSelect: false,
+            options: options.map((option) => ({ label: option.name }))
+          }
+        ]
+      })
+      return d.promise
+    }
+
+    const vocab = acpToolVocabulary(toolCall)
+    const allowOnce = options.find((option) => option.kind === 'allow_once')
+    const allowAlways = options.find((option) => option.kind === 'allow_always')
+    const reject =
+      options.find((option) => option.kind === 'reject_once') ??
+      options.find((option) => option.kind === 'reject_always')
+    const warning = options.map((option) => option.warning).find(Boolean)
+
+    // Full mode already granted everything at launch; a request that
+    // still arrives is answered allow at once (Orca's full-access
+    // handler does the same). Questions above still prompt.
+    if (this.bot.permissionMode === 'full') {
+      const pick = allowOnce ?? allowAlways
+      return Promise.resolve(
+        pick
+          ? { outcome: { outcome: 'selected', optionId: pick.optionId } }
+          : { outcome: { outcome: 'cancelled' } }
+      )
+    }
+
+    // A stored always-allow rule answers before any prompt. The reply
+    // selects allow_once when offered, so Manta's store remains the
+    // only persistent grant (agy's own allow_always scope is agy's,
+    // and may be broader than the rule that matched).
+    const matched = findMatchingRule(
+      loadPermissionRules(this.bot.name),
+      vocab.ruleToolName,
+      vocab.input
+    )
+    if (matched && (allowOnce ?? allowAlways)) {
+      this.autoAllowedTools.add(toolCallId)
+      return Promise.resolve({
+        outcome: { outcome: 'selected', optionId: (allowOnce ?? allowAlways)!.optionId }
+      })
+    }
+
+    const requestId = `agy-a-${++this.requestCounter}`
+    const d = deferred<unknown>()
+    // What 常に許可 would store: the rule this call itself defines —
+    // subject-scoped when the call has a subject, else the whole tool
+    // (the same fallback Claude's flow uses when no suggestion rides
+    // along). Offered only when agy offered an allow_always option.
+    let persistRule: PermissionRule | undefined
+    if (allowAlways) {
+      const subject = ruleSubject(vocab.ruleToolName, vocab.input)
+      persistRule = subject
+        ? { toolName: vocab.ruleToolName, ruleContent: subject }
+        : { toolName: vocab.ruleToolName }
+    }
+    this.pendingApprovals.set(requestId, {
+      toolCallId,
+      vocab,
+      ...(allowOnce ? { allowOnceId: allowOnce.optionId } : {}),
+      ...(allowAlways ? { allowAlwaysId: allowAlways.optionId } : {}),
+      ...(reject ? { rejectId: reject.optionId } : {}),
+      ...(persistRule ? { persistRule } : {}),
+      settle: d.resolve
+    })
+    const detail = [warning ? `⚠ ${warning}` : null, acpToolDetail(toolCall)]
+      .filter(Boolean)
+      .join('\n\n')
+    this.emit({
+      type: 'approval_request',
+      requestId,
+      toolName: vocab.displayName,
+      summary: acpToolSummary(toolCall, vocab),
+      detail,
+      ...(persistRule ? { alwaysAllowLabel: ruleLabel(persistRule) } : {})
+    })
+    return d.promise
+  }
+
+  /**
+   * Answer a permission request. Allow/deny select the corresponding
+   * offered option; always-allow additionally stores the rule for this
+   * bot (permissions.json) and answers with agy's allow_always option.
+   * An answer whose option was never offered degrades to cancelled —
+   * the agent reads that as "no approval", never as a grant.
+   */
+  respondApproval(requestId: string, decision: ApprovalDecision): void {
+    const pending = this.pendingApprovals.get(requestId)
+    if (pending === undefined) return
+    this.pendingApprovals.delete(requestId)
+    if (decision === 'deny') {
+      pending.settle(
+        pending.rejectId
+          ? { outcome: { outcome: 'selected', optionId: pending.rejectId } }
+          : { outcome: { outcome: 'cancelled' } }
+      )
+    } else {
+      if (decision === 'allow_always') {
+        const rules = addPermissionRules(this.bot.name, [
+          pending.persistRule ?? { toolName: pending.vocab.ruleToolName }
+        ])
+        this.emit({ type: 'permission_rules', rules })
+      }
+      const pick =
+        decision === 'allow_always'
+          ? (pending.allowAlwaysId ?? pending.allowOnceId)
+          : (pending.allowOnceId ?? pending.allowAlwaysId)
+      pending.settle(
+        pick
+          ? { outcome: { outcome: 'selected', optionId: pick } }
+          : { outcome: { outcome: 'cancelled' } }
+      )
+    }
+    this.emit({ type: 'approval_resolved', requestId, decision })
+  }
+
+  /**
+   * elicitation/create with mode 'form': agy's question forms (and any
+   * other form) map onto the question panel — fields become questions,
+   * and the owner's answers map back to schema values in the reply.
+   * URL elicitation is refused: the capability was not declared.
+   */
+  private handleElicitation(params: unknown): Promise<unknown> {
+    const request = isRecord(params) ? params : {}
+    if (request['mode'] !== 'form') {
+      throw new AcpRpcError(-32602, 'Unsupported ACP elicitation mode')
+    }
+    const schema = isRecord(request['requestedSchema']) ? request['requestedSchema'] : {}
+    const properties = isRecord(schema['properties']) ? schema['properties'] : {}
+    const required = new Set(
+      Array.isArray(schema['required'])
+        ? schema['required'].filter((key): key is string => typeof key === 'string')
+        : []
+    )
+    const message = typeof request['message'] === 'string' ? request['message'] : ''
+    const fields = parseAcpFormFields(properties, required, message)
+    const asked = fields.filter((field) => field.prompt !== null)
+    if (asked.length === 0) {
+      throw new AcpRpcError(-32602, 'Unsupported ACP elicitation form')
+    }
+    const requestId = `agy-q-${++this.requestCounter}`
+    const d = deferred<unknown>()
+    this.pendingQuestions.set(requestId, { flavor: 'form', fields, settle: d.resolve })
+    this.emit({
+      type: 'question_request',
+      requestId,
+      questions: asked.map((field) => field.prompt!)
+    })
+    return d.promise
+  }
+
+  /**
+   * Answer a pending question. An interaction_ question accepts
+   * exactly one offered option and no free text (the dialect is
+   * explicit), so an answer that does not name one offered option
+   * cancels the request — the agent reads a cancellation, never a
+   * guess. A form's answers map back to schema values (see
+   * buildAcpFormContent).
+   */
+  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
+    if (pending.flavor === 'interaction') {
+      const value = answers[pending.questionText]
+      const option =
+        typeof value === 'string'
+          ? pending.options.find((candidate) => candidate.name === value)
+          : undefined
+      if (!option) {
+        pending.settle({ outcome: { outcome: 'cancelled' } })
+        this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+        return
+      }
+      pending.settle({ outcome: { outcome: 'selected', optionId: option.optionId } })
+      this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
       return
     }
-    this.stopped = true
-    this.killTree(child)
+    pending.settle({ action: 'accept', content: buildAcpFormContent(pending.fields, answers) })
+    this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
+  }
+
+  /** Dismiss a pending question without answering it. */
+  dismissQuestion(requestId: string): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
+    pending.settle(
+      pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
+    )
+    this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+  }
+
+  /**
+   * Stop the turn in flight: session/cancel asks the agent to end the
+   * prompt, which then settles as cancelled — the partial reply stands
+   * (SessionManager journals it, marked as stopped) and the session
+   * keeps its context. Pending approvals and questions are answered
+   * cancelled first: the cancel supersedes them. A cancel the agent
+   * ignores for the grace period falls back to the tree kill; the next
+   * send respawns and reopens the session.
+   */
+  stop(): void {
+    if (this.disposed || !this.turnActive || this.stopping) return
+    this.stopping = true
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle({ outcome: { outcome: 'cancelled' } })
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(
+        pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
+      )
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
+    this.pendingQuestions.clear()
+    if (!this.peer || !this.sessionId) {
+      this.finishStop()
+      return
+    }
+    this.peer.notify('session/cancel', { sessionId: this.sessionId })
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.stopping || !this.turnActive) return
+      const current = this.child
+      if (current) {
+        this.silenced.add(current)
+        if (this.child === current) this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(current)
+      }
+      this.finishStop()
+    }, AGY_STOP_GRACE_MS)
+  }
+
+  /**
+   * Finalize a stopped turn: the partial reply stands as the turn's
+   * answer, followed by the stop notice and the turn's end. Runs
+   * exactly once per stop — every stop path (cancel settlement, grace
+   * kill, process exit) funnels here, and the first one clears
+   * `stopping`.
+   */
+  private finishStop(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
+    this.turnActive = false
+    this.turnSettled = true
+    this.pendingText = null
+    this.pendingTools.clear()
+    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'turn_end' })
   }
 
   dispose(): void {
     this.disposed = true
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
     this.turnActive = false
+    for (const pending of this.pendingApprovals.values()) {
+      pending.settle({ outcome: { outcome: 'cancelled' } })
+    }
+    this.pendingApprovals.clear()
+    for (const pending of this.pendingQuestions.values()) {
+      pending.settle(
+        pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
+      )
+    }
+    this.pendingQuestions.clear()
     this.pendingTools.clear()
+    this.peer?.close()
+    this.peer = null
     if (this.child) this.killTree(this.child)
     this.child = null
   }
@@ -2209,22 +3252,23 @@ export class SessionManager {
   }
 
   /**
-   * Forward an approval decision to the bot's session. Only Claude Code
-   * sessions implement it: Codex runs one `codex exec` per turn with
-   * --sandbox workspace-write in ask mode and has no interactive approval
-   * channel, and Antigravity's print mode has none either (its ask mode
-   * maps to --mode plan), so a decision for those bots is a no-op by
-   * design.
+   * Forward an approval decision to the bot's session. Claude Code
+   * sessions implement it (can_use_tool) and Antigravity sessions do
+   * too (ACP session/request_permission); Codex runs one `codex exec`
+   * per turn with --sandbox workspace-write in ask mode and has no
+   * interactive approval channel, so a decision for a Codex bot is a
+   * no-op by design.
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
     this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
   }
 
   /**
-   * Forward the owner's answers to a bot's pending AskUserQuestion
-   * request. Only Claude Code sessions implement it — Codex and
-   * Antigravity have no question channel (see respondApproval) — so
-   * this is a no-op for other bots by design.
+   * Forward the owner's answers to a bot's pending question request.
+   * Claude Code (AskUserQuestion) and Antigravity (ACP interaction_
+   * requests and form elicitation) implement it — Codex has no
+   * question channel (see respondApproval) — so this is a no-op for
+   * Codex bots by design.
    */
   respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
     this.sessions.get(bot.name)?.respondQuestion?.(requestId, answers)
