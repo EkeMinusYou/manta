@@ -44,7 +44,27 @@ export interface LoginTarget {
   name: string
 }
 
-export type ApprovalDecision = 'allow' | 'deny'
+export type ApprovalDecision = 'allow' | 'deny' | 'allow_always'
+
+/** A stored always-allow rule for a bot (permissions.json in its folder). */
+export interface PermissionRule {
+  toolName: string
+  ruleContent?: string
+}
+
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+export interface QuestionPrompt {
+  question: string
+  header?: string
+  multiSelect: boolean
+  options: QuestionOption[]
+}
+
+export type QuestionAnswers = Record<string, string | string[]>
 
 /** One persisted conversation line, as read back from the bot's journal. */
 export interface JournalMessage {
@@ -81,8 +101,12 @@ export type SessionEvent =
       toolName: string
       summary: string
       detail: string
+      alwaysAllowLabel?: string
     }
   | { type: 'approval_resolved'; requestId: string; decision: ApprovalDecision | 'dismissed' }
+  | { type: 'question_request'; requestId: string; questions: QuestionPrompt[] }
+  | { type: 'question_resolved'; requestId: string; outcome: 'answered' | 'dismissed' }
+  | { type: 'permission_rules'; rules: PermissionRule[] }
 
 export interface SessionEventPayload {
   botName: string
@@ -123,6 +147,14 @@ export interface MantaBridge {
     requestId: string,
     decision: ApprovalDecision
   ) => Promise<void>
+  respondQuestion: (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ) => Promise<void>
+  dismissQuestion: (botName: string, requestId: string) => Promise<void>
+  getPermissionRules: (botName: string) => Promise<PermissionRule[]>
+  revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }

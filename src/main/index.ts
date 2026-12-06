@@ -17,7 +17,12 @@ import {
 } from './bots'
 import { loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
-import { SessionManager, type ApprovalDecision } from './sessions'
+import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
+import {
+  SessionManager,
+  type ApprovalDecision,
+  type QuestionAnswers
+} from './sessions'
 
 const sessions = new SessionManager((botName, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -141,8 +146,30 @@ void app.whenReady().then(() => {
       sessions.respondApproval(
         findBot(botName),
         requestId,
-        decision === 'allow' ? 'allow' : 'deny'
+        decision === 'allow' || decision === 'allow_always' ? decision : 'deny'
       )
+    }
+  )
+  ipcMain.handle(
+    'session:question',
+    (_event, botName: string, requestId: string, answers: QuestionAnswers) => {
+      sessions.respondQuestion(findBot(botName), requestId, answers)
+    }
+  )
+  ipcMain.handle('session:dismissQuestion', (_event, botName: string, requestId: string) => {
+    sessions.dismissQuestion(findBot(botName), requestId)
+  })
+  // The bot's stored always-allow rules (permissions.json), for the
+  // chat's rules bar: list them, and revoke one by index.
+  ipcMain.handle('bots:permissionRules', (_event, botName: string): PermissionRule[] => {
+    findBot(botName)
+    return loadPermissionRules(botName)
+  })
+  ipcMain.handle(
+    'bots:revokePermissionRule',
+    (_event, botName: string, index: number): PermissionRule[] => {
+      findBot(botName)
+      return removePermissionRule(botName, index)
     }
   )
 

@@ -373,6 +373,139 @@ body {
   opacity: 0.8;
 }
 
+.approval-scope {
+  font-size: 12px;
+  opacity: 0.75;
+  word-break: break-all;
+}
+
+/* Stored always-allow rules for the selected bot, with per-rule revoke. */
+.rules-bar {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rules-label {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(64, 160, 96, 0.18);
+}
+
+.rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  border-radius: 999px;
+  max-width: 100%;
+}
+
+.rule-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+
+.rule-revoke {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  opacity: 0.55;
+  padding: 0 4px;
+}
+
+/* AskUserQuestion prompts: questions with selectable options. */
+.question-panel {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(64, 128, 255, 0.08);
+  max-height: 45vh;
+  overflow-y: auto;
+}
+
+.question-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-text {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.question-header {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(64, 128, 255, 0.18);
+  margin-right: 6px;
+}
+
+.question-multi {
+  font-size: 11px;
+  font-weight: 400;
+  opacity: 0.7;
+  margin-left: 6px;
+}
+
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.question-option {
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.question-option.selected {
+  border-color: rgba(64, 128, 255, 0.8);
+  background: rgba(64, 128, 255, 0.2);
+}
+
+.question-option-desc {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.question-other {
+  padding: 7px 9px;
+  font-size: 13px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+}
+
 .chat-empty {
   flex: 1;
   display: flex;

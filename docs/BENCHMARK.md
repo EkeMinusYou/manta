@@ -49,8 +49,8 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | Markdown 表示 | 応答が整形されて読める（コードブロック、リスト等） | 部分 |
 | ツール実行の表示 | 道具を使ったことが分かる表示が出る | 部分 |
 | 承認の提示 | 権限モードが承認ありの場合、道具の使用可否をその場で聞く | 部分 |
-| 承認の永続許可 | 「常に許可」を選べて、次回から聞かれなくなる | 未 |
-| 質問への回答 | エージェントからの質問（AskUserQuestion）に選択肢で答えられる | 未 |
+| 承認の永続許可 | 「常に許可」を選べて、次回から聞かれなくなる | 部分 |
+| 質問への回答 | エージェントからの質問（AskUserQuestion）に選択肢で答えられる | 部分 |
 | 送信キュー | 応答中に送ったメッセージがキューに入り、ターン終了後に送られる | 部分 |
 | ターンの停止 | 実行中のターンを止められる | 部分 |
 | 作業中表示 | 応答中であることが分かる | 部分（…表示のみ） |
@@ -86,7 +86,13 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - 承認フローは `src/main/sessions.ts` の ClaudeSession。ask モードでは spawn に `--permission-prompt-tool stdio` を付ける（これが無いと CLI は can_use_tool を送らず、ask になる道具を自動で拒否する）。CLI からの `control_request`（subtype: can_use_tool）を受けたら、ツール名・要約（CLI の description を優先し、無ければ Bash の command や file_path 等から生成）・入力の詳細を `approval_request` イベントとして画面に上げ、元の input は main 側に保持する。所有者が許可したら `control_response`（subtype: success）で `{"behavior":"allow","updatedInput": 元の input}` を、拒否したら `{"behavior":"deny","message": …}` を stdin に書き戻す（allow の updatedInput と deny の message はどちらも必須）。can_use_tool 以外の control_request にも error 応答を即返し、ターンを止めない。`control_cancel_request` やプロセス終了時は、保留中のプロンプトを dismissed として片付ける。画面側はチャット下部の承認パネル（ツール名・要約・詳細・許可／拒否ボタン）で、ログインのパネルと同じ流儀。
 - プロトコルの根拠は Claude Code 2.1.150 での実機検証記録（clide の spike 文書）と Agent SDK の canUseTool の作法。ただしこのプロトコルは非公開でバージョンにより変わり得ること、対象の CLI（Mac の 2.1.335）では未照合なことから、ログイン済み Claude Bot での実ツール承認の確認が済むまで状態は「部分」とする。VM 側では fake CLI に対するドライバ検証で allow／deny／未知 subtype の往復を確認済み。
 - Codex には対話式の承認チャネルが無い（ask モードは `codex exec --sandbox workspace-write` で回す設計）。承認の提示は Claude Code セッションのみが対象で、Codex 側は従来どおり。
-- AskUserQuestion も同じ can_use_tool チャネルに乗るが、現状は通常のツールとして許可／拒否の対象になる（選択肢 UI と answers の差し戻しは未対応）。
+- AskUserQuestion も同じ can_use_tool チャネルに乗るが、現状は通常のツールとして許可／拒否の対象になる（選択肢 UI と answers の差し戻しは未対応）。→ 下記の実装メモ（承認の深掘り）で対応済み。
+
+実装メモ（2026-12-06、承認の深掘り： G6 常に許可＋G7 AskUserQuestion）：
+- 常に許可（G6）： can_use_tool リクエストの `permission_suggestions` を読む。形は実 CLI キャプチャ（Orca の fixture `claude-subagent-permission-frames.json`）で確認した PermissionUpdate の配列で、うち addRules（behavior allow）の rules を Bot 単位のルールとして Bot フォルダの `permissions.json` に保存する（`src/main/permissions.ts`、原子的書き込み）。addDirectories / setMode は CLI 自身のセッション・設定の仕組みなので、Manta のルールとしては保存しない。承認カードには 許可／拒否に加えて「常に許可」ボタンと範囲ラベル（例： `Bash: echo hi`）が出る。許可答弁には、suggestions を destination 'session' に書き換えた `updatedPermissions` を付ける（Orca の allow-for-session と同じ作法。設定ファイルへ黙って書かない）。suggestions が無いリクエストでは道具全体ルールを fallback として提示する（toolName の一致だけで確実に評価できるため）。`suppress_always_allow_rule` が立つリクエストでは第三の選択肢を出さない。
+- ルールの評価は main がプロンプト前に行う（ClaudeSession がリクエストごとにファイルを読み直すので、取り消しは次の呼び出しから効く）。一致は保守的： toolName 一致が必須、ruleContent は subject（Bash=command、ファイル系=file_path 等）との完全一致、または `:*` 終端での前方一致。自動許可した呼び出しはプロンプトを出さず、道具行の detail 先頭に「Manta: 保存済みルールで自動許可しました。」と残る。保存済みルールはチャット下部のルールバーに並び、× で取り消せる。
+- 質問への回答（G7）： AskUserQuestion は承認ではなく質問として分岐する（Orca が自動承認の対象から外すのと同じ判断。ExitPlanMode は allow=計画承認／deny=計画継続がそのまま対応するので従来の承認経路のまま）。画面は質問ごとの選択肢ボタン（単一／複数選択は payload の multiSelect に従う）＋自由入力欄で、回答は Orca の prompt replies と同じ形 — `{behavior:'allow', updatedInput: {...元の input, answers: {質問文: 文字列 | 文字列[]}}}` — で返す。answers のキーは質問文、スキップした質問は answers に入れない。全問スキップは「回答を送信」ではなく dismiss に倒し、deny の文面も Orca と同じ「dismissed these questions without answering. End your turn and wait for them.」を使う。質問 payload が壊れている場合は、知らないまま詰まらないよう通常の承認プロンプトにフォールバックする。停止・プロセス終了・control_cancel_request では保留中の質問も承認と同じく dismissed で片付ける（Orca は質問のキャンセルを Stop にルーティングする）。
+- 状態をどちらも「部分」とする理由： VM 側では fake CLI 相手に、suggestion 範囲の保存と updatedPermissions の往復、同一呼び出しの自動許可（プロンプト無し・道具行の注記）、取り消し後のプロンプト復帰、道具全体 fallback、質問イベントと answers の往復、dismiss、壊れた質問のフォールバック、停止時の質問 dismissed までドライバで確認済み（新規 27/27、統合回帰 16/16、ツール表示 8/8、ターン制御 26/26）。実レンダラーでも ui-check のスクリーンショット（承認カードの常に許可ボタンと範囲、ルールバー、質問パネルで選択済みの状態）で見た目を確認済み。ただし実機の CLI（Claude Code 2.1.335）が permission_suggestions を実際に同梱するか、answers を受けて質問ツールをどう完了させるかは、ログイン済み Claude Bot での実機確認が済むまでは断定しない（承認フローの扱いに倣う）。Codex には対話式の承認・質問チャネルが無いため、どちらも Claude Code セッションのみが対象。
 
 ## 3. アカウントとログイン
 

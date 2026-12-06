@@ -12,8 +12,34 @@ import {
   type BotDefinition
 } from './bots'
 import { appendJournal, loadProviderSession, saveProviderSession } from './journal'
+import {
+  addPermissionRules,
+  findMatchingRule,
+  loadPermissionRules,
+  ruleLabel,
+  type PermissionRule
+} from './permissions'
 
-export type ApprovalDecision = 'allow' | 'deny'
+export type { PermissionRule }
+
+export type ApprovalDecision = 'allow' | 'deny' | 'allow_always'
+
+/** One selectable option of an AskUserQuestion question. */
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+/** One question of an AskUserQuestion call, as shown in the chat. */
+export interface QuestionPrompt {
+  question: string
+  header?: string
+  multiSelect: boolean
+  options: QuestionOption[]
+}
+
+/** The owner's answers to a question request: question text → chosen label(s). */
+export type QuestionAnswers = Record<string, string | string[]>
 
 export type SessionEvent =
   | { type: 'text'; text: string }
@@ -64,8 +90,30 @@ export type SessionEvent =
       toolName: string
       summary: string
       detail: string
+      /**
+       * Present when the prompt offers a third action, 常に許可： the
+       * human label of the scope that would be stored for this bot
+       * (the CLI's suggested rule, or the whole tool as a fallback).
+       */
+      alwaysAllowLabel?: string
     }
   | { type: 'approval_resolved'; requestId: string; decision: ApprovalDecision | 'dismissed' }
+  | {
+      /**
+       * The agent asked the owner questions (AskUserQuestion). This is
+       * not an approval: the chat answers with choices, and the answers
+       * go back as the call's updatedInput (see respondQuestion).
+       */
+      type: 'question_request'
+      requestId: string
+      questions: QuestionPrompt[]
+    }
+  | { type: 'question_resolved'; requestId: string; outcome: 'answered' | 'dismissed' }
+  | {
+      /** The bot's stored always-allow rules changed (a grant in the chat). */
+      type: 'permission_rules'
+      rules: PermissionRule[]
+    }
 
 /** The tool-activity variant of SessionEvent, for producers of tool rows. */
 export type ToolSessionEvent = Extract<SessionEvent, { type: 'tool' }>
@@ -148,6 +196,10 @@ interface BotSession {
   send: (text: string) => void
   /** Answer a pending tool-approval request, when the agent supports it. */
   respondApproval?: (requestId: string, decision: ApprovalDecision) => void
+  /** Answer a pending AskUserQuestion request with the owner's choices. */
+  respondQuestion?: (requestId: string, answers: QuestionAnswers) => void
+  /** Dismiss a pending AskUserQuestion request without answering it. */
+  dismissQuestion?: (requestId: string) => void
   /**
    * Stop the turn in flight, when the agent supports it. The session
    * stays usable: it finalizes the partial reply (a notice + turn_end)
@@ -194,6 +246,123 @@ function approvalSummary(
 function approvalDetail(input: Record<string, unknown>): string {
   const text = JSON.stringify(input, null, 2)
   return text.length > 2000 ? text.slice(0, 2000) + '\n…' : text
+}
+
+/**
+ * The persistable part of a can_use_tool request's permission_suggestions:
+ * its addRules updates with behavior "allow", flattened to Manta's rule
+ * shape. Verified against a real CLI capture (Orca's
+ * claude-subagent-permission-frames fixture): suggestions arrive as
+ * PermissionUpdate objects — addRules (with rules of {toolName,
+ * ruleContent?}), addDirectories, setMode. Only addRules describes a
+ * scope Manta can store and evaluate itself; the other kinds are the
+ * CLI's own session/settings machinery and are not offered as
+ * always-allow here.
+ */
+function suggestedRules(suggestions: unknown): PermissionRule[] {
+  if (!Array.isArray(suggestions)) return []
+  const rules: PermissionRule[] = []
+  for (const suggestion of suggestions) {
+    if (!isRecord(suggestion)) continue
+    if (suggestion['type'] !== 'addRules') continue
+    if (suggestion['behavior'] !== undefined && suggestion['behavior'] !== 'allow') continue
+    if (!Array.isArray(suggestion['rules'])) continue
+    for (const rule of suggestion['rules']) {
+      if (!isRecord(rule)) continue
+      if (typeof rule['toolName'] !== 'string' || !rule['toolName']) continue
+      rules.push(
+        typeof rule['ruleContent'] === 'string' && rule['ruleContent']
+          ? { toolName: rule['toolName'], ruleContent: rule['ruleContent'] }
+          : { toolName: rule['toolName'] }
+      )
+    }
+  }
+  return rules
+}
+
+/**
+ * The addRules suggestions rewritten to session destination, for the
+ * control_response's updatedPermissions: the CLI then applies the same
+ * rules for the rest of this process's life, while Manta's own store
+ * (permissions.json) is what carries them across restarts. The rewrite
+ * is Orca's own move for its "allow for session" answer — suggestions
+ * point at settings files by default, which a host answering on the
+ * owner's behalf must not write silently.
+ */
+function sessionScopedUpdates(suggestions: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(suggestions)) return []
+  return suggestions
+    .filter(
+      (suggestion): suggestion is Record<string, unknown> =>
+        isRecord(suggestion) && suggestion['type'] === 'addRules'
+    )
+    .map((suggestion) => ({ ...suggestion, destination: 'session' }))
+}
+
+/**
+ * Parse an AskUserQuestion input into displayable questions. The input
+ * is {questions: [{question, header?, multiSelect?, options: [{label,
+ * description?}]}]}; anything malformed drops that question, and no
+ * questions at all means the call falls back to the generic approval
+ * prompt rather than an unanswerable question card.
+ */
+function parseQuestions(input: Record<string, unknown>): QuestionPrompt[] {
+  if (!Array.isArray(input['questions'])) return []
+  const questions: QuestionPrompt[] = []
+  for (const raw of input['questions']) {
+    if (!isRecord(raw)) continue
+    if (typeof raw['question'] !== 'string' || !raw['question']) continue
+    const options: QuestionOption[] = []
+    if (Array.isArray(raw['options'])) {
+      for (const option of raw['options']) {
+        if (!isRecord(option)) continue
+        if (typeof option['label'] !== 'string' || !option['label']) continue
+        options.push({
+          label: option['label'],
+          ...(typeof option['description'] === 'string'
+            ? { description: option['description'] }
+            : {})
+        })
+      }
+    }
+    questions.push({
+      question: raw['question'],
+      ...(typeof raw['header'] === 'string' && raw['header']
+        ? { header: raw['header'] }
+        : {}),
+      multiSelect: raw['multiSelect'] === true,
+      options
+    })
+  }
+  return questions
+}
+
+/** Shown in a tool row whose call a stored always-allow rule let through. */
+const AUTO_ALLOWED_NOTE = 'Manta: 保存済みルールで自動許可しました。'
+
+/**
+ * The deny message for a dismissed question (Orca's wording): the agent
+ * is told the owner chose not to answer and to wait, instead of the
+ * generic refusal it would read as a rejected action.
+ */
+const QUESTION_DISMISSED_MESSAGE =
+  'The user dismissed these questions without answering. End your turn and wait for them.'
+
+/** A pending can_use_tool request, held in main until the owner answers. */
+interface PendingApproval {
+  input: Record<string, unknown>
+  toolName: string
+  toolUseId?: string
+  /** Rules stored for the bot if the owner picks 常に許可. */
+  persistRules?: PermissionRule[]
+  /** updatedPermissions sent with an always-allow answer, when any. */
+  updatedPermissions?: Record<string, unknown>[]
+}
+
+/** A pending AskUserQuestion request, held until the owner answers or dismisses it. */
+interface PendingQuestion {
+  input: Record<string, unknown>
+  toolUseId?: string
 }
 
 /** Cap for a tool result shown in the chat's expandable detail. */
@@ -261,8 +430,12 @@ class ClaudeSession implements BotSession {
   private turnActive = false
   /** Set by dispose(): an exit it causes is expected and stays silent. */
   private disposed = false
-  /** requestId → the tool input as received, echoed back as updatedInput on allow. */
-  private pendingApprovals = new Map<string, Record<string, unknown>>()
+  /** requestId → the pending can_use_tool request, held until the owner answers. */
+  private pendingApprovals = new Map<string, PendingApproval>()
+  /** requestId → a pending AskUserQuestion request, answered separately. */
+  private pendingQuestions = new Map<string, PendingQuestion>()
+  /** Tool use ids a stored rule auto-allowed; their tool rows carry the note. */
+  private autoAllowedTools = new Set<string>()
   /** The provider session id, learned from the CLI and persisted per bot. */
   private sessionId: string | null = null
   private sessionIdLoaded = false
@@ -370,6 +543,10 @@ class ClaudeSession implements BotSession {
         this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
       }
       this.pendingApprovals.clear()
+      for (const requestId of this.pendingQuestions.keys()) {
+        this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+      }
+      this.pendingQuestions.clear()
       this.pendingTools.clear()
       // A resume the provider no longer knows fails before any reply: retry
       // the turn on a fresh session instead of reporting an error.
@@ -417,6 +594,9 @@ class ClaudeSession implements BotSession {
         tool_name?: string
         input?: unknown
         description?: string
+        permission_suggestions?: unknown
+        tool_use_id?: string
+        suppress_always_allow_rule?: boolean
       }
       event?: { type?: string; delta?: { type?: string; text?: string } }
       message?: { role?: string; content?: unknown }
@@ -436,8 +616,12 @@ class ClaudeSession implements BotSession {
       this.handleControlRequest(msg.request_id, msg.request)
     } else if (msg.type === 'control_cancel_request') {
       // The CLI withdrew a request (e.g. the turn moved on): drop the prompt.
-      if (typeof msg.request_id === 'string' && this.pendingApprovals.delete(msg.request_id)) {
-        this.emit({ type: 'approval_resolved', requestId: msg.request_id, decision: 'dismissed' })
+      if (typeof msg.request_id === 'string') {
+        if (this.pendingApprovals.delete(msg.request_id)) {
+          this.emit({ type: 'approval_resolved', requestId: msg.request_id, decision: 'dismissed' })
+        } else if (this.pendingQuestions.delete(msg.request_id)) {
+          this.emit({ type: 'question_resolved', requestId: msg.request_id, outcome: 'dismissed' })
+        }
       }
     } else if (
       (msg.type === 'assistant' || msg.type === 'user') &&
@@ -561,7 +745,12 @@ class ClaudeSession implements BotSession {
         // A tool result proves the session is alive and producing output;
         // a later failure in this turn is not a forgotten-resume case.
         this.textThisTurn = true
-        const detail = toolResultText(block['content'])
+        let detail = toolResultText(block['content'])
+        // A call a stored rule let through without asking says so in its
+        // row, so the absence of a prompt is never a mystery.
+        if (this.autoAllowedTools.delete(id)) {
+          detail = detail ? `${AUTO_ALLOWED_NOTE}\n${detail}` : AUTO_ALLOWED_NOTE
+        }
         this.emit({
           type: 'tool',
           phase: 'end',
@@ -585,7 +774,17 @@ class ClaudeSession implements BotSession {
    */
   private handleControlRequest(
     requestId: string | undefined,
-    request: { subtype?: string; tool_name?: string; input?: unknown; description?: string } | undefined
+    request:
+      | {
+          subtype?: string
+          tool_name?: string
+          input?: unknown
+          description?: string
+          permission_suggestions?: unknown
+          tool_use_id?: string
+          suppress_always_allow_rule?: boolean
+        }
+      | undefined
   ): void {
     if (typeof requestId !== 'string' || !requestId) return
     if (request?.subtype !== 'can_use_tool') {
@@ -600,9 +799,81 @@ class ClaudeSession implements BotSession {
       return
     }
     const input = isRecord(request.input) ? request.input : {}
-    this.pendingApprovals.set(requestId, input)
     const toolName =
       typeof request.tool_name === 'string' && request.tool_name ? request.tool_name : 'tool'
+    const toolUseId =
+      typeof request.tool_use_id === 'string' && request.tool_use_id
+        ? request.tool_use_id
+        : undefined
+
+    // AskUserQuestion is not a permission: the owner answers the
+    // questions, and the answers go back as the call's updatedInput.
+    // Orca keeps it (and ExitPlanMode) out of every auto-approval path
+    // for the same reason. ExitPlanMode stays on the approval path here:
+    // its allow/deny already mean "approve the plan" / "keep planning".
+    if (toolName === 'AskUserQuestion') {
+      const questions = parseQuestions(input)
+      if (questions.length > 0) {
+        this.pendingQuestions.set(requestId, { input, toolUseId })
+        this.emit({ type: 'question_request', requestId, questions })
+        return
+      }
+      // A malformed questions payload falls through to the generic
+      // prompt, which at least lets the owner refuse it knowingly.
+    }
+
+    // A stored always-allow rule answers before any prompt: the call is
+    // allowed at once, and its tool row carries the note (see
+    // handleContentBlocks). Rules are read from disk per request, so a
+    // revocation in the UI applies to the very next call.
+    const matched = findMatchingRule(loadPermissionRules(this.bot.name), toolName, input)
+    if (matched) {
+      if (toolUseId) this.autoAllowedTools.add(toolUseId)
+      this.writeLine({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: {
+            behavior: 'allow',
+            updatedInput: input,
+            ...(toolUseId ? { toolUseID: toolUseId } : {})
+          }
+        }
+      })
+      return
+    }
+
+    // What 常に許可 would store: the CLI's suggested addRules when it
+    // offered any; otherwise the whole tool — a scope Manta can always
+    // evaluate reliably (the tool name must match). A request that
+    // suppresses the always-allow rule gets no third action.
+    let persistRules: PermissionRule[] | undefined
+    let updatedPermissions: Record<string, unknown>[] | undefined
+    if (request.suppress_always_allow_rule !== true) {
+      const rules = suggestedRules(request.permission_suggestions)
+      if (rules.length > 0) {
+        persistRules = rules
+        updatedPermissions = sessionScopedUpdates(request.permission_suggestions)
+      } else {
+        persistRules = [{ toolName }]
+        updatedPermissions = [
+          {
+            type: 'addRules',
+            rules: [{ toolName }],
+            behavior: 'allow',
+            destination: 'session'
+          }
+        ]
+      }
+    }
+    this.pendingApprovals.set(requestId, {
+      input,
+      toolName,
+      toolUseId,
+      persistRules,
+      updatedPermissions
+    })
     this.emit({
       type: 'approval_request',
       requestId,
@@ -612,31 +883,112 @@ class ClaudeSession implements BotSession {
         input,
         typeof request.description === 'string' ? request.description : undefined
       ),
-      detail: approvalDetail(input)
+      detail: approvalDetail(input),
+      ...(persistRules
+        ? { alwaysAllowLabel: persistRules.map(ruleLabel).join(' / ') }
+        : {})
     })
   }
 
   /**
    * Answer a can_use_tool request. Allow must echo the tool input back as
    * updatedInput (the CLI rejects a bare {"behavior":"allow"}); deny must
-   * carry a message, which becomes the tool's error result.
+   * carry a message, which becomes the tool's error result. Always-allow
+   * additionally stores the offered rules for this bot (permissions.json)
+   * and echoes them to the CLI as session-scoped updatedPermissions, so
+   * the rest of this process agrees with the store.
    */
   respondApproval(requestId: string, decision: ApprovalDecision): void {
-    const input = this.pendingApprovals.get(requestId)
-    if (input === undefined) return
+    const pending = this.pendingApprovals.get(requestId)
+    if (pending === undefined) return
     this.pendingApprovals.delete(requestId)
+    if (decision === 'deny') {
+      this.writeLine({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: { behavior: 'deny', message: 'The user declined this tool call.' }
+        }
+      })
+    } else {
+      if (decision === 'allow_always') {
+        const rules = addPermissionRules(
+          this.bot.name,
+          pending.persistRules ?? [{ toolName: pending.toolName }]
+        )
+        this.emit({ type: 'permission_rules', rules })
+      }
+      this.writeLine({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: {
+            behavior: 'allow',
+            updatedInput: pending.input,
+            ...(decision === 'allow_always' && pending.updatedPermissions
+              ? { updatedPermissions: pending.updatedPermissions }
+              : {}),
+            ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
+          }
+        }
+      })
+    }
+    this.emit({ type: 'approval_resolved', requestId, decision })
+  }
+
+  /**
+   * Answer an AskUserQuestion request with the owner's choices. The
+   * shape follows the Agent SDK's answer (and Orca's prompt replies):
+   * allow, with the original input plus an `answers` map keyed by the
+   * question text — a string for a single choice, an array for
+   * multi-select; questions the owner skipped are simply absent.
+   */
+  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
     this.writeLine({
       type: 'control_response',
       response: {
         subtype: 'success',
         request_id: requestId,
-        response:
-          decision === 'allow'
-            ? { behavior: 'allow', updatedInput: input }
-            : { behavior: 'deny', message: 'The user declined this tool call.' }
+        response: {
+          behavior: 'allow',
+          updatedInput: { ...pending.input, answers },
+          ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
+        }
       }
     })
-    this.emit({ type: 'approval_resolved', requestId, decision })
+    this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
+  }
+
+  /**
+   * Dismiss an AskUserQuestion request without answering: a deny whose
+   * message tells the agent the owner chose not to answer and to end
+   * the turn, rather than the generic refusal.
+   */
+  dismissQuestion(requestId: string): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
+    this.writeLine({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: { behavior: 'deny', message: QUESTION_DISMISSED_MESSAGE }
+      }
+    })
+    this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+  }
+
+  /** Drop a pending question without answering it (stop / exit / cancel paths). */
+  private dropQuestion(requestId: string): void {
+    if (this.pendingQuestions.delete(requestId)) {
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
   }
 
   send(text: string): void {
@@ -670,6 +1022,12 @@ class ClaudeSession implements BotSession {
       this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
     }
     this.pendingApprovals.clear()
+    // A pending question is superseded by the interrupt the same way
+    // (Orca routes a question's cancel to Stop); no response is written
+    // for it — the CLI cancels the request as the turn ends.
+    for (const requestId of [...this.pendingQuestions.keys()]) {
+      this.dropQuestion(requestId)
+    }
     const child = this.child
     if (!child) {
       this.finishStop()
@@ -722,6 +1080,7 @@ class ClaudeSession implements BotSession {
     this.stopping = false
     this.turnActive = false
     this.pendingApprovals.clear()
+    this.pendingQuestions.clear()
     this.pendingTools.clear()
     this.child?.kill()
     this.child = null
@@ -1346,6 +1705,21 @@ export class SessionManager {
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
     this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
+  }
+
+  /**
+   * Forward the owner's answers to a bot's pending AskUserQuestion
+   * request. Only Claude Code sessions implement it — Codex has no
+   * question channel (see respondApproval) — so this is a no-op for
+   * other bots by design.
+   */
+  respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
+    this.sessions.get(bot.name)?.respondQuestion?.(requestId, answers)
+  }
+
+  /** Forward a question dismissal (the owner chose not to answer). */
+  dismissQuestion(bot: BotDefinition, requestId: string): void {
+    this.sessions.get(bot.name)?.dismissQuestion?.(requestId)
   }
 
   /**

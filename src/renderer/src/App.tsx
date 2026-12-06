@@ -8,7 +8,10 @@ import type {
   BotSummary,
   JournalMessage,
   LoginTarget,
-  PermissionMode
+  PermissionMode,
+  PermissionRule,
+  QuestionAnswers,
+  QuestionPrompt
 } from './types'
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
@@ -51,6 +54,18 @@ interface PendingApproval {
   toolName: string
   summary: string
   detail: string
+  /** Scope label for the 常に許可 action, when the prompt offers one. */
+  alwaysAllowLabel?: string
+}
+
+interface PendingQuestion {
+  requestId: string
+  questions: QuestionPrompt[]
+}
+
+/** One-line scope label for a stored always-allow rule. */
+function permissionRuleLabel(rule: PermissionRule): string {
+  return rule.ruleContent ? `${rule.toolName}: ${rule.ruleContent}` : `${rule.toolName}（全体）`
 }
 
 interface LoginRun {
@@ -163,6 +178,120 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
 }
 
 /**
+ * An AskUserQuestion prompt: each question with its options as toggle
+ * buttons (single- or multi-select per the payload) plus a free-text
+ * field for an answer the options do not cover. Submitting sends the
+ * answers keyed by question text; a question left untouched is skipped
+ * (absent from the answers, the protocol's own convention), and
+ * スキップ dismisses the whole prompt without answering.
+ */
+function QuestionPanel(props: {
+  pending: PendingQuestion
+  onAnswer: (requestId: string, answers: QuestionAnswers) => void
+  onDismiss: (requestId: string) => void
+}): React.JSX.Element {
+  const { pending } = props
+  const [selected, setSelected] = useState<Record<number, string[]>>({})
+  const [texts, setTexts] = useState<Record<number, string>>({})
+
+  const toggle = (index: number, question: QuestionPrompt, label: string): void => {
+    setSelected((prev) => {
+      const current = prev[index] ?? []
+      const next = question.multiSelect
+        ? current.includes(label)
+          ? current.filter((value) => value !== label)
+          : [...current, label]
+        : current.includes(label)
+          ? []
+          : [label]
+      return { ...prev, [index]: next }
+    })
+  }
+
+  const answeredCount = pending.questions.filter(
+    (question, index) =>
+      (selected[index] ?? []).length > 0 || (texts[index] ?? '').trim() !== ''
+  ).length
+
+  const submit = (): void => {
+    const answers: QuestionAnswers = {}
+    pending.questions.forEach((question, index) => {
+      const chosen = (selected[index] ?? []).filter((label) =>
+        question.options.some((option) => option.label === label)
+      )
+      const other = (texts[index] ?? '').trim()
+      if (question.multiSelect) {
+        const values = [...chosen, ...(other ? [other] : [])]
+        if (values.length > 0) answers[question.question] = values
+      } else {
+        const value = other || chosen[0]
+        if (value) answers[question.question] = value
+      }
+    })
+    if (Object.keys(answers).length === 0) {
+      props.onDismiss(pending.requestId)
+      return
+    }
+    props.onAnswer(pending.requestId, answers)
+  }
+
+  return (
+    <div className="question-panel">
+      <div className="approval-head">
+        <span className="approval-title">エージェントからの質問</span>
+        <span className="chat-header-spacer" />
+        <button
+          className="header-button"
+          onClick={submit}
+          disabled={answeredCount === 0}
+        >
+          回答を送信
+        </button>
+        <button
+          className="header-button"
+          onClick={() => props.onDismiss(pending.requestId)}
+        >
+          スキップ
+        </button>
+      </div>
+      {pending.questions.map((question, index) => (
+        <div key={index} className="question-block">
+          <div className="question-text">
+            {question.header && <span className="question-header">{question.header}</span>}
+            {question.question}
+            {question.multiSelect && <span className="question-multi">（複数選択可）</span>}
+          </div>
+          <div className="question-options">
+            {question.options.map((option) => {
+              const active = (selected[index] ?? []).includes(option.label)
+              return (
+                <button
+                  key={option.label}
+                  className={active ? 'question-option selected' : 'question-option'}
+                  onClick={() => toggle(index, question, option.label)}
+                  title={option.description}
+                >
+                  {option.label}
+                  {option.description && (
+                    <span className="question-option-desc">{option.description}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+          <input
+            className="question-other"
+            value={texts[index] ?? ''}
+            onChange={(e) => setTexts((prev) => ({ ...prev, [index]: e.target.value }))}
+            placeholder="その他の回答（自由入力）"
+          />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/**
  * One tool call as a compact row: state mark, tool name, one-line summary.
  * The capped input/output sits behind the row's expand toggle.
  */
@@ -206,6 +335,9 @@ export default function App(): React.JSX.Element {
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
+  const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
+  /** Stored always-allow rules per bot, for the rules bar. */
+  const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
   const [draft, setDraft] = useState('')
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const botsRef = useRef<BotSummary[]>([])
@@ -221,6 +353,16 @@ export default function App(): React.JSX.Element {
     setBots(botList)
     setAccounts(accountList)
     setSelected((current) => current ?? botList[0]?.name ?? null)
+    // The stored always-allow rules, for the rules bar. A failed load
+    // just leaves the bar showing what it already has.
+    for (const bot of botList) {
+      try {
+        const botRules = await window.manta.getPermissionRules(bot.name)
+        setRules((prev) => ({ ...prev, [bot.name]: botRules }))
+      } catch {
+        // Rules are a convenience display; the main process enforces them.
+      }
+    }
     // Load each bot's persisted conversation once. A bot that already has
     // in-memory messages (a live session this run) is left alone: those
     // messages are in the journal too, and replacing them would duplicate.
@@ -360,7 +502,8 @@ export default function App(): React.JSX.Element {
                 requestId: event.requestId,
                 toolName: event.toolName,
                 summary: event.summary,
-                detail: event.detail
+                detail: event.detail,
+                alwaysAllowLabel: event.alwaysAllowLabel
               }
             ]
           }
@@ -370,6 +513,22 @@ export default function App(): React.JSX.Element {
           ...prev,
           [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== event.requestId)
         }))
+      } else if (event.type === 'question_request') {
+        setQuestions((prev) => {
+          const list = prev[botName] ?? []
+          if (list.some((item) => item.requestId === event.requestId)) return prev
+          return {
+            ...prev,
+            [botName]: [...list, { requestId: event.requestId, questions: event.questions }]
+          }
+        })
+      } else if (event.type === 'question_resolved') {
+        setQuestions((prev) => ({
+          ...prev,
+          [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== event.requestId)
+        }))
+      } else if (event.type === 'permission_rules') {
+        setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setMessages((prev) => ({
@@ -379,6 +538,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'exit') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setApprovals((prev) => ({ ...prev, [botName]: [] }))
+        setQuestions((prev) => ({ ...prev, [botName]: [] }))
         setMessages((prev) => ({
           ...prev,
           [botName]: closeRunningTools(prev[botName] ?? [])
@@ -436,6 +596,8 @@ export default function App(): React.JSX.Element {
     : null
   const currentLogin = currentTarget ? (loginRuns[loginKeyOf(currentTarget)] ?? null) : null
   const currentApprovals = current ? (approvals[current.name] ?? []) : []
+  const currentQuestions = current ? (questions[current.name] ?? []) : []
+  const currentRules = current ? (rules[current.name] ?? []) : []
   const currentQueue = current
     ? (queues[current.name] ?? { items: [], held: false })
     : { items: [], held: false }
@@ -595,6 +757,40 @@ export default function App(): React.JSX.Element {
       [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
     }))
     await window.manta.respondApproval(botName, requestId, decision)
+  }
+
+  const handleAnswerQuestion = async (
+    requestId: string,
+    answers: QuestionAnswers
+  ): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setQuestions((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.respondQuestion(botName, requestId, answers)
+  }
+
+  const handleDismissQuestion = async (requestId: string): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setQuestions((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.dismissQuestion(botName, requestId)
+  }
+
+  const handleRevokeRule = async (index: number): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const next = await window.manta.revokePermissionRule(botName, index)
+      setRules((prev) => ({ ...prev, [botName]: next }))
+    } catch {
+      // The bar keeps showing the last known list; the store is unchanged.
+    }
   }
 
   const handleSend = async (): Promise<void> => {
@@ -884,6 +1080,23 @@ export default function App(): React.JSX.Element {
               )}
               <div ref={messagesEndRef} />
             </div>
+            {currentRules.length > 0 && (
+              <div className="rules-bar">
+                <span className="rules-label">常に許可</span>
+                {currentRules.map((rule, index) => (
+                  <span key={index} className="rule-chip">
+                    <span className="rule-text">{permissionRuleLabel(rule)}</span>
+                    <button
+                      className="rule-revoke"
+                      title="このルールを取り消す"
+                      onClick={() => void handleRevokeRule(index)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
             {currentApprovals.map((approval) => (
               <div key={approval.requestId} className="approval-panel">
                 <div className="approval-head">
@@ -897,6 +1110,16 @@ export default function App(): React.JSX.Element {
                   >
                     許可
                   </button>
+                  {approval.alwaysAllowLabel && (
+                    <button
+                      className="header-button"
+                      onClick={() =>
+                        void handleApproval(approval.requestId, 'allow_always')
+                      }
+                    >
+                      常に許可
+                    </button>
+                  )}
                   <button
                     className="header-button"
                     onClick={() => void handleApproval(approval.requestId, 'deny')}
@@ -905,10 +1128,25 @@ export default function App(): React.JSX.Element {
                   </button>
                 </div>
                 <div className="approval-summary">{approval.summary}</div>
+                {approval.alwaysAllowLabel && (
+                  <div className="approval-scope">
+                    常に許可の範囲：{approval.alwaysAllowLabel}
+                  </div>
+                )}
                 {approval.detail && approval.detail !== '{}' && (
                   <pre className="approval-detail">{approval.detail}</pre>
                 )}
               </div>
+            ))}
+            {currentQuestions.map((pending) => (
+              <QuestionPanel
+                key={pending.requestId}
+                pending={pending}
+                onAnswer={(requestId, answers) =>
+                  void handleAnswerQuestion(requestId, answers)
+                }
+                onDismiss={(requestId) => void handleDismissQuestion(requestId)}
+              />
             ))}
             {currentLogin && currentTarget && (
               <LoginPanel

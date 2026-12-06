@@ -3,9 +3,22 @@ import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { BotSummary, CreateBotInput } from '../main/bots'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
-import type { ApprovalDecision, SessionEvent } from '../main/sessions'
+import type {
+  ApprovalDecision,
+  PermissionRule,
+  QuestionAnswers,
+  SessionEvent
+} from '../main/sessions'
 
-export type { ApprovalDecision, JournalMessage, LoginEvent, LoginTarget, SessionEvent }
+export type {
+  ApprovalDecision,
+  JournalMessage,
+  LoginEvent,
+  LoginTarget,
+  PermissionRule,
+  QuestionAnswers,
+  SessionEvent
+}
 
 export interface SessionEventPayload {
   botName: string
@@ -41,6 +54,14 @@ export interface MantaApi {
     requestId: string,
     decision: ApprovalDecision
   ) => Promise<void>
+  respondQuestion: (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ) => Promise<void>
+  dismissQuestion: (botName: string, requestId: string) => Promise<void>
+  getPermissionRules: (botName: string) => Promise<PermissionRule[]>
+  revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }
@@ -77,6 +98,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
   respondApproval: (botName, requestId, decision) =>
     ipcRenderer.invoke('session:approval', botName, requestId, decision) as Promise<void>,
+  respondQuestion: (botName, requestId, answers) =>
+    ipcRenderer.invoke('session:question', botName, requestId, answers) as Promise<void>,
+  dismissQuestion: (botName, requestId) =>
+    ipcRenderer.invoke('session:dismissQuestion', botName, requestId) as Promise<void>,
+  getPermissionRules: (botName) =>
+    ipcRenderer.invoke('bots:permissionRules', botName) as Promise<PermissionRule[]>,
+  revokePermissionRule: (botName, index) =>
+    ipcRenderer.invoke('bots:revokePermissionRule', botName, index) as Promise<
+      PermissionRule[]
+    >,
   onSessionEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: SessionEventPayload): void =>
       callback(payload)
