@@ -90,7 +90,8 @@ function approvalDetail(input: Record<string, unknown>): string {
 /**
  * Claude Code runs as one long-lived process per bot, speaking stream-json.
  * The process cwd is the bot workspace and CLAUDE_CONFIG_DIR points at the
- * bot's own account folder, so sessions and login state stay per bot.
+ * folder of the account assigned to the bot, so login state stays with the
+ * account and sessions stay per bot.
  */
 class ClaudeSession implements BotSession {
   private child: ChildProcess | null = null
@@ -466,6 +467,18 @@ export class SessionManager {
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
     this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
+  }
+
+  /**
+   * Drop one bot's live session. Used when the bot's account changes: the
+   * running agent still carries the old account's environment, so the next
+   * message must respawn it against the new account.
+   */
+  disposeBot(botName: string): void {
+    const session = this.sessions.get(botName)
+    if (!session) return
+    session.dispose()
+    this.sessions.delete(botName)
   }
 
   disposeAll(): void {

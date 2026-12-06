@@ -1,6 +1,21 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import {
+  accountDir,
+  accountEnv,
+  accountExists,
+  createAccount,
+  isValidAccountName
+} from './accounts'
 import type { LoginStatus } from './auth'
 
 export type AgentKind = 'claude-code' | 'codex'
@@ -19,6 +34,8 @@ export interface BotDefinition {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
+  /** Name of the account (under this bot's provider) the bot may use. */
+  account: string
   projects: ProjectRef[]
   defaultProject: string | null
   workers: WorkerDefinition[]
@@ -29,6 +46,8 @@ export interface CreateBotInput {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
+  /** Existing account name to use, or a new name to create on the spot. */
+  account: string
 }
 
 /** A bot definition plus its current login state, as shown in the UI. */
@@ -48,8 +67,12 @@ export function botDir(name: string): string {
   return join(botsDir(), name)
 }
 
-/** The agent's config home for this bot (CLAUDE_CONFIG_DIR / CODEX_HOME target). */
-export function botAccountDir(name: string): string {
+/**
+ * The pre-accounts layout kept the agent's config home inside the bot
+ * folder. Only the legacy migration reads this path now; accounts live
+ * under ~/.manta/accounts/ (see accounts.ts).
+ */
+export function legacyBotAccountDir(name: string): string {
   return join(botDir(name), 'account')
 }
 
@@ -64,15 +87,45 @@ export function isValidBotName(name: string): boolean {
   return NAME_RE.test(name)
 }
 
-/** Environment overrides that pin an agent process to this bot's account folder. */
+/** Environment overrides that pin an agent process to the bot's account folder. */
 export function agentEnv(bot: BotDefinition): Record<string, string> {
-  const account = botAccountDir(bot.name)
-  switch (bot.agent) {
-    case 'claude-code':
-      return { CLAUDE_CONFIG_DIR: account }
-    case 'codex':
-      return { CODEX_HOME: account }
+  return accountEnv(bot.agent, bot.account)
+}
+
+function writeBot(bot: BotDefinition): void {
+  writeFileSync(join(botDir(bot.name), 'bot.json'), JSON.stringify(bot, null, 2) + '\n')
+}
+
+/**
+ * One-time migration for bots created before accounts became first-class:
+ * a bot without an `account` field gets an account named after itself under
+ * its provider, the contents of its legacy in-bot account folder are moved
+ * into that account (entries already present in the account win; anything
+ * that cannot move stays behind untouched), and bot.json is rewritten with
+ * the reference. Idempotent: once bot.json names an account, this never
+ * runs again, and no credential file is ever overwritten or deleted here.
+ */
+function migrateLegacyAccount(bot: BotDefinition): void {
+  const accountName = bot.name
+  if (!accountExists(bot.agent, accountName)) {
+    createAccount({ provider: bot.agent, name: accountName })
   }
+  const legacyDir = legacyBotAccountDir(bot.name)
+  const targetDir = accountDir(bot.agent, accountName)
+  if (existsSync(legacyDir)) {
+    for (const entry of readdirSync(legacyDir, { withFileTypes: true })) {
+      const from = join(legacyDir, entry.name)
+      const to = join(targetDir, entry.name)
+      if (!existsSync(to)) renameSync(from, to)
+    }
+    try {
+      rmdirSync(legacyDir)
+    } catch {
+      // Leftovers that stayed behind keep the folder; it is inert now.
+    }
+  }
+  bot.account = accountName
+  writeBot(bot)
 }
 
 function readBot(name: string): BotDefinition | null {
@@ -81,6 +134,9 @@ function readBot(name: string): BotDefinition | null {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as BotDefinition
     if (parsed.name !== name) return null
+    if (typeof parsed.account !== 'string' || parsed.account === '') {
+      migrateLegacyAccount(parsed)
+    }
     return parsed
   } catch {
     return null
@@ -101,15 +157,27 @@ export function createBot(input: CreateBotInput): BotDefinition {
   if (!isValidBotName(input.name)) {
     throw new Error(`Invalid bot name: ${input.name} (use lowercase letters, digits, hyphens)`)
   }
+  // The account is always an explicit choice: an existing account of this
+  // bot's provider, or a new name the owner typed. A bot is never created
+  // with a silently invented account.
+  if (!input.account || !isValidAccountName(input.account)) {
+    throw new Error(
+      'Choose an account for this bot: an existing account name, or a new name to create one'
+    )
+  }
   const dir = botDir(input.name)
   if (existsSync(dir)) {
     throw new Error(`Bot already exists: ${input.name}`)
+  }
+  if (!accountExists(input.agent, input.account)) {
+    createAccount({ provider: input.agent, name: input.account })
   }
 
   const bot: BotDefinition = {
     name: input.name,
     agent: input.agent,
     permissionMode: input.permissionMode,
+    account: input.account,
     projects: [],
     defaultProject: null,
     workers: [],
@@ -117,11 +185,27 @@ export function createBot(input: CreateBotInput): BotDefinition {
   }
 
   mkdirSync(join(dir, 'memory'), { recursive: true })
-  mkdirSync(botAccountDir(input.name), { recursive: true })
   mkdirSync(botWorkspaceDir(input.name), { recursive: true })
-  writeFileSync(join(dir, 'bot.json'), JSON.stringify(bot, null, 2) + '\n')
+  writeBot(bot)
   writeFileSync(join(dir, 'SOUL.md'), `# ${input.name}\n\nPersona and tone for this bot.\n`)
   writeFileSync(join(dir, 'MEMORY.md'), `# Memory\n\nDurable facts this bot should remember.\n`)
 
+  return bot
+}
+
+/**
+ * Point an existing bot at a different account of the same provider. The
+ * account must already exist (creating accounts is a separate, explicit
+ * act). Callers should drop the bot's live session afterwards so the next
+ * message respawns the agent with the new account's environment.
+ */
+export function updateBotAccount(name: string, accountName: string): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  if (!accountExists(bot.agent, accountName)) {
+    throw new Error(`Unknown account: ${bot.agent}/${accountName}`)
+  }
+  bot.account = accountName
+  writeBot(bot)
   return bot
 }

@@ -23,6 +23,82 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
+}
+
+.accounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding-top: 12px;
+}
+
+.section-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.6;
+}
+
+.account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.account-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.account-item:hover {
+  background: rgba(128, 128, 128, 0.15);
+}
+
+.account-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.account-provider {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.account-action {
+  margin-left: auto;
+}
+
+.account-delete {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  opacity: 0.55;
+  padding: 2px 4px;
+}
+
+.accounts-section .login-panel {
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 8px;
+}
+
+.header-select {
+  padding: 5px 8px;
+  font-size: 12px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
 .sidebar-title {

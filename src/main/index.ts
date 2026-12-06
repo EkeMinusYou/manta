@@ -1,8 +1,21 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
+import {
+  createAccount,
+  deleteAccount,
+  listAccounts,
+  type AccountSummary,
+  type CreateAccountInput
+} from './accounts'
 import { getLoginStatus } from './auth'
-import { createBot, listBots, type BotSummary, type CreateBotInput } from './bots'
-import { LoginManager } from './login'
+import {
+  createBot,
+  listBots,
+  updateBotAccount,
+  type BotSummary,
+  type CreateBotInput
+} from './bots'
+import { LoginManager, type LoginTarget } from './login'
 import { SessionManager, type ApprovalDecision } from './sessions'
 
 const sessions = new SessionManager((botName, event) => {
@@ -11,11 +24,22 @@ const sessions = new SessionManager((botName, event) => {
   }
 })
 
-const logins = new LoginManager((botName, event) => {
+const logins = new LoginManager((target, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('login:event', { botName, event })
+    window.webContents.send('login:event', { account: target, event })
   }
 })
+
+function findBot(botName: string) {
+  const bot = listBots().find((candidate) => candidate.name === botName)
+  if (!bot) throw new Error(`Unknown bot: ${botName}`)
+  return bot
+}
+
+function botTarget(botName: string): LoginTarget {
+  const bot = findBot(botName)
+  return { provider: bot.agent, name: bot.account }
+}
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -47,33 +71,62 @@ function createWindow(): void {
 
 void app.whenReady().then(() => {
   // Login state is judged in the main process at list time, from the
-  // credential files inside each bot's own account folder.
+  // credential files inside each account's folder. A bot's status is the
+  // status of the account it references.
   ipcMain.handle('bots:list', (): BotSummary[] =>
-    listBots().map((bot) => ({ ...bot, loginStatus: getLoginStatus(bot.agent, bot.name) }))
+    listBots().map((bot) => ({ ...bot, loginStatus: getLoginStatus(bot.agent, bot.account) }))
   )
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
+    const bot = updateBotAccount(botName, accountName)
+    // The live session still runs with the old account's environment.
+    sessions.disposeBot(botName)
+    return { ...bot, loginStatus: getLoginStatus(bot.agent, bot.account) }
+  })
+  // Bot-scoped login handlers are a shortcut for "log in to this bot's
+  // account"; the account-scoped handlers below are the primary surface.
   ipcMain.handle('bots:login', (_event, botName: string) => {
-    const bot = listBots().find((candidate) => candidate.name === botName)
-    if (!bot) throw new Error(`Unknown bot: ${botName}`)
-    logins.start(bot)
+    logins.startForBot(findBot(botName))
   })
   ipcMain.handle('bots:loginInput', (_event, botName: string, text: string) => {
-    logins.sendInput(botName, text)
+    logins.sendInput(botTarget(botName), text)
   })
   ipcMain.handle('bots:loginCancel', (_event, botName: string) => {
-    logins.cancel(botName)
+    logins.cancel(botTarget(botName))
+  })
+  ipcMain.handle('accounts:list', (): AccountSummary[] =>
+    listAccounts().map((account) => ({
+      ...account,
+      loginStatus: getLoginStatus(account.provider, account.name)
+    }))
+  )
+  ipcMain.handle('accounts:create', (_event, input: CreateAccountInput): AccountSummary => {
+    const account = createAccount(input)
+    return { ...account, loginStatus: getLoginStatus(account.provider, account.name) }
+  })
+  ipcMain.handle('accounts:delete', (_event, target: LoginTarget) => {
+    deleteAccount(target.provider, target.name)
+  })
+  ipcMain.handle('accounts:login', (_event, target: LoginTarget) => {
+    logins.start(target)
+  })
+  ipcMain.handle('accounts:loginInput', (_event, target: LoginTarget, text: string) => {
+    logins.sendInput(target, text)
+  })
+  ipcMain.handle('accounts:loginCancel', (_event, target: LoginTarget) => {
+    logins.cancel(target)
   })
   ipcMain.handle('session:send', (_event, botName: string, text: string) => {
-    const bot = listBots().find((candidate) => candidate.name === botName)
-    if (!bot) throw new Error(`Unknown bot: ${botName}`)
-    sessions.send(bot, text)
+    sessions.send(findBot(botName), text)
   })
   ipcMain.handle(
     'session:approval',
     (_event, botName: string, requestId: string, decision: ApprovalDecision) => {
-      const bot = listBots().find((candidate) => candidate.name === botName)
-      if (!bot) throw new Error(`Unknown bot: ${botName}`)
-      sessions.respondApproval(bot, requestId, decision === 'allow' ? 'allow' : 'deny')
+      sessions.respondApproval(
+        findBot(botName),
+        requestId,
+        decision === 'allow' ? 'allow' : 'deny'
+      )
     }
   )
 

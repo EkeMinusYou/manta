@@ -1,9 +1,10 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { BotSummary, CreateBotInput } from '../main/bots'
-import type { LoginEvent } from '../main/login'
+import type { LoginEvent, LoginTarget } from '../main/login'
 import type { ApprovalDecision, SessionEvent } from '../main/sessions'
 
-export type { ApprovalDecision, LoginEvent, SessionEvent }
+export type { ApprovalDecision, LoginEvent, LoginTarget, SessionEvent }
 
 export interface SessionEventPayload {
   botName: string
@@ -11,7 +12,7 @@ export interface SessionEventPayload {
 }
 
 export interface LoginEventPayload {
-  botName: string
+  account: LoginTarget
   event: LoginEvent
 }
 
@@ -19,9 +20,16 @@ export interface MantaApi {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>
   sendLoginInput: (botName: string, text: string) => Promise<void>
   cancelLogin: (botName: string) => Promise<void>
+  listAccounts: () => Promise<AccountSummary[]>
+  createAccount: (input: CreateAccountInput) => Promise<AccountSummary>
+  deleteAccount: (target: LoginTarget) => Promise<void>
+  startAccountLogin: (target: LoginTarget) => Promise<void>
+  sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
+  cancelAccountLogin: (target: LoginTarget) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   respondApproval: (
     botName: string,
@@ -36,10 +44,23 @@ const api: MantaApi = {
   version: '0.0.1',
   listBots: () => ipcRenderer.invoke('bots:list') as Promise<BotSummary[]>,
   createBot: (input) => ipcRenderer.invoke('bots:create', input) as Promise<BotSummary>,
+  setBotAccount: (botName, accountName) =>
+    ipcRenderer.invoke('bots:setAccount', botName, accountName) as Promise<BotSummary>,
   startLogin: (botName) => ipcRenderer.invoke('bots:login', botName) as Promise<void>,
   sendLoginInput: (botName, text) =>
     ipcRenderer.invoke('bots:loginInput', botName, text) as Promise<void>,
   cancelLogin: (botName) => ipcRenderer.invoke('bots:loginCancel', botName) as Promise<void>,
+  listAccounts: () => ipcRenderer.invoke('accounts:list') as Promise<AccountSummary[]>,
+  createAccount: (input) =>
+    ipcRenderer.invoke('accounts:create', input) as Promise<AccountSummary>,
+  deleteAccount: (target) =>
+    ipcRenderer.invoke('accounts:delete', target) as Promise<void>,
+  startAccountLogin: (target) =>
+    ipcRenderer.invoke('accounts:login', target) as Promise<void>,
+  sendAccountLoginInput: (target, text) =>
+    ipcRenderer.invoke('accounts:loginInput', target, text) as Promise<void>,
+  cancelAccountLogin: (target) =>
+    ipcRenderer.invoke('accounts:loginCancel', target) as Promise<void>,
   sendMessage: (botName, text) =>
     ipcRenderer.invoke('session:send', botName, text) as Promise<void>,
   respondApproval: (botName, requestId, decision) =>

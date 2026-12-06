@@ -11,6 +11,7 @@ export interface BotSummary {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
+  account: string
   projects: { path: string }[]
   defaultProject: string | null
   workers: { name: string; agent: AgentKind }[]
@@ -22,6 +23,25 @@ export interface CreateBotInput {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
+  account: string
+}
+
+export interface AccountSummary {
+  provider: AgentKind
+  name: string
+  createdAt: string
+  loginStatus: LoginStatus
+}
+
+export interface CreateAccountInput {
+  provider: AgentKind
+  name: string
+}
+
+/** A login run belongs to an account (provider + account name). */
+export interface LoginTarget {
+  provider: AgentKind
+  name: string
 }
 
 export type ApprovalDecision = 'allow' | 'deny'
@@ -51,7 +71,7 @@ export type LoginEvent =
   | { type: 'done'; ok: boolean; status: LoginStatus; message: string }
 
 export interface LoginEventPayload {
-  botName: string
+  account: LoginTarget
   event: LoginEvent
 }
 
@@ -59,9 +79,16 @@ export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>
   sendLoginInput: (botName: string, text: string) => Promise<void>
   cancelLogin: (botName: string) => Promise<void>
+  listAccounts: () => Promise<AccountSummary[]>
+  createAccount: (input: CreateAccountInput) => Promise<AccountSummary>
+  deleteAccount: (target: LoginTarget) => Promise<void>
+  startAccountLogin: (target: LoginTarget) => Promise<void>
+  sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
+  cancelAccountLogin: (target: LoginTarget) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   respondApproval: (
     botName: string,

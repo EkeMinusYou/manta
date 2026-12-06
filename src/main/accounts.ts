@@ -1,0 +1,176 @@
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { LoginStatus } from './auth'
+import type { AgentKind } from './bots'
+
+/**
+ * Accounts are first-class in Manta (DESIGN.md §2): the app manages several
+ * accounts per provider, each with its own dedicated folder under
+ * ~/.manta/accounts/<provider>/<name>/, and a bot only *references* the
+ * account it may use. Login happens once per account and is shared by every
+ * bot pointing at it — credential copies per bot would fight over token
+ * refreshes and break each other.
+ *
+ * Physical separation lives at this level now: different accounts never
+ * share a folder, and there is still no global "active account" pointer —
+ * each bot names its account explicitly in bot.json.
+ *
+ * This module deliberately depends on bots.ts / auth.ts for types only, so
+ * the runtime dependency direction stays one-way (bots → accounts,
+ * auth → accounts).
+ */
+export interface AccountDefinition {
+  provider: AgentKind
+  name: string
+  createdAt: string
+}
+
+/** An account plus its current login state, as shown in the UI. */
+export interface AccountSummary extends AccountDefinition {
+  loginStatus: LoginStatus
+}
+
+export interface CreateAccountInput {
+  provider: AgentKind
+  name: string
+}
+
+export const PROVIDERS: AgentKind[] = ['claude-code', 'codex']
+
+function mantaHome(): string {
+  return process.env['MANTA_HOME'] ?? join(homedir(), '.manta')
+}
+
+export function accountsDir(): string {
+  return join(mantaHome(), 'accounts')
+}
+
+export function providerDir(provider: AgentKind): string {
+  return join(accountsDir(), provider)
+}
+
+/** The agent's config home for this account (CLAUDE_CONFIG_DIR / CODEX_HOME target). */
+export function accountDir(provider: AgentKind, name: string): string {
+  return join(providerDir(provider), name)
+}
+
+// Same naming rules as bot names (see isValidBotName in bots.ts).
+const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
+
+export function isValidAccountName(name: string): boolean {
+  return NAME_RE.test(name)
+}
+
+function readAccount(provider: AgentKind, name: string): AccountDefinition | null {
+  const file = join(accountDir(provider, name), 'account.json')
+  if (!existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as AccountDefinition
+    if (parsed.provider !== provider || parsed.name !== name) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function getAccount(provider: AgentKind, name: string): AccountDefinition | null {
+  return readAccount(provider, name)
+}
+
+export function accountExists(provider: AgentKind, name: string): boolean {
+  return readAccount(provider, name) !== null
+}
+
+export function listAccounts(provider?: AgentKind): AccountDefinition[] {
+  const providers = provider ? [provider] : PROVIDERS
+  const accounts: AccountDefinition[] = []
+  for (const candidate of providers) {
+    const dir = providerDir(candidate)
+    if (!existsSync(dir)) continue
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const account = readAccount(candidate, entry.name)
+      if (account) accounts.push(account)
+    }
+  }
+  return accounts.sort(
+    (a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name)
+  )
+}
+
+export function createAccount(input: CreateAccountInput): AccountDefinition {
+  if (!isValidAccountName(input.name)) {
+    throw new Error(
+      `Invalid account name: ${input.name} (use lowercase letters, digits, hyphens)`
+    )
+  }
+  const dir = accountDir(input.provider, input.name)
+  if (existsSync(dir)) {
+    throw new Error(`Account already exists: ${input.provider}/${input.name}`)
+  }
+  const account: AccountDefinition = {
+    provider: input.provider,
+    name: input.name,
+    createdAt: new Date().toISOString()
+  }
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'account.json'), JSON.stringify(account, null, 2) + '\n')
+  return account
+}
+
+/**
+ * Names of the bots that reference this account. Read straight from the
+ * bot folders so this module needs no runtime import from bots.ts.
+ */
+function referencingBots(provider: AgentKind, name: string): string[] {
+  const dir = join(mantaHome(), 'bots')
+  if (!existsSync(dir)) return []
+  const names: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
+      ) as { agent?: unknown; account?: unknown }
+      if (parsed.agent === provider && parsed.account === name) names.push(entry.name)
+    } catch {
+      // An unreadable bot.json cannot be shown to reference the account.
+    }
+  }
+  return names.sort()
+}
+
+export function deleteAccount(provider: AgentKind, name: string): void {
+  if (!accountExists(provider, name)) {
+    throw new Error(`Unknown account: ${provider}/${name}`)
+  }
+  const users = referencingBots(provider, name)
+  if (users.length > 0) {
+    throw new Error(
+      `Account ${provider}/${name} is still used by bot(s): ${users.join(', ')}`
+    )
+  }
+  rmSync(accountDir(provider, name), { recursive: true, force: true })
+}
+
+/**
+ * Environment overrides that pin an agent process to this account's folder.
+ * This is the one place the provider → env var mapping lives.
+ */
+export function accountEnv(provider: AgentKind, name: string): Record<string, string> {
+  const dir = accountDir(provider, name)
+  switch (provider) {
+    case 'claude-code':
+      return { CLAUDE_CONFIG_DIR: dir }
+    case 'codex':
+      return { CODEX_HOME: dir }
+  }
+}

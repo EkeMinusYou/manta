@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { botAccountDir, type AgentKind } from './bots'
+import { accountDir } from './accounts'
+import type { AgentKind } from './bots'
 
 export interface LoginStatus {
   loggedIn: boolean
@@ -14,10 +15,11 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false, expiresAt: null, expired: 
 
 /**
  * Login state is judged from the credential files the CLIs themselves keep
- * inside the bot's account folder (the CLAUDE_CONFIG_DIR / CODEX_HOME
- * target). Only presence and expiry ever leave this module: token values
- * are never read into a returned value, never logged, and never written
- * anywhere.
+ * inside the account's folder (the CLAUDE_CONFIG_DIR / CODEX_HOME target).
+ * Accounts are first-class (see accounts.ts): the state belongs to the
+ * account, and every bot referencing that account shares it. Only presence
+ * and expiry ever leave this module: token values are never read into a
+ * returned value, never logged, and never written anywhere.
  *
  * - Claude Code: `<account>/.credentials.json`, `claudeAiOauth.accessToken`
  *   (plus `claudeAiOauth.expiresAt` when present).
@@ -86,7 +88,7 @@ function codexStatus(accountDir: string): LoginStatus {
   return withExpiry(apiKey || accessToken, expiresAt)
 }
 
-export function getLoginStatus(kind: AgentKind, botName: string): LoginStatus {
-  const accountDir = botAccountDir(botName)
-  return kind === 'claude-code' ? claudeStatus(accountDir) : codexStatus(accountDir)
+export function getLoginStatus(provider: AgentKind, accountName: string): LoginStatus {
+  const dir = accountDir(provider, accountName)
+  return provider === 'claude-code' ? claudeStatus(dir) : codexStatus(dir)
 }
