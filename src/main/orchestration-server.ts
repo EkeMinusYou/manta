@@ -37,6 +37,7 @@ import {
   type ScheduleTrigger
 } from './schedules'
 import type { WorkerManager } from './workers'
+import { getOrchestrationSettings } from './settings'
 import {
   botItemActor,
   parseBotItemLinkRef,
@@ -229,8 +230,112 @@ export class OrchestrationServer {
           oneShot: params['oneShot'] === true,
           // Absent --model means the definition's model applies;
           // startWorker's undefined carries exactly that.
-          model: optionalStringParam(params, 'model')
+          model: optionalStringParam(params, 'model'),
+          // Nesting (batch K, F2): the CLI forwards the calling
+          // run's identity from its environment; the manager nests
+          // the new worker under it and enforces the depth cap.
+          ...(optionalStringParam(params, 'parentWorkerId')
+            ? {
+                parent: {
+                  workerId: optionalStringParam(params, 'parentWorkerId')!,
+                  taskId: optionalStringParam(params, 'parentTaskId') ?? ''
+                }
+              }
+            : {}),
+          ...(params['keepOpen'] === true ? { keepOpen: true } : {}),
+          ...(optionalStringParam(params, 'retryOf')
+            ? { retryOf: optionalStringParam(params, 'retryOf') }
+            : {}),
+          ...(isRecord(params['gate'])
+            ? {
+                gate: {
+                  question: stringParam(params['gate'], 'question'),
+                  ...(Array.isArray(params['gate']['options'])
+                    ? {
+                        options: params['gate']['options'].filter(
+                          (option): option is string => typeof option === 'string'
+                        )
+                      }
+                    : {})
+                }
+              }
+            : {})
         })
+      }
+      case 'worker.release': {
+        const bot = this.botFor(params)
+        return this.workers.releaseWorker(bot.name, stringParam(params, 'workerId'))
+      }
+      case 'worker.keepOpen': {
+        const bot = this.botFor(params)
+        return this.workers.keepOpenWorker(bot.name, stringParam(params, 'workerId'))
+      }
+      // Decision gates (batch K, F2): a bot parks a gate on a worker
+      // (its own, or — as coordinator — on a worker it dispatched),
+      // and resolves gates the same way. The owner's answers land
+      // through the same manager methods from the chat UI.
+      case 'gate.create': {
+        const bot = this.botFor(params)
+        return this.workers.createGate(bot, {
+          workerId: stringParam(params, 'workerId'),
+          question: stringParam(params, 'question'),
+          ...(Array.isArray(params['options'])
+            ? {
+                options: params['options'].filter(
+                  (option): option is string => typeof option === 'string'
+                )
+              }
+            : {})
+        })
+      }
+      case 'gate.resolve': {
+        const bot = this.botFor(params)
+        return this.workers.resolveGate(
+          bot.name,
+          stringParam(params, 'gateId'),
+          stringParam(params, 'resolution'),
+          'coordinator'
+        )
+      }
+      case 'gate.list': {
+        const bot = this.botFor(params)
+        return { gates: this.workers.listGates(bot.name) }
+      }
+      // Coordinator-approve (batch K, F2): with the host opt-in on,
+      // the bot may answer its workers' parked APPROVAL prompts.
+      // The manager's pending map is the claim — the owner's answer
+      // and the bot's race, and the first one wins; a prompt already
+      // answered (or a question, which stays owner-only) refuses.
+      case 'worker.promptAnswer': {
+        const bot = this.botFor(params)
+        if (!getOrchestrationSettings().coordinatorApproveWorkerPrompts) {
+          throw new Error(
+            'Coordinator approve is off. Your owner can turn it on in Settings → オーケストレーション; until then worker prompts are theirs to answer.'
+          )
+        }
+        const requestId = stringParam(params, 'requestId')
+        const prompt = this.workers
+          .listPendingPrompts(bot.name)
+          .find((candidate) => candidate.requestId === requestId)
+        if (!prompt) {
+          throw new Error(
+            `No parked prompt ${requestId} — it may already be answered (the first answer wins).`
+          )
+        }
+        if (prompt.kind !== 'approval') {
+          throw new Error('Only approval prompts can be answered by the coordinator; questions are your owner\u2019s.')
+        }
+        const decision = stringParam(params, 'decision')
+        if (decision !== 'allow' && decision !== 'deny' && decision !== 'allow_always') {
+          throw new Error(`Unknown decision: ${decision}`)
+        }
+        const settled = this.workers.respondApproval(requestId, decision)
+        if (!settled) {
+          throw new Error(
+            `Prompt ${requestId} was already answered (the first answer wins).`
+          )
+        }
+        return { answered: true, requestId }
       }
       case 'worker.send': {
         const bot = this.botFor(params)

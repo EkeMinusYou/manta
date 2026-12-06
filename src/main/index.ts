@@ -16,6 +16,7 @@ import {
   createBot,
   deleteBot,
   ensureCliLauncher,
+  getBotById,
   listBots,
   mantaHome,
   readBotAvatarDataUrl,
@@ -25,6 +26,8 @@ import {
   setCliRuntime,
   updateBotAccount,
   updateBotAvatar,
+  updateBotDisabledSkills,
+  updateBotHostMcpServers,
   updateBotMemoryUpkeep,
   updateBotModel,
   updateBotNotifications,
@@ -32,6 +35,7 @@ import {
   updateBotPaused,
   updateBotPermissionMode,
   updateBotProjects,
+  updateBotTools,
   updateBotWorkers,
   type AgentKind,
   type BotNotifications,
@@ -39,6 +43,45 @@ import {
   type CreateBotInput,
   type WorkerDefinitionInput
 } from './bots'
+import {
+  createBotChat,
+  deleteBotChat,
+  listBotChats,
+  renameBotChat,
+  type BotChatSummary
+} from './chats'
+import {
+  GroupManager,
+  createGroup,
+  deleteGroup,
+  getGroup,
+  loadGroupJournal,
+  updateGroup,
+  type BotGroupSummary,
+  type CreateGroupInput,
+  type GroupJournalLine
+} from './groups'
+import {
+  addHostMcpServer,
+  listHostMcpServers,
+  normalizeMcpServer,
+  parseMcpPaste,
+  removeHostMcpServer,
+  setHostMcpServerEnabled,
+  updateHostMcpServer,
+  type HostMcpServer,
+  type McpServerConfig
+} from './mcp'
+import {
+  listSkillSurface,
+  setBotSkillEnabled,
+  type SkillSurfaceRow
+} from './skills'
+import {
+  getOrchestrationSettings,
+  setOrchestrationSettings,
+  type OrchestrationSettings
+} from './settings'
 import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { BotNotificationService } from './notifications'
 import { ProposalManager, listProposals } from './proposals'
@@ -95,6 +138,7 @@ import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
+  type DecisionGate,
   type DispatchSummary,
   type WorkerInstance,
   type WorkerPrompt
@@ -274,9 +318,40 @@ const workers = new WorkerManager(
     onPromptResolved: (botName, requestId) => {
       broadcast('worker:promptResolved', { botName, requestId })
       notifications.promptClosed(botName)
+    },
+    // Decision gates (batch K, F2): the renderer's gate cards follow
+    // the same broadcast shape as worker prompts.
+    onGate: (gate: DecisionGate) => {
+      broadcast('gate:event', { botName: gate.botName, gate })
+    },
+    onGateResolved: (gate: DecisionGate) => {
+      broadcast('gate:event', { botName: gate.botName, gate })
     }
   }
 )
+
+/**
+ * Group chats (groups.ts, batch K): several bots in one room, each
+ * answering through its own group thread in the session manager —
+ * its own journal, provider session and account. Room lines
+ * broadcast as they land so the group view follows the round live.
+ */
+const groups = new GroupManager({
+  onLine: (group, line) => {
+    broadcast('group:event', { groupId: group.id, line })
+  },
+  deliver: (bot, group, prompt, onSettled) => {
+    sessions.sendGroupTurn(bot, group, prompt, onSettled)
+  }
+})
+
+/** A bot's side chats dressed for the renderer, with live busy state. */
+function chatSummaries(botName: string): BotChatSummary[] {
+  return listBotChats(botName).map((chat) => ({
+    ...chat,
+    busy: sessions.chatBusy(botName, chat.id)
+  }))
+}
 
 /** The completion notice delivered to a bot when its worker's task settles. */
 function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
@@ -1242,6 +1317,164 @@ void app.whenReady().then(() => {
       if (!isValidThreadId(threadId)) return []
       return loadJournal(botName, { threadId })
     }
+  )
+
+  // -- Batch K: conversation tree (chats), group chats, MCP, skills,
+  // gates, orchestration settings -----------------------------------
+
+  ipcMain.handle('chats:list', (_event, botName: string): BotChatSummary[] => {
+    findBot(botName)
+    return chatSummaries(botName)
+  })
+  ipcMain.handle(
+    'chats:create',
+    (_event, botName: string, title?: string): BotChatSummary[] => {
+      findBot(botName)
+      createBotChat(botName, title)
+      return chatSummaries(botName)
+    }
+  )
+  ipcMain.handle(
+    'chats:rename',
+    (_event, botName: string, chatId: string, title: string): BotChatSummary[] => {
+      findBot(botName)
+      renameBotChat(botName, chatId, title)
+      return chatSummaries(botName)
+    }
+  )
+  ipcMain.handle(
+    'chats:delete',
+    (_event, botName: string, chatId: string): BotChatSummary[] => {
+      findBot(botName)
+      sessions.disposeChat(botName, chatId)
+      deleteBotChat(botName, chatId)
+      return chatSummaries(botName)
+    }
+  )
+  ipcMain.handle(
+    'chats:send',
+    (_event, botName: string, chatId: string, text: string, attachments?: SessionAttachment[]) => {
+      sessions.sendChat(findBot(botName), chatId, text, attachments)
+    }
+  )
+  ipcMain.handle('chats:stop', (_event, botName: string, chatId: string) => {
+    sessions.stopChat(findBot(botName), chatId)
+  })
+
+  ipcMain.handle('groups:list', (): BotGroupSummary[] => groups.summaries())
+  ipcMain.handle(
+    'groups:create',
+    (_event, input: CreateGroupInput): BotGroupSummary[] => {
+      createGroup(input)
+      return groups.summaries()
+    }
+  )
+  ipcMain.handle(
+    'groups:update',
+    (_event, groupId: string, patch: Partial<CreateGroupInput>): BotGroupSummary[] => {
+      updateGroup(groupId, patch)
+      return groups.summaries()
+    }
+  )
+  ipcMain.handle('groups:delete', (_event, groupId: string): BotGroupSummary[] => {
+    const group = getGroup(groupId)
+    if (group) {
+      for (const botId of group.memberBotIds) {
+        const bot = getBotById(botId)
+        if (bot) sessions.disposeGroupThread(bot.name, groupId)
+      }
+    }
+    deleteGroup(groupId)
+    return groups.summaries()
+  })
+  ipcMain.handle('groups:history', (_event, groupId: string): GroupJournalLine[] => {
+    if (!getGroup(groupId)) return []
+    return loadGroupJournal(groupId)
+  })
+  ipcMain.handle('groups:send', (_event, groupId: string, text: string) => {
+    groups.send(groupId, text)
+  })
+
+  ipcMain.handle('mcp:list', (): HostMcpServer[] => listHostMcpServers())
+  ipcMain.handle('mcp:add', (_event, raw: unknown): HostMcpServer[] => {
+    const server = normalizeMcpServer(raw)
+    if (!server) throw new Error('Invalid MCP server entry.')
+    return addHostMcpServer(server)
+  })
+  ipcMain.handle(
+    'mcp:update',
+    (_event, id: string, raw: unknown): HostMcpServer[] => {
+      const server = normalizeMcpServer(raw)
+      if (!server) throw new Error('Invalid MCP server entry.')
+      return updateHostMcpServer(id, server)
+    }
+  )
+  ipcMain.handle(
+    'mcp:setEnabled',
+    (_event, id: string, enabled: boolean): HostMcpServer[] =>
+      setHostMcpServerEnabled(id, enabled)
+  )
+  ipcMain.handle('mcp:remove', (_event, id: string): HostMcpServer[] =>
+    removeHostMcpServer(id)
+  )
+  ipcMain.handle('mcp:parsePaste', (_event, text: string): McpServerConfig[] =>
+    parseMcpPaste(text)
+  )
+
+  ipcMain.handle(
+    'bots:setTools',
+    async (_event, botName: string, tools: McpServerConfig[]): Promise<BotSummary> => {
+      const bot = updateBotTools(botName, tools)
+      // The tool set is a launch-time fact: live sessions relaunch
+      // with the new set (a removal is a revocation).
+      sessions.refreshSessions(botName)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle(
+    'bots:setHostMcpServers',
+    async (_event, botName: string, enabled: boolean): Promise<BotSummary> => {
+      const bot = updateBotHostMcpServers(botName, enabled)
+      sessions.refreshSessions(botName)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle('bots:skillSurface', (_event, botName: string): SkillSurfaceRow[] =>
+    listSkillSurface(findBot(botName))
+  )
+  ipcMain.handle(
+    'bots:setSkillEnabled',
+    (_event, botName: string, skillName: string, enabled: boolean): SkillSurfaceRow[] =>
+      setBotSkillEnabled(findBot(botName), skillName, enabled)
+  )
+  ipcMain.handle(
+    'bots:setDisabledSkills',
+    async (_event, botName: string, disabled: string[]): Promise<BotSummary> => {
+      const bot = updateBotDisabledSkills(botName, disabled)
+      return botSummary(bot)
+    }
+  )
+
+  ipcMain.handle('gates:list', (_event, botName: string): DecisionGate[] => {
+    findBot(botName)
+    return workers.listGates(botName)
+  })
+  ipcMain.handle(
+    'gates:resolve',
+    (_event, botName: string, gateId: string, resolution: string): DecisionGate => {
+      findBot(botName)
+      return workers.resolveGate(botName, gateId, resolution, 'owner')
+    }
+  )
+
+  ipcMain.handle(
+    'app:getOrchestrationSettings',
+    (): OrchestrationSettings => getOrchestrationSettings()
+  )
+  ipcMain.handle(
+    'app:setOrchestrationSettings',
+    (_event, patch: Partial<OrchestrationSettings>): OrchestrationSettings =>
+      setOrchestrationSettings(patch)
   )
 
   scheduler?.start()

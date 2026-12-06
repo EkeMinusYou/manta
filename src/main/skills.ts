@@ -1,4 +1,10 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { accountDir } from './accounts'
 import { botDir, type BotDefinition } from './bots'
@@ -65,28 +71,120 @@ function parseSkillFile(
   return { name, ...(description ? { description } : {}) }
 }
 
-export function listSkills(bot: BotDefinition): SkillInfo[] {
+/**
+ * One skill row for the bot's Skills surface (batch K, G11 — Orca's
+ * BotSkillsSection): where the skill lives decides what switching it
+ * off means. A skill in the BOT's own folders is the bot's: disabling
+ * moves its folder out of the scanned root (into the root's
+ * `.disabled/` subfolder, which neither Manta's discovery nor the
+ * agent's own scan treats as a skill), so the agent really loses it.
+ * A skill in the ACCOUNT's folders is the account's own — other bots
+ * and the owner's terminal agent share it — so the surface lists it
+ * read-only as far as the agent's discovery goes; the bot record's
+ * disabledSkills still hides it from this bot's composer picker.
+ */
+export interface SkillSurfaceRow extends SkillInfo {
+  /** 'bot' for the bot's own folders, 'account' for the account's. */
+  source: 'bot' | 'account'
+  /** The folder the skill was found in (its root's child). */
+  folder: string
+  /** False when switched off for this bot (moved out, or record-hidden). */
+  enabled: boolean
+}
+
+const DISABLED_DIR = '.disabled'
+
+function discoverSkillRows(bot: BotDefinition): SkillSurfaceRow[] {
+  const home = botDir(bot.name)
+  const rows: SkillSurfaceRow[] = []
   const seen = new Set<string>()
-  const skills: SkillInfo[] = []
   for (const root of skillRoots(bot)) {
-    if (!existsSync(root)) continue
-    let entries: string[]
-    try {
-      entries = readdirSync(root)
-    } catch {
-      continue
-    }
-    for (const entry of entries.sort()) {
-      const skillFile = join(root, entry, 'SKILL.md')
-      if (!existsSync(skillFile)) continue
-      const parsed = parseSkillFile(skillFile, entry)
-      if (!parsed || seen.has(parsed.name)) continue
-      seen.add(parsed.name)
-      skills.push({
-        ...parsed,
-        invoke: bot.agent === 'codex' ? `$${parsed.name}` : `/${parsed.name}`
-      })
+    const source: 'bot' | 'account' = root.startsWith(home) ? 'bot' : 'account'
+    const spots: { dir: string; enabled: boolean }[] = [
+      { dir: root, enabled: true },
+      { dir: join(root, DISABLED_DIR), enabled: false }
+    ]
+    for (const spot of spots) {
+      if (!existsSync(spot.dir)) continue
+      let entries: string[]
+      try {
+        entries = readdirSync(spot.dir)
+      } catch {
+        continue
+      }
+      for (const entry of entries.sort()) {
+        if (entry === DISABLED_DIR) continue
+        const folder = join(spot.dir, entry)
+        const skillFile = join(folder, 'SKILL.md')
+        if (!existsSync(skillFile)) continue
+        const parsed = parseSkillFile(skillFile, entry)
+        if (!parsed || seen.has(parsed.name)) continue
+        seen.add(parsed.name)
+        rows.push({
+          ...parsed,
+          invoke: bot.agent === 'codex' ? `$${parsed.name}` : `/${parsed.name}`,
+          source,
+          folder,
+          enabled: spot.enabled && !(bot.disabledSkills ?? []).includes(parsed.name)
+        })
+      }
     }
   }
-  return skills
+  return rows
+}
+
+/** The bot's Skills surface: every discovered skill with its state. */
+export function listSkillSurface(bot: BotDefinition): SkillSurfaceRow[] {
+  return discoverSkillRows(bot)
+}
+
+/**
+ * Switch one of the bot's own skills on or off by moving its folder
+ * between the scanned root and the root's `.disabled/` subfolder.
+ * Returns the updated surface. Account-folder skills refuse: they are
+ * not this bot's to move (the record-level picker hide is the bot
+ * settings' separate switch — updateBotDisabledSkills).
+ */
+export function setBotSkillEnabled(
+  bot: BotDefinition,
+  name: string,
+  enabled: boolean
+): SkillSurfaceRow[] {
+  const row = discoverSkillRows(bot).find((candidate) => candidate.name === name)
+  if (!row) throw new Error(`Unknown skill: ${name}`)
+  if (row.source !== 'bot') {
+    throw new Error(
+      `Skill "${name}" lives in the account's folders; it belongs to the account, not this bot.`
+    )
+  }
+  const folderName = row.folder.split('/').pop()!
+  const inDisabled = row.folder.includes(`/${DISABLED_DIR}/`)
+  if (enabled && !inDisabled) return discoverSkillRows(bot)
+  if (!enabled && inDisabled) return discoverSkillRows(bot)
+  if (enabled) {
+    // folder = <root>/.disabled/<name> → back to <root>/<name>.
+    const root = row.folder.slice(
+      0,
+      row.folder.length - folderName.length - DISABLED_DIR.length - 2
+    )
+    renameSync(row.folder, join(root, folderName))
+  } else {
+    // folder = <root>/<name> → <root>/.disabled/<name>.
+    const root = row.folder.slice(0, row.folder.length - folderName.length - 1)
+    const disabledDir = join(root, DISABLED_DIR)
+    mkdirSync(disabledDir, { recursive: true })
+    renameSync(row.folder, join(disabledDir, folderName))
+  }
+  return discoverSkillRows(bot)
+}
+
+export function listSkills(bot: BotDefinition): SkillInfo[] {
+  const disabled = new Set(bot.disabledSkills ?? [])
+  return discoverSkillRows(bot)
+    .filter((row) => row.enabled && !disabled.has(row.name))
+    .map(({ name, description, invoke }) => ({
+      name,
+      ...(description ? { description } : {}),
+      invoke
+    }))
 }

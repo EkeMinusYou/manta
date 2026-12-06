@@ -28,12 +28,18 @@ const SOCKET_PATH = join(MANTA_HOME, 'manta.sock')
 const RPC_TIMEOUT_MS = 120_000
 
 const USAGE = `Usage:
-  manta orchestration worker-start --worker <definition> [--project <name-or-path>] --spec <text> | --spec-file <file> [--one-shot] [--model <id>]
+  manta orchestration worker-start --worker <definition> [--project <name-or-path>] --spec <text> | --spec-file <file> [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>]
   manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt]
   manta orchestration worker-list
   manta orchestration worker-read --worker <id> [--task <task-id>]
   manta orchestration worker-stop --worker <id>
   manta orchestration worker-discard --worker <id>
+  manta orchestration worker-release --worker <id>
+  manta orchestration worker-keep-open --worker <id>
+  manta orchestration gate-create --worker <id> --question <text> [--options <a,b,c>]
+  manta orchestration gate-resolve --gate <id> --resolution <text>
+  manta orchestration gate-list
+  manta orchestration worker-prompt-answer --request <id> --decision allow|deny|allow_always
   manta orchestration item-add --title <text> [--description <text> | --description-file <file>] [--done-means <text>] [--status planned|working] [--link <ref>] [--for <bot-name>]
   manta orchestration item-list [--all] [--status <status>]
   manta orchestration item-show --item <number>
@@ -232,10 +238,20 @@ function head(text, limit = 72) {
 }
 
 function printStartReceipt(result) {
-  const { worker, task } = result
+  const { worker, task, gate } = result
   process.stdout.write(
     `Started worker ${worker.id} (definition "${worker.workerName}", agent ${worker.agent}, account ${worker.account}).\n`
   )
+  if (gate) {
+    // A gated start (batch K): no task exists until the gate resolves.
+    process.stdout.write(
+      `Decision gate ${gate.id} is parked: "${gate.question}". The first task starts when the gate is resolved.\n`
+    )
+    process.stdout.write(
+      `next: ./manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
+    )
+    return
+  }
   process.stdout.write(
     `Task ${task.id} is ${task.status} in ${task.workdir}${task.branch ? ` (branch ${task.branch})` : ''}.\n`
   )
@@ -560,6 +576,12 @@ async function main() {
     'worker-read',
     'worker-stop',
     'worker-discard',
+    'worker-release',
+    'worker-keep-open',
+    'gate-create',
+    'gate-resolve',
+    'gate-list',
+    'worker-prompt-answer',
     'item-add',
     'item-list',
     'item-show',
@@ -605,7 +627,18 @@ async function main() {
         project: flagText(flags, 'project'),
         spec,
         oneShot: flags.has('one-shot'),
-        model: flagText(flags, 'model')
+        model: flagText(flags, 'model'),
+        keepOpen: flags.has('keep-open'),
+        retryOf: flagText(flags, 'retry-of'),
+        gate: flagText(flags, 'gate')
+          ? { question: flagText(flags, 'gate') }
+          : undefined,
+        // Nesting: a call from inside a worker run carries that
+        // run's identity in its environment (the app set it when the
+        // run launched); forwarding it nests the new worker under
+        // the caller, depth-capped by the host's setting.
+        parentWorkerId: process.env.MANTA_WORKER_ID || undefined,
+        parentTaskId: process.env.MANTA_TASK_ID || undefined
       })
       print(result, printStartReceipt)
       break
@@ -652,6 +685,93 @@ async function main() {
       print(result, (worker) =>
         process.stdout.write(
           `Discarded worker ${worker.id}: its worktree and branch were removed; nothing was merged.\n`
+        )
+      )
+      break
+    }
+    case 'worker-release': {
+      const workerId = requiredFlag(flags, 'worker', USAGE)
+      const result = await rpc('worker.release', { botId, workerId })
+      print(result, (worker) =>
+        process.stdout.write(
+          `Released worker ${worker.id}: its session is closed; its records and worktree stay.\n`
+        )
+      )
+      break
+    }
+    case 'worker-keep-open': {
+      const workerId = requiredFlag(flags, 'worker', USAGE)
+      const result = await rpc('worker.keepOpen', { botId, workerId })
+      print(result, (worker) =>
+        process.stdout.write(
+          `Worker ${worker.id} now stays open for follow-ups (status ${worker.status}).\n`
+        )
+      )
+      break
+    }
+    case 'gate-create': {
+      const options = flagText(flags, 'options')
+      const result = await rpc('gate.create', {
+        botId,
+        workerId: requiredFlag(flags, 'worker', USAGE),
+        question: requiredFlag(flags, 'question', USAGE),
+        options: options
+          ? options
+              .split(',')
+              .map((option) => option.trim())
+              .filter(Boolean)
+          : undefined
+      })
+      print(result, (gate) =>
+        process.stdout.write(
+          `Gate ${gate.id} parked on worker ${gate.workerId}: "${head(gate.question)}"\n` +
+            `The worker's next brief waits for the answer; the first answer (yours or your owner's) wins.\n` +
+            `next: ./manta orchestration gate-list\n`
+        )
+      )
+      break
+    }
+    case 'gate-resolve': {
+      const result = await rpc('gate.resolve', {
+        botId,
+        gateId: requiredFlag(flags, 'gate', USAGE),
+        resolution: requiredFlag(flags, 'resolution', USAGE)
+      })
+      print(result, (gate) =>
+        process.stdout.write(
+          `Gate ${gate.id} resolved: "${head(gate.resolution ?? '')}" (by ${gate.resolvedBy ?? 'coordinator'}).\n`
+        )
+      )
+      break
+    }
+    case 'gate-list': {
+      const result = await rpc('gate.list', { botId })
+      print(result, ({ gates }) => {
+        if (!gates || gates.length === 0) {
+          process.stdout.write('No gates.\n')
+          return
+        }
+        for (const gate of gates) {
+          process.stdout.write(
+            `${gate.id}  ${gate.status}  worker ${gate.workerId}  "${head(gate.question)}"` +
+              (gate.status === 'resolved'
+                ? `  → "${head(gate.resolution ?? '')}" (by ${gate.resolvedBy ?? '?'})`
+                : '') +
+              '\n'
+          )
+        }
+      })
+      break
+    }
+    case 'worker-prompt-answer': {
+      const result = await rpc('worker.promptAnswer', {
+        botId,
+        requestId: requiredFlag(flags, 'request', USAGE),
+        decision: requiredFlag(flags, 'decision', USAGE)
+      })
+      print(result, (answer) =>
+        process.stdout.write(
+          `Answered prompt ${answer.requestId}: the first answer wins, and yours landed.\n`
         )
       )
       break

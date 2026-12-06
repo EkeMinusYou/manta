@@ -36,6 +36,8 @@ export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
  */
 import type { PermissionChoice, PermissionMode } from './permission-modes'
 export type { PermissionChoice, PermissionMode }
+import { normalizeMcpServer, type McpServerConfig } from './mcp'
+export type { McpServerConfig }
 import {
   isPermissionChoice,
   migrateLegacyPermissionMode
@@ -232,6 +234,33 @@ export interface BotDefinition {
   projects: ProjectRef[]
   defaultProject: string | null
   workers: WorkerDefinition[]
+  /**
+   * The bot's own MCP servers (batch K, G11 — Orca's bot Tools,
+   * `BotToolServer`): servers this bot alone carries, beside whatever
+   * its agent's account config already has. Kept in this record and
+   * injected at session launch (mcp.ts); Orca keeps them in the bot's
+   * home through the agent's per-folder config instead — the same
+   * effective tool set, one normalization point (recorded in
+   * BENCHMARK §6).
+   */
+  tools: McpServerConfig[]
+  /**
+   * The "Your MCP servers" toggle (Orca's bot Tools, off by default):
+   * while on, the bot's sessions also launch with the host's MCP
+   * server list (mcp.ts's registry, enabled rows only). Turning it
+   * off revokes that access — the host drops the bot's live sessions
+   * so no running process keeps the revoked servers.
+   */
+  hostMcpServers: boolean
+  /**
+   * Skills the owner switched off for this bot (batch K, G11): names
+   * hidden from the composer skills picker and — for skills living in
+   * the bot's own folders — moved out of the folders the agent scans
+   * (skills.ts). Account-folder skills stay the account's own; a name
+   * here still filters them from the picker, and the Skills surface
+   * says which kind each row is.
+   */
+  disabledSkills: string[]
   createdAt: string
 }
 
@@ -618,6 +647,28 @@ function readBotFolder(folder: string): BotDefinition | null {
     if (typeof parsed.account !== 'string' || parsed.account === '') {
       migrateLegacyAccount(parsed)
     }
+    // The bot's own MCP tools and its host-list toggle (batch K):
+    // malformed rows drop out one by one, the toggle reads as off —
+    // a hand-edited record never loses the bot over its tool list.
+    parsed.tools = Array.isArray(parsed.tools)
+      ? parsed.tools
+          .map((raw) => normalizeMcpServer(raw))
+          .filter((server): server is McpServerConfig => server !== null)
+          .filter(
+            (server, index, all) =>
+              all.findIndex((other) => other.name === server.name) === index
+          )
+      : []
+    if (parsed.hostMcpServers !== true) parsed.hostMcpServers = false
+    parsed.disabledSkills = Array.isArray(parsed.disabledSkills)
+      ? [
+          ...new Set(
+            parsed.disabledSkills.filter(
+              (name): name is string => typeof name === 'string' && name.length > 0
+            )
+          )
+        ]
+      : []
     parsed.projects = normalizeProjects(parsed.projects)
     parsed.workers = normalizeWorkers(parsed, parsed.workers)
     if (
@@ -849,6 +900,9 @@ export function createBot(input: CreateBotInput): BotDefinition {
     projects: [],
     defaultProject: null,
     workers: [],
+    tools: [],
+    hostMcpServers: false,
+    disabledSkills: [],
     createdAt: new Date().toISOString()
   }
 
@@ -1117,6 +1171,68 @@ export function updateBotWorkers(
     })
   }
   bot.workers = workers
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Replace the bot's own MCP tool list (batch K, G11). Every entry is
+ * validated through the one normalizer (mcp.ts); names must be unique
+ * within the list. Callers should refresh the bot's live sessions
+ * afterwards: the tool set is a launch-time fact, so the next turn
+ * must relaunch to pick the change up (and a removal is a revocation).
+ */
+export function updateBotTools(
+  name: string,
+  input: McpServerConfig[]
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const tools: McpServerConfig[] = []
+  for (const entry of input) {
+    const server = normalizeMcpServer(entry)
+    if (!server) {
+      throw new Error(
+        `Invalid MCP server entry: ${JSON.stringify(entry)?.slice(0, 120) ?? ''}`
+      )
+    }
+    if (tools.some((tool) => tool.name === server.name)) {
+      throw new Error(`Duplicate MCP server name: ${server.name}`)
+    }
+    tools.push(server)
+  }
+  bot.tools = tools
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Set the bot's "Your MCP servers" toggle (batch K, G11 widened).
+ * Callers refresh the bot's live sessions afterwards, like a tool
+ * change: turning it off is a revocation and must not leave a running
+ * process holding the host list's servers.
+ */
+export function updateBotHostMcpServers(
+  name: string,
+  enabled: boolean
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.hostMcpServers = enabled === true
+  writeBot(bot)
+  return bot
+}
+
+/** Set the bot's disabled-skill names (batch K, G11; see skills.ts). */
+export function updateBotDisabledSkills(
+  name: string,
+  disabled: string[]
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.disabledSkills = [
+    ...new Set(disabled.filter((entry) => typeof entry === 'string' && entry.length > 0))
+  ]
   writeBot(bot)
   return bot
 }

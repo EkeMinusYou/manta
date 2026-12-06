@@ -75,6 +75,14 @@ import {
 } from './permission-modes'
 import { getChatPermissionChoice } from './settings'
 import { noteClaudeRateLimit } from './usage'
+import {
+  effectiveMcpServers,
+  toAcpMcpServers,
+  toClaudeSdkMcpServers,
+  toCodexThreadConfig
+} from './mcp'
+import { touchBotChat } from './chats'
+import { groupThreadId, type BotGroupRecord } from './groups'
 
 export type { PermissionChoice, PermissionMode }
 
@@ -401,7 +409,17 @@ export function extraArgsRecord(tokens: string[]): Record<string, string | null>
   }
   return record
 }
-type Listener = (botName: string, event: SessionEvent) => void
+/**
+ * The manager's event sink. An event may carry the conversation it
+ * belongs to when that conversation is not the bot's main one
+ * (batch K): `chatId` for a side chat, `groupId` for a group thread —
+ * the sink routes the event to that conversation's surface instead
+ * of the main chat.
+ */
+type Listener = (
+  botName: string,
+  event: SessionEvent & { chatId?: string; groupId?: string }
+) => void
 
 function baseEnv(bot: BotDefinition): NodeJS.ProcessEnv {
   return { ...process.env, ...agentEnv(bot), PATH: spawnPath() }
@@ -784,12 +802,23 @@ interface BotSession {
    * Codex's wire replies are decision enums and agy's are option
    * selections, so for those providers the feedback is the owner's
    * record in the journal, not something the agent reads.
+   *
+   * All three answer verbs return whether THIS session held the
+   * request (batch K): a bot now runs several conversations at once
+   * (main, side chats, group threads, scheduled runs), and the
+   * manager routes an answer to each until one claims it — a session
+   * that does not hold the id must say so instead of swallowing the
+   * answer silently.
    */
-  respondApproval?: (requestId: string, decision: ApprovalDecision, feedback?: string) => void
+  respondApproval?: (
+    requestId: string,
+    decision: ApprovalDecision,
+    feedback?: string
+  ) => boolean
   /** Answer a pending AskUserQuestion request with the owner's choices. */
-  respondQuestion?: (requestId: string, answers: QuestionAnswers) => void
+  respondQuestion?: (requestId: string, answers: QuestionAnswers) => boolean
   /** Dismiss a pending AskUserQuestion request without answering it. */
-  dismissQuestion?: (requestId: string) => void
+  dismissQuestion?: (requestId: string) => boolean
   /**
    * Stop the turn in flight, when the agent supports it. The session
    * stays usable: it finalizes the partial reply (a notice + turn_end)
@@ -1419,11 +1448,17 @@ class ClaudeSession implements BotSession {
     const fork = this.forkPending
     this.forkPending = false
     const instructions = botInstructions(this.bot)
+    // The conversation's MCP servers (batch K, mcp.ts): the bot's own
+    // tools plus — only while its toggle is on — the host list's. The
+    // SDK takes them as a launch option; an empty set omits the key
+    // entirely, so a bot with no tools launches exactly as before.
+    const mcpServers = toClaudeSdkMcpServers(effectiveMcpServers(this.bot))
     const query = sdk.query({
       prompt: inbox.messages,
       options: {
         cwd: botDir(this.bot.name),
         env: baseEnv(this.bot),
+        ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
         pathToClaudeCodeExecutable: binary,
         includePartialMessages: true,
         systemPrompt: instructions
@@ -1956,9 +1991,9 @@ class ClaudeSession implements BotSession {
    * stores nothing and settles as a plain allow: the stored scope is
    * always one the prompt itself offered.
    */
-  respondApproval(requestId: string, decision: ApprovalDecision, feedback?: string): void {
+  respondApproval(requestId: string, decision: ApprovalDecision, feedback?: string): boolean {
     const pending = this.pendingApprovals.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingApprovals.delete(requestId)
     if (decision === 'deny') {
       pending.settle({
@@ -1980,6 +2015,7 @@ class ClaudeSession implements BotSession {
       })
     }
     this.emit({ type: 'approval_resolved', requestId, decision })
+    return true
   }
 
   /**
@@ -1989,9 +2025,9 @@ class ClaudeSession implements BotSession {
    * question text — a string for a single choice, an array for
    * multi-select; questions the owner skipped are simply absent.
    */
-  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+  respondQuestion(requestId: string, answers: QuestionAnswers): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     pending.settle({
       behavior: 'allow',
@@ -1999,6 +2035,7 @@ class ClaudeSession implements BotSession {
       ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
     })
     this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
+    return true
   }
 
   /**
@@ -2006,12 +2043,13 @@ class ClaudeSession implements BotSession {
    * message tells the agent the owner chose not to answer and to end
    * the turn, rather than the generic refusal.
    */
-  dismissQuestion(requestId: string): void {
+  dismissQuestion(requestId: string): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     pending.settle({ behavior: 'deny', message: QUESTION_DISMISSED_MESSAGE })
     this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    return true
   }
 
   /** Drop a pending question without answering it (stop / exit / cancel paths). */
@@ -2884,6 +2922,10 @@ class CodexSession implements BotSession {
             {
               cwd: botDir(this.bot.name),
               ...codexThreadPolicy(this.bot, this.choice),
+              // The conversation's MCP servers (batch K, mcp.ts), as
+              // flat dotted thread-config keys — Orca's Codex launch
+              // passes them the same way.
+              ...toCodexThreadConfig(effectiveMcpServers(this.bot)),
               // Codex shows a server's form in Full Access only on a user thread.
               threadSource: 'user',
               ...(this.bot.model ? { model: this.bot.model } : {})
@@ -2923,6 +2965,10 @@ class CodexSession implements BotSession {
           threadId,
           cwd: botDir(this.bot.name),
           ...codexThreadPolicy(this.bot, this.choice),
+          // MCP servers ride the resume too (batch K): the set is a
+          // thread-config fact, so a resumed thread picks up the
+          // bot's current set — revocation included.
+          ...toCodexThreadConfig(effectiveMcpServers(this.bot)),
           excludeTurns: true
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
@@ -3726,9 +3772,9 @@ class CodexSession implements BotSession {
    * the only persistent grant; the wire reply's acceptForSession half
    * keeps this process in agreement with it.
    */
-  respondApproval(requestId: string, decision: ApprovalDecision): void {
+  respondApproval(requestId: string, decision: ApprovalDecision): boolean {
     const pending = this.pendingApprovals.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingApprovals.delete(requestId)
     // Always-allow stores only rules the prompt itself offered. A
     // prompt without persistRules (an MCP elicitation, which carries
@@ -3741,6 +3787,7 @@ class CodexSession implements BotSession {
     }
     pending.settle(pending.replyFor(decision))
     this.emit({ type: 'approval_resolved', requestId, decision })
+    return true
   }
 
   /**
@@ -3751,9 +3798,9 @@ class CodexSession implements BotSession {
    * empty answers list (an explicit "no answer", in Orca's reply
    * shape, which carries every question id).
    */
-  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+  respondQuestion(requestId: string, answers: QuestionAnswers): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     if (pending.flavor === 'form') {
       pending.settle({
@@ -3762,7 +3809,7 @@ class CodexSession implements BotSession {
         _meta: null
       })
       this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
-      return
+      return true
     }
     const wire: Record<string, { answers: string[] }> = {}
     for (const id of pending.questionIds) wire[id] = { answers: [] }
@@ -3781,12 +3828,13 @@ class CodexSession implements BotSession {
       requestId,
       outcome: answered > 0 ? 'answered' : 'dismissed'
     })
+    return true
   }
 
   /** Dismiss a pending question request without answering it. */
-  dismissQuestion(requestId: string): void {
+  dismissQuestion(requestId: string): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     pending.settle(
       pending.flavor === 'form'
@@ -3794,6 +3842,7 @@ class CodexSession implements BotSession {
         : emptyUserInputReply(pending.questionIds)
     )
     this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    return true
   }
 
   /** Settle every pending prompt as dismissed (stop / turn end / exit paths). */
@@ -4989,7 +5038,9 @@ class AgySession implements BotSession {
         if (!opened) {
           const params: Record<string, unknown> = {
             cwd: botDir(this.bot.name),
-            mcpServers: []
+            // The conversation's MCP servers (batch K, mcp.ts) ride
+            // the ACP session open, as the protocol carries them.
+            mcpServers: toAcpMcpServers(effectiveMcpServers(this.bot))
           }
           if (takesSystemPrompt && instructions) {
             params['_meta'] = { antigravity: { systemPrompt: { append: instructions } } }
@@ -5068,7 +5119,9 @@ class AgySession implements BotSession {
         {
           sessionId,
           cwd: botDir(this.bot.name),
-          mcpServers: []
+          // The bot's current MCP set rides a reopen too (batch K),
+          // so a revoked server does not survive on a resumed session.
+          mcpServers: toAcpMcpServers(effectiveMcpServers(this.bot))
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
@@ -5640,9 +5693,9 @@ class AgySession implements BotSession {
    * An answer whose option was never offered degrades to cancelled —
    * the agent reads that as "no approval", never as a grant.
    */
-  respondApproval(requestId: string, decision: ApprovalDecision): void {
+  respondApproval(requestId: string, decision: ApprovalDecision): boolean {
     const pending = this.pendingApprovals.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingApprovals.delete(requestId)
     if (decision === 'deny') {
       pending.settle(
@@ -5670,6 +5723,7 @@ class AgySession implements BotSession {
       )
     }
     this.emit({ type: 'approval_resolved', requestId, decision })
+    return true
   }
 
   /**
@@ -5715,9 +5769,9 @@ class AgySession implements BotSession {
    * guess. A form's answers map back to schema values (see
    * buildAcpFormContent).
    */
-  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+  respondQuestion(requestId: string, answers: QuestionAnswers): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     if (pending.flavor === 'interaction') {
       const value = answers[pending.questionText]
@@ -5728,25 +5782,27 @@ class AgySession implements BotSession {
       if (!option) {
         pending.settle({ outcome: { outcome: 'cancelled' } })
         this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
-        return
+        return true
       }
       pending.settle({ outcome: { outcome: 'selected', optionId: option.optionId } })
       this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
-      return
+      return true
     }
     pending.settle({ action: 'accept', content: buildAcpFormContent(pending.fields, answers) })
     this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
+    return true
   }
 
   /** Dismiss a pending question without answering it. */
-  dismissQuestion(requestId: string): void {
+  dismissQuestion(requestId: string): boolean {
     const pending = this.pendingQuestions.get(requestId)
-    if (pending === undefined) return
+    if (pending === undefined) return false
     this.pendingQuestions.delete(requestId)
     pending.settle(
       pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
     )
     this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    return true
   }
 
   /**
@@ -5957,6 +6013,41 @@ interface BotRunState {
 
 /** How a scheduled run ended, reported to the scheduler exactly once. */
 export type ScheduledRunOutcome = 'done' | 'failed' | 'cancelled'
+
+/**
+ * One side chat's live turn state (batch K): a busy flag, the FIFO
+ * queued behind the running turn, and the MEMORY.md snapshot the
+ * running turn is guarded against (a side chat edits the same bot
+ * memory the main conversation does — same guard, owner source).
+ */
+interface ChatRunState {
+  busy: boolean
+  queue: { text: string; attachments?: SessionAttachment[] }[]
+  memoryBefore?: string | null
+}
+
+/** One group delivery waiting on or riding a group-thread session. */
+interface GroupTurnRequest {
+  group: BotGroupRecord
+  prompt: string
+  onSettled: (reply: { text: string; failed: boolean }) => void
+}
+
+/** One (bot, group) thread's delivery state: a turn in flight + FIFO. */
+interface GroupTurnState {
+  running: boolean
+  queue: GroupTurnRequest[]
+  current?: GroupTurnRequest
+  /** Whether the turn in flight has errored so far. */
+  failed: boolean
+  /**
+   * The turn's reply text, captured by the group emit wrapper BEFORE
+   * journalEvent consumes the turn-text buffer at turn end (the
+   * journal flush and the group settle both need the text; the
+   * journal reads first).
+   */
+  settledText?: string
+}
 
 /** Options for a send that does not come straight from the composer. */
 export interface SendOptions {
@@ -6724,6 +6815,317 @@ export class SessionManager {
     return threadId
   }
 
+  // -----------------------------------------------------------------
+  // Side chats (batch K, G10) and group threads (G15).
+  //
+  // A side chat is a thread scope the owner talks to interactively:
+  // its session persists across turns like the main conversation's,
+  // its journal is the chat's own file (chats.ts), and its events
+  // reach the listener tagged with the chat id so the renderer shows
+  // them in the chat's own view. A group thread is the same machinery
+  // in service of a group round (groups.ts): the session persists
+  // per (bot, group), its events are journal-only in the bot's own
+  // thread journal — approval and question prompts forward, tagged
+  // with the group id — and the reply text is handed back to the
+  // group manager at the turn's end.
+  // -----------------------------------------------------------------
+
+  /** Live side-chat sessions, keyed by bot name + chat id. */
+  private chatSessions = new Map<string, BotSession>()
+  /** Per-chat turn state, keyed the same way. */
+  private chatStates = new Map<string, ChatRunState>()
+  /** Live group-thread sessions, keyed by bot name + group thread id. */
+  private groupSessions = new Map<string, BotSession>()
+  /** Per group-thread delivery state, keyed the same way. */
+  private groupTurns = new Map<string, GroupTurnState>()
+
+  /** Whether a side chat of this bot has a turn running right now. */
+  chatBusy(botName: string, chatId: string): boolean {
+    return this.chatStates.get(this.threadKey(botName, chatId))?.busy ?? false
+  }
+
+  private chatStateFor(key: string): ChatRunState {
+    let state = this.chatStates.get(key)
+    if (!state) {
+      state = { busy: false, queue: [] }
+      this.chatStates.set(key, state)
+    }
+    return state
+  }
+
+  private getChatSession(bot: BotDefinition, chatId: string): BotSession {
+    const key = this.threadKey(bot.name, chatId)
+    let session = this.chatSessions.get(key)
+    if (!session) {
+      const scope: ConversationScope = { threadId: chatId }
+      const emit: Emit = (event) => {
+        this.journalEvent(bot, event, key, scope)
+        this.listener(bot.name, { ...event, chatId })
+        if (event.type === 'turn_end' || event.type === 'exit') {
+          const state = this.chatStates.get(key)
+          if (state) {
+            if (state.memoryBefore !== undefined) {
+              const before = state.memoryBefore
+              state.memoryBefore = undefined
+              guardBotMemory(bot, before, null)
+            }
+            state.busy = false
+            this.dispatchChatNext(bot, chatId)
+          }
+        }
+      }
+      session = this.createSession(bot, emit, scope)
+      // A side chat is its own conversation: it starts from the bot
+      // record's permission choice, never the main conversation's
+      // composer override — the same rule scheduled runs follow.
+      session.applyPermissionChoice?.(bot.permissionMode)
+      this.chatSessions.set(key, session)
+    }
+    return session
+  }
+
+  /** Hand a chat's next queued message to its session, when free. */
+  private dispatchChatNext(bot: BotDefinition, chatId: string): void {
+    const key = this.threadKey(bot.name, chatId)
+    const state = this.chatStates.get(key)
+    if (!state || state.busy) return
+    const next = state.queue.shift()
+    if (!next) return
+    state.busy = true
+    state.memoryBefore = readBotMemoryText(bot.name)
+    this.journalAppend(
+      bot.name,
+      {
+        role: 'user',
+        text: next.text,
+        ...(next.attachments
+          ? { attachments: next.attachments.map((attachment) => attachment.name) }
+          : {}),
+        at: new Date().toISOString()
+      },
+      { threadId: chatId }
+    )
+    this.listener(bot.name, {
+      type: 'user_message',
+      text: next.text,
+      ...(next.attachments
+        ? { attachments: next.attachments.map((attachment) => attachment.name) }
+        : {}),
+      chatId
+    })
+    this.getChatSession(bot, chatId).send(next.text, next.attachments)
+  }
+
+  /**
+   * Send a message in one of the bot's side chats. The chat has its
+   * own journal stream and provider session; a message sent while
+   * its turn runs queues behind it, like the main conversation's.
+   */
+  sendChat(
+    bot: BotDefinition,
+    chatId: string,
+    text: string,
+    attachments?: SessionAttachment[]
+  ): void {
+    if (bot.paused) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。',
+        chatId
+      })
+      return
+    }
+    const staged = validateAttachments(bot.name, attachments)
+    const state = this.chatStateFor(this.threadKey(bot.name, chatId))
+    state.queue.push({ text, ...(staged ? { attachments: staged } : {}) })
+    touchBotChat(bot.name, chatId)
+    this.dispatchChatNext(bot, chatId)
+  }
+
+  /** Stop the turn running in one side chat (its queue stays queued). */
+  stopChat(bot: BotDefinition, chatId: string): void {
+    const key = this.threadKey(bot.name, chatId)
+    const state = this.chatStates.get(key)
+    if (!state?.busy) return
+    this.chatSessions.get(key)?.stop?.()
+  }
+
+  /** Drop one side chat's live session and turn state (chat deleted). */
+  disposeChat(botName: string, chatId: string): void {
+    const key = this.threadKey(botName, chatId)
+    const session = this.chatSessions.get(key)
+    if (session) {
+      session.dispose()
+      this.chatSessions.delete(key)
+    }
+    this.chatStates.delete(key)
+    this.turnText.delete(key)
+  }
+
+  private getGroupSession(bot: BotDefinition, group: BotGroupRecord): BotSession {
+    const threadId = groupThreadId(group.id)
+    const key = this.threadKey(bot.name, threadId)
+    let session = this.groupSessions.get(key)
+    if (!session) {
+      const scope: ConversationScope = { threadId }
+      const emit: Emit = (event) => {
+        if (event.type === 'turn_end' || event.type === 'exit') {
+          // Capture the reply before journalEvent's turn-end flush
+          // consumes the buffer; settleGroupTurn reads the capture.
+          const state = this.groupTurns.get(key)
+          if (state) state.settledText = (this.turnText.get(key) ?? '').trim()
+        }
+        this.journalEvent(bot, event, key, scope)
+        switch (event.type) {
+          case 'approval_request':
+          case 'question_request':
+          case 'approval_resolved':
+          case 'question_resolved':
+            // The owner answers group prompts in the group view; the
+            // rest of the member's turn stays in its own journal.
+            this.listener(bot.name, { ...event, groupId: group.id })
+            break
+          case 'error': {
+            const state = this.groupTurns.get(key)
+            if (state) state.failed = true
+            break
+          }
+          case 'exit':
+            this.settleGroupTurn(bot, group, true)
+            break
+          case 'turn_end':
+            this.settleGroupTurn(bot, group, false)
+            break
+          default:
+            break
+        }
+      }
+      session = this.createSession(bot, emit, scope)
+      session.applyPermissionChoice?.(bot.permissionMode)
+      this.groupSessions.set(key, session)
+    }
+    return session
+  }
+
+  /** Close out the group turn in flight and hand its reply back. */
+  private settleGroupTurn(bot: BotDefinition, group: BotGroupRecord, exited: boolean): void {
+    const threadId = groupThreadId(group.id)
+    const key = this.threadKey(bot.name, threadId)
+    const state = this.groupTurns.get(key)
+    if (!state?.current) return
+    const current = state.current
+    state.current = undefined
+    state.running = false
+    const failed = exited || state.failed
+    state.failed = false
+    const text = state.settledText ?? (this.turnText.get(key) ?? '').trim()
+    state.settledText = undefined
+    // journalEvent normally flushes the assistant text at turn_end;
+    // an exit can arrive without one, so make sure the buffer does
+    // not leak into the next turn either way.
+    this.turnText.delete(key)
+    try {
+      current.onSettled({ text, failed })
+    } finally {
+      this.dispatchGroupNext(bot, group)
+    }
+  }
+
+  /** Start the next queued group delivery on this thread, when free. */
+  private dispatchGroupNext(bot: BotDefinition, group: BotGroupRecord): void {
+    const key = this.threadKey(bot.name, groupThreadId(group.id))
+    const state = this.groupTurns.get(key)
+    if (!state || state.running) return
+    const next = state.queue.shift()
+    if (!next) return
+    state.running = true
+    state.failed = false
+    state.current = next
+    this.journalAppend(
+      bot.name,
+      { role: 'user', text: next.prompt, at: new Date().toISOString() },
+      { threadId: groupThreadId(group.id) }
+    )
+    this.getGroupSession(bot, group).send(next.prompt)
+  }
+
+  /**
+   * Deliver one group-chat turn to a member bot (groups.ts's deliver
+   * hook): the member answers in its own group thread — its own
+   * journal, provider session and account — and the reply text comes
+   * back through the callback exactly once, at the turn's end.
+   */
+  sendGroupTurn(
+    bot: BotDefinition,
+    group: BotGroupRecord,
+    prompt: string,
+    onSettled: (reply: { text: string; failed: boolean }) => void
+  ): void {
+    const key = this.threadKey(bot.name, groupThreadId(group.id))
+    let state = this.groupTurns.get(key)
+    if (!state) {
+      state = { running: false, queue: [], failed: false }
+      this.groupTurns.set(key, state)
+    }
+    state.queue.push({ group, prompt, onSettled })
+    this.dispatchGroupNext(bot, group)
+  }
+
+  /** Drop one bot's group-thread session for a group (group deleted). */
+  disposeGroupThread(botName: string, groupId: string): void {
+    const key = this.threadKey(botName, groupThreadId(groupId))
+    const session = this.groupSessions.get(key)
+    if (session) {
+      session.dispose()
+      this.groupSessions.delete(key)
+    }
+    const state = this.groupTurns.get(key)
+    if (state) {
+      const pending = [...state.queue]
+      if (state.current) pending.unshift(state.current)
+      this.groupTurns.delete(key)
+      for (const request of pending) {
+        request.onSettled({ text: '', failed: true })
+      }
+    }
+    this.turnText.delete(key)
+  }
+
+  /**
+   * Drop a bot's live CONVERSATION sessions — main, side chats and
+   * group threads — without touching its send queue or scheduled-run
+   * threads (batch K): the MCP change path. A tool set is a
+   * launch-time fact for every provider, so a change (a revocation
+   * above all) must not leave a running process holding the old set:
+   * the next message in each conversation relaunches with the bot's
+   * current set. Queued chat messages stay queued and flow into the
+   * fresh session in order.
+   */
+  refreshSessions(botName: string): void {
+    this.dropSession(botName)
+    for (const map of [this.chatSessions, this.groupSessions]) {
+      for (const [key, session] of [...map]) {
+        if (key.startsWith(`${botName} `)) {
+          session.dispose()
+          map.delete(key)
+          this.turnText.delete(key)
+        }
+      }
+    }
+    for (const [key, state] of this.chatStates) {
+      if (key.startsWith(`${botName} `)) state.busy = false
+    }
+    for (const [key, state] of [...this.groupTurns]) {
+      if (!key.startsWith(`${botName} `)) continue
+      const pending = [...state.queue]
+      if (state.current) pending.unshift(state.current)
+      this.groupTurns.delete(key)
+      for (const request of pending) {
+        request.onSettled({ text: '', failed: true })
+      }
+    }
+  }
+
   /** Hand one message to the agent now: journal it, show it, send it. */
   private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
@@ -7288,16 +7690,9 @@ export class SessionManager {
     if (feedback?.trim()) {
       this.approvalFeedback.set(`${bot.name}|${requestId}`, feedback.trim())
     }
-    const main = this.sessions.get(bot.name)
-    if (main?.respondApproval) {
-      main.respondApproval(requestId, decision, feedback)
-      return
-    }
-    // A scheduled run's thread session may be the one holding the
-    // request (its prompts are forwarded to the main chat).
-    for (const [key, session] of this.threadSessions) {
-      if (key.startsWith(`${bot.name} `)) session.respondApproval?.(requestId, decision, feedback)
-    }
+    this.routeAnswer(bot.name, (session) =>
+      session.respondApproval?.(requestId, decision, feedback)
+    )
   }
 
   /**
@@ -7307,26 +7702,35 @@ export class SessionManager {
    * item/tool/requestUserInput and MCP form elicitation) implement it.
    */
   respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
-    const main = this.sessions.get(bot.name)
-    if (main?.respondQuestion) {
-      main.respondQuestion(requestId, answers)
-      return
-    }
-    for (const [key, session] of this.threadSessions) {
-      if (key.startsWith(`${bot.name} `)) session.respondQuestion?.(requestId, answers)
-    }
+    this.routeAnswer(bot.name, (session) => session.respondQuestion?.(requestId, answers))
   }
 
   /** Forward a question dismissal (the owner chose not to answer). */
   dismissQuestion(bot: BotDefinition, requestId: string): void {
-    const main = this.sessions.get(bot.name)
-    if (main?.dismissQuestion) {
-      main.dismissQuestion(requestId)
-      return
+    this.routeAnswer(bot.name, (session) => session.dismissQuestion?.(requestId))
+  }
+
+  /**
+   * Route one prompt answer to the conversation session that holds
+   * it (batch K): main first, then scheduled-run threads, side
+   * chats, and group threads. Session answer verbs report whether
+   * they held the request, so the answer stops at its owner instead
+   * of being offered to every session in turn — the pre-tree routing
+   * let a main session without the request swallow answers meant
+   * for a thread.
+   */
+  private routeAnswer(
+    botName: string,
+    answer: (session: BotSession) => boolean | undefined
+  ): boolean {
+    const main = this.sessions.get(botName)
+    if (main && answer(main)) return true
+    for (const map of [this.threadSessions, this.chatSessions, this.groupSessions]) {
+      for (const [key, session] of map) {
+        if (key.startsWith(`${botName} `) && answer(session)) return true
+      }
     }
-    for (const [key, session] of this.threadSessions) {
-      if (key.startsWith(`${bot.name} `)) session.dismissQuestion?.(requestId)
-    }
+    return false
   }
 
   /** Drop the bot's live session object only (queue and run state stay). */
@@ -7371,6 +7775,34 @@ export class SessionManager {
         this.threadSessions.delete(key)
         this.threadCancels.delete(key)
         this.turnText.delete(key)
+      }
+    }
+    // Side chats and group threads are the dropped bot's sessions
+    // too (batch K): their provider processes still carry the old
+    // account's environment. Group deliveries in flight settle as
+    // failed so a round never hangs on a dropped member.
+    for (const [key, session] of [...this.chatSessions]) {
+      if (key.startsWith(`${botName} `)) {
+        session.dispose()
+        this.chatSessions.delete(key)
+        this.chatStates.delete(key)
+        this.turnText.delete(key)
+      }
+    }
+    for (const [key, session] of [...this.groupSessions]) {
+      if (key.startsWith(`${botName} `)) {
+        session.dispose()
+        this.groupSessions.delete(key)
+        this.turnText.delete(key)
+        const state = this.groupTurns.get(key)
+        if (state) {
+          const pending = [...state.queue]
+          if (state.current) pending.unshift(state.current)
+          this.groupTurns.delete(key)
+          for (const request of pending) {
+            request.onSettled({ text: '', failed: true })
+          }
+        }
       }
     }
   }
@@ -7435,6 +7867,12 @@ export class SessionManager {
     this.sessions.clear()
     for (const session of this.threadSessions.values()) session.dispose()
     this.threadSessions.clear()
+    for (const session of this.chatSessions.values()) session.dispose()
+    this.chatSessions.clear()
+    this.chatStates.clear()
+    for (const session of this.groupSessions.values()) session.dispose()
+    this.groupSessions.clear()
+    this.groupTurns.clear()
     for (const timer of this.continueTimers.values()) clearTimeout(timer)
     this.continueTimers.clear()
     this.pendingContinues.clear()

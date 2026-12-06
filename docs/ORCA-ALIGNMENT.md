@@ -586,6 +586,44 @@ largest open item, and it is the owner's smoke path, not code:
   re-save threw `A one-shot schedule must be set in the future`
   once any fired one-shot existed; a trigger byte-identical to
   the stored one now skips the creation-time gates.
+- **G10 / G15 / G11 / F2: conversation structure and
+  orchestration depth (2026-12-07, batch K)** — the gap audit's
+  structural remainder landed together (BENCHMARK §12): the
+  per-bot conversation tree (chats registry + thread-scoped
+  interactive sessions, Chats panel tab, /side + /btw), local
+  group chats (Orca BotGroupChat's reply-mode union, sequential
+  member rounds, per-member group thread scopes), the host MCP
+  registry with per-bot opt-in and live-session revocation plus
+  the Tools/Skills bot surfaces, and orchestration depth
+  (nested workers to a host-set cap, default 4; decision gates
+  with Orca's first-answer-wins rule; coordinator-approve as a
+  host opt-in, default off; retry-of / release / keep-open
+  lifecycle verbs). Status 部分 for all four: driver-batchK
+  (69 checks) and the capture suite (run.sh shots 47–51) pass
+  on the VM; the real-machine round trips — a real side chat, a
+  real two-bot group, a real MCP server launch and revocation —
+  are still open. Recorded deviations/adaptations: (1) a side
+  chat starts a fresh session instead of forking the parent
+  conversation's context (Orca forks; Manta's session substrate
+  cannot fork a live session); (2) a bot's own MCP/skills
+  changes drop its live conversation sessions immediately
+  (refreshSessions), where Orca's chat picks changes up on its
+  next turn — revocation here is deliberately the stronger
+  reading, since a running process must not keep a revoked
+  server; (3) account-folder skills are listed but never moved
+  (they are the account's own; a per-bot disabledSkills record
+  hides them for that bot instead); bot-folder skills disable
+  by moving to a `.disabled/` subfolder of the scanned root;
+  (4) worker dispatch cards live in the home transcript even
+  when dispatched from a side chat (dispatch state is per-bot);
+  the side transcript shows a marker line; (5)
+  `bots:setDisabledSkills` returns the bot summary like the
+  other `bots:set*` handlers. Found-and-fixed along the way:
+  group replies settled empty (the journal's turn-end flush
+  consumed the turn text before the group settle read it; the
+  group emit wrapper now captures it first), and the CLI's
+  start receipt crashed on a gate-held start (no task exists
+  until the gate resolves; the receipt now prints the gate).
 - **Tray (menu-bar) surface** — batch E ported Orca's notification
   model and dock unread badge only. Orca's system tray / macOS
   menu-bar host is ADE-scale (window/tray lifecycle, not bot

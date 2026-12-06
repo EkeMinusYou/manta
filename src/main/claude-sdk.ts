@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
   CanUseTool,
+  McpServerConfig,
   Options,
   PermissionResult,
   PermissionUpdate,
@@ -12,6 +13,7 @@ import type {
 
 export type {
   CanUseTool as ClaudeCanUseTool,
+  McpServerConfig as ClaudeSdkMcpServerConfig,
   Options as ClaudeSdkOptions,
   PermissionResult as ClaudePermissionResult,
   PermissionUpdate as ClaudePermissionUpdate,

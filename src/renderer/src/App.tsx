@@ -35,6 +35,8 @@ import {
   ListTodo,
   Loader2,
   MessageCircleQuestionMark,
+  MessageSquare,
+  MessagesSquare,
   Moon,
   MoreHorizontal,
   PanelRight,
@@ -42,6 +44,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -51,9 +54,11 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Sparkles,
   Square,
   SquareTerminal,
   Trash2,
+  Users,
   Workflow,
   Wrench,
   X
@@ -93,6 +98,7 @@ import {
   SelectValue
 } from '@renderer/components/ui/select'
 import { Input } from '@renderer/components/ui/input'
+import { Label } from '@renderer/components/ui/label'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { Switch } from '@renderer/components/ui/switch'
 import { Badge } from '@renderer/components/ui/badge'
@@ -124,13 +130,21 @@ import type {
   BotNotifications,
   BotProposal,
   BotSummary,
+  BotChatSummary,
+  BotGroupSummary,
   ChatAppearance,
   ComposerCatalog,
+  CreateGroupInput,
+  DecisionGate,
   DispatchSummary,
   FailureInfo,
+  GroupJournalLine,
+  HostMcpServer,
   JournalMessage,
   LoginTarget,
+  McpServerConfig,
   MemoryUpkeepView,
+  OrchestrationSettings,
   PermissionChoice,
   PermissionMode,
   PermissionRule,
@@ -144,6 +158,7 @@ import type {
   ScheduleSummary,
   ScheduleTrigger,
   SessionAttachment,
+  SkillSurfaceRow,
   TurnActivity,
   WorkerPlacement,
   WorkerPrompt
@@ -256,7 +271,7 @@ const HOST_SLASH_COMMANDS: { name: string; description: string }[] = [
   { name: 'clear', description: '会話をクリアする（履歴はアーカイブされます）' },
   { name: 'compact', description: '会話を要約してコンパクトにする' },
   { name: 'fork', description: '会話を分岐する' },
-  { name: 'side', description: 'サイド会話（未対応）' },
+  { name: 'side', description: 'サイド会話を開く（続きに書いた文が最初のメッセージになります）' },
   { name: 'help', description: '使えるコマンドを表示する' }
 ]
 
@@ -491,6 +506,67 @@ function closeRunningTools(list: ChatItem[]): ChatItem[] {
   return list.map((item) =>
     item.kind === 'tool' && item.state === 'running' ? { ...item, state: 'failed' } : item
   )
+}
+
+/**
+ * A journal stream as chat rows (the home history loader's mapping,
+ * shared with side-chat threads in batch K): tool lines become tool
+ * rows, a dispatch's lines fold into its card, the rest are messages
+ * with their recorded tags.
+ */
+function journalToChatItems(history: JournalMessage[]): ChatItem[] {
+  const items: ChatItem[] = []
+  const seenDispatches = new Set<string>()
+  history.forEach((entry, index) => {
+    if (entry.role === 'tool') {
+      items.push({
+        kind: 'tool',
+        id: `history-${index}`,
+        tool: entry.toolName ?? 'tool',
+        summary: entry.text,
+        ...((entry.toolOutput ?? entry.toolInput)
+          ? { detail: entry.toolOutput ?? entry.toolInput }
+          : {}),
+        state: entry.failed ? 'failed' : 'completed',
+        open: false
+      })
+    } else if (entry.role === 'worker') {
+      if (entry.dispatchId) {
+        if (seenDispatches.has(entry.dispatchId)) return
+        seenDispatches.add(entry.dispatchId)
+        items.push({ kind: 'worker', dispatchId: entry.dispatchId })
+      } else {
+        items.push({ kind: 'message', role: 'system', text: entry.text })
+      }
+    } else {
+      items.push({
+        kind: 'message',
+        role: entry.role,
+        text: entry.text,
+        ...(entry.at ? { at: entry.at } : {}),
+        ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
+        ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
+        ...(entry.itemWakeNumber !== undefined
+          ? {
+              itemWakeNumber: entry.itemWakeNumber,
+              ...(entry.itemWakeTitle ? { itemWakeTitle: entry.itemWakeTitle } : {})
+            }
+          : {}),
+        ...(entry.autoContinue ? { autoContinue: true } : {}),
+        ...(entry.steered ? { steered: true } : {}),
+        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        ...(entry.failureKind
+          ? {
+              failure: {
+                kind: entry.failureKind,
+                ...(entry.failureResetsAt ? { resetsAt: entry.failureResetsAt } : {})
+              }
+            }
+          : {})
+      })
+    }
+  })
+  return items
 }
 
 interface PendingApproval {
@@ -1887,7 +1963,7 @@ function NeedsYouSection(props: {
 }
 
 /** The right Bot panel's tabs (Orca's right-sidebar bot tabs, Manta's subset). */
-type PanelTab = 'activity' | 'items' | 'memory' | 'details'
+type PanelTab = 'activity' | 'items' | 'chats' | 'memory' | 'details'
 
 /**
  * One section of the right Bot panel: Orca's BotPanelSection anatomy —
@@ -2716,6 +2792,15 @@ function BotPanel(props: {
   itemsSurface: BotItemsSurface | undefined
   allBots: BotSummary[]
   onItemsSurface: (botName: string, surface: BotItemsSurface) => void
+  /** Batch K: the conversation tree and decision gates. */
+  chats: BotChatSummary[]
+  activeChatId: string | null
+  onOpenChat: (chatId: string | null) => void
+  onCreateChat: () => void
+  onRenameChat: (chatId: string, title: string) => void
+  onDeleteChat: (chatId: string) => void
+  gates: DecisionGate[]
+  onResolveGate: (gateId: string, resolution: string) => void
   memory: BotMemorySurface | undefined
   onMemoryForget: (fact: BotMemoryFactView) => void
   onMemoryEdit: (fact: BotMemoryFactView, newText: string) => void
@@ -2735,6 +2820,12 @@ function BotPanel(props: {
       badge: props.needEntries.length
     },
     { id: 'items', label: 'アイテム', Icon: ListTodo, badge: needsYouItems },
+    {
+      id: 'chats',
+      label: '会話',
+      Icon: MessagesSquare,
+      badge: props.chats.filter((chat) => chat.busy).length
+    },
     { id: 'memory', label: '記憶', Icon: Brain },
     { id: 'details', label: '詳細', Icon: Info }
   ]
@@ -2747,7 +2838,7 @@ function BotPanel(props: {
       aria-label={`${bot.name} のパネル`}
     >
       <div
-        className="flex h-11 shrink-0 items-center gap-0.5 border-b border-border px-2"
+        className="flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         aria-label="Bot パネル"
       >
@@ -2760,7 +2851,7 @@ function BotPanel(props: {
             data-panel-tab={id}
             onClick={() => props.onTabChange(id)}
             className={cn(
-              'flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 whitespace-nowrap text-[13px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
               props.tab === id
                 ? 'bg-sidebar-accent font-medium text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
@@ -2779,6 +2870,22 @@ function BotPanel(props: {
       <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
         {props.tab === 'activity' && (
           <>
+            {props.gates.some((gate) => gate.status === 'pending') && (
+              <div className="flex flex-col gap-1.5">
+                <span className="px-2 text-xs font-medium text-muted-foreground">
+                  判断ゲート
+                </span>
+                {props.gates
+                  .filter((gate) => gate.status === 'pending')
+                  .map((gate) => (
+                    <GateCard
+                      key={gate.id}
+                      gate={gate}
+                      onResolve={props.onResolveGate}
+                    />
+                  ))}
+              </div>
+            )}
             <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
               <span className="relative shrink-0">
                 <BotAvatar
@@ -2892,6 +2999,78 @@ function BotPanel(props: {
             allBots={props.allBots}
             onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
           />
+        )}
+        {props.tab === 'chats' && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-1.5 px-2 pb-1">
+              <span className="flex-1 text-xs font-medium text-muted-foreground">
+                会話ツリー
+              </span>
+              <Button size="xs" variant="outline" onClick={props.onCreateChat}>
+                <Plus className="size-3.5" />
+                サイド会話
+              </Button>
+            </div>
+            <button
+              type="button"
+              onClick={() => props.onOpenChat(null)}
+              className={cn(
+                'flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',
+                props.activeChatId === null
+                  ? 'bg-sidebar-accent font-medium text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <MessageSquare className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">ホーム会話</span>
+              {props.busy && (
+                <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+              )}
+            </button>
+            {props.chats.map((chat) => (
+              <div
+                key={chat.id}
+                className={cn(
+                  'group flex items-center gap-1 rounded-md px-2 py-1.5',
+                  props.activeChatId === chat.id
+                    ? 'bg-sidebar-accent'
+                    : 'hover:bg-sidebar-accent/50'
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => props.onOpenChat(chat.id)}
+                  className={cn(
+                    'flex min-w-0 flex-1 items-center gap-2 text-left text-[13px]',
+                    props.activeChatId === chat.id
+                      ? 'font-medium text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <MessagesSquare className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+                  {chat.busy && (
+                    <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+                  )}
+                </button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`${chat.title} を削除`}
+                  title="削除"
+                  className="shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100"
+                  onClick={() => props.onDeleteChat(chat.id)}
+                >
+                  <Trash2 />
+                </Button>
+              </div>
+            ))}
+            {props.chats.length === 0 && (
+              <p className="px-2 pt-1 text-xs leading-relaxed text-muted-foreground">
+                サイド会話はまだありません。本題から離れた質問は /side でも開けます。
+              </p>
+            )}
+          </div>
         )}
         {props.tab === 'memory' && (
           <>
@@ -3537,6 +3716,844 @@ function AccountCard(props: {
   )
 }
 
+/**
+ * A compact approval card for the side-chat and group surfaces
+ * (batch K): the same decision as the main chat's card — allow,
+ * always-allow when offered, deny — without the feedback field and
+ * detail expander those transcripts carry.
+ */
+function ApprovalCardLite(props: {
+  approval: PendingApproval
+  botName?: string
+  onRespond: (requestId: string, decision: ApprovalDecision) => void
+}): React.JSX.Element {
+  const { approval } = props
+  return (
+    <SecuritySurface>
+      <div className="approval-panel rounded-lg border border-border bg-card px-2.5 pt-1.5 pb-2 dark:border-foreground/10">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-start gap-1.5">
+            <ShieldQuestion className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
+            <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
+              ツールの使用許可：{approval.toolName}
+              {props.botName ? `（${props.botName}）` : ''}
+            </span>
+          </div>
+          <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
+            {approval.summary}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
+            <Button
+              size="xs"
+              onClick={() => props.onRespond(approval.requestId, 'allow')}
+            >
+              許可
+            </Button>
+            {approval.alwaysAllowLabel && (
+              <Button
+                size="xs"
+                className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
+                onClick={() => props.onRespond(approval.requestId, 'allow_always')}
+              >
+                常に許可
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() => props.onRespond(approval.requestId, 'deny')}
+            >
+              拒否
+            </Button>
+          </div>
+        </div>
+      </div>
+    </SecuritySurface>
+  )
+}
+
+/** A transcript for a side chat: the main chat's row shapes, compact. */
+function SideChatTranscript(props: {
+  items: ChatItem[]
+  busy: boolean
+  onToggleTool: (id: string) => void
+}): React.JSX.Element {
+  return (
+    <>
+      {props.items.map((item, index) => {
+        if (item.kind === 'tool') {
+          return (
+            <ToolRow
+              key={item.id}
+              item={item}
+              onToggle={() => props.onToggleTool(item.id)}
+            />
+          )
+        }
+        if (item.kind === 'worker') {
+          // A dispatch started from a side chat: its card lives in
+          // the home transcript (the dispatch state is shared); here
+          // a plain marker keeps the thread readable.
+          return (
+            <div
+              key={index}
+              className="mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint"
+            >
+              ワーカーを派遣しました（カードはホーム会話とパネルに表示されます）
+            </div>
+          )
+        }
+        if (item.role === 'user') {
+          return (
+            <div key={index} className="group flex w-full flex-col items-end">
+              <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
+                <div className="break-words whitespace-pre-wrap">{item.text}</div>
+              </div>
+              <MessageActions text={item.text} at={item.at} />
+            </div>
+          )
+        }
+        if (item.role === 'assistant') {
+          return (
+            <div
+              key={index}
+              className="group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text"
+            >
+              {item.text ? (
+                <>
+                  <MarkdownMessage text={item.text} />
+                  <MessageActions text={item.text} at={item.at} />
+                </>
+              ) : props.busy ? (
+                <span className="text-chat-foreground-faint">…</span>
+              ) : null}
+            </div>
+          )
+        }
+        return <SystemRow key={index} item={item} failureGuidance={null} />
+      })}
+    </>
+  )
+}
+
+/**
+ * One bot's side chat (batch K, G10): its own conversation — own
+ * journal stream, own provider session — beside the home chat. The
+ * header returns to the home conversation; the composer is the
+ * chat's own (drafts, queue and catalog belong to the home chat).
+ */
+function SideChatView(props: {
+  bot: BotSummary
+  chat: BotChatSummary
+  items: ChatItem[]
+  busy: boolean
+  approvals: PendingApproval[]
+  questions: PendingQuestion[]
+  onBack: () => void
+  onSend: (text: string) => void
+  onStop: () => void
+  onRename: (title: string) => void
+  onDelete: () => void
+  onApproval: (requestId: string, decision: ApprovalDecision) => void
+  onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
+  onDismissQuestion: (requestId: string) => void
+  onToggleTool: (id: string) => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState('')
+  const [editingTitle, setEditingTitle] = useState(false)
+  const [titleDraft, setTitleDraft] = useState(props.chat.title)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [props.items, props.approvals, props.questions])
+  const send = (): void => {
+    const text = draft.trim()
+    if (!text) return
+    setDraft('')
+    props.onSend(text)
+  }
+  return (
+    <>
+      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="shrink-0 text-muted-foreground"
+          onClick={props.onBack}
+        >
+          <ArrowLeft className="size-4" />
+          ホーム
+        </Button>
+        {editingTitle ? (
+          <Input
+            autoFocus
+            className="h-7 max-w-64 text-[13px]"
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={() => {
+              setEditingTitle(false)
+              if (titleDraft.trim() && titleDraft.trim() !== props.chat.title) {
+                props.onRename(titleDraft.trim())
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+              if (e.key === 'Escape') {
+                setTitleDraft(props.chat.title)
+                setEditingTitle(false)
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="min-w-0 truncate text-sm font-medium text-foreground"
+            title="タイトルを編集"
+            onClick={() => {
+              setTitleDraft(props.chat.title)
+              setEditingTitle(true)
+            }}
+          >
+            {props.chat.title}
+          </button>
+        )}
+        <span className="flex-1" />
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="サイド会話を削除"
+          title="サイド会話を削除"
+          className="text-muted-foreground"
+          onClick={props.onDelete}
+        >
+          <Trash2 />
+        </Button>
+      </div>
+      <div className="relative min-h-0 flex-1">
+        <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+            {props.items.length === 0 && (
+              <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
+                <p className="text-sm text-chat-foreground">
+                  サイド会話です。本題から離れた質問を、ホームの流れを汚さずに聞けます。
+                </p>
+              </div>
+            )}
+            <SideChatTranscript
+              items={props.items}
+              busy={props.busy}
+              onToggleTool={props.onToggleTool}
+            />
+            {props.approvals.map((approval) => (
+              <ApprovalCardLite
+                key={approval.requestId}
+                approval={approval}
+                onRespond={props.onApproval}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+      {props.questions[0] && (
+        <div className="shrink-0 px-3 pb-2">
+          <QuestionPanel
+            pending={props.questions[0]}
+            onAnswer={props.onAnswerQuestion}
+            onDismiss={props.onDismissQuestion}
+          />
+        </div>
+      )}
+      <div className="shrink-0 px-3 pb-3">
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) items-end gap-1.5 rounded-xl border border-border bg-card p-1.5">
+          <Textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                send()
+              }
+            }}
+            placeholder={`${props.chat.title} に送信`}
+            aria-label="サイド会話へのメッセージ"
+            className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+            rows={1}
+          />
+          {props.busy ? (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="停止"
+              title="停止"
+              onClick={props.onStop}
+            >
+              <Square />
+            </Button>
+          ) : null}
+          <Button
+            size="icon-sm"
+            aria-label="送信"
+            title="送信"
+            disabled={!draft.trim()}
+            onClick={send}
+          >
+            <ArrowUp />
+          </Button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/**
+ * A group chat room (batch K, G15): the shared transcript, member
+ * replies attributed by bot, the members' parked prompts answered
+ * here, and the room's composer. Each member answers in its own
+ * session on its own account; the room is the shared context.
+ */
+function GroupView(props: {
+  group: BotGroupSummary
+  bots: BotSummary[]
+  lines: GroupJournalLine[]
+  approvals: (PendingApproval & { botName: string })[]
+  questions: (PendingQuestion & { botName: string })[]
+  onSend: (text: string) => void
+  onApproval: (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ) => void
+  onAnswerQuestion: (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ) => void
+  onDismissQuestion: (botName: string, requestId: string) => void
+  onReplyMode: (mode: CreateGroupInput['replyMode']) => void
+  onDelete: () => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState('')
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [props.lines, props.approvals, props.questions])
+  const memberName = (botId?: string): string =>
+    props.bots.find((bot) => bot.id === botId)?.name ?? 'Bot'
+  const send = (): void => {
+    const text = draft.trim()
+    if (!text) return
+    setDraft('')
+    props.onSend(text)
+  }
+  const mode = props.group.replyMode
+  return (
+    <>
+      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
+        <Users className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 truncate text-sm font-medium text-foreground">
+          {props.group.name}
+        </span>
+        <span className="hidden truncate text-[13px] text-muted-foreground md:inline">
+          {props.group.memberBotIds.map((id) => memberName(id)).join(' · ')}
+        </span>
+        <span className="flex-1" />
+        <FormSelect
+          size="sm"
+          value={mode.kind === 'bot' ? `bot:${mode.botId}` : mode.kind}
+          onValueChange={(value) => {
+            if (value === 'all') props.onReplyMode({ kind: 'all' })
+            else if (value === 'mentions') props.onReplyMode({ kind: 'mentions' })
+            else if (value.startsWith('bot:')) {
+              props.onReplyMode({ kind: 'bot', botId: value.slice(4) })
+            }
+          }}
+          options={[
+            { value: 'all', label: '全員が応答' },
+            { value: 'mentions', label: 'メンションのみ' },
+            ...props.group.memberBotIds.map((id) => ({
+              value: `bot:${id}`,
+              label: `${memberName(id)} のみ`
+            }))
+          ]}
+        />
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="グループを削除"
+          title="グループを削除"
+          className="text-muted-foreground"
+          onClick={props.onDelete}
+        >
+          <Trash2 />
+        </Button>
+      </div>
+      <div className="relative min-h-0 flex-1">
+        <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+            {props.lines.length === 0 && (
+              <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
+                <p className="text-sm text-chat-foreground">
+                  グループチャットです。メンバー全員に同じ話題を聞けます。
+                </p>
+              </div>
+            )}
+            {props.lines.map((line, index) =>
+              line.role === 'user' ? (
+                <div key={index} className="group flex w-full flex-col items-end">
+                  <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
+                    <div className="break-words whitespace-pre-wrap">{line.text}</div>
+                  </div>
+                </div>
+              ) : line.role === 'assistant' ? (
+                <div key={index} className="flex max-w-full flex-col gap-1">
+                  <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
+                    <Bot className="size-3" />
+                    {line.botName ?? memberName(line.botId)}
+                  </span>
+                  <div className="text-sm leading-relaxed text-chat-foreground select-text">
+                    <MarkdownMessage text={line.text} />
+                  </div>
+                </div>
+              ) : (
+                <div
+                  key={index}
+                  className="mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint"
+                >
+                  {line.text}
+                </div>
+              )
+            )}
+            {props.approvals.map((approval) => (
+              <ApprovalCardLite
+                key={approval.requestId}
+                approval={approval}
+                botName={approval.botName}
+                onRespond={(requestId, decision) =>
+                  props.onApproval(approval.botName, requestId, decision)
+                }
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+      {props.questions[0] && (
+        <div className="shrink-0 px-3 pb-2">
+          <div className="pb-1 text-xs text-muted-foreground">
+            {props.questions[0].botName} からの質問
+          </div>
+          <QuestionPanel
+            pending={props.questions[0]}
+            onAnswer={(requestId, answers) =>
+              props.onAnswerQuestion(props.questions[0]!.botName, requestId, answers)
+            }
+            onDismiss={(requestId) =>
+              props.onDismissQuestion(props.questions[0]!.botName, requestId)
+            }
+          />
+        </div>
+      )}
+      <div className="shrink-0 px-3 pb-3">
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) items-end gap-1.5 rounded-xl border border-border bg-card p-1.5">
+          <Textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                send()
+              }
+            }}
+            placeholder={`${props.group.name} に送信（@Bot名 でメンション）`}
+            aria-label="グループへのメッセージ"
+            className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+            rows={1}
+          />
+          <Button
+            size="icon-sm"
+            aria-label="送信"
+            title="送信"
+            disabled={!draft.trim() || props.group.busy}
+            onClick={send}
+          >
+            <ArrowUp />
+          </Button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/** One pending decision gate's card (panel Activity, batch K). */
+function GateCard(props: {
+  gate: DecisionGate
+  onResolve: (gateId: string, resolution: string) => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState('')
+  const { gate } = props
+  return (
+    <div className="gate-card rounded-lg border border-border bg-card px-2.5 py-2">
+      <div className="flex items-start gap-1.5">
+        <Hand className="mt-[3px] size-3.5 shrink-0 text-chat-foreground-faint" />
+        <span className="min-w-0 flex-1 text-[13px] leading-relaxed font-medium text-foreground">
+          判断ゲート：{gate.question}
+        </span>
+      </div>
+      <div className="pt-1 pl-5 text-xs text-muted-foreground">
+        ワーカー {gate.workerId} が回答を待っています。最初の回答が採用されます。
+      </div>
+      {gate.options && gate.options.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 pt-2 pl-5">
+          {gate.options.map((option) => (
+            <Button
+              key={option}
+              size="xs"
+              variant="outline"
+              onClick={() => props.onResolve(gate.id, option)}
+            >
+              {option}
+            </Button>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-1.5 pt-2 pl-5">
+        <Input
+          className="h-7 flex-1 text-[13px]"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="回答を書く"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && draft.trim()) props.onResolve(gate.id, draft.trim())
+          }}
+        />
+        <Button
+          size="xs"
+          disabled={!draft.trim()}
+          onClick={() => props.onResolve(gate.id, draft.trim())}
+        >
+          回答
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The MCP server list editor shared by the host's MCP page and a
+ * bot's Tools group (batch K, G11): rows with a remove button, and a
+ * paste-any-format add (Orca's custom-server paste — URL, command
+ * line, mcpServers JSON, `claude mcp add …`) that lists what it
+ * found before adding.
+ */
+function McpServersEditor(props: {
+  servers: McpServerConfig[]
+  onChange: (servers: McpServerConfig[]) => void
+}): React.JSX.Element {
+  const [paste, setPaste] = useState('')
+  const [pasteError, setPasteError] = useState<string | null>(null)
+  const [name, setName] = useState('')
+  const [endpoint, setEndpoint] = useState('')
+  const addServers = (found: McpServerConfig[]): void => {
+    const next = [...props.servers]
+    for (const server of found) {
+      if (next.some((entry) => entry.name === server.name)) {
+        setPasteError(`「${server.name}」は既にあります。`)
+        return
+      }
+      next.push(server)
+    }
+    setPasteError(null)
+    setPaste('')
+    props.onChange(next)
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      {props.servers.map((server) => (
+        <SettingsRow
+          key={server.name}
+          label={server.name}
+          description={
+            'url' in server
+              ? server.url
+              : [server.command, ...server.args].join(' ')
+          }
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() =>
+              props.onChange(props.servers.filter((entry) => entry.name !== server.name))
+            }
+          >
+            削除
+          </Button>
+        </SettingsRow>
+      ))}
+      {props.servers.length === 0 && (
+        <SettingsRow label="MCP サーバー" description="まだ登録されていません">
+          <span />
+        </SettingsRow>
+      )}
+      <div className="flex flex-col gap-1.5 px-3 py-1">
+        <Textarea
+          value={paste}
+          onChange={(e) => setPaste(e.target.value)}
+          placeholder="貼り付けで追加：URL / コマンド行 / mcpServers JSON / claude mcp add …"
+          aria-label="MCP サーバーを貼り付けで追加"
+          className="min-h-16 text-[13px]"
+        />
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="xs"
+            disabled={!paste.trim()}
+            onClick={() => {
+              void window.manta.parseMcpPaste(paste).then((found) => {
+                if (found.length === 0) {
+                  setPasteError('読み取れる MCP サーバーがありませんでした。')
+                  return
+                }
+                addServers(found)
+              })
+            }}
+          >
+            貼り付けから追加
+          </Button>
+          {pasteError && <span className="text-xs text-destructive">{pasteError}</span>}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Input
+            className="h-7 w-36 text-[13px]"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="名前"
+            aria-label="MCP サーバー名"
+          />
+          <Input
+            className="h-7 flex-1 text-[13px]"
+            value={endpoint}
+            onChange={(e) => setEndpoint(e.target.value)}
+            placeholder="URL、またはコマンド（引数は空白区切り）"
+            aria-label="MCP サーバーの URL またはコマンド"
+          />
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!name.trim() || !endpoint.trim()}
+            onClick={() => {
+              const value = endpoint.trim()
+              const server: McpServerConfig = /^https?:\/\//.test(value)
+                ? { name: name.trim(), url: value }
+                : {
+                    name: name.trim(),
+                    command: value.split(/\s+/)[0]!,
+                    args: value.split(/\s+/).slice(1)
+                  }
+              setName('')
+              setEndpoint('')
+              addServers([server])
+            }}
+          >
+            追加
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The host MCP registry page (batch K, G11): servers every bot may
+ * opt into. Adding is the same paste-any-format flow as a bot's own
+ * tools; the enabled switch is the host's master gate — a disabled
+ * server is delivered to no bot.
+ */
+function HostMcpPage(props: {
+  servers: HostMcpServer[]
+  onAdd: (config: McpServerConfig) => void
+  onSetEnabled: (id: string, enabled: boolean) => void
+  onRemove: (id: string) => void
+}): React.JSX.Element {
+  const [paste, setPaste] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [name, setName] = useState('')
+  const [endpoint, setEndpoint] = useState('')
+  const add = (config: McpServerConfig): void => {
+    if (props.servers.some((entry) => entry.name === config.name)) {
+      setError(`「${config.name}」は既にあります。`)
+      return
+    }
+    setError(null)
+    props.onAdd(config)
+  }
+  return (
+    <SettingsSection
+      title="MCP サーバー"
+      description="ホストに登録した MCP サーバーです。Bot ごとに「ホストの MCP サーバーを使う」をオンにした Bot にだけ渡されます。ここで無効にすると、どの Bot にも渡されません。"
+    >
+      <SettingsGroup title="サーバー">
+        {props.servers.map((server) => (
+          <SettingsRow
+            key={server.id}
+            label={server.name}
+            description={
+              'url' in server
+                ? server.url
+                : [server.command, ...server.args].join(' ')
+            }
+          >
+            <span className="flex items-center gap-1.5">
+              <Switch
+                checked={server.enabled}
+                onCheckedChange={(checked) =>
+                  props.onSetEnabled(server.id, checked)
+                }
+                aria-label={`${server.name} を有効にする`}
+              />
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => props.onRemove(server.id)}
+              >
+                削除
+              </Button>
+            </span>
+          </SettingsRow>
+        ))}
+        {props.servers.length === 0 && (
+          <SettingsRow label="登録済みのサーバー" description="まだありません">
+            <span />
+          </SettingsRow>
+        )}
+        <div className="flex flex-col gap-1.5 px-3 py-1">
+          <Textarea
+            value={paste}
+            onChange={(e) => setPaste(e.target.value)}
+            placeholder="貼り付けで追加：URL / コマンド行 / mcpServers JSON / claude mcp add …"
+            aria-label="MCP サーバーを貼り付けで追加"
+            className="min-h-16 text-[13px]"
+          />
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              disabled={!paste.trim()}
+              onClick={() => {
+                void window.manta.parseMcpPaste(paste).then((found) => {
+                  if (found.length === 0) {
+                    setError('読み取れる MCP サーバーがありませんでした。')
+                    return
+                  }
+                  setPaste('')
+                  for (const config of found) add(config)
+                })
+              }}
+            >
+              貼り付けから追加
+            </Button>
+            {error && <span className="text-xs text-destructive">{error}</span>}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Input
+              className="h-7 w-36 text-[13px]"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="名前"
+              aria-label="MCP サーバー名"
+            />
+            <Input
+              className="h-7 flex-1 text-[13px]"
+              value={endpoint}
+              onChange={(e) => setEndpoint(e.target.value)}
+              placeholder="URL、またはコマンド（引数は空白区切り）"
+              aria-label="MCP サーバーの URL またはコマンド"
+            />
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!name.trim() || !endpoint.trim()}
+              onClick={() => {
+                const value = endpoint.trim()
+                add(
+                  /^https?:\/\//.test(value)
+                    ? { name: name.trim(), url: value }
+                    : {
+                        name: name.trim(),
+                        command: value.split(/\s+/)[0]!,
+                        args: value.split(/\s+/).slice(1)
+                      }
+                )
+                setName('')
+                setEndpoint('')
+              }}
+            >
+              追加
+            </Button>
+          </div>
+        </div>
+      </SettingsGroup>
+    </SettingsSection>
+  )
+}
+
+/**
+ * The host orchestration page (batch K, F2): the two host-wide
+ * orchestration knobs — how deep worker nesting may go, and whether
+ * a coordinator bot may answer its workers' parked approvals from
+ * its chat (off by default; questions always stay with the owner).
+ */
+function OrchestrationPage(props: {
+  settings: OrchestrationSettings
+  onChange: (settings: OrchestrationSettings) => void
+}): React.JSX.Element {
+  const { settings } = props
+  return (
+    <SettingsSection
+      title="オーケストレーション"
+      description="ワーカーの階層と、調整役 Bot の権限に関するホスト全体の設定です。"
+    >
+      <SettingsGroup title="ワーカー">
+        <SettingsRow
+          label="ワーカーの最大の深さ"
+          description="Bot → ワーカー → ヘルパー…と委任できる段数。これを超える開始は拒否されます。"
+        >
+          <Input
+            type="number"
+            min={1}
+            max={8}
+            className="h-7 w-20 text-[13px]"
+            value={settings.maxWorkerDepth}
+            aria-label="ワーカーの最大の深さ"
+            onChange={(e) => {
+              const value = Number(e.target.value)
+              if (Number.isInteger(value) && value >= 1 && value <= 8) {
+                props.onChange({ ...settings, maxWorkerDepth: value })
+              }
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="調整役がワーカーの承認に答える"
+          description="オンにすると、Bot が自分のワーカーのツール承認にチャットから答えられます。質問への回答は常にあなたのままです。"
+        >
+          <Switch
+            checked={settings.coordinatorApproveWorkerPrompts}
+            onCheckedChange={(checked) =>
+              props.onChange({
+                ...settings,
+                coordinatorApproveWorkerPrompts: checked
+              })
+            }
+            aria-label="調整役がワーカーの承認に答える"
+          />
+        </SettingsRow>
+      </SettingsGroup>
+    </SettingsSection>
+  )
+}
+
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
@@ -3625,6 +4642,51 @@ export default function App(): React.JSX.Element {
    * refresh and kept current by worker:prompt broadcasts.
    */
   const [workerPrompts, setWorkerPrompts] = useState<Record<string, WorkerPrompt[]>>({})
+  /**
+   * The conversation tree (batch K, G10): each bot's side chats,
+   * which one is open (absent/null = the home conversation), and the
+   * side chats' own transcripts and parked prompts, keyed
+   * `<botName>\n<chatId>`.
+   */
+  const [chats, setChats] = useState<Record<string, BotChatSummary[]>>({})
+  const [activeChatId, setActiveChatId] = useState<Record<string, string | null>>({})
+  const [chatMessages, setChatMessages] = useState<Record<string, ChatItem[]>>({})
+  const [chatBusy, setChatBusy] = useState<Record<string, boolean>>({})
+  const [chatApprovals, setChatApprovals] = useState<
+    Record<string, PendingApproval[]>
+  >({})
+  const [chatQuestions, setChatQuestions] = useState<
+    Record<string, PendingQuestion[]>
+  >({})
+  const chatLoadedRef = useRef<Set<string>>(new Set())
+  /** Group chats (batch K, G15): the rooms, the open one, its lines. */
+  const [groups, setGroups] = useState<BotGroupSummary[]>([])
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
+  const [groupLines, setGroupLines] = useState<Record<string, GroupJournalLine[]>>(
+    {}
+  )
+  const [groupApprovals, setGroupApprovals] = useState<
+    Record<string, (PendingApproval & { botName: string })[]>
+  >({})
+  const [groupQuestions, setGroupQuestions] = useState<
+    Record<string, (PendingQuestion & { botName: string })[]>
+  >({})
+  /** The group-creation dialog's working state. */
+  const [groupDialogOpen, setGroupDialogOpen] = useState(false)
+  const [groupName, setGroupName] = useState('')
+  const [groupMembers, setGroupMembers] = useState<string[]>([])
+  const [groupError, setGroupError] = useState<string | null>(null)
+  /** Decision gates per bot (batch K, F2), for the panel's cards. */
+  const [gates, setGates] = useState<Record<string, DecisionGate[]>>({})
+  /** The host MCP registry (settings page) and the bot page's skill surface. */
+  const [hostMcpServers, setHostMcpServers] = useState<HostMcpServer[]>([])
+  const [skillSurface, setSkillSurface] = useState<
+    Record<string, SkillSurfaceRow[]>
+  >({})
+  /** Host orchestration settings (settings page). */
+  const [orchestration, setOrchestration] = useState<OrchestrationSettings | null>(
+    null
+  )
   /**
    * Composer permission overrides per bot: the choice the owner set
    * in the composer picker. Absent = the conversation follows the
@@ -4171,6 +5233,200 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
       setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // Batch K routing: an event tagged with a side chat or a group
+      // thread belongs to that conversation's surface, never the
+      // bot's home transcript.
+      if (event.chatId) {
+        const key = `${botName}\n${event.chatId}`
+        if (event.type === 'user_message') {
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: [
+              ...(prev[key] ?? []),
+              {
+                kind: 'message',
+                role: 'user',
+                text: event.text,
+                at: new Date().toISOString(),
+                ...(event.attachments ? { attachments: event.attachments } : {})
+              },
+              { kind: 'message', role: 'assistant', text: '' }
+            ]
+          }))
+          setChatBusy((prev) => ({ ...prev, [key]: true }))
+        } else if (event.type === 'text') {
+          setChatMessages((prev) => {
+            const list = [...(prev[key] ?? [])]
+            const last = list[list.length - 1]
+            if (last && last.kind === 'message' && last.role === 'assistant') {
+              list[list.length - 1] = { ...last, text: last.text + event.text }
+            } else {
+              list.push({ kind: 'message', role: 'assistant', text: event.text })
+            }
+            return { ...prev, [key]: list }
+          })
+        } else if (event.type === 'tool') {
+          setChatMessages((prev) => {
+            const list = prev[key] ?? []
+            if (event.phase === 'start') {
+              if (list.some((item) => item.kind === 'tool' && item.id === event.id)) {
+                return prev
+              }
+              return {
+                ...prev,
+                [key]: [
+                  ...list,
+                  {
+                    kind: 'tool',
+                    id: event.id,
+                    tool: event.tool,
+                    summary: event.summary,
+                    detail: event.detail,
+                    state: 'running',
+                    open: false
+                  }
+                ]
+              }
+            }
+            return {
+              ...prev,
+              [key]: list.map((item) =>
+                item.kind === 'tool' && item.id === event.id
+                  ? {
+                      ...item,
+                      state: event.failed
+                        ? ('failed' as const)
+                        : ('completed' as const),
+                      detail: event.detail ?? item.detail
+                    }
+                  : item
+              )
+            }
+          })
+        } else if (event.type === 'error') {
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: [
+              ...closeRunningTools(prev[key] ?? []),
+              {
+                kind: 'message',
+                role: 'system',
+                text: event.message,
+                at: new Date().toISOString(),
+                ...(event.failure ? { failure: event.failure } : {})
+              }
+            ]
+          }))
+          setChatBusy((prev) => ({ ...prev, [key]: false }))
+        } else if (event.type === 'notice') {
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: appendSystem(prev[key] ?? [], event.message)
+          }))
+        } else if (event.type === 'approval_request') {
+          setChatApprovals((prev) => {
+            const list = prev[key] ?? []
+            if (list.some((item) => item.requestId === event.requestId)) return prev
+            return {
+              ...prev,
+              [key]: [
+                ...list,
+                {
+                  requestId: event.requestId,
+                  toolName: event.toolName,
+                  summary: event.summary,
+                  detail: event.detail,
+                  alwaysAllowLabel: event.alwaysAllowLabel
+                }
+              ]
+            }
+          })
+        } else if (event.type === 'approval_resolved') {
+          setChatApprovals((prev) => ({
+            ...prev,
+            [key]: (prev[key] ?? []).filter(
+              (item) => item.requestId !== event.requestId
+            )
+          }))
+        } else if (event.type === 'question_request') {
+          setChatQuestions((prev) => {
+            const list = prev[key] ?? []
+            if (list.some((item) => item.requestId === event.requestId)) return prev
+            return {
+              ...prev,
+              [key]: [...list, { requestId: event.requestId, questions: event.questions }]
+            }
+          })
+        } else if (event.type === 'question_resolved') {
+          setChatQuestions((prev) => ({
+            ...prev,
+            [key]: (prev[key] ?? []).filter(
+              (item) => item.requestId !== event.requestId
+            )
+          }))
+        } else if (event.type === 'turn_end' || event.type === 'exit') {
+          setChatBusy((prev) => ({ ...prev, [key]: false }))
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: closeRunningTools(prev[key] ?? [])
+          }))
+          if (event.type === 'exit') {
+            setChatApprovals((prev) => ({ ...prev, [key]: [] }))
+            setChatQuestions((prev) => ({ ...prev, [key]: [] }))
+          }
+        }
+        return
+      }
+      if (event.groupId) {
+        const groupId = event.groupId
+        if (event.type === 'approval_request') {
+          setGroupApprovals((prev) => {
+            const list = prev[groupId] ?? []
+            if (list.some((item) => item.requestId === event.requestId)) return prev
+            return {
+              ...prev,
+              [groupId]: [
+                ...list,
+                {
+                  requestId: event.requestId,
+                  toolName: event.toolName,
+                  summary: event.summary,
+                  detail: event.detail,
+                  alwaysAllowLabel: event.alwaysAllowLabel,
+                  botName
+                }
+              ]
+            }
+          })
+        } else if (event.type === 'approval_resolved') {
+          setGroupApprovals((prev) => ({
+            ...prev,
+            [groupId]: (prev[groupId] ?? []).filter(
+              (item) => item.requestId !== event.requestId
+            )
+          }))
+        } else if (event.type === 'question_request') {
+          setGroupQuestions((prev) => {
+            const list = prev[groupId] ?? []
+            if (list.some((item) => item.requestId === event.requestId)) return prev
+            return {
+              ...prev,
+              [groupId]: [
+                ...list,
+                { requestId: event.requestId, questions: event.questions, botName }
+              ]
+            }
+          })
+        } else if (event.type === 'question_resolved') {
+          setGroupQuestions((prev) => ({
+            ...prev,
+            [groupId]: (prev[groupId] ?? []).filter(
+              (item) => item.requestId !== event.requestId
+            )
+          }))
+        }
+        return
+      }
       const notable =
         event.type === 'text' ||
         event.type === 'turn_end' ||
@@ -4475,6 +5731,142 @@ export default function App(): React.JSX.Element {
     if (selected) void loadCatalog(selected)
   }, [selected, loadCatalog])
 
+  // -- Batch K: chats, groups, gates, MCP, skills, orchestration -----
+
+  /** (Re)load one bot's side-chat list and its gates. */
+  const loadChatsAndGates = useCallback(async (botName: string): Promise<void> => {
+    try {
+      const [chatList, gateList] = await Promise.all([
+        window.manta.listChats(botName),
+        window.manta.listGates(botName)
+      ])
+      setChats((prev) => ({ ...prev, [botName]: chatList }))
+      setGates((prev) => ({ ...prev, [botName]: gateList }))
+    } catch {
+      // The panel keeps its last known lists.
+    }
+  }, [])
+
+  useEffect(() => {
+    if (selected) void loadChatsAndGates(selected)
+  }, [selected, loadChatsAndGates])
+
+  /** Gate changes (a bot parks one, either side resolves one). */
+  useEffect(() => {
+    const off = window.manta.onGateEvent(({ botName, gate }) => {
+      setGates((prev) => {
+        const list = prev[botName] ?? []
+        const index = list.findIndex((entry) => entry.id === gate.id)
+        const next =
+          index >= 0
+            ? list.map((entry) => (entry.id === gate.id ? gate : entry))
+            : [...list, gate]
+        return { ...prev, [botName]: next }
+      })
+    })
+    return off
+  }, [])
+
+  /** Groups: the list once, then room lines and summary refreshes live. */
+  useEffect(() => {
+    void window.manta
+      .listGroups()
+      .then(setGroups)
+      .catch(() => {
+        // Groups are a surface; the chat still works without the list.
+      })
+    const off = window.manta.onGroupEvent(({ groupId, line }) => {
+      setGroupLines((prev) => ({
+        ...prev,
+        [groupId]: [...(prev[groupId] ?? []), line]
+      }))
+      void window.manta
+        .listGroups()
+        .then(setGroups)
+        .catch(() => {})
+    })
+    return off
+  }, [])
+
+  /** Load a group's shared journal the first time it is opened. */
+  const groupLoadedRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (!activeGroupId || groupLoadedRef.current.has(activeGroupId)) return
+    groupLoadedRef.current.add(activeGroupId)
+    const groupId = activeGroupId
+    void window.manta
+      .getGroupHistory(groupId)
+      .then((lines) =>
+        setGroupLines((prev) =>
+          (prev[groupId] ?? []).length > 0 ? prev : { ...prev, [groupId]: lines }
+        )
+      )
+      .catch(() => {
+        groupLoadedRef.current.delete(groupId)
+      })
+  }, [activeGroupId])
+
+  /** Open a side chat: select it and load its journal once. */
+  const openChat = useCallback(
+    (botName: string, chatId: string | null): void => {
+      setActiveGroupId(null)
+      setActiveChatId((prev) => ({ ...prev, [botName]: chatId }))
+      if (!chatId) return
+      const key = `${botName}\n${chatId}`
+      if (chatLoadedRef.current.has(key)) return
+      chatLoadedRef.current.add(key)
+      void window.manta
+        .getThreadHistory(botName, chatId)
+        .then((history) =>
+          setChatMessages((prev) =>
+            (prev[key] ?? []).length > 0
+              ? prev
+              : { ...prev, [key]: journalToChatItems(history) }
+          )
+        )
+        .catch(() => {
+          chatLoadedRef.current.delete(key)
+        })
+    },
+    []
+  )
+
+  const handleCreateChat = async (botName: string): Promise<string | null> => {
+    try {
+      const list = await window.manta.createChat(botName)
+      setChats((prev) => ({ ...prev, [botName]: list }))
+      const created = list[list.length - 1]
+      return created?.id ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** The host MCP registry and orchestration settings, loaded once. */
+  useEffect(() => {
+    void window.manta
+      .listHostMcpServers()
+      .then(setHostMcpServers)
+      .catch(() => {})
+    void window.manta
+      .getOrchestrationSettings()
+      .then(setOrchestration)
+      .catch(() => {})
+  }, [])
+
+  /** The settings bot page's skill surface, loaded with its bot. */
+  const settingsBotName = settingsPage.startsWith('bot:')
+    ? settingsPage.slice(4)
+    : null
+  useEffect(() => {
+    if (view !== 'settings' || !settingsBotName) return
+    const botName = settingsBotName
+    void window.manta
+      .getSkillSurface(botName)
+      .then((rows) => setSkillSurface((prev) => ({ ...prev, [botName]: rows })))
+      .catch(() => {})
+  }, [view, settingsBotName])
+
   const prevBusyRef = useRef<Record<string, boolean>>({})
   useEffect(() => {
     // A turn's end can bring new catalog facts (a live session's
@@ -4502,6 +5894,18 @@ export default function App(): React.JSX.Element {
     setDrafts((prev) => ({ ...prev, [selected]: value }))
   }
   const currentMessages = current ? (messages[current.name] ?? []) : []
+  /** Batch K surfaces open in the main column: a group room, or one
+   * of the current bot's side chats; neither means the home chat. */
+  const activeGroup = activeGroupId
+    ? (groups.find((group) => group.id === activeGroupId) ?? null)
+    : null
+  const currentChatId = current ? (activeChatId[current.name] ?? null) : null
+  const currentChat =
+    current && currentChatId
+      ? ((chats[current.name] ?? []).find((chat) => chat.id === currentChatId) ??
+        null)
+      : null
+  const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
   const currentBusy = current ? (busy[current.name] ?? false) : false
   const currentAvailability = current ? (agentAvailability[current.agent] ?? null) : null
   /**
@@ -5241,6 +6645,69 @@ export default function App(): React.JSX.Element {
     await window.manta.dismissQuestion(botName, requestId)
   }
 
+  /**
+   * Answer a prompt parked in a side chat or a group thread (batch
+   * K): the main handlers are bound to the home conversation, so
+   * these clear the scoped prompt state by request id (unique across
+   * surfaces) and answer through the same IPC — the main process
+   * routes the answer to whichever session parked it.
+   */
+  const handleScopedApproval = async (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ): Promise<void> => {
+    const drop = <T extends { requestId: string }>(
+      map: Record<string, T[]>
+    ): Record<string, T[]> =>
+      Object.fromEntries(
+        Object.entries(map).map(([key, list]) => [
+          key,
+          list.filter((item) => item.requestId !== requestId)
+        ])
+      )
+    setChatApprovals((prev) => drop(prev))
+    setGroupApprovals((prev) => drop(prev))
+    await window.manta.respondApproval(botName, requestId, decision)
+  }
+
+  const handleScopedAnswerQuestion = async (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ): Promise<void> => {
+    const drop = <T extends { requestId: string }>(
+      map: Record<string, T[]>
+    ): Record<string, T[]> =>
+      Object.fromEntries(
+        Object.entries(map).map(([key, list]) => [
+          key,
+          list.filter((item) => item.requestId !== requestId)
+        ])
+      )
+    setChatQuestions((prev) => drop(prev))
+    setGroupQuestions((prev) => drop(prev))
+    await window.manta.respondQuestion(botName, requestId, answers)
+  }
+
+  const handleScopedDismissQuestion = async (
+    botName: string,
+    requestId: string
+  ): Promise<void> => {
+    const drop = <T extends { requestId: string }>(
+      map: Record<string, T[]>
+    ): Record<string, T[]> =>
+      Object.fromEntries(
+        Object.entries(map).map(([key, list]) => [
+          key,
+          list.filter((item) => item.requestId !== requestId)
+        ])
+      )
+    setChatQuestions((prev) => drop(prev))
+    setGroupQuestions((prev) => drop(prev))
+    await window.manta.dismissQuestion(botName, requestId)
+  }
+
   /** Answer a worker's parked approval (the worker waits on this). */
   const handleWorkerApproval = async (
     botName: string,
@@ -5838,12 +7305,31 @@ export default function App(): React.JSX.Element {
         await window.manta.forkConversation(botName)
         return true
       case 'side':
-      case 'btw':
-        appendLocalSystem(
-          botName,
-          'サイド会話はまだ使えません（会話を分ける仕組みが未実装です）。'
-        )
+      case 'btw': {
+        // Batch K (G10): a side conversation on the conversation
+        // tree — its own journal and session beside the home chat.
+        // The view switches to it; any text after the command is
+        // its first message. (Difference from Orca: its side chat
+        // forks this chat's context; Manta's starts fresh — the
+        // session substrate cannot fork a live session.)
+        const firstText = args.trim()
+        void (async () => {
+          const chatId = await handleCreateChat(botName)
+          if (!chatId) {
+            appendLocalSystem(botName, 'サイド会話を開けませんでした。')
+            return
+          }
+          openChat(botName, chatId)
+          if (firstText) {
+            try {
+              await window.manta.sendChatMessage(botName, chatId, firstText)
+            } catch {
+              // The chat is open; the owner can retry from its composer.
+            }
+          }
+        })()
         return true
+      }
       case 'help': {
         const lines = HOST_SLASH_COMMANDS.map((c) => `/${c.name} — ${c.description}`)
         appendLocalSystem(
@@ -6435,6 +7921,8 @@ export default function App(): React.JSX.Element {
                   <div className="space-y-0.5">
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, 'アカウント')}
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, '外観')}
+                    {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, 'MCP サーバー')}
+                    {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, 'オーケストレーション')}
                     {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'について')}
                   </div>
                 </div>
@@ -6760,6 +8248,41 @@ export default function App(): React.JSX.Element {
                     <p className="text-xs text-muted-foreground">読み込み中…</p>
                   )}
                 </SettingsSection>
+              )}
+              {settingsPage === 'mcp' && (
+                <HostMcpPage
+                  servers={hostMcpServers}
+                  onAdd={(config) => {
+                    void window.manta
+                      .addHostMcpServer(config)
+                      .then(setHostMcpServers)
+                      .catch(() => {})
+                  }}
+                  onSetEnabled={(id, enabled) => {
+                    void window.manta
+                      .setHostMcpServerEnabled(id, enabled)
+                      .then(setHostMcpServers)
+                      .catch(() => {})
+                  }}
+                  onRemove={(id) => {
+                    void window.manta
+                      .removeHostMcpServer(id)
+                      .then(setHostMcpServers)
+                      .catch(() => {})
+                  }}
+                />
+              )}
+              {settingsPage === 'orchestration' && orchestration && (
+                <OrchestrationPage
+                  settings={orchestration}
+                  onChange={(next) => {
+                    setOrchestration(next)
+                    void window.manta
+                      .setOrchestrationSettings(next)
+                      .then(setOrchestration)
+                      .catch(() => {})
+                  }}
+                />
               )}
               {settingsPage === 'about' && (
                 <SettingsSection
@@ -7583,6 +9106,112 @@ export default function App(): React.JSX.Element {
                         </span>
                       </SettingsRow>
                     </SettingsGroup>
+                    <SettingsGroup
+                      title="ツール（MCP）"
+                      description="この Bot が使える MCP サーバーです。自分のサーバーは Bot のフォルダに保存され、セッション開始時にエージェントへ渡されます。変更は次のセッションから有効です（今のセッションは作り直されます）。"
+                    >
+                      <SettingsRow
+                        label="ホストの MCP サーバーを使う"
+                        description="設定の「MCP サーバー」に登録され、有効になっているものを一緒に渡します。オフにすると次回から渡されなくなります。"
+                      >
+                        <Switch
+                          checked={current.hostMcpServers ?? false}
+                          onCheckedChange={(checked) => {
+                            void window.manta
+                              .setBotHostMcpServers(current.name, checked)
+                              .then((updated) =>
+                                setBots((prev) =>
+                                  prev.map((bot) =>
+                                    bot.name === updated.name ? updated : bot
+                                  )
+                                )
+                              )
+                              .catch(() => {})
+                          }}
+                          aria-label="ホストの MCP サーバーを使う"
+                        />
+                      </SettingsRow>
+                      <McpServersEditor
+                        servers={current.tools ?? []}
+                        onChange={(servers) => {
+                          void window.manta
+                            .setBotTools(current.name, servers)
+                            .then((updated) =>
+                              setBots((prev) =>
+                                prev.map((bot) =>
+                                  bot.name === updated.name ? updated : bot
+                                )
+                              )
+                            )
+                            .catch(() => {})
+                        }}
+                      />
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="スキル"
+                      description="この Bot が使えるスキルです。Bot のフォルダのスキルは無効にすると .disabled へ退避されます。アカウント側のスキルは消せないため、この Bot で使わない指定だけができます。"
+                    >
+                      {(skillSurface[current.name] ?? []).map((row) => (
+                        <SettingsRow
+                          key={`${row.source}:${row.name}`}
+                          label={row.name}
+                          description={
+                            row.source === 'bot'
+                              ? `Bot のフォルダ · ${row.folder}`
+                              : `アカウント · ${row.folder}`
+                          }
+                        >
+                          <Switch
+                            checked={row.enabled}
+                            onCheckedChange={(checked) => {
+                              if (row.source === 'bot') {
+                                void window.manta
+                                  .setSkillEnabled(current.name, row.name, checked)
+                                  .then((rows) =>
+                                    setSkillSurface((prev) => ({
+                                      ...prev,
+                                      [current.name]: rows
+                                    }))
+                                  )
+                                  .catch(() => {})
+                              } else {
+                                const disabled = new Set(
+                                  current.disabledSkills ?? []
+                                )
+                                if (checked) disabled.delete(row.name)
+                                else disabled.add(row.name)
+                                void window.manta
+                                  .setBotDisabledSkills(current.name, [...disabled])
+                                  .then((updated) => {
+                                    setBots((prev) =>
+                                      prev.map((bot) =>
+                                        bot.name === updated.name ? updated : bot
+                                      )
+                                    )
+                                    setSkillSurface((prev) => ({
+                                      ...prev,
+                                      [current.name]: (prev[current.name] ?? []).map(
+                                        (entry) =>
+                                          entry.source === 'account' &&
+                                          entry.name === row.name
+                                            ? { ...entry, enabled: checked }
+                                            : entry
+                                      )
+                                    }))
+                                  })
+                                  .catch(() => {})
+                              }
+                            }}
+                            aria-label={`${row.name} を使う`}
+                          />
+                        </SettingsRow>
+                      ))}
+                      {(skillSurface[current.name] ?? []).length === 0 && (
+                        <SettingsRow label="スキル" description="まだありません">
+                          <span />
+                        </SettingsRow>
+                      )}
+                    </SettingsGroup>
                     <SettingsGroup title="削除">
                       <SettingsRow
                         label="Bot を削除"
@@ -7685,7 +9314,12 @@ export default function App(): React.JSX.Element {
                   activity={botActivity(bot)}
                   age={lastActivity[bot.name] ? relativeAge(lastActivity[bot.name]!) : ''}
                   avatarSrc={avatarSrcFor(bot)}
-                  onSelect={() => setSelected(bot.name)}
+                  onSelect={() => {
+                    // Picking a bot leaves any open group room: the
+                    // room is not this bot's conversation (batch K).
+                    setActiveGroupId(null)
+                    setSelected(bot.name)
+                  }}
                   onHover={handleRowHover}
                   onHoverEnd={handleRowHoverEnd}
                   dragProps={{
@@ -7839,6 +9473,49 @@ export default function App(): React.JSX.Element {
             <Plus className="size-4" />
             新規 Bot
           </Button>
+          {/* Batch K (G15): group chats live under the bot list. */}
+          <div className="group-list mt-3 border-t border-border pt-2">
+            <div className="flex items-center gap-1.5 px-2 pb-1">
+              <span className="flex-1 text-xs font-medium text-muted-foreground">
+                グループ
+              </span>
+            </div>
+            {groups.map((group) => (
+              <button
+                key={group.id}
+                type="button"
+                onClick={() => setActiveGroupId(group.id)}
+                className={cn(
+                  'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',
+                  activeGroupId === group.id
+                    ? 'bg-sidebar-accent font-medium text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Users className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                {group.busy && (
+                  <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+                )}
+              </button>
+            ))}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-1 w-full justify-start text-muted-foreground"
+              disabled={bots.length < 2}
+              title={bots.length < 2 ? 'グループには Bot が2つ以上必要です' : undefined}
+              onClick={() => {
+                setGroupName('')
+                setGroupMembers([])
+                setGroupError(null)
+                setGroupDialogOpen(true)
+              }}
+            >
+              <Plus className="size-4" />
+              新規グループ
+            </Button>
+          </div>
         </div>
         <div className="shrink-0 border-t border-border p-2">
           <Button
@@ -7913,7 +9590,108 @@ export default function App(): React.JSX.Element {
           )
         })()}
       <main className="flex min-w-0 flex-1 bg-chat-canvas">
-        {current ? (
+        {activeGroup ? (
+          <div
+            className="chat-appearance flex min-w-0 flex-1 flex-col"
+            style={chatAppearanceStyle}
+          >
+            <GroupView
+              group={activeGroup}
+              bots={bots}
+              lines={groupLines[activeGroup.id] ?? []}
+              approvals={groupApprovals[activeGroup.id] ?? []}
+              questions={groupQuestions[activeGroup.id] ?? []}
+              onSend={(text) => {
+                void window.manta
+                  .sendGroupMessage(activeGroup.id, text)
+                  .catch(() => {})
+              }}
+              onApproval={(botName, requestId, decision) => {
+                void handleScopedApproval(botName, requestId, decision)
+              }}
+              onAnswerQuestion={(botName, requestId, answers) => {
+                void handleScopedAnswerQuestion(botName, requestId, answers)
+              }}
+              onDismissQuestion={(botName, requestId) => {
+                void handleScopedDismissQuestion(botName, requestId)
+              }}
+              onReplyMode={(mode) => {
+                void window.manta
+                  .updateGroup(activeGroup.id, { replyMode: mode })
+                  .then(setGroups)
+                  .catch(() => {})
+              }}
+              onDelete={() => {
+                void window.manta
+                  .deleteGroup(activeGroup.id)
+                  .then((list) => {
+                    setGroups(list)
+                    setActiveGroupId(null)
+                  })
+                  .catch(() => {})
+              }}
+            />
+          </div>
+        ) : current && currentChat ? (
+          <div
+            className="chat-appearance flex min-w-0 flex-1 flex-col"
+            style={chatAppearanceStyle}
+          >
+            <SideChatView
+              bot={current}
+              chat={currentChat}
+              items={chatMessages[currentChatKey] ?? []}
+              busy={chatBusy[currentChatKey] ?? false}
+              approvals={chatApprovals[currentChatKey] ?? []}
+              questions={chatQuestions[currentChatKey] ?? []}
+              onBack={() => openChat(current.name, null)}
+              onSend={(text) => {
+                void window.manta
+                  .sendChatMessage(current.name, currentChat.id, text)
+                  .catch(() => {})
+              }}
+              onStop={() => {
+                void window.manta.stopChatTurn(current.name, currentChat.id).catch(() => {})
+              }}
+              onRename={(title) => {
+                void window.manta
+                  .renameChat(current.name, currentChat.id, title)
+                  .then((list) =>
+                    setChats((prev) => ({ ...prev, [current.name]: list }))
+                  )
+                  .catch(() => {})
+              }}
+              onDelete={() => {
+                void window.manta
+                  .deleteChat(current.name, currentChat.id)
+                  .then((list) => {
+                    setChats((prev) => ({ ...prev, [current.name]: list }))
+                    openChat(current.name, null)
+                  })
+                  .catch(() => {})
+              }}
+              onApproval={(requestId, decision) => {
+                void handleScopedApproval(current.name, requestId, decision)
+              }}
+              onAnswerQuestion={(requestId, answers) => {
+                void handleScopedAnswerQuestion(current.name, requestId, answers)
+              }}
+              onDismissQuestion={(requestId) => {
+                void handleScopedDismissQuestion(current.name, requestId)
+              }}
+              onToggleTool={(id) => {
+                setChatMessages((prev) => ({
+                  ...prev,
+                  [currentChatKey]: (prev[currentChatKey] ?? []).map((item) =>
+                    item.kind === 'tool' && item.id === id
+                      ? { ...item, open: !item.open }
+                      : item
+                  )
+                }))
+              }}
+            />
+          </div>
+        ) : current ? (
           <>
           <div
             className="chat-appearance flex min-w-0 flex-1 flex-col"
@@ -9208,11 +10986,134 @@ export default function App(): React.JSX.Element {
               setView('settings')
             }}
             onTogglePaused={() => void handleTogglePaused()}
+            chats={chats[current.name] ?? []}
+            activeChatId={activeChatId[current.name] ?? null}
+            onOpenChat={(chatId) => openChat(current.name, chatId)}
+            onCreateChat={() => {
+              void (async () => {
+                const chatId = await handleCreateChat(current.name)
+                if (chatId) openChat(current.name, chatId)
+              })()
+            }}
+            onRenameChat={(chatId, title) => {
+              void window.manta
+                .renameChat(current.name, chatId, title)
+                .then((list) =>
+                  setChats((prev) => ({ ...prev, [current.name]: list }))
+                )
+                .catch(() => {})
+            }}
+            onDeleteChat={(chatId) => {
+              void window.manta
+                .deleteChat(current.name, chatId)
+                .then((list) => {
+                  setChats((prev) => ({ ...prev, [current.name]: list }))
+                  if ((activeChatId[current.name] ?? null) === chatId) {
+                    openChat(current.name, null)
+                  }
+                })
+                .catch(() => {})
+            }}
+            gates={gates[current.name] ?? []}
+            onResolveGate={(gateId, resolution) => {
+              void window.manta
+                .resolveGate(current.name, gateId, resolution)
+                .then((gate) =>
+                  setGates((prev) => ({
+                    ...prev,
+                    [current.name]: (prev[current.name] ?? []).map((entry) =>
+                      entry.id === gate.id ? gate : entry
+                    )
+                  }))
+                )
+                .catch(() => {})
+            }}
           />
         )}
       </main>
         </>
       )}
+      <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
+        <DialogContent className="group-dialog">
+          <DialogHeader>
+            <DialogTitle>グループを作成</DialogTitle>
+            <DialogDescription>
+              メンバー全員が同じ部屋で話します。各 Bot は自分のセッションとアカウントで応答します。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="group-name">名前</Label>
+              <Input
+                id="group-name"
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                placeholder="例：相談部屋"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label>メンバー（2つ以上）</Label>
+              {bots.map((bot) => (
+                <div
+                  key={bot.id}
+                  className="flex items-center gap-2 text-sm text-foreground"
+                >
+                  <Switch
+                    checked={groupMembers.includes(bot.id)}
+                    onCheckedChange={(checked) =>
+                      setGroupMembers((prev) =>
+                        checked
+                          ? [...prev, bot.id]
+                          : prev.filter((id) => id !== bot.id)
+                      )
+                    }
+                    aria-label={`${bot.name} をメンバーにする`}
+                  />
+                  <BotAvatar
+                    name={bot.name}
+                    avatar={bot.avatar}
+                    uploadSrc={avatarSrcFor(bot)}
+                    className="size-5 rounded-md text-2xs"
+                  />
+                  {bot.name}
+                </div>
+              ))}
+            </div>
+            {groupError && (
+              <p className="text-[13px] text-destructive">{groupError}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setGroupDialogOpen(false)}>
+              キャンセル
+            </Button>
+            <Button
+              disabled={!groupName.trim() || groupMembers.length < 2}
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const list = await window.manta.createGroup({
+                      name: groupName.trim(),
+                      memberBotIds: groupMembers,
+                      replyMode: { kind: 'all' }
+                    } satisfies CreateGroupInput)
+                    setGroups(list)
+                    setGroupDialogOpen(false)
+                    const created = list[list.length - 1]
+                    if (created) setActiveGroupId(created.id)
+                  } catch (error) {
+                    setGroupError(
+                      error instanceof Error ? error.message : String(error)
+                    )
+                  }
+                })()
+              }}
+            >
+              作成
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={showForm}
         onOpenChange={(open) => {

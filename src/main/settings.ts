@@ -23,6 +23,42 @@ import { isPermissionChoice, type PermissionChoice } from './permission-modes'
 export interface HostSettings {
   chatPermissionChoice: PermissionChoice
   chatAppearance: ChatAppearance
+  orchestration: OrchestrationSettings
+}
+
+/**
+ * The host's orchestration settings (batch K, F2 — Orca's
+ * orchestration settings): how deep workers may nest, and whether a
+ * bot (the coordinator) may answer its own workers' permission
+ * prompts. Orca's nested-depth default is 4; its coordinator-approve
+ * is an owner opt-in ("Let coordinators approve worker permission
+ * prompts" — the owner still sees Allow/Deny and the first answer
+ * wins), so Manta's defaults match: depth 4, approve off.
+ */
+export interface OrchestrationSettings {
+  /** Deepest worker nesting: a bot's workers are depth 1. */
+  maxWorkerDepth: number
+  /** The bot may answer its workers' parked approval prompts itself. */
+  coordinatorApproveWorkerPrompts: boolean
+}
+
+export const DEFAULT_ORCHESTRATION: OrchestrationSettings = {
+  maxWorkerDepth: 4,
+  coordinatorApproveWorkerPrompts: false
+}
+
+/** Orchestration settings read field by field, clamped to sane bounds. */
+export function normalizeOrchestrationSettings(raw: unknown): OrchestrationSettings {
+  const record = isRecordValue(raw) ? raw : {}
+  return {
+    maxWorkerDepth: clampNumber(
+      record['maxWorkerDepth'],
+      1,
+      8,
+      DEFAULT_ORCHESTRATION.maxWorkerDepth
+    ),
+    coordinatorApproveWorkerPrompts: record['coordinatorApproveWorkerPrompts'] === true
+  }
 }
 
 /**
@@ -95,7 +131,8 @@ export function normalizeChatAppearance(raw: unknown): ChatAppearance {
 
 const DEFAULT_SETTINGS: HostSettings = {
   chatPermissionChoice: 'ask',
-  chatAppearance: { ...DEFAULT_CHAT_APPEARANCE }
+  chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
+  orchestration: { ...DEFAULT_ORCHESTRATION }
 }
 
 function settingsPath(): string {
@@ -112,7 +149,8 @@ export function loadHostSettings(): HostSettings {
       chatPermissionChoice: isPermissionChoice(parsed.chatPermissionChoice)
         ? parsed.chatPermissionChoice
         : DEFAULT_SETTINGS.chatPermissionChoice,
-      chatAppearance: normalizeChatAppearance(parsed.chatAppearance)
+      chatAppearance: normalizeChatAppearance(parsed.chatAppearance),
+      orchestration: normalizeOrchestrationSettings(parsed.orchestration)
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -147,4 +185,22 @@ export function setChatAppearance(patch: Partial<ChatAppearance>): ChatAppearanc
   const chatAppearance = normalizeChatAppearance({ ...current.chatAppearance, ...patch })
   writeJsonFileAtomic(settingsPath(), { ...current, chatAppearance })
   return chatAppearance
+}
+
+/** The host's orchestration settings (depth cap, coordinator-approve). */
+export function getOrchestrationSettings(): OrchestrationSettings {
+  return loadHostSettings().orchestration
+}
+
+/** Merge a patch into the orchestration settings, normalize and persist. */
+export function setOrchestrationSettings(
+  patch: Partial<OrchestrationSettings>
+): OrchestrationSettings {
+  const current = loadHostSettings()
+  const orchestration = normalizeOrchestrationSettings({
+    ...current.orchestration,
+    ...patch
+  })
+  writeJsonFileAtomic(settingsPath(), { ...current, orchestration })
+  return orchestration
 }

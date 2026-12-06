@@ -52,14 +52,23 @@ import type {
   TurnActivity
 } from '../main/sessions'
 import type { ModelOption } from '../main/models'
-import type { SkillInfo } from '../main/skills'
+import type { SkillInfo, SkillSurfaceRow } from '../main/skills'
 import type {
+  DecisionGate,
   DispatchStatus,
   DispatchSummary,
   WorkerApprovalPrompt,
   WorkerPrompt,
   WorkerQuestionPrompt
 } from '../main/workers'
+import type { BotChatSummary } from '../main/chats'
+import type {
+  BotGroupSummary,
+  CreateGroupInput,
+  GroupJournalLine
+} from '../main/groups'
+import type { HostMcpServer, McpServerConfig } from '../main/mcp'
+import type { OrchestrationSettings } from '../main/settings'
 import type {
   BotItemEvent,
   BotItemStatus,
@@ -91,6 +100,7 @@ export type {
   ChatAppearance,
   CreateAccountInput,
   CreateBotInput,
+  DecisionGate,
   DispatchStatus,
   DispatchSummary,
   FailureInfo,
@@ -99,6 +109,14 @@ export type {
   LoginEvent,
   LoginStatus,
   LoginTarget,
+  BotChatSummary,
+  BotGroupSummary,
+  CreateGroupInput,
+  GroupJournalLine,
+  HostMcpServer,
+  McpServerConfig,
+  OrchestrationSettings,
+  SkillSurfaceRow,
   PermissionChoice,
   PermissionMode,
   PermissionRule,
@@ -154,7 +172,12 @@ export interface ItemsEventPayload {
 
 export interface SessionEventPayload {
   botName: string
-  event: SessionEvent
+  /**
+   * The event, tagged with its conversation when it is not the
+   * bot's main one (batch K): `chatId` for a side chat, `groupId`
+   * for a group thread the bot is answering in.
+   */
+  event: SessionEvent & { chatId?: string; groupId?: string }
 }
 
 /**
@@ -198,6 +221,16 @@ export interface WorkerPromptResolvedPayload {
 
 export interface FocusBotPayload {
   botName: string
+}
+
+export interface GroupEventPayload {
+  groupId: string
+  line: GroupJournalLine
+}
+
+export interface GateEventPayload {
+  botName: string
+  gate: DecisionGate
 }
 
 export interface MantaApi {
@@ -379,6 +412,69 @@ export interface MantaApi {
   precheckSchedule: (botName: string, input: ScheduleInput) => Promise<SchedulePrecheckResult>
   cancelScheduleRun: (botName: string, scheduleId: string) => Promise<boolean>
   getThreadHistory: (botName: string, threadId: string) => Promise<JournalMessage[]>
+  listChats: (botName: string) => Promise<BotChatSummary[]>
+  createChat: (botName: string, title?: string) => Promise<BotChatSummary[]>
+  renameChat: (
+    botName: string,
+    chatId: string,
+    title: string
+  ) => Promise<BotChatSummary[]>
+  deleteChat: (botName: string, chatId: string) => Promise<BotChatSummary[]>
+  sendChatMessage: (
+    botName: string,
+    chatId: string,
+    text: string,
+    attachments?: SessionAttachment[]
+  ) => Promise<void>
+  stopChatTurn: (botName: string, chatId: string) => Promise<void>
+  listGroups: () => Promise<BotGroupSummary[]>
+  createGroup: (input: CreateGroupInput) => Promise<BotGroupSummary[]>
+  updateGroup: (
+    groupId: string,
+    patch: Partial<CreateGroupInput>
+  ) => Promise<BotGroupSummary[]>
+  deleteGroup: (groupId: string) => Promise<BotGroupSummary[]>
+  getGroupHistory: (groupId: string) => Promise<GroupJournalLine[]>
+  sendGroupMessage: (groupId: string, text: string) => Promise<void>
+  onGroupEvent: (callback: (payload: GroupEventPayload) => void) => () => void
+  listHostMcpServers: () => Promise<HostMcpServer[]>
+  addHostMcpServer: (server: McpServerConfig) => Promise<HostMcpServer[]>
+  updateHostMcpServer: (
+    id: string,
+    server: McpServerConfig
+  ) => Promise<HostMcpServer[]>
+  setHostMcpServerEnabled: (
+    id: string,
+    enabled: boolean
+  ) => Promise<HostMcpServer[]>
+  removeHostMcpServer: (id: string) => Promise<HostMcpServer[]>
+  parseMcpPaste: (text: string) => Promise<McpServerConfig[]>
+  setBotTools: (
+    botName: string,
+    tools: McpServerConfig[]
+  ) => Promise<BotSummary>
+  setBotHostMcpServers: (botName: string, enabled: boolean) => Promise<BotSummary>
+  getSkillSurface: (botName: string) => Promise<SkillSurfaceRow[]>
+  setSkillEnabled: (
+    botName: string,
+    skillName: string,
+    enabled: boolean
+  ) => Promise<SkillSurfaceRow[]>
+  setBotDisabledSkills: (
+    botName: string,
+    disabled: string[]
+  ) => Promise<BotSummary>
+  listGates: (botName: string) => Promise<DecisionGate[]>
+  resolveGate: (
+    botName: string,
+    gateId: string,
+    resolution: string
+  ) => Promise<DecisionGate>
+  onGateEvent: (callback: (payload: GateEventPayload) => void) => () => void
+  getOrchestrationSettings: () => Promise<OrchestrationSettings>
+  setOrchestrationSettings: (
+    patch: Partial<OrchestrationSettings>
+  ) => Promise<OrchestrationSettings>
   onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
@@ -618,6 +714,83 @@ const api: MantaApi = {
     ipcRenderer.invoke('schedules:cancelRun', botName, scheduleId) as Promise<boolean>,
   getThreadHistory: (botName, threadId) =>
     ipcRenderer.invoke('bots:threadHistory', botName, threadId) as Promise<JournalMessage[]>,
+  listChats: (botName) =>
+    ipcRenderer.invoke('chats:list', botName) as Promise<BotChatSummary[]>,
+  createChat: (botName, title) =>
+    ipcRenderer.invoke('chats:create', botName, title) as Promise<BotChatSummary[]>,
+  renameChat: (botName, chatId, title) =>
+    ipcRenderer.invoke('chats:rename', botName, chatId, title) as Promise<
+      BotChatSummary[]
+    >,
+  deleteChat: (botName, chatId) =>
+    ipcRenderer.invoke('chats:delete', botName, chatId) as Promise<BotChatSummary[]>,
+  sendChatMessage: (botName, chatId, text, attachments) =>
+    ipcRenderer.invoke('chats:send', botName, chatId, text, attachments) as Promise<void>,
+  stopChatTurn: (botName, chatId) =>
+    ipcRenderer.invoke('chats:stop', botName, chatId) as Promise<void>,
+  listGroups: () => ipcRenderer.invoke('groups:list') as Promise<BotGroupSummary[]>,
+  createGroup: (input) =>
+    ipcRenderer.invoke('groups:create', input) as Promise<BotGroupSummary[]>,
+  updateGroup: (groupId, patch) =>
+    ipcRenderer.invoke('groups:update', groupId, patch) as Promise<BotGroupSummary[]>,
+  deleteGroup: (groupId) =>
+    ipcRenderer.invoke('groups:delete', groupId) as Promise<BotGroupSummary[]>,
+  getGroupHistory: (groupId) =>
+    ipcRenderer.invoke('groups:history', groupId) as Promise<GroupJournalLine[]>,
+  sendGroupMessage: (groupId, text) =>
+    ipcRenderer.invoke('groups:send', groupId, text) as Promise<void>,
+  onGroupEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: GroupEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('group:event', handler)
+    return () => ipcRenderer.removeListener('group:event', handler)
+  },
+  listHostMcpServers: () =>
+    ipcRenderer.invoke('mcp:list') as Promise<HostMcpServer[]>,
+  addHostMcpServer: (server) =>
+    ipcRenderer.invoke('mcp:add', server) as Promise<HostMcpServer[]>,
+  updateHostMcpServer: (id, server) =>
+    ipcRenderer.invoke('mcp:update', id, server) as Promise<HostMcpServer[]>,
+  setHostMcpServerEnabled: (id, enabled) =>
+    ipcRenderer.invoke('mcp:setEnabled', id, enabled) as Promise<HostMcpServer[]>,
+  removeHostMcpServer: (id) =>
+    ipcRenderer.invoke('mcp:remove', id) as Promise<HostMcpServer[]>,
+  parseMcpPaste: (text) =>
+    ipcRenderer.invoke('mcp:parsePaste', text) as Promise<McpServerConfig[]>,
+  setBotTools: (botName, tools) =>
+    ipcRenderer.invoke('bots:setTools', botName, tools) as Promise<BotSummary>,
+  setBotHostMcpServers: (botName, enabled) =>
+    ipcRenderer.invoke('bots:setHostMcpServers', botName, enabled) as Promise<BotSummary>,
+  getSkillSurface: (botName) =>
+    ipcRenderer.invoke('bots:skillSurface', botName) as Promise<SkillSurfaceRow[]>,
+  setSkillEnabled: (botName, skillName, enabled) =>
+    ipcRenderer.invoke(
+      'bots:setSkillEnabled',
+      botName,
+      skillName,
+      enabled
+    ) as Promise<SkillSurfaceRow[]>,
+  setBotDisabledSkills: (botName, disabled) =>
+    ipcRenderer.invoke('bots:setDisabledSkills', botName, disabled) as Promise<BotSummary>,
+  listGates: (botName) =>
+    ipcRenderer.invoke('gates:list', botName) as Promise<DecisionGate[]>,
+  resolveGate: (botName, gateId, resolution) =>
+    ipcRenderer.invoke('gates:resolve', botName, gateId, resolution) as Promise<
+      DecisionGate
+    >,
+  onGateEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: GateEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('gate:event', handler)
+    return () => ipcRenderer.removeListener('gate:event', handler)
+  },
+  getOrchestrationSettings: () =>
+    ipcRenderer.invoke('app:getOrchestrationSettings') as Promise<OrchestrationSettings>,
+  setOrchestrationSettings: (patch) =>
+    ipcRenderer.invoke(
+      'app:setOrchestrationSettings',
+      patch
+    ) as Promise<OrchestrationSettings>,
   onScheduleEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: ScheduleEventPayload): void =>
       callback(payload)

@@ -70,6 +70,7 @@ import {
 } from './sessions'
 import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
+import { getOrchestrationSettings } from './settings'
 
 /**
  * Journal a worker line, honouring the journal's integrity contract:
@@ -199,6 +200,18 @@ export interface DispatchRecord {
   discarded?: boolean
   /** The provider session handle this run opened or resumed, when the provider named one. */
   sessionId?: string
+  /**
+   * The nesting depth this task ran at (batch K, F2): the bot's own
+   * workers are depth 1, a worker's helpers depth 2, and so on, up
+   * to the host's maxWorkerDepth. Absent on pre-batch-K records (= 1).
+   */
+  depth?: number
+  /** The worker that dispatched this task, when a worker did (batch K). */
+  parentWorkerId?: string
+  /** The task that worker was running when it dispatched (batch K). */
+  parentTaskId?: string
+  /** The dispatch this one retries (worker-start --retry-of, batch K). */
+  retryOf?: string
 }
 
 /** A dispatch record dressed for the renderer, with the text to show. */
@@ -239,6 +252,28 @@ export interface WorkerInstance {
   origin: DispatchOrigin
   /** One-shot workers close when their task settles (the UI dispatch shape). */
   oneShot: boolean
+  /**
+   * The worker's nesting depth (batch K, F2): 1 for a worker the bot
+   * itself started, one more per level of worker-starting-worker.
+   * Absent on pre-batch-K instances (= 1).
+   */
+  depth?: number
+  /** The worker that started this one, when a worker did (batch K). */
+  parentWorkerId?: string
+  /** The task that worker was running when it started this one (batch K). */
+  parentTaskId?: string
+  /**
+   * Kept open past its settle (batch K): a one-shot worker with this
+   * set stays addressable (idle) instead of closing — Orca's
+   * worker-keep-open. Set at start (--keep-open) or later.
+   */
+  keepOpen?: boolean
+  /**
+   * When the worker was released (batch K, worker-release): its
+   * session handle was dropped and it closed, while its records and
+   * worktree stay for inspection.
+   */
+  releasedAt?: string
   status: WorkerStatus
   /** The latest provider session handle; the next task resumes it. */
   sessionId?: string
@@ -289,6 +324,110 @@ export interface WorkerHooks {
   onPrompt?: (prompt: WorkerPrompt) => void
   /** A parked worker prompt was answered, dismissed, or settled by its run's end. */
   onPromptResolved?: (botName: string, requestId: string) => void
+  /**
+   * A parked APPROVAL prompt was also offered to the bot itself
+   * (batch K, F2): fires only while the host's coordinator-approve
+   * opt-in is on. The host wakes the bot with the prompt; the bot may
+   * answer it through the CLI (prompt-answer) — the owner's answer
+   * and the bot's race, and the first one wins. Question prompts are
+   * never offered this way (owner-only, as Orca keeps them).
+   */
+  onPromptForCoordinator?: (bot: BotDefinition, prompt: WorkerApprovalPrompt) => void
+  /** A decision gate was created (batch K): the host surfaces it. */
+  onGate?: (gate: DecisionGate) => void
+  /** A decision gate was resolved (first answer kept). */
+  onGateResolved?: (gate: DecisionGate) => void
+}
+
+/**
+ * A decision gate (batch K, F2 — Orca's orchestration gates): a
+ * question parked on a worker, with its resolution recorded once.
+ *
+ * A gate binds to one worker of one bot. While a gate is pending,
+ * the worker takes no new task: a start or follow-up brief for it is
+ * refused with the gate's question, so the decision is made BEFORE
+ * more work piles onto a wrong assumption. Resolving keeps the
+ * FIRST resolution (Orca's rule): repeating the same resolution
+ * succeeds, a different one fails with `answer_conflict`. The
+ * resolution is prepended to the next brief the worker takes, so
+ * the worker reads the decision as part of its task. A gate created
+ * with a pending task (worker-start --gate-…) holds that task: it
+ * begins the moment the gate resolves, with the resolution in front.
+ *
+ * Gates live in the bot's folder (`gates/<id>.json`), beside the
+ * worker and dispatch records they govern.
+ */
+export interface DecisionGate {
+  id: string
+  /** The owning bot's stable UUID and current name. */
+  botId: string
+  botName: string
+  /** The worker the gate binds to. */
+  workerId: string
+  question: string
+  /** The offered choices, when the gate names them. */
+  options?: string[]
+  status: 'pending' | 'resolved'
+  /** The kept resolution (the first answer), once resolved. */
+  resolution?: string
+  /** Who resolved it: the owner, or the bot (coordinator). */
+  resolvedBy?: 'owner' | 'coordinator'
+  createdAt: string
+  resolvedAt?: string
+  /** The gate's resolution was delivered into a brief (consumed). */
+  consumedAt?: string
+  /** A first task held by this gate (worker-start --gate), begun at resolution. */
+  pendingTask?: { spec: string; model?: string | null }
+}
+
+export function gatesDir(botName: string): string {
+  return join(botDir(botName), 'gates')
+}
+
+function gatePath(botName: string, id: string): string {
+  return join(gatesDir(botName), `${id}.json`)
+}
+
+function newGateId(): string {
+  return newStampedId('gate')
+}
+
+function isDecisionGate(value: unknown): value is DecisionGate {
+  if (typeof value !== 'object' || value === null) return false
+  const gate = value as Record<string, unknown>
+  return (
+    typeof gate['id'] === 'string' &&
+    typeof gate['botName'] === 'string' &&
+    typeof gate['workerId'] === 'string' &&
+    typeof gate['question'] === 'string' &&
+    (gate['status'] === 'pending' || gate['status'] === 'resolved')
+  )
+}
+
+function readGate(botName: string, id: string): DecisionGate | null {
+  const result = readRecordFile(gatePath(botName, id), isDecisionGate)
+  return result.state === 'ok' ? result.value : null
+}
+
+function writeGate(gate: DecisionGate): void {
+  const bot = gate.botId ? getBotById(gate.botId) : null
+  if (bot) gate.botName = bot.name
+  mkdirSync(gatesDir(gate.botName), { recursive: true })
+  writeJsonFileAtomic(gatePath(gate.botName, gate.id), gate)
+}
+
+/** Every gate recorded for a bot, oldest first. */
+export function listGateRecords(botName: string): DecisionGate[] {
+  const dir = gatesDir(botName)
+  if (!existsSync(dir)) return []
+  const gates: DecisionGate[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    const gate = readGate(botName, entry.name.slice(0, -'.json'.length))
+    if (gate) gates.push(gate)
+  }
+  gates.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  return gates
 }
 
 /** Results up to this length live inline in the record and the journal. */
@@ -699,7 +838,17 @@ interface RunOptions {
 }
 
 function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
-  return { ...process.env, ...accountEnv(opts.agent, opts.account), PATH: spawnPath() }
+  return {
+    ...process.env,
+    ...accountEnv(opts.agent, opts.account),
+    PATH: spawnPath(),
+    // The run's own identity (batch K, F2): the `manta` CLI a worker
+    // shells out to reads these to attribute its calls — a
+    // worker-start from inside a run is a HELPER dispatch under this
+    // worker, and the server enforces the nesting depth from them.
+    MANTA_WORKER_ID: opts.workerId,
+    MANTA_TASK_ID: opts.taskId
+  }
 }
 
 interface ChildWatch {
@@ -1874,6 +2023,48 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   }
 }
 
+/**
+ * The brief a worker run actually reads (batch K, F2): a short
+ * Manta header — who it works for, where, and the coordination
+ * surface — in front of the dispatcher's spec. The header is what
+ * makes nesting and gates usable: a worker that can shell out to the
+ * bot's `manta` CLI (its run env carries MANTA_WORKER_ID /
+ * MANTA_TASK_ID, so its worker-start calls nest under it) needs to
+ * be told the CLI exists and what its own coordinates are. The task
+ * RECORD keeps the bare spec; this text is delivery, like the gate
+ * resolution beginTask prepends to the brief it hands here.
+ */
+function workerBriefText(
+  bot: BotDefinition,
+  worker: WorkerInstance,
+  record: DispatchRecord,
+  brief: string
+): string {
+  const launcher = join(botDir(bot.name), 'manta')
+  const depth = worker.depth ?? 1
+  const maxDepth = getOrchestrationSettings().maxWorkerDepth
+  const lines = [
+    `[Manta: you are the worker "${worker.workerName}" on a task for the bot "${bot.name}". ` +
+      `Your working folder is ${record.workdir}. The bot's command line is ${launcher} ` +
+      '(it talks to the Manta app as the bot).]'
+  ]
+  if (depth < maxDepth) {
+    lines.push(
+      `You may delegate a sub-piece to a helper worker: \`${launcher} orchestration worker-start --worker <definition> --spec "<brief>"\`. ` +
+        `Helpers nest under you — you are depth ${depth} of at most ${maxDepth} — and if you are stopped, they are stopped too. ` +
+        'Prefer doing the work yourself unless a sub-piece is genuinely separable.'
+    )
+  }
+  lines.push(
+    `For a decision only the bot or its owner should make, park it instead of guessing: ` +
+      `\`${launcher} orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
+      'the answer reaches you in front of your next brief.',
+    '',
+    brief
+  )
+  return lines.join('\n')
+}
+
 function runWorkerOnce(opts: RunOptions): Promise<string> {
   switch (opts.agent) {
     case 'claude-code':
@@ -1907,6 +2098,26 @@ export interface StartWorkerOptions {
   oneShot?: boolean
   /** Per-call model override (Orca's worker-start --model); the definition's model otherwise. */
   model?: string | null
+  /**
+   * The worker dispatching this one (batch K, F2): set by the
+   * orchestration server from the calling run's MANTA_WORKER_ID /
+   * MANTA_TASK_ID. The new worker nests one level under it.
+   */
+  parent?: { workerId: string; taskId: string }
+  /** Keep the worker addressable after its task settles (--keep-open). */
+  keepOpen?: boolean
+  /**
+   * Retry a settled dispatch (batch K, --retry-of): the new worker
+   * reuses the source worker's workspace (worktree, branch, project)
+   * with a FRESH provider session, and its first task is this spec.
+   */
+  retryOf?: string
+  /**
+   * Hold the first task behind a decision gate (batch K): the worker
+   * is created and the gate parked; the task begins when the gate
+   * resolves, with the resolution in front of the brief.
+   */
+  gate?: { question: string; options?: string[] }
 }
 
 /** A parked worker prompt and the settlers of its runner's wait. */
@@ -1975,6 +2186,18 @@ export class WorkerManager {
             settleApproval: resolve
           })
           this.hooks.onPrompt?.(prompt)
+          // Coordinator-approve (batch K, F2): with the host opt-in
+          // on, the bot itself is ALSO offered this approval — it may
+          // answer through the CLI, racing the owner; first answer
+          // wins (the pending map's delete is the claim). Questions
+          // are never offered to the bot.
+          if (getOrchestrationSettings().coordinatorApproveWorkerPrompts) {
+            try {
+              this.hooks.onPromptForCoordinator?.(bot, prompt)
+            } catch {
+              // A failing wake must not break the prompt's parking.
+            }
+          }
         }),
       question: (questions) =>
         new Promise<QuestionAnswers | null>((resolve) => {
@@ -2028,6 +2251,130 @@ export class WorkerManager {
     this.hooks.onPromptResolved?.(pending.prompt.botName, requestId)
     pending.settleQuestion(null)
     return true
+  }
+
+  // -----------------------------------------------------------------
+  // Decision gates (batch K, F2 — see the DecisionGate record note).
+  // -----------------------------------------------------------------
+
+  /** A worker's pending block-next gate, when one is parked on it. */
+  private pendingGateFor(botName: string, workerId: string): DecisionGate | null {
+    return (
+      listGateRecords(botName).find(
+        (gate) =>
+          gate.workerId === workerId && gate.status === 'pending' && !gate.pendingTask
+      ) ?? null
+    )
+  }
+
+  /** A worker's resolved gate whose answer no brief has carried yet. */
+  private unconsumedGateFor(botName: string, workerId: string): DecisionGate | null {
+    return (
+      listGateRecords(botName).find(
+        (gate) =>
+          gate.workerId === workerId &&
+          gate.status === 'resolved' &&
+          !gate.consumedAt &&
+          !gate.pendingTask
+      ) ?? null
+    )
+  }
+
+  /** Every gate recorded for a bot, oldest first. */
+  listGates(botName: string): DecisionGate[] {
+    return listGateRecords(botName)
+  }
+
+  /** Park a decision gate on one of a bot's workers. */
+  createGate(
+    bot: BotDefinition,
+    options: {
+      workerId: string
+      question: string
+      options?: string[]
+      pendingTask?: { spec: string; model?: string | null }
+    }
+  ): DecisionGate {
+    const worker = readInstance(bot.name, options.workerId)
+    if (!worker || worker.botId !== bot.id) {
+      throw new Error(`Unknown worker: ${options.workerId}`)
+    }
+    if (worker.status === 'discarded') {
+      throw new Error(`Worker ${worker.id} was discarded; it cannot take a gate.`)
+    }
+    const question = options.question.trim()
+    if (!question) throw new Error('A gate question is required.')
+    const gate: DecisionGate = {
+      id: newGateId(),
+      botId: bot.id,
+      botName: bot.name,
+      workerId: worker.id,
+      question,
+      ...(options.options && options.options.length > 0
+        ? { options: options.options }
+        : {}),
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      ...(options.pendingTask ? { pendingTask: options.pendingTask } : {})
+    }
+    writeGate(gate)
+    try {
+      this.hooks.onGate?.(gate)
+    } catch {
+      // A failing surface hook must not lose the gate.
+    }
+    return gate
+  }
+
+  /**
+   * Resolve a gate (batch K): the FIRST resolution is kept — Orca's
+   * rule. Repeating the same resolution succeeds (idempotent);
+   * answering differently fails with `answer_conflict`. A gate that
+   * held a first task (worker-start --gate) starts it now, with the
+   * resolution in front of the brief.
+   */
+  resolveGate(
+    botName: string,
+    gateId: string,
+    resolution: string,
+    resolvedBy: 'owner' | 'coordinator'
+  ): DecisionGate {
+    const gate = readGate(botName, gateId)
+    if (!gate) throw new Error(`Unknown gate: ${gateId}`)
+    const answer = resolution.trim()
+    if (!answer) throw new Error('A gate resolution is required.')
+    if (gate.status === 'resolved') {
+      if (gate.resolution === answer) return gate
+      throw new Error(
+        `answer_conflict: gate ${gateId} was already resolved with "${gate.resolution ?? ''}"; ` +
+          'the first resolution is kept.'
+      )
+    }
+    gate.status = 'resolved'
+    gate.resolution = answer
+    gate.resolvedBy = resolvedBy
+    gate.resolvedAt = new Date().toISOString()
+    writeGate(gate)
+    try {
+      this.hooks.onGateResolved?.(gate)
+    } catch {
+      // As with creation: the record is the truth, hooks are surfaces.
+    }
+    if (gate.pendingTask) {
+      const bot = getBot(botName)
+      const worker = readInstance(botName, gate.workerId)
+      if (bot && worker && worker.status !== 'discarded') {
+        const def = this.resolveWorkerDef(bot, worker.workerName)
+        worker.status = 'running'
+        writeInstance(worker)
+        gate.consumedAt = new Date().toISOString()
+        writeGate(gate)
+        this.beginTask(bot, def, worker, gate.pendingTask.spec, gate.pendingTask.model, {
+          gateResolution: gate
+        })
+      }
+    }
+    return gate
   }
 
   /**
@@ -2109,10 +2456,28 @@ export class WorkerManager {
   startWorker(
     bot: BotDefinition,
     options: StartWorkerOptions
-  ): { worker: WorkerSummary; task: DispatchSummary } {
+  ): { worker: WorkerSummary; task?: DispatchSummary; gate?: DecisionGate } {
+    const spec = this.validateTask(options.task)
+    if (options.retryOf) return this.startRetry(bot, options, spec)
+    // Nesting (batch K, F2): a start from inside a worker run nests
+    // under that worker, one level deeper, up to the host's cap.
+    let parentWorker: WorkerInstance | null = null
+    let depth = 1
+    if (options.parent) {
+      parentWorker = readInstance(bot.name, options.parent.workerId)
+      if (!parentWorker || parentWorker.botId !== bot.id) {
+        throw new Error(`Unknown parent worker: ${options.parent.workerId}`)
+      }
+      depth = (parentWorker.depth ?? 1) + 1
+      const maxDepth = getOrchestrationSettings().maxWorkerDepth
+      if (depth > maxDepth) {
+        throw new Error(
+          `Workers may nest at most ${maxDepth} deep (Settings → オーケストレーション); this start would be depth ${depth}. Do the work yourself instead.`
+        )
+      }
+    }
     const def = this.resolveWorkerDef(bot, options.workerName)
     const project = this.resolveProject(bot, options.project)
-    const spec = this.validateTask(options.task)
     this.assertCapacity(bot.name)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
@@ -2129,13 +2494,101 @@ export class WorkerManager {
       workdir: project.path,
       origin: options.origin,
       oneShot: options.oneShot === true,
-      status: 'running',
+      depth,
+      ...(parentWorker
+        ? { parentWorkerId: parentWorker.id, parentTaskId: options.parent!.taskId }
+        : {}),
+      ...(options.keepOpen ? { keepOpen: true } : {}),
+      // A gate-held start waits idle: its first task begins at the
+      // gate's resolution, not now.
+      status: options.gate ? 'idle' : 'running',
       taskCount: 0,
       createdAt: now,
       updatedAt: now
     }
     writeInstance(worker)
+    if (options.gate) {
+      const gate = this.createGate(bot, {
+        workerId: worker.id,
+        question: options.gate.question,
+        options: options.gate.options,
+        pendingTask: { spec, model: options.model ?? null }
+      })
+      return { worker: this.toWorkerSummary(worker), gate }
+    }
     const task = this.beginTask(bot, def, worker, spec, options.model)
+    return { worker: this.toWorkerSummary(worker), task }
+  }
+
+  /**
+   * Retry a settled dispatch on a fresh worker in the SAME workspace
+   * (batch K, --retry-of): worktree, branch, project and depth are
+   * the source worker's; the provider session is NOT — a retry starts
+   * the conversation over, which is usually why it is retried.
+   */
+  private startRetry(
+    bot: BotDefinition,
+    options: StartWorkerOptions,
+    spec: string
+  ): { worker: WorkerSummary; task: DispatchSummary } {
+    const source = readRecord(bot.name, options.retryOf!)
+    if (!source || !source.workerId) {
+      throw new Error(`Unknown dispatch to retry: ${options.retryOf}`)
+    }
+    if (source.status === 'running') {
+      throw new Error(
+        `Dispatch ${source.id} is still running; wait for it to settle before retrying it.`
+      )
+    }
+    const sourceWorker = readInstance(bot.name, source.workerId)
+    if (!sourceWorker) {
+      throw new Error(`The worker of dispatch ${source.id} no longer exists.`)
+    }
+    if (sourceWorker.status === 'discarded') {
+      throw new Error(
+        `The worker of dispatch ${source.id} was discarded (its worktree is gone); start a new worker instead.`
+      )
+    }
+    const def = this.resolveWorkerDef(bot, sourceWorker.workerName)
+    this.assertCapacity(bot.name)
+    const now = new Date().toISOString()
+    const worker: WorkerInstance = {
+      id: newWorkerId(),
+      botId: bot.id,
+      botName: bot.name,
+      workerName: sourceWorker.workerName,
+      agent: sourceWorker.agent,
+      account: sourceWorker.account,
+      projectPath: sourceWorker.projectPath,
+      projectName: sourceWorker.projectName,
+      placement: sourceWorker.placement,
+      effectivePlacement: sourceWorker.effectivePlacement,
+      workdir: sourceWorker.workdir,
+      ...(sourceWorker.branch ? { branch: sourceWorker.branch } : {}),
+      ...(sourceWorker.repoRoot ? { repoRoot: sourceWorker.repoRoot } : {}),
+      origin: options.origin,
+      oneShot: sourceWorker.oneShot,
+      depth: sourceWorker.depth ?? 1,
+      ...(sourceWorker.parentWorkerId
+        ? {
+            parentWorkerId: sourceWorker.parentWorkerId,
+            ...(sourceWorker.parentTaskId
+              ? { parentTaskId: sourceWorker.parentTaskId }
+              : {})
+          }
+        : {}),
+      ...(options.keepOpen || sourceWorker.keepOpen ? { keepOpen: true } : {}),
+      status: 'running',
+      // The workspace already exists (taskCount > 0 keeps runTask
+      // from cutting a second worktree); no sessionId — fresh session.
+      taskCount: sourceWorker.taskCount,
+      createdAt: now,
+      updatedAt: now
+    }
+    writeInstance(worker)
+    const task = this.beginTask(bot, def, worker, spec, options.model, {
+      retryOf: source.id
+    })
     return { worker: this.toWorkerSummary(worker), task }
   }
 
@@ -2157,7 +2610,8 @@ export class WorkerManager {
       origin: 'ui',
       oneShot: true
     })
-    return summary
+    // A UI dispatch never carries a gate, so its task always begins.
+    return summary!
   }
 
   /**
@@ -2227,8 +2681,37 @@ export class WorkerManager {
     def: WorkerDefinition,
     worker: WorkerInstance,
     spec: string,
-    modelOverride: string | null | undefined
+    modelOverride: string | null | undefined,
+    lineage: { retryOf?: string; gateResolution?: DecisionGate } = {}
   ): DispatchSummary {
+    // Decision gates (batch K): a pending gate on this worker blocks
+    // the brief outright — the decision comes first. A resolved,
+    // not-yet-consumed gate delivers its resolution in front of the
+    // brief instead. A gate's own held task (gateResolution) skips
+    // both: its resolution IS the delivery.
+    let brief = spec
+    if (lineage.gateResolution) {
+      const gate = lineage.gateResolution
+      brief =
+        `[Decision gate resolved: "${gate.question}" → ${gate.resolution ?? ''}]\n\n` +
+        spec
+    } else {
+      const blocker = this.pendingGateFor(bot.name, worker.id)
+      if (blocker) {
+        throw new Error(
+          `Worker ${worker.id} is waiting on decision gate ${blocker.id}: "${blocker.question}". ` +
+            'Resolve the gate first (gate-resolve); the worker takes no new task until then.'
+        )
+      }
+      const decided = this.unconsumedGateFor(bot.name, worker.id)
+      if (decided?.resolution) {
+        brief =
+          `[Decision gate resolved: "${decided.question}" → ${decided.resolution}]\n\n` +
+          spec
+        decided.consumedAt = new Date().toISOString()
+        writeGate(decided)
+      }
+    }
     const record: DispatchRecord = {
       id: newDispatchId(),
       workerId: worker.id,
@@ -2245,6 +2728,10 @@ export class WorkerManager {
       workdir: worker.workdir,
       ...(worker.branch ? { branch: worker.branch } : {}),
       ...(worker.repoRoot ? { repoRoot: worker.repoRoot } : {}),
+      depth: worker.depth ?? 1,
+      ...(worker.parentWorkerId ? { parentWorkerId: worker.parentWorkerId } : {}),
+      ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
+      ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       task: spec,
       status: 'running',
       createdAt: new Date().toISOString()
@@ -2268,10 +2755,12 @@ export class WorkerManager {
       markSettled = resolve
     })
     this.liveRuns.set(this.key(bot.name, record.id), { control, settled })
-    void this.runTask(bot, def, worker, record, modelOverride, control).finally(() => {
-      this.liveRuns.delete(this.key(bot.name, record.id))
-      markSettled()
-    })
+    void this.runTask(bot, def, worker, record, modelOverride, control, brief).finally(
+      () => {
+        this.liveRuns.delete(this.key(bot.name, record.id))
+        markSettled()
+      }
+    )
     return toSummary(record)
   }
 
@@ -2282,7 +2771,9 @@ export class WorkerManager {
     worker: WorkerInstance,
     record: DispatchRecord,
     modelOverride: string | null | undefined,
-    control: RunControl
+    control: RunControl,
+    /** The brief the agent reads: the spec, with any gate resolution in front. */
+    brief: string
   ): Promise<void> {
     try {
       if (worker.taskCount === 0) {
@@ -2319,7 +2810,7 @@ export class WorkerManager {
         model: modelOverride !== undefined ? modelOverride : def.model,
         permissionMode: def.permissionMode,
         cwd: record.workdir,
-        task: record.task,
+        task: workerBriefText(bot, worker, record, brief),
         botName: bot.name,
         taskId: record.id,
         workerId: worker.id,
@@ -2394,7 +2885,9 @@ export class WorkerManager {
       if (record.sessionId) worker.sessionId = record.sessionId
       worker.taskCount += 1
       if (worker.status !== 'discarded') {
-        worker.status = worker.oneShot ? 'closed' : 'idle'
+        // One-shot workers close at settle — unless kept open
+        // (batch K): a kept-open one-shot stays addressable (idle).
+        worker.status = worker.oneShot && !worker.keepOpen ? 'closed' : 'idle'
       }
       writeInstance(worker)
       const summary = toSummary(record)
@@ -2453,6 +2946,63 @@ export class WorkerManager {
     }
     worker.status = 'closed'
     writeInstance(worker)
+    // Stopping a worker stops its helpers (batch K, F2 — Orca's
+    // rule): a helper's work only makes sense under its dispatcher.
+    for (const child of this.helpersOf(botName, workerId)) {
+      if (child.status === 'running' || child.status === 'idle') {
+        await this.stopWorker(botName, child.id)
+      }
+    }
+    return this.toWorkerSummary(worker)
+  }
+
+  /** The workers nested directly under one worker (batch K). */
+  private helpersOf(botName: string, workerId: string): WorkerInstance[] {
+    return listInstanceRecords(botName).filter(
+      (worker) => worker.parentWorkerId === workerId && worker.status !== 'discarded'
+    )
+  }
+
+  /**
+   * Release a worker (batch K, worker-release): its live task, if
+   * any, is interrupted; its provider session handle is dropped (the
+   * "terminal" closes); and it closes. Its task records and its
+   * worktree STAY — release is the tidy close that keeps the output
+   * inspectable, where discard is the teardown. A follow-up brief
+   * reopens the worker with a fresh session.
+   */
+  async releaseWorker(botName: string, workerId: string): Promise<WorkerSummary> {
+    let worker = readInstance(botName, workerId)
+    if (!worker) throw new Error(`Unknown worker: ${workerId}`)
+    if (worker.status === 'discarded') {
+      throw new Error(`Worker ${workerId} was already discarded.`)
+    }
+    const liveTask = this.liveTaskOf(botName, worker)
+    if (liveTask) {
+      await this.interruptLiveTask(botName, liveTask, 'Released.')
+      worker = readInstance(botName, workerId) ?? worker
+    }
+    worker.status = 'closed'
+    worker.sessionId = undefined
+    worker.releasedAt = new Date().toISOString()
+    writeInstance(worker)
+    return this.toWorkerSummary(worker)
+  }
+
+  /**
+   * Keep a worker open (batch K, worker-keep-open): a one-shot
+   * worker stays — or becomes again — addressable instead of closing
+   * at its settle, so follow-up briefs can build on its session.
+   */
+  keepOpenWorker(botName: string, workerId: string): WorkerSummary {
+    const worker = readInstance(botName, workerId)
+    if (!worker) throw new Error(`Unknown worker: ${workerId}`)
+    if (worker.status === 'discarded') {
+      throw new Error(`Worker ${workerId} was discarded; it cannot be kept open.`)
+    }
+    worker.keepOpen = true
+    if (worker.status === 'closed') worker.status = 'idle'
+    writeInstance(worker)
     return this.toWorkerSummary(worker)
   }
 
@@ -2505,6 +3055,11 @@ export class WorkerManager {
         writeRecord(record)
         this.emit(record)
       }
+    }
+    // Discarding a worker discards its helpers with it (batch K):
+    // their worktrees belong to the same torn-down effort.
+    for (const child of this.helpersOf(botName, workerId)) {
+      await this.discardWorker(botName, child.id, { interruptLive: true })
     }
     return this.toWorkerSummary(worker)
   }
