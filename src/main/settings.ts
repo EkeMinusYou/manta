@@ -7,22 +7,96 @@ import { isPermissionChoice, type PermissionChoice } from './permission-modes'
 /**
  * Host-level settings that are not any one bot's: a single JSON file
  * at <MANTA_HOME>/settings.json, read fresh on every access (the file
- * is tiny and the reads are launch-time, not hot-path).
+ * is tiny and the reads are launch-time, not hot-path). Every setter
+ * loads, modifies and writes the whole record, so the fields below
+ * never clobber each other.
  *
- * The one setting today is the chat permission default: the
- * permission a bot whose own choice is 'own' ("same as chats")
- * inherits. Orca keeps the same default in its global settings
- * (nativeChatPermissionMode); its factory value there is
- * 'full-access', for interactive ADE chats the owner watches turn by
- * turn. Manta's factory value is 'ask' — Manta's bots are unattended
- * residents, and the inherit chain only ever widens a bot the owner
- * explicitly set to 'own' (recorded deviation, BENCHMARK §1).
+ * The chat permission default is the permission a bot whose own
+ * choice is 'own' ("same as chats") inherits. Orca keeps the same
+ * default in its global settings (nativeChatPermissionMode); its
+ * factory value there is 'full-access', for interactive ADE chats the
+ * owner watches turn by turn. Manta's factory value is 'ask' —
+ * Manta's bots are unattended residents, and the inherit chain only
+ * ever widens a bot the owner explicitly set to 'own' (recorded
+ * deviation, BENCHMARK §1).
  */
 export interface HostSettings {
   chatPermissionChoice: PermissionChoice
+  chatAppearance: ChatAppearance
 }
 
-const DEFAULT_SETTINGS: HostSettings = { chatPermissionChoice: 'ask' }
+/**
+ * The chat's appearance, following Orca's native chat appearance
+ * settings (shared/native-chat/settings/native-chat-appearance-settings.ts):
+ * the reading font, sizes, line height, measure and contrast of the
+ * chat surface. Orca's shape also carries matchTerminalInterface,
+ * which syncs the chat to a terminal interface's theme — Manta has
+ * no terminal interface, so that field is omitted here.
+ */
+export interface ChatAppearance {
+  /** Font family for chat text, or null for the app default. */
+  fontFamily: string | null
+  /** Chat text size in px (12–28). */
+  fontSize: number
+  /** Code block text size in px (10–24). */
+  codeFontSize: number
+  /** Chat line height multiplier (1.2–2.2). */
+  lineHeight: number
+  /** The chat column's measure. */
+  width: 'comfortable' | 'wide' | 'full'
+  /** Chat contrast, percent (50–150). */
+  contrast: number
+}
+
+/** Orca's factory appearance: the app font at its reading defaults. */
+export const DEFAULT_CHAT_APPEARANCE: ChatAppearance = {
+  fontFamily: null,
+  fontSize: 13,
+  codeFontSize: 12,
+  lineHeight: 1.5,
+  width: 'comfortable',
+  contrast: 100
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, value))
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** An appearance read back field by field, clamped to Orca's ranges. */
+export function normalizeChatAppearance(raw: unknown): ChatAppearance {
+  const record = isRecordValue(raw) ? raw : {}
+  const fontFamily = record['fontFamily']
+  const width = record['width']
+  return {
+    fontFamily:
+      typeof fontFamily === 'string' && fontFamily.trim() ? fontFamily : null,
+    fontSize: clampNumber(record['fontSize'], 12, 28, DEFAULT_CHAT_APPEARANCE.fontSize),
+    codeFontSize: clampNumber(
+      record['codeFontSize'],
+      10,
+      24,
+      DEFAULT_CHAT_APPEARANCE.codeFontSize
+    ),
+    lineHeight: clampNumber(
+      record['lineHeight'],
+      1.2,
+      2.2,
+      DEFAULT_CHAT_APPEARANCE.lineHeight
+    ),
+    width: width === 'wide' || width === 'full' ? width : 'comfortable',
+    contrast: clampNumber(record['contrast'], 50, 150, DEFAULT_CHAT_APPEARANCE.contrast)
+  }
+}
+
+const DEFAULT_SETTINGS: HostSettings = {
+  chatPermissionChoice: 'ask',
+  chatAppearance: { ...DEFAULT_CHAT_APPEARANCE }
+}
 
 function settingsPath(): string {
   return join(mantaHome(), 'settings.json')
@@ -37,7 +111,8 @@ export function loadHostSettings(): HostSettings {
     return {
       chatPermissionChoice: isPermissionChoice(parsed.chatPermissionChoice)
         ? parsed.chatPermissionChoice
-        : DEFAULT_SETTINGS.chatPermissionChoice
+        : DEFAULT_SETTINGS.chatPermissionChoice,
+      chatAppearance: normalizeChatAppearance(parsed.chatAppearance)
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -52,10 +127,24 @@ export function getChatPermissionChoice(): PermissionChoice {
 /** Set the host chat permission default; returns the stored settings. */
 export function setChatPermissionChoice(choice: PermissionChoice): HostSettings {
   const settings: HostSettings = {
+    ...loadHostSettings(),
     chatPermissionChoice: isPermissionChoice(choice)
       ? choice
       : DEFAULT_SETTINGS.chatPermissionChoice
   }
   writeJsonFileAtomic(settingsPath(), settings)
   return settings
+}
+
+/** The chat's appearance (normalized; defaults when unset). */
+export function getChatAppearance(): ChatAppearance {
+  return loadHostSettings().chatAppearance
+}
+
+/** Merge a patch into the chat appearance, normalize and persist it. */
+export function setChatAppearance(patch: Partial<ChatAppearance>): ChatAppearance {
+  const current = loadHostSettings()
+  const chatAppearance = normalizeChatAppearance({ ...current.chatAppearance, ...patch })
+  writeJsonFileAtomic(settingsPath(), { ...current, chatAppearance })
+  return chatAppearance
 }

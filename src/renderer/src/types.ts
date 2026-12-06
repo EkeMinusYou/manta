@@ -11,6 +11,7 @@
 export type {
   AccountIdentity,
   AccountSummary,
+  AgentAvailability,
   AgentKind,
   ApprovalDecision,
   BotMemoryAuthor,
@@ -20,6 +21,7 @@ export type {
   BotMemorySurface,
   BotNotifications,
   BotSummary,
+  ChatAppearance,
   ComposerCatalog,
   CreateAccountInput,
   CreateBotInput,

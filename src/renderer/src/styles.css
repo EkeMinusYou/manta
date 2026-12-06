@@ -737,6 +737,22 @@
     0 0 0 1px rgb(255 255 255 / 0.06), 0 1px 2px rgb(0 0 0 / 0.075), 0 4px 14px rgb(0 0 0 / 0.075);
 }
 
+/*
+ * Chat appearance (batch G, F7; Manta's own block, not part of the
+ * verbatim Orca tokens above): the owner's settings land as inline
+ * variables on the chat column (.chat-appearance), and the text-size
+ * theme variables are re-pointed inside that scope so Tailwind's
+ * text utilities rescale with them — Orca's native-chat appearance
+ * mechanism, reduced to the settings Manta exposes.
+ */
+.chat-appearance {
+  font-family: var(--chat-font-family, var(--font-sans));
+  --text-sm: var(--chat-font-size, 0.8125rem);
+  --text-sm--line-height: var(--chat-line-height, 1.5);
+  --text-chat-code: var(--chat-code-font-size, 0.75rem);
+  --text-chat-code--line-height: var(--chat-line-height, 1.5);
+}
+
 /* Re-evaluate chat colors where the appearance producer supplies their source colors. */
 :root,
 .dark,

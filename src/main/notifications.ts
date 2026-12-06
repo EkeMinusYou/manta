@@ -44,11 +44,14 @@ export function notificationToggleForNews(news: BotNews): keyof BotNotifications
 /**
  * Whether this news may raise a notification for this bot: the bot
  * exists, is not paused (a paused bot's news waits silently — Orca's
- * gate), the news is not a quiet completion, and the owner opted
- * into its toggle for this bot.
+ * gate), is not muted (the owner's per-bot mute silences delivery
+ * regardless of the toggles; the badge/attention state does not pass
+ * through here and is unaffected), the news is not a quiet
+ * completion, and the owner opted into its toggle for this bot.
  */
 export function shouldNotifyBot(bot: BotDefinition | null, news: BotNews): boolean {
   if (!bot || bot.paused) return false
+  if (bot.notificationsMuted) return false
   if (news.kind === 'completed' && news.quiet) return false
   return bot.notifications[notificationToggleForNews(news)] === true
 }

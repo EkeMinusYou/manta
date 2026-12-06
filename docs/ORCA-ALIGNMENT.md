@@ -511,6 +511,27 @@ largest open item, and it is the owner's smoke path, not code:
   (4) drafts persist in renderer localStorage rather than Orca's
   IndexedDB + journal files (recorded deviation in the BENCHMARK
   batch F memo: the scoping rule is Orca's, the store is not).
+- **Batch G remainders (2026-12-07)** — the presence/polish batch
+  landed (first-run setup screen with install strip and gated
+  kickoff, mascot/upload avatars + picture picker, sidebar row
+  context menu / search / hover card / drag reorder / full badge
+  set / purpose-first activity fallback, chat appearance settings,
+  Japanese copy + toasts + skeletons + window/last-bot persistence;
+  BENCHMARK §3 batch G memo). What stays open: (1) real-machine
+  round trips — a real CLI installed through the strip, a real
+  sign-in completing into the automatic kickoff, window-state
+  restore across a real relaunch, a real uploaded picture end to
+  end; (2) AI face generation (Orca's AvatarGenerateFace) is
+  unported — it rides on Orca's image generation service, which
+  Manta has no equivalent of; (3) sidebar collapse-all is not
+  applicable — Manta's sidebar is one flat bot list with no
+  workspace sections for it to collapse (recorded non-adoption);
+  (4) bots created before batch G keep the initial tile until the
+  owner picks a picture — the deterministic mascot is assigned at
+  creation only, matching Orca's initial fallback for pictureless
+  bots; (5) the create dialog's "default agent" is the last-used
+  agent (localStorage), not a settings-level default — Manta has
+  no default-agent setting (recorded adaptation).
 - **Tray (menu-bar) surface** — batch E ported Orca's notification
   model and dock unread badge only. Orca's system tray / macOS
   menu-bar host is ADE-scale (window/tray lifecycle, not bot

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -128,6 +128,22 @@ export interface BotDefinition {
   /** Current display/addressing name. Mutable; identity is `id`. */
   name: string
   /**
+   * The bot's face, in Orca's bot-avatar vocabulary
+   * (shared/bots/bot-avatar.ts): `mascot:<id>` for one of the built-in
+   * mascots, `upload:<version>` for an owner-uploaded avatar.png in
+   * the bot folder, or null for the plain initial tile.
+   */
+  avatar: string | null
+  /**
+   * The one-line statement of what this bot is for, kept on the record
+   * (Orca stores purpose on the bot record). It also seeds SOUL.md at
+   * creation (see purposeSoulSeed); the record copy is what settings
+   * surfaces read back.
+   */
+  purpose: string | null
+  /** The owner's sidebar order for this bot (listBots sorts by it). */
+  sortOrder: number
+  /**
    * Folder under bots/ that holds this bot's home. It is allocated
    * from the creation name (with -2, -3, ... when taken, following
    * Orca's makeBotsHome) and never moves afterwards.
@@ -148,6 +164,13 @@ export interface BotDefinition {
    * (opt-in per bot; all off unless the owner enables them).
    */
   notifications: BotNotifications
+  /**
+   * The owner's mute for this bot: while true, no desktop notification
+   * is raised for it regardless of the toggles above (Orca's bot
+   * mute). Mute silences delivery only — the dock badge and the
+   * attention state behind it are unaffected.
+   */
+  notificationsMuted: boolean
   /** Name of the account (under this bot's provider) the bot may use. */
   account: string
   /**
@@ -198,10 +221,18 @@ export interface CreateBotInput {
    * name, then the How I work / Never section skeleton).
    */
   purpose?: string
+  /**
+   * The bot's face at creation, in the avatar vocabulary above. Omit
+   * it and creation assigns a mascot deterministically from the new
+   * bot's id (Orca gives every bot a face).
+   */
+  avatar?: string
 }
 
 /** A bot definition plus its current login state, as shown in the UI. */
 export interface BotSummary extends BotDefinition {
+  /** The bot's absolute home folder path (Orca's row menu copies home.folderPath). */
+  homePath: string
   loginStatus: LoginStatus
   /** Who the bot's account is signed in as, when its files say (display only). */
   identity: AccountIdentity | null
@@ -484,6 +515,12 @@ function readBotFolder(folder: string): BotDefinition | null {
     if (!isPermissionChoice(parsed.permissionMode)) {
       parsed.permissionMode = migrateLegacyPermissionMode(parsed.permissionMode) ?? 'own'
     }
+    if (!isBotAvatarValue(parsed.avatar)) parsed.avatar = null
+    if (typeof parsed.purpose !== 'string' || !parsed.purpose) parsed.purpose = null
+    if (typeof parsed.sortOrder !== 'number' || !Number.isFinite(parsed.sortOrder)) {
+      parsed.sortOrder = 0
+    }
+    if (parsed.notificationsMuted !== true) parsed.notificationsMuted = false
     parsed.notifications = normalizeNotifications(parsed.notifications)
     if (!Array.isArray(parsed.projects)) parsed.projects = []
     if (!Array.isArray(parsed.workers)) parsed.workers = []
@@ -530,7 +567,68 @@ export function listBots(): BotDefinition[] {
     .filter((entry) => entry.isDirectory())
     .map((entry) => readBotFolder(entry.name))
     .filter((bot): bot is BotDefinition => bot !== null)
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        a.name.localeCompare(b.name)
+    )
+}
+
+/**
+ * Orca's pickable bot mascots (shared/bots/bot-avatar.ts's
+ * BOT_MASCOT_IDS): the faces the avatar picker offers. S2 is retired
+ * from the pickable set but stays a valid stored value — a bot that
+ * already wears it keeps it.
+ */
+export const BOT_MASCOT_IDS = [
+  'A1',
+  'B1',
+  'D1',
+  'E1',
+  'F1',
+  'G1',
+  'H1',
+  'H2',
+  'I1',
+  'J1',
+  'K2',
+  'L2',
+  'M1',
+  'N1',
+  'O1',
+  'P3',
+  'Q1',
+  'R3',
+  'T1'
+]
+
+/**
+ * Whether a value is a usable bot avatar: null (the initial tile),
+ * `mascot:<id>` for a pickable mascot or the retired S2, or
+ * `upload:<version>` with a non-empty version.
+ */
+export function isBotAvatarValue(value: unknown): value is string | null {
+  if (value === null) return true
+  if (typeof value !== 'string') return false
+  if (value.startsWith('mascot:')) {
+    const id = value.slice('mascot:'.length)
+    return BOT_MASCOT_IDS.includes(id) || id === 'S2'
+  }
+  if (value.startsWith('upload:')) return value.length > 'upload:'.length
+  return false
+}
+
+/**
+ * The mascot a new bot wears when creation names none: picked
+ * deterministically from the bot's id, so the same id always yields
+ * the same face (fixtures stay stable) while bots spread across the
+ * set.
+ */
+function defaultAvatarFor(id: string): string {
+  const digest = createHash('sha256').update(id).digest()
+  const index = digest.readUInt32BE(0) % BOT_MASCOT_IDS.length
+  return `mascot:${BOT_MASCOT_IDS[index] ?? BOT_MASCOT_IDS[0]}`
 }
 
 /** Orca's BOT_PURPOSE_MAX_LENGTH: a purpose is one statement, not an essay. */
@@ -627,13 +725,26 @@ export function createBot(input: CreateBotInput): BotDefinition {
 
   const purpose = normalizePurpose(input.purpose)
 
+  const id = randomUUID()
+  const existing = listBots()
+  const sortOrder =
+    existing.length > 0 ? Math.max(...existing.map((bot) => bot.sortOrder)) + 1 : 0
+  const avatar =
+    typeof input.avatar === 'string' && isBotAvatarValue(input.avatar)
+      ? input.avatar
+      : defaultAvatarFor(id)
+
   const bot: BotDefinition = {
-    id: randomUUID(),
+    id,
     name: input.name,
+    avatar,
+    purpose,
+    sortOrder,
     folder,
     agent: input.agent,
     permissionMode: isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
+    notificationsMuted: false,
     account: accountName,
     model: null,
     paused: false,
@@ -987,6 +1098,128 @@ export function updateBotNotifications(
   }
   writeBot(bot)
   return bot
+}
+
+/**
+ * Mute or unmute a bot's desktop notifications. Muting silences
+ * delivery regardless of the per-news toggles; the badge/attention
+ * state is not touched (notifications.ts).
+ */
+export function updateBotNotificationsMuted(name: string, muted: boolean): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.notificationsMuted = muted === true
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Set the bot's avatar (a mascot, an upload reference, or null for the
+ * initial tile). An invalid value throws — the picker only ever sends
+ * valid ones, so anything else is a bug worth surfacing. Switching
+ * away from an upload leaves avatar.png on disk (Orca keeps it too);
+ * only the record changes.
+ */
+export function updateBotAvatar(name: string, avatar: string | null): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  if (!isBotAvatarValue(avatar)) {
+    throw new Error(`Invalid bot avatar: ${String(avatar)}`)
+  }
+  bot.avatar = avatar
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Apply the owner's sidebar order: the named bots take sortOrder =
+ * their index in the list; bots not named keep their stored order.
+ * Unknown names are ignored. Returns the re-sorted definitions.
+ */
+export function setBotOrder(orderedNames: string[]): BotDefinition[] {
+  orderedNames.forEach((name, index) => {
+    const bot = readBot(name)
+    if (!bot) return
+    if (bot.sortOrder !== index) {
+      bot.sortOrder = index
+      writeBot(bot)
+    }
+  })
+  return listBots()
+}
+
+/** Orca's isBotAvatarImage limits for an uploaded bot avatar. */
+const AVATAR_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+const AVATAR_UPLOAD_MIN_PX = 512
+const AVATAR_UPLOAD_MAX_PX = 2000
+
+/**
+ * Read a PNG's pixel dimensions from its IHDR chunk (the 8-byte
+ * signature, then the first chunk's length and 'IHDR' tag, then
+ * big-endian width and height). Returns null for anything that is
+ * not a PNG with an IHDR up front.
+ */
+function pngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  for (let i = 0; i < signature.length; i++) {
+    if (bytes[i] !== signature[i]) return null
+  }
+  // 'IHDR' at bytes 12–15.
+  if (bytes[12] !== 0x49 || bytes[13] !== 0x48 || bytes[14] !== 0x44 || bytes[15] !== 0x52) {
+    return null
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
+/**
+ * Store an owner-uploaded avatar image for a bot, under Orca's
+ * isBotAvatarImage rules: PNG only, square, 512–2000 px, at most
+ * 2 MB. The image lands at <botDir>/avatar.png and the record's
+ * avatar becomes `upload:<version>`, the version being a short hash
+ * of the bytes (so a changed image is a changed reference).
+ */
+export function saveBotAvatarUpload(name: string, bytes: Uint8Array): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  if (bytes.length > AVATAR_UPLOAD_MAX_BYTES) {
+    throw new Error('Avatar image is too large (max 2 MB)')
+  }
+  const dimensions = pngDimensions(bytes)
+  if (!dimensions) {
+    throw new Error('Avatar image must be a PNG')
+  }
+  if (dimensions.width !== dimensions.height) {
+    throw new Error('Avatar image must be square')
+  }
+  if (
+    dimensions.width < AVATAR_UPLOAD_MIN_PX ||
+    dimensions.width > AVATAR_UPLOAD_MAX_PX
+  ) {
+    throw new Error(
+      `Avatar image must be between ${AVATAR_UPLOAD_MIN_PX} and ${AVATAR_UPLOAD_MAX_PX} px`
+    )
+  }
+  const version = createHash('sha256').update(bytes).digest('hex').slice(0, 12)
+  writeFileSync(join(botFolderPath(bot.folder), 'avatar.png'), bytes)
+  bot.avatar = `upload:${version}`
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * The uploaded avatar as a data URL, for the renderer to draw. Only
+ * an `upload:*` avatar has one; mascots and the initial tile return
+ * null (the renderer draws those itself).
+ */
+export function readBotAvatarDataUrl(name: string): string | null {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  if (typeof bot.avatar !== 'string' || !bot.avatar.startsWith('upload:')) return null
+  const file = join(botFolderPath(bot.folder), 'avatar.png')
+  if (!existsSync(file)) return null
+  return `data:image/png;base64,${readFileSync(file).toString('base64')}`
 }
 
 /**

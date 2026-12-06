@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
+import type { AgentAvailability } from '../main/agents'
 import type { AccountIdentity, LoginStatus } from '../main/auth'
 import type {
   BotMemoryAuthor,
@@ -20,6 +21,7 @@ import type {
   WorkerPlacement
 } from '../main/bots'
 import type { PermissionChoice } from '../main/permission-modes'
+import type { ChatAppearance } from '../main/settings'
 import type { FailureInfo, FailureKind } from '../main/failures'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
@@ -56,6 +58,7 @@ import type {
 export type {
   AccountIdentity,
   AccountSummary,
+  AgentAvailability,
   AgentKind,
   ApprovalDecision,
   BotMemoryAuthor,
@@ -64,6 +67,7 @@ export type {
   BotMemoryLine,
   BotNotifications,
   BotSummary,
+  ChatAppearance,
   CreateAccountInput,
   CreateBotInput,
   DispatchStatus,
@@ -169,10 +173,22 @@ export interface MantaApi {
   clearSessionPermissionMode: (botName: string) => Promise<void>
   getChatPermission: () => Promise<PermissionChoice>
   setChatPermission: (choice: PermissionChoice) => Promise<void>
+  getAgentAvailability: (kind: AgentKind) => Promise<AgentAvailability>
+  installAgent: (kind: AgentKind) => Promise<AgentAvailability>
+  setBotAvatar: (botName: string, avatar: string | null) => Promise<BotSummary>
+  pickAvatarSource: (
+    botName: string
+  ) => Promise<{ dataUrl: string; fileName: string } | null>
+  saveBotAvatarUpload: (botName: string, bytes: Uint8Array) => Promise<BotSummary>
+  getBotAvatarData: (botName: string) => Promise<string | null>
+  setBotOrder: (names: string[]) => Promise<BotSummary[]>
+  getChatAppearance: () => Promise<ChatAppearance>
+  setChatAppearance: (patch: Partial<ChatAppearance>) => Promise<ChatAppearance>
   setBotNotifications: (
     botName: string,
     patch: Partial<BotNotifications>
   ) => Promise<BotSummary>
+  setBotNotificationsMuted: (botName: string, muted: boolean) => Promise<BotSummary>
   kickoffBot: (botName: string) => Promise<void>
   getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
@@ -295,8 +311,31 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:getChatPermission') as Promise<PermissionChoice>,
   setChatPermission: (choice) =>
     ipcRenderer.invoke('app:setChatPermission', choice) as Promise<void>,
+  getAgentAvailability: (kind) =>
+    ipcRenderer.invoke('agents:availability', kind) as Promise<AgentAvailability>,
+  installAgent: (kind) =>
+    ipcRenderer.invoke('agents:install', kind) as Promise<AgentAvailability>,
+  setBotAvatar: (botName, avatar) =>
+    ipcRenderer.invoke('bots:setAvatar', botName, avatar) as Promise<BotSummary>,
+  pickAvatarSource: (botName) =>
+    ipcRenderer.invoke('bots:pickAvatarSource', botName) as Promise<{
+      dataUrl: string
+      fileName: string
+    } | null>,
+  saveBotAvatarUpload: (botName, bytes) =>
+    ipcRenderer.invoke('bots:saveAvatarUpload', botName, bytes) as Promise<BotSummary>,
+  getBotAvatarData: (botName) =>
+    ipcRenderer.invoke('bots:avatarData', botName) as Promise<string | null>,
+  setBotOrder: (names) =>
+    ipcRenderer.invoke('bots:setOrder', names) as Promise<BotSummary[]>,
+  getChatAppearance: () =>
+    ipcRenderer.invoke('app:getAppearance') as Promise<ChatAppearance>,
+  setChatAppearance: (patch) =>
+    ipcRenderer.invoke('app:setAppearance', patch) as Promise<ChatAppearance>,
   setBotNotifications: (botName, patch) =>
     ipcRenderer.invoke('bots:setNotifications', botName, patch) as Promise<BotSummary>,
+  setBotNotificationsMuted: (botName, muted) =>
+    ipcRenderer.invoke('bots:setNotificationsMuted', botName, muted) as Promise<BotSummary>,
   kickoffBot: (botName) => ipcRenderer.invoke('bots:kickoff', botName) as Promise<void>,
   getHistory: (botName) =>
     ipcRenderer.invoke('bots:history', botName) as Promise<JournalMessage[]>,

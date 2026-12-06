@@ -1,27 +1,38 @@
-import { app, BrowserWindow, Notification, dialog, ipcMain, shell } from 'electron'
-import { join } from 'node:path'
+import { app, BrowserWindow, Notification, dialog, ipcMain, screen, shell } from 'electron'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
 import {
   createAccount,
   deleteAccount,
   listAccounts,
+  writeJsonFileAtomic,
   type AccountSummary,
   type CreateAccountInput
 } from './accounts'
+import { agentAvailability, installAgent } from './agents'
 import { getAccountIdentity, getLoginStatus } from './auth'
 import {
+  botDir,
   createBot,
   deleteBot,
   ensureCliLauncher,
   listBots,
+  mantaHome,
+  readBotAvatarDataUrl,
   renameBot,
+  saveBotAvatarUpload,
+  setBotOrder,
   setCliRuntime,
   updateBotAccount,
+  updateBotAvatar,
   updateBotModel,
   updateBotNotifications,
+  updateBotNotificationsMuted,
   updateBotPaused,
   updateBotPermissionMode,
   updateBotProjects,
   updateBotWorkers,
+  type AgentKind,
   type BotNotifications,
   type BotSummary,
   type CreateBotInput,
@@ -29,7 +40,13 @@ import {
 } from './bots'
 import { BotNotificationService } from './notifications'
 import type { PermissionChoice } from './permission-modes'
-import { getChatPermissionChoice, setChatPermissionChoice } from './settings'
+import {
+  getChatAppearance,
+  getChatPermissionChoice,
+  setChatAppearance,
+  setChatPermissionChoice,
+  type ChatAppearance
+} from './settings'
 import {
   forgetBotMemoryFact,
   listBotMemoryFacts,
@@ -281,15 +298,71 @@ function botTarget(botName: string): LoginTarget {
 async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> {
   return {
     ...bot,
+    homePath: botDir(bot.name),
     loginStatus: await getLoginStatus(bot.agent, bot.account),
     identity: getAccountIdentity(bot.agent, bot.account)
   }
 }
 
+interface WindowState {
+  x?: number
+  y?: number
+  width: number
+  height: number
+  isMaximized?: boolean
+}
+
+function windowStatePath(): string {
+  return join(mantaHome(), 'window-state.json')
+}
+
+/**
+ * The saved window bounds, when they are still usable: a sane size,
+ * and — when a position was saved — the bounds' center inside some
+ * display's work area (a display unplugged since the save must not
+ * strand the window off-screen). Anything else reads as no state,
+ * and the window opens at the default size.
+ */
+function loadWindowState(): WindowState | null {
+  try {
+    const file = windowStatePath()
+    if (!existsSync(file)) return null
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<WindowState>
+    if (typeof parsed.width !== 'number' || typeof parsed.height !== 'number') return null
+    if (parsed.width < 480 || parsed.height < 360) return null
+    const state: WindowState = {
+      width: Math.floor(parsed.width),
+      height: Math.floor(parsed.height),
+      isMaximized: parsed.isMaximized === true
+    }
+    if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+      const centerX = parsed.x + parsed.width / 2
+      const centerY = parsed.y + parsed.height / 2
+      const onDisplay = screen.getAllDisplays().some((display) => {
+        const area = display.workArea
+        return (
+          centerX >= area.x &&
+          centerX < area.x + area.width &&
+          centerY >= area.y &&
+          centerY < area.y + area.height
+        )
+      })
+      if (!onDisplay) return null
+      state.x = Math.floor(parsed.x)
+      state.y = Math.floor(parsed.y)
+    }
+    return state
+  } catch {
+    return null
+  }
+}
+
 function createWindow(): void {
+  const saved = loadWindowState()
   const mainWindow = new BrowserWindow({
-    width: 1100,
-    height: 760,
+    ...(saved
+      ? { x: saved.x, y: saved.y, width: saved.width, height: saved.height }
+      : { width: 1100, height: 760 }),
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -297,6 +370,28 @@ function createWindow(): void {
       sandbox: false
     }
   })
+  if (saved?.isMaximized) mainWindow.maximize()
+
+  // Persist the window's bounds for the next launch: on close, and
+  // debounced while the owner drags or resizes.
+  const saveWindowState = (): void => {
+    try {
+      writeJsonFileAtomic(windowStatePath(), {
+        ...mainWindow.getBounds(),
+        isMaximized: mainWindow.isMaximized()
+      })
+    } catch {
+      // A failed save only costs the next launch its restored bounds.
+    }
+  }
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleSave = (): void => {
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(saveWindowState, 500)
+  }
+  mainWindow.on('resize', scheduleSave)
+  mainWindow.on('move', scheduleSave)
+  mainWindow.on('close', saveWindowState)
 
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
@@ -402,6 +497,19 @@ void app.whenReady().then(() => {
     setChatPermissionChoice(choice)
     sessions.refreshPermissionChoices(listBots())
   })
+  // The chat's appearance (settings.ts, Orca's native chat appearance
+  // ranges): read and patched from the settings surface; the renderer
+  // applies the returned value to the chat.
+  ipcMain.handle('app:getAppearance', (): ChatAppearance => getChatAppearance())
+  ipcMain.handle(
+    'app:setAppearance',
+    (_event, patch: Partial<ChatAppearance>): ChatAppearance => setChatAppearance(patch)
+  )
+  // Agent availability and install (agents.ts): the creation flow
+  // checks whether a picked agent's CLI exists here, and offers its
+  // install one-liner when it does not.
+  ipcMain.handle('agents:availability', (_event, kind: AgentKind) => agentAvailability(kind))
+  ipcMain.handle('agents:install', (_event, kind: AgentKind) => installAgent(kind))
   // The bot's notification toggles (batch E item 1): per-bot opt-in,
   // off by default; the record is the whole surface.
   ipcMain.handle(
@@ -412,6 +520,65 @@ void app.whenReady().then(() => {
       patch: Partial<BotNotifications>
     ): Promise<BotSummary> => botSummary(updateBotNotifications(botName, patch))
   )
+  // The bot's notification mute: silences desktop delivery regardless
+  // of the toggles above; the dock badge is unaffected.
+  ipcMain.handle(
+    'bots:setNotificationsMuted',
+    (_event, botName: string, muted: boolean): Promise<BotSummary> =>
+      botSummary(updateBotNotificationsMuted(botName, muted))
+  )
+  // The bot's avatar (batch G): a mascot / upload reference / initial
+  // tile on the record, the sidebar order, and the upload path — the
+  // owner picks a source image (any common format, for cropping in
+  // the renderer), and the cropped PNG comes back through
+  // saveAvatarUpload, which enforces Orca's isBotAvatarImage rules.
+  ipcMain.handle(
+    'bots:setAvatar',
+    (_event, botName: string, avatar: string | null): Promise<BotSummary> =>
+      botSummary(updateBotAvatar(botName, avatar))
+  )
+  ipcMain.handle(
+    'bots:setOrder',
+    (_event, names: string[]): Promise<BotSummary[]> =>
+      Promise.all(setBotOrder(names).map(botSummary))
+  )
+  ipcMain.handle('bots:avatarData', (_event, botName: string): string | null => {
+    findBot(botName)
+    return readBotAvatarDataUrl(botName)
+  })
+  ipcMain.handle(
+    'bots:saveAvatarUpload',
+    (_event, botName: string, bytes: Uint8Array): Promise<BotSummary> =>
+      botSummary(saveBotAvatarUpload(botName, bytes))
+  )
+  ipcMain.handle('bots:pickAvatarSource', async (_event, botName: string) => {
+    findBot(botName)
+    const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options = {
+      properties: ['openFile'] as const,
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }]
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] })
+    if (result.canceled || !result.filePaths[0]) return null
+    const path = result.filePaths[0]
+    if (statSync(path).size > 10 * 1024 * 1024) {
+      throw new Error('Avatar source image is too large (max 10 MB)')
+    }
+    const mimeByExtension: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif'
+    }
+    const mime = mimeByExtension[extname(path).toLowerCase()] ?? 'application/octet-stream'
+    return {
+      dataUrl: `data:${mime};base64,${readFileSync(path).toString('base64')}`,
+      fileName: basename(path)
+    }
+  })
   // Opening a first-run bot's chat sends its creation kickoff (at most
   // twice ever; the manager guards every repeat).
   ipcMain.handle('bots:kickoff', (_event, botName: string) => {

@@ -8,6 +8,8 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
+  BellOff,
   Bot,
   Brain,
   CalendarClock,
@@ -23,6 +25,7 @@ import {
   ExternalLink,
   FilePenLine,
   FileText,
+  Gauge,
   Globe,
   GripVertical,
   Hand,
@@ -31,6 +34,7 @@ import {
   ListTodo,
   Loader2,
   MessageCircleQuestionMark,
+  Moon,
   MoreHorizontal,
   PanelRight,
   Paperclip,
@@ -39,6 +43,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -52,7 +57,18 @@ import {
   Wrench,
   X
 } from 'lucide-react'
+import { toast, Toaster } from 'sonner'
 import { CodeBlock } from '@renderer/components/CodeBlock'
+import { BotAvatar, parseBotAvatar } from '@renderer/components/bot-avatar'
+import { BotFirstScreen } from '@renderer/components/BotFirstScreen'
+import { BotPicturePicker } from '@renderer/components/BotPicturePicker'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger
+} from '@renderer/components/ui/context-menu'
 import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
 import { Button } from '@renderer/components/ui/button'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
@@ -89,6 +105,7 @@ import {
 import { cn } from '@renderer/lib/class-names'
 import type {
   AccountSummary,
+  AgentAvailability,
   AgentKind,
   ApprovalDecision,
   BotMemoryFactView,
@@ -96,6 +113,7 @@ import type {
   BotMemorySurface,
   BotNotifications,
   BotSummary,
+  ChatAppearance,
   ComposerCatalog,
   DispatchSummary,
   FailureInfo,
@@ -1310,6 +1328,19 @@ function SystemRow(props: {
   )
 }
 
+/**
+ * Orca's nativeChatContrastMix (F7): the owner's contrast setting as
+ * the percentage of foreground mixed into chat text colors — 88% at
+ * the default 100, easing toward the theme's low end at 50 and full
+ * foreground at 150.
+ */
+function chatContrastMix(contrast: number, dark: boolean): number {
+  const value = Math.min(150, Math.max(50, contrast))
+  const lowest = dark ? 56 : 64
+  if (value < 100) return 88 - ((100 - value) * (88 - lowest)) / 50
+  return 88 + ((value - 100) * 12) / 50
+}
+
 /** A bot's last-activity age, Orca's compact relative form. */
 function relativeAge(at: number): string {
   const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000))
@@ -1321,7 +1352,14 @@ function relativeAge(at: number): string {
   return `${Math.floor(hours / 24)}日`
 }
 
-type BotAttention = 'approval' | 'question' | 'auth' | null
+type BotAttention =
+  | 'approval'
+  | 'question'
+  | 'failed'
+  | 'limit'
+  | 'auth'
+  | 'sleeping'
+  | null
 
 /**
  * One bot in the sidebar, on Orca's worktree-card surface (map
@@ -1338,13 +1376,40 @@ function BotRow(props: {
   attention: BotAttention
   activity: string
   age: string
+  /** The bot's uploaded picture as a data URL, when it has one. */
+  avatarSrc?: string | null
   onSelect: () => void
+  onHover?: (bot: BotSummary, rect: DOMRect) => void
+  onHoverEnd?: () => void
+  /** Sidebar drag reorder (batch G, F6): the row is the drag source. */
+  dragProps?: React.HTMLAttributes<HTMLElement>
 }): React.JSX.Element {
   const { bot } = props
+  /**
+   * When the row is wrapped in a Radix menu trigger (asChild), the
+   * trigger's handlers arrive as extra props on this component; a
+   * function component drops what it does not forward, so the ones
+   * the context menu needs are picked up and spread onto the button
+   * explicitly (Orca's rows forward their trigger props the same
+   * way — without this the row menu can never open).
+   */
+  const injected = props as React.HTMLAttributes<HTMLElement> &
+    Record<string, unknown>
+  const triggerProps: React.HTMLAttributes<HTMLElement> = {
+    onContextMenu: injected.onContextMenu,
+    onPointerDown: injected.onPointerDown,
+    onPointerMove: injected.onPointerMove,
+    onPointerUp: injected.onPointerUp,
+    onPointerCancel: injected.onPointerCancel
+  }
   return (
     <button
       type="button"
       onClick={props.onSelect}
+      onMouseEnter={(e) => props.onHover?.(bot, e.currentTarget.getBoundingClientRect())}
+      onMouseLeave={() => props.onHoverEnd?.()}
+      {...triggerProps}
+      {...props.dragProps}
       data-worktree-card-surface=""
       {...(props.selected ? { 'data-worktree-card-active': 'primary' as const } : {})}
       className={cn(
@@ -1355,9 +1420,7 @@ function BotRow(props: {
     >
       <span className="flex min-w-0 flex-1 items-center gap-2 pt-1.25 pb-1.25 pl-1.25">
         <span className="relative shrink-0">
-          <span className="flex size-8 items-center justify-center rounded-md bg-muted text-[13px] font-medium text-foreground/70">
-            {bot.name.slice(0, 1).toUpperCase()}
-          </span>
+          <BotAvatar name={bot.name} avatar={bot.avatar} uploadSrc={props.avatarSrc} />
           {props.attention && (
             <span className="absolute -right-[3px] -bottom-[3px] flex size-3.5 items-center justify-center rounded-full bg-worktree-sidebar">
               {props.attention === 'approval' && (
@@ -1368,6 +1431,19 @@ function BotRow(props: {
               )}
               {props.attention === 'auth' && (
                 <CircleAlert className="size-3 text-destructive" />
+              )}
+              {props.attention === 'failed' && (
+                <span className="flex size-3 items-center justify-center rounded-full bg-destructive text-destructive-foreground">
+                  <X className="size-2" strokeWidth={3.5} />
+                </span>
+              )}
+              {props.attention === 'limit' && (
+                <span className="flex size-3 items-center justify-center rounded-full bg-status-warning text-black">
+                  <Gauge className="size-2" strokeWidth={3} />
+                </span>
+              )}
+              {props.attention === 'sleeping' && (
+                <Moon className="size-3 text-muted-foreground" />
               )}
             </span>
           )}
@@ -1663,6 +1739,7 @@ function BotPanel(props: {
   attention: BotAttention
   busy: boolean
   failed: boolean
+  avatarSrc?: string | null
   needEntries: NeedEntry[]
   onOpenNeed: (botName: string) => void
   dispatches: DispatchSummary[]
@@ -1728,9 +1805,12 @@ function BotPanel(props: {
           <>
             <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
               <span className="relative shrink-0">
-                <span className="flex size-9 items-center justify-center rounded-[9px] bg-muted text-base font-medium text-foreground/70">
-                  {bot.name.slice(0, 1).toUpperCase()}
-                </span>
+                <BotAvatar
+                  name={bot.name}
+                  avatar={bot.avatar}
+                  uploadSrc={props.avatarSrc}
+                  className="size-9 rounded-[9px] text-base"
+                />
                 {props.attention === 'approval' || props.attention === 'question' ? (
                   <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full bg-agent-question ring-2 ring-sidebar" />
                 ) : props.failed || props.attention === 'auth' ? (
@@ -2197,7 +2277,20 @@ export default function App(): React.JSX.Element {
   const [selected, setSelected] = useState<string | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [name, setName] = useState('')
-  const [agent, setAgent] = useState<AgentKind>('claude-code')
+  /**
+   * The create dialog starts on the owner's default agent (docs-full
+   * G5 sharpening): the agent of the last bot they created, kept in
+   * localStorage — Orca starts on the owner's configured default;
+   * Manta has no such setting, so the last choice is the default.
+   */
+  const [agent, setAgent] = useState<AgentKind>(() => {
+    try {
+      const stored = window.localStorage.getItem('manta.bots.lastAgent')
+      return stored === 'codex' || stored === 'antigravity' ? stored : 'claude-code'
+    } catch {
+      return 'claude-code'
+    }
+  })
   const [permissionMode, setPermissionMode] = useState<PermissionChoice>('own')
   const [purpose, setPurpose] = useState('')
   /** The top-level surface: the chat, or the settings shell (map §6). */
@@ -2370,6 +2463,39 @@ export default function App(): React.JSX.Element {
       return []
     }
   })
+  /** Whether the first bot-list load has landed (skeleton rows until then). */
+  const [botsLoaded, setBotsLoaded] = useState(false)
+  /**
+   * Uploaded bot pictures as data URLs, by bot name (batch G, G6):
+   * uploads live in the bot's home in the main process; the renderer
+   * fetches each one's bytes once per avatar version.
+   */
+  const [avatarData, setAvatarData] = useState<Record<string, string>>({})
+  /** Agent CLI availability per kind, for the first screen's setup steps. */
+  const [agentAvailability, setAgentAvailability] = useState<
+    Partial<Record<AgentKind, AgentAvailability>>
+  >({})
+  /** The agent kind whose CLI install is running, and its last error. */
+  const [installingAgent, setInstallingAgent] = useState<AgentKind | null>(null)
+  const [installError, setInstallError] = useState<string | null>(null)
+  /** The host chat appearance (batch G, F7), from settings.json via main. */
+  const [appearance, setAppearance] = useState<ChatAppearance | null>(null)
+  /** The appearance page's custom font-family text. */
+  const [appearanceFontCustom, setAppearanceFontCustom] = useState('')
+  /** The sidebar's in-place search text; null while search is closed (G7). */
+  const [sidebarQuery, setSidebarQuery] = useState<string | null>(null)
+  /** Sidebar drag reorder (F6): the dragged bot and the row under the pointer. */
+  const [dragBotName, setDragBotName] = useState<string | null>(null)
+  const [dropTargetName, setDropTargetName] = useState<string | null>(null)
+  /** The sidebar hover details card (G7): the bot and its row's top. */
+  const [hoverCard, setHoverCard] = useState<{ name: string; top: number } | null>(
+    null
+  )
+  const hoverTimerRef = useRef<number | null>(null)
+  /** Bots whose notifications the owner muted from the row menu (record flag). */
+  const [avatarUploading, setAvatarUploading] = useState(false)
+  /** The create dialog's picture choice; null = the app assigns a mascot. */
+  const [newAvatar, setNewAvatar] = useState<string | null>(null)
   /** The schedule form's precheck result (validation before saving). */
   const [schedPrecheck, setSchedPrecheck] = useState<
     | { ok: true; nextRunAt: string | null }
@@ -2397,13 +2523,23 @@ export default function App(): React.JSX.Element {
     botsRef.current = botList
     setBots(botList)
     setAccounts(accountList)
+    setBotsLoaded(true)
     // Keep the selection while its bot exists; after a deletion it falls
     // back to the first remaining bot instead of pointing at a ghost.
-    setSelected((current) =>
-      current && botList.some((bot) => bot.name === current)
-        ? current
-        : (botList[0]?.name ?? null)
-    )
+    // On the first load, restore the last-selected bot (G16 window
+    // memory) when it is still there.
+    setSelected((current) => {
+      if (current && botList.some((bot) => bot.name === current)) return current
+      if (!current) {
+        try {
+          const stored = window.localStorage.getItem('manta.bots.lastSelected')
+          if (stored && botList.some((bot) => bot.name === stored)) return stored
+        } catch {
+          // No store: the first bot is the selection.
+        }
+      }
+      return botList[0]?.name ?? null
+    })
     // The stored always-allow rules, for the settings Permissions
     // page. A failed load just leaves the page showing what it has.
     for (const bot of botList) {
@@ -2561,6 +2697,71 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  /** The last-selected bot is remembered across restarts (G16). */
+  useEffect(() => {
+    try {
+      if (selected) {
+        window.localStorage.setItem('manta.bots.lastSelected', selected)
+      }
+    } catch {
+      // The selection still applies for this run.
+    }
+  }, [selected])
+
+  /** The host chat appearance, loaded once (F7). */
+  useEffect(() => {
+    void window.manta
+      .getChatAppearance()
+      .then((value) => {
+        setAppearance(value)
+        setAppearanceFontCustom(value.fontFamily ?? '')
+      })
+      .catch(() => {
+        // Appearance is a preference surface; defaults apply without it.
+      })
+  }, [])
+
+  /**
+   * Agent CLI availability, checked for every kind a bot uses (the
+   * first screen's install step) and re-checked when the bot list's
+   * agent set changes.
+   */
+  useEffect(() => {
+    const kinds = [...new Set(bots.map((bot) => bot.agent))]
+    for (const kind of kinds) {
+      if (agentAvailability[kind]) continue
+      void window.manta
+        .getAgentAvailability(kind)
+        .then((value) =>
+          setAgentAvailability((prev) => ({ ...prev, [kind]: value }))
+        )
+        .catch(() => {
+          // Without an answer the first screen keeps its checking state.
+        })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bots])
+
+  /** Uploaded bot pictures: fetch each upload's data URL once per version. */
+  useEffect(() => {
+    for (const bot of bots) {
+      const parsed = parseBotAvatar(bot.avatar)
+      if (parsed?.kind !== 'upload') continue
+      const key = `${bot.name}:${parsed.version}`
+      if (avatarData[key]) continue
+      void window.manta
+        .getBotAvatarData(bot.name)
+        .then((dataUrl) => {
+          if (dataUrl) {
+            setAvatarData((prev) => ({ ...prev, [key]: dataUrl }))
+          }
+        })
+        .catch(() => {
+          // The tile falls back to the initial until the data lands.
+        })
+    }
+  }, [bots, avatarData])
 
   useEffect(() => {
     const off = window.manta.onWorkerEvent(({ botName, dispatch }) => {
@@ -2957,6 +3158,46 @@ export default function App(): React.JSX.Element {
   }
   const currentMessages = current ? (messages[current.name] ?? []) : []
   const currentBusy = current ? (busy[current.name] ?? false) : false
+  const currentAvailability = current ? (agentAvailability[current.agent] ?? null) : null
+  /**
+   * The setup checklist replaces the transcript until the bot has
+   * answered once (G5): a first-run bot with no assistant message is
+   * still being set up, however the setup ends.
+   */
+  const showFirstScreen =
+    current !== null &&
+    current.firstRun &&
+    !currentMessages.some(
+      (item) => item.kind === 'message' && item.role === 'assistant'
+    )
+  /** The chat appearance (F7) as inline variables on the chat column. */
+  const chatAppearanceStyle: React.CSSProperties | undefined = appearance
+    ? ({
+        ...(appearance.fontFamily
+          ? { '--chat-font-family': appearance.fontFamily }
+          : {}),
+        '--chat-font-size': `${appearance.fontSize}px`,
+        '--chat-code-font-size': `${appearance.codeFontSize}px`,
+        '--chat-line-height': String(appearance.lineHeight),
+        '--chat-content-max-width':
+          appearance.width === 'wide'
+            ? '64rem'
+            : appearance.width === 'full'
+              ? '100%'
+              : '46rem',
+        '--chat-foreground-mix': `${chatContrastMix(
+          appearance.contrast,
+          document.documentElement.classList.contains('dark')
+        )}%`,
+        '--chat-strong-mix': `${Math.min(
+          100,
+          chatContrastMix(
+            appearance.contrast,
+            document.documentElement.classList.contains('dark')
+          ) + 10
+        )}%`
+      } as React.CSSProperties)
+    : undefined
   const currentTarget: LoginTarget | null = current
     ? { provider: current.agent, name: current.account }
     : null
@@ -3024,13 +3265,23 @@ export default function App(): React.JSX.Element {
   // sends spent), so firing this when the selection settles is safe —
   // and switching back to a bot whose first kickoff went unanswered is
   // what gives it its one retry.
+  //
+  // Batch G (G5): the kickoff now also waits for the setup steps the
+  // first screen lists — while the agent CLI is missing or the
+  // account is signed out, the kickoff would only fail, so it is held
+  // until both are ready; when an install or a sign-in completes, the
+  // changed inputs re-run this effect and the flow carries on by
+  // itself (Orca's install strip behavior, v1.4.268).
   const selectedFirstRun = current?.firstRun ?? false
   const selectedName = current?.name ?? null
+  const selectedAgentReady =
+    current != null && agentAvailability[current.agent]?.installed === true
+  const selectedLoggedIn = current?.loginStatus.loggedIn ?? false
   useEffect(() => {
-    if (selectedName && selectedFirstRun) {
+    if (selectedName && selectedFirstRun && selectedAgentReady && selectedLoggedIn) {
       void window.manta.kickoffBot(selectedName)
     }
-  }, [selectedName, selectedFirstRun])
+  }, [selectedName, selectedFirstRun, selectedAgentReady, selectedLoggedIn])
 
   // The settings shell edits the selected bot; switching bots re-seeds
   // its fields, so a half-typed rename never leaks across bots. (The
@@ -3080,11 +3331,18 @@ export default function App(): React.JSX.Element {
         agent,
         permissionMode,
         ...(createAccountName ? { account: createAccountName } : {}),
-        ...(purpose.trim() ? { purpose: purpose.trim() } : {})
+        ...(purpose.trim() ? { purpose: purpose.trim() } : {}),
+        ...(newAvatar ? { avatar: newAvatar } : {})
       })
       const freshLogin = createAccountName === null
+      try {
+        window.localStorage.setItem('manta.bots.lastAgent', agent)
+      } catch {
+        // The dialog just starts on the built-in default next time.
+      }
       setName('')
       setPurpose('')
+      setNewAvatar(null)
       setShowForm(false)
       await refresh()
       setSelected(bot.name)
@@ -3104,6 +3362,172 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  /** A bot's uploaded picture as a data URL, once the fetch lands. */
+  const avatarSrcFor = (bot: BotSummary): string | null => {
+    const parsed = parseBotAvatar(bot.avatar)
+    if (parsed?.kind !== 'upload') return null
+    return avatarData[`${bot.name}:${parsed.version}`] ?? null
+  }
+
+  /**
+   * The first screen's install strip: run the agent CLI's install
+   * command in the main process, then re-check. When the CLI lands,
+   * the gated kickoff effect carries the setup on by itself.
+   */
+  const handleInstallAgent = async (kind: AgentKind): Promise<void> => {
+    setInstallingAgent(kind)
+    setInstallError(null)
+    try {
+      const result = await window.manta.installAgent(kind)
+      setAgentAvailability((prev) => ({ ...prev, [kind]: result }))
+      if (result.installed) {
+        toast.success(`${agentLabel(kind)} をインストールしました`)
+      } else {
+        setInstallError(
+          'インストールが終わりましたが、CLI がまだ見つかりません。アプリを再起動して確認してください。'
+        )
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setInstallingAgent(null)
+    }
+  }
+
+  /** The first screen's Try again: the kickoff, with toast feedback (Orca's). */
+  const handleRetryKickoff = async (botName: string): Promise<void> => {
+    try {
+      await window.manta.kickoffBot(botName)
+    } catch (err) {
+      toast.error(
+        `もう一度試せませんでした: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+  }
+
+  /** Save one chat-appearance field through the main process (F7). */
+  const handleAppearanceChange = async (
+    patch: Partial<ChatAppearance>
+  ): Promise<void> => {
+    try {
+      const next = await window.manta.setChatAppearance(patch)
+      setAppearance(next)
+      if (patch.fontFamily !== undefined) {
+        setAppearanceFontCustom(next.fontFamily ?? '')
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /** Set a bot's picture to a mascot or back to the initial tile. */
+  const handleSetAvatar = async (
+    botName: string,
+    avatar: string | null
+  ): Promise<void> => {
+    try {
+      const updated = await window.manta.setBotAvatar(botName, avatar)
+      setBots((prev) => prev.map((bot) => (bot.name === botName ? updated : bot)))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /**
+   * The picture picker's upload: the main process picks the file;
+   * here it is center-cropped square to 512 px on a canvas (Orca
+   * crops uploads to a square PNG) and saved into the bot's home.
+   */
+  const handleUploadAvatar = async (botName: string): Promise<void> => {
+    setAvatarUploading(true)
+    try {
+      const picked = await window.manta.pickAvatarSource(botName)
+      if (!picked) return
+      const image = new Image()
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve()
+        image.onerror = () => reject(new Error('画像を読み込めませんでした'))
+        image.src = picked.dataUrl
+      })
+      const side = Math.min(image.naturalWidth, image.naturalHeight)
+      const canvas = document.createElement('canvas')
+      canvas.width = 512
+      canvas.height = 512
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('画像を処理できませんでした')
+      context.drawImage(
+        image,
+        (image.naturalWidth - side) / 2,
+        (image.naturalHeight - side) / 2,
+        side,
+        side,
+        0,
+        0,
+        512,
+        512
+      )
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/png')
+      )
+      if (!blob) throw new Error('画像を処理できませんでした')
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      const updated = await window.manta.saveBotAvatarUpload(botName, bytes)
+      setBots((prev) => prev.map((bot) => (bot.name === botName ? updated : bot)))
+      toast.success('Bot の画像を変更しました')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setAvatarUploading(false)
+    }
+  }
+
+  /** Sidebar drag reorder (F6): persist the full visible order. */
+  const handleReorderBots = async (orderedNames: string[]): Promise<void> => {
+    try {
+      const list = await window.manta.setBotOrder(orderedNames)
+      botsRef.current = list
+      setBots(list)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+      void refresh()
+    }
+  }
+
+  /** The row menu's mute toggle: the record flag the delivery decision reads. */
+  const handleToggleMuted = async (bot: BotSummary): Promise<void> => {
+    try {
+      const updated = await window.manta.setBotNotificationsMuted(
+        bot.name,
+        !bot.notificationsMuted
+      )
+      setBots((prev) => prev.map((entry) => (entry.name === bot.name ? updated : entry)))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /** Copy a bot's home path (Orca's row-menu Copy Path), with a toast. */
+  const handleCopyBotPath = async (bot: BotSummary): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(bot.homePath)
+      toast.success('パスをコピーしました')
+    } catch {
+      toast.error('コピーできませんでした')
+    }
+  }
+
+  /** Hover details card: open after a short dwell, close on leave (G7). */
+  const handleRowHover = (bot: BotSummary, rect: DOMRect): void => {
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current)
+    hoverTimerRef.current = window.setTimeout(() => {
+      setHoverCard({ name: bot.name, top: rect.top })
+    }, 350)
+  }
+  const handleRowHoverEnd = (): void => {
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current)
+    hoverTimerRef.current = window.setTimeout(() => setHoverCard(null), 150)
   }
 
   const handleCreateAccount = async (): Promise<void> => {
@@ -3262,6 +3686,18 @@ export default function App(): React.JSX.Element {
       await refresh()
     } catch (err) {
       settingsFail(err)
+    }
+  }
+
+  /** Pause/resume for an arbitrary bot (the sidebar row menu's item). */
+  const handleTogglePausedFor = async (botName: string): Promise<void> => {
+    const bot = botsRef.current.find((entry) => entry.name === botName)
+    if (!bot) return
+    try {
+      await window.manta.setBotPaused(botName, !bot.paused)
+      await refresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -4091,7 +4527,12 @@ export default function App(): React.JSX.Element {
     }))
   }
 
-  /** The sidebar row's needs-attention badge, most urgent first. */
+  /**
+   * The sidebar row's avatar badge, most urgent first (batch G, G7:
+   * Orca's bot-avatar-status-badge set — approval and question, then
+   * the failed disc and the usage-limit gauge the row never showed,
+   * sign-in, and the sleeping moon for a paused bot).
+   */
   const botAttention = (bot: BotSummary): BotAttention => {
     if ((approvals[bot.name] ?? []).length > 0) return 'approval'
     if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'approval')) {
@@ -4101,7 +4542,12 @@ export default function App(): React.JSX.Element {
     if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'question')) {
       return 'question'
     }
+    const failure = failures[bot.name]
+    if (failure) {
+      return failure.failure?.kind === 'usage_limit' ? 'limit' : 'failed'
+    }
     if (!bot.loginStatus.loggedIn) return 'auth'
+    if (bot.paused) return 'sleeping'
     return null
   }
 
@@ -4118,7 +4564,9 @@ export default function App(): React.JSX.Element {
     if (busy[bot.name]) return '作業中…'
     if (bot.paused) return '一時停止中'
     if (!bot.loginStatus.loggedIn) return '未ログイン'
-    return bot.identity?.email ?? `${agentLabel(bot.agent)} · ${bot.account}`
+    // Orca's activity-line fallback is the bot's purpose; identity and
+    // agent · account are what the header/panel already say (G7).
+    return bot.purpose ?? bot.identity?.email ?? `${agentLabel(bot.agent)} · ${bot.account}`
   }
 
   /** Every bot waiting on the owner, for the Needs you section (A4(b)). */
@@ -4346,6 +4794,7 @@ export default function App(): React.JSX.Element {
                   </p>
                   <div className="space-y-0.5">
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, 'アカウント')}
+                    {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, '外観')}
                     {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'について')}
                   </div>
                 </div>
@@ -4357,15 +4806,18 @@ export default function App(): React.JSX.Element {
                     {bots.map((bot) =>
                       settingsNavItem(
                         `bot:${bot.name}`,
-                        <span className="flex size-4 shrink-0 items-center justify-center rounded-[4px] bg-muted text-3xs font-medium text-foreground/70">
-                          {bot.name.slice(0, 1).toUpperCase()}
-                        </span>,
+                        <BotAvatar
+                          name={bot.name}
+                          avatar={bot.avatar}
+                          uploadSrc={avatarSrcFor(bot)}
+                          className="size-4 rounded-[4px] text-3xs"
+                        />,
                         bot.name,
                         () => setSelected(bot.name)
                       )
                     )}
                     {bots.length === 0 && (
-                      <p className="px-3 text-xs text-muted-foreground">No bots yet</p>
+                      <p className="px-3 text-xs text-muted-foreground">Bot はまだありません</p>
                     )}
                   </div>
                 </div>
@@ -4487,6 +4939,188 @@ export default function App(): React.JSX.Element {
                   )}
                 </SettingsSection>
               )}
+              {settingsPage === 'appearance' && (
+                <SettingsSection
+                  title="外観"
+                  description="チャットの文字と読み幅です。すべての Bot の会話に適用されます。"
+                >
+                  {appearance ? (
+                    <SettingsGroup title="チャット">
+                      <SettingsRow
+                        label="フォント"
+                        description="チャット本文のフォントファミリー"
+                      >
+                        <FormSelect
+                          className="w-44"
+                          value={
+                            appearance.fontFamily === null
+                              ? 'default'
+                              : [
+                                    'system-ui, -apple-system, sans-serif',
+                                    'Geist, sans-serif',
+                                    'ui-monospace, SFMono-Regular, Menlo, monospace'
+                                  ].includes(appearance.fontFamily)
+                                ? appearance.fontFamily
+                                : 'custom'
+                          }
+                          onValueChange={(value) => {
+                            if (value === 'default') {
+                              void handleAppearanceChange({ fontFamily: null })
+                            } else if (value === 'custom') {
+                              void handleAppearanceChange({
+                                fontFamily: appearanceFontCustom.trim() || null
+                              })
+                            } else {
+                              void handleAppearanceChange({ fontFamily: value })
+                            }
+                          }}
+                          options={[
+                            { value: 'default', label: '既定' },
+                            {
+                              value: 'system-ui, -apple-system, sans-serif',
+                              label: 'システム'
+                            },
+                            { value: 'Geist, sans-serif', label: 'Geist' },
+                            {
+                              value: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                              label: '等幅'
+                            },
+                            { value: 'custom', label: 'カスタム' }
+                          ]}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label="カスタムフォント"
+                        description="フォントファミリー名をそのまま指定します"
+                      >
+                        <Input
+                          className="w-64"
+                          value={appearanceFontCustom}
+                          onChange={(e) => setAppearanceFontCustom(e.target.value)}
+                          placeholder="font-family"
+                        />
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() =>
+                            void handleAppearanceChange({
+                              fontFamily: appearanceFontCustom.trim() || null
+                            })
+                          }
+                          disabled={
+                            (appearanceFontCustom.trim() || null) ===
+                            appearance.fontFamily
+                          }
+                        >
+                          保存
+                        </Button>
+                      </SettingsRow>
+                      <SettingsRow label="文字サイズ" description="12〜28 px">
+                        <Input
+                          className="w-24"
+                          type="number"
+                          min={12}
+                          max={28}
+                          value={appearance.fontSize}
+                          onChange={(e) => {
+                            const value = Number(e.target.value)
+                            if (Number.isFinite(value)) {
+                              void handleAppearanceChange({ fontSize: value })
+                            }
+                          }}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="コードの文字サイズ" description="10〜24 px">
+                        <Input
+                          className="w-24"
+                          type="number"
+                          min={10}
+                          max={24}
+                          value={appearance.codeFontSize}
+                          onChange={(e) => {
+                            const value = Number(e.target.value)
+                            if (Number.isFinite(value)) {
+                              void handleAppearanceChange({ codeFontSize: value })
+                            }
+                          }}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="行間" description="1.2〜2.2">
+                        <Input
+                          className="w-24"
+                          type="number"
+                          min={1.2}
+                          max={2.2}
+                          step={0.1}
+                          value={appearance.lineHeight}
+                          onChange={(e) => {
+                            const value = Number(e.target.value)
+                            if (Number.isFinite(value)) {
+                              void handleAppearanceChange({ lineHeight: value })
+                            }
+                          }}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="読み幅" description="会話カラムの最大幅">
+                        <FormSelect
+                          className="w-44"
+                          value={appearance.width}
+                          onValueChange={(value) =>
+                            void handleAppearanceChange({
+                              width: value as ChatAppearance['width']
+                            })
+                          }
+                          options={[
+                            { value: 'comfortable', label: '快適' },
+                            { value: 'wide', label: '広い' },
+                            { value: 'full', label: '全幅' }
+                          ]}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label="コントラスト"
+                        description="文字色の濃さ（50〜150、既定 100）"
+                      >
+                        <Input
+                          className="w-24"
+                          type="number"
+                          min={50}
+                          max={150}
+                          step={5}
+                          value={appearance.contrast}
+                          onChange={(e) => {
+                            const value = Number(e.target.value)
+                            if (Number.isFinite(value)) {
+                              void handleAppearanceChange({ contrast: value })
+                            }
+                          }}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="リセット">
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() =>
+                            void handleAppearanceChange({
+                              fontFamily: null,
+                              fontSize: 13,
+                              codeFontSize: 12,
+                              lineHeight: 1.5,
+                              width: 'comfortable',
+                              contrast: 100
+                            })
+                          }
+                        >
+                          <RotateCcw />
+                          既定に戻す
+                        </Button>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">読み込み中…</p>
+                  )}
+                </SettingsSection>
+              )}
               {settingsPage === 'about' && (
                 <SettingsSection
                   title="Manta について"
@@ -4513,6 +5147,22 @@ export default function App(): React.JSX.Element {
                     title={current.name}
                     description={`${agentLabel(current.agent)} · アカウント ${current.account} · ${permissionChoiceLabel(current.permissionMode, current.agent)}${current.paused ? ' · 一時停止中' : ''}`}
                   >
+                    <SettingsGroup
+                      title="プロフィール"
+                      description="Bot の画像です。一覧・パネル・ヘッダーに表示されます。"
+                    >
+                      <div data-settings-row="" className="py-3">
+                        <BotPicturePicker
+                          value={current.avatar}
+                          uploadSrc={avatarSrcFor(current)}
+                          onPick={(avatar) =>
+                            void handleSetAvatar(current.name, avatar)
+                          }
+                          onUpload={() => void handleUploadAvatar(current.name)}
+                          uploading={avatarUploading}
+                        />
+                      </div>
+                    </SettingsGroup>
                     <SettingsGroup title="Bot">
                       <SettingsRow
                         label="名前"
@@ -5207,27 +5857,216 @@ export default function App(): React.JSX.Element {
           <span className="text-[13px] font-semibold text-foreground">Manta</span>
         </div>
         <div className="bot-sidebar-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-2">
-          <div className="flex h-8 items-center px-2">
-            <span className="text-xs font-semibold text-muted-foreground/80">Bots</span>
-          </div>
-          {bots.map((bot) => (
-            <BotRow
-              key={bot.name}
-              bot={bot}
-              selected={bot.name === selected}
-              unread={unread[bot.name] ?? false}
-              busy={busy[bot.name] ?? false}
-              attention={botAttention(bot)}
-              activity={botActivity(bot)}
-              age={lastActivity[bot.name] ? relativeAge(lastActivity[bot.name]!) : ''}
-              onSelect={() => setSelected(bot.name)}
-            />
-          ))}
-          {bots.length === 0 && (
-            <div className="bot-list-empty px-2 py-1 text-xs text-muted-foreground">
-              No bots yet
+          {sidebarQuery === null ? (
+            <div className="flex h-8 items-center px-2">
+              <span className="flex-1 text-xs font-semibold text-muted-foreground/80">
+                Bots
+              </span>
+              <button
+                type="button"
+                aria-label="Bot を検索"
+                title="Bot を検索"
+                className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                onClick={() => setSidebarQuery('')}
+              >
+                <Search className="size-3.5" />
+              </button>
+            </div>
+          ) : (
+            <div className="flex h-8 items-center gap-1 px-1">
+              <Search className="size-3.5 shrink-0 text-muted-foreground" />
+              <input
+                autoFocus
+                value={sidebarQuery}
+                onChange={(e) => setSidebarQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setSidebarQuery(null)
+                }}
+                placeholder="Bot を検索"
+                aria-label="Bot を検索"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground/60"
+              />
+              <button
+                type="button"
+                aria-label="検索を閉じる"
+                className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                onClick={() => setSidebarQuery(null)}
+              >
+                <X className="size-3.5" />
+              </button>
             </div>
           )}
+          {!botsLoaded && (
+            <div className="flex flex-col gap-1 px-1 pt-1" aria-hidden>
+              {[0, 1, 2].map((row) => (
+                <div
+                  key={row}
+                  className="flex animate-pulse items-center gap-2 rounded-lg px-1.5 py-2"
+                >
+                  <span className="size-8 shrink-0 rounded-md bg-muted" />
+                  <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <span className="h-3 w-2/3 rounded bg-muted" />
+                    <span className="h-2.5 w-1/2 rounded bg-muted" />
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {(sidebarQuery === null
+            ? bots
+            : bots.filter((bot) =>
+                bot.name.toLowerCase().includes(sidebarQuery.trim().toLowerCase())
+              )
+          ).map((bot) => (
+            <ContextMenu key={bot.name}>
+              <ContextMenuTrigger asChild>
+                <BotRow
+                  bot={bot}
+                  selected={bot.name === selected}
+                  unread={unread[bot.name] ?? false}
+                  busy={busy[bot.name] ?? false}
+                  attention={botAttention(bot)}
+                  activity={botActivity(bot)}
+                  age={lastActivity[bot.name] ? relativeAge(lastActivity[bot.name]!) : ''}
+                  avatarSrc={avatarSrcFor(bot)}
+                  onSelect={() => setSelected(bot.name)}
+                  onHover={handleRowHover}
+                  onHoverEnd={handleRowHoverEnd}
+                  dragProps={{
+                    draggable: true,
+                    onDragStart: (e) => {
+                      setDragBotName(bot.name)
+                      e.dataTransfer.effectAllowed = 'move'
+                    },
+                    onDragOver: (e) => {
+                      e.preventDefault()
+                      if (dragBotName && dragBotName !== bot.name) {
+                        setDropTargetName(bot.name)
+                      }
+                    },
+                    onDragLeave: () => {
+                      setDropTargetName((target) =>
+                        target === bot.name ? null : target
+                      )
+                    },
+                    onDrop: (e) => {
+                      e.preventDefault()
+                      if (dragBotName && dragBotName !== bot.name) {
+                        const names = bots.map((entry) => entry.name)
+                        const from = names.indexOf(dragBotName)
+                        const to = names.indexOf(bot.name)
+                        if (from >= 0 && to >= 0) {
+                          names.splice(from, 1)
+                          names.splice(to, 0, dragBotName)
+                          void handleReorderBots(names)
+                        }
+                      }
+                      setDragBotName(null)
+                      setDropTargetName(null)
+                    },
+                    onDragEnd: () => {
+                      setDragBotName(null)
+                      setDropTargetName(null)
+                    },
+                    style: {
+                      opacity: dragBotName === bot.name ? 0.5 : undefined,
+                      boxShadow:
+                        dropTargetName === bot.name
+                          ? 'inset 0 2px 0 0 var(--primary)'
+                          : undefined
+                    }
+                  }}
+                />
+              </ContextMenuTrigger>
+              <ContextMenuContent className="w-52">
+                <ContextMenuItem
+                  onSelect={() => {
+                    setSelected(bot.name)
+                    setSettingsPage(`bot:${bot.name}`)
+                    setView('settings')
+                  }}
+                >
+                  <Pencil className="size-3.5" />
+                  名前を変更
+                </ContextMenuItem>
+                <ContextMenuItem
+                  onSelect={() =>
+                    setUnread((prev) => ({ ...prev, [bot.name]: !prev[bot.name] }))
+                  }
+                >
+                  {unread[bot.name] ? (
+                    <BellOff className="size-3.5" />
+                  ) : (
+                    <Bell className="size-3.5" />
+                  )}
+                  {unread[bot.name] ? '既読にする' : '未読にする'}
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => void handleToggleMuted(bot)}>
+                  {bot.notificationsMuted ? (
+                    <Bell className="size-3.5" />
+                  ) : (
+                    <BellOff className="size-3.5" />
+                  )}
+                  {bot.notificationsMuted ? '通知のミュートを解除' : '通知をミュート'}
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem
+                  onSelect={() => {
+                    setSelected(bot.name)
+                    setSettingsPage(`bot:${bot.name}`)
+                    setView('settings')
+                  }}
+                >
+                  <Settings className="size-3.5" />
+                  Bot の設定…
+                </ContextMenuItem>
+                <ContextMenuItem
+                  onSelect={() => {
+                    setSelected(bot.name)
+                    void handleTogglePausedFor(bot.name)
+                  }}
+                >
+                  {bot.paused ? (
+                    <Play className="size-3.5" />
+                  ) : (
+                    <Pause className="size-3.5" />
+                  )}
+                  {bot.paused ? 'Bot を再開' : 'Bot を一時停止'}
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem onSelect={() => void handleCopyBotPath(bot)}>
+                  <Copy className="size-3.5" />
+                  パスをコピー
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem
+                  variant="destructive"
+                  onSelect={() => {
+                    setSelected(bot.name)
+                    setDeleteConfirm(true)
+                  }}
+                >
+                  <Trash2 className="size-3.5" />
+                  Bot を削除
+                </ContextMenuItem>
+              </ContextMenuContent>
+            </ContextMenu>
+          ))}
+          {botsLoaded && bots.length === 0 && (
+            <div className="bot-list-empty px-2 py-2 text-xs leading-relaxed text-muted-foreground">
+              Bot はまだありません。下のボタンから最初の Bot を作成できます。
+            </div>
+          )}
+          {sidebarQuery !== null &&
+            bots.length > 0 &&
+            bots.every(
+              (bot) =>
+                !bot.name.toLowerCase().includes(sidebarQuery.trim().toLowerCase())
+            ) && (
+              <div className="px-2 py-2 text-xs text-muted-foreground">
+                「{sidebarQuery}」に一致する Bot はありません
+              </div>
+            )}
           <Button
             variant="ghost"
             size="sm"
@@ -5237,11 +6076,12 @@ export default function App(): React.JSX.Element {
               // (new login); picking an existing account is a deliberate
               // act inside the dialog, not a leftover from last time.
               setAccountChoice(NEW_ACCOUNT)
+              setNewAvatar(null)
               setShowForm(true)
             }}
           >
             <Plus className="size-4" />
-            New bot
+            新規 Bot
           </Button>
         </div>
         <div className="shrink-0 border-t border-border p-2">
@@ -5259,10 +6099,70 @@ export default function App(): React.JSX.Element {
           </Button>
         </div>
       </aside>
+      {hoverCard &&
+        (() => {
+          const bot = bots.find((entry) => entry.name === hoverCard.name)
+          if (!bot) return null
+          const needs = needEntries.filter((entry) => entry.botName === bot.name)
+          return (
+            <div
+              className="bot-hover-card pointer-events-none fixed z-50 w-72 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
+              style={{
+                left: 248,
+                top: Math.max(
+                  8,
+                  Math.min(hoverCard.top, window.innerHeight - 220)
+                )
+              }}
+            >
+              <div className="flex items-center gap-2.5">
+                <BotAvatar
+                  name={bot.name}
+                  avatar={bot.avatar}
+                  uploadSrc={avatarSrcFor(bot)}
+                  className="size-10 rounded-lg"
+                />
+                <div className="flex min-w-0 flex-col">
+                  <span className="truncate text-sm font-semibold text-foreground">
+                    {bot.name}
+                  </span>
+                  <span className="truncate text-xs text-muted-foreground">
+                    {agentLabel(bot.agent)} · {bot.account}
+                    {bot.loginStatus.loggedIn ? ' · ログイン済み' : ' · 未ログイン'}
+                  </span>
+                </div>
+              </div>
+              {bot.purpose && (
+                <p className="pt-2 text-[13px] leading-relaxed text-foreground/90">
+                  {bot.purpose}
+                </p>
+              )}
+              <p className="pt-1.5 text-xs text-muted-foreground">
+                {botActivity(bot)}
+              </p>
+              {needs.length > 0 && (
+                <div className="flex flex-col gap-1 pt-2">
+                  {needs.slice(0, 3).map((need) => (
+                    <div
+                      key={need.key}
+                      className="flex items-center gap-1.5 text-xs text-foreground/90"
+                    >
+                      <NeedGlyph kind={need.kind} />
+                      <span className="min-w-0 truncate">{need.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })()}
       <main className="flex min-w-0 flex-1 bg-chat-canvas">
         {current ? (
           <>
-          <div className="flex min-w-0 flex-1 flex-col">
+          <div
+            className="chat-appearance flex min-w-0 flex-1 flex-col"
+            style={chatAppearanceStyle}
+          >
             <div className="chat-header flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
               {/* Identity chip: Orca's BotHomeBanner pill (avatar + name +
                   status note) at the bar's left — Manta's header is a bar,
@@ -5279,9 +6179,12 @@ export default function App(): React.JSX.Element {
                 }}
               >
                 <span className="relative shrink-0">
-                  <span className="flex size-7 items-center justify-center rounded-full bg-muted text-[13px] font-medium text-foreground/70">
-                    {current.name.slice(0, 1).toUpperCase()}
-                  </span>
+                  <BotAvatar
+                    name={current.name}
+                    avatar={current.avatar}
+                    uploadSrc={avatarSrcFor(current)}
+                    className="size-7 rounded-full"
+                  />
                   {(botAttention(current) || failures[current.name]) && (
                     <span
                       className={cn(
@@ -5418,16 +6321,33 @@ export default function App(): React.JSX.Element {
                 className="scrollbar-sleek h-full overflow-y-auto"
               >
                 <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
-                  {currentMessages.length === 0 && (
-                    <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
-                      <p className="text-sm text-chat-foreground">
-                        Say something to {current.name}.
-                      </p>
-                      <p className="text-[13px] text-chat-foreground-faint">
-                        The agent runs in this bot&apos;s own folder, with the account
-                        assigned to it.
-                      </p>
-                    </div>
+                  {showFirstScreen ? (
+                    <BotFirstScreen
+                      bot={current}
+                      agentLabel={agentLabel(current.agent)}
+                      availability={currentAvailability}
+                      installing={installingAgent === current.agent}
+                      installError={
+                        installingAgent === null ? installError : null
+                      }
+                      onInstall={() => void handleInstallAgent(current.agent)}
+                      onLogin={() => void handleLogin()}
+                      loginActive={currentLogin?.active ?? false}
+                      busy={currentBusy}
+                      failure={failures[current.name] ?? null}
+                      onRetry={() => void handleRetryKickoff(current.name)}
+                    />
+                  ) : (
+                    currentMessages.length === 0 && (
+                      <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
+                        <p className="text-sm text-chat-foreground">
+                          {current.name} に話しかけてみましょう。
+                        </p>
+                        <p className="text-[13px] text-chat-foreground-faint">
+                          エージェントはこの Bot 専用のフォルダで、割り当てられたアカウントを使って動きます。
+                        </p>
+                      </div>
+                    )
                   )}
                   {transcriptItems.map((item, index) =>
                     item.kind === 'toolrun' ? (
@@ -6208,7 +7128,7 @@ export default function App(): React.JSX.Element {
                           ? '一時停止中です'
                           : currentBusy
                             ? '応答中… Enter でキュー、⌘Enter で割り込み'
-                            : `Message ${current.name}`
+                            : `${current.name} へのメッセージ`
                       }
                       rows={2}
                       disabled={current.paused}
@@ -6399,16 +7319,29 @@ export default function App(): React.JSX.Element {
           </div>
           </>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
-            <p className="text-sm text-chat-foreground">Bots you create will live here.</p>
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+            <p className="text-sm text-chat-foreground">作成した Bot はここに表示されます。</p>
             <p className="text-[13px] text-chat-foreground-faint">
-              Each bot gets its own folder and memory, and an account it may use.
+              Bot ごとに専用のフォルダと記憶、そして使えるアカウントを持ちます。
             </p>
+            <Button
+              size="sm"
+              className="mt-2"
+              onClick={() => {
+                setAccountChoice(NEW_ACCOUNT)
+                setNewAvatar(null)
+                setShowForm(true)
+              }}
+            >
+              <Plus />
+              新規 Bot
+            </Button>
           </div>
         )}
         {current && !panelClosed.includes(current.name) && (
           <BotPanel
             bot={current}
+            avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
             onTabChange={setPanelTab}
             activity={botActivity(current)}
@@ -6436,18 +7369,28 @@ export default function App(): React.JSX.Element {
       <Dialog open={showForm} onOpenChange={setShowForm}>
         <DialogContent size="form">
           <div className="flex h-[84px] items-end rounded-lg bg-gradient-to-r from-foreground/15 via-foreground/5 to-transparent p-3">
-            <span className="flex size-10 items-center justify-center rounded-lg bg-muted text-base font-semibold text-foreground/70">
-              {name.trim() ? name.trim().slice(0, 1).toUpperCase() : <Bot className="size-5" />}
-            </span>
+            {newAvatar || name.trim() ? (
+              <BotAvatar
+                name={name.trim() || 'Bot'}
+                avatar={newAvatar}
+                className="size-10 rounded-lg text-base"
+              />
+            ) : (
+              <span className="flex size-10 items-center justify-center rounded-lg bg-muted text-base font-semibold text-foreground/70">
+                <Bot className="size-5" />
+              </span>
+            )}
           </div>
+          <BotPicturePicker value={newAvatar} onPick={setNewAvatar} />
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Name"
+            placeholder="名前"
+            aria-label="Bot の名前"
             className="w-full bg-transparent text-xl font-semibold outline-none placeholder:text-muted-foreground/60"
           />
           <div className="flex flex-col gap-1.5">
-            <span className="text-[13px] font-medium text-foreground">Identity</span>
+            <span className="text-[13px] font-medium text-foreground">目的</span>
             <Textarea
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
@@ -6458,7 +7401,7 @@ export default function App(): React.JSX.Element {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">Agent</span>
+              <span className="text-[13px] font-medium text-foreground">エージェント</span>
               <FormSelect
                 className="w-full"
                 value={agent}
@@ -6484,7 +7427,7 @@ export default function App(): React.JSX.Element {
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">Permissions</span>
+              <span className="text-[13px] font-medium text-foreground">権限</span>
               <FormSelect
                 className="w-full"
                 value={permissionMode}
@@ -6500,7 +7443,7 @@ export default function App(): React.JSX.Element {
             </div>
           </div>
           <div className="flex flex-col gap-1.5">
-            <span className="text-[13px] font-medium text-foreground">Account</span>
+            <span className="text-[13px] font-medium text-foreground">アカウント</span>
             <FormSelect
               className="w-full"
               value={effectiveAccountChoice}
@@ -6527,7 +7470,7 @@ export default function App(): React.JSX.Element {
               </Button>
             </DialogClose>
             <Button size="sm" onClick={() => void handleCreate()} disabled={!name.trim()}>
-              Create
+              作成
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -6594,6 +7537,7 @@ export default function App(): React.JSX.Element {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <Toaster position="bottom-right" />
     </div>
   )
 }
