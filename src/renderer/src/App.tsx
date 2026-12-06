@@ -27,6 +27,7 @@ import {
   Plus,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   ShieldQuestion,
   Square,
@@ -62,6 +63,9 @@ import type {
   AccountSummary,
   AgentKind,
   ApprovalDecision,
+  BotMemoryFactView,
+  BotMemoryHistoryView,
+  BotMemorySurface,
   BotSummary,
   DispatchSummary,
   FailureInfo,
@@ -1007,6 +1011,141 @@ function BotRow(props: {
   )
 }
 
+type NeedKind = 'approval' | 'question' | 'failure' | 'auth'
+
+interface NeedEntry {
+  key: string
+  botName: string
+  kind: NeedKind
+  detail: string
+  /** Approvals sort first and never fold (Orca's needsYouFold). */
+  approval: boolean
+}
+
+/** How many needs-you rows show before the fold (Orca's NEEDS_YOU_CAP). */
+const NEEDS_YOU_CAP = 5
+
+/** A need's glyph, Orca's BotNeedRow set: stroke 2.25 at size-3. */
+function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
+  const glyph = 'size-3 stroke-[2.25]'
+  switch (props.kind) {
+    case 'approval':
+      return <Shield className={cn(glyph, 'text-agent-question')} />
+    case 'question':
+      return <CircleHelp className={cn(glyph, 'text-agent-question')} />
+    case 'failure':
+      return <CircleAlert className={cn(glyph, 'text-destructive')} />
+    case 'auth':
+      return <CircleAlert className={cn(glyph, 'text-muted-foreground')} />
+  }
+}
+
+/**
+ * The cross-bot "Needs you" section (port map adaptation A4(b)): every
+ * bot waiting on the owner — a pending approval, a pending question, a
+ * failed turn, a signed-out account — as BotPanelSection / BotNeedRow
+ * anatomy, hosted at the top of the selected bot's chat column (fixed
+ * under the header, so a waiting bot is visible the moment the chat
+ * opens; Orca's own home for it is a fixed panel too). One row per bot
+ * and kind; the bot's name is the title and what it asks rides under
+ * it (Orca puts the detail in a hover card — no hover-card primitive
+ * is ported, so the detail line is the adaptation). Approvals sort
+ * first and never fold; the rest fold past NEEDS_YOU_CAP behind
+ * "あと N 件を表示". Clicking a row jumps to that bot, where its
+ * pending card already renders.
+ */
+function NeedsYouSection(props: {
+  entries: NeedEntry[]
+  onOpen: (botName: string) => void
+}): React.JSX.Element | null {
+  const [expanded, setExpanded] = useState(false)
+  const ordered = [
+    ...props.entries.filter((entry) => entry.approval),
+    ...props.entries.filter((entry) => !entry.approval)
+  ]
+  const cap = Math.max(NEEDS_YOU_CAP, props.entries.filter((entry) => entry.approval).length)
+  const folds = cap < ordered.length
+  if (!folds && expanded) {
+    // Too few rows to fold: when they grow back, the section starts folded again.
+    setExpanded(false)
+  }
+  if (ordered.length === 0) return null
+  const visible = folds && !expanded ? ordered.slice(0, cap) : ordered
+  const hidden = ordered.length - visible.length
+  return (
+    <section className="needs-you flex flex-col gap-0.5" aria-label="Needs you">
+      <div className="flex h-7 min-w-0 items-center gap-1 pr-2 pl-2">
+        <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
+          Needs you
+        </h3>
+        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+          {ordered.length}
+        </span>
+      </div>
+      <div role="list" className="flex flex-col">
+        {visible.map((entry) => (
+          <div
+            key={entry.key}
+            role="listitem"
+            className="group/item relative flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+          >
+            <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+              <NeedGlyph kind={entry.kind} />
+            </span>
+            <button
+              type="button"
+              onClick={() => props.onOpen(entry.botName)}
+              className="min-w-0 flex-1 cursor-pointer rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <span className="block truncate text-[13px] leading-5 text-foreground">
+                {entry.botName}
+              </span>
+              <span className="block truncate text-xs leading-4 text-muted-foreground">
+                {entry.detail}
+              </span>
+            </button>
+            <span
+              aria-hidden
+              className="pointer-events-none absolute top-1 right-1 flex h-6 items-center rounded-md px-2 text-xs font-medium text-muted-foreground opacity-0 group-hover/item:opacity-100"
+            >
+              開く
+            </span>
+          </div>
+        ))}
+      </div>
+      {hidden > 0 && (
+        <button
+          type="button"
+          aria-expanded={false}
+          onClick={() => setExpanded(true)}
+          className="self-start py-0.5 pr-2 pl-8 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          あと {hidden} 件を表示
+        </button>
+      )}
+    </section>
+  )
+}
+
+/** A memory history row's author, in the surface's words. */
+function memoryAuthorLabel(by: BotMemoryHistoryView['by']): string {
+  switch (by.kind) {
+    case 'chat':
+      return by.source ? `チャット · ${by.source}` : 'チャット'
+    case 'kept':
+      return '保持（消えた事実の復元）'
+    case 'owner':
+      return 'オーナー（設定から）'
+    case 'undo':
+      return '元に戻す'
+  }
+}
+
+/** A recorded memory line without its bullet, for row labels. */
+function memoryLineText(line: string): string {
+  return line.replace(/^\s*[-*]\s+/, '')
+}
+
 /**
  * A form dropdown on the ported Radix Select primitive — the renderer
  * has no native <select> left. Options are plain value/label pairs;
@@ -1232,6 +1371,12 @@ export default function App(): React.JSX.Element {
   const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
   /** Stored always-allow rules per bot, for the settings Permissions page. */
   const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
+  /** The latest unresolved turn failure per bot, for the Needs you section. */
+  const [failures, setFailures] = useState<
+    Record<string, { message: string; failure?: FailureInfo }>
+  >({})
+  /** The memory surface (facts + history) per bot, for the settings 記憶 groups. */
+  const [memory, setMemory] = useState<Record<string, BotMemorySurface>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
   /** The dispatch form (from the chat, to one of the bot's workers). */
@@ -1313,6 +1458,17 @@ export default function App(): React.JSX.Element {
         // Rules are a convenience display; the main process enforces them.
       }
     }
+    // The memory surface (facts + change history), for the settings
+    // 記憶 groups. Loaded on refresh like the rules; forget/undo
+    // answers carry the fresh surface back directly.
+    for (const bot of botList) {
+      try {
+        const surface = await window.manta.getBotMemory(bot.name)
+        setMemory((prev) => ({ ...prev, [bot.name]: surface }))
+      } catch {
+        // The groups are a convenience display; the record is in main.
+      }
+    }
     // The bot's worker dispatch records, for the worker cards. Loaded
     // on every refresh (records change outside session events too —
     // e.g. a stale run settled at startup); live updates arrive as
@@ -1344,6 +1500,28 @@ export default function App(): React.JSX.Element {
       historyLoadedRef.current.add(bot.name)
       try {
         const history: JournalMessage[] = await window.manta.getHistory(bot.name)
+        // The Needs you section's failure state, seeded from the
+        // journal: the last failed turn that no later user message
+        // superseded. A live failure recorded this run already wins.
+        let failureCandidate: { message: string; failure: FailureInfo } | null = null
+        for (const entry of history) {
+          if (entry.role === 'user') failureCandidate = null
+          if (entry.failureKind) {
+            failureCandidate = {
+              message: entry.text,
+              failure: {
+                kind: entry.failureKind,
+                ...(entry.failureResetsAt ? { resetsAt: entry.failureResetsAt } : {})
+              }
+            }
+          }
+        }
+        if (failureCandidate) {
+          const candidate = failureCandidate
+          setFailures((prev) =>
+            prev[bot.name] ? prev : { ...prev, [bot.name]: candidate }
+          )
+        }
         if (history.length > 0) {
           setMessages((prev) => {
             if ((prev[bot.name] ?? []).length > 0) return prev
@@ -1455,6 +1633,13 @@ export default function App(): React.JSX.Element {
         setUnread((prev) => ({ ...prev, [botName]: true }))
       }
       if (event.type === 'user_message') {
+        // A new turn started: the bot's last failure is superseded.
+        setFailures((prev) => {
+          if (!prev[botName]) return prev
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         // A message was dispatched to the agent (at once, or from the
         // queue): draw its bubble now, with the assistant placeholder the
         // streaming text fills in — the chat shows what the agent saw.
@@ -1536,6 +1721,13 @@ export default function App(): React.JSX.Element {
           return { ...prev, [botName]: next }
         })
       } else if (event.type === 'error') {
+        setFailures((prev) => ({
+          ...prev,
+          [botName]: {
+            message: event.message,
+            ...(event.failure ? { failure: event.failure } : {})
+          }
+        }))
         setMessages((prev) => ({
           ...prev,
           [botName]: [
@@ -2000,6 +2192,31 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const handleMemoryForget = async (fact: BotMemoryFactView): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const surface = await window.manta.forgetBotMemoryFact(botName, {
+        line: fact.line,
+        text: fact.text
+      })
+      setMemory((prev) => ({ ...prev, [botName]: surface }))
+    } catch {
+      // The groups keep showing the last known surface; the record is unchanged.
+    }
+  }
+
+  const handleMemoryUndo = async (rowId: string): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const surface = await window.manta.undoBotMemoryHistoryRow(botName, rowId)
+      setMemory((prev) => ({ ...prev, [botName]: surface }))
+    } catch {
+      // The groups keep showing the last known surface; the record is unchanged.
+    }
+  }
+
   const handleAddProject = async (): Promise<void> => {
     if (!current || !projectPath.trim()) return
     setSettingsError(null)
@@ -2319,6 +2536,79 @@ export default function App(): React.JSX.Element {
     if (!bot.loginStatus.loggedIn) return '未ログイン'
     return bot.identity?.email ?? `${agentLabel(bot.agent)} · ${bot.account}`
   }
+
+  /** Every bot waiting on the owner, for the Needs you section (A4(b)). */
+  const needEntries: NeedEntry[] = []
+  for (const bot of bots) {
+    const botApprovals = approvals[bot.name] ?? []
+    if (botApprovals.length > 0) {
+      needEntries.push({
+        key: `${bot.name}:approval`,
+        botName: bot.name,
+        kind: 'approval',
+        detail: `ツールの使用許可：${botApprovals[0]!.toolName}${
+          botApprovals.length > 1 ? `（ほか ${botApprovals.length - 1} 件）` : ''
+        }`,
+        approval: true
+      })
+    }
+    const botQuestions = questions[bot.name] ?? []
+    if (botQuestions.length > 0) {
+      const first = botQuestions[0]!.questions[0]
+      needEntries.push({
+        key: `${bot.name}:question`,
+        botName: bot.name,
+        kind: 'question',
+        detail: first ? first.question : '回答待ちです',
+        approval: false
+      })
+    }
+    const botFailure = failures[bot.name]
+    if (botFailure) {
+      needEntries.push({
+        key: `${bot.name}:failure`,
+        botName: bot.name,
+        kind: 'failure',
+        detail:
+          botFailure.failure?.kind === 'usage_limit'
+            ? `利用上限に達しました${
+                botFailure.failure.resetsAt
+                  ? `（${formatResetAt(botFailure.failure.resetsAt)} にリセット）`
+                  : ''
+              }`
+            : botFailure.failure?.kind === 'not_authenticated'
+              ? 'ログインが必要です'
+              : (botFailure.message.split('\n')[0] ?? 'ターンが失敗しました'),
+        approval: false
+      })
+    }
+    if (!bot.loginStatus.loggedIn) {
+      needEntries.push({
+        key: `${bot.name}:auth`,
+        botName: bot.name,
+        kind: 'auth',
+        detail: '未ログイン — ログインすると Bot が使えるようになります',
+        approval: false
+      })
+    }
+  }
+
+  /** A Needs you row's jump: select its bot (its pending card renders there). */
+  const handleOpenNeed = (botName: string): void => {
+    setView('chat')
+    if (botName === selected) {
+      // Already here: the pending card sits at the transcript's end (or
+      // in the composer slot) — re-arm the follow and go to it.
+      followRef.current = true
+      const el = scrollRef.current
+      if (el) el.scrollTop = el.scrollHeight
+      setShowJump(false)
+    } else {
+      setSelected(botName)
+    }
+  }
+
+  const currentMemory = current ? memory[current.name] : undefined
 
   const currentQuestion = currentQuestions[0] ?? null
 
@@ -2962,6 +3252,76 @@ export default function App(): React.JSX.Element {
                         </SettingsRow>
                       )}
                     </SettingsGroup>
+                    <SettingsGroup
+                      title="記憶"
+                      description="MEMORY.md にある事実です。「忘れる」で取り除いた事実は、保持の仕組みでも戻りません（所有者の操作として履歴に残ります）。"
+                    >
+                      {(currentMemory?.facts ?? []).map((fact) => (
+                        <SettingsRow
+                          key={fact.line}
+                          label={fact.text}
+                          description={
+                            [fact.date, fact.source ? `from: ${fact.source}` : null]
+                              .filter(Boolean)
+                              .join(' · ') || undefined
+                          }
+                        >
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handleMemoryForget(fact)}
+                          >
+                            忘れる
+                          </Button>
+                        </SettingsRow>
+                      ))}
+                      {(currentMemory?.facts ?? []).length === 0 && (
+                        <SettingsRow
+                          label="事実"
+                          description="まだありません。会話の中で Bot が覚えた事実がここに並びます"
+                        >
+                          <span />
+                        </SettingsRow>
+                      )}
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="記憶の履歴"
+                      description="MEMORY.md の変更記録です（Bot のフォルダの外に保持されます）。「元に戻す」は、その変更で動いた事実のうち、後から触られていないものだけを対象にします。"
+                    >
+                      {(currentMemory?.history ?? []).map((row) => {
+                        const firstLine = row.change.added[0] ?? row.change.removed[0]
+                        return (
+                          <SettingsRow
+                            key={row.id}
+                            label={firstLine ? memoryLineText(firstLine.line) : '（変更なし）'}
+                            description={`${formatDateTime(new Date(row.at).toISOString())} · ${memoryAuthorLabel(row.by)} · 追加 ${row.change.added.length} 件 / 削除 ${row.change.removed.length} 件`}
+                          >
+                            {row.undone ? (
+                              <span className="text-[13px] text-muted-foreground">
+                                元に戻し済み
+                              </span>
+                            ) : row.undoable ? (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                onClick={() => void handleMemoryUndo(row.id)}
+                              >
+                                元に戻す
+                              </Button>
+                            ) : (
+                              <span />
+                            )}
+                          </SettingsRow>
+                        )
+                      })}
+                      {(currentMemory?.history ?? []).length === 0 && (
+                        <SettingsRow label="変更" description="まだありません">
+                          <span />
+                        </SettingsRow>
+                      )}
+                    </SettingsGroup>
                     <SettingsGroup title="削除">
                       <SettingsRow
                         label="Bot を削除"
@@ -3119,6 +3479,13 @@ export default function App(): React.JSX.Element {
                 ワーカーに依頼
               </Button>
             </div>
+            {needEntries.length > 0 && (
+              <div className="shrink-0 border-b border-border/60 bg-background">
+                <div className="mx-auto w-full max-w-(--chat-content-max-width) px-[5px] py-1">
+                  <NeedsYouSection entries={needEntries} onOpen={handleOpenNeed} />
+                </div>
+              </div>
+            )}
             <div className="relative min-h-0 flex-1">
               <div
                 ref={scrollRef}

@@ -128,6 +128,10 @@ Settle those before rebuilding.
    readCodexAuthIdentity; agy unreadable, so no judgement) is
    surfaced in the completion message rather than refused — the
    account records are the owner's folders (recorded adaptation).
+   (Agy joined the judgement in the stage-3 remainder: its token
+   file is a JSON credential, so `readIdentityFacts` now returns
+   the Google `sub` as providerAccountId plus the verified email,
+   judged by the Codex rule — see the BENCHMARK §3 identity memo.)
    Completion stamps `lastAuthenticatedAt`. Driver 28/28;
    regressions green. Remaining: the real-machine round trip
    (real CLI re-login, the Claude Keychain snapshot branch) — the
@@ -204,10 +208,24 @@ Settle those before rebuilding.
    (a schedule's name; owner turns untagged), and both movements are
    recorded in `<MANTA_HOME>/memory-history/<bot UUID>.json` (90
    days, ≤1000 rows, authors chat/kept; removed with the bot).
-   Driver 7/7. **Still open**: the forget action and tidy-up (L) —
-   Manta has no memory CLI or Settings memory editor yet, so there is
-   no sanctioned retirement surface; until one exists, an owner's
-   direct edit between turns becomes the next turn's baseline.
+   Driver 7/7. **Forget + undo done 2026-12-06** (stage-3
+   remainder; BENCHMARK §1 + the stage-3 UI memo): the settings
+   per-bot page gained 記憶 (current facts, each forgettable) and
+   記憶の履歴 (history rows with 元に戻す) groups in Orca's memory
+   surface shape. Forget removes the fact from the file and
+   records an `owner` row (put-back no longer resurrects it);
+   undo applies a row's inverse only while its added lines are
+   untouched by later rows (superseded rows refuse), and is itself
+   recorded as an `undo {of}` row — Orca's record-model semantics
+   in `bot-memory-record.ts`. Owner actions during a live turn are
+   also applied to that turn's snapshot
+   (`SessionManager.noteOwnerMemoryChange`), so the guard does not
+   overwrite them; the scheduled-thread snapshot is a closure local
+   and stays unadjusted (part of the recorded per-turn-snapshot
+   adaptation). Driver-stage3ui 37/37 covers the round trips.
+   **Still open**: tidy-up (L) — Orca's nightly bot-driven rewrite
+   job has no home in Manta yet. An owner's direct edit between
+   turns still becomes the next turn's baseline.
    Adaptations recorded in BENCHMARK: per-turn snapshot instead of
    Orca's persistent cross-turn record, and no secret-redaction of
    history rows (no redactor in Manta; the history never leaves the
@@ -310,6 +328,21 @@ Settle those before rebuilding.
     surface with SOUL/MEMORY viewers, the full-width transcript row
     model, focus-visible states, prompt submit-holds. BENCHMARK needs
     a UI section so this has acceptance criteria at all. (L, stageable)
+    **Progress**: tokens/primitives, the settings shell, and the
+    sidebar per-bot badges landed in the UI port (stages 1–2).
+    **Cross-bot "needs you" done 2026-12-06** (stage-3 remainder;
+    port-map adaptation A4(b), BENCHMARK §2 stage-3 memo): a
+    Needs-you section fixed at the top of the selected bot's chat
+    column lists every bot's pending approval / question / failure /
+    sign-in need with Orca's BotPanelSection/BotNeedRow anatomy and
+    needs-you-fold rules (approvals first, never folded, cap 5);
+    clicking a row jumps to that bot and its pending card. Renderer
+    only — approvals/questions/failures ride the existing session
+    event stream and journal, no new IPC. The MEMORY half of the
+    settings surface also landed with item 8's groups (facts +
+    history). **Still open**: the `App.tsx` split, a SOUL viewer,
+    the full-width transcript row model, focus-visible states,
+    prompt submit-holds, and a BENCHMARK UI section.
 13. **Small bundle**: suppress the tool-wide always-allow fallback
     when the provider offered no suggestions; ExitPlanMode denial
     copy + deny feedback text; re-anchor failure regexes to Orca's
@@ -319,8 +352,10 @@ Settle those before rebuilding.
     (Orca's dated memory artefact is the host-written item journal)
     and the leftover `workspace/` folder; `firstRun` for every new
     bot; honest worker ask-mode labelling (Codex sandbox-write is not
-    "ask"); delete-vs-live-dispatch guard; agy identity display from
-    the parsed credential; single source for the preload/renderer
+    "ask"); delete-vs-live-dispatch guard; ~~agy identity display from
+    the parsed credential~~ (done 2026-12-06, stage-3 remainder — the
+    token file is a JSON credential and Orca's codec reads it; see
+    BENCHMARK §3); single source for the preload/renderer
     bridge types. (mostly S)
 
 ## Known BENCHMARK misattributions (found by this inventory)

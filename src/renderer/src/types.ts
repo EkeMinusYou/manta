@@ -300,6 +300,40 @@ export interface LoginEventPayload {
   event: LoginEvent
 }
 
+/** One fact of a bot's MEMORY.md, as the settings memory surface shows it (main's bot-memory.ts). */
+export interface BotMemoryFactView {
+  line: number
+  text: string
+  date: string | null
+  source: string | null
+}
+
+export type BotMemoryAuthor =
+  | { kind: 'chat'; source: string | null }
+  | { kind: 'kept' }
+  | { kind: 'owner' }
+  | { kind: 'undo'; of: string }
+
+export interface BotMemoryLine {
+  line: string
+  after: string | null
+}
+
+/** One recorded MEMORY.md change, with its undo state resolved (main's bot-memory.ts). */
+export interface BotMemoryHistoryView {
+  id: string
+  at: number
+  by: BotMemoryAuthor
+  change: { added: BotMemoryLine[]; removed: BotMemoryLine[] }
+  undoable: boolean
+  undone: boolean
+}
+
+export interface BotMemorySurface {
+  facts: BotMemoryFactView[]
+  history: BotMemoryHistoryView[]
+}
+
 export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
@@ -337,6 +371,12 @@ export interface MantaBridge {
   dismissQuestion: (botName: string, requestId: string) => Promise<void>
   getPermissionRules: (botName: string) => Promise<PermissionRule[]>
   revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
+  getBotMemory: (botName: string) => Promise<BotMemorySurface>
+  forgetBotMemoryFact: (
+    botName: string,
+    fact: { line: number; text: string }
+  ) => Promise<BotMemorySurface>
+  undoBotMemoryHistoryRow: (botName: string, rowId: string) => Promise<BotMemorySurface>
   setBotProjects: (
     botName: string,
     projects: Array<{ path: string; name?: string }>,

@@ -219,8 +219,17 @@ export async function getLoginStatus(
  *   to the `https://api.openai.com/profile` claim's email (Orca's
  *   readCodexAuthIdentity reads the same claims). API-key accounts have
  *   no id_token and therefore no identity.
- * - Antigravity: the file store's token file is opaque and carries no
- *   readable identity, so there is nothing safe to show.
+ * - Antigravity: the token file is a JSON credential (Orca's
+ *   native-credential-codec.ts parses the same file): an `id_token`
+ *   — at the top level or inside the `token` object — whose payload
+ *   is a Google identity token. The email is read under Orca's rule
+ *   (issuer is Google, a subject is present, and the email counts
+ *   only when `email_verified` is true); when a refresh has dropped
+ *   the id_token, agy's own stored `id_token_email` is the fallback.
+ *   A file that does not parse as that shape (an opaque blob, a
+ *   keychain-only login) yields no identity. The read is of the file
+ *   store only — the same provisional scope as agyStatus above: a
+ *   login agy keeps in the macOS Keychain instead is not read here.
  */
 export interface AccountIdentity {
   email: string
@@ -260,6 +269,71 @@ function codexIdentity(dir: string): AccountIdentity | null {
   return null
 }
 
+/** Orca caps the agy credential it will decode at 64 KiB; same bound here. */
+const AGY_CREDENTIAL_MAX_BYTES = 64 * 1024
+
+/**
+ * The identity inside an agy token file's contents, or null when the
+ * contents are not the JSON credential agy writes (Orca's
+ * parseAntigravityNativeCredential + readIdentity, reduced to the
+ * identity projection): the credential is `{ id_token?, token? }`
+ * (a legacy grant keeps the token fields at the top level), the
+ * id_token is a Google identity token, and its email counts only
+ * when Google marked it verified. When no id_token survives — agy's
+ * refresh drops it — the file's own `id_token_email` stands in.
+ * Facts only: the subject is the stable Google account id the
+ * duplicate judgement compares; no token material is returned.
+ */
+function agyCredentialIdentity(
+  raw: string
+): { email?: string; subject?: string } | null {
+  if (Buffer.byteLength(raw, 'utf8') > AGY_CREDENTIAL_MAX_BYTES) return null
+  let data: unknown
+  try {
+    data = JSON.parse(raw) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(data)) return null
+  const legacy = !('token' in data) && !('auth_method' in data)
+  const token = legacy ? data : data['token']
+  const idToken = data['id_token'] ?? (isRecord(token) ? token['id_token'] : undefined)
+  const payload = jwtPayload(idToken)
+  let email: string | undefined
+  let subject: string | undefined
+  if (
+    payload &&
+    (payload['iss'] === 'accounts.google.com' ||
+      payload['iss'] === 'https://accounts.google.com') &&
+    nonEmptyString(payload['sub'])
+  ) {
+    subject = payload['sub']
+    if (payload['email_verified'] === true && nonEmptyString(payload['email'])) {
+      email = payload['email']
+    }
+  }
+  if (email === undefined && nonEmptyString(data['id_token_email'])) {
+    email = data['id_token_email']
+  }
+  if (email === undefined && subject === undefined) return null
+  return {
+    ...(email !== undefined ? { email } : {}),
+    ...(subject !== undefined ? { subject } : {})
+  }
+}
+
+function readAgyCredentialIdentity(dir: string): { email?: string; subject?: string } | null {
+  const raw = readTextFile(
+    join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  )
+  return raw === null ? null : agyCredentialIdentity(raw)
+}
+
+function agyIdentity(dir: string): AccountIdentity | null {
+  const identity = readAgyCredentialIdentity(dir)
+  return identity?.email ? { email: identity.email } : null
+}
+
 export function getAccountIdentity(
   provider: AgentKind,
   accountName: string
@@ -271,7 +345,7 @@ export function getAccountIdentity(
     case 'codex':
       return codexIdentity(dir)
     case 'antigravity':
-      return null
+      return agyIdentity(dir)
   }
 }
 
@@ -353,14 +427,17 @@ export function loginAuthChanged(
  *   account id — `tokens.account_id`, else the
  *   `https://api.openai.com/auth` claim's `chatgpt_account_id`, else
  *   the payload's own `chatgpt_account_id`.
- * - Antigravity: the token file is opaque; no facts can be read, so
- *   no duplicate judgement is possible (recorded in BENCHMARK §3).
+ * - Antigravity: the token file's Google identity (the same parse as
+ *   the display identity above): the email plus the id_token's
+ *   subject as the provider account id. A credential with neither
+ *   (an opaque blob, a keychain-only login) yields no facts, so no
+ *   duplicate judgement is possible for it.
  */
 export interface IdentityFacts {
   email?: string
   /** Claude Code only: oauthAccount.organizationUuid. */
   organizationUuid?: string
-  /** Codex only: the ChatGPT account id behind the login. */
+  /** Codex: the ChatGPT account id; Antigravity: the Google subject. */
   providerAccountId?: string
 }
 
@@ -411,6 +488,15 @@ function codexIdentityFacts(dir: string): IdentityFacts | null {
   }
 }
 
+function agyIdentityFacts(dir: string): IdentityFacts | null {
+  const identity = readAgyCredentialIdentity(dir)
+  if (!identity) return null
+  return {
+    ...(identity.email !== undefined ? { email: identity.email } : {}),
+    ...(identity.subject !== undefined ? { providerAccountId: identity.subject } : {})
+  }
+}
+
 export function readIdentityFacts(
   provider: AgentKind,
   accountName: string
@@ -422,7 +508,7 @@ export function readIdentityFacts(
     case 'codex':
       return codexIdentityFacts(dir)
     case 'antigravity':
-      return null
+      return agyIdentityFacts(dir)
   }
 }
 
@@ -435,9 +521,9 @@ function sameEmail(a: string, b: string): boolean {
  * Claude (isSameClaudeLogin): the emails must match, and the
  * organization UUIDs must match or be missing on either side — the
  * same person in two organisations is NOT the same login when both
- * sides name one. For Codex the provider account id decides when both
- * sides carry one; the email decides otherwise. No facts on either
- * side is never a match.
+ * sides name one. For Codex and Antigravity the provider account id
+ * decides when both sides carry one; the email decides otherwise.
+ * No facts on either side is never a match.
  */
 export function identityFactsMatch(
   provider: AgentKind,
@@ -453,15 +539,14 @@ export function identityFactsMatch(
       }
       return true
     }
-    case 'codex': {
+    case 'codex':
+    case 'antigravity': {
       if (a.providerAccountId && b.providerAccountId) {
         return a.providerAccountId === b.providerAccountId
       }
       if (a.email && b.email) return sameEmail(a.email, b.email)
       return false
     }
-    case 'antigravity':
-      return false
   }
 }
 

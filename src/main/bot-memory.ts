@@ -25,15 +25,22 @@ import { botDir, mantaHome, type BotDefinition } from './bots'
  *   rather than Orca's persistent cross-turn record. Manta loads
  *   MEMORY.md afresh at each session start, and this keeps the guard
  *   local to the turn that could have changed the file.
- * - Authors are `{ kind: 'chat', source }` and `{ kind: 'kept' }`.
- *   Orca's owner/bot/undo/tidy-up authors have no Manta surface yet:
- *   there is no memory CLI, Settings memory editor, forget action or
- *   tidy-up job. Until one exists, an owner edit made between turns
- *   simply becomes the next turn's snapshot baseline.
- * - History rows are not secret-redacted and are marked undoable in
- *   shape only: Manta has no redactor and no undo surface, and the
- *   history never leaves the owner's data folder. Adding either
- *   surface requires revisiting this.
+ * - Authors are `{ kind: 'chat', source }`, `{ kind: 'kept' }`,
+ *   `{ kind: 'owner' }` (a Settings forget) and `{ kind: 'undo', of }`
+ *   (a Settings undo of another row). Orca's bot/tidy-up authors
+ *   still have no Manta surface: there is no memory CLI and no
+ *   nightly tidy-up job. An owner edit made directly to the file
+ *   between turns simply becomes the next turn's snapshot baseline;
+ *   an owner change made through the Settings surface goes through
+ *   forgetBotMemoryFact / undoBotMemoryHistoryRow below, is recorded,
+ *   and is also applied to any in-flight turn's snapshot
+ *   (SessionManager.noteOwnerMemoryChange), so the guard cannot put
+ *   back what the owner just retired — Orca gets the same guarantee
+ *   by routing every change through its one persistent record.
+ * - History rows are not secret-redacted: Manta has no redactor, and
+ *   the history never leaves the owner's data folder. Undoability is
+ *   therefore always true in shape; Orca's redaction-driven
+ *   undoable=false has no Manta counterpart yet.
  */
 
 export const BOT_MEMORY_SOURCE_SEPARATOR = ' · from: '
@@ -62,6 +69,8 @@ export interface BotMemoryChange {
 export type BotMemoryAuthor =
   | { kind: 'chat'; source: string | null }
   | { kind: 'kept' }
+  | { kind: 'owner' }
+  | { kind: 'undo'; of: string }
 
 export interface BotMemoryHistoryRow {
   id: string
@@ -287,12 +296,17 @@ function isHistoryRow(value: unknown): value is BotMemoryHistoryRow {
   const row = value as Record<string, unknown>
   const by = row['by'] as Record<string, unknown> | null
   const change = row['change'] as Record<string, unknown> | null
+  const authorOk =
+    !!by &&
+    (by['kind'] === 'chat' ||
+      by['kind'] === 'kept' ||
+      by['kind'] === 'owner' ||
+      (by['kind'] === 'undo' && typeof by['of'] === 'string'))
   return (
     typeof row['id'] === 'string' &&
     typeof row['at'] === 'number' &&
     typeof row['undoable'] === 'boolean' &&
-    !!by &&
-    (by['kind'] === 'chat' || by['kind'] === 'kept') &&
+    authorOk &&
     !!change &&
     Array.isArray(change['added']) &&
     Array.isArray(change['removed'])
@@ -380,4 +394,148 @@ export function guardBotMemory(
     console.warn(`[bots] memory guard failed for ${bot.name}`, error)
   }
   return null
+}
+
+/** One fact of a bot's MEMORY.md, as the Settings memory surface shows it. */
+export interface BotMemoryFactView {
+  /** The fact's line index in the file as read (the forget handle). */
+  line: number
+  /** The fact's own words, without bullet, date or source suffix. */
+  text: string
+  date: string | null
+  source: string | null
+}
+
+/** A bot's current MEMORY.md facts, in file order. */
+export function listBotMemoryFacts(botName: string): BotMemoryFactView[] {
+  const text = readBotMemoryText(botName)
+  if (text === null) return []
+  const { lines } = splitLines(text)
+  const facts = lineFacts(lines)
+  const views: BotMemoryFactView[] = []
+  facts.forEach((fact, line) => {
+    if (fact) {
+      views.push({ line, text: fact.text, date: fact.date, source: fact.source })
+    }
+  })
+  return views
+}
+
+/**
+ * One compare-and-write mutation of MEMORY.md, the shape the guard
+ * uses: `make` computes the next text from the current one, and the
+ * write lands only if the file still holds what was read. Returns the
+ * change that actually landed (possibly empty), or null when the file
+ * is missing or kept changing under the mutation.
+ */
+function mutateBotMemory(
+  botName: string,
+  make: (current: string) => string
+): BotMemoryChange | null {
+  try {
+    for (let attempt = 0; attempt < REWRITE_ATTEMPTS; attempt += 1) {
+      const current = readBotMemoryText(botName)
+      if (current === null) return null
+      const next = make(current)
+      if (next === current) return { added: [], removed: [] }
+      if (readBotMemoryText(botName) !== current) continue
+      writeFileSync(botMemoryPath(botName), next)
+      if (readBotMemoryText(botName) !== next) continue
+      return botMemoryChange(current, next)
+    }
+  } catch (error) {
+    console.warn(`[bots] memory change failed for ${botName}`, error)
+  }
+  return null
+}
+
+/**
+ * The owner's Forget (Orca's forgetBotMemoryFact through its record):
+ * take one fact out of MEMORY.md for good and record the removal as
+ * an owner change, so the movement is visible — and undoable — in the
+ * history. The fact is found by its recorded line when that line
+ * still holds the same fact, else by its words. Returns the change
+ * that landed, or null when the fact is no longer there (or the file
+ * could not be rewritten); the caller feeds a landed change to
+ * SessionManager.noteOwnerMemoryChange so an in-flight turn's guard
+ * cannot resurrect the fact.
+ */
+export function forgetBotMemoryFact(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  fact: { line: number; text: string }
+): BotMemoryChange | null {
+  const key = factKey(fact.text)
+  const made = mutateBotMemory(bot.name, (current) => {
+    const { lines, eol } = splitLines(current)
+    const facts = lineFacts(lines)
+    let at = -1
+    if (facts[fact.line] && factKey(facts[fact.line]!.text) === key) {
+      at = fact.line
+    } else {
+      at = facts.findIndex((parts) => parts !== null && factKey(parts.text) === key)
+    }
+    if (at < 0) return current
+    lines.splice(at, 1)
+    return lines.join(eol)
+  })
+  if (made === null || (made.added.length === 0 && made.removed.length === 0)) return null
+  appendBotMemoryHistory(bot.id, { kind: 'owner' }, made)
+  return made
+}
+
+/** A history row as the Settings surface shows it: the row, plus whether an Undo already settled it. */
+export type BotMemoryHistoryView = BotMemoryHistoryRow & { undone: boolean }
+
+/** A bot's recorded MEMORY.md changes, newest first, with undo state resolved. */
+export function listBotMemoryHistoryView(botId: string): BotMemoryHistoryView[] {
+  const rows = listBotMemoryHistory(botId)
+  const undone = new Set(
+    rows.flatMap((row) => (row.by.kind === 'undo' ? [row.by.of] : []))
+  )
+  return rows.map((row) => ({ ...row, undone: undone.has(row.id) }))
+}
+
+/**
+ * The owner's Undo of one history row (Orca's record undo, adapted to
+ * the per-turn snapshot model): put back what the row changed, but
+ * only where later changes have not already touched those lines — a
+ * row whose additions are partly gone or rewritten is superseded,
+ * and then none of its removals come back either. The undo itself is
+ * recorded as a new row (`{ kind: 'undo', of }`), never by rewriting
+ * the row it settles. Returns the change that landed, or null when
+ * there was nothing left to undo.
+ */
+export function undoBotMemoryHistoryRow(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  rowId: string
+): BotMemoryChange | null {
+  const rows = listBotMemoryHistory(bot.id)
+  const index = rows.findIndex((row) => row.id === rowId)
+  const row = rows[index]
+  if (!row || !row.undoable) return null
+  if (rows.some((candidate) => candidate.by.kind === 'undo' && candidate.by.of === rowId)) {
+    return null
+  }
+  const later = new Set(
+    rows
+      .slice(0, index)
+      .flatMap(({ change }) => [...change.added, ...change.removed].map(({ line }) => rawFactKey(line)))
+  )
+  const made = mutateBotMemory(bot.name, (current) => {
+    const present = new Set(lineKeys(splitLines(current).lines))
+    const live = row.change.added.filter(({ line }) => {
+      const key = rawFactKey(line)
+      return key !== null && present.has(key) && !later.has(key)
+    })
+    const superseded = live.length < row.change.added.length
+    return applyBotMemoryChange(current, {
+      added: superseded
+        ? []
+        : row.change.removed.filter(({ line }) => !later.has(rawFactKey(line))),
+      removed: live
+    })
+  })
+  if (made === null || (made.added.length === 0 && made.removed.length === 0)) return null
+  appendBotMemoryHistory(bot.id, { kind: 'undo', of: rowId }, made)
+  return made
 }

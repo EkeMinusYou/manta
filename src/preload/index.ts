@@ -1,5 +1,9 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
+import type {
+  BotMemoryFactView,
+  BotMemoryHistoryView
+} from '../main/bot-memory'
 import type { BotSummary, CreateBotInput, WorkerDefinitionInput } from '../main/bots'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
@@ -14,6 +18,8 @@ import type { DispatchSummary } from '../main/workers'
 
 export type {
   ApprovalDecision,
+  BotMemoryFactView,
+  BotMemoryHistoryView,
   DispatchSummary,
   JournalMessage,
   LoginEvent,
@@ -25,6 +31,11 @@ export type {
   ScheduleSummary,
   SessionEvent,
   WorkerDefinitionInput
+}
+
+export interface BotMemorySurface {
+  facts: BotMemoryFactView[]
+  history: BotMemoryHistoryView[]
 }
 
 export interface SessionEventPayload {
@@ -84,6 +95,12 @@ export interface MantaApi {
   dismissQuestion: (botName: string, requestId: string) => Promise<void>
   getPermissionRules: (botName: string) => Promise<PermissionRule[]>
   revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
+  getBotMemory: (botName: string) => Promise<BotMemorySurface>
+  forgetBotMemoryFact: (
+    botName: string,
+    fact: { line: number; text: string }
+  ) => Promise<BotMemorySurface>
+  undoBotMemoryHistoryRow: (botName: string, rowId: string) => Promise<BotMemorySurface>
   setBotProjects: (
     botName: string,
     projects: Array<{ path: string; name?: string }>,
@@ -159,6 +176,12 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:revokePermissionRule', botName, index) as Promise<
       PermissionRule[]
     >,
+  getBotMemory: (botName) =>
+    ipcRenderer.invoke('bots:memory', botName) as Promise<BotMemorySurface>,
+  forgetBotMemoryFact: (botName, fact) =>
+    ipcRenderer.invoke('bots:memoryForget', botName, fact) as Promise<BotMemorySurface>,
+  undoBotMemoryHistoryRow: (botName, rowId) =>
+    ipcRenderer.invoke('bots:memoryUndo', botName, rowId) as Promise<BotMemorySurface>,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>

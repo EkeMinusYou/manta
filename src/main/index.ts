@@ -24,7 +24,15 @@ import {
   type CreateBotInput,
   type WorkerDefinitionInput
 } from './bots'
-import { removeBotMemoryHistory } from './bot-memory'
+import {
+  forgetBotMemoryFact,
+  listBotMemoryFacts,
+  listBotMemoryHistoryView,
+  removeBotMemoryHistory,
+  undoBotMemoryHistoryRow,
+  type BotMemoryFactView,
+  type BotMemoryHistoryView
+} from './bot-memory'
 import { isValidThreadId, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
@@ -369,6 +377,37 @@ void app.whenReady().then(() => {
       return removePermissionRule(botName, index)
     }
   )
+  // The bot's memory surface (BENCHMARK §1): the current MEMORY.md
+  // facts and the out-of-home change history, for the settings 記憶
+  // groups. A forget / an undo lands in the file, is recorded in the
+  // history, and is also applied to any in-flight turn's snapshot so
+  // the turn-end guard cannot resurrect what the owner retired; each
+  // handler answers with the fresh surface, so the page re-renders
+  // from the record, not from optimism.
+  const memorySurface = (
+    bot: ReturnType<typeof findBot>
+  ): { facts: BotMemoryFactView[]; history: BotMemoryHistoryView[] } => ({
+    facts: listBotMemoryFacts(bot.name),
+    history: listBotMemoryHistoryView(bot.id)
+  })
+  ipcMain.handle('bots:memory', (_event, botName: string) => {
+    return memorySurface(findBot(botName))
+  })
+  ipcMain.handle(
+    'bots:memoryForget',
+    (_event, botName: string, fact: { line: number; text: string }) => {
+      const bot = findBot(botName)
+      const made = forgetBotMemoryFact(bot, fact)
+      if (made) sessions.noteOwnerMemoryChange(botName, made)
+      return memorySurface(bot)
+    }
+  )
+  ipcMain.handle('bots:memoryUndo', (_event, botName: string, rowId: string) => {
+    const bot = findBot(botName)
+    const made = undoBotMemoryHistoryRow(bot, rowId)
+    if (made) sessions.noteOwnerMemoryChange(botName, made)
+    return memorySurface(bot)
+  })
   // Schedules (BENCHMARK §5): per-bot definitions in the bot folder,
   // edited as a whole list from the settings surface; the scheduler
   // re-reads them from disk on every pass, so edits apply at once.

@@ -15,7 +15,12 @@ import {
   type BotDefinition
 } from './bots'
 import { AcpPeer, AcpRpcError } from './acp'
-import { guardBotMemory, readBotMemoryText } from './bot-memory'
+import {
+  applyBotMemoryChange,
+  guardBotMemory,
+  readBotMemoryText,
+  type BotMemoryChange
+} from './bot-memory'
 import {
   claudeTranscriptExists,
   createClaudeUserMessageQueue,
@@ -4681,6 +4686,24 @@ export class SessionManager {
     state.holdQueue = false
     this.emitQueue(bot.name)
     this.dispatchNext(bot.name)
+  }
+
+  /**
+   * An owner memory change from the Settings surface (a forget, an
+   * undo) also lands in the in-flight turn's snapshot: the turn-end
+   * guard diffs the live file against this snapshot, so a fact the
+   * owner just retired must leave the snapshot too, or the guard
+   * would put it back as if the turn had lost it. Orca gets the same
+   * guarantee by routing every change through its one persistent
+   * record; Manta's per-turn snapshot is the record a turn consults,
+   * so the change is applied to it directly. (A scheduled run's
+   * thread snapshot is a closure local to runScheduled and is not
+   * adjusted — the recorded per-turn-snapshot adaptation.)
+   */
+  noteOwnerMemoryChange(botName: string, change: BotMemoryChange): void {
+    const state = this.runStates.get(botName)
+    if (!state || state.memoryBefore === undefined || state.memoryBefore === null) return
+    state.memoryBefore = applyBotMemoryChange(state.memoryBefore, change)
   }
 
   /**
