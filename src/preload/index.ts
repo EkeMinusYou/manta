@@ -1,9 +1,9 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { BotSummary, CreateBotInput } from '../main/bots'
 import type { LoginEvent } from '../main/login'
-import type { SessionEvent } from '../main/sessions'
+import type { ApprovalDecision, SessionEvent } from '../main/sessions'
 
-export type { LoginEvent, SessionEvent }
+export type { ApprovalDecision, LoginEvent, SessionEvent }
 
 export interface SessionEventPayload {
   botName: string
@@ -23,6 +23,11 @@ export interface MantaApi {
   sendLoginInput: (botName: string, text: string) => Promise<void>
   cancelLogin: (botName: string) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
+  respondApproval: (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ) => Promise<void>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }
@@ -37,6 +42,8 @@ const api: MantaApi = {
   cancelLogin: (botName) => ipcRenderer.invoke('bots:loginCancel', botName) as Promise<void>,
   sendMessage: (botName, text) =>
     ipcRenderer.invoke('session:send', botName, text) as Promise<void>,
+  respondApproval: (botName, requestId, decision) =>
+    ipcRenderer.invoke('session:approval', botName, requestId, decision) as Promise<void>,
   onSessionEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: SessionEventPayload): void =>
       callback(payload)

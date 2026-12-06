@@ -243,6 +243,43 @@ body {
   color: inherit;
 }
 
+.approval-panel {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(255, 176, 0, 0.1);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.approval-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.approval-summary {
+  font-size: 13px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.approval-detail {
+  margin: 0;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  opacity: 0.8;
+}
+
 .chat-empty {
   flex: 1;
   display: flex;

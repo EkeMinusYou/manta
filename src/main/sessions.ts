@@ -4,11 +4,21 @@ import { join } from 'node:path'
 import { resolveAgentBinary, spawnPath } from './agents'
 import { agentEnv, botDir, botWorkspaceDir, type BotDefinition } from './bots'
 
+export type ApprovalDecision = 'allow' | 'deny'
+
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
   | { type: 'error'; message: string }
   | { type: 'exit' }
+  | {
+      type: 'approval_request'
+      requestId: string
+      toolName: string
+      summary: string
+      detail: string
+    }
+  | { type: 'approval_resolved'; requestId: string; decision: ApprovalDecision | 'dismissed' }
 
 type Emit = (event: SessionEvent) => void
 type Listener = (botName: string, event: SessionEvent) => void
@@ -33,7 +43,48 @@ function botInstructions(bot: BotDefinition): string {
 
 interface BotSession {
   send: (text: string) => void
+  /** Answer a pending tool-approval request, when the agent supports it. */
+  respondApproval?: (requestId: string, decision: ApprovalDecision) => void
   dispose: () => void
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** One-line description of what a tool call wants to do, for the prompt UI. */
+function approvalSummary(
+  toolName: string,
+  input: Record<string, unknown>,
+  description?: string
+): string {
+  if (description) return description
+  const pick = (key: string): string | null =>
+    typeof input[key] === 'string' ? (input[key] as string) : null
+  switch (toolName) {
+    case 'Bash':
+      return pick('command') ?? toolName
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+    case 'NotebookEdit':
+      return pick('file_path') ?? toolName
+    case 'Glob':
+    case 'Grep':
+      return pick('pattern') ?? toolName
+    case 'WebFetch':
+      return pick('url') ?? toolName
+    case 'WebSearch':
+      return pick('query') ?? toolName
+    default:
+      return toolName
+  }
+}
+
+/** The full tool input as pretty JSON, capped so the prompt stays readable. */
+function approvalDetail(input: Record<string, unknown>): string {
+  const text = JSON.stringify(input, null, 2)
+  return text.length > 2000 ? text.slice(0, 2000) + '\n…' : text
 }
 
 /**
@@ -44,6 +95,8 @@ interface BotSession {
 class ClaudeSession implements BotSession {
   private child: ChildProcess | null = null
   private buffer = ''
+  /** requestId → the tool input as received, echoed back as updatedInput on allow. */
+  private pendingApprovals = new Map<string, Record<string, unknown>>()
 
   constructor(
     private bot: BotDefinition,
@@ -69,6 +122,12 @@ class ClaudeSession implements BotSession {
       '--permission-mode',
       this.bot.permissionMode === 'full' ? 'bypassPermissions' : 'default'
     ]
+    if (this.bot.permissionMode !== 'full') {
+      // Without this flag the CLI never emits can_use_tool control requests:
+      // tools that resolve to "ask" are auto-denied instead. With it, the
+      // permission decision is delegated to this host over stdin/stdout.
+      args.push('--permission-prompt-tool', 'stdio')
+    }
     const instructions = botInstructions(this.bot)
     if (instructions) args.push('--append-system-prompt', instructions)
 
@@ -83,10 +142,18 @@ class ClaudeSession implements BotSession {
     })
     child.on('exit', () => {
       if (this.child === child) this.child = null
+      for (const requestId of this.pendingApprovals.keys()) {
+        this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+      }
+      this.pendingApprovals.clear()
       this.emit({ type: 'exit' })
     })
     this.child = child
     return child
+  }
+
+  private writeLine(value: unknown): void {
+    this.child?.stdin?.write(JSON.stringify(value) + '\n')
   }
 
   private onData(chunk: Buffer): void {
@@ -103,6 +170,13 @@ class ClaudeSession implements BotSession {
   private handleLine(line: string): void {
     let msg: {
       type?: string
+      request_id?: string
+      request?: {
+        subtype?: string
+        tool_name?: string
+        input?: unknown
+        description?: string
+      }
       event?: { type?: string; delta?: { type?: string; text?: string } }
       is_error?: boolean
       result?: unknown
@@ -112,7 +186,14 @@ class ClaudeSession implements BotSession {
     } catch {
       return
     }
-    if (
+    if (msg.type === 'control_request') {
+      this.handleControlRequest(msg.request_id, msg.request)
+    } else if (msg.type === 'control_cancel_request') {
+      // The CLI withdrew a request (e.g. the turn moved on): drop the prompt.
+      if (typeof msg.request_id === 'string' && this.pendingApprovals.delete(msg.request_id)) {
+        this.emit({ type: 'approval_resolved', requestId: msg.request_id, decision: 'dismissed' })
+      }
+    } else if (
       msg.type === 'stream_event' &&
       msg.event?.type === 'content_block_delta' &&
       msg.event.delta?.type === 'text_delta' &&
@@ -130,18 +211,81 @@ class ClaudeSession implements BotSession {
     }
   }
 
+  /**
+   * The stream-json control protocol (Claude Code 2.1.x): the CLI sends
+   * {"type":"control_request","request_id":…,"request":{"subtype":"can_use_tool",…}}
+   * and blocks the tool call until the host answers with a control_response
+   * echoing the same request_id. Every control request must be answered —
+   * an unanswered one stalls the turn — so subtypes Manta does not handle
+   * get an immediate error response instead of a prompt.
+   */
+  private handleControlRequest(
+    requestId: string | undefined,
+    request: { subtype?: string; tool_name?: string; input?: unknown; description?: string } | undefined
+  ): void {
+    if (typeof requestId !== 'string' || !requestId) return
+    if (request?.subtype !== 'can_use_tool') {
+      this.writeLine({
+        type: 'control_response',
+        response: {
+          subtype: 'error',
+          request_id: requestId,
+          error: `Unsupported control request subtype: ${request?.subtype ?? 'unknown'}`
+        }
+      })
+      return
+    }
+    const input = isRecord(request.input) ? request.input : {}
+    this.pendingApprovals.set(requestId, input)
+    const toolName =
+      typeof request.tool_name === 'string' && request.tool_name ? request.tool_name : 'tool'
+    this.emit({
+      type: 'approval_request',
+      requestId,
+      toolName,
+      summary: approvalSummary(
+        toolName,
+        input,
+        typeof request.description === 'string' ? request.description : undefined
+      ),
+      detail: approvalDetail(input)
+    })
+  }
+
+  /**
+   * Answer a can_use_tool request. Allow must echo the tool input back as
+   * updatedInput (the CLI rejects a bare {"behavior":"allow"}); deny must
+   * carry a message, which becomes the tool's error result.
+   */
+  respondApproval(requestId: string, decision: ApprovalDecision): void {
+    const input = this.pendingApprovals.get(requestId)
+    if (input === undefined) return
+    this.pendingApprovals.delete(requestId)
+    this.writeLine({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response:
+          decision === 'allow'
+            ? { behavior: 'allow', updatedInput: input }
+            : { behavior: 'deny', message: 'The user declined this tool call.' }
+      }
+    })
+    this.emit({ type: 'approval_resolved', requestId, decision })
+  }
+
   send(text: string): void {
     const child = this.ensure()
     if (!child) return
-    const line =
-      JSON.stringify({
-        type: 'user',
-        message: { role: 'user', content: [{ type: 'text', text }] }
-      }) + '\n'
-    child.stdin?.write(line)
+    this.writeLine({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text }] }
+    })
   }
 
   dispose(): void {
+    this.pendingApprovals.clear()
     this.child?.kill()
     this.child = null
   }
@@ -312,6 +456,16 @@ export class SessionManager {
       this.sessions.set(bot.name, session)
     }
     session.send(text)
+  }
+
+  /**
+   * Forward an approval decision to the bot's session. Only Claude Code
+   * sessions implement it: Codex runs one `codex exec` per turn with
+   * --sandbox workspace-write in ask mode and has no interactive approval
+   * channel, so a decision for a Codex bot is a no-op by design.
+   */
+  respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
+    this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
   }
 
   disposeAll(): void {

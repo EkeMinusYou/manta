@@ -24,11 +24,21 @@ export interface CreateBotInput {
   permissionMode: PermissionMode
 }
 
+export type ApprovalDecision = 'allow' | 'deny'
+
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
   | { type: 'error'; message: string }
   | { type: 'exit' }
+  | {
+      type: 'approval_request'
+      requestId: string
+      toolName: string
+      summary: string
+      detail: string
+    }
+  | { type: 'approval_resolved'; requestId: string; decision: ApprovalDecision | 'dismissed' }
 
 export interface SessionEventPayload {
   botName: string
@@ -53,6 +63,11 @@ export interface MantaBridge {
   sendLoginInput: (botName: string, text: string) => Promise<void>
   cancelLogin: (botName: string) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
+  respondApproval: (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ) => Promise<void>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }

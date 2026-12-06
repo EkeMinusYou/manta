@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { getLoginStatus } from './auth'
 import { createBot, listBots, type BotSummary, type CreateBotInput } from './bots'
 import { LoginManager } from './login'
-import { SessionManager } from './sessions'
+import { SessionManager, type ApprovalDecision } from './sessions'
 
 const sessions = new SessionManager((botName, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -68,6 +68,14 @@ void app.whenReady().then(() => {
     if (!bot) throw new Error(`Unknown bot: ${botName}`)
     sessions.send(bot, text)
   })
+  ipcMain.handle(
+    'session:approval',
+    (_event, botName: string, requestId: string, decision: ApprovalDecision) => {
+      const bot = listBots().find((candidate) => candidate.name === botName)
+      if (!bot) throw new Error(`Unknown bot: ${botName}`)
+      sessions.respondApproval(bot, requestId, decision === 'allow' ? 'allow' : 'deny')
+    }
+  )
 
   createWindow()
 

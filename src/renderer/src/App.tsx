@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AgentKind, BotSummary, PermissionMode } from './types'
+import type { AgentKind, ApprovalDecision, BotSummary, PermissionMode } from './types'
 
 interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
   text: string
+}
+
+interface PendingApproval {
+  requestId: string
+  toolName: string
+  summary: string
+  detail: string
 }
 
 interface LoginRun {
@@ -24,6 +31,7 @@ export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
+  const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
   const [draft, setDraft] = useState('')
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -56,8 +64,33 @@ export default function App(): React.JSX.Element {
           [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
         }))
         setBusy((prev) => ({ ...prev, [botName]: false }))
-      } else if (event.type === 'turn_end' || event.type === 'exit') {
+      } else if (event.type === 'approval_request') {
+        setApprovals((prev) => {
+          const list = prev[botName] ?? []
+          if (list.some((item) => item.requestId === event.requestId)) return prev
+          return {
+            ...prev,
+            [botName]: [
+              ...list,
+              {
+                requestId: event.requestId,
+                toolName: event.toolName,
+                summary: event.summary,
+                detail: event.detail
+              }
+            ]
+          }
+        })
+      } else if (event.type === 'approval_resolved') {
+        setApprovals((prev) => ({
+          ...prev,
+          [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== event.requestId)
+        }))
+      } else if (event.type === 'turn_end') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
+      } else if (event.type === 'exit') {
+        setBusy((prev) => ({ ...prev, [botName]: false }))
+        setApprovals((prev) => ({ ...prev, [botName]: [] }))
       }
     })
     return off
@@ -97,6 +130,7 @@ export default function App(): React.JSX.Element {
   const currentMessages = current ? (messages[current.name] ?? []) : []
   const currentBusy = current ? (busy[current.name] ?? false) : false
   const currentLogin = current ? (loginRuns[current.name] ?? null) : null
+  const currentApprovals = current ? (approvals[current.name] ?? []) : []
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -146,6 +180,22 @@ export default function App(): React.JSX.Element {
     const code = loginCode
     setLoginCode('')
     await window.manta.sendLoginInput(current.name, code)
+  }
+
+  const handleApproval = async (
+    requestId: string,
+    decision: ApprovalDecision
+  ): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    // Remove the prompt right away; the approval_resolved event would also
+    // remove it, and the main process ignores a decision for a request that
+    // is no longer pending.
+    setApprovals((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.respondApproval(botName, requestId, decision)
   }
 
   const dismissLogin = (): void => {
@@ -294,6 +344,32 @@ export default function App(): React.JSX.Element {
               ))}
               <div ref={messagesEndRef} />
             </div>
+            {currentApprovals.map((approval) => (
+              <div key={approval.requestId} className="approval-panel">
+                <div className="approval-head">
+                  <span className="approval-title">
+                    ツールの使用許可：{approval.toolName}
+                  </span>
+                  <span className="chat-header-spacer" />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleApproval(approval.requestId, 'allow')}
+                  >
+                    許可
+                  </button>
+                  <button
+                    className="header-button"
+                    onClick={() => void handleApproval(approval.requestId, 'deny')}
+                  >
+                    拒否
+                  </button>
+                </div>
+                <div className="approval-summary">{approval.summary}</div>
+                {approval.detail && approval.detail !== '{}' && (
+                  <pre className="approval-detail">{approval.detail}</pre>
+                )}
+              </div>
+            ))}
             {currentLogin && (
               <div className="login-panel">
                 <div className="login-panel-head">

@@ -29,11 +29,17 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | ストリーミング | 応答が逐次流れて表示される | 済 |
 | Markdown 表示 | 応答が整形されて読める（コードブロック、リスト等） | 未 |
 | ツール実行の表示 | 道具を使ったことが分かる表示が出る | 未 |
-| 承認の提示 | 権限モードが承認ありの場合、道具の使用可否をその場で聞く | 未 |
+| 承認の提示 | 権限モードが承認ありの場合、道具の使用可否をその場で聞く | 部分 |
 | 作業中表示 | 応答中であることが分かる | 部分（…表示のみ） |
 | エラーの提示 | ログイン切れ等の失敗が理由とともに表示される | 済 |
 | 会話の永続化 | アプリを再起動しても会話が残る | 未 |
 | セッション再開 | アプリ再起動後も文脈を引き継いで話せる | 未 |
+
+実装メモ（2026-12-06、承認の提示）：
+- 承認フローは `src/main/sessions.ts` の ClaudeSession。ask モードでは spawn に `--permission-prompt-tool stdio` を付ける（これが無いと CLI は can_use_tool を送らず、ask になる道具を自動で拒否する）。CLI からの `control_request`（subtype: can_use_tool）を受けたら、ツール名・要約（CLI の description を優先し、無ければ Bash の command や file_path 等から生成）・入力の詳細を `approval_request` イベントとして画面に上げ、元の input は main 側に保持する。所有者が許可したら `control_response`（subtype: success）で `{"behavior":"allow","updatedInput": 元の input}` を、拒否したら `{"behavior":"deny","message": …}` を stdin に書き戻す（allow の updatedInput と deny の message はどちらも必須）。can_use_tool 以外の control_request にも error 応答を即返し、ターンを止めない。`control_cancel_request` やプロセス終了時は、保留中のプロンプトを dismissed として片付ける。画面側はチャット下部の承認パネル（ツール名・要約・詳細・許可／拒否ボタン）で、ログインのパネルと同じ流儀。
+- プロトコルの根拠は Claude Code 2.1.150 での実機検証記録（clide の spike 文書）と Agent SDK の canUseTool の作法。ただしこのプロトコルは非公開でバージョンにより変わり得ること、対象の CLI（Mac の 2.1.335）では未照合なことから、ログイン済み Claude Bot での実ツール承認の確認が済むまで状態は「部分」とする。VM 側では fake CLI に対するドライバ検証で allow／deny／未知 subtype の往復を確認済み。
+- Codex には対話式の承認チャネルが無い（ask モードは `codex exec --sandbox workspace-write` で回す設計）。承認の提示は Claude Code セッションのみが対象で、Codex 側は従来どおり。
+- AskUserQuestion も同じ can_use_tool チャネルに乗るが、現状は通常のツールとして許可／拒否の対象になる（選択肢 UI と answers の差し戻しは未対応）。
 
 ## 3. アカウントとログイン
 
