@@ -40,6 +40,14 @@ as a bug.
   grants to survive restarts, and writing them into Claude's settings
   would leak across bots sharing an account. The rule *matching*
   semantics are Manta's reconstruction and still need a real-CLI probe.
+- **Codex ask-mode sandbox is `workspace-write`, not Orca's read-only
+  chat Ask.** A Manta bot's home is its workspace: its own memory
+  files (SOUL.md / MEMORY.md / memory/) must be writable without a
+  prompt, or every memory update becomes an approval. The rest of
+  Orca's ask policy is unchanged (`approvalPolicy: 'on-request'`,
+  `approvalsReviewer: 'user'`), and escalation beyond the sandbox —
+  the part that matters — asks through the app-server channel.
+  (BENCHMARK §2, app-server implementation memo.)
 - **No automatic account switch on usage limit** (it presumes a global
   active pointer). Detection + guidance only. (BENCHMARK §2 G8.)
 - **Conversation journal is a per-bot `conversation.jsonl`**, not
@@ -77,11 +85,17 @@ agy Keychain precedence, `agy acp --login` over pipes,
 `claude auth login --claudeai`, the Claude 2.1.335 control protocol).
 Settle those before rebuilding.
 
-1. **Codex transport: `codex exec` one-shot → persistent app-server.**
+1. ~~**Codex transport: `codex exec` one-shot → persistent app-server.**~~
+   **Done 2026-12-06** (BENCHMARK §2, app-server implementation memo).
    The "Codex has no approval channel" premise was wrong — the
-   app-server has approval requests, elicitation, and questions. Codex
-   ask mode currently never asks. (L) First, remove the invented
-   120-second wall-clock turn timeout. (S)
+   app-server has approval requests, elicitation, and questions, all
+   now routed through the shared approval/question plumbing; resume
+   errors are discriminated by shape (no-rollout / archived / busy)
+   instead of guessed; stop is `turn/interrupt`. The invented
+   120-second wall-clock turn timeout is removed. Remaining: the
+   real-machine round trip (the status stays 部分 until then, per
+   the AGENTS.md rule), and the one-shot worker runner in workers.ts
+   still uses `codex exec` — that is item 10's surface, not this one.
 2. **Claude login status: add the macOS Keychain branch** Orca reads
    first (`Claude Code-credentials-<sha256(dir)[:8]>`), and delete
    Keychain items when an account is deleted. (M/S, after probes)

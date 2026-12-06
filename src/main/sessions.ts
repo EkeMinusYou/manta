@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveAgentBinary, spawnPath } from './agents'
@@ -70,7 +71,7 @@ export type SessionEvent =
        * the classified kind (failures.ts): the chat renders guidance
        * for it, and the journal records the kind on the system line.
        * Absent only for host-generated messages that carry no provider
-       * failure (e.g. the Codex stall timeout).
+       * failure.
        */
       type: 'error'
       message: string
@@ -1196,27 +1197,38 @@ class ClaudeSession implements BotSession {
 }
 
 /**
- * Codex runs one `codex exec` process per turn; the thread id from the first
- * turn is resumed on later turns. CODEX_HOME points at the bot's account
- * folder — outside the home, and never named in anything the bot reads.
- * The process cwd is the bot home (the Orca shape), so the agent can read
- * and update its own SOUL.md / MEMORY.md / memory/ files during the
- * session; the bot's instructions are mirrored into the home AGENTS.md,
- * which Codex reads on its own.
+ * Codex runs as one long-lived `codex app-server` process per bot — the
+ * transport Orca drives it with — speaking JSON-RPC over stdio. The
+ * app-server is what gives Codex an interactive channel: approvals
+ * (item/commandExecution/requestApproval, item/fileChange/requestApproval),
+ * questions (item/tool/requestUserInput) and MCP elicitation arrive as
+ * server-initiated requests and are routed through the same approval /
+ * question plumbing as the other providers. CODEX_HOME points at the
+ * bot's account folder — outside the home, and never named in anything
+ * the bot reads. The process cwd is the bot home (the Orca shape), so
+ * the agent can read and update its own SOUL.md / MEMORY.md / memory/
+ * files during the session; the bot's instructions are mirrored into
+ * the home AGENTS.md, which Codex reads on its own.
+ *
+ * There is no wall-clock limit on a turn: a long turn is a working
+ * turn. (The earlier exec-based transport killed turns at 120 seconds;
+ * Orca has no such cap, and neither do Manta's other providers.)
  */
-/** A Codex turn that produces nothing for this long is treated as stalled. */
-const CODEX_TURN_TIMEOUT_MS = 120_000
+/** How long the app-server gets to answer `initialize` (Orca's handshake bound). */
+const CODEX_INITIALIZE_TIMEOUT_MS = 15_000
+/** How long a stop's turn/interrupt gets to land before the tree is killed. */
+const CODEX_STOP_GRACE_MS = 3000
 
-/** The subset of a Codex exec `--json` item this host reads. */
-interface CodexItem {
+/** The subset of an app-server item this host reads (the camelCase wire shape). */
+interface CodexAppItem {
   id?: string
   type?: string
   text?: string
   command?: string
-  aggregated_output?: string
-  exit_code?: number | null
+  aggregatedOutput?: string | null
+  exitCode?: number | null
   status?: string
-  changes?: { path?: string; kind?: string }[]
+  changes?: { path?: string; kind?: unknown }[]
   server?: string
   tool?: string
   query?: string
@@ -1225,43 +1237,198 @@ interface CodexItem {
   error?: unknown
 }
 
+/**
+ * The permission policy spread over thread/start and thread/resume, in
+ * Orca's shapes (codex-permission-policy.ts). Full never asks. Ask is
+ * on-request with the user as reviewer; its sandbox stays
+ * workspace-write — a deviation from Orca's read-only chat Ask,
+ * recorded in BENCHMARK §2: a Manta bot's home is its workspace, and
+ * its own memory files must be writable without a prompt. What the
+ * sandbox does not cover (escalated commands, writes outside the
+ * roots) asks, and now actually reaches the owner.
+ */
+function codexThreadPolicy(bot: BotDefinition): Record<string, unknown> {
+  if (bot.permissionMode === 'full') {
+    return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+  }
+  return {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    approvalsReviewer: 'user'
+  }
+}
+
+/** A pending app-server approval request, held until the owner answers. */
+interface PendingCodexApproval {
+  /** Build the wire reply for an owner decision ('dismissed' = stop/exit/dispose teardown). */
+  replyFor: (decision: ApprovalDecision | 'dismissed') => unknown
+  /** Rules stored for this bot if the owner picks 常に許可 (absent: not offered). */
+  persistRules?: PermissionRule[]
+  /** The tool name a fallback stored rule belongs to, when persistRules is absent. */
+  ruleToolName: string
+  /** The tool item this approval belongs to; a stored-rule match marks its row. */
+  itemId?: string
+  settle: (value: unknown) => void
+}
+
+/** A pending app-server question request: a requestUserInput, or an MCP form elicitation. */
+type PendingCodexQuestion =
+  | {
+      flavor: 'user-input'
+      /** Every question id the reply must carry, in the request's order. */
+      questionIds: string[]
+      /** Panel question text → the app-server's question id (panel answers are keyed by text). */
+      idsByText: Map<string, string>
+      settle: (value: unknown) => void
+    }
+  | { flavor: 'form'; fields: AcpFormField[]; settle: (value: unknown) => void }
+
+/** The reply for a dismissed requestUserInput: every question answered with no answer. */
+function emptyUserInputReply(questionIds: string[]): Record<string, unknown> {
+  const answers: Record<string, { answers: string[] }> = {}
+  for (const id of questionIds) answers[id] = { answers: [] }
+  return { answers }
+}
+
+/**
+ * Orca's test for an MCP tool-call approval (codex-mcp-tool-approval.ts,
+ * MIT): an elicitation whose _meta names it a tool call and whose
+ * requested schema has no form fields to fill.
+ */
+function isCodexMcpToolApproval(params: Record<string, unknown>): boolean {
+  const meta = isRecord(params['_meta']) ? params['_meta'] : {}
+  if (meta['codex_approval_kind'] !== 'mcp_tool_call') return false
+  if (params['mode'] !== undefined && params['mode'] !== 'form') return false
+  const schema = params['requestedSchema']
+  if (schema === undefined || schema === null) return true
+  if (!isRecord(schema)) return false
+  const properties = schema['properties']
+  return (
+    schema['type'] === 'object' &&
+    isRecord(properties) &&
+    Object.keys(properties).length === 0
+  )
+}
+
+/** The decisions an MCP tool-call approval offers (Orca: session grant only when the request allows persisting it). */
+function codexMcpToolApprovalOffered(params: Record<string, unknown>): string[] {
+  const meta = isRecord(params['_meta']) ? params['_meta'] : {}
+  const persist = meta['persist']
+  const session = Array.isArray(persist)
+    ? persist.includes('session')
+    : persist === 'session'
+  return session ? ['accept', 'acceptForSession', 'cancel'] : ['accept', 'cancel']
+}
+
+/** The decision reply for command/fileChange approvals, limited to what the server offered. */
+function codexDecisionReply(
+  offered: readonly string[] | null
+): (decision: ApprovalDecision | 'dismissed') => unknown {
+  const can = (decision: string): boolean => offered === null || offered.includes(decision)
+  return (decision) => {
+    switch (decision) {
+      case 'allow':
+        return { decision: 'accept' }
+      case 'allow_always':
+        return { decision: can('acceptForSession') ? 'acceptForSession' : 'accept' }
+      case 'deny':
+        return { decision: can('decline') ? 'decline' : can('cancel') ? 'cancel' : 'decline' }
+      case 'dismissed':
+        return { decision: can('cancel') ? 'cancel' : 'decline' }
+    }
+  }
+}
+
+/** The reply for an MCP tool-call approval, mirroring Codex's own TUI (Orca's codexMcpElicitationReply). */
+function codexMcpApprovalReply(
+  decision: ApprovalDecision | 'dismissed'
+): Record<string, unknown> {
+  if (decision === 'allow' || decision === 'allow_always') {
+    return {
+      action: 'accept',
+      content: null,
+      _meta: decision === 'allow_always' ? { persist: 'session' } : null
+    }
+  }
+  // Only accept and cancel are offered; the reason separates a user cancel from an interruption.
+  return {
+    action: 'cancel',
+    content: null,
+    _meta: { codex_approval_cancellation_reason: 'user' }
+  }
+}
+
+/** thread/resume's "the provider no longer knows this thread" shape (Orca's isCodexNoRolloutError). */
+function isCodexNoRolloutError(error: unknown, threadId: string): boolean {
+  return (
+    error instanceof AcpRpcError &&
+    error.code === -32600 &&
+    error.message.endsWith(`no rollout found for thread id ${threadId}`)
+  )
+}
+
+/** thread/resume's "the thread is archived" shape (Orca's isCodexArchivedThreadError). */
+function isCodexArchivedThreadError(error: unknown, threadId: string): boolean {
+  if (!(error instanceof AcpRpcError) || error.code !== -32600) return false
+  return /\b(?:session|thread)\s+(\S+)\s+is archived\b/i.exec(error.message)?.[1] === threadId
+}
+
+/** thread/resume's transient "still held by a previous writer" shapes (Orca waits and retries these). */
+function isCodexThreadBusyError(error: unknown, threadId: string): boolean {
+  if (!(error instanceof AcpRpcError) || error.code !== -32600) return false
+  return (
+    /\bthread\s+(\S+)\s+is closing\b/i.exec(error.message)?.[1] === threadId ||
+    /\bthread\s+(\S+)\s+already has an active writer\b/i.exec(error.message)?.[1] === threadId
+  )
+}
+
 class CodexSession implements BotSession {
+  private child: ChildProcess | null = null
+  private peer: AcpPeer | null = null
+  /** The child's last stderr output, kept so an unexpected exit can say why. */
+  private stderrTail = ''
+  /** True between a send and its settlement; an exit inside that window is a failure. */
+  private turnActive = false
+  /** The turn in flight has been finalized (exactly-once settlement across async paths). */
+  private turnSettled = true
+  /** Set by dispose(): an exit it causes is expected and stays silent. */
+  private disposed = false
+  /** The app-server thread id, learned from thread/start|resume and persisted per bot. */
   private threadId: string | null = null
   private threadIdLoaded = false
-  private running: ChildProcess | null = null
-  private buffer = ''
-  private sawTurnEnd = false
-  private timer: NodeJS.Timeout | null = null
-  /** The running child's last stderr output, kept so a failed exit can say why. */
-  private stderrTail = ''
-  /** Set by dispose(): the exit it causes is expected and stays silent. */
-  private disposed = false
-  /** The user text of the turn in flight, so a failed resume can re-send it. */
-  private currentText: string | null = null
-  /** Whether the turn in flight resumed a stored thread. */
-  private turnWasResume = false
+  /** The stored thread turned out to be gone during the open; the turn gets the notice. */
+  private lostStoredThread = false
+  /** Why the handshake/open failed, for the send waiting on it to report. */
+  private handshakeError: unknown = null
+  /** The id of the turn in flight, once turn/start (or turn/started) names it. */
+  private turnId: string | null = null
+  /** The user text of the turn in flight, kept for parity with the other sessions. */
+  private pendingText: string | null = null
   /** Whether any assistant text has been emitted for the turn in flight. */
   private textThisTurn = false
-  /** A failed resume is retried fresh at most once per incident. */
-  private resumeRetried = false
-  /** An error line held back while a resume failure is still possible. */
-  private heldError: string | null = null
-  /** Counter for synthesizing an item id when Codex omits one. */
-  private itemCounter = 0
-  /** True between the owner's stop (the tree kill) and the exit landing. */
-  private stopped = false
+  /** A terminal error notification seen this turn, applied when the turn settles. */
+  private turnFailure: string | null = null
+  /** Item ids that already streamed agentMessage deltas (their completed text is not re-emitted). */
+  private deltaItems = new Set<string>()
+  /** Tool items a stored rule auto-allowed; their completed rows carry the note. */
+  private autoAllowedItems = new Set<string>()
+  /** requestId → the pending approval request, held until the owner answers. */
+  private pendingApprovals = new Map<string, PendingCodexApproval>()
+  /** requestId → a pending question request (requestUserInput or form elicitation). */
+  private pendingQuestions = new Map<string, PendingCodexQuestion>()
+  /** Children whose exit was already handled by a fallback path. */
+  private silenced = new WeakSet<ChildProcess>()
+  /** True between the owner's stop and the turn's finalization. */
+  private stopping = false
+  /** Grace timer for an interrupt the server never honors; kills the tree. */
+  private stopTimer: NodeJS.Timeout | null = null
+  /** Counter for host-side request ids (approvals and questions). */
+  private requestCounter = 0
 
   constructor(
     private bot: BotDefinition,
     private emit: Emit
   ) {}
-
-  private clearTimer(): void {
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-  }
 
   private killTree(child: ChildProcess): void {
     if (child.pid) {
@@ -1275,7 +1442,8 @@ class CodexSession implements BotSession {
     child.kill('SIGKILL')
   }
 
-  send(text: string): void {
+  private ensure(): ChildProcess | null {
+    if (this.child && !this.child.killed) return this.child
     const binary = resolveAgentBinary('codex')
     if (!binary) {
       this.emit({
@@ -1284,183 +1452,499 @@ class CodexSession implements BotSession {
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
-      return
+      return null
     }
-    if (!this.threadIdLoaded) {
-      // Resume the thread a previous run left behind, if any.
-      this.threadId = loadProviderSession(this.bot.name).codexThreadId ?? null
-      this.threadIdLoaded = true
-    }
-    this.currentText = text
-    this.turnWasResume = this.threadId !== null
-    this.textThisTurn = false
-    this.heldError = null
-    this.stopped = false
-    const home = botDir(this.bot.name)
-    // The home the agent is about to run in: today's daily notes file
-    // exists before the turn starts. (No pointer rewrite here: for a
-    // Codex bot the home AGENTS.md below carries the full instructions.)
-    ensureBotMemoryFiles(this.bot)
-    const instructions = botInstructions(this.bot)
-    if (instructions) {
-      writeFileSync(join(home, 'AGENTS.md'), instructions + '\n')
-    }
-
-    const args = ['exec']
-    if (this.threadId) args.push('resume', this.threadId)
-    args.push('--json', '--skip-git-repo-check')
-    if (this.bot.permissionMode === 'full') {
-      args.push('--dangerously-bypass-approvals-and-sandbox')
-    } else {
-      args.push('--sandbox', 'workspace-write')
-    }
-    // The bot's chosen model, when it has one (applies to the resume
-    // subcommand's own flags the same way as to a fresh exec).
-    if (this.bot.model) args.push('--model', this.bot.model)
-    if (!this.threadId) args.push('-C', home)
-    args.push(text)
-
-    this.buffer = ''
-    this.sawTurnEnd = false
     this.stderrTail = ''
-    const child = spawn(binary, args, {
-      cwd: home,
+    const child = spawn(binary, ['app-server'], {
+      cwd: botDir(this.bot.name),
       env: baseEnv(this.bot),
       detached: true
     })
-    this.running = child
     // stderr is drained (an unread pipe can fill and block the child) and
-    // its tail kept for the failed-exit message below.
+    // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
     })
-    // An unauthenticated Codex can stall for minutes instead of failing, so a
-    // turn gets a hard limit: kill the whole process tree and surface it.
-    this.clearTimer()
-    this.timer = setTimeout(() => {
-      if (this.running === child && !this.sawTurnEnd) {
-        this.sawTurnEnd = true
-        this.killTree(child)
-        this.emit({
-          type: 'error',
-          message:
-            'Codex did not respond in time and the turn was stopped. ' +
-            'If this bot has not been logged in to Codex yet, that is the likely cause.'
-        })
-        this.emit({ type: 'turn_end' })
-      }
-    }, CODEX_TURN_TIMEOUT_MS)
-    child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
     child.on('error', (err) => {
-      this.clearTimer()
+      if (this.silenced.has(child)) return
+      if (this.child === child) this.child = null
+      this.peer?.close()
+      this.peer = null
+      if (this.stopping && !this.disposed) {
+        this.finishStop()
+        return
+      }
+      this.turnActive = false
+      this.turnSettled = true
       this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
       this.emit({ type: 'turn_end' })
     })
     child.on('exit', (code) => {
-      this.clearTimer()
-      if (this.running === child) this.running = null
-      if (!this.sawTurnEnd && !this.disposed) {
-        // A stop killed this process: that is the stop landing, not a
-        // failure — no error, no resume fallback (the stored thread is
-        // still valid; the next turn resumes it as usual).
-        if (this.stopped) {
-          this.stopped = false
-          this.currentText = null
-          this.heldError = null
-          this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
-          this.emit({ type: 'turn_end' })
-          return
-        }
-        // A failed resume (the provider forgot the stored thread) retries
-        // the turn on a fresh thread instead of reporting an error.
-        if (code !== 0 && this.tryResumeFallback()) return
-        let reported = false
-        if (this.heldError !== null) {
-          // The turn's own error line, held while a resume failure was
-          // still possible, is the failure: classify and release it
-          // instead of adding the generic exit line below as well.
-          this.emit({
-            type: 'error',
-            message: this.heldError,
-            failure: classifyFailureText(this.heldError)
-          })
-          this.heldError = null
-          reported = true
-        }
-        if (code !== 0 && !reported) {
+      if (this.silenced.has(child)) return
+      if (this.child === child) this.child = null
+      this.settlePendingsDismissed()
+      this.peer?.close()
+      this.peer = null
+      this.readyPromise = null
+      this.readyChild = null
+      if (this.stopping && !this.disposed) {
+        this.finishStop()
+        return
+      }
+      if (!this.disposed && this.turnActive && !this.turnSettled) {
+        // The process died mid-turn: report the turn's own terminal
+        // error when the server sent one, else the crash, with what it
+        // printed last — instead of the reply silently stopping.
+        this.turnSettled = true
+        if (this.turnFailure !== null) {
+          const message = this.turnFailure
+          this.turnFailure = null
+          this.emit({ type: 'error', message, failure: classifyFailureText(message) })
+        } else {
           const tail = this.stderrTail.trim()
           this.emit({
             type: 'error',
-            message: `Codex exited with code ${code ?? 'unknown'}.`,
+            message: `Codex app-server process exited unexpectedly (code ${code ?? 'unknown'}).`,
             failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
           })
         }
-        this.emit({ type: 'turn_end' })
       }
+      this.turnActive = false
+      this.emit({ type: 'exit' })
+    })
+    this.child = child
+    const peer = new AcpPeer(child, {
+      onRequest: (method, params) => this.handleServerRequest(method, params),
+      onNotification: (method, params) => this.handleNotification(method, params)
+    })
+    this.peer = peer
+    // Kick off initialize + thread open; send() awaits its outcome.
+    void this.handshake(child, peer)
+    return child
+  }
+
+  /** The handshake promise for the current child, and the child it belongs to. */
+  private readyPromise: Promise<boolean> | null = null
+  private readyChild: ChildProcess | null = null
+
+  /**
+   * initialize + thread open for a fresh child. Resolves true when a
+   * thread is open and turns may flow; false when the child went away
+   * or the open failed (handshakeError says why, for the send waiting
+   * on it). Runs once per child.
+   */
+  private handshake(child: ChildProcess, peer: AcpPeer): Promise<boolean> {
+    if (this.readyPromise && this.readyChild === child) return this.readyPromise
+    this.readyChild = child
+    this.handshakeError = null
+    const run = (async (): Promise<boolean> => {
+      try {
+        // Orca's handshake (codex-app-server-handshake.ts): the same
+        // client capabilities, with Manta's own client identity, and
+        // Orca's 15-second bound on the initialize reply.
+        await this.withTimeout(
+          peer.call('initialize', {
+            clientInfo: { name: 'manta_desktop', title: 'Manta', version: '0.0.0' },
+            capabilities: {
+              experimentalApi: true,
+              requestAttestation: false,
+              mcpServerOpenaiFormElicitation: false,
+              // Lets a user thread in Full Access show an MCP server's form instead of Codex declining it.
+              extensions: { 'openai/standard-form-input': {} }
+            }
+          }),
+          CODEX_INITIALIZE_TIMEOUT_MS,
+          'Codex app-server did not answer initialize in time.'
+        )
+        if (this.disposed || this.child !== child) return false
+        peer.notify('initialized', undefined)
+
+        // The home the agent is about to run in: today's daily notes
+        // file exists, and the instructions are in the home AGENTS.md
+        // (Codex reads it on its own; refreshed on every send too).
+        ensureBotMemoryFiles(this.bot)
+        const instructions = botInstructions(this.bot)
+        if (instructions) {
+          writeFileSync(join(botDir(this.bot.name), 'AGENTS.md'), instructions + '\n')
+        }
+
+        if (!this.threadIdLoaded) {
+          this.threadId = loadProviderSession(this.bot.name).codexThreadId ?? null
+          this.threadIdLoaded = true
+        }
+        if (this.threadId) {
+          const storedId = this.threadId
+          const resumed = await this.tryResumeThread(peer, storedId)
+          if (this.disposed || this.child !== child) return false
+          if (!resumed) {
+            // The provider no longer knows the stored thread (the
+            // typed no-rollout shape, discriminated in tryResumeThread):
+            // forget it and open fresh; the turn is told via the notice.
+            this.threadId = null
+            saveProviderSession(this.bot.name, { codexThreadId: undefined })
+            this.lostStoredThread = true
+          }
+        }
+        if (!this.threadId) {
+          const result = await peer.call('thread/start', {
+            cwd: botDir(this.bot.name),
+            ...codexThreadPolicy(this.bot),
+            // Codex shows a server's form in Full Access only on a user thread.
+            threadSource: 'user',
+            ...(this.bot.model ? { model: this.bot.model } : {})
+          })
+          if (this.disposed || this.child !== child) return false
+          const id = readCodexThreadId(result)
+          if (!id) throw new Error('Codex app-server did not name the thread it opened.')
+          this.learnThreadId(id)
+        }
+        return true
+      } catch (error) {
+        if (this.disposed || this.child !== child) return false
+        this.handshakeError = error
+        return false
+      }
+    })()
+    this.readyPromise = run
+    return run
+  }
+
+  /**
+   * Reopen the stored thread. True when it is open again; false only
+   * for the typed "no rollout" shape (the thread is gone — the caller
+   * opens a fresh one). An archived thread is unarchived and retried;
+   * a thread still closing or held by a previous writer is retried
+   * briefly (Orca waits for both); every other error is thrown, so a
+   * real failure is never mistaken for a forgotten thread.
+   */
+  private async tryResumeThread(peer: AcpPeer, threadId: string): Promise<boolean> {
+    const attempt = async (): Promise<void> => {
+      const result = await peer.call('thread/resume', {
+        threadId,
+        cwd: botDir(this.bot.name),
+        ...codexThreadPolicy(this.bot),
+        excludeTurns: true
+      })
+      const id = readCodexThreadId(result)
+      if (id && id !== threadId) {
+        throw new Error(`Codex app-server resumed ${id} instead of ${threadId}`)
+      }
+    }
+    let unarchived = false
+    let waits = 0
+    for (;;) {
+      try {
+        await attempt()
+        return true
+      } catch (error) {
+        if (isCodexNoRolloutError(error, threadId)) return false
+        if (!unarchived && isCodexArchivedThreadError(error, threadId)) {
+          unarchived = true
+          // An archived thread was saved, so it is never replaced by a
+          // new one: unarchive it and reopen the same conversation.
+          await peer
+            .call('thread/unarchive', { threadId })
+            .catch((unarchiveError: unknown) => {
+              // Something else already unarchived it; the retry reopens it.
+              if (
+                !(
+                  unarchiveError instanceof AcpRpcError &&
+                  /\bno archived rollout found for thread id\b/i.test(unarchiveError.message)
+                )
+              ) {
+                throw unarchiveError
+              }
+            })
+          continue
+        }
+        if (waits < 10 && isCodexThreadBusyError(error, threadId)) {
+          waits += 1
+          await new Promise((resolve) => setTimeout(resolve, 300))
+          continue
+        }
+        throw error
+      }
+    }
+  }
+
+  /** Record the thread id (in memory and on disk) when it changes. */
+  private learnThreadId(id: string): void {
+    if (this.threadId === id) return
+    this.threadId = id
+    this.threadIdLoaded = true
+    saveProviderSession(this.bot.name, { codexThreadId: id })
+  }
+
+  /** Race a promise against a deadline (the initialize bound); the loser is left to settle on its own. */
+  private withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(message)), ms)
+      promise.then(
+        (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        (error: unknown) => {
+          clearTimeout(timer)
+          reject(error instanceof Error ? error : new Error(String(error)))
+        }
+      )
     })
   }
 
-  /**
-   * If this turn resumed a stored thread and the process failed before any
-   * assistant text arrived, the likeliest cause is that the provider no
-   * longer knows that thread. Forget the stored id, tell the user the
-   * context restarted (the journal is untouched), and re-send the pending
-   * message on a fresh thread. Runs at most once per incident.
-   */
-  private tryResumeFallback(): boolean {
+  /** Classify an app-server-side failure (handshake, open, or turn/start) into the chat's error shape. */
+  private classifyCodexError(error: unknown): { message: string; failure: FailureInfo } {
+    const words =
+      error instanceof AcpRpcError
+        ? `${error.message}\n${acpDataWords(error.data)}`
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    return {
+      message: error instanceof Error ? error.message : String(error),
+      failure: classifyFailureText(words)
+    }
+  }
+
+  send(text: string): void {
+    const child = this.ensure()
+    if (!child) return
+    this.turnActive = true
+    this.turnSettled = false
+    this.pendingText = text
+    this.textThisTurn = false
+    this.turnFailure = null
+    this.turnId = null
+    this.deltaItems.clear()
+    // Keep the home AGENTS.md at the current instructions: a respawn
+    // (or a fresh thread) picks up SOUL/MEMORY edits without waiting
+    // for the next process.
+    ensureBotMemoryFiles(this.bot)
+    const instructions = botInstructions(this.bot)
+    if (instructions) {
+      writeFileSync(join(botDir(this.bot.name), 'AGENTS.md'), instructions + '\n')
+    }
+    void this.runTurn(text)
+  }
+
+  private async runTurn(text: string): Promise<void> {
+    const ready = this.readyPromise
+    const ok = ready ? await ready : false
+    if (this.disposed || this.turnSettled) return
+    if (!ok) {
+      // The handshake/open failed (or the process went away, which the
+      // exit handler already reported if it settled the turn).
+      this.turnSettled = true
+      this.turnActive = false
+      const { message, failure } = this.classifyCodexError(
+        this.handshakeError ?? new Error('Codex session could not be opened.')
+      )
+      this.emit({ type: 'error', message, failure })
+      this.emit({ type: 'turn_end' })
+      // A child that survived its failed open would fail every later
+      // send the same way; drop it so the next send respawns and
+      // retries (the stored thread id is untouched).
+      const child = this.child
+      if (child && !child.killed) {
+        this.silenced.add(child)
+        this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(child)
+      }
+      return
+    }
+    if (this.stopping) {
+      this.finishStop()
+      return
+    }
+    if (this.lostStoredThread) {
+      this.lostStoredThread = false
+      this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+    }
+    const peer = this.peer
+    const threadId = this.threadId
+    if (!peer || !threadId) {
+      this.turnSettled = true
+      this.turnActive = false
+      this.emit({
+        type: 'error',
+        message: 'Codex session could not be opened.',
+        failure: { kind: 'unknown' }
+      })
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    try {
+      const result = await peer.call('turn/start', {
+        threadId,
+        clientUserMessageId: `manta-${randomUUID()}`,
+        input: [{ type: 'text', text }]
+      })
+      const turn = isRecord(result) ? result['turn'] : undefined
+      if (isRecord(turn) && typeof turn['id'] === 'string' && !this.turnId) {
+        this.turnId = turn['id']
+      }
+      // The turn now runs on notifications; turn/completed settles it.
+    } catch (error) {
+      this.failTurn(error)
+    }
+  }
+
+  /** Settle a turn whose turn/start (or an equivalent step) failed outright. */
+  private failTurn(error: unknown): void {
+    if (this.turnSettled) return
+    this.turnSettled = true
+    this.turnActive = false
+    const { message, failure } = this.classifyCodexError(error)
+    this.emit({ type: 'error', message, failure })
+    this.emit({ type: 'turn_end' })
+  }
+
+  private handleNotification(method: string, params: unknown): void {
+    const p = isRecord(params) ? params : {}
+    // A single-thread process: frames naming another thread are not ours.
     if (
-      !this.turnWasResume ||
-      this.resumeRetried ||
-      this.textThisTurn ||
-      this.disposed ||
-      this.currentText === null
+      typeof p['threadId'] === 'string' &&
+      this.threadId &&
+      p['threadId'] !== this.threadId
     ) {
-      return false
+      return
     }
-    this.resumeRetried = true
-    this.threadId = null
-    saveProviderSession(this.bot.name, { codexThreadId: undefined })
-    this.heldError = null
-    this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
-    this.send(this.currentText)
-    return true
+    switch (method) {
+      case 'thread/started': {
+        const id = readCodexThreadId(p)
+        if (id) this.learnThreadId(id)
+        return
+      }
+      case 'turn/started': {
+        const turn = isRecord(p['turn']) ? p['turn'] : {}
+        if (typeof turn['id'] === 'string' && !this.turnId) this.turnId = turn['id']
+        return
+      }
+      case 'item/started':
+        this.handleItem('start', p['item'])
+        return
+      case 'item/completed':
+        this.handleItem('end', p['item'])
+        return
+      case 'item/agentMessage/delta': {
+        const itemId = typeof p['itemId'] === 'string' ? p['itemId'] : ''
+        const delta = typeof p['delta'] === 'string' ? p['delta'] : ''
+        if (delta) {
+          if (itemId) this.deltaItems.add(itemId)
+          this.textThisTurn = true
+          this.emit({ type: 'text', text: delta })
+        }
+        return
+      }
+      case 'error': {
+        // A retrying error is progress (the app-server's form of the
+        // exec transport's "Reconnecting..." lines); a terminal one is
+        // recorded and applied when the turn settles, so the failure
+        // is reported once, at the turn's end.
+        const err = isRecord(p['error']) ? p['error'] : {}
+        const message = typeof err['message'] === 'string' ? err['message'] : ''
+        if (!message) return
+        if (p['willRetry'] === true) {
+          this.emit({ type: 'notice', message })
+        } else if (this.turnFailure === null) {
+          this.turnFailure = message
+        }
+        return
+      }
+      case 'turn/completed':
+        this.handleTurnCompleted(p)
+        return
+      default:
+        // Progress and bookkeeping frames (token usage, diffs, plans,
+        // reasoning, status changes…) are not chat events.
+        return
+    }
   }
 
-  private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString('utf8')
-    let index = this.buffer.indexOf('\n')
-    while (index >= 0) {
-      const line = this.buffer.slice(0, index)
-      this.buffer = this.buffer.slice(index + 1)
-      if (line.trim()) this.handleLine(line)
-      index = this.buffer.indexOf('\n')
+  /** Settle the turn at its completion frame, exactly once. */
+  private handleTurnCompleted(p: Record<string, unknown>): void {
+    if (this.turnSettled) return
+    if (this.stopping) {
+      this.finishStop()
+      return
     }
+    this.turnSettled = true
+    this.turnActive = false
+    const turn = isRecord(p['turn']) ? p['turn'] : {}
+    const status = typeof turn['status'] === 'string' ? turn['status'] : ''
+    this.settlePendingsDismissed()
+    if (status === 'failed') {
+      const err = isRecord(turn['error']) ? turn['error'] : {}
+      const message =
+        (typeof err['message'] === 'string' && err['message']) ||
+        this.turnFailure ||
+        'Codex reported that the turn failed.'
+      this.emit({ type: 'error', message, failure: classifyFailureText(message) })
+    } else if (status === 'interrupted') {
+      this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    }
+    this.turnFailure = null
+    this.pendingText = null
+    this.emit({ type: 'turn_end' })
+  }
+
+  private handleItem(phase: 'start' | 'end', raw: unknown): void {
+    if (!isRecord(raw)) return
+    const item = raw as CodexAppItem
+    if (item.type === 'agentMessage') {
+      // Streamed deltas already carried this text; the completed item
+      // is the fallback for a server that did not stream.
+      if (
+        phase === 'end' &&
+        typeof item.text === 'string' &&
+        item.text &&
+        !(typeof item.id === 'string' && this.deltaItems.has(item.id))
+      ) {
+        this.textThisTurn = true
+        this.emit({ type: 'text', text: item.text })
+      }
+      return
+    }
+    const event = this.appItemEvent(phase, item)
+    if (!event) return
+    if (phase === 'end' && this.autoAllowedItems.delete(event.id)) {
+      // A stored rule let this call through: its row carries the note,
+      // the same announcement the other providers make.
+      event.detail = event.detail
+        ? `${AUTO_ALLOWED_NOTE}\n${event.detail}`
+        : AUTO_ALLOWED_NOTE
+    }
+    this.emit(event)
   }
 
   /**
-   * Normalize a Codex item into a tool event, for the item types that
-   * represent tool activity. Display names follow the Claude Code tool
-   * names where an equivalent exists, so a shell command is "Bash" in
-   * both chats. Returns null for items that are not tool activity
+   * Normalize an app-server item into a tool event, for the item types
+   * that represent tool activity. Display names follow the Claude Code
+   * tool names where an equivalent exists, so a shell command is "Bash"
+   * in both chats. Returns null for items that are not tool activity
    * (messages, reasoning, todo lists…).
    */
-  private toolItemEvent(phase: 'start' | 'end', item: CodexItem): ToolSessionEvent | null {
+  private appItemEvent(phase: 'start' | 'end', item: CodexAppItem): ToolSessionEvent | null {
     const id =
-      typeof item.id === 'string' && item.id ? item.id : `codex-item-${++this.itemCounter}`
+      typeof item.id === 'string' && item.id ? item.id : `codex-item-${++this.requestCounter}`
     const failed =
       phase === 'end' &&
       (item.status === 'failed' ||
         item.status === 'declined' ||
-        (typeof item.exit_code === 'number' && item.exit_code !== 0) ||
+        (typeof item.exitCode === 'number' && item.exitCode !== 0) ||
         (item.error !== undefined && item.error !== null))
     const endFields = phase === 'end' ? { failed } : {}
     switch (item.type) {
-      case 'command_execution': {
+      case 'commandExecution': {
         const summary =
           typeof item.command === 'string' && item.command ? item.command : 'command'
         const detail =
-          phase === 'end' && typeof item.aggregated_output === 'string'
-            ? capToolDetail(item.aggregated_output)
+          phase === 'end' && typeof item.aggregatedOutput === 'string'
+            ? capToolDetail(item.aggregatedOutput)
             : ''
         return {
           type: 'tool',
@@ -1472,7 +1956,7 @@ class CodexSession implements BotSession {
           ...endFields
         }
       }
-      case 'file_change': {
+      case 'fileChange': {
         const changes = Array.isArray(item.changes) ? item.changes : []
         const paths = changes
           .map((change) => (typeof change?.path === 'string' ? change.path : ''))
@@ -1482,7 +1966,7 @@ class CodexSession implements BotSession {
           changes
             .map(
               (change) =>
-                `${typeof change?.kind === 'string' ? change.kind : 'update'} ${typeof change?.path === 'string' ? change.path : ''}`
+                `${codexChangeKind(change?.kind)} ${typeof change?.path === 'string' ? change.path : ''}`
             )
             .join('\n')
         )
@@ -1496,7 +1980,7 @@ class CodexSession implements BotSession {
           ...endFields
         }
       }
-      case 'mcp_tool_call': {
+      case 'mcpToolCall': {
         const tool = typeof item.tool === 'string' && item.tool ? item.tool : 'mcp'
         const summary =
           typeof item.server === 'string' && item.server ? `${item.server} · ${tool}` : tool
@@ -1506,9 +1990,11 @@ class CodexSession implements BotSession {
         } else if (phase === 'end') {
           if (item.error !== undefined && item.error !== null) {
             detail = capToolDetail(
-              typeof item.error === 'string' ? item.error : JSON.stringify(item.error)
+              typeof item.error === 'string'
+                ? item.error
+                : (JSON.stringify(item.error, null, 2) ?? '')
             )
-          } else if (item.result !== undefined) {
+          } else if (item.result !== undefined && item.result !== null) {
             detail = capToolDetail(
               typeof item.result === 'string'
                 ? item.result
@@ -1526,7 +2012,7 @@ class CodexSession implements BotSession {
           ...endFields
         }
       }
-      case 'web_search': {
+      case 'webSearch': {
         const summary = typeof item.query === 'string' && item.query ? item.query : 'search'
         return { type: 'tool', phase, id, tool: 'WebSearch', summary, ...endFields }
       }
@@ -1535,108 +2021,504 @@ class CodexSession implements BotSession {
     }
   }
 
-  private handleLine(line: string): void {
-    let msg: {
-      type?: string
-      thread_id?: string
-      item?: CodexItem
-      message?: string
-      error?: { message?: string }
-    }
-    try {
-      msg = JSON.parse(line) as typeof msg
-    } catch {
-      return
-    }
-    if (msg.type === 'thread.started' && typeof msg.thread_id === 'string') {
-      this.threadId = msg.thread_id
-      this.threadIdLoaded = true
-      saveProviderSession(this.bot.name, { codexThreadId: msg.thread_id })
-    } else if (msg.type === 'item.completed' && msg.item?.type === 'agent_message') {
-      if (typeof msg.item.text === 'string' && msg.item.text) {
-        this.textThisTurn = true
-        this.emit({ type: 'text', text: msg.item.text })
-      }
-    } else if (
-      (msg.type === 'item.started' || msg.type === 'item.completed') &&
-      msg.item &&
-      msg.item.type !== 'agent_message'
-    ) {
-      const event = this.toolItemEvent(msg.type === 'item.started' ? 'start' : 'end', msg.item)
-      if (event) {
-        // A completed tool call proves the turn is progressing on a live
-        // thread, so a later failure is not a forgotten-resume retry case.
-        if (event.phase === 'end') this.textThisTurn = true
-        this.emit(event)
-      }
-    } else if (msg.type === 'turn.completed') {
-      this.sawTurnEnd = true
-      this.clearTimer()
-      this.currentText = null
-      this.resumeRetried = false
-      this.heldError = null
-      this.emit({ type: 'turn_end' })
-    } else if (msg.type === 'turn.failed') {
-      // The turn's terminal failure (verified against the real CLI: an
-      // unauthenticated run ends with turn.failed carrying the final
-      // 401 line). While a resume failure is still possible, hold its
-      // message like an error line — the exit handler decides; either
-      // way the exit adds no generic line of its own afterwards.
-      const message =
-        typeof msg.error?.message === 'string' && msg.error.message
-          ? msg.error.message
-          : 'Codex reported that the turn failed.'
-      if (this.turnWasResume && !this.resumeRetried && !this.textThisTurn) {
-        this.heldError = message
-      } else {
-        this.sawTurnEnd = true
-        this.clearTimer()
-        this.currentText = null
-        this.resumeRetried = false
-        this.emit({ type: 'error', message, failure: classifyFailureText(message) })
-        this.emit({ type: 'turn_end' })
-      }
-    } else if (msg.type === 'error' && typeof msg.message === 'string') {
-      // "Reconnecting... N/5" lines are the CLI retrying a dropped
-      // connection — progress, not the failure (verified against the
-      // real CLI's unauthenticated run, which repeats them before the
-      // final error). They show as notices; the turn's actual failure
-      // arrives as the last error line or as turn.failed.
-      if (msg.message.startsWith('Reconnecting')) {
-        this.emit({ type: 'notice', message: msg.message })
-        return
-      }
-      // While a resume failure is still possible, hold the error line: if
-      // the exit turns out to be the provider forgetting the thread, the
-      // turn is retried fresh and this line would only confuse. The exit
-      // handler releases it when no fallback happens.
-      if (this.turnWasResume && !this.resumeRetried && !this.textThisTurn) {
-        this.heldError = msg.message
-      } else {
-        this.emit({ type: 'error', message: msg.message, failure: classifyFailureText(msg.message) })
-      }
+  /**
+   * Answer a request from the app-server. Every request gets a reply —
+   * Orca's disposition (codex-server-request-disposition.ts): prompts
+   * it can model become owner prompts; the rest receive the safe
+   * default replies below, so no request ever hangs a turn.
+   */
+  private handleServerRequest(method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case 'item/commandExecution/requestApproval':
+        return this.handleCommandApproval(params)
+      case 'item/fileChange/requestApproval':
+        return this.handleFileChangeApproval(params)
+      case 'item/tool/requestUserInput':
+        return this.handleUserInput(params)
+      case 'mcpServer/elicitation/request':
+        return this.handleElicitation(params)
+      case 'item/permissions/requestApproval':
+        // Orca grants nothing extra here and keeps the turn's review strict.
+        return Promise.resolve({ permissions: {}, scope: 'turn', strictAutoReview: true })
+      case 'item/tool/call':
+        // Dynamic tool calls are not implemented: a clean failure, not a hang.
+        return Promise.resolve({ contentItems: [], success: false })
+      case 'applyPatchApproval':
+      case 'execCommandApproval':
+        return Promise.resolve({ decision: 'abort' })
+      case 'account/chatgptAuthTokens/refresh':
+        return Promise.reject(
+          new AcpRpcError(-32001, 'Manta cannot refresh app-server auth tokens')
+        )
+      case 'attestation/generate':
+        return Promise.reject(new AcpRpcError(-32001, 'Manta did not negotiate attestation'))
+      default:
+        return Promise.reject(
+          new AcpRpcError(-32000, `Manta rejected unrecognized blocking request ${method}`)
+        )
     }
   }
 
   /**
-   * Stop the turn in flight. Codex has no interrupt channel — one `exec`
-   * process is one turn — so stopping is the established tree kill; the
-   * exit handler recognizes the stop and finalizes the turn (notice +
-   * turn_end) instead of reporting the kill as a failure.
+   * The shared approval flow, in the other providers' shape: full mode
+   * answers at once (a request that still arrives despite
+   * approvalPolicy 'never'), a stored always-allow rule answers before
+   * any prompt, and otherwise the owner is asked. Questions never come
+   * through here.
+   */
+  private promptApproval(args: {
+    toolName: string
+    /** The input stored rules are matched against; null skips rule matching entirely. */
+    input: Record<string, unknown> | null
+    summary: string
+    detail: string
+    itemId?: string
+    replyFor: (decision: ApprovalDecision | 'dismissed') => unknown
+    persistRules?: PermissionRule[]
+  }): Promise<unknown> {
+    if (this.bot.permissionMode === 'full') {
+      return Promise.resolve(args.replyFor('allow'))
+    }
+    if (args.input) {
+      const matched = findMatchingRule(
+        loadPermissionRules(this.bot.name),
+        args.toolName,
+        args.input
+      )
+      if (matched) {
+        if (args.itemId) this.autoAllowedItems.add(args.itemId)
+        return Promise.resolve(args.replyFor('allow'))
+      }
+    }
+    const requestId = `codex-a-${++this.requestCounter}`
+    const d = deferred<unknown>()
+    this.pendingApprovals.set(requestId, {
+      replyFor: args.replyFor,
+      ...(args.persistRules ? { persistRules: args.persistRules } : {}),
+      ruleToolName: args.toolName,
+      ...(args.itemId ? { itemId: args.itemId } : {}),
+      settle: d.resolve
+    })
+    this.emit({
+      type: 'approval_request',
+      requestId,
+      toolName: args.toolName,
+      summary: args.summary,
+      detail: args.detail,
+      ...(args.persistRules
+        ? { alwaysAllowLabel: args.persistRules.map(ruleLabel).join(' / ') }
+        : {})
+    })
+    return d.promise
+  }
+
+  /** item/commandExecution/requestApproval: a shell command wants to run beyond the sandbox. */
+  private handleCommandApproval(params: unknown): Promise<unknown> {
+    const p = isRecord(params) ? params : {}
+    const itemId = typeof p['itemId'] === 'string' ? p['itemId'] : undefined
+    const rawCommand = p['command']
+    const command =
+      typeof rawCommand === 'string'
+        ? rawCommand
+        : Array.isArray(rawCommand)
+          ? rawCommand.filter((part): part is string => typeof part === 'string').join(' ')
+          : ''
+    if (!itemId || !command) {
+      // A prompt Manta cannot model gets Orca's refusal, not a hang.
+      return Promise.reject(
+        new AcpRpcError(
+          -32001,
+          'Manta could not model item/commandExecution/requestApproval as a durable prompt'
+        )
+      )
+    }
+    const reason = typeof p['reason'] === 'string' && p['reason'] ? p['reason'] : undefined
+    const offered = Array.isArray(p['availableDecisions'])
+      ? p['availableDecisions'].filter((d): d is string => typeof d === 'string')
+      : null
+    return this.promptApproval({
+      toolName: 'Bash',
+      input: { command },
+      summary: command,
+      detail: approvalDetail({ command, ...(reason ? { reason } : {}) }),
+      itemId,
+      replyFor: codexDecisionReply(offered),
+      // What 常に許可 stores: this command, as a Bash rule — the same
+      // subject scope Claude's suggestions describe.
+      persistRules: [{ toolName: 'Bash', ruleContent: command }]
+    })
+  }
+
+  /** item/fileChange/requestApproval: file changes outside the writable roots want approval. */
+  private handleFileChangeApproval(params: unknown): Promise<unknown> {
+    const p = isRecord(params) ? params : {}
+    const itemId = typeof p['itemId'] === 'string' ? p['itemId'] : undefined
+    const changes = Array.isArray(p['changes']) ? p['changes'] : []
+    const paths = changes
+      .map((change) => (isRecord(change) && typeof change['path'] === 'string' ? change['path'] : ''))
+      .filter(Boolean)
+    if (!itemId || paths.length === 0) {
+      return Promise.reject(
+        new AcpRpcError(
+          -32001,
+          'Manta could not model item/fileChange/requestApproval as a durable prompt'
+        )
+      )
+    }
+    const reason = typeof p['reason'] === 'string' && p['reason'] ? p['reason'] : undefined
+    const grantRoot = typeof p['grantRoot'] === 'string' && p['grantRoot'] ? p['grantRoot'] : undefined
+    const offered = Array.isArray(p['availableDecisions'])
+      ? p['availableDecisions'].filter((d): d is string => typeof d === 'string')
+      : null
+    return this.promptApproval({
+      toolName: 'Edit',
+      // Rule matching keys on the first path (permissions.ts' file
+      // subject); a change set whose first path is unruled asks, which
+      // is the conservative direction.
+      input: { file_path: paths[0], changes },
+      summary: paths.join(', '),
+      detail: approvalDetail({
+        changes,
+        ...(reason ? { reason } : {}),
+        ...(grantRoot ? { grantRoot } : {})
+      }),
+      itemId,
+      replyFor: codexDecisionReply(offered),
+      // What 常に許可 stores: one Edit rule per path in the change set.
+      persistRules: paths.map((path) => ({ toolName: 'Edit', ruleContent: path }))
+    })
+  }
+
+  /**
+   * item/tool/requestUserInput: the agent's questions, on the shared
+   * question panel. Questions are not permissions — never rule-matched,
+   * never auto-approved (the same carve-out as Claude and agy).
+   */
+  private handleUserInput(params: unknown): Promise<unknown> {
+    const p = isRecord(params) ? params : {}
+    const rawQuestions = Array.isArray(p['questions']) ? p['questions'] : []
+    const questions: { id: string; prompt: QuestionPrompt }[] = []
+    for (const raw of rawQuestions) {
+      if (!isRecord(raw)) continue
+      const id = typeof raw['id'] === 'string' && raw['id'] ? raw['id'] : null
+      const text =
+        typeof raw['question'] === 'string' && raw['question']
+          ? raw['question']
+          : typeof raw['header'] === 'string' && raw['header']
+            ? raw['header']
+            : null
+      if (!id || !text) continue
+      const options: QuestionOption[] = []
+      if (Array.isArray(raw['options'])) {
+        for (const option of raw['options']) {
+          if (!isRecord(option)) continue
+          if (typeof option['label'] !== 'string' || !option['label']) continue
+          options.push({
+            label: option['label'],
+            ...(typeof option['description'] === 'string'
+              ? { description: option['description'] }
+              : {})
+          })
+        }
+      }
+      questions.push({
+        id,
+        prompt: {
+          question: text,
+          ...(typeof raw['header'] === 'string' && raw['header'] && raw['header'] !== text
+            ? { header: raw['header'] }
+            : {}),
+          // Codex takes one answer string per question.
+          multiSelect: false,
+          options
+        }
+      })
+    }
+    if (questions.length === 0) {
+      return Promise.reject(
+        new AcpRpcError(
+          -32001,
+          'Manta could not model item/tool/requestUserInput as a durable prompt'
+        )
+      )
+    }
+    const requestId = `codex-q-${++this.requestCounter}`
+    const d = deferred<unknown>()
+    this.pendingQuestions.set(requestId, {
+      flavor: 'user-input',
+      questionIds: questions.map((q) => q.id),
+      idsByText: new Map(questions.map((q) => [q.prompt.question, q.id])),
+      settle: d.resolve
+    })
+    this.emit({
+      type: 'question_request',
+      requestId,
+      questions: questions.map((q) => q.prompt)
+    })
+    return d.promise
+  }
+
+  /**
+   * mcpServer/elicitation/request: an MCP server's tool-call approval
+   * or its form. Tool-call approvals become approval cards (their
+   * replies mirror Codex's own TUI); forms go to the question panel
+   * through the same field mapping as ACP forms; anything else is
+   * declined, per Orca's disposition.
+   */
+  private handleElicitation(params: unknown): Promise<unknown> {
+    const p = isRecord(params) ? params : {}
+    if (isCodexMcpToolApproval(p)) {
+      const meta = isRecord(p['_meta']) ? p['_meta'] : {}
+      const message =
+        typeof p['message'] === 'string' && p['message'] ? p['message'] : 'Allow this tool call?'
+      const toolParams = meta['tool_params']
+      const serverName =
+        typeof p['serverName'] === 'string' && p['serverName'] ? p['serverName'] : undefined
+      const offered = codexMcpToolApprovalOffered(p)
+      return this.promptApproval({
+        toolName: serverName ? `MCP · ${serverName}` : 'MCP tool',
+        // No rule matching: the elicitation carries no stable rule
+        // subject Manta could evaluate a later request against, so no
+        // 常に許可 is offered either (an invented scope would be
+        // Manta's own semantics on top of the provider's shape).
+        input: null,
+        summary: message,
+        detail:
+          toolParams !== undefined
+            ? capToolDetail(JSON.stringify(toolParams, null, 2) ?? '')
+            : message,
+        replyFor: (decision) =>
+          decision === 'allow_always' && !offered.includes('acceptForSession')
+            ? codexMcpApprovalReply('allow')
+            : codexMcpApprovalReply(decision)
+      })
+    }
+    if (p['mode'] === 'form') {
+      const schema = isRecord(p['requestedSchema']) ? p['requestedSchema'] : {}
+      const properties = isRecord(schema['properties']) ? schema['properties'] : {}
+      const required = new Set(
+        Array.isArray(schema['required'])
+          ? schema['required'].filter((key): key is string => typeof key === 'string')
+          : []
+      )
+      const message = typeof p['message'] === 'string' ? p['message'] : ''
+      const fields = parseAcpFormFields(properties, required, message)
+      const asked = fields.filter((field) => field.prompt !== null)
+      // Orca shows a form only when every required field is shown;
+      // answering one whose required field fell past the cap would
+      // send it incomplete, so such a form is declined instead.
+      const requiredShown = fields.filter(
+        (field) => required.has(field.key) && field.prompt !== null
+      ).length
+      const requiredCount = [...required].filter((key) => key in properties).length
+      if (asked.length === 0 || requiredShown !== requiredCount) {
+        return Promise.resolve({ action: 'decline', content: null, _meta: null })
+      }
+      const requestId = `codex-q-${++this.requestCounter}`
+      const d = deferred<unknown>()
+      this.pendingQuestions.set(requestId, { flavor: 'form', fields, settle: d.resolve })
+      this.emit({
+        type: 'question_request',
+        requestId,
+        questions: asked.map((field) => field.prompt!)
+      })
+      return d.promise
+    }
+    return Promise.resolve({ action: 'decline', content: null, _meta: null })
+  }
+
+  /**
+   * Answer a pending approval. Allow-always additionally stores the
+   * offered rules for this bot (permissions.json) — Manta's store is
+   * the only persistent grant; the wire reply's acceptForSession half
+   * keeps this process in agreement with it.
+   */
+  respondApproval(requestId: string, decision: ApprovalDecision): void {
+    const pending = this.pendingApprovals.get(requestId)
+    if (pending === undefined) return
+    this.pendingApprovals.delete(requestId)
+    if (decision === 'allow_always') {
+      const rules = addPermissionRules(
+        this.bot.name,
+        pending.persistRules ?? [{ toolName: pending.ruleToolName }]
+      )
+      this.emit({ type: 'permission_rules', rules })
+    }
+    pending.settle(pending.replyFor(decision))
+    this.emit({ type: 'approval_resolved', requestId, decision })
+  }
+
+  /**
+   * Answer a pending question request with the owner's choices. The
+   * panel keys answers by question text; the wire wants one
+   * {answers: [value]} per question id — a picked label or the
+   * free-text write-in. A question the owner left unanswered gets an
+   * empty answers list (an explicit "no answer", in Orca's reply
+   * shape, which carries every question id).
+   */
+  respondQuestion(requestId: string, answers: QuestionAnswers): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
+    if (pending.flavor === 'form') {
+      pending.settle({
+        action: 'accept',
+        content: buildAcpFormContent(pending.fields, answers),
+        _meta: null
+      })
+      this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
+      return
+    }
+    const wire: Record<string, { answers: string[] }> = {}
+    for (const id of pending.questionIds) wire[id] = { answers: [] }
+    let answered = 0
+    for (const [text, id] of pending.idsByText) {
+      const value = answers[text]
+      const first = Array.isArray(value) ? value[0] : value
+      if (typeof first === 'string' && first) {
+        wire[id] = { answers: [first] }
+        answered += 1
+      }
+    }
+    pending.settle({ answers: wire })
+    this.emit({
+      type: 'question_resolved',
+      requestId,
+      outcome: answered > 0 ? 'answered' : 'dismissed'
+    })
+  }
+
+  /** Dismiss a pending question request without answering it. */
+  dismissQuestion(requestId: string): void {
+    const pending = this.pendingQuestions.get(requestId)
+    if (pending === undefined) return
+    this.pendingQuestions.delete(requestId)
+    pending.settle(
+      pending.flavor === 'form'
+        ? { action: 'cancel', content: null, _meta: null }
+        : emptyUserInputReply(pending.questionIds)
+    )
+    this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+  }
+
+  /** Settle every pending prompt as dismissed (stop / turn end / exit paths). */
+  private settlePendingsDismissed(): void {
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(pending.replyFor('dismissed'))
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(
+        pending.flavor === 'form'
+          ? { action: 'cancel', content: null, _meta: null }
+          : emptyUserInputReply(pending.questionIds)
+      )
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
+    this.pendingQuestions.clear()
+  }
+
+  /**
+   * Stop the turn in flight: pending prompts are dismissed first (the
+   * interrupt supersedes them), then turn/interrupt asks the server to
+   * end the turn — the process and the thread survive, and the partial
+   * reply stands. An interrupt the server ignores for the grace period
+   * falls back to the tree kill; the next send respawns the process
+   * and resumes the stored thread.
    */
   stop(): void {
-    if (this.disposed || !this.running) return
-    this.stopped = true
-    this.clearTimer()
-    this.killTree(this.running)
+    if (this.disposed || !this.turnActive || this.stopping) return
+    this.stopping = true
+    this.settlePendingsDismissed()
+    const peer = this.peer
+    const threadId = this.threadId
+    const turnId = this.turnId
+    if (peer && threadId && turnId) {
+      void peer.call('turn/interrupt', { threadId, turnId }).catch(() => {})
+    }
+    if (!this.child) {
+      this.finishStop()
+      return
+    }
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.stopping || !this.turnActive) return
+      const current = this.child
+      if (current) {
+        this.silenced.add(current)
+        if (this.child === current) this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(current)
+      }
+      this.finishStop()
+    }, CODEX_STOP_GRACE_MS)
+  }
+
+  /**
+   * Finalize a stopped turn: the partial reply stands as the turn's
+   * answer (SessionManager journals it, marked as stopped), followed
+   * by the stop notice and the turn's end. Runs exactly once per stop —
+   * every stop path (interrupt completion, process exit, grace kill)
+   * funnels here, and the first one clears `stopping`.
+   */
+  private finishStop(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
+    this.turnActive = false
+    this.turnSettled = true
+    this.pendingText = null
+    this.turnFailure = null
+    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'turn_end' })
   }
 
   dispose(): void {
     this.disposed = true
-    this.clearTimer()
-    if (this.running) this.killTree(this.running)
-    this.running = null
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
+    this.turnActive = false
+    for (const pending of this.pendingApprovals.values()) {
+      pending.settle(pending.replyFor('dismissed'))
+    }
+    this.pendingApprovals.clear()
+    for (const pending of this.pendingQuestions.values()) {
+      pending.settle(
+        pending.flavor === 'form'
+          ? { action: 'cancel', content: null, _meta: null }
+          : emptyUserInputReply(pending.questionIds)
+      )
+    }
+    this.pendingQuestions.clear()
+    this.peer?.close()
+    this.peer = null
+    if (this.child) this.killTree(this.child)
+    this.child = null
   }
+}
+
+/** The thread id an open call (or a thread/started frame) names: result.thread.id. */
+function readCodexThreadId(value: unknown): string | null {
+  if (!isRecord(value)) return null
+  const thread = isRecord(value['thread']) ? value['thread'] : {}
+  if (typeof thread['id'] === 'string' && thread['id']) return thread['id']
+  return typeof value['threadId'] === 'string' && value['threadId'] ? value['threadId'] : null
+}
+
+/** A fileChange change's kind label: the wire sends {type} objects (older shapes sent the string). */
+function codexChangeKind(kind: unknown): string {
+  if (typeof kind === 'string' && kind) return kind
+  if (isRecord(kind) && typeof kind['type'] === 'string' && kind['type']) return kind['type']
+  return 'update'
 }
 
 /** A promise the host settles later — an ACP request the owner must answer first. */
@@ -3380,12 +4262,11 @@ export class SessionManager {
   }
 
   /**
-   * Forward an approval decision to the bot's session. Claude Code
-   * sessions implement it (can_use_tool) and Antigravity sessions do
-   * too (ACP session/request_permission); Codex runs one `codex exec`
-   * per turn with --sandbox workspace-write in ask mode and has no
-   * interactive approval channel, so a decision for a Codex bot is a
-   * no-op by design.
+   * Forward an approval decision to the bot's session. All three
+   * providers implement it: Claude Code (can_use_tool), Antigravity
+   * (ACP session/request_permission), and Codex (app-server
+   * item/commandExecution|fileChange/requestApproval and MCP
+   * elicitation).
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
     this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
@@ -3393,10 +4274,9 @@ export class SessionManager {
 
   /**
    * Forward the owner's answers to a bot's pending question request.
-   * Claude Code (AskUserQuestion) and Antigravity (ACP interaction_
-   * requests and form elicitation) implement it — Codex has no
-   * question channel (see respondApproval) — so this is a no-op for
-   * Codex bots by design.
+   * Claude Code (AskUserQuestion), Antigravity (ACP interaction_
+   * requests and form elicitation) and Codex (app-server
+   * item/tool/requestUserInput and MCP form elicitation) implement it.
    */
   respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
     this.sessions.get(bot.name)?.respondQuestion?.(requestId, answers)
