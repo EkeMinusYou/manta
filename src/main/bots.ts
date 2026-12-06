@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { LoginStatus } from './auth'
 
 export type AgentKind = 'claude-code' | 'codex'
 export type PermissionMode = 'ask' | 'full'
@@ -28,6 +29,11 @@ export interface CreateBotInput {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
+}
+
+/** A bot definition plus its current login state, as shown in the UI. */
+export interface BotSummary extends BotDefinition {
+  loginStatus: LoginStatus
 }
 
 export function mantaHome(): string {

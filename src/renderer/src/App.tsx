@@ -76,6 +76,32 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const handleLogin = async (): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      await window.manta.openLogin(botName)
+      setMessages((prev) => ({
+        ...prev,
+        [botName]: [
+          ...(prev[botName] ?? []),
+          {
+            role: 'system',
+            text: 'ターミナルでログインを開きました。ブラウザでサインインを終えたら「再確認」を押してください。'
+          }
+        ]
+      }))
+    } catch (err) {
+      setMessages((prev) => ({
+        ...prev,
+        [botName]: [
+          ...(prev[botName] ?? []),
+          { role: 'system', text: err instanceof Error ? err.message : String(err) }
+        ]
+      }))
+    }
+  }
+
   const handleSend = async (): Promise<void> => {
     if (!current || !draft.trim() || currentBusy) return
     const botName = current.name
@@ -115,9 +141,18 @@ export default function App(): React.JSX.Element {
               className={bot.name === selected ? 'bot-item selected' : 'bot-item'}
               onClick={() => setSelected(bot.name)}
             >
-              <span className="bot-name">{bot.name}</span>
+              <span className="bot-name-row">
+                <span
+                  className={
+                    bot.loginStatus.loggedIn ? 'login-dot on' : 'login-dot off'
+                  }
+                  title={bot.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'}
+                />
+                <span className="bot-name">{bot.name}</span>
+              </span>
               <span className="bot-agent">
-                {bot.agent === 'claude-code' ? 'Claude Code' : 'Codex'}
+                {bot.agent === 'claude-code' ? 'Claude Code' : 'Codex'} ·{' '}
+                {bot.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'}
               </span>
             </button>
           ))}
@@ -161,6 +196,27 @@ export default function App(): React.JSX.Element {
                 {current.agent === 'claude-code' ? 'Claude Code' : 'Codex'} ·{' '}
                 {current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}
               </span>
+              <span className="chat-header-spacer" />
+              {current.loginStatus.loggedIn ? (
+                <span className="login-state on">
+                  ログイン済み
+                  {current.loginStatus.expired ? '（有効期限切れ）' : ''}
+                </span>
+              ) : (
+                <>
+                  <span className="login-state off">未ログイン</span>
+                  <button className="header-button" onClick={() => void handleLogin()}>
+                    ログインする
+                  </button>
+                </>
+              )}
+              <button
+                className="header-button"
+                onClick={() => void refresh()}
+                title="ログイン状態を再確認する"
+              >
+                再確認
+              </button>
             </div>
             <div className="messages">
               {currentMessages.length === 0 && (

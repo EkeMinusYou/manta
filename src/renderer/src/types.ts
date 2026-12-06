@@ -1,6 +1,12 @@
 export type AgentKind = 'claude-code' | 'codex'
 export type PermissionMode = 'ask' | 'full'
 
+export interface LoginStatus {
+  loggedIn: boolean
+  expiresAt: string | null
+  expired: boolean
+}
+
 export interface BotSummary {
   name: string
   agent: AgentKind
@@ -9,6 +15,7 @@ export interface BotSummary {
   defaultProject: string | null
   workers: { name: string; agent: AgentKind }[]
   createdAt: string
+  loginStatus: LoginStatus
 }
 
 export interface CreateBotInput {
@@ -32,6 +39,7 @@ export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  openLogin: (botName: string) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
 }

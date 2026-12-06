@@ -1,6 +1,8 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
-import { createBot, listBots, type CreateBotInput } from './bots'
+import { getLoginStatus } from './auth'
+import { createBot, listBots, type BotSummary, type CreateBotInput } from './bots'
+import { openLoginTerminal } from './login'
 import { SessionManager } from './sessions'
 
 const sessions = new SessionManager((botName, event) => {
@@ -38,8 +40,17 @@ function createWindow(): void {
 }
 
 void app.whenReady().then(() => {
-  ipcMain.handle('bots:list', () => listBots())
+  // Login state is judged in the main process at list time, from the
+  // credential files inside each bot's own account folder.
+  ipcMain.handle('bots:list', (): BotSummary[] =>
+    listBots().map((bot) => ({ ...bot, loginStatus: getLoginStatus(bot.agent, bot.name) }))
+  )
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  ipcMain.handle('bots:login', (_event, botName: string) => {
+    const bot = listBots().find((candidate) => candidate.name === botName)
+    if (!bot) throw new Error(`Unknown bot: ${botName}`)
+    return openLoginTerminal(bot)
+  })
   ipcMain.handle('session:send', (_event, botName: string, text: string) => {
     const bot = listBots().find((candidate) => candidate.name === botName)
     if (!bot) throw new Error(`Unknown bot: ${botName}`)
