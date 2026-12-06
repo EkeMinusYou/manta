@@ -16,6 +16,12 @@ making design decisions.
   each item against the benchmark, and update its status in the same commit.
   The owner reviews milestones only — do not push detail decisions to them
   one by one.
+- When unsure or stuck — a protocol shape, a CLI's behavior, an edge case —
+  read Orca's implementation first (owner instruction, 2026-12-06). Orca is
+  cloned at `~/src/github.com/stablyai/orca` on both the dev VM and the Mac.
+  Its captured CLI fixtures and provider dialects are primary evidence;
+  guessing is not. Verbatim reuse is allowed (Orca is MIT) — keep the MIT
+  license notice and flag the reuse in the commit.
 
 ## Core invariants (do not break these)
 

@@ -45,6 +45,8 @@ export interface MantaApi {
   startAccountLogin: (target: LoginTarget) => Promise<void>
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
+  sendAccountLoginPtyInput: (target: LoginTarget, data: string) => Promise<void>
+  resizeAccountLoginPty: (target: LoginTarget, cols: number, rows: number) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   stopTurn: (botName: string) => Promise<void>
   removeQueued: (botName: string, index: number) => Promise<void>
@@ -89,6 +91,10 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:loginInput', target, text) as Promise<void>,
   cancelAccountLogin: (target) =>
     ipcRenderer.invoke('accounts:loginCancel', target) as Promise<void>,
+  sendAccountLoginPtyInput: (target, data) =>
+    ipcRenderer.invoke('accounts:loginPtyInput', target, data) as Promise<void>,
+  resizeAccountLoginPty: (target, cols, rows) =>
+    ipcRenderer.invoke('accounts:loginPtyResize', target, cols, rows) as Promise<void>,
   sendMessage: (botName, text) =>
     ipcRenderer.invoke('session:send', botName, text) as Promise<void>,
   stopTurn: (botName) => ipcRenderer.invoke('session:stop', botName) as Promise<void>,

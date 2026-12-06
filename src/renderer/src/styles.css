@@ -320,6 +320,20 @@ body {
   opacity: 0.8;
 }
 
+/* Antigravity's PTY sign-in terminal (xterm.js mounts inside). Taller
+   than the pipe flow's output <pre>: a TUI needs room to paint. */
+.login-terminal {
+  height: 300px;
+  background: #14161a;
+  border-radius: 8px;
+  padding: 6px 2px 6px 8px;
+  overflow: hidden;
+}
+
+.login-terminal .xterm {
+  height: 100%;
+}
+
 .login-input-row {
   display: flex;
   gap: 8px;

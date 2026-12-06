@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import { WebLinksAddon } from '@xterm/addon-web-links'
+import '@xterm/xterm/css/xterm.css'
 import type {
   AccountSummary,
   AgentKind,
@@ -186,6 +190,105 @@ function loginKeyOf(target: LoginTarget): string {
   return `${target.provider}/${target.name}`
 }
 
+// PTY login output (Antigravity) is high-frequency terminal data, so it
+// bypasses React state entirely: chunks accumulate in a per-account
+// buffer and flow straight to the mounted terminal component, which
+// also replays the buffer when it (re)mounts — switching bots away and
+// back keeps the sign-in screen. The buffer is a display convenience
+// only; nothing is persisted anywhere.
+const ptyBuffers = new Map<string, string>()
+const ptyListeners = new Map<string, Set<(text: string) => void>>()
+const PTY_BUFFER_CAP = 200_000
+
+function feedPtyOutput(key: string, text: string): void {
+  ptyBuffers.set(key, ((ptyBuffers.get(key) ?? '') + text).slice(-PTY_BUFFER_CAP))
+  const listeners = ptyListeners.get(key)
+  if (listeners) {
+    for (const listener of [...listeners]) listener(text)
+  }
+}
+
+function subscribePtyOutput(key: string, listener: (text: string) => void): () => void {
+  let set = ptyListeners.get(key)
+  if (!set) {
+    set = new Set()
+    ptyListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    set.delete(listener)
+  }
+}
+
+function clearPtyOutput(key: string): void {
+  ptyBuffers.delete(key)
+}
+
+/**
+ * The terminal view for Antigravity's PTY sign-in. xterm.js interprets
+ * the TUI's escape sequences (the pipe providers' plain <pre> would show
+ * them as garbage); keystrokes and pastes go back verbatim, resizes are
+ * forwarded so the TUI redraws at the panel's real size, and links the
+ * TUI paints are clickable (WebLinksAddon → window.open → the app's
+ * external-open handler), with the panel's ブラウザを開く button as the
+ * non-terminal alternative.
+ */
+function LoginTerminal(props: {
+  target: LoginTarget
+  onData: (target: LoginTarget, data: string) => void
+  onResize: (target: LoginTarget, cols: number, rows: number) => void
+}): React.JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const propsRef = useRef(props)
+  propsRef.current = props
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 12,
+      fontFamily: 'Menlo, Consolas, "Liberation Mono", monospace',
+      theme: { background: '#14161a', foreground: '#e6e6e6' }
+    })
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.loadAddon(
+      new WebLinksAddon((_event, uri) => {
+        window.open(uri, '_blank')
+      })
+    )
+    term.open(host)
+    fit.fit()
+    const target = propsRef.current.target
+    const key = loginKeyOf(target)
+    const buffered = ptyBuffers.get(key)
+    if (buffered) term.write(buffered)
+    const unsubscribe = subscribePtyOutput(key, (text) => term.write(text))
+    const dataSub = term.onData((data) => propsRef.current.onData(propsRef.current.target, data))
+    const resizeSub = term.onResize(({ cols, rows }) =>
+      propsRef.current.onResize(propsRef.current.target, cols, rows)
+    )
+    // The session spawns at 80x24; report the fitted size once up front
+    // (onResize also fires for every later fit).
+    propsRef.current.onResize(target, term.cols, term.rows)
+    const observer = new ResizeObserver(() => fit.fit())
+    observer.observe(host)
+    return () => {
+      observer.disconnect()
+      unsubscribe()
+      dataSub.dispose()
+      resizeSub.dispose()
+      term.dispose()
+    }
+    // One terminal per mounted panel; the target never changes under a
+    // mounted panel (panels are keyed by login target).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  return <div className="login-terminal" ref={hostRef} />
+}
+
 function LoginPanel(props: {
   run: LoginRun
   code: string
@@ -193,6 +296,8 @@ function LoginPanel(props: {
   onSend: (target: LoginTarget) => void
   onCancel: (target: LoginTarget) => void
   onDismiss: (target: LoginTarget) => void
+  onPtyData: (target: LoginTarget, data: string) => void
+  onPtyResize: (target: LoginTarget, cols: number, rows: number) => void
 }): React.JSX.Element {
   const { run } = props
   const target = run.target
@@ -225,8 +330,12 @@ function LoginPanel(props: {
           </button>
         )}
       </div>
-      {run.output && <pre className="login-output">{run.output}</pre>}
-      {run.active && (
+      {target.provider === 'antigravity' ? (
+        <LoginTerminal target={target} onData={props.onPtyData} onResize={props.onPtyResize} />
+      ) : (
+        run.output && <pre className="login-output">{run.output}</pre>
+      )}
+      {target.provider !== 'antigravity' && run.active && (
         <div className="login-input-row">
           <input
             value={props.code}
@@ -674,7 +783,11 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onLoginEvent(({ account, event }) => {
       const key = loginKeyOf(account)
-      if (event.type === 'output') {
+      if (event.type === 'pty_output') {
+        // Terminal data goes straight to the terminal component; it
+        // must not churn React state at keystroke/redraw rates.
+        feedPtyOutput(key, event.text)
+      } else if (event.type === 'output') {
         setLoginRuns((prev) => {
           const run = prev[key] ?? { target: account, active: true, output: '', url: null }
           return {
@@ -783,6 +896,7 @@ export default function App(): React.JSX.Element {
   }
 
   const beginLoginRun = (target: LoginTarget): void => {
+    clearPtyOutput(loginKeyOf(target))
     setLoginRuns((prev) => ({
       ...prev,
       [loginKeyOf(target)]: { target, active: true, output: '', url: null }
@@ -840,8 +954,17 @@ export default function App(): React.JSX.Element {
     await window.manta.sendAccountLoginInput(target, code)
   }
 
+  const handleLoginPtyData = (target: LoginTarget, data: string): void => {
+    void window.manta.sendAccountLoginPtyInput(target, data)
+  }
+
+  const handleLoginPtyResize = (target: LoginTarget, cols: number, rows: number): void => {
+    void window.manta.resizeAccountLoginPty(target, cols, rows)
+  }
+
   const dismissLogin = (target: LoginTarget): void => {
     const key = loginKeyOf(target)
+    clearPtyOutput(key)
     setLoginRuns((prev) => {
       const next = { ...prev }
       delete next[key]
@@ -1122,6 +1245,8 @@ export default function App(): React.JSX.Element {
               onSend={(target) => void handleLoginInput(target)}
               onCancel={(target) => void handleLoginCancel(target)}
               onDismiss={dismissLogin}
+              onPtyData={handleLoginPtyData}
+              onPtyResize={handleLoginPtyResize}
             />
           ))}
         </div>
@@ -1290,6 +1415,8 @@ export default function App(): React.JSX.Element {
                 onSend={(target) => void handleLoginInput(target)}
                 onCancel={(target) => void handleLoginCancel(target)}
                 onDismiss={dismissLogin}
+                onPtyData={handleLoginPtyData}
+                onPtyResize={handleLoginPtyResize}
               />
             )}
             {currentQueue.items.length > 0 && (

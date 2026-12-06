@@ -135,6 +135,8 @@ export interface SessionEventPayload {
 
 export type LoginEvent =
   | { type: 'output'; text: string }
+  /** Raw terminal output (ANSI escapes intact) — Antigravity's PTY login only. */
+  | { type: 'pty_output'; text: string }
   | { type: 'url'; url: string }
   | { type: 'done'; ok: boolean; status: LoginStatus; message: string }
 
@@ -158,6 +160,8 @@ export interface MantaBridge {
   startAccountLogin: (target: LoginTarget) => Promise<void>
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
+  sendAccountLoginPtyInput: (target: LoginTarget, data: string) => Promise<void>
+  resizeAccountLoginPty: (target: LoginTarget, cols: number, rows: number) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   stopTurn: (botName: string) => Promise<void>
   removeQueued: (botName: string, index: number) => Promise<void>

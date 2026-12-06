@@ -128,6 +128,17 @@ void app.whenReady().then(() => {
   ipcMain.handle('accounts:loginCancel', (_event, target: LoginTarget) => {
     logins.cancel(target)
   })
+  // Antigravity's PTY login: terminal input and resizes from the
+  // renderer's terminal view (the pipe-based providers use loginInput).
+  ipcMain.handle('accounts:loginPtyInput', (_event, target: LoginTarget, data: string) => {
+    logins.sendPtyInput(target, data)
+  })
+  ipcMain.handle(
+    'accounts:loginPtyResize',
+    (_event, target: LoginTarget, cols: number, rows: number) => {
+      logins.resizePty(target, cols, rows)
+    }
+  )
   ipcMain.handle('session:send', (_event, botName: string, text: string) => {
     sessions.send(findBot(botName), text)
   })
