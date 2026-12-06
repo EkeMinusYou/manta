@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { accountDir } from './accounts'
+import { accountDir, listAccounts } from './accounts'
 import type { AgentKind } from './bots'
 import { probeClaudeKeychain } from './keychain'
 
@@ -273,4 +273,215 @@ export function getAccountIdentity(
     case 'antigravity':
       return null
   }
+}
+
+/**
+ * Login-completion judgement (Orca's codex-login-auth-snapshot.ts):
+ * when a login flow ends, "the CLI exited" is not proof of anything —
+ * the credential itself is. A snapshot is the account's credential
+ * bytes, read before the flow starts and again when it ends:
+ *
+ * - a Buffer: the credential bytes (held in memory only — never
+ *   persisted, never logged, never shown);
+ * - null: no credential is stored;
+ * - undefined: the store could not be read (a locked Keychain, an IO
+ *   error), so no change judgement is possible from bytes.
+ *
+ * The stores mirror each provider's login-status read: Claude's
+ * Keychain item first on macOS, then `.credentials.json`; Codex's
+ * `auth.json`; Antigravity's token file.
+ */
+export type CredentialSnapshot = Buffer | null | undefined
+
+function readBytesOrNull(path: string): CredentialSnapshot {
+  if (!existsSync(path)) return null
+  try {
+    return readFileSync(path)
+  } catch {
+    return undefined
+  }
+}
+
+export async function readCredentialSnapshot(
+  provider: AgentKind,
+  accountName: string
+): Promise<CredentialSnapshot> {
+  const dir = accountDir(provider, accountName)
+  switch (provider) {
+    case 'claude-code': {
+      const probe = await probeClaudeKeychain(dir)
+      if (probe.kind === 'found') return Buffer.from(probe.payload, 'utf8')
+      if (probe.kind === 'unavailable') return undefined
+      return readBytesOrNull(join(dir, '.credentials.json'))
+    }
+    case 'codex':
+      return readBytesOrNull(join(dir, 'auth.json'))
+    case 'antigravity':
+      return readBytesOrNull(
+        join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+      )
+  }
+}
+
+/**
+ * Orca's loginAuthChanged, verbatim in shape: a change is proven only
+ * when both snapshots are readable, the ending one holds a credential,
+ * and the bytes differ — a metadata-only touch (a rewritten file with
+ * the same credential) does not end a reauthentication early.
+ */
+export function loginAuthChanged(
+  initial: CredentialSnapshot,
+  current: CredentialSnapshot
+): boolean {
+  if (initial === undefined || current === undefined) return false
+  if (current === null) return false
+  if (initial === null) return true
+  return !initial.equals(current)
+}
+
+/**
+ * The identity facts a duplicate judgement compares — a stricter read
+ * than the display identity above, because two account records signed
+ * into the same login must be recognised even when the display string
+ * would look the same for different organisations. Facts only: no
+ * token material, and the values never leave this module's callers.
+ *
+ * - Claude Code (Orca's isSameClaudeLogin): the email plus the
+ *   organization UUID from the same `oauthAccount` record the display
+ *   identity reads.
+ * - Codex (Orca's readCodexAuthIdentity): the email plus the provider
+ *   account id — `tokens.account_id`, else the
+ *   `https://api.openai.com/auth` claim's `chatgpt_account_id`, else
+ *   the payload's own `chatgpt_account_id`.
+ * - Antigravity: the token file is opaque; no facts can be read, so
+ *   no duplicate judgement is possible (recorded in BENCHMARK §3).
+ */
+export interface IdentityFacts {
+  email?: string
+  /** Claude Code only: oauthAccount.organizationUuid. */
+  organizationUuid?: string
+  /** Codex only: the ChatGPT account id behind the login. */
+  providerAccountId?: string
+}
+
+function claudeIdentityFacts(dir: string): IdentityFacts | null {
+  for (const file of ['.config.json', '.claude.json']) {
+    const data = readJsonFile(join(dir, file))
+    if (!isRecord(data)) continue
+    const oauthAccount = data['oauthAccount']
+    if (!isRecord(oauthAccount)) continue
+    const email = oauthAccount['emailAddress']
+    if (!nonEmptyString(email)) continue
+    const organizationUuid = oauthAccount['organizationUuid']
+    return {
+      email,
+      ...(nonEmptyString(organizationUuid) ? { organizationUuid } : {})
+    }
+  }
+  return null
+}
+
+function codexIdentityFacts(dir: string): IdentityFacts | null {
+  const data = readJsonFile(join(dir, 'auth.json'))
+  if (!isRecord(data)) return null
+  const tokens = data['tokens']
+  if (!isRecord(tokens)) return null
+  const payload = jwtPayload(tokens['id_token'])
+  if (!payload) return null
+  let email: string | undefined
+  if (nonEmptyString(payload['email'])) {
+    email = payload['email']
+  } else {
+    const profile = payload['https://api.openai.com/profile']
+    if (isRecord(profile) && nonEmptyString(profile['email'])) email = profile['email']
+  }
+  const authClaims = payload['https://api.openai.com/auth']
+  let providerAccountId: string | undefined
+  if (nonEmptyString(tokens['account_id'])) {
+    providerAccountId = tokens['account_id']
+  } else if (isRecord(authClaims) && nonEmptyString(authClaims['chatgpt_account_id'])) {
+    providerAccountId = authClaims['chatgpt_account_id']
+  } else if (nonEmptyString(payload['chatgpt_account_id'])) {
+    providerAccountId = payload['chatgpt_account_id']
+  }
+  if (email === undefined && providerAccountId === undefined) return null
+  return {
+    ...(email !== undefined ? { email } : {}),
+    ...(providerAccountId !== undefined ? { providerAccountId } : {})
+  }
+}
+
+export function readIdentityFacts(
+  provider: AgentKind,
+  accountName: string
+): IdentityFacts | null {
+  const dir = accountDir(provider, accountName)
+  switch (provider) {
+    case 'claude-code':
+      return claudeIdentityFacts(dir)
+    case 'codex':
+      return codexIdentityFacts(dir)
+    case 'antigravity':
+      return null
+  }
+}
+
+function sameEmail(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
+/**
+ * Whether two accounts' facts name the same login. Orca's rule for
+ * Claude (isSameClaudeLogin): the emails must match, and the
+ * organization UUIDs must match or be missing on either side — the
+ * same person in two organisations is NOT the same login when both
+ * sides name one. For Codex the provider account id decides when both
+ * sides carry one; the email decides otherwise. No facts on either
+ * side is never a match.
+ */
+export function identityFactsMatch(
+  provider: AgentKind,
+  a: IdentityFacts | null,
+  b: IdentityFacts | null
+): boolean {
+  if (!a || !b) return false
+  switch (provider) {
+    case 'claude-code': {
+      if (!a.email || !b.email || !sameEmail(a.email, b.email)) return false
+      if (a.organizationUuid && b.organizationUuid) {
+        return a.organizationUuid === b.organizationUuid
+      }
+      return true
+    }
+    case 'codex': {
+      if (a.providerAccountId && b.providerAccountId) {
+        return a.providerAccountId === b.providerAccountId
+      }
+      if (a.email && b.email) return sameEmail(a.email, b.email)
+      return false
+    }
+    case 'antigravity':
+      return false
+  }
+}
+
+/**
+ * The name of another account record of the same provider that is
+ * signed into the same login as `accountName`, when the identity
+ * facts prove one — the duplicate the login flow surfaces (Orca
+ * refuses the sign-in for its own account records; Manta's accounts
+ * are owner-created folders, so the flow reports the duplicate and
+ * leaves both records alone — see BENCHMARK §3). Null when there is
+ * no proven duplicate, including when no facts can be read at all.
+ */
+export function findDuplicateAccount(provider: AgentKind, accountName: string): string | null {
+  const mine = readIdentityFacts(provider, accountName)
+  if (!mine) return null
+  for (const other of listAccounts(provider)) {
+    if (other.name === accountName) continue
+    if (identityFactsMatch(provider, mine, readIdentityFacts(provider, other.name))) {
+      return other.name
+    }
+  }
+  return null
 }

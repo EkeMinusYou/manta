@@ -1,5 +1,5 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { FAILURE_KINDS, type FailureKind } from './failures'
@@ -8,7 +8,7 @@ import { FAILURE_KINDS, type FailureKind } from './failures'
  * Per-bot conversation persistence. Everything lives inside the bot's own
  * folder, next to bot.json:
  *
- * - `conversation.jsonl` — the chat journal: one JSON object per line,
+ * - `conversation.jsonl` — the main chat journal: one JSON object per line,
  *   appended as the conversation happens (user messages, the assistant
  *   text of each turn, system/error lines, one compact line per
  *   completed tool call, and worker dispatch lines — the task when a
@@ -17,6 +17,13 @@ import { FAILURE_KINDS, type FailureKind } from './failures'
  *   rows are never rewritten.
  * - `session.json` — the provider session handles (Claude session id /
  *   Codex thread id) so a conversation can resume after an app restart.
+ * - `threads/<threadId>.jsonl` + `threads/<threadId>.session.json` —
+ *   separate conversations (Orca's multi-chat shape): each scheduled
+ *   run executes in its own thread, a fresh conversation per run the
+ *   way Orca bot automations default to `--runs-in new`, so a run
+ *   never enters the main conversation's journal or provider session.
+ *   A ConversationScope selects which conversation a call addresses;
+ *   no scope is the main conversation.
  *
  * A plain JSONL file is used instead of Orca's SQLite journal: the rest of
  * Manta's per-bot state is already plain files in the bot folder, the
@@ -110,7 +117,30 @@ export interface JournalMessage {
   failureResetsAt?: string
 }
 
-export function journalPath(botName: string): string {
+/**
+ * Which of a bot's conversations a journal / provider-state call
+ * addresses. No scope (or no threadId) is the main conversation; a
+ * threadId selects that thread's own journal stream and provider
+ * session state under `threads/`.
+ */
+export interface ConversationScope {
+  threadId?: string
+}
+
+const THREAD_ID_RE = /^[a-z0-9][a-z0-9-]*$/
+
+/** A host-generated thread id is a safe file name; anything else is refused. */
+export function isValidThreadId(threadId: string): boolean {
+  return threadId.length <= 80 && THREAD_ID_RE.test(threadId)
+}
+
+export function journalPath(botName: string, scope?: ConversationScope): string {
+  if (scope?.threadId) {
+    if (!isValidThreadId(scope.threadId)) {
+      throw new Error(`Invalid thread id: ${scope.threadId}`)
+    }
+    return join(botDir(botName), 'threads', `${scope.threadId}.jsonl`)
+  }
   return join(botDir(botName), 'conversation.jsonl')
 }
 
@@ -125,14 +155,21 @@ export class JournalIntegrityError extends Error {
   }
 }
 
+/** Corruption verdicts, cached per journal file (main or thread). */
 const integrityVerdicts = new Map<string, boolean>()
 
-export function appendJournal(botName: string, entry: JournalMessage): void {
-  if (journalIsCorrupt(botName)) throw new JournalIntegrityError(botName)
+export function appendJournal(
+  botName: string,
+  entry: JournalMessage,
+  scope?: ConversationScope
+): void {
+  const path = journalPath(botName, scope)
+  if (journalIsCorrupt(path)) throw new JournalIntegrityError(botName)
   // A single append write per line: readers tolerate a torn final line, so
   // a crash mid-append can lose at most the line being written.
-  repairJsonlTail(journalPath(botName))
-  appendFileSync(journalPath(botName), JSON.stringify(entry) + '\n')
+  mkdirSync(dirname(path), { recursive: true })
+  repairJsonlTail(path)
+  appendFileSync(path, JSON.stringify(entry) + '\n')
 }
 
 /**
@@ -167,11 +204,11 @@ function repairJsonlTail(path: string): void {
   }
 }
 
-function journalIsCorrupt(botName: string): boolean {
-  let verdict = integrityVerdicts.get(botName)
+function journalIsCorrupt(path: string): boolean {
+  let verdict = integrityVerdicts.get(path)
   if (verdict === undefined) {
-    verdict = scanJournal(botName).corruptCount > 0
-    integrityVerdicts.set(botName, verdict)
+    verdict = scanJournal(path).corruptCount > 0
+    integrityVerdicts.set(path, verdict)
   }
   return verdict
 }
@@ -247,9 +284,8 @@ interface JournalScan {
  * and unparseable) is the only line dropped without a word; every other
  * unreadable line counts as corruption (see the header contract).
  */
-function scanJournal(botName: string): JournalScan {
+function scanJournal(path: string): JournalScan {
   const scan: JournalScan = { messages: [], corruptCount: 0, firstCorruptAt: -1 }
-  const path = journalPath(botName)
   if (!existsSync(path)) return scan
   let raw: string
   try {
@@ -286,9 +322,10 @@ function scanJournal(botName: string): JournalScan {
  * recording has stopped (appendJournal refuses — see the header). The
  * marker is synthesised here and never written to the file.
  */
-export function loadJournal(botName: string): JournalMessage[] {
-  const scan = scanJournal(botName)
-  integrityVerdicts.set(botName, scan.corruptCount > 0)
+export function loadJournal(botName: string, scope?: ConversationScope): JournalMessage[] {
+  const path = journalPath(botName, scope)
+  const scan = scanJournal(path)
+  integrityVerdicts.set(path, scan.corruptCount > 0)
   if (scan.corruptCount === 0) return scan.messages
   const marker: JournalMessage = {
     role: 'system',
@@ -314,12 +351,21 @@ export interface ProviderSessionState {
   agyConversationId?: string
 }
 
-export function sessionStatePath(botName: string): string {
+export function sessionStatePath(botName: string, scope?: ConversationScope): string {
+  if (scope?.threadId) {
+    if (!isValidThreadId(scope.threadId)) {
+      throw new Error(`Invalid thread id: ${scope.threadId}`)
+    }
+    return join(botDir(botName), 'threads', `${scope.threadId}.session.json`)
+  }
   return join(botDir(botName), 'session.json')
 }
 
-export function loadProviderSession(botName: string): ProviderSessionState {
-  const path = sessionStatePath(botName)
+export function loadProviderSession(
+  botName: string,
+  scope?: ConversationScope
+): ProviderSessionState {
+  const path = sessionStatePath(botName, scope)
   if (!existsSync(path)) return {}
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
@@ -487,9 +533,10 @@ function isRecordLike(value: unknown): value is Record<string, unknown> {
 
 export function saveProviderSession(
   botName: string,
-  patch: Partial<ProviderSessionState>
+  patch: Partial<ProviderSessionState>,
+  scope?: ConversationScope
 ): ProviderSessionState {
-  const next: ProviderSessionState = { ...loadProviderSession(botName) }
+  const next: ProviderSessionState = { ...loadProviderSession(botName, scope) }
   if ('claudeSessionId' in patch) {
     if (patch.claudeSessionId) next.claudeSessionId = patch.claudeSessionId
     else delete next.claudeSessionId
@@ -502,6 +549,8 @@ export function saveProviderSession(
     if (patch.agyConversationId) next.agyConversationId = patch.agyConversationId
     else delete next.agyConversationId
   }
-  writeJsonFileAtomic(sessionStatePath(botName), next)
+  const path = sessionStatePath(botName, scope)
+  mkdirSync(dirname(path), { recursive: true })
+  writeJsonFileAtomic(path, next)
   return next
 }

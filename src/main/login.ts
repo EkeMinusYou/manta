@@ -1,8 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
-import { accountDir, accountEnv } from './accounts'
+import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
 import { resolveAgentBinary, spawnPath } from './agents'
-import { getLoginStatus, type LoginStatus } from './auth'
+import {
+  findDuplicateAccount,
+  getLoginStatus,
+  loginAuthChanged,
+  readCredentialSnapshot,
+  type LoginStatus
+} from './auth'
 import type { AgentKind, BotDefinition } from './bots'
 
 export type LoginEvent =
@@ -25,7 +31,10 @@ export function loginKey(target: LoginTarget): string {
 }
 
 const LOGIN_ARGS: Record<AgentKind, string[]> = {
-  'claude-code': ['auth', 'login'],
+  // Orca signs Claude in with the claudeai flow explicitly
+  // (`claude auth login --claudeai`); a bare `auth login` can stop at
+  // the flow-choice prompt the pipe flow cannot answer.
+  'claude-code': ['auth', 'login', '--claudeai'],
   codex: ['login'],
   // agy's sign-in is its ACP entry point with --login: probed on the
   // real machine 2026-12-06, `agy acp --login` runs over pipes — it
@@ -42,36 +51,125 @@ const AGENT_LABEL: Record<AgentKind, string> = {
   antigravity: 'Antigravity'
 }
 
+/**
+ * How long a login flow may run before the manager ends it and judges
+ * what it left behind (Orca's per-provider login deadlines: Codex
+ * 180s, Claude 600s; agy's flow deadline is 300s). Exported as a
+ * mutable record so tests can shrink a deadline instead of waiting
+ * one out; production code never writes it.
+ */
+export const LOGIN_DEADLINE_MS: Record<AgentKind, number> = {
+  'claude-code': 600_000,
+  codex: 180_000,
+  antigravity: 300_000
+}
+
 const URL_RE = /https?:\/\/[^\s<>"'`)\]]+/g
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g
 
-function isLocalUrl(url: string): boolean {
+/**
+ * The Codex marker line after which the real sign-in URL appears
+ * (Orca's codex-login-auth-url.ts): output before it (docs links,
+ * help text) is never treated as the sign-in URL.
+ */
+const CODEX_URL_MARKER = 'navigate to this url to authenticate:'
+
+/**
+ * Whether a URL printed by a login flow is that provider's sign-in
+ * URL — the only kind the flow publishes as a {type:'url'} event and
+ * opens in the browser. Every other URL stays in the output text,
+ * where the owner can still read it. The validators are Orca's:
+ *
+ * - Codex: host `auth.openai.com` (over https).
+ * - Claude (isClaudeLocalSignInLink): https on claude.com / claude.ai
+ *   whose `redirect_uri` is an http URL on localhost / 127.0.0.1 —
+ *   the shape of the CLI's local-callback authorize link.
+ * - Antigravity (agyLoginLink): origin https://accounts.google.com,
+ *   path /o/oauth2/auth or /o/oauth2/v2/auth, no credentials or
+ *   fragment in the URL, exactly one `response_type=code`, exactly
+ *   one `redirect_uri` equal to agy's OAuth callback, and a `state`
+ *   of 1–512 non-space characters.
+ */
+export function isSignInUrl(provider: AgentKind, url: string): boolean {
+  let parsed: URL
   try {
-    const host = new URL(url).hostname
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+    parsed = new URL(url)
   } catch {
     return false
+  }
+  switch (provider) {
+    case 'codex':
+      return parsed.protocol === 'https:' && parsed.hostname === 'auth.openai.com'
+    case 'claude-code': {
+      if (parsed.protocol !== 'https:') return false
+      if (parsed.hostname !== 'claude.com' && parsed.hostname !== 'claude.ai') return false
+      const redirect = parsed.searchParams.get('redirect_uri')
+      if (!redirect) return false
+      try {
+        const target = new URL(redirect)
+        return (
+          target.protocol === 'http:' &&
+          (target.hostname === 'localhost' || target.hostname === '127.0.0.1')
+        )
+      } catch {
+        return false
+      }
+    }
+    case 'antigravity': {
+      if (parsed.origin !== 'https://accounts.google.com') return false
+      if (parsed.pathname !== '/o/oauth2/auth' && parsed.pathname !== '/o/oauth2/v2/auth') {
+        return false
+      }
+      if (parsed.username || parsed.password || parsed.hash) return false
+      const responseTypes = parsed.searchParams.getAll('response_type')
+      if (responseTypes.length !== 1 || responseTypes[0] !== 'code') return false
+      const redirects = parsed.searchParams.getAll('redirect_uri')
+      if (redirects.length !== 1 || redirects[0] !== 'https://antigravity.google/oauth-callback') {
+        return false
+      }
+      const states = parsed.searchParams.getAll('state')
+      if (states.length !== 1) return false
+      const state = states[0] ?? ''
+      return state.length >= 1 && state.length <= 512 && !/\s/.test(state)
+    }
   }
 }
 
 /**
  * Finds sign-in URLs in a login run's output. Feed it ANSI-stripped text
  * (the pipe flow strips escapes up front). A rolling tail keeps
- * a URL that is split across chunks findable whole, and each URL is
- * reported once per run.
+ * a URL that is split across chunks findable whole; a match that
+ * reaches the very end of the buffered text is held for the next
+ * chunk, so a URL is never published truncated (Orca waits for the
+ * trailing whitespace for the same reason). For Codex nothing is
+ * published before the marker line. Each validated URL is reported
+ * once per run.
  */
 class UrlScanner {
   private seen = new Set<string>()
   private tail = ''
+  private markerSeen: boolean
 
-  constructor(private onUrl: (url: string) => void) {}
+  constructor(
+    private provider: AgentKind,
+    private onUrl: (url: string) => void
+  ) {
+    this.markerSeen = provider !== 'codex'
+  }
 
   feed(text: string): void {
-    this.tail = (this.tail + text).slice(-4096)
+    this.tail = (this.tail + text).slice(-8192)
+    if (!this.markerSeen) {
+      if (!this.tail.includes(CODEX_URL_MARKER)) return
+      this.markerSeen = true
+    }
     for (const match of this.tail.matchAll(URL_RE)) {
+      const end = (match.index ?? 0) + match[0].length
+      if (end >= this.tail.length) continue
       const url = match[0].replace(/[.,;]+$/, '')
       if (this.seen.has(url)) continue
+      if (!isSignInUrl(this.provider, url)) continue
       this.seen.add(url)
       this.onUrl(url)
     }
@@ -85,12 +183,26 @@ class UrlScanner {
  * Manta — no Terminal window:
  *
  * - the CLI's output streams into the UI as it runs;
- * - the sign-in URL it prints is opened in the user's default browser (the
- *   OAuth step itself belongs to the browser, as it does in Orca);
+ * - the sign-in URL it prints is validated (isSignInUrl) and opened in
+ *   the user's default browser (the OAuth step itself belongs to the
+ *   browser, as it does in Orca) — other URLs stay in the output text;
  * - if the CLI asks for a pasted code, the user types it into the app and
  *   it is written to the process's stdin;
- * - when the process ends, the login state is re-judged from the credential
- *   files the CLI wrote into the account's folder.
+ * - the flow is bounded by a per-provider deadline (LOGIN_DEADLINE_MS);
+ *   when it expires the process is ended and whatever it left behind
+ *   is judged like any other ending;
+ * - when the process ends, completion is judged the way Orca judges
+ *   it: the account's credential bytes are snapshotted before the
+ *   flow starts and compared at the end (auth.ts) — the flow counts
+ *   as completed only when the account is signed in AND the
+ *   credential actually changed. A flow that ends with the same
+ *   credential it started with did not sign anything in, whatever
+ *   the CLI printed; when a store cannot be read at all, presence is
+ *   the fallback judgement. A completed login is stamped on the
+ *   account record (lastAuthenticatedAt), and when another account
+ *   record of the same provider proves to hold the same login, the
+ *   completion message says so — the records themselves are the
+ *   owner's and are left alone.
  *
  * All providers use this uniform pipe flow, Antigravity included: its
  * sign-in is `agy acp --login`, which — probed on the real machine
@@ -99,7 +211,8 @@ class UrlScanner {
  * needs a TTY, but it is never used for login.
  *
  * Manta never sees or stores the credentials themselves: the CLI writes
- * them, Manta only watches for their arrival via getLoginStatus.
+ * them, Manta only watches for their arrival via getLoginStatus, and
+ * the snapshot bytes live in memory for the length of one flow.
  */
 export class LoginManager {
   private processes = new Map<string, ChildProcess>()
@@ -128,6 +241,10 @@ export class LoginManager {
       return
     }
     this.cancelled.delete(key)
+    // The credential snapshot is taken before the process starts
+    // (Orca snapshots before spawn): the completion judgement at the
+    // end compares against exactly what was there when the flow began.
+    const beforeSnapshot = readCredentialSnapshot(target.provider, target.name)
     const proc = spawn(binary, LOGIN_ARGS[target.provider], {
       cwd: accountDir(target.provider, target.name),
       env: { ...process.env, PATH: spawnPath(), ...accountEnv(target.provider, target.name) },
@@ -135,9 +252,9 @@ export class LoginManager {
     })
     this.processes.set(key, proc)
 
-    const scanner = new UrlScanner((url) => {
+    const scanner = new UrlScanner(target.provider, (url) => {
       this.emit(target, { type: 'url', url })
-      if (!isLocalUrl(url)) void shell.openExternal(url)
+      void shell.openExternal(url)
     })
     const onData = (chunk: Buffer): void => {
       const text = chunk.toString('utf8').replace(ANSI_RE, '')
@@ -149,25 +266,69 @@ export class LoginManager {
     proc.stderr?.on('data', onData)
 
     let settled = false
+    let timedOut = false
+    const deadline = setTimeout(() => {
+      timedOut = true
+      if (this.processes.get(key) === proc) {
+        proc.kill('SIGTERM')
+        setTimeout(() => {
+          if (this.processes.get(key) === proc) proc.kill('SIGKILL')
+        }, 3000).unref()
+      }
+    }, LOGIN_DEADLINE_MS[target.provider])
+    deadline.unref()
+
     const finish = (failureMessage: string): void => {
       if (settled) return
       settled = true
+      clearTimeout(deadline)
       this.processes.delete(key)
       const wasCancelled = this.cancelled.delete(key)
-      // The re-judgement is async since the Claude judgement may probe
-      // the Keychain; the 'done' event simply lands when it resolves.
-      void getLoginStatus(target.provider, target.name).then((status) => {
+      // The judgement is async (the Claude snapshot may probe the
+      // Keychain); the 'done' event simply lands when it resolves.
+      void (async () => {
+        const [status, before, after] = await Promise.all([
+          getLoginStatus(target.provider, target.name),
+          beforeSnapshot,
+          readCredentialSnapshot(target.provider, target.name)
+        ])
+        // Completion needs a readable change when both snapshots are
+        // readable; when a store cannot be read at all, presence is
+        // the fallback (see the class comment). Judgement priority:
+        // completed first — a credential that changed before a cancel
+        // or a deadline still counts (Orca likewise refuses to treat
+        // a changed credential as cancelled) — then cancelled, then
+        // the deadline, then the flow's own failure.
+        const provable = before !== undefined && after !== undefined
+        const changed = provable ? loginAuthChanged(before, after) : false
+        const completed = status.loggedIn && (!provable || changed)
+        if (completed) {
+          markAccountAuthenticated(target.provider, target.name)
+          const duplicate = findDuplicateAccount(target.provider, target.name)
+          this.emit(target, {
+            type: 'done',
+            ok: true,
+            status,
+            message: duplicate
+              ? `ログインできました。ただし、同じログインがアカウント「${duplicate}」にも登録されています。`
+              : 'ログインできました。'
+          })
+          return
+        }
+        const unchanged = status.loggedIn && provable && !changed
         this.emit(target, {
           type: 'done',
-          ok: status.loggedIn,
+          ok: false,
           status,
-          message: status.loggedIn
-            ? 'ログインできました。'
+          message: unchanged
+            ? 'ログイン情報が前回から変わっていなかったため、ログインは完了していません。'
             : wasCancelled
               ? 'ログインをキャンセルしました。'
-              : failureMessage
+              : timedOut
+                ? 'ログインが時間内に終わりませんでした。もう一度お試しください。'
+                : failureMessage
         })
-      })
+      })()
     }
     proc.on('error', (error) => finish(`ログインを開始できませんでした: ${error.message}`))
     proc.on('close', (code) =>

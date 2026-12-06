@@ -46,6 +46,7 @@ import {
   loadProviderSession,
   loadSendQueue,
   saveProviderSession,
+  type ConversationScope,
   type JournalMessage
 } from './journal'
 import {
@@ -648,7 +649,15 @@ class ClaudeSession implements BotSession {
 
   constructor(
     private bot: BotDefinition,
-    private emit: Emit
+    private emit: Emit,
+    /**
+     * The conversation this session serves; absent is the bot's main
+     * conversation. A scoped session reads and writes its provider
+     * handle in the thread's own session state (journal.ts), so a
+     * scheduled run never resumes — or overwrites — the main chat's
+     * provider conversation.
+     */
+    private scope?: ConversationScope
   ) {}
 
   /**
@@ -692,7 +701,7 @@ class ClaudeSession implements BotSession {
    */
   private async startQuery(binary: string): Promise<boolean> {
     if (!this.sessionIdLoaded) {
-      this.sessionId = loadProviderSession(this.bot.name).claudeSessionId ?? null
+      this.sessionId = loadProviderSession(this.bot.name, this.scope).claudeSessionId ?? null
       this.sessionIdLoaded = true
     }
     // Resume only a session whose transcript exists under THIS
@@ -709,7 +718,7 @@ class ClaudeSession implements BotSession {
         resumeId = this.sessionId
       } else {
         this.sessionId = null
-        saveProviderSession(this.bot.name, { claudeSessionId: undefined })
+        saveProviderSession(this.bot.name, { claudeSessionId: undefined }, this.scope)
         this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
       }
     }
@@ -964,7 +973,7 @@ class ClaudeSession implements BotSession {
     if (this.sessionId === id) return
     this.sessionId = id
     this.sessionIdLoaded = true
-    saveProviderSession(this.bot.name, { claudeSessionId: id })
+    saveProviderSession(this.bot.name, { claudeSessionId: id }, this.scope)
   }
 
   /**
@@ -992,7 +1001,7 @@ class ClaudeSession implements BotSession {
     if (!/no conversation found/i.test(errorText)) return false
     this.resumeRetried = true
     this.sessionId = null
-    saveProviderSession(this.bot.name, { claudeSessionId: undefined })
+    saveProviderSession(this.bot.name, { claudeSessionId: undefined }, this.scope)
     // Settle any prompts the dead query left hanging; their cards are
     // dismissed, as on a process exit.
     for (const [requestId, pending] of this.pendingApprovals) {
@@ -1601,7 +1610,15 @@ class CodexSession implements BotSession {
 
   constructor(
     private bot: BotDefinition,
-    private emit: Emit
+    private emit: Emit,
+    /**
+     * The conversation this session serves; absent is the bot's main
+     * conversation. A scoped session reads and writes its provider
+     * handle in the thread's own session state (journal.ts), so a
+     * scheduled run never resumes — or overwrites — the main chat's
+     * provider conversation.
+     */
+    private scope?: ConversationScope
   ) {}
 
   private killTree(child: ChildProcess): void {
@@ -1745,7 +1762,7 @@ class CodexSession implements BotSession {
         }
 
         if (!this.threadIdLoaded) {
-          this.threadId = loadProviderSession(this.bot.name).codexThreadId ?? null
+          this.threadId = loadProviderSession(this.bot.name, this.scope).codexThreadId ?? null
           this.threadIdLoaded = true
         }
         if (this.threadId) {
@@ -1757,7 +1774,7 @@ class CodexSession implements BotSession {
             // typed no-rollout shape, discriminated in tryResumeThread):
             // forget it and open fresh; the turn is told via the notice.
             this.threadId = null
-            saveProviderSession(this.bot.name, { codexThreadId: undefined })
+            saveProviderSession(this.bot.name, { codexThreadId: undefined }, this.scope)
             this.lostStoredThread = true
           }
         }
@@ -1856,7 +1873,7 @@ class CodexSession implements BotSession {
     if (this.threadId === id) return
     this.threadId = id
     this.threadIdLoaded = true
-    saveProviderSession(this.bot.name, { codexThreadId: id })
+    saveProviderSession(this.bot.name, { codexThreadId: id }, this.scope)
   }
 
   /** Classify an app-server-side failure (handshake, open, or turn/start) into the chat's error shape. */
@@ -3255,7 +3272,15 @@ class AgySession implements BotSession {
 
   constructor(
     private bot: BotDefinition,
-    private emit: Emit
+    private emit: Emit,
+    /**
+     * The conversation this session serves; absent is the bot's main
+     * conversation. A scoped session reads and writes its provider
+     * handle in the thread's own session state (journal.ts), so a
+     * scheduled run never resumes — or overwrites — the main chat's
+     * provider conversation.
+     */
+    private scope?: ConversationScope
   ) {}
 
   private killTree(child: ChildProcess): void {
@@ -3414,7 +3439,7 @@ class AgySession implements BotSession {
         }
 
         if (!this.sessionIdLoaded) {
-          this.sessionId = loadProviderSession(this.bot.name).agyConversationId ?? null
+          this.sessionId = loadProviderSession(this.bot.name, this.scope).agyConversationId ?? null
           this.sessionIdLoaded = true
         }
         const storedId = this.sessionId
@@ -3434,7 +3459,7 @@ class AgySession implements BotSession {
             // The provider no longer knows the stored session: forget
             // it and open fresh; the turn is told via the notice.
             this.sessionId = null
-            saveProviderSession(this.bot.name, { agyConversationId: undefined })
+            saveProviderSession(this.bot.name, { agyConversationId: undefined }, this.scope)
             this.lostStoredSession = true
           }
         }
@@ -3528,7 +3553,7 @@ class AgySession implements BotSession {
     if (this.sessionId === id) return
     this.sessionId = id
     this.sessionIdLoaded = true
-    saveProviderSession(this.bot.name, { agyConversationId: id })
+    saveProviderSession(this.bot.name, { agyConversationId: id }, this.scope)
   }
 
   /**
@@ -3539,7 +3564,7 @@ class AgySession implements BotSession {
   private dropSession(): void {
     this.sessionLost = false
     this.sessionId = null
-    saveProviderSession(this.bot.name, { agyConversationId: undefined })
+    saveProviderSession(this.bot.name, { agyConversationId: undefined }, this.scope)
     const child = this.child
     if (child) {
       this.silenced.add(child)
@@ -4253,9 +4278,9 @@ export class SessionManager {
    * is what surfaces, once per bot per run, as an error line in the
    * chat. The conversation itself continues; only recording stops.
    */
-  private journalAppend(botName: string, entry: JournalMessage): void {
+  private journalAppend(botName: string, entry: JournalMessage, scope?: ConversationScope): void {
     try {
-      appendJournal(botName, entry)
+      appendJournal(botName, entry, scope)
     } catch (error) {
       if (!(error instanceof JournalIntegrityError)) throw error
       if (!this.journalRefusalsNoted.has(botName)) {
@@ -4287,21 +4312,34 @@ export class SessionManager {
    * ends the turn), and error/notice lines become system entries — the
    * same lines the chat shows, in the same order.
    */
-  private journalEvent(bot: BotDefinition, event: SessionEvent): void {
+  private journalEvent(
+    bot: BotDefinition,
+    event: SessionEvent,
+    convKey: string = bot.name,
+    scope?: ConversationScope
+  ): void {
     const flushAssistant = (): void => {
-      const text = (this.turnText.get(bot.name) ?? '').trim()
-      this.turnText.delete(bot.name)
+      const text = (this.turnText.get(convKey) ?? '').trim()
+      this.turnText.delete(convKey)
       if (text) {
-        this.journalAppend(bot.name, {
-          role: 'assistant',
-          text,
-          // A turn the owner stopped keeps its partial reply, marked as
-          // stopped. The flag is set when the stop is requested and
-          // cleared when the turn's end is observed (see send's emit
-          // wrapper), so only the stopped turn's text can be marked.
-          ...(this.runStates.get(bot.name)?.stopRequested ? { stopped: true } : {}),
-          at: new Date().toISOString()
-        })
+        this.journalAppend(
+          bot.name,
+          {
+            role: 'assistant',
+            text,
+            // A turn the owner stopped keeps its partial reply, marked as
+            // stopped. The flag is set when the stop is requested and
+            // cleared when the turn's end is observed (see send's emit
+            // wrapper), so only the stopped turn's text can be marked.
+            // Thread conversations are never the main run state, so the
+            // flag only ever applies to the main conversation.
+            ...(scope === undefined && this.runStates.get(bot.name)?.stopRequested
+              ? { stopped: true }
+              : {}),
+            at: new Date().toISOString()
+          },
+          scope
+        )
       }
     }
     switch (event.type) {
@@ -4309,8 +4347,8 @@ export class SessionManager {
         // Claude streams deltas that concatenate; Codex emits one event
         // per completed message, so separate those with a blank line.
         this.turnText.set(
-          bot.name,
-          (this.turnText.get(bot.name) ?? '') + event.text + (bot.agent === 'codex' ? '\n\n' : '')
+          convKey,
+          (this.turnText.get(convKey) ?? '') + event.text + (bot.agent === 'codex' ? '\n\n' : '')
         )
         break
       case 'tool':
@@ -4321,13 +4359,17 @@ export class SessionManager {
         // tool output is not journaled — the summary is the record.
         if (event.phase === 'end') {
           flushAssistant()
-          this.journalAppend(bot.name, {
-            role: 'tool',
-            text: event.summary,
-            toolName: event.tool,
-            ...(event.failed ? { failed: true } : {}),
-            at: new Date().toISOString()
-          })
+          this.journalAppend(
+            bot.name,
+            {
+              role: 'tool',
+              text: event.summary,
+              toolName: event.tool,
+              ...(event.failed ? { failed: true } : {}),
+              at: new Date().toISOString()
+            },
+            scope
+          )
         }
         break
       case 'turn_end':
@@ -4336,26 +4378,30 @@ export class SessionManager {
       case 'error':
       case 'notice':
         flushAssistant()
-        this.journalAppend(bot.name, {
-          role: 'system',
-          // A classified failure records its kind (and a usage limit's
-          // reset) so restored history renders the same guidance. The
-          // crash detail rides split out in the live event; the journal
-          // keeps it inline, as the record of what the process printed.
-          text:
-            event.type === 'error' && event.failure?.detail
-              ? `${event.message}\n${event.failure.detail}`
-              : event.message,
-          ...(event.type === 'error' && event.failure
-            ? {
-                failureKind: event.failure.kind,
-                ...(event.failure.resetsAt
-                  ? { failureResetsAt: event.failure.resetsAt }
-                  : {})
-              }
-            : {}),
-          at: new Date().toISOString()
-        })
+        this.journalAppend(
+          bot.name,
+          {
+            role: 'system',
+            // A classified failure records its kind (and a usage limit's
+            // reset) so restored history renders the same guidance. The
+            // crash detail rides split out in the live event; the journal
+            // keeps it inline, as the record of what the process printed.
+            text:
+              event.type === 'error' && event.failure?.detail
+                ? `${event.message}\n${event.failure.detail}`
+                : event.message,
+            ...(event.type === 'error' && event.failure
+              ? {
+                  failureKind: event.failure.kind,
+                  ...(event.failure.resetsAt
+                    ? { failureResetsAt: event.failure.resetsAt }
+                    : {})
+                }
+              : {}),
+            at: new Date().toISOString()
+          },
+          scope
+        )
         break
       default:
         break
@@ -4427,6 +4473,15 @@ export class SessionManager {
     this.deliver(state, item)
   }
 
+  /** Build the provider session for a bot conversation (main or thread). */
+  private createSession(bot: BotDefinition, emit: Emit, scope?: ConversationScope): BotSession {
+    return bot.agent === 'claude-code'
+      ? new ClaudeSession(bot, emit, scope)
+      : bot.agent === 'codex'
+        ? new CodexSession(bot, emit, scope)
+        : new AgySession(bot, emit, scope)
+  }
+
   private getSession(bot: BotDefinition): BotSession {
     let session = this.sessions.get(bot.name)
     if (!session) {
@@ -4449,15 +4504,104 @@ export class SessionManager {
           }
         }
       }
-      session =
-        bot.agent === 'claude-code'
-          ? new ClaudeSession(bot, emit)
-          : bot.agent === 'codex'
-            ? new CodexSession(bot, emit)
-            : new AgySession(bot, emit)
+      session = this.createSession(bot, emit)
       this.sessions.set(bot.name, session)
     }
     return session
+  }
+
+  /** Live scheduled-run sessions, keyed by bot name + thread id. */
+  private threadSessions = new Map<string, BotSession>()
+
+  private threadKey(botName: string, threadId: string): string {
+    return `${botName} ${threadId}`
+  }
+
+  /**
+   * Run one scheduled prompt in its own conversation thread (Orca bot
+   * automations default to `--runs-in new`: a fresh conversation in
+   * the bot's home per run). The run gets a dedicated provider session
+   * whose journal and provider handle live under the thread's own
+   * files — the main conversation's journal, provider session, send
+   * queue, and first-run state are all untouched, and the run proceeds
+   * concurrently with whatever the main conversation is doing.
+   *
+   * The thread's events are journal-only, with one exception: approval
+   * and question requests (and their resolutions) are forwarded to the
+   * main listener, because the owner answers them in the main chat —
+   * respondApproval / respondQuestion / dismissQuestion route to the
+   * thread session when the main session does not hold the request.
+   * MEMORY.md facts the run adds are guarded with the schedule source,
+   * exactly as a main-conversation scheduled turn tagged them before.
+   *
+   * Returns the thread id. `onSettled` fires exactly once, when the
+   * run's turn ends (or its session dies): failed when the turn
+   * errored or the session exited mid-run.
+   */
+  runScheduled(
+    bot: BotDefinition,
+    schedule: { id: string; name: string },
+    prompt: string,
+    onSettled: (failed: boolean) => void
+  ): string {
+    const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)
+    const threadId = `run-${stamp}-${randomUUID().slice(0, 8)}`
+    const scope: ConversationScope = { threadId }
+    const convKey = this.threadKey(bot.name, threadId)
+    const memoryBefore = readBotMemoryText(bot.name)
+    let failed = false
+    let settled = false
+    const settle = (runFailed: boolean): void => {
+      if (settled) return
+      settled = true
+      this.threadSessions.delete(convKey)
+      this.turnText.delete(convKey)
+      guardBotMemory(bot, memoryBefore, `schedule "${schedule.name}"`)
+      try {
+        onSettled(runFailed)
+      } finally {
+        session.dispose()
+      }
+    }
+    const emit: Emit = (event) => {
+      this.journalEvent(bot, event, convKey, scope)
+      switch (event.type) {
+        case 'approval_request':
+        case 'question_request':
+        case 'approval_resolved':
+        case 'question_resolved':
+          // The owner answers in the main chat; everything else about
+          // the run stays in its thread.
+          this.listener(bot.name, event)
+          break
+        case 'error':
+          failed = true
+          break
+        case 'exit':
+          settle(true)
+          break
+        case 'turn_end':
+          settle(failed)
+          break
+        default:
+          break
+      }
+    }
+    const session = this.createSession(bot, emit, scope)
+    this.threadSessions.set(convKey, session)
+    this.journalAppend(
+      bot.name,
+      {
+        role: 'user',
+        text: prompt,
+        scheduleId: schedule.id,
+        scheduleName: schedule.name,
+        at: new Date().toISOString()
+      },
+      scope
+    )
+    session.send(prompt)
+    return threadId
   }
 
   /** Hand one message to the agent now: journal it, show it, send it. */
@@ -4564,7 +4708,16 @@ export class SessionManager {
    * elicitation).
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
-    this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
+    const main = this.sessions.get(bot.name)
+    if (main?.respondApproval) {
+      main.respondApproval(requestId, decision)
+      return
+    }
+    // A scheduled run's thread session may be the one holding the
+    // request (its prompts are forwarded to the main chat).
+    for (const [key, session] of this.threadSessions) {
+      if (key.startsWith(`${bot.name} `)) session.respondApproval?.(requestId, decision)
+    }
   }
 
   /**
@@ -4574,12 +4727,26 @@ export class SessionManager {
    * item/tool/requestUserInput and MCP form elicitation) implement it.
    */
   respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
-    this.sessions.get(bot.name)?.respondQuestion?.(requestId, answers)
+    const main = this.sessions.get(bot.name)
+    if (main?.respondQuestion) {
+      main.respondQuestion(requestId, answers)
+      return
+    }
+    for (const [key, session] of this.threadSessions) {
+      if (key.startsWith(`${bot.name} `)) session.respondQuestion?.(requestId, answers)
+    }
   }
 
   /** Forward a question dismissal (the owner chose not to answer). */
   dismissQuestion(bot: BotDefinition, requestId: string): void {
-    this.sessions.get(bot.name)?.dismissQuestion?.(requestId)
+    const main = this.sessions.get(bot.name)
+    if (main?.dismissQuestion) {
+      main.dismissQuestion(requestId)
+      return
+    }
+    for (const [key, session] of this.threadSessions) {
+      if (key.startsWith(`${bot.name} `)) session.dismissQuestion?.(requestId)
+    }
   }
 
   /** Drop the bot's live session object only (queue and run state stay). */
@@ -4610,6 +4777,17 @@ export class SessionManager {
       this.listener(botName, { type: 'queue', items: [], held: false })
     }
     this.dropSession(botName)
+    // Scheduled runs in flight belong to the dropped bot too. Their
+    // settle callbacks never fire (the session is gone), so the
+    // scheduler's boot settle closes their records on the next start,
+    // like any run cut off by the app closing.
+    for (const [key, session] of [...this.threadSessions]) {
+      if (key.startsWith(`${botName} `)) {
+        session.dispose()
+        this.threadSessions.delete(key)
+        this.turnText.delete(key)
+      }
+    }
   }
 
   /**
@@ -4651,6 +4829,8 @@ export class SessionManager {
   disposeAll(): void {
     for (const session of this.sessions.values()) session.dispose()
     this.sessions.clear()
+    for (const session of this.threadSessions.values()) session.dispose()
+    this.threadSessions.clear()
     this.turnText.clear()
     this.runStates.clear()
   }

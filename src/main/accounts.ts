@@ -33,6 +33,14 @@ export interface AccountDefinition {
   provider: AgentKind
   name: string
   createdAt: string
+  /**
+   * When a login flow last completed for this account (the credential
+   * actually changed and judged signed in — see login.ts), ISO.
+   * Orca stamps the same fact on its account registrations
+   * (lastAuthenticatedAt); records written before this field existed
+   * simply lack it.
+   */
+  lastAuthenticatedAt?: string
 }
 
 /** An account plus its current login state, as shown in the UI. */
@@ -102,6 +110,25 @@ function readAccount(provider: AgentKind, name: string): AccountDefinition | nul
 
 export function getAccount(provider: AgentKind, name: string): AccountDefinition | null {
   return readAccount(provider, name)
+}
+
+/**
+ * Stamp `lastAuthenticatedAt` on an account record after a login flow
+ * judged itself completed. Returns the updated record, or null when
+ * the account does not exist. Other fields are preserved as stored.
+ */
+export function markAccountAuthenticated(
+  provider: AgentKind,
+  name: string
+): AccountDefinition | null {
+  const account = readAccount(provider, name)
+  if (!account) return null
+  const updated: AccountDefinition = {
+    ...account,
+    lastAuthenticatedAt: new Date().toISOString()
+  }
+  writeJsonFileAtomic(join(accountDir(provider, name), 'account.json'), updated)
+  return updated
 }
 
 export function accountExists(provider: AgentKind, name: string): boolean {

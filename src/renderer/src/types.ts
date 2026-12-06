@@ -150,12 +150,14 @@ export interface JournalMessage {
   workerWakeName?: string
 }
 
-/** When a schedule fires (main's schedules.ts; Orca's automation presets). */
+/** When a schedule fires (main's schedules.ts; Orca's automation presets + expressions). */
 export type ScheduleTrigger =
   | { kind: 'interval'; everyMinutes: number }
   | { kind: 'daily'; time: string }
+  | { kind: 'weekdays'; time: string }
   | { kind: 'weekly'; dayOfWeek: number; time: string }
   | { kind: 'once'; at: string }
+  | { kind: 'custom'; expression: string }
 
 export type ScheduleRunStatus =
   | 'running'
@@ -172,9 +174,15 @@ export interface ScheduleSummary {
   trigger: ScheduleTrigger
   enabled: boolean
   createdAt: string
+  /** The IANA zone the trigger is read in, when one is named. */
+  timezone?: string
+  /** How late a missed slot may be and still fire once, in minutes. */
+  missedRunGraceMinutes?: number
   lastRunAt: string | null
   lastRunStatus: ScheduleRunStatus | null
   nextRunAt: string | null
+  /** The conversation thread of the most recent run, when it has one. */
+  lastThreadId?: string | null
 }
 
 export interface ScheduleInput {
@@ -183,6 +191,22 @@ export interface ScheduleInput {
   prompt: string
   trigger: ScheduleTrigger
   enabled?: boolean
+  /** The zone the trigger is read in; null clears back to the host's clock. */
+  timezone?: string | null
+  /** The missed-run grace in minutes; omit for the default (720). */
+  missedRunGraceMinutes?: number
+}
+
+/** One finished or skipped firing (main's schedules.ts run history). */
+export interface ScheduleRunRecord {
+  scheduleId: string
+  name: string
+  firedAt: string
+  finishedAt?: string
+  status: Exclude<ScheduleRunStatus, 'running'>
+  detail?: string
+  /** The conversation thread the run executed in, when it fired. */
+  threadId?: string
 }
 
 export interface ScheduleEventPayload {
@@ -329,6 +353,8 @@ export interface MantaBridge {
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
+  listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
+  getThreadHistory: (botName: string, threadId: string) => Promise<JournalMessage[]>
   onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void

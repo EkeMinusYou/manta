@@ -109,9 +109,29 @@ Settle those before rebuilding.
    trip with an actual Claude login — the Keychain branch cannot be
    fully proven until the owner creates one, so the status stays
    部分 until then.
-3. **Login completion must require the credential to have changed**,
+3. ~~**Login completion must require the credential to have changed**,
    plus per-provider login deadlines and validated sign-in URLs; guard
-   against two local accounts holding the same real identity. (S–M)
+   against two local accounts holding the same real identity. (S–M)~~
+   **Done 2026-12-06** (stage 2, third piece; BENCHMARK §3,
+   login-completion memo). Completion = signed in AND the credential
+   bytes changed between the pre-spawn and end-of-flow snapshots
+   (Orca's readLoginAuthSnapshot / loginAuthChanged, in auth.ts);
+   an unreadable store falls back to presence (recorded adaptation —
+   Manta has no folder rollback to protect). Per-provider deadlines
+   (Claude 600 s / Codex 180 s / agy 300 s) end the flow and judge
+   what it left. Sign-in URLs are published/opened only after
+   Orca's per-provider validation (Codex marker + auth.openai.com,
+   Claude's local-redirect shape, agy's Google OAuth shape);
+   unvalidated URLs stay in the output text. A duplicate identity
+   across two account records (Claude email+organizationUuid per
+   isSameClaudeLogin; Codex providerAccountId/email per
+   readCodexAuthIdentity; agy unreadable, so no judgement) is
+   surfaced in the completion message rather than refused — the
+   account records are the owner's folders (recorded adaptation).
+   Completion stamps `lastAuthenticatedAt`. Driver 28/28;
+   regressions green. Remaining: the real-machine round trip
+   (real CLI re-login, the Claude Keychain snapshot branch) — the
+   status stays 部分 until then.
 4. ~~**Give bots a stable UUID** separate from name and folder slug
    (Orca splits all three). Rename/delete/name rules/worktree orphans
    are all downstream of collapsing them. Do this before any CLI
@@ -255,11 +275,34 @@ Settle those before rebuilding.
     after an interrupt settle. Remaining: the real-machine round
     trip (a real bot dispatching real workers on the Mac) — the
     status stays 部分 until then.
-11. **Scheduler**: grace catch-up for missed runs (Orca's is local,
-    not Cloud), cron/RRULE + `weekdays` + stored timezone, run-now.
-    Scheduled runs firing into the bot's main conversation (Orca
+11. **Scheduler**: ~~grace catch-up for missed runs (Orca's is local,
+    not Cloud), cron/RRULE + `weekdays` + stored timezone~~, run-now.
+    ~~Scheduled runs firing into the bot's main conversation (Orca
     defaults to a fresh conversation per run) needs multi-chat
-    support. (M / L)
+    support.~~ (M / L)
+    **Done parts 2026-12-06** (stage 2, third piece; BENCHMARK §5,
+    scheduler-completion memo). Grace catch-up ports Orca's
+    `run_once_within_grace` judgement (latest occurrence ≤ now,
+    per-schedule `missedRunGraceMinutes` defaulting to 720, plus the
+    2-minute late-start tolerance; the ≤3-minute schedule spread is
+    not ported — single local host, recorded). Cron/RRULE +
+    `weekdays` + stored timezone port Orca's scheduling modules
+    into `schedule-occurrences.ts` (strict gate for new input,
+    legacy-cadence reads for stored rows); preset kinds evaluate
+    through the same RRULE engine, so zone-less legacy definitions
+    fire at unchanged wall-clock times. Scheduled runs now execute
+    in per-run conversation threads (journal.ts ConversationScope,
+    `threads/<threadId>.jsonl` + `.session.json`;
+    SessionManager.runScheduled), reachable from the settings run
+    history; MEMORY facts keep the `schedule "<name>"` source;
+    run settling moved from session-event inference (item 3.6's
+    fragile path) to per-run callbacks. Drivers 30/30 + 17/17;
+    regressions green (stage1a 19/14/16, stage1b 19/7/32,
+    stage2sdk 54, stage2workers 67, ui-check capture).
+    **Remaining**: run-now / precheck / cancel-run (part C item
+    3.10) are still unimplemented, and the real-machine round trip
+    (a resident Mac run across a restart) is unproven — the status
+    stays 部分 until then.
 12. **UI foundation**: design tokens (port the needed subset of Orca's
     `main.css`; Tailwind v4 + the shadcn primitives actually used),
     split the single-file `App.tsx` along Orca's seams, sidebar
@@ -290,3 +333,6 @@ Settle those before rebuilding.
   offline queueing, but Orca's grace catch-up
   (`run_once_within_grace`) is local host behaviour. The same
   conflation appears in the cron/RRULE exclusion.
+  **Resolved 2026-12-06** (stage 2, third piece): the grace catch-up
+  is implemented as local behaviour and cron/RRULE support landed;
+  the BENCHMARK §5 memos now attribute both correctly.

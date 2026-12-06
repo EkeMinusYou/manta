@@ -2,17 +2,49 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir, getBot, listBots, type BotDefinition } from './bots'
-import type { SessionEvent, SessionManager } from './sessions'
+import {
+  buildAutomationRrule,
+  cronHasPossibleOccurrence,
+  isKnownTimeZone,
+  latestAutomationOccurrenceAtOrBefore,
+  nextAutomationOccurrenceAfter,
+  parseSchedule,
+  unknownTimeZoneMessage
+} from './schedule-occurrences'
+import type { SessionManager } from './sessions'
 
 /**
  * Scheduled execution (BENCHMARK §5, DESIGN.md §8): a bot wakes on a
- * schedule and runs a saved prompt as an ordinary chat turn. The model
- * follows Orca's automations (skill-guides/orca-cli/references/
- * automations.md), reduced to what runs locally: Orca's preset triggers
- * (hourly / daily / weekly, and a bot automation's one-shot `--once
- * --by`) become the four trigger kinds below. Cron/RRULE expressions
- * and event triggers are not in v1 — events are an Orca Cloud premise,
- * which DESIGN.md §8 excludes along with offline queueing.
+ * schedule and runs a saved prompt. The model follows Orca's
+ * automations (skill-guides/orca-cli/references/automations.md):
+ *
+ * - Triggers are Orca's presets (hourly → `interval`, daily, weekdays,
+ *   weekly, and a bot automation's one-shot `--once --by`) plus a
+ *   `custom` expression in Orca's own dialect — a 5-field cron or an
+ *   RRULE built from FREQ=HOURLY|DAILY|WEEKLY, BYDAY, BYHOUR, BYMINUTE
+ *   — evaluated by the ported occurrence engine
+ *   (schedule-occurrences.ts). Event triggers stay out: they are an
+ *   Orca Cloud premise, which DESIGN.md §8 excludes.
+ * - Each definition may name a timezone; its hours and days are then
+ *   read on that wall clock (Orca stores a zone per automation and an
+ *   owner-named zone holds on every host). No zone means the host's
+ *   clock, which is what definitions saved before zones existed do.
+ * - Missed runs follow Orca's local missed-run policy
+ *   (`run_once_within_grace`, dispatch-refusal.ts /
+ *   automation-trigger-runs.ts — local host behaviour, not Orca
+ *   Cloud's offline queueing): when a slot is found due late — at
+ *   startup, or on a tick after the machine slept — the LATEST missed
+ *   occurrence is judged: within the grace window it fires, once;
+ *   beyond it, one skipped-missed record is written and the schedule
+ *   advances. The grace is per schedule (`missedRunGraceMinutes`,
+ *   Orca's creation default 720), plus Orca's 2-minute late-start
+ *   tolerance.
+ * - A run executes in its own conversation thread (SessionManager
+ *   .runScheduled), never in the bot's main conversation: Orca bot
+ *   automations default to `--runs-in new`, a fresh conversation in
+ *   the bot's home per run. The thread's journal lives under
+ *   `threads/` in the bot folder and is reachable from the settings
+ *   surface through the run history.
  *
  * Everything lives in the bot's own folder:
  *
@@ -21,22 +53,18 @@ import type { SessionEvent, SessionManager } from './sessions'
  * - `schedule-runs.jsonl` — one appended line per finished or skipped
  *   firing: the durable run history behind the settings display.
  *
- * Firing goes through SessionManager.send, so a scheduled prompt
- * streams, journals, and queues exactly like the owner typing it —
- * tagged with the schedule's id and name, which the journal line and
- * the chat bubble both carry. A paused bot's schedules do not fire:
- * the slot is recorded as skipped and consumed (a one-shot is disabled
- * rather than ringing late). Slots that passed while the app was
- * closed are NOT caught up in a burst on startup — the next run is
- * recomputed into the future, the local counterpart of Orca Cloud's
- * offline queueing being deliberately absent (DESIGN.md §8).
+ * A paused bot's schedules do not fire: the slot is recorded as
+ * skipped and consumed (a one-shot is disabled rather than ringing
+ * late), as before.
  */
 
 export type ScheduleTrigger =
   | { kind: 'interval'; everyMinutes: number }
   | { kind: 'daily'; time: string }
+  | { kind: 'weekdays'; time: string }
   | { kind: 'weekly'; dayOfWeek: number; time: string }
   | { kind: 'once'; at: string }
+  | { kind: 'custom'; expression: string }
 
 export type ScheduleRunStatus =
   | 'running'
@@ -52,12 +80,27 @@ export interface ScheduleDefinition {
   trigger: ScheduleTrigger
   enabled: boolean
   createdAt: string
+  /**
+   * The IANA zone the trigger's hours and days are read in, when the
+   * owner named one (Orca stores a timezone per automation; an
+   * owner-named zone holds on every host). Absent: the host's clock —
+   * the behaviour definitions saved before zones existed keep.
+   */
+  timezone?: string
+  /**
+   * How late a missed slot may be and still fire once (Orca's
+   * missedRunGraceMinutes; its creation default is 720). Absent reads
+   * as the default.
+   */
+  missedRunGraceMinutes?: number
   /** When the schedule last fired (or was skipped), ISO; null if never. */
   lastRunAt: string | null
   /** How that firing ended; 'running' while its turn is in flight. */
   lastRunStatus: ScheduleRunStatus | null
   /** The next firing time, recomputed whenever the state changes. */
   nextRunAt: string | null
+  /** The conversation thread of the most recent run, when it has one. */
+  lastThreadId?: string | null
 }
 
 /** The renderer's view of a schedule: the definition is the summary. */
@@ -70,6 +113,10 @@ export interface ScheduleInput {
   prompt: string
   trigger: ScheduleTrigger
   enabled?: boolean
+  /** The zone the trigger is read in; omit (or null) for the host's clock. */
+  timezone?: string | null
+  /** The missed-run grace in minutes; omit for Orca's default (720). */
+  missedRunGraceMinutes?: number
 }
 
 /** One finished or skipped firing, appended to schedule-runs.jsonl. */
@@ -81,6 +128,8 @@ export interface ScheduleRunRecord {
   finishedAt?: string
   status: Exclude<ScheduleRunStatus, 'running'>
   detail?: string
+  /** The conversation thread the run executed in, when it fired. */
+  threadId?: string
 }
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -93,6 +142,17 @@ const INTERVAL_MAX_MINUTES = 30 * 24 * 60
 const RUNS_READ_CAP = 50
 /** The scheduler's wake-up cadence; a firing lands within this of its slot. */
 const TICK_MS = 15_000
+/**
+ * Orca's creation default for the missed-run grace
+ * (automation-definition-operations.ts: `missedRunGraceMinutes ?? 720`).
+ */
+export const DEFAULT_MISSED_RUN_GRACE_MINUTES = 720
+/**
+ * Orca's late-start tolerance (dispatch-refusal.ts): a run this late
+ * past its grace is still on time — the tolerance absorbs tick and
+ * wake delays around the boundary.
+ */
+const LATE_START_TOLERANCE_MS = 2 * 60 * 1000
 
 export function schedulesPath(botName: string): string {
   return join(botDir(botName), 'schedules.json')
@@ -132,6 +192,10 @@ function normalizeTrigger(raw: unknown): ScheduleTrigger | null {
       const time = raw['time']
       return typeof time === 'string' && TIME_RE.test(time) ? { kind: 'daily', time } : null
     }
+    case 'weekdays': {
+      const time = raw['time']
+      return typeof time === 'string' && TIME_RE.test(time) ? { kind: 'weekdays', time } : null
+    }
     case 'weekly': {
       const time = raw['time']
       const day = raw['dayOfWeek']
@@ -149,6 +213,19 @@ function normalizeTrigger(raw: unknown): ScheduleTrigger | null {
       return typeof at === 'string' && !Number.isNaN(Date.parse(at))
         ? { kind: 'once', at: new Date(at).toISOString() }
         : null
+    }
+    case 'custom': {
+      const expression = raw['expression']
+      if (typeof expression !== 'string' || !expression.trim()) return null
+      // Stored expressions are read under legacy cadence, not the
+      // new-input gates (Orca's isRunnableAutomationSchedule): a rule
+      // this build parses at all keeps running as stored.
+      try {
+        parseSchedule(expression)
+      } catch {
+        return null
+      }
+      return { kind: 'custom', expression: expression.trim() }
     }
     default:
       return null
@@ -174,6 +251,8 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
   if (typeof prompt !== 'string' || !prompt) return null
   if (!trigger) return null
   const lastRunStatus = raw['lastRunStatus']
+  const timezone = raw['timezone']
+  const grace = raw['missedRunGraceMinutes']
   return {
     id,
     name,
@@ -181,12 +260,17 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
     trigger,
     enabled: raw['enabled'] !== false,
     createdAt: typeof raw['createdAt'] === 'string' ? raw['createdAt'] : '',
+    ...(typeof timezone === 'string' && timezone ? { timezone } : {}),
+    ...(typeof grace === 'number' && Number.isInteger(grace) && grace >= 0
+      ? { missedRunGraceMinutes: grace }
+      : {}),
     lastRunAt: typeof raw['lastRunAt'] === 'string' ? raw['lastRunAt'] : null,
     lastRunStatus:
       typeof lastRunStatus === 'string' && RUN_STATUSES.includes(lastRunStatus)
         ? (lastRunStatus as ScheduleRunStatus)
         : null,
-    nextRunAt: typeof raw['nextRunAt'] === 'string' ? raw['nextRunAt'] : null
+    nextRunAt: typeof raw['nextRunAt'] === 'string' ? raw['nextRunAt'] : null,
+    lastThreadId: typeof raw['lastThreadId'] === 'string' ? raw['lastThreadId'] : null
   }
 }
 
@@ -218,7 +302,7 @@ function validateTrigger(trigger: ScheduleTrigger, now: Date): ScheduleTrigger {
   const normalized = normalizeTrigger(trigger)
   if (!normalized) {
     throw new Error(
-      'Invalid schedule trigger: use an interval in whole minutes, a daily/weekly time as HH:MM (weekly day 0–6, Sunday first), or a one-shot datetime'
+      'Invalid schedule trigger: use an interval in whole minutes, a daily/weekday/weekly time as HH:MM (weekly day 0–6, Sunday first), a one-shot datetime, or a custom expression (5-field cron, or an RRULE of FREQ=HOURLY|DAILY|WEEKLY with BYDAY/BYHOUR/BYMINUTE)'
     )
   }
   if (normalized.kind === 'interval' && normalized.everyMinutes > INTERVAL_MAX_MINUTES) {
@@ -226,6 +310,30 @@ function validateTrigger(trigger: ScheduleTrigger, now: Date): ScheduleTrigger {
   }
   if (normalized.kind === 'once' && Date.parse(normalized.at) <= now.getTime()) {
     throw new Error('A one-shot schedule must be set in the future')
+  }
+  if (normalized.kind === 'custom') {
+    // New input passes Orca's stricter gate (its
+    // getAutomationScheduleInputError): strict field parsing, a cron
+    // that can actually occur, and no RRULE part the scheduler would
+    // silently drop — what the owner wrote is what runs.
+    let parsed: ReturnType<typeof parseSchedule>
+    try {
+      parsed = parseSchedule(normalized.expression, { strictInput: true })
+    } catch {
+      throw new Error(
+        `Invalid schedule expression: ${normalized.expression} (use a 5-field cron, or an RRULE of FREQ=HOURLY|DAILY|WEEKLY with BYDAY/BYHOUR/BYMINUTE)`
+      )
+    }
+    if (parsed.kind === 'cron' && !cronHasPossibleOccurrence(parsed, now.getTime())) {
+      throw new Error(
+        `Schedule expression can never occur: ${normalized.expression}`
+      )
+    }
+    if (parsed.kind === 'rrule' && parsed.ignoredPart !== null) {
+      throw new Error(
+        `Schedule expression has a part the scheduler does not run: ${parsed.ignoredPart} (in ${normalized.expression})`
+      )
+    }
   }
   return normalized
 }
@@ -261,9 +369,25 @@ export function setBotSchedules(
     if (kept && schedules.some((s) => s.id === kept.id)) {
       throw new Error(`Duplicate schedule id: ${kept.id}`)
     }
+    // The zone and grace ride along with the trigger: an input that
+    // omits them keeps the stored values; an explicit null zone clears
+    // back to the host's clock.
+    const timezone =
+      input.timezone === undefined ? kept?.timezone : (input.timezone ?? undefined)
+    if (timezone !== undefined && !isKnownTimeZone(timezone)) {
+      throw new Error(unknownTimeZoneMessage(timezone))
+    }
+    const grace =
+      input.missedRunGraceMinutes === undefined
+        ? kept?.missedRunGraceMinutes
+        : input.missedRunGraceMinutes
+    if (grace !== undefined && (!Number.isInteger(grace) || grace < 0)) {
+      throw new Error('Missed-run grace must be a whole number of minutes, 0 or more')
+    }
     const sameTrigger =
       kept !== undefined &&
-      JSON.stringify(kept.trigger) === JSON.stringify(trigger)
+      JSON.stringify(kept.trigger) === JSON.stringify(trigger) &&
+      (kept.timezone ?? null) === (timezone ?? null)
     const schedule: ScheduleDefinition = {
       id: kept?.id ?? newScheduleId(),
       name,
@@ -271,9 +395,12 @@ export function setBotSchedules(
       trigger,
       enabled: input.enabled !== false,
       createdAt: kept?.createdAt ?? now.toISOString(),
+      ...(timezone !== undefined ? { timezone } : {}),
+      ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
       lastRunAt: kept?.lastRunAt ?? null,
       lastRunStatus: kept?.lastRunStatus ?? null,
-      nextRunAt: null
+      nextRunAt: null,
+      lastThreadId: kept?.lastThreadId ?? null
     }
     // The stored next run is kept only while it is still ahead; one
     // already in the past (the app was closed, a hand edit) is
@@ -295,13 +422,25 @@ export function setBotSchedules(
 
 /**
  * The next firing strictly after `from`, or null when there is none
- * (a one-shot whose time has passed). Interval schedules anchor on the
- * last run (creation, before the first) and step over slots already in
- * the past — the mechanism behind "no catch-up burst": recomputing
- * from now always lands in the future.
+ * (a one-shot whose time has passed, or a custom expression with no
+ * further occurrence). Interval schedules anchor on the last run
+ * (creation, before the first) and step over slots already in the
+ * past — recomputing from now always lands in the future. The
+ * calendar kinds (daily / weekdays / weekly / custom) are evaluated
+ * by the ported Orca occurrence engine: their cadence becomes an
+ * RRULE anchored at the schedule's creation (Orca's dtstart), read in
+ * the schedule's timezone when one is named and on the host's clock
+ * otherwise — which is exactly what the previous hand-rolled daily /
+ * weekly arithmetic did, so schedules saved before zones existed keep
+ * firing at the same wall-clock times.
  */
 export function computeNextRun(
-  timing: { trigger: ScheduleTrigger; createdAt: string; lastRunAt: string | null },
+  timing: {
+    trigger: ScheduleTrigger
+    createdAt: string
+    lastRunAt: string | null
+    timezone?: string
+  },
   from: Date
 ): Date | null {
   const { trigger } = timing
@@ -314,31 +453,138 @@ export function computeNextRun(
       while (next <= from.getTime()) next += everyMs
       return new Date(next)
     }
-    case 'daily': {
-      const { hours, minutes } = parseTimeOfDay(trigger.time)
-      const candidate = new Date(from)
-      candidate.setHours(hours, minutes, 0, 0)
-      if (candidate.getTime() <= from.getTime()) candidate.setDate(candidate.getDate() + 1)
-      return candidate
-    }
-    case 'weekly': {
-      const { hours, minutes } = parseTimeOfDay(trigger.time)
-      const candidate = new Date(from)
-      candidate.setHours(hours, minutes, 0, 0)
-      for (let i = 0; i < 8; i++) {
-        if (candidate.getDay() === trigger.dayOfWeek && candidate.getTime() > from.getTime()) {
-          return candidate
-        }
-        candidate.setDate(candidate.getDate() + 1)
-      }
-      return null
-    }
     case 'once': {
       const at = Date.parse(trigger.at)
       if (Number.isNaN(at)) return null
       return at > from.getTime() ? new Date(at) : null
     }
+    case 'daily':
+    case 'weekdays':
+    case 'weekly': {
+      const { hours, minutes } = parseTimeOfDay(trigger.time)
+      const rule = buildAutomationRrule(
+        trigger.kind === 'daily'
+          ? { preset: 'daily', hour: hours, minute: minutes }
+          : trigger.kind === 'weekdays'
+            ? { preset: 'weekdays', hour: hours, minute: minutes }
+            : { preset: 'weekly', hour: hours, minute: minutes, dayOfWeek: trigger.dayOfWeek }
+      )
+      return nextOccurrence(rule, timing, from)
+    }
+    case 'custom': {
+      return nextOccurrence(trigger.expression, timing, from)
+    }
   }
+}
+
+/** The schedule's creation instant: the RRULE anchor (Orca's dtstart). */
+function anchorMs(timing: { createdAt: string }, fallback: number): number {
+  const parsed = Date.parse(timing.createdAt)
+  return Number.isNaN(parsed) ? fallback : parsed
+}
+
+function nextOccurrence(
+  expression: string,
+  timing: { createdAt: string; timezone?: string },
+  from: Date
+): Date | null {
+  try {
+    const next = nextAutomationOccurrenceAfter(
+      expression,
+      anchorMs(timing, from.getTime()),
+      from.getTime(),
+      timing.timezone
+    )
+    return next === null ? null : new Date(next)
+  } catch {
+    // An expression that no longer parses (hand-edited file, a rule a
+    // newer build wrote) simply never fires again.
+    return null
+  }
+}
+
+/**
+ * The most recent slot at or before `now` — the occurrence a late
+ * pass judges for firing, Orca's "latest occurrence" rule
+ * (automation-trigger-runs.ts judges the newest occurrence at or
+ * before now, not the oldest missed one). Null when no slot has come
+ * due yet. Interval slots step from the last-run anchor, exactly as
+ * computeNextRun steps them forward.
+ */
+export function latestDueOccurrence(
+  timing: {
+    trigger: ScheduleTrigger
+    createdAt: string
+    lastRunAt: string | null
+    timezone?: string
+  },
+  now: Date
+): Date | null {
+  const { trigger } = timing
+  switch (trigger.kind) {
+    case 'interval': {
+      const everyMs = trigger.everyMinutes * 60_000
+      const anchorMs = Date.parse(timing.lastRunAt ?? timing.createdAt)
+      const anchor = Number.isNaN(anchorMs) ? now.getTime() : anchorMs
+      if (now.getTime() < anchor + everyMs) return null
+      const steps = Math.floor((now.getTime() - anchor) / everyMs)
+      return new Date(anchor + steps * everyMs)
+    }
+    case 'once': {
+      const at = Date.parse(trigger.at)
+      if (Number.isNaN(at)) return null
+      return at <= now.getTime() ? new Date(at) : null
+    }
+    case 'daily':
+    case 'weekdays':
+    case 'weekly': {
+      const { hours, minutes } = parseTimeOfDay(trigger.time)
+      const rule = buildAutomationRrule(
+        trigger.kind === 'daily'
+          ? { preset: 'daily', hour: hours, minute: minutes }
+          : trigger.kind === 'weekdays'
+            ? { preset: 'weekdays', hour: hours, minute: minutes }
+            : { preset: 'weekly', hour: hours, minute: minutes, dayOfWeek: trigger.dayOfWeek }
+      )
+      return latestOccurrence(rule, timing, now)
+    }
+    case 'custom': {
+      return latestOccurrence(trigger.expression, timing, now)
+    }
+  }
+}
+
+function latestOccurrence(
+  expression: string,
+  timing: { createdAt: string; timezone?: string },
+  now: Date
+): Date | null {
+  try {
+    const latest = latestAutomationOccurrenceAtOrBefore(
+      expression,
+      anchorMs(timing, now.getTime()),
+      now.getTime(),
+      timing.timezone
+    )
+    return latest === null ? null : new Date(latest)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Orca's missed-run judgement (dispatch-refusal.ts, missedBeyondGrace):
+ * a slot is beyond grace when it is later than the schedule's grace
+ * window plus the 2-minute late-start tolerance.
+ */
+export function missedBeyondGrace(
+  schedule: { missedRunGraceMinutes?: number },
+  slotMs: number,
+  nowMs: number
+): boolean {
+  const graceMs =
+    (schedule.missedRunGraceMinutes ?? DEFAULT_MISSED_RUN_GRACE_MINUTES) * 60 * 1000
+  return nowMs - slotMs > graceMs + LATE_START_TOLERANCE_MS
 }
 
 function appendRunRecord(botName: string, record: ScheduleRunRecord): void {
@@ -379,7 +625,10 @@ export function loadScheduleRuns(botName: string, limit: number = RUNS_READ_CAP)
             ? { finishedAt: parsed['finishedAt'] }
             : {}),
           status,
-          ...(typeof parsed['detail'] === 'string' ? { detail: parsed['detail'] } : {})
+          ...(typeof parsed['detail'] === 'string' ? { detail: parsed['detail'] } : {}),
+          ...(typeof parsed['threadId'] === 'string' && parsed['threadId']
+            ? { threadId: parsed['threadId'] }
+            : {})
         })
       }
     } catch {
@@ -390,11 +639,12 @@ export function loadScheduleRuns(botName: string, limit: number = RUNS_READ_CAP)
 }
 
 interface PendingRun {
+  botName: string
   scheduleId: string
   name: string
-  firedAt: string
-  dispatched: boolean
-  failed: boolean
+  /** The slot the run fired for (its due time, which may be in the past). */
+  slotAt: string
+  threadId: string
 }
 
 export interface SchedulerDeps {
@@ -422,8 +672,13 @@ export class Scheduler {
   private nowFn: () => Date
   private tickMs: number
   private timer: ReturnType<typeof setInterval> | null = null
-  /** Fired runs whose turns have not finished yet, per bot, in order. */
-  private pending = new Map<string, PendingRun[]>()
+  /**
+   * Fired runs whose turns have not finished yet, keyed by the run's
+   * conversation thread: each run settles through its own callback
+   * (SessionManager.runScheduled), never by inferring state from the
+   * bot's main-conversation events.
+   */
+  private pending = new Map<string, PendingRun>()
 
   constructor(deps: SchedulerDeps) {
     this.sessions = deps.sessions
@@ -450,9 +705,11 @@ export class Scheduler {
    * Bring persisted state in line with a (re)start, once: a run still
    * marked 'running' was cut off by the app closing (the workers'
    * stale-run settle does the same), and slots that passed while the
-   * app was closed are not fired late — each next run is recomputed
-   * into the future, and a one-shot whose time passed is recorded as
-   * missed and disabled.
+   * app was closed go through the same missed-run judgement as a tick
+   * (Orca's restart catch-up holds the newest missed run per
+   * automation and judges it against the grace window): within grace
+   * the latest missed slot fires, once; beyond it, one skipped-missed
+   * record is written and the schedule advances.
    */
   private settleOnBoot(): void {
     const now = this.nowFn()
@@ -470,39 +727,12 @@ export class Scheduler {
             firedAt: schedule.lastRunAt ?? now.toISOString(),
             finishedAt: now.toISOString(),
             status: 'failed',
-            detail: 'アプリの再起動で中断されました。'
+            detail: 'アプリの再起動で中断されました。',
+            ...(schedule.lastThreadId ? { threadId: schedule.lastThreadId } : {})
           })
         }
         if (!schedule.enabled) continue
-        if (schedule.trigger.kind === 'once') {
-          const next = computeNextRun(schedule, now)
-          if (next === null) {
-            // Its moment passed while the app was closed (or before
-            // it ever ran): record the miss instead of firing late.
-            if (!schedule.lastRunAt) {
-              appendRunRecord(bot.name, {
-                scheduleId: schedule.id,
-                name: schedule.name,
-                firedAt: schedule.trigger.at,
-                finishedAt: now.toISOString(),
-                status: 'skipped-missed'
-              })
-            }
-            schedule.enabled = false
-            schedule.nextRunAt = null
-            changed = true
-          } else if (schedule.nextRunAt !== next.toISOString()) {
-            schedule.nextRunAt = next.toISOString()
-            changed = true
-          }
-          continue
-        }
-        const next = computeNextRun(schedule, now)
-        const nextIso = next?.toISOString() ?? null
-        if (schedule.nextRunAt !== nextIso) {
-          schedule.nextRunAt = nextIso
-          changed = true
-        }
+        if (this.judgeDue(bot, schedule, schedules, now)) changed = true
       }
       if (changed) {
         writeSchedules(bot.name, schedules)
@@ -520,20 +750,7 @@ export class Scheduler {
       let changed = false
       for (const schedule of schedules) {
         if (!schedule.enabled) continue
-        if (!schedule.nextRunAt) {
-          schedule.nextRunAt = computeNextRun(schedule, now)?.toISOString() ?? null
-          changed = true
-          continue
-        }
-        if (Date.parse(schedule.nextRunAt) > now.getTime()) continue
-        // The slot is due.
-        if (bot.paused) {
-          this.recordSkip(bot, schedule, now, 'skipped-paused')
-          changed = true
-          continue
-        }
-        this.fire(bot, schedule, now)
-        changed = true
+        if (this.judgeDue(bot, schedule, schedules, now)) changed = true
       }
       if (changed) {
         writeSchedules(bot.name, schedules)
@@ -542,17 +759,59 @@ export class Scheduler {
     }
   }
 
-  /** A due slot on a paused bot: recorded, consumed, never sent. */
+  /**
+   * Judge one enabled schedule's pending slot against `now`; returns
+   * whether the schedule's state changed. A schedule with no stored
+   * next run just gets one computed (the save path normally maintains
+   * it). A due slot is judged by its LATEST missed occurrence:
+   * paused → skipped-paused; beyond grace → one skipped-missed record
+   * and advance; within grace → fire, once, for that occurrence.
+   */
+  private judgeDue(
+    bot: BotDefinition,
+    schedule: ScheduleDefinition,
+    schedules: ScheduleDefinition[],
+    now: Date
+  ): boolean {
+    const storedNext = schedule.nextRunAt ? Date.parse(schedule.nextRunAt) : null
+    if (storedNext !== null && storedNext > now.getTime()) return false
+    const slot =
+      latestDueOccurrence(schedule, now) ??
+      (storedNext !== null ? new Date(storedNext) : null)
+    if (slot === null) {
+      // Nothing due: (re)arm the next run if the stored one is
+      // missing or stale (the save path normally maintains it).
+      const next = computeNextRun(schedule, now)?.toISOString() ?? null
+      if (schedule.nextRunAt !== next) {
+        schedule.nextRunAt = next
+        return true
+      }
+      return false
+    }
+    if (bot.paused) {
+      this.recordSkip(bot, schedule, slot, now, 'skipped-paused')
+      return true
+    }
+    if (missedBeyondGrace(schedule, slot.getTime(), now.getTime())) {
+      this.recordSkip(bot, schedule, slot, now, 'skipped-missed')
+      return true
+    }
+    this.fire(bot, schedule, schedules, slot, now)
+    return true
+  }
+
+  /** A due slot that does not fire: recorded, consumed, never sent. */
   private recordSkip(
     bot: BotDefinition,
     schedule: ScheduleDefinition,
+    slot: Date,
     now: Date,
     status: 'skipped-paused' | 'skipped-missed'
   ): void {
     appendRunRecord(bot.name, {
       scheduleId: schedule.id,
       name: schedule.name,
-      firedAt: now.toISOString(),
+      firedAt: slot.toISOString(),
       finishedAt: now.toISOString(),
       status
     })
@@ -566,8 +825,19 @@ export class Scheduler {
     }
   }
 
-  /** Fire one schedule: the prompt enters the bot's normal send path. */
-  private fire(bot: BotDefinition, schedule: ScheduleDefinition, now: Date): void {
+  /**
+   * Fire one schedule: the prompt runs in its own conversation
+   * thread via SessionManager.runScheduled. The schedule's state is
+   * persisted before the run starts, so a run that settles quickly
+   * (even synchronously) always finds its 'running' marker on disk.
+   */
+  private fire(
+    bot: BotDefinition,
+    schedule: ScheduleDefinition,
+    schedules: ScheduleDefinition[],
+    slot: Date,
+    now: Date
+  ): void {
     schedule.lastRunAt = now.toISOString()
     schedule.lastRunStatus = 'running'
     if (schedule.trigger.kind === 'once') {
@@ -577,65 +847,44 @@ export class Scheduler {
     } else {
       schedule.nextRunAt = computeNextRun(schedule, now)?.toISOString() ?? null
     }
-    const queue = this.pending.get(bot.name) ?? []
-    queue.push({
+    writeSchedules(bot.name, schedules)
+    const threadId = this.sessions.runScheduled(
+      bot,
+      { id: schedule.id, name: schedule.name },
+      schedule.prompt,
+      (failed) => this.finalizeRun(threadId, failed)
+    )
+    schedule.lastThreadId = threadId
+    this.pending.set(threadId, {
+      botName: bot.name,
       scheduleId: schedule.id,
       name: schedule.name,
-      firedAt: schedule.lastRunAt,
-      dispatched: false,
-      failed: false
+      slotAt: slot.toISOString(),
+      threadId
     })
-    this.pending.set(bot.name, queue)
-    this.sessions.send(bot, schedule.prompt, {
-      schedule: { id: schedule.id, name: schedule.name }
-    })
+    writeSchedules(bot.name, schedules)
+    this.emit(bot.name, schedules)
   }
 
-  /**
-   * Observe the bot's session events (wired in index.ts alongside the
-   * window broadcast) to settle fired runs: a run is dispatched when
-   * its tagged message reaches the agent, and finishes at that turn's
-   * end — failed if the turn errored. Best-effort bookkeeping for the
-   * history display; the conversation journal is the real record.
-   */
-  noteSessionEvent(botName: string, event: SessionEvent): void {
-    const queue = this.pending.get(botName)
-    if (!queue || queue.length === 0) return
-    if (event.type === 'user_message' && event.scheduleId) {
-      const run = queue.find((r) => r.scheduleId === event.scheduleId && !r.dispatched)
-      if (run) run.dispatched = true
-      return
-    }
-    if (event.type === 'error') {
-      const run = queue.find((r) => r.dispatched)
-      if (run) run.failed = true
-      return
-    }
-    if (event.type === 'turn_end' || event.type === 'exit') {
-      const index = queue.findIndex((r) => r.dispatched)
-      if (index < 0) return
-      const [run] = queue.splice(index, 1)
-      if (queue.length === 0) this.pending.delete(botName)
-      if (!run) return
-      if (event.type === 'exit' && !run.failed) run.failed = true
-      this.finalizeRun(botName, run)
-    }
-  }
-
-  private finalizeRun(botName: string, run: PendingRun): void {
-    const schedules = listSchedules(botName)
-    const schedule = schedules.find((s) => s.id === run.scheduleId)
-    appendRunRecord(botName, {
+  /** A fired run's turn ended: write its history record and settle the status. */
+  private finalizeRun(threadId: string, failed: boolean): void {
+    const run = this.pending.get(threadId)
+    if (!run) return
+    this.pending.delete(threadId)
+    appendRunRecord(run.botName, {
       scheduleId: run.scheduleId,
       name: run.name,
-      firedAt: run.firedAt,
+      firedAt: run.slotAt,
       finishedAt: this.nowFn().toISOString(),
-      status: run.failed ? 'failed' : 'done'
+      status: failed ? 'failed' : 'done',
+      threadId: run.threadId
     })
+    const schedules = listSchedules(run.botName)
+    const schedule = schedules.find((s) => s.id === run.scheduleId)
     if (schedule && schedule.lastRunStatus === 'running') {
-      schedule.lastRunStatus = run.failed ? 'failed' : 'done'
-      writeSchedules(botName, schedules)
-      this.emit(botName, schedules)
+      schedule.lastRunStatus = failed ? 'failed' : 'done'
+      writeSchedules(run.botName, schedules)
+      this.emit(run.botName, schedules)
     }
   }
 

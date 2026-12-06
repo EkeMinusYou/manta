@@ -25,14 +25,16 @@ import {
   type WorkerDefinitionInput
 } from './bots'
 import { removeBotMemoryHistory } from './bot-memory'
-import { loadJournal, type JournalMessage } from './journal'
+import { isValidThreadId, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
   Scheduler,
   listSchedules,
+  loadScheduleRuns,
   setBotSchedules,
   type ScheduleInput,
+  type ScheduleRunRecord,
   type ScheduleSummary
 } from './schedules'
 import {
@@ -47,13 +49,13 @@ import {
   type WorkerInstance
 } from './workers'
 
-// The scheduler observes session events to settle its fired runs; it
-// is created after the session manager, so the listener goes through
-// this late-bound reference.
+// The scheduler settles its fired runs through per-run callbacks
+// (SessionManager.runScheduled), not by observing session events, so
+// the listener only broadcasts. The scheduler is still created after
+// the session manager it fires through.
 let scheduler: Scheduler | null = null
 
 const sessions = new SessionManager((botName, event) => {
-  scheduler?.noteSessionEvent(botName, event)
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('session:event', { botName, event })
   }
@@ -379,6 +381,22 @@ void app.whenReady().then(() => {
     (_event, botName: string, inputs: ScheduleInput[]): ScheduleSummary[] => {
       findBot(botName)
       return setBotSchedules(botName, inputs)
+    }
+  )
+  // The durable run history behind the settings surface's per-schedule
+  // history view (schedule-runs.jsonl, newest last).
+  ipcMain.handle('schedules:runs', (_event, botName: string): ScheduleRunRecord[] => {
+    findBot(botName)
+    return loadScheduleRuns(botName)
+  })
+  // One scheduled run's conversation thread, read from its own journal
+  // stream under the bot's threads/ folder (journal.ts scopes).
+  ipcMain.handle(
+    'bots:threadHistory',
+    (_event, botName: string, threadId: string): JournalMessage[] => {
+      findBot(botName)
+      if (!isValidThreadId(threadId)) return []
+      return loadJournal(botName, { threadId })
     }
   )
 

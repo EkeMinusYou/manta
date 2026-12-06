@@ -72,6 +72,7 @@ import type {
   QuestionAnswers,
   QuestionPrompt,
   ScheduleInput,
+  ScheduleRunRecord,
   ScheduleSummary,
   ScheduleTrigger,
   WorkerPlacement
@@ -129,10 +130,14 @@ function scheduleTriggerLabel(trigger: ScheduleTrigger): string {
         : `${trigger.everyMinutes}分ごと`
     case 'daily':
       return `毎日 ${trigger.time}`
+    case 'weekdays':
+      return `平日 ${trigger.time}`
     case 'weekly':
       return `毎週${WEEKDAY_LABELS[trigger.dayOfWeek] ?? '?'}曜 ${trigger.time}`
     case 'once':
       return `${formatDateTime(trigger.at)} に1回`
+    case 'custom':
+      return `式： ${trigger.expression}`
   }
 }
 
@@ -1245,6 +1250,16 @@ export default function App(): React.JSX.Element {
   const [schedTime, setSchedTime] = useState('09:00')
   const [schedDay, setSchedDay] = useState('1')
   const [schedOnceAt, setSchedOnceAt] = useState('')
+  const [schedExpression, setSchedExpression] = useState('')
+  const [schedTimezone, setSchedTimezone] = useState('')
+  /** The schedule whose run history is expanded in settings, and its records. */
+  const [schedHistoryFor, setSchedHistoryFor] = useState<string | null>(null)
+  const [schedRuns, setSchedRuns] = useState<ScheduleRunRecord[]>([])
+  /** A run thread's transcript, shown inline under its history row. */
+  const [threadView, setThreadView] = useState<{
+    threadId: string
+    messages: JournalMessage[]
+  } | null>(null)
   /** The settings surface's project/worker editing state. */
   const [projectPath, setProjectPath] = useState('')
   const [workerName, setWorkerName] = useState('')
@@ -2090,7 +2105,11 @@ export default function App(): React.JSX.Element {
     name: schedule.name,
     prompt: schedule.prompt,
     trigger: schedule.trigger,
-    enabled: schedule.enabled
+    enabled: schedule.enabled,
+    ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
+    ...(schedule.missedRunGraceMinutes !== undefined
+      ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
+      : {})
   })
 
   const handleAddSchedule = async (): Promise<void> => {
@@ -2106,8 +2125,16 @@ export default function App(): React.JSX.Element {
       trigger = { kind: 'interval', everyMinutes: every }
     } else if (schedKind === 'daily') {
       trigger = { kind: 'daily', time: schedTime }
+    } else if (schedKind === 'weekdays') {
+      trigger = { kind: 'weekdays', time: schedTime }
     } else if (schedKind === 'weekly') {
       trigger = { kind: 'weekly', dayOfWeek: Number(schedDay), time: schedTime }
+    } else if (schedKind === 'custom') {
+      if (!schedExpression.trim()) {
+        setSettingsError('式を指定してください（cron 5フィールド、または RRULE）。')
+        return
+      }
+      trigger = { kind: 'custom', expression: schedExpression.trim() }
     } else {
       if (!schedOnceAt) {
         setSettingsError('一回限りの実行日時を指定してください。')
@@ -2115,16 +2142,62 @@ export default function App(): React.JSX.Element {
       }
       trigger = { kind: 'once', at: new Date(schedOnceAt).toISOString() }
     }
+    const zoned =
+      schedKind === 'daily' ||
+      schedKind === 'weekdays' ||
+      schedKind === 'weekly' ||
+      schedKind === 'custom'
     try {
       await saveSchedules([
         ...currentSchedules.map(scheduleToInput),
-        { name: schedName.trim(), prompt: schedPrompt, trigger, enabled: true }
+        {
+          name: schedName.trim(),
+          prompt: schedPrompt,
+          trigger,
+          enabled: true,
+          ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {})
+        }
       ])
       setSchedName('')
       setSchedPrompt('')
       setSchedOnceAt('')
+      setSchedExpression('')
+      setSchedTimezone('')
     } catch (err) {
       settingsFail(err)
+    }
+  }
+
+  /** Expand (or collapse) one schedule's run history in the settings list. */
+  const handleToggleScheduleHistory = async (id: string): Promise<void> => {
+    if (!current) return
+    if (schedHistoryFor === id) {
+      setSchedHistoryFor(null)
+      setThreadView(null)
+      return
+    }
+    setSchedHistoryFor(id)
+    setThreadView(null)
+    try {
+      const runs = await window.manta.listScheduleRuns(current.name)
+      setSchedRuns(runs.filter((run) => run.scheduleId === id))
+    } catch {
+      setSchedRuns([])
+    }
+  }
+
+  /** Show (or hide) one run's conversation thread under its history row. */
+  const handleToggleThreadView = async (threadId: string): Promise<void> => {
+    if (!current) return
+    if (threadView?.threadId === threadId) {
+      setThreadView(null)
+      return
+    }
+    try {
+      const messages = await window.manta.getThreadHistory(current.name, threadId)
+      setThreadView({ threadId, messages })
+    } catch {
+      setThreadView({ threadId, messages: [] })
     }
   }
 
@@ -2658,28 +2731,100 @@ export default function App(): React.JSX.Element {
                     </SettingsGroup>
                     <SettingsGroup
                       title="スケジュール"
-                      description="時刻になると、その Bot のチャットにプロンプトが送られます。実行中は通常の送信と同じくキューに入り、一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間の分は取り戻さず、次回から再開します。"
+                      description="時刻になると、その Bot の専用スレッドでプロンプトが実行されます（チャット本体には入りません）。一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間に過ぎた分は、猶予（既定12時間）以内なら最新の1回だけ実行し、それより古い分はスキップとして記録されます。"
                     >
                       {currentSchedules.map((schedule) => (
-                        <SettingsRow
-                          key={schedule.id}
-                          label={schedule.name}
-                          description={`${scheduleTriggerLabel(schedule.trigger)} · 前回：${schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : '未実行'} · 次回：${schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—'} · ${schedule.prompt}`}
-                        >
-                          <Switch
-                            checked={schedule.enabled}
-                            onCheckedChange={() => void handleToggleSchedule(schedule.id)}
-                            aria-label="スケジュールの有効・無効"
-                          />
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handleRemoveSchedule(schedule.id)}
+                        <div key={schedule.id} className="flex flex-col">
+                          <SettingsRow
+                            label={schedule.name}
+                            description={`${scheduleTriggerLabel(schedule.trigger)}${schedule.timezone ? ` · ${schedule.timezone}` : ''} · 前回：${schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : '未実行'} · 次回：${schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—'} · ${schedule.prompt}`}
                           >
-                            削除
-                          </Button>
-                        </SettingsRow>
+                            <Switch
+                              checked={schedule.enabled}
+                              onCheckedChange={() => void handleToggleSchedule(schedule.id)}
+                              aria-label="スケジュールの有効・無効"
+                            />
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
+                              onClick={() => void handleToggleScheduleHistory(schedule.id)}
+                            >
+                              履歴
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
+                              onClick={() => void handleRemoveSchedule(schedule.id)}
+                            >
+                              削除
+                            </Button>
+                          </SettingsRow>
+                          {schedHistoryFor === schedule.id && (
+                            <div className="flex flex-col gap-1 px-3 pb-2">
+                              {schedRuns.length === 0 && (
+                                <span className="text-[13px] text-muted-foreground">
+                                  まだ実行履歴がありません。
+                                </span>
+                              )}
+                              {schedRuns.map((run, index) => (
+                                <div key={index} className="flex flex-col gap-1">
+                                  <div className="flex items-center gap-2 text-[13px] text-foreground">
+                                    <span>{formatDateTime(run.firedAt)}</span>
+                                    <span className="text-muted-foreground">
+                                      {run.status === 'done'
+                                        ? '完了'
+                                        : run.status === 'failed'
+                                          ? '失敗'
+                                          : run.status === 'skipped-paused'
+                                            ? '一時停止のためスキップ'
+                                            : 'アプリ停止中に経過'}
+                                    </span>
+                                    {run.threadId && (
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        className="text-muted-foreground"
+                                        onClick={() =>
+                                          void handleToggleThreadView(run.threadId as string)
+                                        }
+                                      >
+                                        会話を見る
+                                      </Button>
+                                    )}
+                                  </div>
+                                  {run.threadId &&
+                                    threadView?.threadId === run.threadId && (
+                                      <div className="flex flex-col gap-2 rounded-md border border-border p-2">
+                                        {threadView.messages.map((message, mi) =>
+                                          message.role === 'assistant' ? (
+                                            <div key={mi} className="text-[13px]">
+                                              <MarkdownMessage text={message.text} />
+                                            </div>
+                                          ) : (
+                                            <div
+                                              key={mi}
+                                              className="text-[13px] text-muted-foreground"
+                                            >
+                                              {message.role === 'tool'
+                                                ? `ツール： ${message.text}`
+                                                : message.text}
+                                            </div>
+                                          )
+                                        )}
+                                        {threadView.messages.length === 0 && (
+                                          <span className="text-[13px] text-muted-foreground">
+                                            記録がありません。
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       ))}
                       <div data-settings-row="" className="flex flex-col gap-2">
                         <div className="flex items-center gap-2">
@@ -2697,8 +2842,10 @@ export default function App(): React.JSX.Element {
                             options={[
                               { value: 'interval', label: '間隔' },
                               { value: 'daily', label: '毎日' },
+                              { value: 'weekdays', label: '平日' },
                               { value: 'weekly', label: '毎週' },
-                              { value: 'once', label: '一回限り' }
+                              { value: 'once', label: '一回限り' },
+                              { value: 'custom', label: '式' }
                             ]}
                           />
                           {schedKind === 'interval' && (
@@ -2713,12 +2860,33 @@ export default function App(): React.JSX.Element {
                               <span className="text-[13px] text-foreground">分ごと</span>
                             </>
                           )}
-                          {(schedKind === 'daily' || schedKind === 'weekly') && (
+                          {(schedKind === 'daily' ||
+                            schedKind === 'weekdays' ||
+                            schedKind === 'weekly') && (
                             <Input
                               className="w-28"
                               type="time"
                               value={schedTime}
                               onChange={(e) => setSchedTime(e.target.value)}
+                            />
+                          )}
+                          {schedKind === 'custom' && (
+                            <Input
+                              className="w-64"
+                              value={schedExpression}
+                              onChange={(e) => setSchedExpression(e.target.value)}
+                              placeholder="30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30"
+                            />
+                          )}
+                          {(schedKind === 'daily' ||
+                            schedKind === 'weekdays' ||
+                            schedKind === 'weekly' ||
+                            schedKind === 'custom') && (
+                            <Input
+                              className="w-40"
+                              value={schedTimezone}
+                              onChange={(e) => setSchedTimezone(e.target.value)}
+                              placeholder="Asia/Tokyo（任意）"
                             />
                           )}
                           {schedKind === 'weekly' && (

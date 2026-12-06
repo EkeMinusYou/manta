@@ -3,7 +3,7 @@ import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { BotSummary, CreateBotInput, WorkerDefinitionInput } from '../main/bots'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
-import type { ScheduleInput, ScheduleSummary } from '../main/schedules'
+import type { ScheduleInput, ScheduleRunRecord, ScheduleSummary } from '../main/schedules'
 import type {
   ApprovalDecision,
   PermissionRule,
@@ -21,6 +21,7 @@ export type {
   PermissionRule,
   QuestionAnswers,
   ScheduleInput,
+  ScheduleRunRecord,
   ScheduleSummary,
   SessionEvent,
   WorkerDefinitionInput
@@ -99,6 +100,8 @@ export interface MantaApi {
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
+  listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
+  getThreadHistory: (botName: string, threadId: string) => Promise<JournalMessage[]>
   onScheduleEvent: (callback: (payload: ScheduleEventPayload) => void) => () => void
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
@@ -176,6 +179,10 @@ const api: MantaApi = {
     ipcRenderer.invoke('schedules:list', botName) as Promise<ScheduleSummary[]>,
   setSchedules: (botName, schedules) =>
     ipcRenderer.invoke('schedules:set', botName, schedules) as Promise<ScheduleSummary[]>,
+  listScheduleRuns: (botName) =>
+    ipcRenderer.invoke('schedules:runs', botName) as Promise<ScheduleRunRecord[]>,
+  getThreadHistory: (botName, threadId) =>
+    ipcRenderer.invoke('bots:threadHistory', botName, threadId) as Promise<JournalMessage[]>,
   onScheduleEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: ScheduleEventPayload): void =>
       callback(payload)
