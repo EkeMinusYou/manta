@@ -2,12 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Bot,
+  Brain,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -23,8 +26,13 @@ import {
   KeyRound,
   Loader2,
   MessageCircleQuestionMark,
+  MoreHorizontal,
+  PanelRight,
+  Pause,
   Pencil,
+  Play,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Shield,
@@ -33,11 +41,20 @@ import {
   Square,
   SquareTerminal,
   Trash2,
+  Workflow,
   Wrench,
   X
 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@renderer/components/ui/dropdown-menu'
 import {
   Select,
   SelectContent,
@@ -340,6 +357,23 @@ function agentLabel(kind: AgentKind): string {
 
 /** The three agent CLIs, in picker order. */
 const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+
+/**
+ * The name prefilled into the settings add-account form: the same
+ * base + suffix rule main allocates by (accounts.ts
+ * allocateAccountName — claude / codex / antigravity, then -2, -3,
+ * ...), computed here from the loaded account list. It is only a
+ * suggestion in an editable field; main's allocation is the authority
+ * on the bot-creation path, which never shows a name field at all.
+ */
+function suggestedAccountName(provider: AgentKind, taken: string[]): string {
+  const base = provider === 'claude-code' ? 'claude' : provider
+  if (!taken.includes(base)) return base
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${base}-${suffix}`
+    if (!taken.includes(candidate)) return candidate
+  }
+}
 
 function loginKeyOf(target: LoginTarget): string {
   return `${target.provider}/${target.name}`
@@ -794,6 +828,7 @@ function WorkerCard(props: {
         : '完了'
   return (
     <div
+      data-dispatch-id={dispatch.id}
       className={cn(
         'worker-card group/event-row relative flex min-h-6 items-start gap-1.5 font-sans text-sm leading-relaxed text-chat-foreground-faint',
         dispatch.status
@@ -1048,15 +1083,14 @@ function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
  * The cross-bot "Needs you" section (port map adaptation A4(b)): every
  * bot waiting on the owner — a pending approval, a pending question, a
  * failed turn, a signed-out account — as BotPanelSection / BotNeedRow
- * anatomy, hosted at the top of the selected bot's chat column (fixed
- * under the header, so a waiting bot is visible the moment the chat
- * opens; Orca's own home for it is a fixed panel too). One row per bot
- * and kind; the bot's name is the title and what it asks rides under
- * it (Orca puts the detail in a hover card — no hover-card primitive
- * is ported, so the detail line is the adaptation). Approvals sort
- * first and never fold; the rest fold past NEEDS_YOU_CAP behind
- * "あと N 件を表示". Clicking a row jumps to that bot, where its
- * pending card already renders.
+ * anatomy, hosted in the right Bot panel's Activity tab, its Orca home
+ * (it sat at the top of the chat column until the panel was ported).
+ * One row per bot and kind; the bot's name is the title and what it
+ * asks rides under it (Orca puts the detail in a hover card — no
+ * hover-card primitive is ported, so the detail line is the
+ * adaptation). Approvals sort first and never fold; the rest fold past
+ * NEEDS_YOU_CAP behind "あと N 件を表示". Clicking a row jumps to that
+ * bot, where its pending card already renders.
  */
 function NeedsYouSection(props: {
   entries: NeedEntry[]
@@ -1128,6 +1162,473 @@ function NeedsYouSection(props: {
         </button>
       )}
     </section>
+  )
+}
+
+/** The right Bot panel's tabs (Orca's right-sidebar bot tabs, Manta's subset). */
+type PanelTab = 'activity' | 'memory' | 'details'
+
+/**
+ * One section of the right Bot panel: Orca's BotPanelSection anatomy —
+ * the sidebar's section header (h-7, text-xs semibold muted) over flush
+ * rows. Manta's sections do not fold (Orca folds per bot; the panel is
+ * short enough without it — recorded in BENCHMARK).
+ */
+function PanelSection(props: {
+  title: string
+  summary?: number
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <section className="flex flex-col gap-0.5" aria-label={props.title}>
+      <div className="flex h-7 min-w-0 items-center gap-1 pr-2 pl-2">
+        <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
+          {props.title}
+        </h3>
+        {props.summary !== undefined && (
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            {props.summary}
+          </span>
+        )}
+      </div>
+      <div className="flex flex-col">{props.children}</div>
+    </section>
+  )
+}
+
+/**
+ * One row of the right Bot panel: Orca's BotPanelRow anatomy — icon slot
+ * h-5 w-4, title text-[13px] leading-5, muted detail under it, trailing
+ * tabular time. A row with onClick is a button; otherwise a plain row.
+ */
+function PanelRow(props: {
+  glyph: React.ReactNode
+  title: string
+  detail?: string
+  trailing?: string
+  onClick?: () => void
+}): React.JSX.Element {
+  const body = (
+    <>
+      <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+        {props.glyph}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] leading-5 text-foreground">
+          {props.title}
+        </span>
+        {props.detail && (
+          <span className="block truncate text-xs leading-4 text-muted-foreground">
+            {props.detail}
+          </span>
+        )}
+      </span>
+      {props.trailing && (
+        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+          {props.trailing}
+        </span>
+      )}
+    </>
+  )
+  const className =
+    'group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent'
+  if (!props.onClick) {
+    return <div className={className}>{body}</div>
+  }
+  return (
+    <button
+      type="button"
+      onClick={props.onClick}
+      className={cn(
+        className,
+        'w-full cursor-pointer text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none'
+      )}
+    >
+      {body}
+    </button>
+  )
+}
+
+/** A schedule's next run in Orca's short form ("12分後" / time / date). */
+function nextRunShort(iso: string): string {
+  const diff = Date.parse(iso) - Date.now()
+  if (Number.isNaN(diff) || diff <= 0) return 'まもなく'
+  const minutes = Math.floor(diff / 60000)
+  if (minutes < 60) return `${Math.max(1, minutes)}分後`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}時間後`
+  return formatDateTime(iso)
+}
+
+/** A dispatch's state glyph, Orca's event-row status set. */
+function dispatchGlyph(status: DispatchSummary['status']): React.JSX.Element {
+  switch (status) {
+    case 'running':
+      return <Loader2 className="size-3.5 animate-spin text-agent-working" />
+    case 'done':
+      return <Check className="size-3.5 text-status-success" />
+    case 'failed':
+      return <CircleAlert className="size-3.5 text-destructive" />
+    default:
+      return <X className="size-3.5 text-muted-foreground" />
+  }
+}
+
+/** A schedule's state glyph (BotUpcomingSection's row set). */
+function scheduleGlyph(schedule: ScheduleSummary): React.JSX.Element {
+  if (!schedule.enabled)
+    return <Pause className="size-3.5 text-muted-foreground" />
+  if (schedule.lastRunStatus === 'running')
+    return <Loader2 className="size-3.5 animate-spin text-agent-working" />
+  if (schedule.lastRunStatus === 'failed')
+    return <CircleAlert className="size-3.5 text-destructive" />
+  return <CalendarClock className="size-3.5 text-muted-foreground" />
+}
+
+/**
+ * The right Bot panel (Orca's bot-activity right sidebar, ported): a
+ * tabbed panel beside the chat column. Activity carries the panel
+ * header (BotPanelHeader anatomy), the cross-bot Needs you section in
+ * its Orca home (A4(b) — it lived at the top of the chat column until
+ * this panel existed), the bot's worker dispatches and its schedules
+ * as panel rows. Memory is Orca's panel-hosted Memory page as a tab
+ * (the settings shell keeps its own groups). Details shows the bot's
+ * facts the BotSettingsView way — inset rows, values right — with the
+ * full editing surface one click away in Settings. Orca's Connectors
+ * and People tabs have no Manta counterpart (no relay, no sharing —
+ * core invariants) and Up next has no look-around to fill it; those
+ * omissions are recorded in BENCHMARK, not silently dropped.
+ */
+function BotPanel(props: {
+  bot: BotSummary
+  tab: PanelTab
+  onTabChange: (tab: PanelTab) => void
+  activity: string
+  attention: BotAttention
+  busy: boolean
+  failed: boolean
+  needEntries: NeedEntry[]
+  onOpenNeed: (botName: string) => void
+  dispatches: DispatchSummary[]
+  onOpenDispatch: (dispatchId: string) => void
+  schedules: ScheduleSummary[]
+  memory: BotMemorySurface | undefined
+  onMemoryForget: (fact: BotMemoryFactView) => void
+  onMemoryUndo: (rowId: string) => void
+  onOpenSettings: () => void
+  onTogglePaused: () => void
+}): React.JSX.Element {
+  const { bot } = props
+  const tabs: { id: PanelTab; label: string; Icon: typeof Activity; badge?: number }[] = [
+    {
+      id: 'activity',
+      label: 'アクティビティ',
+      Icon: Activity,
+      badge: props.needEntries.length
+    },
+    { id: 'memory', label: '記憶', Icon: Brain },
+    { id: 'details', label: '詳細', Icon: Info }
+  ]
+  const dispatches = [...props.dispatches].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  )
+  return (
+    <aside
+      className="bot-panel flex w-80 shrink-0 flex-col border-l border-border bg-sidebar"
+      aria-label={`${bot.name} のパネル`}
+    >
+      <div
+        className="flex h-11 shrink-0 items-center gap-0.5 border-b border-border px-2"
+        role="tablist"
+        aria-label="Bot パネル"
+      >
+        {tabs.map(({ id, label, Icon, badge }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={props.tab === id}
+            data-panel-tab={id}
+            onClick={() => props.onTabChange(id)}
+            className={cn(
+              'flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              props.tab === id
+                ? 'bg-sidebar-accent font-medium text-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <Icon className="size-4" />
+            {label}
+            {badge !== undefined && badge > 0 && (
+              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-3xs font-semibold text-white tabular-nums">
+                {badge}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+      <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
+        {props.tab === 'activity' && (
+          <>
+            <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
+              <span className="relative shrink-0">
+                <span className="flex size-9 items-center justify-center rounded-[9px] bg-muted text-base font-medium text-foreground/70">
+                  {bot.name.slice(0, 1).toUpperCase()}
+                </span>
+                {props.attention === 'approval' || props.attention === 'question' ? (
+                  <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full bg-agent-question ring-2 ring-sidebar" />
+                ) : props.failed || props.attention === 'auth' ? (
+                  <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full bg-destructive ring-2 ring-sidebar" />
+                ) : props.busy ? (
+                  <span className="absolute -right-1 -bottom-1 size-2.5 animate-pulse rounded-full bg-agent-working ring-2 ring-sidebar" />
+                ) : (
+                  <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full border-2 border-muted-foreground/50 bg-sidebar" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm leading-5 font-semibold text-foreground">
+                  {bot.name}
+                </span>
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {props.activity}
+                </span>
+              </span>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="設定"
+                title="設定"
+                data-bot-panel-gear=""
+                onClick={props.onOpenSettings}
+              >
+                <Settings />
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-sm" aria-label="その他" title="その他">
+                    <MoreHorizontal />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={props.onTogglePaused}>
+                    {bot.paused ? <Play /> : <Pause />}
+                    {bot.paused ? '再開する' : '一時停止する'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={props.onOpenSettings}>
+                    <Settings />
+                    設定を開く
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+            <NeedsYouSection entries={props.needEntries} onOpen={props.onOpenNeed} />
+            <PanelSection title="ワーカー" summary={dispatches.length}>
+              {dispatches.map((dispatch) => (
+                <PanelRow
+                  key={dispatch.id}
+                  glyph={dispatchGlyph(dispatch.status)}
+                  title={dispatch.task}
+                  detail={`${dispatch.workerName} · ${dispatch.projectName}`}
+                  trailing={relativeAge(
+                    Date.parse(dispatch.finishedAt ?? dispatch.createdAt)
+                  )}
+                  onClick={() => props.onOpenDispatch(dispatch.id)}
+                />
+              ))}
+              {dispatches.length === 0 && (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  まだ依頼はありません
+                </div>
+              )}
+            </PanelSection>
+            <PanelSection title="スケジュール" summary={props.schedules.length}>
+              {props.schedules.map((schedule) => (
+                <PanelRow
+                  key={schedule.id}
+                  glyph={scheduleGlyph(schedule)}
+                  title={schedule.name}
+                  detail={scheduleTriggerLabel(schedule.trigger)}
+                  trailing={
+                    schedule.enabled && schedule.nextRunAt
+                      ? nextRunShort(schedule.nextRunAt)
+                      : undefined
+                  }
+                  onClick={props.onOpenSettings}
+                />
+              ))}
+              {props.schedules.length === 0 && (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  スケジュールはまだありません
+                </div>
+              )}
+            </PanelSection>
+          </>
+        )}
+        {props.tab === 'memory' && (
+          <>
+            <PanelSection title="記憶" summary={props.memory?.facts.length}>
+              {(props.memory?.facts ?? []).map((fact) => (
+                <div
+                  key={fact.line}
+                  className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[13px] leading-5 text-foreground">
+                      {fact.text}
+                    </span>
+                    <span className="block truncate text-xs leading-4 text-muted-foreground">
+                      {[fact.date, fact.source ? `from: ${fact.source}` : null]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="shrink-0 text-muted-foreground"
+                    onClick={() => props.onMemoryForget(fact)}
+                  >
+                    忘れる
+                  </Button>
+                </div>
+              ))}
+              {(props.memory?.facts ?? []).length === 0 && (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  まだありません。会話の中で Bot が覚えた事実がここに並びます
+                </div>
+              )}
+            </PanelSection>
+            <PanelSection title="記憶の履歴" summary={props.memory?.history.length}>
+              {(props.memory?.history ?? []).map((row) => {
+                const firstLine = row.change.added[0] ?? row.change.removed[0]
+                return (
+                  <div
+                    key={row.id}
+                    className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] leading-5 text-foreground">
+                        {firstLine ? memoryLineText(firstLine.line) : '（変更なし）'}
+                      </span>
+                      <span className="block truncate text-xs leading-4 text-muted-foreground">
+                        {`${formatDateTime(new Date(row.at).toISOString())} · ${memoryAuthorLabel(row.by)} · 追加 ${row.change.added.length} 件 / 削除 ${row.change.removed.length} 件`}
+                      </span>
+                    </span>
+                    {row.undone ? (
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        元に戻し済み
+                      </span>
+                    ) : row.undoable ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="shrink-0 text-muted-foreground"
+                        onClick={() => props.onMemoryUndo(row.id)}
+                      >
+                        元に戻す
+                      </Button>
+                    ) : null}
+                  </div>
+                )
+              })}
+              {(props.memory?.history ?? []).length === 0 && (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  まだありません
+                </div>
+              )}
+            </PanelSection>
+          </>
+        )}
+        {props.tab === 'details' && (
+          <div className="flex flex-col gap-3.5">
+            <div className="flex items-center gap-2.5 rounded-[10px] bg-foreground/[0.035] p-3">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-sm font-medium text-foreground/70">
+                {bot.name.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm leading-5 font-semibold text-foreground">
+                  {bot.name}
+                </span>
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {props.activity}
+                </span>
+              </span>
+            </div>
+            <div className="flex flex-col rounded-[10px] bg-foreground/[0.035] py-1">
+              {(
+                [
+                  {
+                    Icon: Bot,
+                    title: 'エージェント',
+                    value: bot.model
+                      ? `${agentLabel(bot.agent)} · ${bot.model}`
+                      : agentLabel(bot.agent)
+                  },
+                  {
+                    Icon: KeyRound,
+                    title: 'アカウント',
+                    value: bot.identity?.email
+                      ? `${bot.account}（${bot.identity.email}）`
+                      : bot.account
+                  },
+                  {
+                    Icon: ShieldCheck,
+                    title: 'ログイン',
+                    value: bot.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'
+                  },
+                  {
+                    Icon: Shield,
+                    title: '権限',
+                    value:
+                      bot.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'
+                  },
+                  {
+                    Icon: Clock,
+                    title: '状態',
+                    value: bot.paused ? '一時停止中' : '稼働中'
+                  },
+                  {
+                    Icon: FileText,
+                    title: 'フォルダ',
+                    value: bot.folder
+                  },
+                  {
+                    Icon: CalendarClock,
+                    title: '作成',
+                    value: formatDateTime(bot.createdAt)
+                  }
+                ] as const
+              ).map(({ Icon, title, value }) => (
+                <div key={title} className="flex min-h-11 items-center gap-2 px-3">
+                  <span className="flex w-4 shrink-0 items-center justify-center text-muted-foreground">
+                    <Icon className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
+                    {title}
+                  </span>
+                  <span className="max-w-[55%] truncate text-[13px] text-muted-foreground">
+                    {value}
+                  </span>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={props.onOpenSettings}
+                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-[10px] px-3 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <span className="flex w-4 shrink-0 items-center justify-center text-muted-foreground">
+                  <Settings className="size-4" />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
+                  設定を開く
+                </span>
+                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
   )
 }
 
@@ -1353,7 +1854,6 @@ export default function App(): React.JSX.Element {
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState(false)
   const [accountChoice, setAccountChoice] = useState<string>(NEW_ACCOUNT)
-  const [newAccountName, setNewAccountName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [showAccountForm, setShowAccountForm] = useState(false)
   const [accountName, setAccountName] = useState('')
@@ -1428,6 +1928,25 @@ export default function App(): React.JSX.Element {
   )
   /** Deny feedback being written on an approval card, by request id. */
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
+  /** The right Bot panel's active tab. */
+  const [panelTab, setPanelTab] = useState<PanelTab>('activity')
+  /**
+   * Bots whose right panel the owner closed (Orca remembers the panel
+   * per bot the same way, in localStorage; a bot's panel is open until
+   * closed for that bot).
+   */
+  const [panelClosed, setPanelClosed] = useState<string[]>(() => {
+    try {
+      const parsed: unknown = JSON.parse(
+        window.localStorage.getItem('manta.bots.panelClosed') ?? '[]'
+      )
+      return Array.isArray(parsed)
+        ? parsed.filter((name): name is string => typeof name === 'string')
+        : []
+    } catch {
+      return []
+    }
+  })
   /** The schedule form's precheck result (validation before saving). */
   const [schedPrecheck, setSchedPrecheck] = useState<
     | { ok: true; nextRunAt: string | null }
@@ -1959,8 +2478,15 @@ export default function App(): React.JSX.Element {
     accountChoice === NEW_ACCOUNT || agentAccounts.some((a) => a.name === accountChoice)
       ? accountChoice
       : (agentAccounts[0]?.name ?? NEW_ACCOUNT)
+  // The dialog's account choice: an existing account's name, or null for
+  // the "new login" choice — the app allocates and creates that account
+  // itself during bot creation (main's createAutoAccount), so this form
+  // never asks the owner to invent an account name. Orca's creation
+  // dialog has no account field at all; the picker here exists only
+  // because Manta's accounts are named records (DESIGN.md §2), and the
+  // new-login choice is its default.
   const createAccountName =
-    effectiveAccountChoice === NEW_ACCOUNT ? newAccountName.trim() : effectiveAccountChoice
+    effectiveAccountChoice === NEW_ACCOUNT ? null : effectiveAccountChoice
 
   const handleCreate = async (): Promise<void> => {
     setError(null)
@@ -1969,15 +2495,28 @@ export default function App(): React.JSX.Element {
         name: name.trim(),
         agent,
         permissionMode,
-        account: createAccountName,
+        ...(createAccountName ? { account: createAccountName } : {}),
         ...(purpose.trim() ? { purpose: purpose.trim() } : {})
       })
+      const freshLogin = createAccountName === null
       setName('')
-      setNewAccountName('')
       setPurpose('')
       setShowForm(false)
       await refresh()
       setSelected(bot.name)
+      if (freshLogin) {
+        // The flow Orca's first screen offers, without the detour: a
+        // bot made on the new-login choice opens with its sign-in
+        // already running, the panel docked in its chat. The account
+        // was created a moment ago, so it cannot be signed in yet.
+        const target: LoginTarget = { provider: bot.agent, name: bot.account }
+        beginLoginRun(target)
+        try {
+          await window.manta.startLogin(bot.name)
+        } catch (err) {
+          failLoginRun(target, err instanceof Error ? err.message : String(err))
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
@@ -2684,6 +3223,34 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /** Open or close a bot's right panel, remembered per bot (Orca's panel memory). */
+  const setPanelOpen = (botName: string, open: boolean): void => {
+    setPanelClosed((prev) => {
+      const next = open
+        ? prev.filter((name) => name !== botName)
+        : prev.includes(botName)
+          ? prev
+          : [...prev, botName]
+      try {
+        window.localStorage.setItem('manta.bots.panelClosed', JSON.stringify(next))
+      } catch {
+        // The panel state is a convenience; the toggle still applies.
+      }
+      return next
+    })
+  }
+
+  /** A panel worker row's jump: scroll its card in the transcript into view. */
+  const handleOpenDispatch = (dispatchId: string): void => {
+    followRef.current = true
+    setShowJump(false)
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-dispatch-id="${dispatchId}"]`)
+        ?.scrollIntoView({ block: 'center' })
+    })
+  }
+
   const currentMemory = current ? memory[current.name] : undefined
 
   const currentQuestion = currentQuestions[0] ?? null
@@ -2822,28 +3389,33 @@ export default function App(): React.JSX.Element {
                           )}
                         </div>
                         {showAccountForm && accountProvider === provider ? (
-                          <div className="flex items-center gap-2">
-                            <Input
-                              className="flex-1"
-                              value={accountName}
-                              onChange={(e) => setAccountName(e.target.value)}
-                              placeholder="account-name"
-                              autoFocus
-                            />
-                            <Button
-                              size="sm"
-                              onClick={() => void handleCreateAccount()}
-                              disabled={!accountName.trim()}
-                            >
-                              追加
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => setShowAccountForm(false)}
-                            >
-                              キャンセル
-                            </Button>
+                          <div className="space-y-2">
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              名前は、複数のログインを見分けるためのラベルです。あとから区別できれば何でも構いません（英小文字・数字・ハイフン）。
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <Input
+                                className="flex-1"
+                                value={accountName}
+                                onChange={(e) => setAccountName(e.target.value)}
+                                placeholder="account-name"
+                                autoFocus
+                              />
+                              <Button
+                                size="sm"
+                                onClick={() => void handleCreateAccount()}
+                                disabled={!accountName.trim()}
+                              >
+                                追加
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setShowAccountForm(false)}
+                              >
+                                キャンセル
+                              </Button>
+                            </div>
                           </div>
                         ) : (
                           <Button
@@ -2851,7 +3423,12 @@ export default function App(): React.JSX.Element {
                             variant="outline"
                             onClick={() => {
                               setAccountProvider(provider)
-                              setAccountName('')
+                              setAccountName(
+                                suggestedAccountName(
+                                  provider,
+                                  providerAccounts.map((a) => a.name)
+                                )
+                              )
                               setAccountError(null)
                               setShowAccountForm(true)
                             }}
@@ -3509,7 +4086,13 @@ export default function App(): React.JSX.Element {
             variant="ghost"
             size="sm"
             className="new-bot-button mt-1 w-full justify-start text-muted-foreground"
-            onClick={() => setShowForm(true)}
+            onClick={() => {
+              // Each opening starts from the default account choice
+              // (new login); picking an existing account is a deliberate
+              // act inside the dialog, not a leftover from last time.
+              setAccountChoice(NEW_ACCOUNT)
+              setShowForm(true)
+            }}
           >
             <Plus className="size-4" />
             New bot
@@ -3530,94 +4113,152 @@ export default function App(): React.JSX.Element {
           </Button>
         </div>
       </aside>
-      <main className="flex min-w-0 flex-1 flex-col bg-chat-canvas">
+      <main className="flex min-w-0 flex-1 bg-chat-canvas">
         {current ? (
           <>
-            <div className="chat-header flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3">
-              <span className="truncate text-[13px] font-semibold text-foreground">
-                {current.name}
-              </span>
-              <span className="hidden truncate text-xs text-muted-foreground lg:inline">
-                {agentLabel(current.agent)} ·{' '}
-                {current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}
-                {current.model ? ` · ${current.model}` : ''}
-                {current.paused ? ' · 一時停止中' : ''}
-              </span>
-              <FormSelect
-                size="xs"
-                className="max-w-36 shrink-0"
-                value={current.account}
-                onValueChange={(value) => void handleSetAccount(value)}
-                title="この Bot が使うアカウント"
-                options={[
-                  ...currentAccounts.map((account) => ({
-                    value: account.name,
-                    label: account.name
-                  })),
-                  ...(currentAccounts.some((a) => a.name === current.account)
-                    ? []
-                    : [{ value: current.account, label: current.account }])
-                ]}
-              />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="chat-header flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
+              {/* Identity chip: Orca's BotHomeBanner pill (avatar + name +
+                  status note) at the bar's left — Manta's header is a bar,
+                  not Orca's overlaid title bar, so the pill sits inline
+                  (recorded in BENCHMARK). Opening it opens the bot's
+                  panel on Activity, as Orca's pill does. */}
+              <button
+                type="button"
+                className="bot-home-chip flex min-w-0 items-center gap-2 rounded-full py-0.5 pr-3 pl-0.5 hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                aria-label={`${current.name} のパネルを開く`}
+                onClick={() => {
+                  setPanelTab('activity')
+                  setPanelOpen(current.name, true)
+                }}
+              >
+                <span className="relative shrink-0">
+                  <span className="flex size-7 items-center justify-center rounded-full bg-muted text-[13px] font-medium text-foreground/70">
+                    {current.name.slice(0, 1).toUpperCase()}
+                  </span>
+                  {(botAttention(current) || failures[current.name]) && (
+                    <span
+                      className={cn(
+                        'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
+                        botAttention(current) === 'approval' ||
+                          botAttention(current) === 'question'
+                          ? 'bg-agent-question'
+                          : 'bg-destructive'
+                      )}
+                    />
+                  )}
+                </span>
+                <span className="truncate text-sm font-medium text-foreground">
+                  {current.name}
+                </span>
+                <span className="hidden truncate text-[13px] text-muted-foreground md:inline">
+                  {botActivity(current)}
+                </span>
+              </button>
               <span className="flex-1" />
-              {current.loginStatus.loggedIn ? (
-                <span className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-muted-foreground">
-                  <ShieldCheck className="size-3.5 text-status-success" />
-                  ログイン済み{current.identity ? `（${current.identity.email}）` : ''}
-                </span>
-              ) : (
-                <span className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-destructive">
-                  <CircleAlert className="size-3.5" />
-                  未ログイン
-                </span>
-              )}
+              {/* The account menu: the bot's account, its identity and
+                  sign-in state, account switching, and the login actions.
+                  ログインする/ログインし直す and 再確認 live here and
+                  nowhere else they can be lost — always reachable, the
+                  auth-fix invariant — replacing the old account dropdown,
+                  the inline login text, and the text-button row. */}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="account-menu-trigger shrink-0 text-muted-foreground"
+                    aria-label="アカウント"
+                    title="アカウント"
+                  >
+                    {current.loginStatus.loggedIn ? (
+                      <ShieldCheck className="size-4 text-status-success" />
+                    ) : (
+                      <CircleAlert className="size-4 text-destructive" />
+                    )}
+                    <span className="max-w-32 truncate">{current.account}</span>
+                    <ChevronDown className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-60">
+                  <DropdownMenuLabel>
+                    {current.identity?.email ?? current.account}
+                    <span className="block text-xs font-normal text-muted-foreground">
+                      {agentLabel(current.agent)} ·{' '}
+                      {current.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'}
+                    </span>
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {currentAccounts.map((account) => (
+                    <DropdownMenuItem
+                      key={account.name}
+                      onSelect={() => void handleSetAccount(account.name)}
+                    >
+                      {account.name === current.account ? (
+                        <Check />
+                      ) : (
+                        <span className="size-4 shrink-0" />
+                      )}
+                      <span className="truncate">{account.name}</span>
+                      {!account.loginStatus.loggedIn && (
+                        <span className="text-muted-foreground">（未ログイン）</span>
+                      )}
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onSelect={() => void handleLogin()}
+                    disabled={currentLogin?.active ?? false}
+                  >
+                    <KeyRound />
+                    {currentLogin?.active
+                      ? 'ログイン中…'
+                      : current.loginStatus.loggedIn
+                        ? 'ログインし直す'
+                        : 'ログインする'}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void refresh()}>
+                    <RefreshCw />
+                    ログイン状態を再確認
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      setSettingsPage('accounts')
+                      setView('settings')
+                    }}
+                  >
+                    <Settings />
+                    アカウント管理…
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => void handleLogin()}
-                disabled={currentLogin?.active ?? false}
-              >
-                {currentLogin?.active
-                  ? 'ログイン中…'
-                  : current.loginStatus.loggedIn
-                    ? 'ログインし直す'
-                    : 'ログインする'}
-              </Button>
-              <Button
-                size="xs"
                 variant="ghost"
-                onClick={() => void refresh()}
-                title="ログイン状態を再確認する"
-              >
-                再確認
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
+                size="icon-sm"
+                aria-label="設定"
+                title="設定"
                 onClick={() => {
                   setSettingsPage(`bot:${current.name}`)
                   setView('settings')
                 }}
-                title="この Bot の設定"
               >
-                設定
+                <Settings />
               </Button>
               <Button
-                size="xs"
                 variant="ghost"
-                onClick={() => setShowDispatch((v) => !v)}
-                title="この Bot のワーカーにプロジェクト作業を依頼する"
+                size="icon-sm"
+                aria-label="Bot パネル"
+                title="Bot パネル"
+                aria-pressed={!panelClosed.includes(current.name)}
+                className={cn(!panelClosed.includes(current.name) && 'bg-accent')}
+                onClick={() =>
+                  setPanelOpen(current.name, panelClosed.includes(current.name))
+                }
               >
-                ワーカーに依頼
+                <PanelRight />
               </Button>
             </div>
-            {needEntries.length > 0 && (
-              <div className="shrink-0 border-b border-border/60 bg-background">
-                <div className="mx-auto w-full max-w-(--chat-content-max-width) px-[5px] py-1">
-                  <NeedsYouSection entries={needEntries} onOpen={handleOpenNeed} />
-                </div>
-              </div>
-            )}
             <div className="relative min-h-0 flex-1">
               <div
                 ref={scrollRef}
@@ -3999,6 +4640,21 @@ export default function App(): React.JSX.Element {
                       className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
                     />
                     <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
+                      <button
+                        type="button"
+                        className={cn(
+                          'dispatch-toggle flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                          showDispatch
+                            ? 'bg-foreground/5 text-foreground'
+                            : 'text-muted-foreground hover:bg-foreground/5'
+                        )}
+                        aria-label="ワーカーに依頼"
+                        aria-pressed={showDispatch}
+                        title="ワーカーに依頼"
+                        onClick={() => setShowDispatch((v) => !v)}
+                      >
+                        <Workflow className="size-4" />
+                      </button>
                       <span className="flex shrink-0 items-center rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                         {current.permissionMode === 'ask'
                           ? 'Ask for approval'
@@ -4031,6 +4687,7 @@ export default function App(): React.JSX.Element {
                 )}
               </div>
             </div>
+          </div>
           </>
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
@@ -4039,6 +4696,30 @@ export default function App(): React.JSX.Element {
               Each bot gets its own folder and memory, and an account it may use.
             </p>
           </div>
+        )}
+        {current && !panelClosed.includes(current.name) && (
+          <BotPanel
+            bot={current}
+            tab={panelTab}
+            onTabChange={setPanelTab}
+            activity={botActivity(current)}
+            attention={botAttention(current)}
+            busy={busy[current.name] ?? false}
+            failed={!!failures[current.name]}
+            needEntries={needEntries}
+            onOpenNeed={handleOpenNeed}
+            dispatches={dispatches[current.name] ?? []}
+            onOpenDispatch={handleOpenDispatch}
+            schedules={schedules[current.name] ?? []}
+            memory={memory[current.name]}
+            onMemoryForget={(fact) => void handleMemoryForget(fact)}
+            onMemoryUndo={(rowId) => void handleMemoryUndo(rowId)}
+            onOpenSettings={() => {
+              setSettingsPage(`bot:${current.name}`)
+              setView('settings')
+            }}
+            onTogglePaused={() => void handleTogglePaused()}
+          />
         )}
       </main>
         </>
@@ -4106,15 +4787,13 @@ export default function App(): React.JSX.Element {
                   value: account.name,
                   label: `${account.name}${account.loginStatus.loggedIn ? '（ログイン済み）' : '（未ログイン）'}`
                 })),
-                { value: NEW_ACCOUNT, label: '新規作成…' }
+                { value: NEW_ACCOUNT, label: '新規ログイン' }
               ]}
             />
             {effectiveAccountChoice === NEW_ACCOUNT && (
-              <Input
-                value={newAccountName}
-                onChange={(e) => setNewAccountName(e.target.value)}
-                placeholder="new-account-name"
-              />
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                新しいアカウントを作り、作成後そのままログインに進みます。アカウント名はアプリが自動で付けます。
+              </p>
             )}
           </div>
           {error && <div className="form-error text-xs text-destructive">{error}</div>}
@@ -4124,11 +4803,7 @@ export default function App(): React.JSX.Element {
                 キャンセル
               </Button>
             </DialogClose>
-            <Button
-              size="sm"
-              onClick={() => void handleCreate()}
-              disabled={!name.trim() || !createAccountName}
-            >
+            <Button size="sm" onClick={() => void handleCreate()} disabled={!name.trim()}>
               Create
             </Button>
           </DialogFooter>

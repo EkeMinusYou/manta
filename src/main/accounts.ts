@@ -173,6 +173,50 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
 }
 
 /**
+ * The base name for an account the app creates on the owner's behalf.
+ * Account names are folder names (lowercase ASCII, see NAME_RE), so
+ * the base is the provider's short slug; the display surfaces pair it
+ * with the provider's label ("Claude Code / claude"). The renderer's
+ * settings-form suggestion mirrors this table — this one is the
+ * authority, since allocation happens here.
+ */
+const AUTO_ACCOUNT_BASE: Record<AgentKind, string> = {
+  'claude-code': 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity'
+}
+
+/**
+ * The next free account name for a provider, allocated the way bot
+ * folders are (bots.ts createBot): the base name first, then -2, -3,
+ * ... while a folder with that name exists. A name is taken when its
+ * folder exists at all — a folder without a readable account.json
+ * still belongs to someone and is never handed out again.
+ */
+export function allocateAccountName(provider: AgentKind): string {
+  const base = AUTO_ACCOUNT_BASE[provider]
+  if (!existsSync(accountDir(provider, base))) return base
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${base}-${suffix}`
+    if (!existsSync(accountDir(provider, candidate))) return candidate
+  }
+}
+
+/**
+ * Create an account with an allocated name. This is the bot-creation
+ * path's account: Orca has no account-name form at all (its bots ride
+ * on the CLI login the host detects), so Manta's creation flow must
+ * not ask the owner to invent one either — the record is created by
+ * the app, named by allocation, and the owner names accounts only on
+ * the explicit second-account path in Settings. The storage model
+ * (named records under ~/.manta/accounts/<provider>/<name>/,
+ * DESIGN.md §2) is unchanged.
+ */
+export function createAutoAccount(provider: AgentKind): AccountDefinition {
+  return createAccount({ provider, name: allocateAccountName(provider) })
+}
+
+/**
  * Names of the bots that reference this account. Read straight from the
  * bot folders so this module needs no runtime import from bots.ts.
  */

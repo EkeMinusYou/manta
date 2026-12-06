@@ -19,6 +19,7 @@ import {
   accountEnv,
   accountExists,
   createAccount,
+  createAutoAccount,
   isValidAccountName,
   MAX_NAME_LENGTH,
   writeJsonFileAtomic
@@ -131,8 +132,14 @@ export interface CreateBotInput {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
-  /** Existing account name to use, or a new name to create on the spot. */
-  account: string
+  /**
+   * Existing account name to use, or a new name to create on the spot.
+   * Omit it for the creation flow's "new login" choice: the app then
+   * allocates and creates a fresh account for the provider itself
+   * (accounts.ts createAutoAccount), so the owner never has to invent
+   * an account name to make a bot.
+   */
+  account?: string
   /**
    * Optional one-line statement of what this bot is for. When given, it
    * seeds SOUL.md in Orca's proposalSoul shape (the purpose under the
@@ -528,16 +535,26 @@ export function createBot(input: CreateBotInput): BotDefinition {
       `Invalid bot name: ${input.name} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
     )
   }
-  // The account is always an explicit choice: an existing account of this
-  // bot's provider, or a new name the owner typed. A bot is never created
-  // with a silently invented account.
-  if (!input.account || !isValidAccountName(input.account)) {
+  // The account is an explicit choice when one is named: an existing
+  // account of this bot's provider, or a new name to create on the
+  // spot. When the creation flow's "new login" choice leaves it
+  // unnamed, the app allocates the name itself (createAutoAccount) —
+  // Orca's bot creation has no account-name form at all, and asking
+  // the owner to invent one here was Manta's own addition, removed
+  // after the owner hit it as a dead end (2026-12-07). The account
+  // record is still created explicitly, here, before the bot that
+  // references it; only the naming moved from the owner to the app.
+  let accountName = input.account
+  if (accountName !== undefined && !isValidAccountName(accountName)) {
     throw new Error(
       'Choose an account for this bot: an existing account name, or a new name to create one'
     )
   }
   if (getBot(input.name)) {
     throw new Error(`Bot already exists: ${input.name}`)
+  }
+  if (accountName === undefined) {
+    accountName = createAutoAccount(input.agent).name
   }
   // Orca's allocateBotHome shape: the creation name is the preferred
   // folder, and a folder already retained by a renamed bot gets the
@@ -547,8 +564,8 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder = `${input.name}-${suffix}`
   }
   const dir = botFolderPath(folder)
-  if (!accountExists(input.agent, input.account)) {
-    createAccount({ provider: input.agent, name: input.account })
+  if (!accountExists(input.agent, accountName)) {
+    createAccount({ provider: input.agent, name: accountName })
   }
 
   const purpose = normalizePurpose(input.purpose)
@@ -559,7 +576,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder,
     agent: input.agent,
     permissionMode: input.permissionMode,
-    account: input.account,
+    account: accountName,
     model: null,
     paused: false,
     // Every new bot starts in its first run (Orca's newBotRecord):

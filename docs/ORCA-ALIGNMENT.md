@@ -23,8 +23,13 @@ as a bug.
   first-class folders, bots reference them. (DESIGN §2; the core
   physical-separation invariant — this is the Orca flaw Manta exists to
   fix.)
-- **Accounts are created before login** so bot creation can require an
-  explicit account choice. (BENCHMARK §3.)
+- **Accounts are created before login**: the record exists before its
+  first sign-in, so a bot's reference is never dangling. On the
+  creation path the app allocates the record's name itself (the
+  2026-12-07 add-flow correction — Orca has no account-name form, and
+  making the owner invent one was an unrecorded Manta addition);
+  an explicit owner-chosen name remains possible in Settings and via
+  an explicit `createBot` account. (BENCHMARK §3, §2 add-flow memo.)
 - **agy account separation redirects `HOME`** per account instead of
   swapping one native login. (DESIGN §2, measured.) ⚠️ Provisional:
   whether agy prefers the macOS Keychain over the file store is still an
