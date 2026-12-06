@@ -34,6 +34,12 @@ export interface JournalMessage {
    */
   toolName?: string
   failed?: boolean
+  /**
+   * Assistant entries only: the turn was stopped by the owner, so this
+   * text is the partial reply as it stood when the stop landed. Optional
+   * and additive — older readers simply ignore it.
+   */
+  stopped?: boolean
 }
 
 export function journalPath(botName: string): string {
@@ -84,6 +90,7 @@ export function loadJournal(botName: string): JournalMessage[] {
         }
         if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
         if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
+        if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
         messages.push(message)
       }
     } catch {

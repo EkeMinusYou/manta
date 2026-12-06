@@ -54,6 +54,8 @@ export interface JournalMessage {
   /** Tool lines only: the tool's display name, and whether it failed. */
   toolName?: string
   failed?: boolean
+  /** Assistant lines only: the turn was stopped, so this text is partial. */
+  stopped?: boolean
 }
 
 export type SessionEvent =
@@ -62,6 +64,8 @@ export type SessionEvent =
   | { type: 'error'; message: string }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
+  | { type: 'user_message'; text: string }
+  | { type: 'queue'; items: string[]; held: boolean }
   | {
       type: 'tool'
       phase: 'start' | 'end'
@@ -111,6 +115,9 @@ export interface MantaBridge {
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
+  stopTurn: (botName: string) => Promise<void>
+  removeQueued: (botName: string, index: number) => Promise<void>
+  releaseQueue: (botName: string) => Promise<void>
   respondApproval: (
     botName: string,
     requestId: string,

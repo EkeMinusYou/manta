@@ -23,6 +23,27 @@ export type SessionEvent =
   | { type: 'exit' }
   | {
       /**
+       * A user message was actually dispatched to the agent (sent at once,
+       * or reached the front of the queue). Emitted by SessionManager,
+       * never by a session: the renderer draws the bubble from this, so
+       * what the chat shows is exactly what the agent saw, in order.
+       */
+      type: 'user_message'
+      text: string
+    }
+  | {
+      /**
+       * The bot's send-queue snapshot after any change: messages waiting
+       * behind the running turn, in order. `held` means a stop left the
+       * queue parked — items stay until the owner releases or removes
+       * them instead of flowing automatically.
+       */
+      type: 'queue'
+      items: string[]
+      held: boolean
+    }
+  | {
+      /**
        * A tool call the agent made, normalized from both providers'
        * streams. `start` fires when the call is announced, `end` when its
        * result is known; `id` correlates the two. `summary` is one human
@@ -127,6 +148,12 @@ interface BotSession {
   send: (text: string) => void
   /** Answer a pending tool-approval request, when the agent supports it. */
   respondApproval?: (requestId: string, decision: ApprovalDecision) => void
+  /**
+   * Stop the turn in flight, when the agent supports it. The session
+   * stays usable: it finalizes the partial reply (a notice + turn_end)
+   * and the next send continues on it.
+   */
+  stop?: () => void
   dispose: () => void
 }
 
@@ -212,6 +239,19 @@ const RESUME_RESTARTED_NOTICE =
   'The previous session could not be resumed, so the context was restarted. ' +
   'Your conversation history is unchanged.'
 
+/** Shown in the chat (and journaled) when the owner stops a turn. */
+const TURN_STOPPED_NOTICE = 'The turn was stopped.'
+
+/**
+ * How long a Claude turn gets to honor an interrupt request before the
+ * host stops waiting and kills the process. The interrupt is part of the
+ * stream-json control protocol (the CLI advertises interrupt support in
+ * its init capabilities), but an unresponsive CLI must not wedge the
+ * chat: after the grace period the turn is finalized locally and the
+ * next send respawns the process.
+ */
+const CLAUDE_STOP_GRACE_MS = 3000
+
 class ClaudeSession implements BotSession {
   private child: ChildProcess | null = null
   private buffer = ''
@@ -238,6 +278,12 @@ class ClaudeSession implements BotSession {
   private silenced = new WeakSet<ChildProcess>()
   /** Tool calls announced in the stream whose result has not arrived yet. */
   private pendingTools = new Map<string, { tool: string; summary: string }>()
+  /** True between the owner's stop and the turn's finalization. */
+  private stopping = false
+  /** Grace timer for an interrupt the CLI never answers; kills the child. */
+  private stopTimer: NodeJS.Timeout | null = null
+  /** Counter for host-initiated control request ids. */
+  private stopCounter = 0
 
   constructor(
     private bot: BotDefinition,
@@ -299,6 +345,13 @@ class ClaudeSession implements BotSession {
     })
     child.on('error', (err) => {
       if (this.silenced.has(child)) return
+      // An error while a stop is being finalized is the stop landing,
+      // not a failure: finish the stop instead of reporting it.
+      if (this.stopping && !this.disposed) {
+        if (this.child === child) this.child = null
+        this.finishStop()
+        return
+      }
       this.turnActive = false
       this.emit({ type: 'error', message: String(err) })
       this.emit({ type: 'turn_end' })
@@ -306,6 +359,13 @@ class ClaudeSession implements BotSession {
     child.on('exit', (code) => {
       if (this.silenced.has(child)) return
       if (this.child === child) this.child = null
+      // The process died while a stop was in flight (the interrupt made
+      // it exit, or it was already on its way out): that is the stop
+      // landing, not an unexpected exit and not a forgotten resume.
+      if (this.stopping && !this.disposed) {
+        this.finishStop()
+        return
+      }
       for (const requestId of this.pendingApprovals.keys()) {
         this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
       }
@@ -395,6 +455,14 @@ class ClaudeSession implements BotSession {
       this.textThisTurn = true
       this.emit({ type: 'text', text: msg.event.delta.text })
     } else if (msg.type === 'result') {
+      // A result while stopping is the interrupt landing (the CLI ends
+      // an interrupted turn with an error_during_execution result): the
+      // stop finalizes the turn, with no error shown and no resume
+      // fallback — the session is alive and keeps its context.
+      if (this.stopping) {
+        this.finishStop()
+        return
+      }
       if (msg.is_error) {
         // An error result on a resumed spawn may mean the provider forgot
         // the session: retry fresh before surfacing anything.
@@ -583,8 +651,75 @@ class ClaudeSession implements BotSession {
     })
   }
 
+  /**
+   * Stop the turn in flight. The control protocol offers an interrupt
+   * (verified against a real CLI capture: the host sends a
+   * control_request with subtype "interrupt" and cancel_queued, and the
+   * CLI ends the turn with an error_during_execution result, keeping the
+   * process — and its context — alive). Pending approvals are dismissed
+   * first: the interrupt supersedes them, and a control_cancel_request
+   * the CLI sends for them afterwards is a no-op here. If no result
+   * arrives within the grace period, the child is killed (silenced, so
+   * its exit reports nothing) and the turn is finalized locally; the
+   * next send respawns the process.
+   */
+  stop(): void {
+    if (this.disposed || !this.turnActive || this.stopping) return
+    this.stopping = true
+    for (const requestId of this.pendingApprovals.keys()) {
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    const child = this.child
+    if (!child) {
+      this.finishStop()
+      return
+    }
+    this.writeLine({
+      type: 'control_request',
+      request_id: `manta-stop-${++this.stopCounter}`,
+      request: { subtype: 'interrupt', cancel_queued: true }
+    })
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.stopping || !this.turnActive) return
+      const current = this.child
+      if (current) {
+        this.silenced.add(current)
+        if (this.child === current) this.child = null
+        current.kill()
+      }
+      this.finishStop()
+    }, CLAUDE_STOP_GRACE_MS)
+  }
+
+  /**
+   * Finalize a stopped turn: the partial reply stands as the turn's
+   * answer (SessionManager journals it, marked as stopped), followed by
+   * the stop notice and the turn's end. Runs exactly once per stop —
+   * every stop path (interrupt result, process exit/error, grace kill)
+   * funnels here, and the first one clears `stopping`.
+   */
+  private finishStop(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
+    this.turnActive = false
+    this.pendingText = null
+    this.pendingTools.clear()
+    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'turn_end' })
+  }
+
   dispose(): void {
     this.disposed = true
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.stopping = false
     this.turnActive = false
     this.pendingApprovals.clear()
     this.pendingTools.clear()
@@ -646,6 +781,8 @@ class CodexSession implements BotSession {
   private heldError: string | null = null
   /** Counter for synthesizing an item id when Codex omits one. */
   private itemCounter = 0
+  /** True between the owner's stop (the tree kill) and the exit landing. */
+  private stopped = false
 
   constructor(
     private bot: BotDefinition,
@@ -687,6 +824,7 @@ class CodexSession implements BotSession {
     this.turnWasResume = this.threadId !== null
     this.textThisTurn = false
     this.heldError = null
+    this.stopped = false
     const home = botDir(this.bot.name)
     // The home the agent is about to run in: today's daily notes file
     // exists before the turn starts. (No pointer rewrite here: for a
@@ -748,6 +886,17 @@ class CodexSession implements BotSession {
       this.clearTimer()
       if (this.running === child) this.running = null
       if (!this.sawTurnEnd && !this.disposed) {
+        // A stop killed this process: that is the stop landing, not a
+        // failure — no error, no resume fallback (the stored thread is
+        // still valid; the next turn resumes it as usual).
+        if (this.stopped) {
+          this.stopped = false
+          this.currentText = null
+          this.heldError = null
+          this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+          this.emit({ type: 'turn_end' })
+          return
+        }
         // A failed resume (the provider forgot the stored thread) retries
         // the turn on a fresh thread instead of reporting an error.
         if (code !== 0 && this.tryResumeFallback()) return
@@ -956,6 +1105,19 @@ class CodexSession implements BotSession {
     }
   }
 
+  /**
+   * Stop the turn in flight. Codex has no interrupt channel — one `exec`
+   * process is one turn — so stopping is the established tree kill; the
+   * exit handler recognizes the stop and finalizes the turn (notice +
+   * turn_end) instead of reporting the kill as a failure.
+   */
+  stop(): void {
+    if (this.disposed || !this.running) return
+    this.stopped = true
+    this.clearTimer()
+    this.killTree(this.running)
+  }
+
   dispose(): void {
     this.disposed = true
     this.clearTimer()
@@ -964,12 +1126,48 @@ class CodexSession implements BotSession {
   }
 }
 
+/**
+ * Per-bot turn bookkeeping for the send queue: whether a turn is in
+ * flight, the messages waiting behind it (FIFO), whether a stop left
+ * the queue held, and whether the turn in flight was stopped (its
+ * journaled reply is marked as such).
+ */
+interface BotRunState {
+  bot: BotDefinition
+  busy: boolean
+  queue: string[]
+  holdQueue: boolean
+  stopRequested: boolean
+}
+
 export class SessionManager {
   private sessions = new Map<string, BotSession>()
   /** Assistant text accumulated per bot during the turn in flight. */
   private turnText = new Map<string, string>()
+  private runStates = new Map<string, BotRunState>()
 
   constructor(private listener: Listener) {}
+
+  private stateFor(bot: BotDefinition): BotRunState {
+    let state = this.runStates.get(bot.name)
+    if (!state) {
+      state = { bot, busy: false, queue: [], holdQueue: false, stopRequested: false }
+      this.runStates.set(bot.name, state)
+    } else {
+      state.bot = bot
+    }
+    return state
+  }
+
+  private emitQueue(botName: string): void {
+    const state = this.runStates.get(botName)
+    if (!state) return
+    this.listener(botName, {
+      type: 'queue',
+      items: [...state.queue],
+      held: state.holdQueue
+    })
+  }
 
   /**
    * Mirror a session event into the bot's conversation journal. User
@@ -986,6 +1184,11 @@ export class SessionManager {
         appendJournal(bot.name, {
           role: 'assistant',
           text,
+          // A turn the owner stopped keeps its partial reply, marked as
+          // stopped. The flag is set when the stop is requested and
+          // cleared when the turn's end is observed (see send's emit
+          // wrapper), so only the stopped turn's text can be marked.
+          ...(this.runStates.get(bot.name)?.stopRequested ? { stopped: true } : {}),
           at: new Date().toISOString()
         })
       }
@@ -1033,19 +1236,106 @@ export class SessionManager {
     }
   }
 
+  /**
+   * Send a message to a bot. When a turn is already running, the message
+   * queues behind it (FIFO) and is dispatched when the turn ends — it is
+   * journaled and shown only at dispatch, so the record reflects what
+   * the agent actually saw, in order. A queue left held by a stop is
+   * released by sending again: the new message joins the back of the
+   * queue and everything flows in order.
+   */
   send(bot: BotDefinition, text: string): void {
-    appendJournal(bot.name, { role: 'user', text, at: new Date().toISOString() })
+    const state = this.stateFor(bot)
+    if (state.busy) {
+      state.queue.push(text)
+      this.emitQueue(bot.name)
+      return
+    }
+    if (state.queue.length > 0) {
+      state.queue.push(text)
+      state.holdQueue = false
+      this.emitQueue(bot.name)
+      this.dispatchNext(bot.name)
+      return
+    }
+    state.holdQueue = false
+    this.deliver(state, text)
+  }
+
+  private getSession(bot: BotDefinition): BotSession {
     let session = this.sessions.get(bot.name)
     if (!session) {
       const emit: Emit = (event) => {
         this.journalEvent(bot, event)
         this.listener(bot.name, event)
+        if (event.type === 'turn_end' || event.type === 'exit') {
+          const state = this.runStates.get(bot.name)
+          if (state) {
+            state.busy = false
+            state.stopRequested = false
+            this.dispatchNext(bot.name)
+          }
+        }
       }
       session =
         bot.agent === 'claude-code' ? new ClaudeSession(bot, emit) : new CodexSession(bot, emit)
       this.sessions.set(bot.name, session)
     }
-    session.send(text)
+    return session
+  }
+
+  /** Hand one message to the agent now: journal it, show it, send it. */
+  private deliver(state: BotRunState, text: string): void {
+    state.busy = true
+    appendJournal(state.bot.name, {
+      role: 'user',
+      text,
+      at: new Date().toISOString()
+    })
+    this.listener(state.bot.name, { type: 'user_message', text })
+    this.getSession(state.bot).send(text)
+  }
+
+  /** Dispatch the queue's front message when the bot is free to take it. */
+  private dispatchNext(botName: string): void {
+    const state = this.runStates.get(botName)
+    if (!state || state.busy || state.holdQueue) return
+    const next = state.queue.shift()
+    if (next === undefined) return
+    this.emitQueue(botName)
+    this.deliver(state, next)
+  }
+
+  /**
+   * Stop the bot's running turn. The queue is held first, so the turn's
+   * end does not dispatch the next message: what was queued stays queued
+   * (shown as held) until the owner releases it, removes items, or sends
+   * again. Stopping an idle bot is a no-op.
+   */
+  stop(bot: BotDefinition): void {
+    const state = this.runStates.get(bot.name)
+    if (!state || !state.busy) return
+    state.holdQueue = true
+    state.stopRequested = true
+    this.emitQueue(bot.name)
+    this.sessions.get(bot.name)?.stop?.()
+  }
+
+  /** Remove one queued message (by its index in the queue snapshot). */
+  removeQueued(bot: BotDefinition, index: number): void {
+    const state = this.runStates.get(bot.name)
+    if (!state || index < 0 || index >= state.queue.length) return
+    state.queue.splice(index, 1)
+    this.emitQueue(bot.name)
+  }
+
+  /** Release a queue held by a stop: queued messages flow again, in order. */
+  releaseQueue(bot: BotDefinition): void {
+    const state = this.runStates.get(bot.name)
+    if (!state) return
+    state.holdQueue = false
+    this.emitQueue(bot.name)
+    this.dispatchNext(bot.name)
   }
 
   /**
@@ -1066,6 +1356,12 @@ export class SessionManager {
   disposeBot(botName: string): void {
     const session = this.sessions.get(botName)
     this.turnText.delete(botName)
+    // The queue belongs to the session being dropped: queued messages
+    // must not leak into the session that replaces it (e.g. after an
+    // account switch respawns the agent with a new environment).
+    if (this.runStates.delete(botName)) {
+      this.listener(botName, { type: 'queue', items: [], held: false })
+    }
     if (!session) return
     session.dispose()
     this.sessions.delete(botName)
@@ -1075,5 +1371,6 @@ export class SessionManager {
     for (const session of this.sessions.values()) session.dispose()
     this.sessions.clear()
     this.turnText.clear()
+    this.runStates.clear()
   }
 }

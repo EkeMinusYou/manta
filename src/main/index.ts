@@ -126,6 +126,15 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:send', (_event, botName: string, text: string) => {
     sessions.send(findBot(botName), text)
   })
+  ipcMain.handle('session:stop', (_event, botName: string) => {
+    sessions.stop(findBot(botName))
+  })
+  ipcMain.handle('session:removeQueued', (_event, botName: string, index: number) => {
+    sessions.removeQueued(findBot(botName), index)
+  })
+  ipcMain.handle('session:releaseQueue', (_event, botName: string) => {
+    sessions.releaseQueue(findBot(botName))
+  })
   ipcMain.handle(
     'session:approval',
     (_event, botName: string, requestId: string, decision: ApprovalDecision) => {

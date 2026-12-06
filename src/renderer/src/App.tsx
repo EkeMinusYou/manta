@@ -199,6 +199,10 @@ export default function App(): React.JSX.Element {
   const [accountError, setAccountError] = useState<string | null>(null)
   const [messages, setMessages] = useState<Record<string, ChatItem[]>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
+  /** Send-queue snapshots from the main process, per bot. */
+  const [queues, setQueues] = useState<Record<string, { items: string[]; held: boolean }>>(
+    {}
+  )
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
@@ -258,7 +262,25 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
-      if (event.type === 'text') {
+      if (event.type === 'user_message') {
+        // A message was dispatched to the agent (at once, or from the
+        // queue): draw its bubble now, with the assistant placeholder the
+        // streaming text fills in — the chat shows what the agent saw.
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [
+            ...(prev[botName] ?? []),
+            { kind: 'message', role: 'user', text: event.text },
+            { kind: 'message', role: 'assistant', text: '' }
+          ]
+        }))
+        setBusy((prev) => ({ ...prev, [botName]: true }))
+      } else if (event.type === 'queue') {
+        setQueues((prev) => ({
+          ...prev,
+          [botName]: { items: event.items, held: event.held }
+        }))
+      } else if (event.type === 'text') {
         setMessages((prev) => {
           const list = [...(prev[botName] ?? [])]
           const last = list[list.length - 1]
@@ -414,6 +436,9 @@ export default function App(): React.JSX.Element {
     : null
   const currentLogin = currentTarget ? (loginRuns[loginKeyOf(currentTarget)] ?? null) : null
   const currentApprovals = current ? (approvals[current.name] ?? []) : []
+  const currentQueue = current
+    ? (queues[current.name] ?? { items: [], held: false })
+    : { items: [], held: false }
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
 
   useEffect(() => {
@@ -573,19 +598,13 @@ export default function App(): React.JSX.Element {
   }
 
   const handleSend = async (): Promise<void> => {
-    if (!current || !draft.trim() || currentBusy) return
+    if (!current || !draft.trim()) return
     const botName = current.name
     const text = draft
     setDraft('')
-    setMessages((prev) => ({
-      ...prev,
-      [botName]: [
-        ...(prev[botName] ?? []),
-        { kind: 'message', role: 'user', text },
-        { kind: 'message', role: 'assistant', text: '' }
-      ]
-    }))
-    setBusy((prev) => ({ ...prev, [botName]: true }))
+    // No optimistic bubble: the main process answers with a user_message
+    // event when the message is actually dispatched, or a queue event
+    // when it waits behind the running turn.
     try {
       await window.manta.sendMessage(botName, text)
     } catch (err) {
@@ -596,8 +615,22 @@ export default function App(): React.JSX.Element {
           err instanceof Error ? err.message : String(err)
         )
       }))
-      setBusy((prev) => ({ ...prev, [botName]: false }))
     }
+  }
+
+  const handleStop = async (): Promise<void> => {
+    if (!current) return
+    await window.manta.stopTurn(current.name)
+  }
+
+  const handleRemoveQueued = async (index: number): Promise<void> => {
+    if (!current) return
+    await window.manta.removeQueued(current.name, index)
+  }
+
+  const handleReleaseQueue = async (): Promise<void> => {
+    if (!current) return
+    await window.manta.releaseQueue(current.name)
   }
 
   const toggleTool = (botName: string, id: string): void => {
@@ -887,6 +920,33 @@ export default function App(): React.JSX.Element {
                 onDismiss={dismissLogin}
               />
             )}
+            {currentQueue.items.length > 0 && (
+              <div className="queued-bar">
+                {currentQueue.items.map((text, index) => (
+                  <div key={index} className="queued-row">
+                    <span className="queued-label">
+                      {currentQueue.held ? '保留中' : '送信待ち'}
+                    </span>
+                    <span className="queued-text">{text}</span>
+                    <button
+                      className="queued-remove"
+                      title="キューから取り除く"
+                      onClick={() => void handleRemoveQueued(index)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+                {currentQueue.held && (
+                  <button
+                    className="header-button queued-release"
+                    onClick={() => void handleReleaseQueue()}
+                  >
+                    キューを送信
+                  </button>
+                )}
+              </div>
+            )}
             <div className="composer">
               <textarea
                 value={draft}
@@ -897,10 +957,19 @@ export default function App(): React.JSX.Element {
                     void handleSend()
                   }
                 }}
-                placeholder={currentBusy ? 'Working…' : `Message ${current.name}`}
+                placeholder={
+                  currentBusy
+                    ? '応答中… 送信するとキューに入ります'
+                    : `Message ${current.name}`
+                }
                 rows={2}
               />
-              <button onClick={() => void handleSend()} disabled={!draft.trim() || currentBusy}>
+              {currentBusy && (
+                <button className="stop-button" onClick={() => void handleStop()}>
+                  Stop
+                </button>
+              )}
+              <button onClick={() => void handleSend()} disabled={!draft.trim()}>
                 Send
               </button>
             </div>

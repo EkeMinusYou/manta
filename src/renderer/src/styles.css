@@ -438,6 +438,60 @@ body {
   cursor: default;
 }
 
+.composer .stop-button {
+  border-color: rgba(221, 51, 51, 0.55);
+  color: #d33;
+}
+
+/* Messages waiting behind the running turn (or held after a stop). */
+.queued-bar {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.queued-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.queued-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(64, 128, 255, 0.18);
+}
+
+.queued-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.queued-remove {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  opacity: 0.55;
+  padding: 2px 4px;
+}
+
+.queued-release {
+  align-self: flex-end;
+}
+
 .messages {
   flex: 1;
   overflow-y: auto;
