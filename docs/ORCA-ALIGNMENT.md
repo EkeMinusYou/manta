@@ -266,9 +266,12 @@ Settle those before rebuilding.
    overwrite them; the scheduled-thread snapshot is a closure local
    and stays unadjusted (part of the recorded per-turn-snapshot
    adaptation). Driver-stage3ui 37/37 covers the round trips.
-   **Still open**: tidy-up (L) — Orca's nightly bot-driven rewrite
-   job has no home in Manta yet. An owner's direct edit between
-   turns still becomes the next turn's baseline.
+   **Tidy-up**: landed in batch J as a settings-bearing per-bot job
+   on the existing memory machinery (BENCHMARK §11) — the
+   deterministic pass only (merge repeats, archive >90-day dated
+   facts); Orca's agent-judgement parts (replaced-marking, filing
+   into topics) stay unported, recorded there. An owner's direct
+   edit between turns still becomes the next turn's baseline.
    Adaptations recorded in BENCHMARK: per-turn snapshot instead of
    Orca's persistent cross-turn record, and no secret-redaction of
    history rows (no redactor in Manta; the history never leaves the
@@ -471,8 +474,11 @@ largest open item, and it is the owner's smoke path, not code:
   and the batch E notification click-through + dock badge on the
   real Mac (notifications are opt-in per bot; the badge is the
   always-on signal).
-- **MEMORY tidy-up (L)** — Orca's nightly bot-driven rewrite job has
-  no home in Manta yet (no scheduler-of-bots surface for it).
+- ~~**MEMORY tidy-up (L)** — Orca's nightly bot-driven rewrite job has
+  no home in Manta yet (no scheduler-of-bots surface for it).~~
+  Landed in batch J (BENCHMARK §11): per-bot setting on the record,
+  the deterministic pass on bot-memory.ts's machinery, driven by the
+  scheduler's tick; agent-judgement parts stay unported (recorded).
 - **App.tsx split (L)** — the renderer is still one file; Orca's
   seams are known but the split is a dedicated refactor.
 - **SOUL viewer** — settings show MEMORY facts/history but not a

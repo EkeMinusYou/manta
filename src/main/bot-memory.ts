@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir, mantaHome, type BotDefinition } from './bots'
@@ -26,10 +26,11 @@ import { botDir, mantaHome, type BotDefinition } from './bots'
  *   MEMORY.md afresh at each session start, and this keeps the guard
  *   local to the turn that could have changed the file.
  * - Authors are `{ kind: 'chat', source }`, `{ kind: 'kept' }`,
- *   `{ kind: 'owner' }` (a Settings forget) and `{ kind: 'undo', of }`
- *   (a Settings undo of another row). Orca's bot/tidy-up authors
- *   still have no Manta surface: there is no memory CLI and no
- *   nightly tidy-up job. An owner edit made directly to the file
+ *   `{ kind: 'owner' }` (a Settings forget or edit) and
+ *   `{ kind: 'undo', of }` (a Settings undo of another row), plus
+ *   `{ kind: 'upkeep' }` (the nightly memory-upkeep pass, batch J —
+ *   see tidyBotMemory below and memory-upkeep.ts). There is still
+ *   no memory CLI. An owner edit made directly to the file
  *   between turns simply becomes the next turn's snapshot baseline;
  *   an owner change made through the Settings surface goes through
  *   forgetBotMemoryFact / undoBotMemoryHistoryRow below, is recorded,
@@ -71,6 +72,7 @@ export type BotMemoryAuthor =
   | { kind: 'kept' }
   | { kind: 'owner' }
   | { kind: 'undo'; of: string }
+  | { kind: 'upkeep' }
 
 export interface BotMemoryHistoryRow {
   id: string
@@ -301,6 +303,7 @@ function isHistoryRow(value: unknown): value is BotMemoryHistoryRow {
     (by['kind'] === 'chat' ||
       by['kind'] === 'kept' ||
       by['kind'] === 'owner' ||
+      by['kind'] === 'upkeep' ||
       (by['kind'] === 'undo' && typeof by['of'] === 'string'))
   return (
     typeof row['id'] === 'string' &&
@@ -325,8 +328,12 @@ export function listBotMemoryHistory(botId: string): BotMemoryHistoryRow[] {
   }
 }
 
-function appendBotMemoryHistory(botId: string, by: BotMemoryAuthor, change: BotMemoryChange): void {
-  if (change.added.length === 0 && change.removed.length === 0) return
+function appendBotMemoryHistory(
+  botId: string,
+  by: BotMemoryAuthor,
+  change: BotMemoryChange
+): BotMemoryHistoryRow | null {
+  if (change.added.length === 0 && change.removed.length === 0) return null
   const now = Date.now()
   const row: BotMemoryHistoryRow = {
     id: randomUUID(),
@@ -340,6 +347,7 @@ function appendBotMemoryHistory(botId: string, by: BotMemoryAuthor, change: BotM
     .slice(0, BOT_MEMORY_HISTORY_MAX_ROWS)
   mkdirSync(botMemoryHistoryDir(), { recursive: true })
   writeJsonFileAtomic(botMemoryHistoryPath(botId), rows)
+  return row
 }
 
 /** Forget a deleted bot's out-of-home memory history (Orca's `removed`). */
@@ -481,6 +489,173 @@ export function forgetBotMemoryFact(
   if (made === null || (made.added.length === 0 && made.removed.length === 0)) return null
   appendBotMemoryHistory(bot.id, { kind: 'owner' }, made)
   return made
+}
+
+/**
+ * The owner's inline edit of one fact (Orca's `reword`, G12): the
+ * fact is named by its words, as Orca names it — the bot may have
+ * moved lines while the owner typed. The replacement keeps the
+ * line's bullet, date and provenance suffix; only the words change.
+ * A fact that is no longer there is saved as a new fact at the top
+ * of the list, as Orca's editor does. The movement is recorded as
+ * an owner change, and the caller feeds it to
+ * SessionManager.noteOwnerMemoryChange like a forget. Returns the
+ * change that landed, or null for an empty draft / a missing file /
+ * a file that kept changing.
+ */
+export function editBotMemoryFact(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  fact: { text: string },
+  newText: string
+): BotMemoryChange | null {
+  const words = oneLine(defusedSeparators(newText))
+  if (!words) return null
+  const key = factKey(fact.text)
+  const made = mutateBotMemory(bot.name, (current) => {
+    const { lines, eol } = splitLines(current)
+    const facts = lineFacts(lines)
+    const at = facts.findIndex((parts) => parts !== null && factKey(parts.text) === key)
+    if (at >= 0) {
+      const parts = facts[at]!
+      lines[at] = factLine(parts.prefix, parts.date, words, parts.source)
+      return lines.join(eol)
+    }
+    // Gone meanwhile: the edit lands as a new fact at the top of
+    // the list (after the title/intro lines), newest first.
+    const firstFact = facts.findIndex((parts) => parts !== null)
+    const line = factLine('- ', null, words)
+    if (firstFact >= 0) lines.splice(firstFact, 0, line)
+    else lines.push(line)
+    return lines.join(eol)
+  })
+  if (made === null || (made.added.length === 0 && made.removed.length === 0)) return null
+  appendBotMemoryHistory(bot.id, { kind: 'owner' }, made)
+  return made
+}
+
+/** One topic file in a bot's memory/ folder, as the surfaces list it. */
+export interface BotMemoryTopicView {
+  /** The topic's name (the file name without `.md`). */
+  name: string
+  /** How many fact lines the topic file holds. */
+  facts: number
+}
+
+/**
+ * A bot's memory topic files (Orca's BotMemoryTopicFiles): the
+ * `.md` files under memory/, facts counted with the same line
+ * model, the archive listed apart — it is the upkeep's filing
+ * cabinet, not a topic.
+ */
+export function listBotMemoryTopics(botName: string): {
+  topics: BotMemoryTopicView[]
+  archive: boolean
+} {
+  const dir = join(botDir(botName), 'memory')
+  if (!existsSync(dir)) return { topics: [], archive: false }
+  let names: string[]
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith('.md'))
+  } catch {
+    return { topics: [], archive: false }
+  }
+  const topics: BotMemoryTopicView[] = []
+  let archive = false
+  for (const name of names.sort()) {
+    if (name === BOT_MEMORY_ARCHIVE_FILE) {
+      archive = true
+      continue
+    }
+    let facts = 0
+    try {
+      const { lines } = splitLines(readFileSync(join(dir, name), 'utf8'))
+      facts = lineFacts(lines).filter((parts) => parts !== null).length
+    } catch {
+      facts = 0
+    }
+    topics.push({ name: name.slice(0, -'.md'.length), facts })
+  }
+  return { topics, archive }
+}
+
+/** Orca's archive topic file (shared/bots/bot-memory-archive.ts). */
+export const BOT_MEMORY_ARCHIVE_FILE = 'archive.md'
+
+/** Facts dated this many days ago or older are upkeep's archive candidates. */
+const UPKEEP_ARCHIVE_AFTER_DAYS = 90
+
+export interface BotMemoryTidyResult {
+  /** The MEMORY.md change that landed (the upkeep's one history row covers it). */
+  change: BotMemoryChange
+  /** The history row recording the run, for the review surface's Undo. */
+  rowId: string | null
+  /** Repeat facts merged into their first (newest) occurrence. */
+  merged: number
+  /** Dated facts moved to memory/archive.md. */
+  moved: BotMemoryLine[]
+}
+
+/**
+ * One memory-upkeep pass over MEMORY.md (S3; Orca's tidy-up,
+ * reduced to the deterministic part of its brief — see
+ * memory-upkeep.ts for the recorded scope): merge repeat facts
+ * into their first occurrence, and move facts dated older than
+ * UPKEEP_ARCHIVE_AFTER_DAYS to memory/archive.md. The whole pass
+ * is ONE history row (author `upkeep`), so the review surface's
+ * Undo reverts the MEMORY.md side of it through the ordinary undo
+ * machinery; the archive keeps its copies either way (Orca's undo
+ * restores MEMORY.md from its row the same way). Returns null when
+ * the file is missing, kept changing, or there was nothing to do.
+ */
+export function tidyBotMemory(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  now: Date
+): BotMemoryTidyResult | null {
+  const cutoff = new Date(now)
+  cutoff.setDate(cutoff.getDate() - UPKEEP_ARCHIVE_AFTER_DAYS)
+  const cutoffDay = cutoff.toISOString().slice(0, 10)
+  let merged = 0
+  const moved: BotMemoryLine[] = []
+  const made = mutateBotMemory(bot.name, (current) => {
+    const { lines, eol } = splitLines(current)
+    const facts = lineFacts(lines)
+    const seen = new Set<string>()
+    const drop = new Set<number>()
+    let previous: string | null = null
+    facts.forEach((parts, index) => {
+      const raw = lines[index] ?? ''
+      if (parts) {
+        const key = factKey(parts.text)
+        if (seen.has(key)) {
+          drop.add(index)
+          merged += 1
+        } else if (parts.date !== null && parts.date < cutoffDay) {
+          drop.add(index)
+          moved.push({ line: raw, after: previous })
+        } else {
+          seen.add(key)
+        }
+      }
+      if (raw.trim() !== '') previous = raw
+    })
+    if (drop.size === 0) return current
+    return lines.filter((_raw, index) => !drop.has(index)).join(eol)
+  })
+  if (made === null || (made.added.length === 0 && made.removed.length === 0)) return null
+  if (moved.length > 0) {
+    try {
+      const dir = join(botDir(bot.name), 'memory')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, BOT_MEMORY_ARCHIVE_FILE)
+      const existing = existsSync(path) ? readFileSync(path, 'utf8') : '# Archive\n'
+      const addition = moved.map(({ line }) => line).join('\n')
+      writeFileSync(path, `${existing.replace(/\s*$/, '')}\n${addition}\n`)
+    } catch (error) {
+      console.warn(`[bots] memory upkeep archive write failed for ${bot.name}`, error)
+    }
+  }
+  const row = appendBotMemoryHistory(bot.id, { kind: 'upkeep' }, made)
+  return { change: made, rowId: row?.id ?? null, merged, moved }
 }
 
 /** A history row as the Settings surface shows it: the row, plus whether an Undo already settled it. */

@@ -11,6 +11,7 @@
 export type {
   AccountIdentity,
   AccountSummary,
+  AccountUsage,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
@@ -28,6 +29,7 @@ export type {
   BotMemoryHistoryView,
   BotMemoryLine,
   BotMemorySurface,
+  BotMemoryTopicView,
   BotNotifications,
   BotSummary,
   ChatAppearance,
@@ -44,6 +46,7 @@ export type {
   LoginEventPayload,
   LoginStatus,
   LoginTarget,
+  MemoryUpkeepView,
   ModelOption,
   PermissionChoice,
   PermissionMode,

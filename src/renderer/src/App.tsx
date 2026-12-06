@@ -72,6 +72,8 @@ import {
 } from '@renderer/components/ui/context-menu'
 import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
 import { Button } from '@renderer/components/ui/button'
+import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
+import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
   DropdownMenu,
@@ -106,6 +108,7 @@ import {
 import { cn } from '@renderer/lib/class-names'
 import type {
   AccountSummary,
+  AccountUsage,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
@@ -127,6 +130,7 @@ import type {
   FailureInfo,
   JournalMessage,
   LoginTarget,
+  MemoryUpkeepView,
   PermissionChoice,
   PermissionMode,
   PermissionRule,
@@ -135,6 +139,7 @@ import type {
   QuestionPrompt,
   QueuedItemView,
   ScheduleInput,
+  SchedulePrecheckResult,
   ScheduleRunRecord,
   ScheduleSummary,
   ScheduleTrigger,
@@ -143,6 +148,42 @@ import type {
   WorkerPlacement,
   WorkerPrompt
 } from './types'
+
+/**
+ * A bot template the creation dialog can seed from (G14). Orca's
+ * catalog (src/shared/bots/bot-template-catalog/) holds 49 templates
+ * in five files; all but one declare connectors (GitHub, Linear,
+ * Slack, Google) that Manta has no equivalent for by the
+ * no-connector invariant, so only the connector-free one ships:
+ * `unreviewed-work` (coding.ts), its schedule and mascot included.
+ * Its prompt's "workspaces" wording is adapted to Manta's worker
+ * dispatches/worktrees — the smallest change that keeps it true.
+ */
+interface BotTemplateSeed {
+  id: string
+  name: string
+  line: string
+  purpose: string
+  mascot: string
+  schedule: { name: string; expression: string; prompt: string }
+}
+
+const BOT_TEMPLATES: BotTemplateSeed[] = [
+  {
+    id: 'unreviewed-work',
+    name: 'Unreviewed agent work',
+    line: 'A daily list of finished agent work nobody has looked at yet.',
+    purpose:
+      'Lists worker dispatches whose agent finished with changes you haven’t reviewed yet. Manta already tells you when an agent is waiting on you; this covers what’s done.',
+    mascot: 'mascot:K2',
+    schedule: {
+      name: '平日9時の未レビュー一覧',
+      expression: '0 9 * * 1-5',
+      prompt:
+        'List my owner’s worker dispatches and worktrees whose agent finished with changes that have no review yet, with the size of each diff and when it finished. Use `./manta worker list` to see the dispatches. Judge plain-folder work by activity only.'
+    }
+  }
+]
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
 type ChatItem =
@@ -847,10 +888,28 @@ function QuestionPanel(props: {
     submit()
   }
 
+  // Digit keys pick the numbered options (Orca's
+  // use-native-chat-question-keys; the badges already show the
+  // numbers). Never while typing — the free-text field keeps its
+  // digits, and an IME composition is left alone.
+  const onPanelKeyDown = (e: React.KeyboardEvent): void => {
+    if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.nativeEvent.isComposing) return
+    if (isEditableTarget(e.target)) return
+    if (!/^[1-9]$/.test(e.key)) return
+    const option = question.options[Number(e.key) - 1]
+    if (!option) return
+    e.preventDefault()
+    toggle(option.label)
+  }
+
   if (!question) return <></>
 
   return (
-    <div className="question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm">
+    <div
+      className="question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm"
+      onKeyDown={onPanelKeyDown}
+    >
       <div className="flex min-h-9 items-start gap-1.5 bg-primary/9 py-2 pr-1.5 pl-3.5">
         <MessageCircleQuestionMark className="mt-0.75 size-3.5 shrink-0 text-primary" />
         <div className="min-w-0 flex-1">
@@ -954,6 +1013,174 @@ function QuestionPanel(props: {
           {isLast ? '確認' : '次へ'}
         </Button>
       </div>
+    </div>
+  )
+}
+
+/**
+ * The schedule definition form, shared by the settings add block
+ * and the edit dialog (G13): the same fields in both places, so an
+ * edit is the add form prefilled — including the automation's own
+ * model and extra agent args (S5).
+ */
+function ScheduleFormFields(props: {
+  name: string
+  prompt: string
+  kind: ScheduleTrigger['kind']
+  interval: string
+  time: string
+  day: string
+  onceAt: string
+  expression: string
+  timezone: string
+  model: string
+  extraArgs: string
+  modelOptions: { value: string; label: string }[]
+  precheck: SchedulePrecheckResult | null
+  onName: (value: string) => void
+  onPrompt: (value: string) => void
+  onKind: (value: ScheduleTrigger['kind']) => void
+  onInterval: (value: string) => void
+  onTime: (value: string) => void
+  onDay: (value: string) => void
+  onOnceAt: (value: string) => void
+  onExpression: (value: string) => void
+  onTimezone: (value: string) => void
+  onModel: (value: string) => void
+  onExtraArgs: (value: string) => void
+  onPrecheck: () => void
+  onSubmit: () => void
+  submitLabel: string
+}): React.JSX.Element {
+  const zoned =
+    props.kind === 'daily' ||
+    props.kind === 'weekdays' ||
+    props.kind === 'weekly' ||
+    props.kind === 'custom'
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          className="min-w-32 flex-1"
+          value={props.name}
+          onChange={(e) => props.onName(e.target.value)}
+          placeholder="schedule-name"
+        />
+        <FormSelect
+          value={props.kind}
+          onValueChange={(value) => props.onKind(value as ScheduleTrigger['kind'])}
+          options={[
+            { value: 'interval', label: '間隔' },
+            { value: 'daily', label: '毎日' },
+            { value: 'weekdays', label: '平日' },
+            { value: 'weekly', label: '毎週' },
+            { value: 'once', label: '一回限り' },
+            { value: 'custom', label: '式' }
+          ]}
+        />
+        {props.kind === 'interval' && (
+          <>
+            <Input
+              className="w-20"
+              value={props.interval}
+              onChange={(e) => props.onInterval(e.target.value)}
+              placeholder="分"
+              inputMode="numeric"
+            />
+            <span className="text-[13px] text-foreground">分ごと</span>
+          </>
+        )}
+        {(props.kind === 'daily' || props.kind === 'weekdays' || props.kind === 'weekly') && (
+          <Input
+            className="w-28"
+            type="time"
+            value={props.time}
+            onChange={(e) => props.onTime(e.target.value)}
+          />
+        )}
+        {props.kind === 'custom' && (
+          <Input
+            className="w-64"
+            value={props.expression}
+            onChange={(e) => props.onExpression(e.target.value)}
+            placeholder="30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30"
+          />
+        )}
+        {zoned && (
+          <Input
+            className="w-40"
+            value={props.timezone}
+            onChange={(e) => props.onTimezone(e.target.value)}
+            placeholder="Asia/Tokyo（任意）"
+          />
+        )}
+        {props.kind === 'weekly' && (
+          <FormSelect
+            value={props.day}
+            onValueChange={props.onDay}
+            options={WEEKDAY_LABELS.map((label, day) => ({
+              value: String(day),
+              label: `${label}曜`
+            }))}
+          />
+        )}
+        {props.kind === 'once' && (
+          <Input
+            className="w-52"
+            type="datetime-local"
+            value={props.onceAt}
+            onChange={(e) => props.onOnceAt(e.target.value)}
+          />
+        )}
+      </div>
+      <div className="flex items-center gap-2">
+        <Input
+          className="flex-1"
+          value={props.prompt}
+          onChange={(e) => props.onPrompt(e.target.value)}
+          placeholder="実行するプロンプト"
+        />
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          onClick={props.onPrecheck}
+          disabled={!props.name.trim() || !props.prompt.trim()}
+        >
+          検証
+        </Button>
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={props.onSubmit}
+          disabled={!props.name.trim() || !props.prompt.trim()}
+        >
+          {props.submitLabel}
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <FormSelect
+          size="sm"
+          value={props.model}
+          onValueChange={props.onModel}
+          options={props.modelOptions}
+          title="このスケジュールの実行に使うモデル"
+        />
+        <Input
+          className="min-w-48 flex-1"
+          value={props.extraArgs}
+          onChange={(e) => props.onExtraArgs(e.target.value)}
+          placeholder="追加のエージェント引数（任意）例：--effort high"
+          aria-label="追加のエージェント引数"
+        />
+      </div>
+      {props.precheck && (
+        <div className="text-[13px] text-muted-foreground">
+          {props.precheck.ok
+            ? `検証 OK：次回は ${props.precheck.nextRunAt ? formatDateTime(props.precheck.nextRunAt) : '（なし）'}`
+            : `検証エラー：${props.precheck.error}`}
+        </div>
+      )}
     </div>
   )
 }
@@ -2491,6 +2718,7 @@ function BotPanel(props: {
   onItemsSurface: (botName: string, surface: BotItemsSurface) => void
   memory: BotMemorySurface | undefined
   onMemoryForget: (fact: BotMemoryFactView) => void
+  onMemoryEdit: (fact: BotMemoryFactView, newText: string) => void
   onMemoryUndo: (rowId: string) => void
   onOpenSettings: () => void
   onTogglePaused: () => void
@@ -2668,36 +2896,11 @@ function BotPanel(props: {
         {props.tab === 'memory' && (
           <>
             <PanelSection title="記憶" summary={props.memory?.facts.length}>
-              {(props.memory?.facts ?? []).map((fact) => (
-                <div
-                  key={fact.line}
-                  className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[13px] leading-5 text-foreground">
-                      {fact.text}
-                    </span>
-                    <span className="block truncate text-xs leading-4 text-muted-foreground">
-                      {[fact.date, fact.source ? `from: ${fact.source}` : null]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                  </span>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="shrink-0 text-muted-foreground"
-                    onClick={() => props.onMemoryForget(fact)}
-                  >
-                    忘れる
-                  </Button>
-                </div>
-              ))}
-              {(props.memory?.facts ?? []).length === 0 && (
-                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-                  まだありません。会話の中で Bot が覚えた事実がここに並びます
-                </div>
-              )}
+              <MemoryFactsList
+                surface={props.memory}
+                onForget={props.onMemoryForget}
+                onEdit={props.onMemoryEdit}
+              />
             </PanelSection>
             <PanelSection title="記憶の履歴" summary={props.memory?.history.length}>
               {(props.memory?.history ?? []).map((row) => {
@@ -2841,6 +3044,8 @@ function memoryAuthorLabel(by: BotMemoryHistoryView['by']): string {
       return '保持（消えた事実の復元）'
     case 'owner':
       return 'オーナー（設定から）'
+    case 'upkeep':
+      return '記憶の整理（自動）'
     case 'undo':
       return '元に戻す'
   }
@@ -2849,6 +3054,155 @@ function memoryAuthorLabel(by: BotMemoryHistoryView['by']): string {
 /** A recorded memory line without its bullet, for row labels. */
 function memoryLineText(line: string): string {
   return line.replace(/^\s*[-*]\s+/, '')
+}
+
+/**
+ * The facts list both memory surfaces share (G12; Orca's
+ * BotMemoryList): a search filter over the facts, an inline editor
+ * per fact (the words are the identity — saving goes through the
+ * same guard/history machinery as 忘れる）, and the topic files
+ * listed under the facts (the archive apart, as Orca lists it).
+ */
+function MemoryFactsList(props: {
+  surface: BotMemorySurface | undefined
+  onForget: (fact: BotMemoryFactView) => void
+  onEdit: (fact: BotMemoryFactView, newText: string) => void
+}): React.JSX.Element {
+  const [query, setQuery] = useState('')
+  const [editingLine, setEditingLine] = useState<number | null>(null)
+  const [draft, setDraft] = useState('')
+  const facts = props.surface?.facts ?? []
+  const needle = query.trim().toLowerCase()
+  const shown = needle
+    ? facts.filter((fact) => fact.text.toLowerCase().includes(needle))
+    : facts
+  const topics = props.surface?.topics ?? []
+  return (
+    <div className="flex min-w-0 flex-col">
+      {facts.length > 3 && (
+        <div className="px-2 pt-1 pb-1.5">
+          <Input
+            className="h-7 text-[13px]"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="記憶を検索"
+            aria-label="記憶を検索"
+          />
+        </div>
+      )}
+      {shown.map((fact) => (
+        <div
+          key={fact.line}
+          className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+        >
+          {editingLine === fact.line ? (
+            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              <Input
+                autoFocus
+                className="h-7 min-w-0 flex-1 text-[13px]"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    if (draft.trim()) {
+                      props.onEdit(fact, draft)
+                      setEditingLine(null)
+                    }
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setEditingLine(null)
+                  }
+                }}
+                aria-label="事実を編集"
+              />
+              <Button
+                size="xs"
+                onClick={() => {
+                  if (draft.trim()) {
+                    props.onEdit(fact, draft)
+                    setEditingLine(null)
+                  }
+                }}
+              >
+                保存
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setEditingLine(null)}>
+                キャンセル
+              </Button>
+            </span>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] leading-5 text-foreground">
+                  {fact.text}
+                </span>
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {[fact.date, fact.source ? `from: ${fact.source}` : null]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="shrink-0 text-muted-foreground"
+                onClick={() => {
+                  setDraft(fact.text)
+                  setEditingLine(fact.line)
+                }}
+              >
+                編集
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="shrink-0 text-muted-foreground"
+                onClick={() => props.onForget(fact)}
+              >
+                忘れる
+              </Button>
+            </>
+          )}
+        </div>
+      ))}
+      {facts.length === 0 && (
+        <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+          まだありません。会話の中で Bot が覚えた事実がここに並びます
+        </div>
+      )}
+      {facts.length > 0 && shown.length === 0 && (
+        <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+          「{query}」に一致する事実はありません
+        </div>
+      )}
+      {(topics.length > 0 || props.surface?.archive) && (
+        <div className="px-2 pt-2">
+          <div className="pb-1 text-xs font-medium text-muted-foreground">トピック</div>
+          {topics.map((topic) => (
+            <div
+              key={topic.name}
+              className="flex min-w-0 items-baseline gap-2 py-0.5 text-[13px] leading-5"
+            >
+              <span className="min-w-0 flex-1 truncate text-foreground">
+                {topic.name}.md
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {topic.facts} 件
+              </span>
+            </div>
+          ))}
+          {props.surface?.archive && (
+            <div className="flex min-w-0 items-baseline gap-2 py-0.5 text-[13px] leading-5">
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                archive.md（整理で退避した事実）
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 /**
@@ -2975,6 +3329,150 @@ function SettingsRow(props: {
  * referenced by bots — so the card's states are signed-in and
  * needs-sign-in only (map adaptation A10).
  */
+/** The remaining time until an ISO instant, in the surface's words. */
+function usageCountdown(resetsAt: string | null, now: number): string | null {
+  if (!resetsAt) return null
+  const ms = Date.parse(resetsAt) - now
+  if (!Number.isFinite(ms)) return null
+  if (ms <= 0) return 'リセット時刻を過ぎています'
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 60) return `あと ${Math.max(1, minutes)} 分`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `あと ${hours} 時間 ${minutes % 60} 分`
+  const days = Math.floor(hours / 24)
+  return `あと ${days} 日 ${hours % 24} 時間`
+}
+
+/** A usage reading's worst window: the highest known percentage. */
+function usageWorstPercent(usage: AccountUsage): number | null {
+  let worst: number | null = null
+  for (const window of usage.windows) {
+    if (window.usedPercent !== null) {
+      worst = worst === null ? window.usedPercent : Math.max(worst, window.usedPercent)
+    }
+    if (window.status === 'rejected') worst = 100
+  }
+  return worst
+}
+
+/**
+ * One account's proactive usage (D6; Orca's usage-tracking shape):
+ * each plan window with its used percentage and reset countdown, an
+ * amber warning from 80%, and the provider's own status where it
+ * reports one. `compact` renders the header chip's one line.
+ */
+function UsageBlock(props: {
+  provider: AgentKind
+  account: string
+  compact?: boolean
+}): React.JSX.Element | null {
+  const [usage, setUsage] = useState<AccountUsage | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    let live = true
+    window.manta
+      .getAccountUsage(props.provider, props.account)
+      .then((next) => {
+        if (live) setUsage(next)
+      })
+      .catch(() => {
+        if (live) setUsage(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [props.provider, props.account])
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  if (!usage) return null
+  if (props.compact) {
+    const worst = usageWorstPercent(usage)
+    if (worst === null) return null
+    const reset = usage.windows.find((window) => window.resetsAt)?.resetsAt ?? null
+    const countdown = usageCountdown(reset, now)
+    return (
+      <span className={worst >= 80 ? 'text-amber-600 dark:text-amber-400' : undefined}>
+        {`使用量 ${worst}%${countdown ? ` · ${countdown}でリセット` : ''}`}
+      </span>
+    )
+  }
+  return (
+    <div className="flex flex-col gap-1 pt-1">
+      {usage.source === 'unavailable' && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          このプロバイダーには使用量の読み取りがありません
+        </span>
+      )}
+      {usage.source === 'error' && (
+        <span className="text-2xs leading-4 text-destructive">
+          使用量を取得できませんでした{usage.error ? `：${usage.error}` : ''}
+        </span>
+      )}
+      {usage.source === 'session' && usage.windows.length === 0 && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          使用量はまだ取得できていません（会話すると更新されます）
+        </span>
+      )}
+      {usage.windows.map((window) => {
+        const warn =
+          (window.usedPercent !== null && window.usedPercent >= 80) ||
+          window.status === 'rejected'
+        const countdown = usageCountdown(window.resetsAt, now)
+        return (
+          <div key={window.label} className="flex items-center gap-2">
+            <span className="w-14 shrink-0 text-2xs leading-4 text-muted-foreground">
+              {window.label}
+            </span>
+            <span className="h-1.5 min-w-10 flex-1 overflow-hidden rounded-full bg-foreground/10">
+              <span
+                className={cn(
+                  'block h-full rounded-full',
+                  warn ? 'bg-amber-500' : 'bg-primary/60'
+                )}
+                style={{
+                  width: `${Math.min(100, Math.max(0, window.usedPercent ?? 0))}%`
+                }}
+              />
+            </span>
+            <span
+              className={cn(
+                'shrink-0 text-2xs leading-4',
+                warn ? 'font-medium text-amber-600 dark:text-amber-400' : 'text-muted-foreground'
+              )}
+            >
+              {window.status === 'rejected'
+                ? '上限に達しています'
+                : window.usedPercent !== null
+                  ? `${window.usedPercent}%`
+                  : (window.status ?? '')}
+              {countdown ? ` · ${countdown}` : ''}
+            </span>
+          </div>
+        )
+      })}
+      {usage.resetCredits !== null && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          リセットクレジット：{usage.resetCredits} 件
+        </span>
+      )}
+      <button
+        type="button"
+        className="self-start text-2xs leading-4 text-muted-foreground underline-offset-2 hover:underline"
+        onClick={() => {
+          window.manta
+            .getAccountUsage(props.provider, props.account, true)
+            .then(setUsage)
+            .catch(() => {})
+        }}
+      >
+        使用量を更新
+      </button>
+    </div>
+  )
+}
+
 function AccountCard(props: {
   account: AccountSummary
   loginActive: boolean
@@ -3008,6 +3506,9 @@ function AccountCard(props: {
               : 'ログイン済み'
             : '未ログイン — ログインすると Bot が使えるようになります'}
         </div>
+        {account.loginStatus.loggedIn && (
+          <UsageBlock provider={account.provider} account={account.name} />
+        )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
         <Button
@@ -3058,6 +3559,14 @@ export default function App(): React.JSX.Element {
   })
   const [permissionMode, setPermissionMode] = useState<PermissionChoice>('own')
   const [purpose, setPurpose] = useState('')
+  /** The creation dialog's model choice (G14); '' is the agent default. */
+  const [createModel, setCreateModel] = useState('')
+  const [createModelOptions, setCreateModelOptions] = useState<
+    { value: string; label: string }[]
+  >([])
+  /** The bot template picked in the creation dialog, if any (G14). */
+  const [appliedTemplate, setAppliedTemplate] = useState<BotTemplateSeed | null>(null)
+  const [templateDialogOpen, setTemplateDialogOpen] = useState(false)
   /** The top-level surface: the chat, or the settings shell (map §6). */
   const [view, setView] = useState<'chat' | 'settings'>('chat')
   /** The settings shell's page: 'accounts', 'about', or `bot:<name>`. */
@@ -3134,6 +3643,7 @@ export default function App(): React.JSX.Element {
   >({})
   /** The memory surface (facts + history) per bot, for the settings 記憶 groups. */
   const [memory, setMemory] = useState<Record<string, BotMemorySurface>>({})
+  const [upkeep, setUpkeep] = useState<Record<string, MemoryUpkeepView>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
   /** Bot item boards per bot, for the panel's アイテム tab. */
@@ -3165,6 +3675,9 @@ export default function App(): React.JSX.Element {
   const [schedOnceAt, setSchedOnceAt] = useState('')
   const [schedExpression, setSchedExpression] = useState('')
   const [schedTimezone, setSchedTimezone] = useState('')
+  const [schedModel, setSchedModel] = useState('')
+  const [schedExtraArgs, setSchedExtraArgs] = useState('')
+  const [schedEditingId, setSchedEditingId] = useState<string | null>(null)
   /** The schedule whose run history is expanded in settings, and its records. */
   const [schedHistoryFor, setSchedHistoryFor] = useState<string | null>(null)
   const [schedRuns, setSchedRuns] = useState<ScheduleRunRecord[]>([])
@@ -3337,6 +3850,12 @@ export default function App(): React.JSX.Element {
         setMemory((prev) => ({ ...prev, [bot.name]: surface }))
       } catch {
         // The groups are a convenience display; the record is in main.
+      }
+      try {
+        const view = await window.manta.getMemoryUpkeep(bot.name)
+        setUpkeep((prev) => ({ ...prev, [bot.name]: view }))
+      } catch {
+        // Same: the setting lives in main.
       }
     }
     // The bot's worker dispatch records, for the worker cards. Loaded
@@ -4045,6 +4564,13 @@ export default function App(): React.JSX.Element {
   const runningDispatches = currentDispatches.filter((entry) => entry.status === 'running')
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
+  const schedModelOptions = [
+    { value: '', label: 'Bot のモデル' },
+    ...(current ? (catalogs[current.name]?.models ?? []) : []).map((model) => ({
+      value: model.id,
+      label: model.label
+    }))
+  ]
   /** The dispatch form's effective choices (fall back to the first option). */
   const effectiveDispatchWorker =
     current && current.workers.some((worker) => worker.name === dispatchWorker)
@@ -4203,6 +4729,28 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  // The creation dialog's model catalog follows the picked agent.
+  useEffect(() => {
+    if (!showForm) return
+    let live = true
+    window.manta
+      .getModelCatalog(agent)
+      .then((models) => {
+        if (live) {
+          setCreateModelOptions([
+            { value: '', label: '既定のモデル' },
+            ...models.map((model) => ({ value: model.id, label: model.label }))
+          ])
+        }
+      })
+      .catch(() => {
+        if (live) setCreateModelOptions([{ value: '', label: '既定のモデル' }])
+      })
+    return () => {
+      live = false
+    }
+  }, [showForm, agent])
+
   const handleCreate = async (): Promise<void> => {
     setError(null)
     setImportError(null)
@@ -4223,6 +4771,7 @@ export default function App(): React.JSX.Element {
         name: name.trim(),
         agent,
         permissionMode,
+        ...(createModel ? { model: createModel } : {}),
         ...(createAccountName ? { account: createAccountName } : {}),
         ...(purpose.trim() ? { purpose: purpose.trim() } : {}),
         ...(newAvatar ? { avatar: newAvatar } : {}),
@@ -4243,8 +4792,28 @@ export default function App(): React.JSX.Element {
       } catch {
         // The dialog just starts on the built-in default next time.
       }
+      if (appliedTemplate && createMode === 'create') {
+        // The template's schedule lands as an ordinary automation
+        // on the new bot (its cron expression rides the custom
+        // trigger). A failure here leaves the bot created; the
+        // schedule can be added from settings.
+        try {
+          await window.manta.setSchedules(bot.name, [
+            {
+              name: appliedTemplate.schedule.name,
+              prompt: appliedTemplate.schedule.prompt,
+              trigger: { kind: 'custom', expression: appliedTemplate.schedule.expression },
+              enabled: true
+            }
+          ])
+        } catch {
+          // See above: creation itself already succeeded.
+        }
+      }
       setName('')
       setPurpose('')
+      setCreateModel('')
+      setAppliedTemplate(null)
       setNewAvatar(null)
       setSelectedImportKey(null)
       setCreateMode('create')
@@ -4812,6 +5381,51 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const handleSetUpkeep = async (patch: {
+    on?: boolean
+    every?: 'night' | 'week'
+  }): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const view = await window.manta.setMemoryUpkeep(botName, patch)
+      setUpkeep((prev) => ({ ...prev, [botName]: view }))
+    } catch {
+      // The group keeps showing the last known view; the record is unchanged.
+    }
+  }
+
+  const handleTidyNow = async (): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setSettingsError(null)
+    try {
+      const result = await window.manta.tidyMemoryNow(botName)
+      setUpkeep((prev) => ({ ...prev, [botName]: result.upkeep }))
+      setMemory((prev) => ({ ...prev, [botName]: result.memory }))
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const handleMemoryEdit = async (
+    fact: BotMemoryFactView,
+    newText: string
+  ): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const surface = await window.manta.editBotMemoryFact(
+        botName,
+        { text: fact.text },
+        newText
+      )
+      setMemory((prev) => ({ ...prev, [botName]: surface }))
+    } catch {
+      // The groups keep showing the last known surface; the record is unchanged.
+    }
+  }
+
   const handleAddProject = async (): Promise<void> => {
     if (!current || !projectPath.trim()) return
     setSettingsError(null)
@@ -4921,7 +5535,9 @@ export default function App(): React.JSX.Element {
     ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
     ...(schedule.missedRunGraceMinutes !== undefined
       ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
-      : {})
+      : {}),
+    ...(schedule.model !== undefined ? { model: schedule.model } : {}),
+    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
   })
 
   /** The schedule-add form's fields as a ScheduleInput (null: a local problem was reported). */
@@ -4963,7 +5579,73 @@ export default function App(): React.JSX.Element {
       prompt: schedPrompt,
       trigger,
       enabled: true,
-      ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {})
+      ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {}),
+      // The automation's own model and extra agent args (S5): an
+      // empty model field clears back to the bot's model, an empty
+      // args field clears the extra arguments.
+      model: schedModel || null,
+      extraArgs: schedExtraArgs.trim() || null
+    }
+  }
+
+  /** Reset the schedule form to its add-mode defaults. */
+  const resetScheduleForm = (): void => {
+    setSchedName('')
+    setSchedPrompt('')
+    setSchedOnceAt('')
+    setSchedExpression('')
+    setSchedTimezone('')
+    setSchedModel('')
+    setSchedExtraArgs('')
+    setSchedPrecheck(null)
+    setSchedEditingId(null)
+  }
+
+  /** Open the edit dialog for one schedule, the form prefilled from it (G13). */
+  const openScheduleEdit = (schedule: ScheduleSummary): void => {
+    setSettingsError(null)
+    setSchedPrecheck(null)
+    setSchedName(schedule.name)
+    setSchedPrompt(schedule.prompt)
+    setSchedTimezone(schedule.timezone ?? '')
+    setSchedModel(schedule.model ?? '')
+    setSchedExtraArgs(schedule.extraArgs ?? '')
+    const trigger = schedule.trigger
+    setSchedKind(trigger.kind)
+    if (trigger.kind === 'interval') setSchedInterval(String(trigger.everyMinutes))
+    if (trigger.kind === 'daily' || trigger.kind === 'weekdays') setSchedTime(trigger.time)
+    if (trigger.kind === 'weekly') {
+      setSchedTime(trigger.time)
+      setSchedDay(String(trigger.dayOfWeek))
+    }
+    if (trigger.kind === 'once') {
+      const at = new Date(trigger.at)
+      const pad = (value: number): string => String(value).padStart(2, '0')
+      setSchedOnceAt(
+        `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}`
+      )
+    }
+    if (trigger.kind === 'custom') setSchedExpression(trigger.expression)
+    setSchedEditingId(schedule.id)
+  }
+
+  /** Save the edit dialog: the schedule keeps its id, so its runtime state survives. */
+  const handleSaveScheduleEdit = async (): Promise<void> => {
+    if (!current || !schedEditingId || !schedName.trim() || !schedPrompt.trim()) return
+    setSettingsError(null)
+    const input = buildScheduleFormInput()
+    if (!input) return
+    try {
+      await saveSchedules(
+        currentSchedules.map((schedule) =>
+          schedule.id === schedEditingId
+            ? { ...input, id: schedule.id, enabled: schedule.enabled }
+            : scheduleToInput(schedule)
+        )
+      )
+      resetScheduleForm()
+    } catch (err) {
+      settingsFail(err)
     }
   }
 
@@ -4974,12 +5656,7 @@ export default function App(): React.JSX.Element {
     if (!input) return
     try {
       await saveSchedules([...currentSchedules.map(scheduleToInput), input])
-      setSchedName('')
-      setSchedPrompt('')
-      setSchedOnceAt('')
-      setSchedExpression('')
-      setSchedTimezone('')
-      setSchedPrecheck(null)
+      resetScheduleForm()
     } catch (err) {
       settingsFail(err)
     }
@@ -5655,6 +6332,7 @@ export default function App(): React.JSX.Element {
   }
 
   const currentMemory = current ? memory[current.name] : undefined
+  const currentUpkeep = current ? upkeep[current.name] : undefined
 
   const currentQuestion = currentQuestions[0] ?? null
 
@@ -6391,6 +7069,14 @@ export default function App(): React.JSX.Element {
                               size="xs"
                               variant="ghost"
                               className="text-muted-foreground"
+                              onClick={() => openScheduleEdit(schedule)}
+                            >
+                              編集
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
                               onClick={() => void handleRemoveSchedule(schedule.id)}
                             >
                               削除
@@ -6436,6 +7122,19 @@ export default function App(): React.JSX.Element {
                                         }
                                       >
                                         会話を見る
+                                      </Button>
+                                    )}
+                                    {run.status !== 'corrupt' && (
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        className="text-muted-foreground"
+                                        onClick={() =>
+                                          void handleRunScheduleNow(schedule.id)
+                                        }
+                                        title="この自動実行をもう一度、いま実行します"
+                                      >
+                                        再実行
                                       </Button>
                                     )}
                                   </div>
@@ -6578,6 +7277,22 @@ export default function App(): React.JSX.Element {
                             スケジュールを追加
                           </Button>
                         </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <FormSelect
+                            size="sm"
+                            value={schedModel}
+                            onValueChange={setSchedModel}
+                            options={schedModelOptions}
+                            title="このスケジュールの実行に使うモデル"
+                          />
+                          <Input
+                            className="min-w-48 flex-1"
+                            value={schedExtraArgs}
+                            onChange={(e) => setSchedExtraArgs(e.target.value)}
+                            placeholder="追加のエージェント引数（任意）例：--effort high"
+                            aria-label="追加のエージェント引数"
+                          />
+                        </div>
                         {schedPrecheck && (
                           <div className="text-[13px] text-muted-foreground">
                             {schedPrecheck.ok
@@ -6586,6 +7301,50 @@ export default function App(): React.JSX.Element {
                           </div>
                         )}
                       </div>
+                      <Dialog
+                        open={schedEditingId !== null}
+                        onOpenChange={(open) => {
+                          if (!open) resetScheduleForm()
+                        }}
+                      >
+                        <DialogContent className="max-w-xl">
+                          <DialogHeader>
+                            <DialogTitle>スケジュールを編集</DialogTitle>
+                            <DialogDescription>
+                              実行中の状態や履歴はそのままに、定義だけを書き換えます。
+                            </DialogDescription>
+                          </DialogHeader>
+                          <ScheduleFormFields
+                            name={schedName}
+                            prompt={schedPrompt}
+                            kind={schedKind}
+                            interval={schedInterval}
+                            time={schedTime}
+                            day={schedDay}
+                            onceAt={schedOnceAt}
+                            expression={schedExpression}
+                            timezone={schedTimezone}
+                            model={schedModel}
+                            extraArgs={schedExtraArgs}
+                            modelOptions={schedModelOptions}
+                            precheck={schedPrecheck}
+                            onName={setSchedName}
+                            onPrompt={setSchedPrompt}
+                            onKind={setSchedKind}
+                            onInterval={setSchedInterval}
+                            onTime={setSchedTime}
+                            onDay={setSchedDay}
+                            onOnceAt={setSchedOnceAt}
+                            onExpression={setSchedExpression}
+                            onTimezone={setSchedTimezone}
+                            onModel={setSchedModel}
+                            onExtraArgs={setSchedExtraArgs}
+                            onPrecheck={() => void handlePrecheckSchedule()}
+                            onSubmit={() => void handleSaveScheduleEdit()}
+                            submitLabel="保存"
+                          />
+                        </DialogContent>
+                      </Dialog>
                     </SettingsGroup>
                     <SettingsGroup
                       title="権限"
@@ -6721,36 +7480,13 @@ export default function App(): React.JSX.Element {
                     </SettingsGroup>
                     <SettingsGroup
                       title="記憶"
-                      description="MEMORY.md にある事実です。「忘れる」で取り除いた事実は、保持の仕組みでも戻りません（所有者の操作として履歴に残ります）。"
+                      description="MEMORY.md にある事実です。「忘れる」で取り除いた事実は、保持の仕組みでも戻りません（所有者の操作として履歴に残ります）。「編集」は事実の言葉を書き換えます（日付と出典はそのまま残ります）。"
                     >
-                      {(currentMemory?.facts ?? []).map((fact) => (
-                        <SettingsRow
-                          key={fact.line}
-                          label={fact.text}
-                          description={
-                            [fact.date, fact.source ? `from: ${fact.source}` : null]
-                              .filter(Boolean)
-                              .join(' · ') || undefined
-                          }
-                        >
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handleMemoryForget(fact)}
-                          >
-                            忘れる
-                          </Button>
-                        </SettingsRow>
-                      ))}
-                      {(currentMemory?.facts ?? []).length === 0 && (
-                        <SettingsRow
-                          label="事実"
-                          description="まだありません。会話の中で Bot が覚えた事実がここに並びます"
-                        >
-                          <span />
-                        </SettingsRow>
-                      )}
+                      <MemoryFactsList
+                        surface={currentMemory}
+                        onForget={(fact) => void handleMemoryForget(fact)}
+                        onEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
+                      />
                     </SettingsGroup>
                     <SettingsGroup
                       title="記憶の履歴"
@@ -6788,6 +7524,64 @@ export default function App(): React.JSX.Element {
                           <span />
                         </SettingsRow>
                       )}
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="記憶の整理"
+                      description="夜の間（3時以降）に MEMORY.md を自動で整理します。重複した事実をまとめ、90日より前の日付の事実を memory/archive.md へ退避します。整理は履歴に1件として残り、「元に戻す」で戻せます。"
+                    >
+                      <SettingsRow
+                        label="自動で整理する"
+                        description={
+                          currentUpkeep?.lastError
+                            ? `前回の整理でエラーがありました：${currentUpkeep.lastError}`
+                            : currentUpkeep?.last
+                              ? `前回の整理：${formatDateTime(currentUpkeep.last.at)}（統合 ${currentUpkeep.last.merged} 件 / 退避 ${currentUpkeep.last.moved} 件）`
+                              : 'まだ整理は走っていません'
+                        }
+                      >
+                        <Switch
+                          checked={currentUpkeep?.setting.on ?? true}
+                          onCheckedChange={(value) => void handleSetUpkeep({ on: value })}
+                          aria-label="自動で整理する"
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="頻度" description="毎晩、または週に一度">
+                        <FormSelect
+                          size="sm"
+                          value={currentUpkeep?.setting.every ?? 'night'}
+                          onValueChange={(value) =>
+                            void handleSetUpkeep({
+                              every: value === 'week' ? 'week' : 'night'
+                            })
+                          }
+                          options={[
+                            { value: 'night', label: '毎晩' },
+                            { value: 'week', label: '毎週' }
+                          ]}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label="今すぐ整理"
+                        description="次回の夜を待たずに、いま整理を1回走らせます"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          {currentUpkeep?.last?.rowId && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
+                              onClick={() =>
+                                void handleMemoryUndo(currentUpkeep.last!.rowId!)
+                              }
+                            >
+                              前回の整理を元に戻す
+                            </Button>
+                          )}
+                          <Button size="xs" onClick={() => void handleTidyNow()}>
+                            整理する
+                          </Button>
+                        </span>
+                      </SettingsRow>
                     </SettingsGroup>
                     <SettingsGroup title="削除">
                       <SettingsRow
@@ -7198,6 +7992,15 @@ export default function App(): React.JSX.Element {
                       {agentLabel(current.agent)} ·{' '}
                       {current.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'}
                     </span>
+                    {current.loginStatus.loggedIn && (
+                      <span className="block text-xs font-normal">
+                        <UsageBlock
+                          provider={current.agent}
+                          account={current.account}
+                          compact
+                        />
+                      </span>
+                    )}
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
                   {currentAccounts.map((account) => (
@@ -7438,9 +8241,43 @@ export default function App(): React.JSX.Element {
                       />
                     )
                   )}
-                  {currentApprovals.map((approval) => (
+                  {currentApprovals.map((approval, approvalIndex) => (
                     <SecuritySurface key={approval.requestId}>
-                      <div className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]">
+                      <div
+                        className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]"
+                        onKeyDown={(e) => {
+                          // Enter allows, Esc denies (Orca's approval
+                          // card keys) — never while typing: the
+                          // feedback field keeps its keys, an IME
+                          // composition is left alone, and Esc in the
+                          // field clears the typed reason first
+                          // (Orca's reply-footer shape).
+                          if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
+                          if (e.nativeEvent.isComposing) return
+                          if (e.key === 'Enter') {
+                            if (isEditableTarget(e.target)) return
+                            e.preventDefault()
+                            void handleApproval(approval.requestId, 'allow')
+                          } else if (e.key === 'Escape') {
+                            if (isEditableTarget(e.target)) {
+                              if ((approvalFeedback[approval.requestId] ?? '') !== '') {
+                                e.preventDefault()
+                                setApprovalFeedback((prev) => ({
+                                  ...prev,
+                                  [approval.requestId]: ''
+                                }))
+                              }
+                              return
+                            }
+                            e.preventDefault()
+                            void handleApproval(
+                              approval.requestId,
+                              'deny',
+                              approvalFeedback[approval.requestId]
+                            )
+                          }
+                        }}
+                      >
                         <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
                           <div className="flex items-start gap-1.5">
                             <ShieldQuestion className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -7500,11 +8337,14 @@ export default function App(): React.JSX.Element {
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
                             <Button
                               size="xs"
+                              autoFocus={approvalIndex === 0}
+                              title="Enter"
                               onClick={() =>
                                 void handleApproval(approval.requestId, 'allow')
                               }
                             >
                               許可
+                              <ButtonKeyHint />
                             </Button>
                             {approval.alwaysAllowLabel && (
                               <Button
@@ -7521,6 +8361,7 @@ export default function App(): React.JSX.Element {
                               size="xs"
                               variant="ghost"
                               className="text-muted-foreground"
+                              title="Esc"
                               onClick={() =>
                                 void handleApproval(
                                   approval.requestId,
@@ -7537,10 +8378,35 @@ export default function App(): React.JSX.Element {
                     </SecuritySurface>
                   ))}
                   {currentWorkerApprovals.map(
-                    (prompt) =>
+                    (prompt, promptIndex) =>
                       prompt.kind === 'approval' && (
                         <SecuritySurface key={prompt.requestId}>
-                          <div className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]">
+                          <div
+                            className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]"
+                            onKeyDown={(e) => {
+                              // The same card keys as a bot approval:
+                              // Enter allows, Esc denies, never while
+                              // typing or composing.
+                              if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
+                              if (e.nativeEvent.isComposing) return
+                              if (isEditableTarget(e.target)) return
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void handleWorkerApproval(
+                                  current.name,
+                                  prompt.requestId,
+                                  'allow'
+                                )
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                void handleWorkerApproval(
+                                  current.name,
+                                  prompt.requestId,
+                                  'deny'
+                                )
+                              }
+                            }}
+                          >
                             <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
                               <div className="flex items-start gap-1.5">
                                 <Workflow className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -7588,6 +8454,8 @@ export default function App(): React.JSX.Element {
                               <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
                                 <Button
                                   size="xs"
+                                  autoFocus={promptIndex === 0 && currentApprovals.length === 0}
+                                  title="Enter"
                                   onClick={() =>
                                     void handleWorkerApproval(
                                       current.name,
@@ -7597,6 +8465,7 @@ export default function App(): React.JSX.Element {
                                   }
                                 >
                                   許可
+                                  <ButtonKeyHint />
                                 </Button>
                                 {prompt.alwaysAllowLabel && (
                                   <Button
@@ -7617,6 +8486,7 @@ export default function App(): React.JSX.Element {
                                   size="xs"
                                   variant="ghost"
                                   className="text-muted-foreground"
+                                  title="Esc"
                                   onClick={() =>
                                     void handleWorkerApproval(
                                       current.name,
@@ -8331,6 +9201,7 @@ export default function App(): React.JSX.Element {
             }
             memory={memory[current.name]}
             onMemoryForget={(fact) => void handleMemoryForget(fact)}
+            onMemoryEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
             onMemoryUndo={(rowId) => void handleMemoryUndo(rowId)}
             onOpenSettings={() => {
               setSettingsPage(`bot:${current.name}`)
@@ -8469,10 +9340,36 @@ export default function App(): React.JSX.Element {
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => {
+              // Tab takes the name suggestion (Orca's
+              // takeSuggestionOnTab) instead of moving focus.
+              if (
+                e.key === 'Tab' &&
+                !e.shiftKey &&
+                createMode === 'create' &&
+                !name.trim() &&
+                appliedTemplate
+              ) {
+                e.preventDefault()
+                setName(appliedTemplate.name)
+              }
+            }}
             placeholder="名前"
             aria-label="Bot の名前"
             className="w-full bg-transparent text-xl font-semibold outline-none placeholder:text-muted-foreground/60"
           />
+          <div className="flex h-4 items-center">
+            {createMode === 'create' && !name.trim() && appliedTemplate && (
+              <button
+                type="button"
+                className="cursor-pointer truncate text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setName(appliedTemplate.name)}
+                title="クリックまたは Tab で使う"
+              >
+                候補：{appliedTemplate.name}
+              </button>
+            )}
+          </div>
           <div className="flex flex-col gap-1.5">
             <span className="text-[13px] font-medium text-foreground">目的</span>
             <Textarea
@@ -8527,6 +9424,15 @@ export default function App(): React.JSX.Element {
             </div>
           </div>
           <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium text-foreground">モデル</span>
+            <FormSelect
+              className="w-full"
+              value={createModel}
+              onValueChange={setCreateModel}
+              options={createModelOptions}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
             <span className="text-[13px] font-medium text-foreground">アカウント</span>
             <FormSelect
               className="w-full"
@@ -8548,6 +9454,16 @@ export default function App(): React.JSX.Element {
           </div>
           {error && <div className="form-error text-xs text-destructive">{error}</div>}
           <DialogFooter>
+            {createMode === 'create' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="mr-auto text-muted-foreground"
+                onClick={() => setTemplateDialogOpen(true)}
+              >
+                テンプレート
+              </Button>
+            )}
             <DialogClose asChild>
               <Button variant="outline" size="sm">
                 キャンセル
@@ -8565,6 +9481,51 @@ export default function App(): React.JSX.Element {
               作成
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={templateDialogOpen} onOpenChange={setTemplateDialogOpen}>
+        <DialogContent size="form">
+          <DialogHeader>
+            <DialogTitle>テンプレート</DialogTitle>
+            <DialogDescription>
+              役割とスケジュールの種をまとめて取り込みます。Orca
+              のテンプレートのうち、コネクタを必要としないものだけがここにあります。
+            </DialogDescription>
+          </DialogHeader>
+          {BOT_TEMPLATES.map((template) => (
+            <button
+              key={template.id}
+              type="button"
+              className="flex flex-col gap-1 rounded-lg border border-border p-3 text-left hover:bg-accent"
+              onClick={() => {
+                setAppliedTemplate(template)
+                setPurpose(template.purpose)
+                setNewAvatar(template.mascot)
+                setTemplateDialogOpen(false)
+              }}
+            >
+              <span className="text-sm font-medium text-foreground">{template.name}</span>
+              <span className="text-xs leading-relaxed text-muted-foreground">
+                {template.line}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                スケジュール：平日 9:00（式 {template.schedule.expression}）
+              </span>
+            </button>
+          ))}
+          {appliedTemplate && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="self-start text-muted-foreground"
+              onClick={() => {
+                setAppliedTemplate(null)
+                setTemplateDialogOpen(false)
+              }}
+            >
+              テンプレートを外す
+            </Button>
+          )}
         </DialogContent>
       </Dialog>
       <Dialog

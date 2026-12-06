@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
-import { botDir, getBot, listBots, type BotDefinition } from './bots'
+import { botDir, getBot, listBots, validateModelId, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
 import {
   buildAutomationRrule,
@@ -108,6 +108,18 @@ export interface ScheduleDefinition {
    * as the default.
    */
   missedRunGraceMinutes?: number
+  /**
+   * The model this automation's runs use (docs item S5; Orca's
+   * automation editor carries a model under Advanced). Absent or
+   * null: the bot's own model, like any other conversation.
+   */
+  model?: string | null
+  /**
+   * Extra agent arguments for this automation's runs, as one string
+   * (Orca's `extraAgentArgs` on the automation definition). Absent:
+   * no extra arguments.
+   */
+  extraArgs?: string
   /** When the schedule last fired (or was skipped), ISO; null if never. */
   lastRunAt: string | null
   /** How that firing ended; 'running' while its turn is in flight. */
@@ -132,6 +144,16 @@ export interface ScheduleInput {
   timezone?: string | null
   /** The missed-run grace in minutes; omit for Orca's default (720). */
   missedRunGraceMinutes?: number
+  /**
+   * The model the runs use; omit to keep the stored value on an edit,
+   * null to clear back to the bot's model.
+   */
+  model?: string | null
+  /**
+   * Extra agent arguments as one string; omit to keep the stored
+   * value on an edit, null (or empty) to clear.
+   */
+  extraArgs?: string | null
   /**
    * Who is creating the schedule (see ScheduleOrigin). An edit keeps
    * the stored origin — origins record creation, not the last save.
@@ -293,6 +315,10 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
     ...(typeof grace === 'number' && Number.isInteger(grace) && grace >= 0
       ? { missedRunGraceMinutes: grace }
       : {}),
+    ...(typeof raw['model'] === 'string' && raw['model'] ? { model: raw['model'] } : {}),
+    ...(typeof raw['extraArgs'] === 'string' && raw['extraArgs']
+      ? { extraArgs: raw['extraArgs'] }
+      : {}),
     lastRunAt: typeof raw['lastRunAt'] === 'string' ? raw['lastRunAt'] : null,
     lastRunStatus:
       typeof lastRunStatus === 'string' && RUN_STATUSES.includes(lastRunStatus)
@@ -390,7 +416,12 @@ interface ValidatedScheduleInput {
   timezone?: string
   grace?: number
   origin?: ScheduleOrigin
+  model?: string
+  extraArgs?: string
 }
+
+/** The widest extra-args string a schedule may carry (a launch line, not a script). */
+const EXTRA_ARGS_MAX_LENGTH = 2000
 
 /**
  * Validate one schedule input the way saving does (name, prompt,
@@ -438,13 +469,28 @@ function validateScheduleInput(
   if (origin !== undefined && origin !== 'owner' && origin !== 'bot' && origin !== 'import') {
     throw new Error(`Invalid schedule origin: ${String(origin)}`)
   }
+  // The run's model and extra args inherit like the zone and grace:
+  // an omitted field keeps the stored value, an explicit null (or an
+  // empty args string) clears back to the plain launch.
+  const model =
+    input.model === undefined ? kept?.model : validateModelId(input.model)
+  const extraArgsRaw =
+    input.extraArgs === undefined ? kept?.extraArgs : (input.extraArgs ?? undefined)
+  const extraArgs = extraArgsRaw?.trim() ? extraArgsRaw.trim() : undefined
+  if (extraArgs !== undefined && extraArgs.length > EXTRA_ARGS_MAX_LENGTH) {
+    throw new Error(
+      `Schedule extra arguments are too long: up to ${EXTRA_ARGS_MAX_LENGTH} characters`
+    )
+  }
   return {
     name,
     prompt,
     trigger,
     ...(timezone !== undefined ? { timezone } : {}),
     ...(grace !== undefined ? { grace } : {}),
-    ...(origin !== undefined ? { origin } : {})
+    ...(origin !== undefined ? { origin } : {}),
+    ...(model ? { model } : {}),
+    ...(extraArgs !== undefined ? { extraArgs } : {})
   }
 }
 
@@ -500,11 +546,8 @@ export function setBotSchedules(
   const schedules: ScheduleDefinition[] = []
   for (const input of inputs) {
     const kept = input?.id ? existing.get(input.id) : undefined
-    const { name, prompt, trigger, timezone, grace, origin } = validateScheduleInput(
-      input,
-      kept,
-      now
-    )
+    const { name, prompt, trigger, timezone, grace, origin, model, extraArgs } =
+      validateScheduleInput(input, kept, now)
     if (kept && schedules.some((s) => s.id === kept.id)) {
       throw new Error(`Duplicate schedule id: ${kept.id}`)
     }
@@ -522,6 +565,8 @@ export function setBotSchedules(
       ...(origin === 'bot' || origin === 'import' ? { origin } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
       ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(extraArgs !== undefined ? { extraArgs } : {}),
       lastRunAt: kept?.lastRunAt ?? null,
       lastRunStatus: kept?.lastRunStatus ?? null,
       nextRunAt: null,
@@ -557,6 +602,8 @@ function scheduleToInput(schedule: ScheduleDefinition): ScheduleInput {
     ...(schedule.missedRunGraceMinutes !== undefined
       ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
       : {}),
+    ...(schedule.model !== undefined ? { model: schedule.model } : {}),
+    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {}),
     ...(schedule.origin ? { origin: schedule.origin } : {})
   }
 }
@@ -935,6 +982,13 @@ export interface SchedulerDeps {
    * callback is the only settle signal (batch E item 1).
    */
   onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
+  /**
+   * Memory upkeep's due pass (S3): called for every bot on every
+   * tick and once at boot — the upkeep module judges due-ness itself
+   * (its 3 AM slot and catch-up); the scheduler only lends the timer,
+   * so upkeep needs no second engine.
+   */
+  onUpkeepDue?: (bot: BotDefinition, now: Date) => void
   /** Injectable clock, so tests drive time instead of waiting it out. */
   now?: () => Date
   tickMs?: number
@@ -951,6 +1005,7 @@ export class Scheduler {
   private getBotFn: (name: string) => BotDefinition | null
   private onEvent?: (botName: string, schedules: ScheduleSummary[]) => void
   private onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
+  private onUpkeepDue?: (bot: BotDefinition, now: Date) => void
   private nowFn: () => Date
   private tickMs: number
   private timer: ReturnType<typeof setInterval> | null = null
@@ -968,6 +1023,7 @@ export class Scheduler {
     this.getBotFn = deps.getBot ?? getBot
     this.onEvent = deps.onEvent
     this.onRunSettled = deps.onRunSettled
+    this.onUpkeepDue = deps.onUpkeepDue
     this.nowFn = deps.now ?? (() => new Date())
     this.tickMs = deps.tickMs ?? TICK_MS
   }
@@ -997,6 +1053,9 @@ export class Scheduler {
   private settleOnBoot(): void {
     const now = this.nowFn()
     for (const bot of this.listBotsFn()) {
+      // A night's upkeep missed while the app was closed catches up
+      // once on wake, as Orca's does.
+      this.judgeUpkeep(bot, now)
       const schedules = listSchedules(bot.name)
       if (schedules.length === 0) continue
       let changed = false
@@ -1028,6 +1087,7 @@ export class Scheduler {
   tick(): void {
     const now = this.nowFn()
     for (const bot of this.listBotsFn()) {
+      this.judgeUpkeep(bot, now)
       const schedules = listSchedules(bot.name)
       if (schedules.length === 0) continue
       let changed = false
@@ -1039,6 +1099,16 @@ export class Scheduler {
         writeSchedules(bot.name, schedules)
         this.emit(bot.name, schedules)
       }
+    }
+  }
+
+  /** Hand one bot to the upkeep due judgement, failure-isolated. */
+  private judgeUpkeep(bot: BotDefinition, now: Date): void {
+    if (!this.onUpkeepDue) return
+    try {
+      this.onUpkeepDue(bot, now)
+    } catch (error) {
+      console.warn(`[schedules] memory upkeep pass failed for ${bot.name}`, error)
     }
   }
 
@@ -1199,7 +1269,11 @@ export class Scheduler {
       bot,
       { id: schedule.id, name: schedule.name },
       schedule.prompt,
-      (outcome) => this.finalizeRun(threadId, outcome)
+      (outcome) => this.finalizeRun(threadId, outcome),
+      {
+        ...(schedule.model !== undefined ? { model: schedule.model } : {}),
+        ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
+      }
     )
     schedule.lastThreadId = threadId
     this.pending.set(threadId, {

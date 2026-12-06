@@ -188,6 +188,15 @@ export interface BotDefinition {
    */
   notifications: BotNotifications
   /**
+   * The memory-upkeep setting (S3; Orca's BotTidyUpSetting on the
+   * bot record — `src/shared/bots/bot-tidy-up.ts`): whether the
+   * nightly memory tidy-up runs for this bot and at which cadence.
+   * Absent reads as on/nightly (Orca's default is on). Older records
+   * lack it; readBotFolder normalizes a malformed value back to the
+   * default. See botMemoryUpkeep() and memory-upkeep.ts.
+   */
+  memoryUpkeep?: { on: boolean; every: 'night' | 'week' }
+  /**
    * The owner's mute for this bot: while true, no desktop notification
    * is raised for it regardless of the toggles above (Orca's bot
    * mute). Mute silences delivery only — the dock badge and the
@@ -238,6 +247,12 @@ export interface CreateBotInput {
    * an account name to make a bot.
    */
   account?: string
+  /**
+   * The model the bot runs on, chosen at creation (G14). Omit or
+   * null for the agent's own default — the same record field the
+   * settings model picker writes later (updateBotModel).
+   */
+  model?: string | null
   /**
    * Optional one-line statement of what this bot is for. When given, it
    * seeds SOUL.md in Orca's proposalSoul shape (the purpose under the
@@ -571,6 +586,17 @@ function readBotFolder(folder: string): BotDefinition | null {
     }
     if (parsed.notificationsMuted !== true) parsed.notificationsMuted = false
     parsed.notifications = normalizeNotifications(parsed.notifications)
+    // The upkeep setting: an absent field is Orca's default-on/nightly
+    // and stays absent (the default is resolved at read time by
+    // botMemoryUpkeep); a present-but-malformed one falls back to the
+    // same default rather than losing the record.
+    if (parsed.memoryUpkeep !== undefined) {
+      const upkeep = parsed.memoryUpkeep as { on?: unknown; every?: unknown } | null
+      parsed.memoryUpkeep =
+        typeof upkeep === 'object' && upkeep !== null
+          ? { on: upkeep.on !== false, every: upkeep.every === 'week' ? 'week' : 'night' }
+          : { on: true, every: 'night' }
+    }
     if (!Array.isArray(parsed.projects)) parsed.projects = []
     if (!Array.isArray(parsed.workers)) parsed.workers = []
     if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
@@ -811,7 +837,9 @@ export function createBot(input: CreateBotInput): BotDefinition {
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     notificationsMuted: false,
     account: accountName,
-    model: null,
+    // The creation dialog's model choice (G14); absent/null keeps
+    // the agent's own default, as Orca's creation does.
+    model: validateModelId(input.model),
     paused: false,
     // Every new bot starts in its first run (Orca's newBotRecord):
     // it gets the kickoff and the first-run preamble rules, whether
@@ -1160,6 +1188,39 @@ export function updateBotNotifications(
       patch.couldNotFinish === undefined
         ? bot.notifications.couldNotFinish
         : patch.couldNotFinish === true
+  }
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * The bot's memory-upkeep setting with Orca's defaults resolved
+ * (absent = on, nightly). Orca stamps a `since` when the setting is
+ * turned on and gates its runs on it; Manta's upkeep state file
+ * carries the equivalent bookkeeping (memory-upkeep.ts), so the
+ * record itself only holds the owner's choice.
+ */
+export function botMemoryUpkeep(bot: BotDefinition): { on: boolean; every: 'night' | 'week' } {
+  return {
+    on: bot.memoryUpkeep?.on !== false,
+    every: bot.memoryUpkeep?.every === 'week' ? 'week' : 'night'
+  }
+}
+
+/**
+ * Set the bot's memory-upkeep setting (the Settings 記憶の整理 group;
+ * any subset, the rest keep their stored values).
+ */
+export function updateBotMemoryUpkeep(
+  name: string,
+  patch: { on?: boolean; every?: 'night' | 'week' }
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const current = botMemoryUpkeep(bot)
+  bot.memoryUpkeep = {
+    on: patch.on === undefined ? current.on : patch.on === true,
+    every: patch.every === 'week' || patch.every === 'night' ? patch.every : current.every
   }
   writeBot(bot)
   return bot

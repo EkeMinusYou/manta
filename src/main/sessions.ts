@@ -74,6 +74,7 @@ import {
   type PermissionMode
 } from './permission-modes'
 import { getChatPermissionChoice } from './settings'
+import { noteClaudeRateLimit } from './usage'
 
 export type { PermissionChoice, PermissionMode }
 
@@ -312,6 +313,94 @@ export type SessionEvent =
 export type ToolSessionEvent = Extract<SessionEvent, { type: 'tool' }>
 
 type Emit = (event: SessionEvent) => void
+
+/**
+ * Launch-time extras one conversation carries that the bot record
+ * does not: a scheduled run's per-automation arguments (docs item S5;
+ * Orca's automation definition carries `extraAgentArgs` as one
+ * string). The run's model goes through the session's model choice;
+ * the args string is tokenized per provider at launch —
+ * Claude takes the SDK's extraArgs record form, Codex takes the
+ * tokens as global CLI args ahead of `app-server`, agy takes them
+ * appended to its ACP launch line.
+ */
+export interface SessionLaunchExtras {
+  extraArgs?: string
+}
+
+/** Split an extra-args string the way a shell would: whitespace
+ * separates, single/double quotes group, a backslash escapes the
+ * next character inside double quotes and outside quotes. */
+export function parseExtraAgentArgs(text: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let started = false
+  let quote: "'" | '"' | null = null
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? ''
+    if (quote === "'") {
+      if (char === "'") quote = null
+      else current += char
+      continue
+    }
+    if (char === '\\' && (quote === '"' || quote === null)) {
+      const next = text[index + 1]
+      if (next !== undefined) {
+        current += next
+        started = true
+        index += 1
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (char === '"') quote = null
+      else current += char
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      started = true
+      continue
+    }
+    if (/\s/.test(char)) {
+      if (started) tokens.push(current)
+      current = ''
+      started = false
+      continue
+    }
+    current += char
+    started = true
+  }
+  if (started) tokens.push(current)
+  return tokens
+}
+
+/**
+ * The record form the Claude SDK's `extraArgs` option takes:
+ * `--flag value`, `--flag=value`, and a bare `--flag` (null). A
+ * non-flag token has no record form and is dropped here; the
+ * spawn-form providers keep the full token list.
+ */
+export function extraArgsRecord(tokens: string[]): Record<string, string | null> {
+  const record: Record<string, string | null> = {}
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? ''
+    if (!token.startsWith('--')) continue
+    const eq = token.indexOf('=')
+    if (eq > 2) {
+      record[token.slice(2, eq)] = token.slice(eq + 1)
+      continue
+    }
+    const next = tokens[index + 1]
+    if (next !== undefined && !next.startsWith('--')) {
+      record[token.slice(2)] = next
+      index += 1
+    } else {
+      record[token.slice(2)] = null
+    }
+  }
+  return record
+}
 type Listener = (botName: string, event: SessionEvent) => void
 
 function baseEnv(bot: BotDefinition): NodeJS.ProcessEnv {
@@ -1091,7 +1180,9 @@ class ClaudeSession implements BotSession {
      * scheduled run never resumes — or overwrites — the main chat's
      * provider conversation.
      */
-    private scope?: ConversationScope
+    private scope?: ConversationScope,
+    /** Launch extras (a scheduled run's extra agent args); see SessionLaunchExtras. */
+    private launch?: SessionLaunchExtras
   ) {
     this.choice = bot.permissionMode
   }
@@ -1316,6 +1407,15 @@ class ClaudeSession implements BotSession {
     // permissionMode entirely so the CLI applies its own settings
     // defaultMode.
     const mode = this.launchMode()
+    // A scheduled run's extra agent args, in the SDK's record form,
+    // under the mode's own extra args (the skip-permissions flag
+    // always wins its key).
+    const extraArgs: Record<string, string | null> = {
+      ...(this.launch?.extraArgs
+        ? extraArgsRecord(parseExtraAgentArgs(this.launch.extraArgs))
+        : {}),
+      ...(mode === 'full-access' ? { 'dangerously-skip-permissions': null } : {})
+    }
     const fork = this.forkPending
     this.forkPending = false
     const instructions = botInstructions(this.bot)
@@ -1337,19 +1437,18 @@ class ClaudeSession implements BotSession {
             ? { model: this.bot.model }
             : {}),
         ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
-        ...(mode === 'full-access'
-          ? { extraArgs: { 'dangerously-skip-permissions': null } }
-          : mode === 'own'
-            ? {}
-            : {
-                permissionMode: (mode === 'ask'
-                  ? 'default'
-                  : mode === 'accept-edits'
-                    ? 'acceptEdits'
-                    : mode === 'plan'
-                      ? 'plan'
-                      : 'auto') as 'default' | 'acceptEdits' | 'auto' | 'plan'
-              }),
+        ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
+        ...(mode === 'full-access' || mode === 'own'
+          ? {}
+          : {
+              permissionMode: (mode === 'ask'
+                ? 'default'
+                : mode === 'accept-edits'
+                  ? 'acceptEdits'
+                  : mode === 'plan'
+                    ? 'plan'
+                    : 'auto') as 'default' | 'acceptEdits' | 'auto' | 'plan'
+            }),
         canUseTool: this.canUseTool,
         // User dialogs (the CLI asking the owner something outside a
         // tool call) are not a Manta surface: decline them, as Orca's
@@ -1495,6 +1594,10 @@ class ClaudeSession implements BotSession {
         if (info.status === 'rejected' && typeof info.resetsAt === 'number' && info.resetsAt > 0) {
           this.limitResetsAt = new Date(info.resetsAt * 1000).toISOString()
         }
+        // Every announcement is also the proactive usage surface's
+        // data (D6): the account's windows exist before a stall,
+        // not only in the failure card after one.
+        noteClaudeRateLimit(this.bot.agent, this.bot.account, info)
         return
       }
       case 'stream_event': {
@@ -2424,7 +2527,9 @@ class CodexSession implements BotSession {
      * scheduled run never resumes — or overwrites — the main chat's
      * provider conversation.
      */
-    private scope?: ConversationScope
+    private scope?: ConversationScope,
+    /** Launch extras (a scheduled run's extra agent args); see SessionLaunchExtras. */
+    private launch?: SessionLaunchExtras
   ) {
     this.choice = bot.permissionMode
   }
@@ -2626,7 +2731,15 @@ class CodexSession implements BotSession {
       return null
     }
     this.stderrTail = ''
-    const child = spawn(binary, ['app-server'], {
+    // A scheduled run's extra agent args ride as global CLI args
+    // ahead of the subcommand — the codex grammar's own place for
+    // -c/--config-style launch options (Orca appends the automation's
+    // args to the launch command; the app-server's is the closest
+    // equivalent surface).
+    const launchTokens = this.launch?.extraArgs
+      ? parseExtraAgentArgs(this.launch.extraArgs)
+      : []
+    const child = spawn(binary, [...launchTokens, 'app-server'], {
       cwd: botDir(this.bot.name),
       env: baseEnv(this.bot),
       detached: true
@@ -4414,7 +4527,9 @@ class AgySession implements BotSession {
      * scheduled run never resumes — or overwrites — the main chat's
      * provider conversation.
      */
-    private scope?: ConversationScope
+    private scope?: ConversationScope,
+    /** Launch extras (a scheduled run's extra agent args); see SessionLaunchExtras. */
+    private launch?: SessionLaunchExtras
   ) {
     this.choice = bot.permissionMode
   }
@@ -4711,6 +4826,8 @@ class AgySession implements BotSession {
     const args = ['acp']
     this.launchedWithSkip = this.resolvedMode() === 'full-access'
     if (this.launchedWithSkip) args.push('--dangerously-skip-permissions')
+    // A scheduled run's extra agent args append to the launch line.
+    if (this.launch?.extraArgs) args.push(...parseExtraAgentArgs(this.launch.extraArgs))
     this.stderrTail = ''
     const child = spawn(binary, args, {
       cwd: botDir(this.bot.name),
@@ -6411,12 +6528,17 @@ export class SessionManager {
   }
 
   /** Build the provider session for a bot conversation (main or thread). */
-  private createSession(bot: BotDefinition, emit: Emit, scope?: ConversationScope): BotSession {
+  private createSession(
+    bot: BotDefinition,
+    emit: Emit,
+    scope?: ConversationScope,
+    launch?: SessionLaunchExtras
+  ): BotSession {
     return bot.agent === 'claude-code'
-      ? new ClaudeSession(bot, emit, scope)
+      ? new ClaudeSession(bot, emit, scope, launch)
       : bot.agent === 'codex'
-        ? new CodexSession(bot, emit, scope)
-        : new AgySession(bot, emit, scope)
+        ? new CodexSession(bot, emit, scope, launch)
+        : new AgySession(bot, emit, scope, launch)
   }
 
   private getSession(bot: BotDefinition): BotSession {
@@ -6517,7 +6639,13 @@ export class SessionManager {
     bot: BotDefinition,
     schedule: { id: string; name: string },
     prompt: string,
-    onSettled: (outcome: ScheduledRunOutcome) => void
+    onSettled: (outcome: ScheduledRunOutcome) => void,
+    /**
+     * The automation's own launch choices (S5): a per-schedule model
+     * (the run's session choice; absent/null keeps the bot's model)
+     * and its extra agent args (the session's launch extras).
+     */
+    launch?: { model?: string | null; extraArgs?: string }
   ): string {
     const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)
     const threadId = `run-${stamp}-${randomUUID().slice(0, 8)}`
@@ -6563,11 +6691,22 @@ export class SessionManager {
           break
       }
     }
-    const session = this.createSession(bot, emit, scope)
+    const session = this.createSession(
+      bot,
+      emit,
+      scope,
+      launch?.extraArgs ? { extraArgs: launch.extraArgs } : undefined
+    )
     // A scheduled run is a new conversation: it starts from the bot
     // record's permission choice, never the main conversation's
     // composer override.
     session.applyPermissionChoice?.(bot.permissionMode)
+    // The automation's own model, when it names one, is the run's
+    // session choice; without one the session falls back to the
+    // bot's model as any conversation does.
+    if (typeof launch?.model === 'string' && launch.model) {
+      session.setModelChoice?.(launch.model)
+    }
     this.threadSessions.set(convKey, session)
     this.threadCancels.set(convKey, () => settle('cancelled'))
     this.journalAppend(

@@ -6,8 +6,11 @@ import type {
   BotMemoryAuthor,
   BotMemoryFactView,
   BotMemoryHistoryView,
-  BotMemoryLine
+  BotMemoryLine,
+  BotMemoryTopicView
 } from '../main/bot-memory'
+import type { MemoryUpkeepView } from '../main/memory-upkeep'
+import type { AccountUsage } from '../main/usage'
 import type {
   AgentKind,
   BotImportedFrom,
@@ -66,6 +69,8 @@ import type {
 export type {
   AccountIdentity,
   AccountSummary,
+  AccountUsage,
+  MemoryUpkeepView,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
@@ -80,6 +85,7 @@ export type {
   BotMemoryFactView,
   BotMemoryHistoryView,
   BotMemoryLine,
+  BotMemoryTopicView,
   BotNotifications,
   BotSummary,
   ChatAppearance,
@@ -125,6 +131,9 @@ export type {
 export interface BotMemorySurface {
   facts: BotMemoryFactView[]
   history: BotMemoryHistoryView[]
+  /** Topic files under memory/ (G12) and whether the archive file exists. */
+  topics: BotMemoryTopicView[]
+  archive: boolean
 }
 
 /** The items board payload (items.ts): dressed items plus the store's corruption count. */
@@ -275,7 +284,27 @@ export interface MantaApi {
     botName: string,
     fact: { line: number; text: string }
   ) => Promise<BotMemorySurface>
+  editBotMemoryFact: (
+    botName: string,
+    fact: { text: string },
+    newText: string
+  ) => Promise<BotMemorySurface>
   undoBotMemoryHistoryRow: (botName: string, rowId: string) => Promise<BotMemorySurface>
+  getMemoryUpkeep: (botName: string) => Promise<MemoryUpkeepView>
+  setMemoryUpkeep: (
+    botName: string,
+    patch: { on?: boolean; every?: 'night' | 'week' }
+  ) => Promise<MemoryUpkeepView>
+  tidyMemoryNow: (botName: string) => Promise<{
+    upkeep: MemoryUpkeepView
+    memory: BotMemorySurface
+  }>
+  getAccountUsage: (
+    provider: AgentKind,
+    account: string,
+    force?: boolean
+  ) => Promise<AccountUsage>
+  getModelCatalog: (agent: AgentKind) => Promise<ModelOption[]>
   setBotProjects: (
     botName: string,
     projects: Array<{ path: string; name?: string }>,
@@ -483,8 +512,23 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:memory', botName) as Promise<BotMemorySurface>,
   forgetBotMemoryFact: (botName, fact) =>
     ipcRenderer.invoke('bots:memoryForget', botName, fact) as Promise<BotMemorySurface>,
+  editBotMemoryFact: (botName, fact, newText) =>
+    ipcRenderer.invoke('bots:memoryEdit', botName, fact, newText) as Promise<BotMemorySurface>,
   undoBotMemoryHistoryRow: (botName, rowId) =>
     ipcRenderer.invoke('bots:memoryUndo', botName, rowId) as Promise<BotMemorySurface>,
+  getMemoryUpkeep: (botName) =>
+    ipcRenderer.invoke('bots:memoryUpkeep', botName) as Promise<MemoryUpkeepView>,
+  setMemoryUpkeep: (botName, patch) =>
+    ipcRenderer.invoke('bots:setMemoryUpkeep', botName, patch) as Promise<MemoryUpkeepView>,
+  tidyMemoryNow: (botName) =>
+    ipcRenderer.invoke('bots:tidyNowMemory', botName) as Promise<{
+      upkeep: MemoryUpkeepView
+      memory: BotMemorySurface
+    }>,
+  getAccountUsage: (provider, account, force) =>
+    ipcRenderer.invoke('accounts:usage', provider, account, force) as Promise<AccountUsage>,
+  getModelCatalog: (agent) =>
+    ipcRenderer.invoke('bots:modelCatalog', agent) as Promise<ModelOption[]>,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>

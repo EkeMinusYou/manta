@@ -25,6 +25,7 @@ import {
   setCliRuntime,
   updateBotAccount,
   updateBotAvatar,
+  updateBotMemoryUpkeep,
   updateBotModel,
   updateBotNotifications,
   updateBotNotificationsMuted,
@@ -50,14 +51,24 @@ import {
   type ChatAppearance
 } from './settings'
 import {
+  editBotMemoryFact,
   forgetBotMemoryFact,
   listBotMemoryFacts,
   listBotMemoryHistoryView,
+  listBotMemoryTopics,
   removeBotMemoryHistory,
   undoBotMemoryHistoryRow,
   type BotMemoryFactView,
-  type BotMemoryHistoryView
+  type BotMemoryHistoryView,
+  type BotMemoryTopicView
 } from './bot-memory'
+import {
+  maybeRunMemoryUpkeep,
+  memoryUpkeepView,
+  runMemoryUpkeep,
+  type MemoryUpkeepView
+} from './memory-upkeep'
+import { getAccountUsage } from './usage'
 import { isValidThreadId, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
@@ -204,6 +215,13 @@ scheduler = new Scheduler({
   sessions,
   onEvent: (botName, schedules) => {
     broadcast('schedule:event', { botName, schedules })
+  },
+  // Memory upkeep rides the scheduler's tick (S3): a run that lands
+  // is an owner-visible memory change, so an in-flight turn's guard
+  // hears about it like any other host-side edit.
+  onUpkeepDue: (bot, now) => {
+    const landed = maybeRunMemoryUpkeep(bot, now)
+    if (landed) sessions.noteOwnerMemoryChange(bot.name, landed.change)
   },
   onRunSettled: (botName, outcome) => {
     if (outcome === 'done') {
@@ -1052,10 +1070,20 @@ void app.whenReady().then(() => {
   // from the record, not from optimism.
   const memorySurface = (
     bot: ReturnType<typeof findBot>
-  ): { facts: BotMemoryFactView[]; history: BotMemoryHistoryView[] } => ({
-    facts: listBotMemoryFacts(bot.name),
-    history: listBotMemoryHistoryView(bot.id)
-  })
+  ): {
+    facts: BotMemoryFactView[]
+    history: BotMemoryHistoryView[]
+    topics: BotMemoryTopicView[]
+    archive: boolean
+  } => {
+    const listed = listBotMemoryTopics(bot.name)
+    return {
+      facts: listBotMemoryFacts(bot.name),
+      history: listBotMemoryHistoryView(bot.id),
+      topics: listed.topics,
+      archive: listed.archive
+    }
+  }
   ipcMain.handle('bots:memory', (_event, botName: string) => {
     return memorySurface(findBot(botName))
   })
@@ -1068,12 +1096,59 @@ void app.whenReady().then(() => {
       return memorySurface(bot)
     }
   )
+  // The owner's inline edit of a fact (G12): same guard/history
+  // machinery as a forget, answered with the fresh surface.
+  ipcMain.handle(
+    'bots:memoryEdit',
+    (_event, botName: string, fact: { text: string }, newText: string) => {
+      const bot = findBot(botName)
+      const made = editBotMemoryFact(bot, fact, newText)
+      if (made) sessions.noteOwnerMemoryChange(botName, made)
+      return memorySurface(bot)
+    }
+  )
   ipcMain.handle('bots:memoryUndo', (_event, botName: string, rowId: string) => {
     const bot = findBot(botName)
     const made = undoBotMemoryHistoryRow(bot, rowId)
     if (made) sessions.noteOwnerMemoryChange(botName, made)
     return memorySurface(bot)
   })
+  // Memory upkeep (S3): the per-bot setting and its last run, the
+  // settings write, and the manual "tidy now" — which a paused bot
+  // refuses, as Orca's does.
+  ipcMain.handle(
+    'bots:memoryUpkeep',
+    (_event, botName: string): MemoryUpkeepView => memoryUpkeepView(findBot(botName))
+  )
+  ipcMain.handle(
+    'bots:setMemoryUpkeep',
+    (
+      _event,
+      botName: string,
+      patch: { on?: boolean; every?: 'night' | 'week' }
+    ): MemoryUpkeepView => {
+      findBot(botName)
+      return memoryUpkeepView(updateBotMemoryUpkeep(botName, patch))
+    }
+  )
+  ipcMain.handle('bots:tidyNowMemory', (_event, botName: string) => {
+    const bot = findBot(botName)
+    if (bot.paused) throw new Error(`Bot "${botName}" is paused`)
+    const landed = runMemoryUpkeep(bot, new Date())
+    if (landed) sessions.noteOwnerMemoryChange(botName, landed.change)
+    return { upkeep: memoryUpkeepView(bot), memory: memorySurface(bot) }
+  })
+  // Proactive per-account usage (D6): the providers' real reads —
+  // Codex live via its app-server, Claude from its sessions'
+  // recorded announcements, Antigravity honestly unavailable.
+  ipcMain.handle(
+    'accounts:usage',
+    (_event, provider: AgentKind, account: string, force?: boolean) =>
+      getAccountUsage(provider, account, force === true)
+  )
+  // The creation dialog's model picker (G14): the same catalog the
+  // composer offers, by agent rather than by bot.
+  ipcMain.handle('bots:modelCatalog', (_event, agent: AgentKind) => catalogModels(agent))
   // Schedules (BENCHMARK §5): per-bot definitions in the bot folder,
   // edited as a whole list from the settings surface; the scheduler
   // re-reads them from disk on every pass, so edits apply at once.
