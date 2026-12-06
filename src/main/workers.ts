@@ -70,6 +70,7 @@ import {
 } from './sessions'
 import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
+import { resolveProjectEnv } from './project-env'
 import { getOrchestrationSettings } from './settings'
 
 /**
@@ -212,6 +213,24 @@ export interface DispatchRecord {
   parentTaskId?: string
   /** The dispatch this one retries (worker-start --retry-of, batch K). */
   retryOf?: string
+  /**
+   * This task is the post-restart continuation of an interrupted one
+   * (batch L, D7 extension). A continuation is never itself resumed —
+   * Orca resumes a lost worker once; a second loss settles.
+   */
+  restartContinuation?: boolean
+  /** On an interrupted original: the continuation task that replaced it. */
+  continuedByTaskId?: string
+  /**
+   * The durable resume claim (batch L): written BEFORE the
+   * continuation starts, so a crash inside the resume itself cannot
+   * fire a second one — a claimed record settles as interrupted.
+   */
+  restartClaimedAt?: string
+  /** The finished dispatch's worktree was auto-cleaned (batch L, 1.4.288). */
+  worktreeCleaned?: boolean
+  /** Why a finished dispatch's worktree was kept, when it was. */
+  worktreeKeptReason?: string
 }
 
 /** A dispatch record dressed for the renderer, with the text to show. */
@@ -274,6 +293,12 @@ export interface WorkerInstance {
    * worktree stay for inspection.
    */
   releasedAt?: string
+  /**
+   * When this (closed, one-shot) worker's worktree was auto-cleaned
+   * after its final task settled (batch L, 1.4.288). The branch is
+   * kept — auto-clean removes the tree, never the work.
+   */
+  worktreeCleanedAt?: string
   status: WorkerStatus
   /** The latest provider session handle; the next task resumes it. */
   sessionId?: string
@@ -306,6 +331,15 @@ export interface WorkerHooks {
    * owner).
    */
   onBotTaskSettled?: (
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    task: DispatchSummary
+  ) => void
+  /**
+   * A task started executing (batch L: the host's keep-awake service
+   * counts live agent work from the start/settle pair).
+   */
+  onTaskStarted?: (
     bot: BotDefinition,
     worker: WorkerInstance,
     task: DispatchSummary
@@ -829,6 +863,13 @@ interface RunOptions {
   prompts: WorkerPromptChannel
   /** The provider session to resume, when a previous task opened one. */
   resumeSessionId?: string
+  /**
+   * The registered project's resolved environment (batch L, F8):
+   * literal values plus Keychain-resolved secrets, merged into the
+   * run env by runEnv. Values live only in the child's env — never
+   * in a record, a journal, or the brief.
+   */
+  projectEnv?: Record<string, string>
   /** Reports the provider session handle this run opened or resumed. */
   onSessionId?: (sessionId: string) => void
   /** The manager's interrupt handle for this run. */
@@ -841,6 +882,12 @@ function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
   return {
     ...process.env,
     ...accountEnv(opts.agent, opts.account),
+    // The project's environment rides last among the inherited sets
+    // (batch L, F8) — but the reserved-name guard in project-env.ts
+    // means it can never carry PATH or the provider-routing names,
+    // so the account pinning above and the PATH below always win
+    // their own names.
+    ...(opts.projectEnv ?? {}),
     PATH: spawnPath(),
     // The run's own identity (batch K, F2): the `manta` CLI a worker
     // shells out to reads these to attribute its calls — a
@@ -2682,7 +2729,13 @@ export class WorkerManager {
     worker: WorkerInstance,
     spec: string,
     modelOverride: string | null | undefined,
-    lineage: { retryOf?: string; gateResolution?: DecisionGate } = {}
+    lineage: {
+      retryOf?: string
+      gateResolution?: DecisionGate
+      /** A post-restart continuation (batch L): the brief override carries the interruption note. */
+      restartContinuation?: boolean
+      briefOverride?: string
+    } = {}
   ): DispatchSummary {
     // Decision gates (batch K): a pending gate on this worker blocks
     // the brief outright — the decision comes first. A resolved,
@@ -2690,7 +2743,9 @@ export class WorkerManager {
     // brief instead. A gate's own held task (gateResolution) skips
     // both: its resolution IS the delivery.
     let brief = spec
-    if (lineage.gateResolution) {
+    if (lineage.briefOverride !== undefined) {
+      brief = lineage.briefOverride
+    } else if (lineage.gateResolution) {
       const gate = lineage.gateResolution
       brief =
         `[Decision gate resolved: "${gate.question}" → ${gate.resolution ?? ''}]\n\n` +
@@ -2732,6 +2787,7 @@ export class WorkerManager {
       ...(worker.parentWorkerId ? { parentWorkerId: worker.parentWorkerId } : {}),
       ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
+      ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
       task: spec,
       status: 'running',
       createdAt: new Date().toISOString()
@@ -2755,6 +2811,11 @@ export class WorkerManager {
       markSettled = resolve
     })
     this.liveRuns.set(this.key(bot.name, record.id), { control, settled })
+    try {
+      this.hooks.onTaskStarted?.(bot, { ...worker }, toSummary(record))
+    } catch {
+      // A failing host hook must not break the run it announces.
+    }
     void this.runTask(bot, def, worker, record, modelOverride, control, brief).finally(
       () => {
         this.liveRuns.delete(this.key(bot.name, record.id))
@@ -2790,7 +2851,13 @@ export class WorkerManager {
           mkdirSync(base, { recursive: true })
           const workdir = join(base, worker.id)
           const branch = `manta/${bot.name}/${worker.id}`
-          await git(root, ['worktree', 'add', '-b', branch, workdir, 'HEAD'])
+          // A previous run of this worker may have cut the tree and
+          // then died with the app before its first settle (batch L
+          // restart resume re-enters here): an existing tree is the
+          // worker's, not a collision.
+          if (!existsSync(workdir)) {
+            await git(root, ['worktree', 'add', '-b', branch, workdir, 'HEAD'])
+          }
           worker.workdir = workdir
           worker.branch = branch
           worker.repoRoot = root
@@ -2804,12 +2871,35 @@ export class WorkerManager {
           this.emit(record)
         }
       }
+      // The registered project's environment (batch L, F8): literal
+      // values plus Keychain secrets, resolved here in main and
+      // carried into the child's env only. A required secret that
+      // cannot be read fails the run before anything spawns — the
+      // catch below records it like any other run failure. The
+      // resolution notes (what was skipped) are journaled; values
+      // never are.
+      let projectEnv: Record<string, string> | undefined
+      const project = bot.projects.find((entry) => entry.path === record.projectPath)
+      if (project && (project.env || project.secrets)) {
+        const resolved = await resolveProjectEnv(project)
+        projectEnv = resolved.env
+        for (const note of resolved.notes) {
+          journalWorkerLine(bot.name, {
+            role: 'system',
+            text: note,
+            dispatchId: record.id,
+            workerId: worker.id,
+            at: new Date().toISOString()
+          })
+        }
+      }
       const text = await runWorkerOnce({
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
         permissionMode: def.permissionMode,
         cwd: record.workdir,
+        projectEnv,
         task: workerBriefText(bot, worker, record, brief),
         botName: bot.name,
         taskId: record.id,
@@ -2909,7 +2999,198 @@ export class WorkerManager {
           // and the records already carry the outcome.
         }
       }
+      // No worktree auto-clean here (batch L, docs 1.4.288): a
+      // worker that just closed at its settle can still be reopened
+      // — keep-open, a follow-up brief, and retry-of all reuse its
+      // workspace (batch K), and Orca's cleanup holds a retained
+      // workspace as not cleanable. The judgement happens at launch
+      // instead (sweepFinishedWorktrees).
     }
+  }
+
+  /** Whether a prompt of this task is still parked with the owner. */
+  private hasPendingPromptForTask(botName: string, taskId: string): boolean {
+    for (const pending of this.pendingPrompts.values()) {
+      if (pending.prompt.botName === botName && pending.prompt.taskId === taskId) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Auto-clean one finished dispatch's worktree (batch L, docs
+   * 1.4.288 — Orca's workspace-cleanup-bot-orchestration.ts cleans a
+   * bot-created worktree once every dispatch on it has settled and
+   * been released, with holds for retained workers and unread
+   * reports). Manta's translation, fail-closed like Orca's: the
+   * judgement runs at LAUNCH (sweepFinishedWorktrees), never at
+   * settle — a worker that closed at its settle can still be
+   * reopened onto the same workspace (keep-open, follow-ups,
+   * retry-of), which is Orca's "retained" hold in Manta's shape.
+   * The tree goes only when the worker is closed, no prompt of the
+   * task is parked, and the tree is clean — uncommitted work is
+   * never removed. The BRANCH is always kept: auto-clean removes
+   * the tree, never the work (branch deletion stays with the
+   * owner's explicit discard). What happened is written on the
+   * records: `worktreeCleaned`, or `worktreeKeptReason` saying why
+   * the tree remains.
+   */
+  private async maybeAutoCleanWorktree(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    record: DispatchRecord
+  ): Promise<void> {
+    if (worker.status !== 'closed') return
+    if (worker.effectivePlacement !== 'worktree' || !worker.repoRoot) return
+    if (worker.worktreeCleanedAt || record.discarded) return
+    const keep = (reason: string): void => {
+      if (record.worktreeKeptReason !== reason) {
+        record.worktreeKeptReason = reason
+        writeRecord(record)
+        this.emit(record)
+      }
+    }
+    if (this.hasPendingPromptForTask(bot.name, record.id)) {
+      keep('承認や質問の回答待ちがあるため、作業ツリーを残しました。')
+      return
+    }
+    let status: string
+    try {
+      status = await git(worker.workdir, ['status', '--porcelain'])
+    } catch {
+      keep('作業ツリーの状態を確認できなかったため残しました。')
+      return
+    }
+    if (status.trim().length > 0) {
+      keep('未コミットの変更が残っているため、作業ツリーを残しました。')
+      return
+    }
+    try {
+      await git(worker.repoRoot, ['worktree', 'remove', worker.workdir])
+    } catch {
+      keep('作業ツリーを削除できなかったため残しました。')
+      return
+    }
+    worker.worktreeCleanedAt = new Date().toISOString()
+    writeInstance(worker)
+    record.worktreeCleaned = true
+    delete record.worktreeKeptReason
+    writeRecord(record)
+    this.emit(record)
+  }
+
+  /**
+   * The boot sweep for auto-clean (batch L): workers that closed
+   * before this batch existed — or whose settle-time clean was
+   * interrupted by the quit itself — get the same decision at
+   * launch, judged on their latest task's record.
+   */
+  async sweepFinishedWorktrees(bots: BotDefinition[]): Promise<void> {
+    for (const bot of bots) {
+      for (const worker of listInstanceRecords(bot.name)) {
+        if (worker.status !== 'closed') continue
+        if (worker.effectivePlacement !== 'worktree' || worker.worktreeCleanedAt) {
+          continue
+        }
+        const tasks = this.taskRecordsOf(bot.name, worker.id)
+        const last = tasks[tasks.length - 1]
+        if (!last || last.status === 'running') continue
+        try {
+          await this.maybeAutoCleanWorktree(bot, worker, last)
+        } catch {
+          // One worker's clean never blocks the others.
+        }
+      }
+    }
+  }
+
+  /**
+   * Restart survival for worker tasks (batch L, docs finding D7
+   * extension — Orca's worker-restart-resume.ts): a task that was
+   * mid-flight when the app quit is CONTINUED on the same worker,
+   * resuming its provider session, instead of simply failing. The
+   * semantics are Orca's:
+   * - resume ONCE: the claim (`restartClaimedAt`) is written before
+   *   the continuation starts, and a continuation is never itself
+   *   resumed — a second loss settles;
+   * - only work that can honestly continue resumes: the worker
+   *   exists, is not discarded, holds a provider session to resume,
+   *   its workdir still exists, no decision gate is parked on it,
+   *   and the bot is not paused;
+   * - the original record settles as interrupted-then-continued and
+   *   names its continuation (`continuedByTaskId`) — nothing
+   *   vanishes silently, and a task that cannot resume is left for
+   *   the ordinary stale settle, which fails it in place.
+   *
+   * Runs at boot (index.ts) BEFORE the first listing settles stale
+   * records the ordinary way.
+   */
+  resumeInterruptedWork(bots: BotDefinition[]): void {
+    for (const bot of bots) {
+      const dir = dispatchesDir(bot.name)
+      if (!existsSync(dir)) continue
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+        const record = readRecord(bot.name, entry.name.slice(0, -'.json'.length))
+        if (!record || record.status !== 'running') continue
+        if (this.liveRuns.has(this.key(bot.name, record.id))) continue
+        try {
+          this.resumeOneInterrupted(bot, record)
+        } catch {
+          // A failed resume leaves the record for the ordinary
+          // stale settle — interrupted, visible, never vanished.
+        }
+      }
+    }
+  }
+
+  /** Continue one interrupted task, or leave it for the stale settle. */
+  private resumeOneInterrupted(bot: BotDefinition, record: DispatchRecord): void {
+    if (record.restartContinuation || record.restartClaimedAt) return
+    if (bot.paused) return
+    if (!record.workerId) return
+    const worker = readInstance(bot.name, record.workerId)
+    if (!worker || worker.status === 'discarded') return
+    if (!worker.sessionId && !record.sessionId) return
+    if (!existsSync(worker.workdir)) return
+    if (this.pendingGateFor(bot.name, worker.id)) return
+    this.assertCapacity(bot.name)
+    // The durable claim goes first (Orca writes its claim before
+    // starting the resume): if the app dies inside this resume, the
+    // next launch settles the record instead of resuming it twice.
+    record.restartClaimedAt = new Date().toISOString()
+    writeRecord(record)
+    const def = this.resolveWorkerDef(bot, worker.workerName)
+    if (record.sessionId) worker.sessionId = record.sessionId
+    worker.status = 'running'
+    writeInstance(worker)
+    const brief =
+      '[アプリの再起動で中断されたタスクの継続]\n' +
+      '前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります。' +
+      'まず現在の状態を確認し、残りの作業を続けてください。\n\n元のタスク:\n' +
+      record.task
+    const continuation = this.beginTask(bot, def, worker, record.task, undefined, {
+      restartContinuation: true,
+      briefOverride: brief
+    })
+    // The original settles now, naming its continuation.
+    record.status = 'failed'
+    record.finishedAt = new Date().toISOString()
+    record.errorMessage =
+      'アプリの再起動で中断されました。再起動後に同じワーカーで継続されました。'
+    record.failure = { kind: 'unknown' }
+    record.continuedByTaskId = continuation.id
+    writeRecord(record)
+    journalWorkerLine(bot.name, {
+      role: 'worker',
+      text: record.errorMessage,
+      dispatchId: record.id,
+      workerId: worker.id,
+      workerStatus: 'failed',
+      at: record.finishedAt
+    })
+    this.emit(record)
   }
 
   /**

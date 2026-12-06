@@ -53,6 +53,17 @@ import type {
 } from '../main/sessions'
 import type { ModelOption } from '../main/models'
 import type { SkillInfo, SkillSurfaceRow } from '../main/skills'
+import type { AgyAuthSettings, AgyAuthSummary } from '../main/agy-auth'
+import type { CliUpdateRunResult, CliUpdateStatus } from '../main/cli-updates'
+import type { ComputerAwakeMode } from '../main/keep-awake'
+import type { ProjectSecretDeclaration } from '../main/project-env'
+
+/** The ホスト settings page's integration state (batch L, F4/F5). */
+export interface HostIntegration {
+  computerAwakeMode: ComputerAwakeMode
+  cliUpdateChecks: boolean
+  keepAwakeActive: boolean
+}
 import type {
   DecisionGate,
   DispatchStatus,
@@ -143,7 +154,13 @@ export type {
   WorkerDefinitionInput,
   WorkerPlacement,
   WorkerPrompt,
-  WorkerQuestionPrompt
+  WorkerQuestionPrompt,
+  AgyAuthSettings,
+  AgyAuthSummary,
+  CliUpdateRunResult,
+  CliUpdateStatus,
+  ComputerAwakeMode,
+  ProjectSecretDeclaration
 }
 
 export interface BotMemorySurface {
@@ -274,6 +291,18 @@ export interface MantaApi {
   startAccountLogin: (target: LoginTarget) => Promise<void>
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
+  refreshAccountConfig: (target: LoginTarget) => Promise<AccountSummary>
+  setAgyAuth: (
+    target: LoginTarget,
+    patch: Partial<AgyAuthSettings>
+  ) => Promise<AgyAuthSummary | null>
+  setAgyApiKey: (target: LoginTarget, apiKey: string) => Promise<AgyAuthSummary | null>
+  clearAgyApiKey: (target: LoginTarget) => Promise<AgyAuthSummary | null>
+  checkCliUpdates: () => Promise<CliUpdateStatus[]>
+  runCliUpdate: (kind: AgentKind) => Promise<CliUpdateRunResult>
+  getHostIntegration: () => Promise<HostIntegration>
+  setComputerAwakeMode: (mode: ComputerAwakeMode) => Promise<HostIntegration>
+  setCliUpdateChecks: (enabled: boolean) => Promise<HostIntegration>
   sendMessage: (
     botName: string,
     text: string,
@@ -340,7 +369,12 @@ export interface MantaApi {
   getModelCatalog: (agent: AgentKind) => Promise<ModelOption[]>
   setBotProjects: (
     botName: string,
-    projects: Array<{ path: string; name?: string }>,
+    projects: Array<{
+      path: string
+      name?: string
+      env?: Record<string, string>
+      secrets?: ProjectSecretDeclaration[]
+    }>,
     defaultProject?: string | null
   ) => Promise<BotSummary>
   setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
@@ -555,6 +589,24 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:loginInput', target, text) as Promise<void>,
   cancelAccountLogin: (target) =>
     ipcRenderer.invoke('accounts:loginCancel', target) as Promise<void>,
+  refreshAccountConfig: (target) =>
+    ipcRenderer.invoke('accounts:refreshConfig', target) as Promise<AccountSummary>,
+  setAgyAuth: (target, patch) =>
+    ipcRenderer.invoke('accounts:setAgyAuth', target, patch) as Promise<AgyAuthSummary | null>,
+  setAgyApiKey: (target, apiKey) =>
+    ipcRenderer.invoke('accounts:setAgyApiKey', target, apiKey) as Promise<AgyAuthSummary | null>,
+  clearAgyApiKey: (target) =>
+    ipcRenderer.invoke('accounts:clearAgyApiKey', target) as Promise<AgyAuthSummary | null>,
+  checkCliUpdates: () =>
+    ipcRenderer.invoke('agents:updateCheck') as Promise<CliUpdateStatus[]>,
+  runCliUpdate: (kind) =>
+    ipcRenderer.invoke('agents:runUpdate', kind) as Promise<CliUpdateRunResult>,
+  getHostIntegration: () =>
+    ipcRenderer.invoke('app:getHostIntegration') as Promise<HostIntegration>,
+  setComputerAwakeMode: (mode) =>
+    ipcRenderer.invoke('app:setComputerAwakeMode', mode) as Promise<HostIntegration>,
+  setCliUpdateChecks: (enabled) =>
+    ipcRenderer.invoke('app:setCliUpdateChecks', enabled) as Promise<HostIntegration>,
   sendMessage: (botName, text, attachments) =>
     ipcRenderer.invoke('session:send', botName, text, attachments) as Promise<void>,
   steerMessage: (botName, text, attachments) =>

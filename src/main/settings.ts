@@ -2,6 +2,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { mantaHome } from './bots'
+import {
+  isComputerAwakeMode,
+  type ComputerAwakeMode
+} from './keep-awake'
 import { isPermissionChoice, type PermissionChoice } from './permission-modes'
 
 /**
@@ -24,6 +28,19 @@ export interface HostSettings {
   chatPermissionChoice: PermissionChoice
   chatAppearance: ChatAppearance
   orchestration: OrchestrationSettings
+  /**
+   * Keep-awake (batch L, F5): Orca's ComputerAwakeMode — 'on' holds
+   * the machine awake while the app runs, 'auto' holds it while any
+   * agent works, 'off' never holds. Default 'off' (Orca's factory
+   * posture; the owner opts in).
+   */
+  computerAwakeMode: ComputerAwakeMode
+  /**
+   * Whether the app checks the agent CLIs for updates (batch L, F4;
+   * Orca's "Check for agent CLI updates" toggle, on by default).
+   * Running an update is always an explicit action either way.
+   */
+  cliUpdateChecks: boolean
 }
 
 /**
@@ -132,7 +149,9 @@ export function normalizeChatAppearance(raw: unknown): ChatAppearance {
 const DEFAULT_SETTINGS: HostSettings = {
   chatPermissionChoice: 'ask',
   chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
-  orchestration: { ...DEFAULT_ORCHESTRATION }
+  orchestration: { ...DEFAULT_ORCHESTRATION },
+  computerAwakeMode: 'off',
+  cliUpdateChecks: true
 }
 
 function settingsPath(): string {
@@ -150,7 +169,14 @@ export function loadHostSettings(): HostSettings {
         ? parsed.chatPermissionChoice
         : DEFAULT_SETTINGS.chatPermissionChoice,
       chatAppearance: normalizeChatAppearance(parsed.chatAppearance),
-      orchestration: normalizeOrchestrationSettings(parsed.orchestration)
+      orchestration: normalizeOrchestrationSettings(parsed.orchestration),
+      computerAwakeMode: isComputerAwakeMode(parsed.computerAwakeMode)
+        ? parsed.computerAwakeMode
+        : DEFAULT_SETTINGS.computerAwakeMode,
+      cliUpdateChecks:
+        typeof parsed.cliUpdateChecks === 'boolean'
+          ? parsed.cliUpdateChecks
+          : DEFAULT_SETTINGS.cliUpdateChecks
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -185,6 +211,35 @@ export function setChatAppearance(patch: Partial<ChatAppearance>): ChatAppearanc
   const chatAppearance = normalizeChatAppearance({ ...current.chatAppearance, ...patch })
   writeJsonFileAtomic(settingsPath(), { ...current, chatAppearance })
   return chatAppearance
+}
+
+/** The keep-awake mode (batch L, F5). */
+export function getComputerAwakeMode(): ComputerAwakeMode {
+  return loadHostSettings().computerAwakeMode
+}
+
+/** Set the keep-awake mode; returns the stored settings. */
+export function setComputerAwakeMode(mode: ComputerAwakeMode): HostSettings {
+  const settings: HostSettings = {
+    ...loadHostSettings(),
+    computerAwakeMode: isComputerAwakeMode(mode)
+      ? mode
+      : DEFAULT_SETTINGS.computerAwakeMode
+  }
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings
+}
+
+/** Whether agent-CLI update checks are enabled (batch L, F4). */
+export function getCliUpdateChecks(): boolean {
+  return loadHostSettings().cliUpdateChecks
+}
+
+/** Set the agent-CLI update-check toggle; returns the stored settings. */
+export function setCliUpdateChecks(enabled: boolean): HostSettings {
+  const settings: HostSettings = { ...loadHostSettings(), cliUpdateChecks: enabled }
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings
 }
 
 /** The host's orchestration settings (depth cap, coordinator-approve). */

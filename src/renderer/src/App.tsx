@@ -1,4 +1,4 @@
-import { isValidElement, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, isValidElement, useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -149,6 +149,12 @@ import type {
   PermissionMode,
   PermissionRule,
   PlanEntry,
+  ProjectRef,
+  ProjectSecretDeclaration,
+  AgyAuthSummary,
+  CliUpdateStatus,
+  CliUpdateRunResult,
+  HostIntegration,
   QuestionAnswers,
   QuestionPrompt,
   QueuedItemView,
@@ -686,6 +692,539 @@ function loginKeyOf(target: LoginTarget): string {
  * is no embedded terminal. The run's outcome lands in the chat as a
  * system line, as it always has.
  */
+/**
+ * The Antigravity sign-in alternatives (batch L, F9): beside the
+ * Google browser flow, an account can sign in with a Gemini API key
+ * (sealed by the OS keyring in main — the key is typed here once and
+ * never shown back) or through Google Agent Platform, which reads
+ * this Mac's ADC file. The method is a property of the account.
+ */
+function AgyAuthEditor(props: {
+  target: LoginTarget
+  onChanged?: () => void
+}): React.JSX.Element {
+  const { target } = props
+  const [summary, setSummary] = useState<AgyAuthSummary | null>(null)
+  const [keyInput, setKeyInput] = useState('')
+  const [project, setProject] = useState('')
+  const [location, setLocation] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const load = useCallback(async (): Promise<void> => {
+    const accounts = await window.manta.listAccounts()
+    const account = accounts.find(
+      (entry) => entry.provider === target.provider && entry.name === target.name
+    )
+    const found = account?.agyAuthSummary ?? null
+    setSummary(
+      found ?? { method: 'google', hasSavedKey: false, adcPresent: false }
+    )
+    setProject(found?.gcpProject ?? '')
+    setLocation(found?.gcpLocation ?? '')
+  }, [target.provider, target.name])
+
+  useEffect(() => {
+    void load().catch(() => undefined)
+  }, [load])
+
+  const apply = async (run: () => Promise<AgyAuthSummary | null>): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await run()
+      if (next) setSummary(next)
+      props.onChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!summary) return <></>
+  const method = summary.method
+  return (
+    <div className="space-y-2 border-t border-border/50 pt-2">
+      <p className="text-xs font-medium text-foreground">サインイン方法</p>
+      <div className="space-y-1">
+        {(
+          [
+            { value: 'google', label: 'Google でサインイン（上のフロー）' },
+            { value: 'gemini-api-key', label: 'Gemini API キー' },
+            { value: 'agent-platform', label: 'Google Agent Platform（ADC）' }
+          ] as const
+        ).map((option) => (
+          <label
+            key={option.value}
+            className="flex cursor-pointer items-center gap-2 text-xs text-foreground"
+          >
+            <input
+              type="radio"
+              name={`agy-auth-${target.name}`}
+              checked={method === option.value}
+              disabled={busy}
+              onChange={() =>
+                void apply(() =>
+                  window.manta.setAgyAuth(target, { method: option.value })
+                )
+              }
+            />
+            {option.label}
+          </label>
+        ))}
+      </div>
+      {method === 'gemini-api-key' && (
+        <div className="space-y-1.5">
+          {summary.hasSavedKey ? (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                API キーは保存済みです（キーチェーンで保護されています）
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                disabled={busy}
+                onClick={() =>
+                  void apply(() => window.manta.clearAgyApiKey(target))
+                }
+              >
+                削除
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <Input
+                className="h-8 flex-1"
+                type="password"
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="Gemini API キーを貼り付け"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0"
+                disabled={busy || !keyInput.trim()}
+                onClick={() =>
+                  void apply(async () => {
+                    const next = await window.manta.setAgyApiKey(target, keyInput)
+                    setKeyInput('')
+                    return next
+                  })
+                }
+              >
+                保存
+              </Button>
+            </div>
+          )}
+          <p className="text-2xs leading-4 text-muted-foreground">
+            キーはこの Mac のキーチェーンで暗号化して保存され、起動時に GEMINI_API_KEY
+            としてだけ渡されます。
+          </p>
+        </div>
+      )}
+      {method === 'agent-platform' && (
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <Input
+              className="h-8 flex-1"
+              value={project}
+              onChange={(e) => setProject(e.target.value)}
+              placeholder="Google Cloud プロジェクト（任意）"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Input
+              className="h-8 w-32"
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder="場所（global）"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              disabled={busy}
+              onClick={() =>
+                void apply(() =>
+                  window.manta.setAgyAuth(target, {
+                    method: 'agent-platform',
+                    gcpProject: project.trim() || undefined,
+                    gcpLocation: location.trim() || undefined
+                  })
+                )
+              }
+            >
+              保存
+            </Button>
+          </div>
+          <p className="text-2xs leading-4 text-muted-foreground">
+            {summary.adcPresent
+              ? 'この Mac の ADC（application_default_credentials.json）を使います。'
+              : 'この Mac に ADC が見つかりません。gcloud auth application-default login で用意してください。'}
+            プロジェクト・場所を空にすると ADC と gcloud の設定から解決します。
+          </p>
+        </div>
+      )}
+      {error && <p className="text-xs text-destructive">{error}</p>}
+    </div>
+  )
+}
+
+/**
+ * One registered project's environment editor (batch L, F8): literal
+ * env values, and secret declarations whose values live in the macOS
+ * Keychain (only the declaration is stored — a value is never typed
+ * or shown here). Saved through the bot's project list.
+ */
+function ProjectEnvEditor(props: {
+  project: ProjectRef
+  onSave: (
+    env: Record<string, string>,
+    secrets: ProjectSecretDeclaration[]
+  ) => Promise<void>
+}): React.JSX.Element {
+  const { project } = props
+  const [open, setOpen] = useState(false)
+  const [envRows, setEnvRows] = useState<Array<{ name: string; value: string }>>([])
+  const [secretRows, setSecretRows] = useState<ProjectSecretDeclaration[]>([])
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    setEnvRows(
+      Object.entries(project.env ?? {}).map(([name, value]) => ({ name, value }))
+    )
+    setSecretRows((project.secrets ?? []).map((secret) => ({ ...secret })))
+  }, [project])
+
+  const envCount =
+    Object.keys(project.env ?? {}).length + (project.secrets?.length ?? 0)
+  if (!open) {
+    return (
+      <div data-settings-row="" className="flex items-center gap-4">
+        <div className="min-w-0 flex-1">
+          <div data-slot="label" className="truncate font-medium">
+            {project.name} の環境変数
+          </div>
+          <p className="truncate text-xs text-muted-foreground">
+            ワーカーの実行時に渡す環境変数とシークレット
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => setOpen(true)}
+          >
+            編集{envCount > 0 ? `（${envCount}）` : ''}
+          </Button>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div data-settings-row="" className="space-y-2">
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        ワーカーの実行時にだけ渡されます。シークレットの値は macOS
+        キーチェーンから実行時に読まれ、記録やログには残りません。
+      </p>
+      {envRows.map((row, index) => (
+        <div key={index} className="flex items-center gap-2">
+          <Input
+            className="h-8 w-44"
+            value={row.name}
+            placeholder="NAME"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) =>
+              setEnvRows((rows) =>
+                rows.map((r, i) => (i === index ? { ...r, name: e.target.value } : r))
+              )
+            }
+          />
+          <Input
+            className="h-8 flex-1"
+            value={row.value}
+            placeholder="値"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) =>
+              setEnvRows((rows) =>
+                rows.map((r, i) => (i === index ? { ...r, value: e.target.value } : r))
+              )
+            }
+          />
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() =>
+              setEnvRows((rows) => rows.filter((_, i) => i !== index))
+            }
+          >
+            削除
+          </Button>
+        </div>
+      ))}
+      <Button
+        size="xs"
+        variant="ghost"
+        className="text-muted-foreground"
+        onClick={() => setEnvRows((rows) => [...rows, { name: '', value: '' }])}
+      >
+        環境変数を追加
+      </Button>
+      {secretRows.map((row, index) => (
+        <div key={index} className="flex flex-wrap items-center gap-2">
+          <Input
+            className="h-8 w-44"
+            value={row.name}
+            placeholder="NAME"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) =>
+              setSecretRows((rows) =>
+                rows.map((r, i) => (i === index ? { ...r, name: e.target.value } : r))
+              )
+            }
+          />
+          <Input
+            className="h-8 flex-1"
+            value={row.keychainService}
+            placeholder="キーチェーンのサービス名"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) =>
+              setSecretRows((rows) =>
+                rows.map((r, i) =>
+                  i === index ? { ...r, keychainService: e.target.value } : r
+                )
+              )
+            }
+          />
+          <Input
+            className="h-8 w-36"
+            value={row.keychainAccount ?? ''}
+            placeholder="アカウント（任意）"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) =>
+              setSecretRows((rows) =>
+                rows.map((r, i) =>
+                  i === index
+                    ? { ...r, keychainAccount: e.target.value || undefined }
+                    : r
+                )
+              )
+            }
+          />
+          <label className="flex items-center gap-1 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={row.required ?? false}
+              onChange={(e) =>
+                setSecretRows((rows) =>
+                  rows.map((r, i) =>
+                    i === index ? { ...r, required: e.target.checked } : r
+                  )
+                )
+              }
+            />
+            必須
+          </label>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() =>
+              setSecretRows((rows) => rows.filter((_, i) => i !== index))
+            }
+          >
+            削除
+          </Button>
+        </div>
+      ))}
+      <Button
+        size="xs"
+        variant="ghost"
+        className="text-muted-foreground"
+        onClick={() =>
+          setSecretRows((rows) => [...rows, { name: '', keychainService: '' }])
+        }
+      >
+        シークレットを追加
+      </Button>
+      <div className="flex items-center gap-2 pt-1">
+        <Button
+          size="xs"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            const env: Record<string, string> = {}
+            for (const row of envRows) {
+              if (row.name.trim()) env[row.name.trim()] = row.value
+            }
+            void props
+              .onSave(
+                env,
+                secretRows.filter((row) => row.name.trim() && row.keychainService.trim())
+              )
+              .finally(() => {
+                setBusy(false)
+                setOpen(false)
+              })
+          }}
+        >
+          保存
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          onClick={() => setOpen(false)}
+        >
+          閉じる
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The ホスト settings page (batch L, F4/F5): keep-awake mode, and the
+ * agent CLIs' update state with their real update actions. Orca
+ * surfaces both under its host settings; the update run goes through
+ * each CLI's own update verb in main.
+ */
+function HostIntegrationPage(): React.JSX.Element {
+  const [integration, setIntegration] = useState<HostIntegration | null>(null)
+  const [updates, setUpdates] = useState<CliUpdateStatus[] | null>(null)
+  const [running, setRunning] = useState<AgentKind | null>(null)
+  const [results, setResults] = useState<Partial<Record<AgentKind, CliUpdateRunResult>>>(
+    {}
+  )
+
+  const loadUpdates = useCallback(async (): Promise<void> => {
+    const statuses = await window.manta.checkCliUpdates()
+    setUpdates(statuses)
+  }, [])
+
+  useEffect(() => {
+    void window.manta
+      .getHostIntegration()
+      .then(setIntegration)
+      .catch(() => undefined)
+    void loadUpdates().catch(() => undefined)
+  }, [loadUpdates])
+
+  const runUpdate = async (kind: AgentKind): Promise<void> => {
+    setRunning(kind)
+    try {
+      const result = await window.manta.runCliUpdate(kind)
+      setResults((prev) => ({ ...prev, [kind]: result }))
+      await loadUpdates()
+    } finally {
+      setRunning(null)
+    }
+  }
+
+  return (
+    <SettingsSection
+      title="ホスト"
+      description="この Mac で Manta がどう動くかの設定です。Bot の到達可能性はこの Mac が起きているかどうかにかかっています。"
+    >
+      <SettingsGroup title="スリープ" description="エージェントが作業している間、Mac を起こし続けます。">
+        <SettingsRow
+          label="スリープ防止"
+          description={
+            integration?.keepAwakeActive ? '現在スリープを防止しています' : '現在は防止していません'
+          }
+        >
+          <FormSelect
+            className="w-52"
+            value={integration?.computerAwakeMode ?? 'off'}
+            onValueChange={(value) => {
+              void window.manta
+                .setComputerAwakeMode(value as HostIntegration['computerAwakeMode'])
+                .then(setIntegration)
+                .catch(() => undefined)
+            }}
+            options={[
+              { value: 'off', label: 'しない' },
+              { value: 'auto', label: 'エージェントの作業中だけ' },
+              { value: 'on', label: '常に（アプリ起動中）' }
+            ]}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup
+        title="エージェント CLI の更新"
+        description="各 CLI の最新リリースを確認し、更新はその CLI 自身の更新手順で実行します。"
+      >
+        <SettingsRow label="更新を確認する">
+          <Switch
+            checked={integration?.cliUpdateChecks ?? true}
+            onCheckedChange={(checked) => {
+              void window.manta
+                .setCliUpdateChecks(checked)
+                .then((next) => {
+                  setIntegration(next)
+                  if (checked) void loadUpdates().catch(() => undefined)
+                  else setUpdates([])
+                })
+                .catch(() => undefined)
+            }}
+            aria-label="更新を確認する"
+          />
+        </SettingsRow>
+        {(updates ?? []).map((status) => {
+          const result = results[status.kind]
+          return (
+            <SettingsRow
+              key={status.kind}
+              label={agentLabel(status.kind)}
+              description={
+                status.installed
+                  ? `インストール済み ${status.installed}${status.latest ? ` · 最新 ${status.latest}` : ''}${result ? ` · ${result.ok ? `更新しました（${result.version ?? ''}）` : result.output}` : ''}`
+                  : 'この Mac では見つかりません'
+              }
+            >
+              {status.updateAvailable && status.plan?.runnable && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={running !== null}
+                  onClick={() => void runUpdate(status.kind)}
+                >
+                  {running === status.kind ? '更新中…' : '更新する'}
+                </Button>
+              )}
+              {status.updateAvailable && status.plan && !status.plan.runnable && (
+                <span className="font-mono text-xs text-muted-foreground">
+                  {status.plan.command}
+                </span>
+              )}
+            </SettingsRow>
+          )
+        })}
+        {updates !== null && updates.length === 0 && (
+          <p className="text-xs text-muted-foreground">
+            更新の確認がオフになっています。
+          </p>
+        )}
+      </SettingsGroup>
+    </SettingsSection>
+  )
+}
+
 function LoginPanel(props: {
   run: LoginRun
   code: string
@@ -796,6 +1335,7 @@ function LoginPanel(props: {
           </div>
         </form>
       )}
+      {target.provider === 'antigravity' && <AgyAuthEditor target={target} />}
     </div>
   )
 }
@@ -1608,6 +2148,26 @@ function WorkerCard(props: {
                 <span className="text-xs text-chat-foreground-faint">
                   ワークツリーは破棄済みです
                 </span>
+              ) : dispatch.worktreeCleaned ? (
+                <span className="text-xs text-chat-foreground-faint">
+                  ワークツリーは片付けられました（ブランチは残っています）
+                </span>
+              ) : dispatch.status !== 'running' && dispatch.worktreeKeptReason ? (
+                <>
+                  <span className="text-xs text-chat-foreground-faint">
+                    {dispatch.worktreeKeptReason}
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground"
+                    title="ワークツリーとブランチを削除します（変更は失われます）"
+                    onClick={() => props.onDiscard(dispatch.id)}
+                  >
+                    <Trash2 className="size-3" />
+                    ワークツリーを破棄
+                  </Button>
+                </>
               ) : (
                 <Button
                   size="xs"
@@ -3657,6 +4217,7 @@ function AccountCard(props: {
   loginActive: boolean
   onLogin: (account: AccountSummary) => void
   onDelete: (account: AccountSummary) => void
+  onRefreshConfig?: (account: AccountSummary) => void
 }): React.JSX.Element {
   const { account } = props
   const attention = !account.loginStatus.loggedIn
@@ -3685,6 +4246,30 @@ function AccountCard(props: {
               : 'ログイン済み'
             : '未ログイン — ログインすると Bot が使えるようになります'}
         </div>
+        {account.provider === 'antigravity' &&
+          account.agyAuthSummary &&
+          account.agyAuthSummary.method !== 'google' && (
+            <div className="truncate text-2xs leading-4 text-muted-foreground">
+              サインイン方法：
+              {account.agyAuthSummary.method === 'gemini-api-key'
+                ? 'Gemini API キー'
+                : 'Google Agent Platform（ADC）'}
+            </div>
+          )}
+        {account.configSync?.warning && (
+          <div className="flex items-start gap-1.5 text-2xs leading-4 text-destructive">
+            <span className="min-w-0 flex-1">{account.configSync.warning}</span>
+            {props.onRefreshConfig && (
+              <button
+                type="button"
+                className="shrink-0 underline underline-offset-2"
+                onClick={() => props.onRefreshConfig?.(account)}
+              >
+                再同期
+              </button>
+            )}
+          </div>
+        )}
         {account.loginStatus.loggedIn && (
           <UsageBlock provider={account.provider} account={account.name} />
         )}
@@ -6480,6 +7065,20 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /** Re-run one account's config mirror (batch L, F3) and refresh the list. */
+  const handleRefreshAccountConfig = async (account: AccountSummary): Promise<void> => {
+    try {
+      await window.manta.refreshAccountConfig({
+        provider: account.provider,
+        name: account.name
+      })
+      await refresh()
+    } catch {
+      // The card keeps its last known state; the mirror's own
+      // warning (if any) is what the owner reads.
+    }
+  }
+
   const handleLoginCancel = async (target: LoginTarget): Promise<void> => {
     await window.manta.cancelAccountLogin(target)
   }
@@ -6893,16 +7492,26 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /** A project back in save shape, env/secrets carried (batch L, F8). */
+  const projectSaveShape = (project: ProjectRef): {
+    path: string
+    name: string
+    env?: Record<string, string>
+    secrets?: ProjectSecretDeclaration[]
+  } => ({
+    path: project.path,
+    name: project.name,
+    ...(project.env ? { env: project.env } : {}),
+    ...(project.secrets ? { secrets: project.secrets } : {})
+  })
+
   const handleAddProject = async (): Promise<void> => {
     if (!current || !projectPath.trim()) return
     setSettingsError(null)
     try {
       await window.manta.setBotProjects(
         current.name,
-        [
-          ...current.projects.map((project) => ({ path: project.path, name: project.name })),
-          { path: projectPath.trim() }
-        ],
+        [...current.projects.map(projectSaveShape), { path: projectPath.trim() }],
         current.defaultProject
       )
       setProjectPath('')
@@ -6918,9 +7527,7 @@ export default function App(): React.JSX.Element {
     try {
       await window.manta.setBotProjects(
         current.name,
-        current.projects
-          .filter((project) => project.path !== path)
-          .map((project) => ({ path: project.path, name: project.name })),
+        current.projects.filter((project) => project.path !== path).map(projectSaveShape),
         current.defaultProject === path ? null : current.defaultProject
       )
       await refresh()
@@ -6935,8 +7542,37 @@ export default function App(): React.JSX.Element {
     try {
       await window.manta.setBotProjects(
         current.name,
-        current.projects.map((project) => ({ path: project.path, name: project.name })),
+        current.projects.map(projectSaveShape),
         path
+      )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Save one project's env/secret declarations (batch L, F8). */
+  const handleSaveProjectEnv = async (
+    path: string,
+    env: Record<string, string>,
+    secrets: ProjectSecretDeclaration[]
+  ): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotProjects(
+        current.name,
+        current.projects.map((project) =>
+          project.path === path
+            ? {
+                path: project.path,
+                name: project.name,
+                ...(Object.keys(env).length > 0 ? { env } : {}),
+                ...(secrets.length > 0 ? { secrets } : {})
+              }
+            : projectSaveShape(project)
+        ),
+        current.defaultProject
       )
       await refresh()
     } catch (err) {
@@ -7923,6 +8559,7 @@ export default function App(): React.JSX.Element {
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, '外観')}
                     {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, 'MCP サーバー')}
                     {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, 'オーケストレーション')}
+                    {settingsNavItem('host', <Gauge className="size-4 shrink-0" />, 'ホスト')}
                     {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'について')}
                   </div>
                 </div>
@@ -7988,6 +8625,9 @@ export default function App(): React.JSX.Element {
                                   loginActive={run?.active ?? false}
                                   onLogin={(a) => void handleAccountLogin(a)}
                                   onDelete={setAccountDeleteTarget}
+                                  onRefreshConfig={(a) =>
+                                    void handleRefreshAccountConfig(a)
+                                  }
                                 />
                                 {run && (
                                   <div className="pt-2">
@@ -8284,6 +8924,7 @@ export default function App(): React.JSX.Element {
                   }}
                 />
               )}
+              {settingsPage === 'host' && <HostIntegrationPage />}
               {settingsPage === 'about' && (
                 <SettingsSection
                   title="Manta について"
@@ -8413,30 +9054,37 @@ export default function App(): React.JSX.Element {
                       description="ワーカーの作業先フォルダです。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。"
                     >
                       {current.projects.map((project) => (
-                        <SettingsRow
-                          key={project.path}
-                          label={project.name}
-                          description={`${project.kind === 'git' ? 'Git' : 'フォルダ'} · ${project.path}${current.defaultProject === project.path ? ' · 既定' : ''}`}
-                        >
-                          {current.defaultProject !== project.path && (
+                        <Fragment key={project.path}>
+                          <SettingsRow
+                            label={project.name}
+                            description={`${project.kind === 'git' ? 'Git' : 'フォルダ'} · ${project.path}${current.defaultProject === project.path ? ' · 既定' : ''}`}
+                          >
+                            {current.defaultProject !== project.path && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                onClick={() => void handleSetDefaultProject(project.path)}
+                              >
+                                既定にする
+                              </Button>
+                            )}
                             <Button
                               size="xs"
                               variant="ghost"
                               className="text-muted-foreground"
-                              onClick={() => void handleSetDefaultProject(project.path)}
+                              onClick={() => void handleRemoveProject(project.path)}
                             >
-                              既定にする
+                              削除
                             </Button>
-                          )}
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handleRemoveProject(project.path)}
-                          >
-                            削除
-                          </Button>
-                        </SettingsRow>
+                          </SettingsRow>
+                          <ProjectEnvEditor
+                            project={project}
+                            onSave={(env, secrets) =>
+                              handleSaveProjectEnv(project.path, env, secrets)
+                            }
+                          />
+                        </Fragment>
                       ))}
                       <SettingsRow label="追加">
                         <Input

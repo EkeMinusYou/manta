@@ -12,6 +12,25 @@ import {
 import { agentAvailability, installAgent } from './agents'
 import { getAccountIdentity, getLoginStatus } from './auth'
 import {
+  readConfigSyncState,
+  syncAccountConfig,
+  syncAllAccountConfigs
+} from './config-mirror'
+import {
+  agyAuthSummary,
+  clearAgyApiKey,
+  saveAgyApiKey,
+  setAgyAuth,
+  type AgyAuthSettings
+} from './agy-auth'
+import {
+  checkCliUpdate,
+  runCliUpdate,
+  type CliUpdateRunResult,
+  type CliUpdateStatus
+} from './cli-updates'
+import { KeepAwakeService, type ComputerAwakeMode } from './keep-awake'
+import {
   botDir,
   createBot,
   deleteBot,
@@ -78,7 +97,11 @@ import {
   type SkillSurfaceRow
 } from './skills'
 import {
+  getCliUpdateChecks,
+  getComputerAwakeMode,
   getOrchestrationSettings,
+  setCliUpdateChecks,
+  setComputerAwakeMode,
   setOrchestrationSettings,
   type OrchestrationSettings
 } from './settings'
@@ -209,6 +232,15 @@ interface TurnTrack {
 }
 const turnTracks = new Map<string, TurnTrack>()
 
+/**
+ * Keep-awake (batch L, F5): the mode is the host setting; the work
+ * count comes from the turn streams this file already routes — a
+ * session turn (user_message → turn_end, scheduled runs included,
+ * since their turns ride the same listener) or a worker task
+ * (onTaskStarted → onTaskSettled below).
+ */
+const keepAwake = new KeepAwakeService()
+
 const sessions = new SessionManager((botName, event) => {
   broadcast('session:event', { botName, event })
   switch (event.type) {
@@ -216,6 +248,7 @@ const sessions = new SessionManager((botName, event) => {
       // Every turn opens with its user message: it supersedes the
       // bot's unseen failure and starts a fresh turn track.
       notifications.ownerMessaged(botName)
+      keepAwake.workStarted()
       turnTracks.set(botName, { sawError: false, sawOutput: false })
       break
     case 'approval_request':
@@ -238,6 +271,7 @@ const sessions = new SessionManager((botName, event) => {
       break
     }
     case 'turn_end': {
+      keepAwake.workFinished()
       const track = turnTracks.get(botName) ?? { sawError: false, sawOutput: false }
       turnTracks.delete(botName)
       if (track.sawError) {
@@ -280,6 +314,16 @@ const logins = new LoginManager((target, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('login:event', { account: target, event })
   }
+  // A completed login is a config-inheritance refresh point (batch
+  // L, F3): the owner's real config may have moved with the sign-in,
+  // and the mirror follows it while the flow is fresh.
+  if (event.type === 'done' && event.ok) {
+    try {
+      syncAccountConfig(target.provider, target.name)
+    } catch {
+      // The mirror records its own failures as account warnings.
+    }
+  }
 })
 
 const workers = new WorkerManager(
@@ -300,9 +344,14 @@ const workers = new WorkerManager(
         worker: { id: worker.id, name: worker.workerName }
       })
     },
+    // A worker task started: keep-awake counts it until its settle.
+    onTaskStarted: () => {
+      keepAwake.workStarted()
+    },
     // Every worker outcome reaches the notification service (the bot
     // wake above stays bot-origin only).
     onTaskSettled: (bot, _worker, task) => {
+      keepAwake.workFinished()
       if (task.status === 'done') {
         notifications.workSettled(bot.name, { kind: 'completed', quiet: false })
       } else if (task.status === 'failed') {
@@ -577,7 +626,18 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:list', (): Promise<BotSummary[]> =>
     Promise.all(listBots().map(botSummary))
   )
-  ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  ipcMain.handle('bots:create', (_event, input: CreateBotInput) => {
+    const bot = createBot(input)
+    // A bot created on a fresh auto-account starts from the mirrored
+    // config too (batch L, F3); for an existing account this is a
+    // cheap refresh.
+    try {
+      syncAccountConfig(bot.agent, bot.account)
+    } catch {
+      // The mirror records its own failures as account warnings.
+    }
+    return bot
+  })
   // Bot administration (BENCHMARK §1): delete archives the bot's folder
   // under the trash dir (the account is untouched) and removes its
   // out-of-home memory history; rename rewrites the record in place
@@ -776,7 +836,10 @@ void app.whenReady().then(() => {
       listAccounts().map(async (account) => ({
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name)
+        identity: getAccountIdentity(account.provider, account.name),
+        configSync: readConfigSyncState(account.provider, account.name),
+        agyAuthSummary:
+          account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
       }))
     )
   )
@@ -784,13 +847,115 @@ void app.whenReady().then(() => {
     'accounts:create',
     async (_event, input: CreateAccountInput): Promise<AccountSummary> => {
       const account = createAccount(input)
+      // Config inheritance starts at creation (batch L, F3): the
+      // account home opens with the owner's real config mirrored in.
+      syncAccountConfig(account.provider, account.name)
       return {
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name)
+        identity: getAccountIdentity(account.provider, account.name),
+        configSync: readConfigSyncState(account.provider, account.name),
+        agyAuthSummary:
+          account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
       }
     }
   )
+  // Re-run one account's config mirror on demand (batch L, F3): the
+  // account card's refresh, for when the owner just edited the real
+  // config and wants the account to follow now.
+  ipcMain.handle(
+    'accounts:refreshConfig',
+    async (_event, target: LoginTarget): Promise<AccountSummary> => {
+      const state = syncAccountConfig(target.provider, target.name)
+      const account = listAccounts().find(
+        (entry) => entry.provider === target.provider && entry.name === target.name
+      )
+      if (!account) throw new Error(`Unknown account: ${target.provider}/${target.name}`)
+      return {
+        ...account,
+        loginStatus: await getLoginStatus(account.provider, account.name),
+        identity: getAccountIdentity(account.provider, account.name),
+        configSync: state,
+        agyAuthSummary:
+          account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
+      }
+    }
+  )
+  // The agy sign-in method (batch L, F9): the method choice lives on
+  // the account record; the API key is sealed by agy-auth and never
+  // crosses IPC back out — only its existence is reported.
+  ipcMain.handle(
+    'accounts:setAgyAuth',
+    (_event, target: LoginTarget, patch: Partial<AgyAuthSettings>) => {
+      if (target.provider !== 'antigravity') {
+        throw new Error('サインイン方法の選択は Antigravity のアカウントだけです。')
+      }
+      setAgyAuth(target.name, patch)
+      return agyAuthSummary(target.name)
+    }
+  )
+  ipcMain.handle(
+    'accounts:setAgyApiKey',
+    async (_event, target: LoginTarget, apiKey: string) => {
+      if (target.provider !== 'antigravity') {
+        throw new Error('Gemini API キーは Antigravity のアカウントだけです。')
+      }
+      await saveAgyApiKey(target.name, apiKey)
+      setAgyAuth(target.name, { method: 'gemini-api-key' })
+      return agyAuthSummary(target.name)
+    }
+  )
+  ipcMain.handle('accounts:clearAgyApiKey', (_event, target: LoginTarget) => {
+    if (target.provider !== 'antigravity') {
+      throw new Error('Gemini API キーは Antigravity のアカウントだけです。')
+    }
+    clearAgyApiKey(target.name)
+    return agyAuthSummary(target.name)
+  })
+  // Agent-CLI updates (batch L, F4): the check is gated by the host
+  // toggle; running an update is always the owner's explicit press.
+  ipcMain.handle(
+    'agents:updateCheck',
+    async (): Promise<CliUpdateStatus[]> => {
+      if (!getCliUpdateChecks()) return []
+      return Promise.all(
+        (['claude-code', 'codex', 'antigravity'] as AgentKind[]).map((kind) =>
+          checkCliUpdate(kind)
+        )
+      )
+    }
+  )
+  ipcMain.handle(
+    'agents:runUpdate',
+    (_event, kind: AgentKind): Promise<CliUpdateRunResult> => runCliUpdate(kind)
+  )
+  // The host integration settings (batch L, F4/F5): keep-awake mode
+  // and the CLI update-check toggle, on the ホスト settings page.
+  ipcMain.handle('app:getHostIntegration', () => ({
+    computerAwakeMode: getComputerAwakeMode(),
+    cliUpdateChecks: getCliUpdateChecks(),
+    keepAwakeActive: keepAwake.active
+  }))
+  ipcMain.handle(
+    'app:setComputerAwakeMode',
+    (_event, mode: ComputerAwakeMode) => {
+      const settings = setComputerAwakeMode(mode)
+      keepAwake.setMode(settings.computerAwakeMode)
+      return {
+        computerAwakeMode: settings.computerAwakeMode,
+        cliUpdateChecks: settings.cliUpdateChecks,
+        keepAwakeActive: keepAwake.active
+      }
+    }
+  )
+  ipcMain.handle('app:setCliUpdateChecks', (_event, enabled: boolean) => {
+    const settings = setCliUpdateChecks(enabled)
+    return {
+      computerAwakeMode: settings.computerAwakeMode,
+      cliUpdateChecks: settings.cliUpdateChecks,
+      keepAwakeActive: keepAwake.active
+    }
+  })
   ipcMain.handle('accounts:delete', async (_event, target: LoginTarget) => {
     // Delete guard: an account with a login flow in flight is not
     // deleted mid-flow — the flow writes credentials into the very
@@ -934,7 +1099,12 @@ void app.whenReady().then(() => {
     (
       _event,
       botName: string,
-      projects: Array<{ path: string; name?: string }>,
+      projects: Array<{
+        path: string
+        name?: string
+        env?: Record<string, string>
+        secrets?: import('./project-env').ProjectSecretDeclaration[]
+      }>,
       defaultProject?: string | null
     ): Promise<BotSummary> => botSummary(updateBotProjects(botName, projects, defaultProject))
   )
@@ -1477,12 +1647,27 @@ void app.whenReady().then(() => {
       setOrchestrationSettings(patch)
   )
 
+  // Keep-awake takes the stored mode before any work starts (F5).
+  keepAwake.setMode(getComputerAwakeMode())
+
+  // Config inheritance's boot pass (batch L, F3): every account's
+  // mirror follows the owner's real config, and a source that broke
+  // while the app was closed lands as the account's warning.
+  syncAllAccountConfigs(listAccounts())
+
   scheduler?.start()
 
   // Restart survival for the chat side: rebuild every bot's run state
   // from its queue log and re-arm any usage-limit auto-continue that
   // was pending when the app closed (sessions.restoreContinues).
   sessions.restoreContinues(listBots())
+
+  // Restart survival for worker tasks (batch L, D7 extension):
+  // mid-flight tasks continue on their workers — before the first
+  // listing settles stale records the ordinary way — and finished
+  // one-shot worktrees get their auto-clean decision.
+  workers.resumeInterruptedWork(listBots())
+  void workers.sweepFinishedWorktrees(listBots())
 
   // The item board's attention seed: bots with items waiting in
   // Needs you join the dock badge from the start (silently — the
@@ -1529,6 +1714,7 @@ app.on('before-quit', () => {
   logins.disposeAll()
   workers.disposeAll()
   orchestration.dispose()
+  keepAwake.dispose()
 })
 
 app.on('window-all-closed', () => {

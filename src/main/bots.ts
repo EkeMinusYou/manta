@@ -38,6 +38,7 @@ import type { PermissionChoice, PermissionMode } from './permission-modes'
 export type { PermissionChoice, PermissionMode }
 import { normalizeMcpServer, type McpServerConfig } from './mcp'
 export type { McpServerConfig }
+import { assertProjectEnvShape } from './project-env'
 import {
   isPermissionChoice,
   migrateLegacyPermissionMode
@@ -81,6 +82,19 @@ export interface ProjectRef {
   /** Display name; defaults to the folder's base name. */
   name: string
   kind: ProjectKind
+  /**
+   * Environment the project's worker runs carry (batch L, F8;
+   * project-env.ts): literal values, injected into the worker
+   * process env at run start. Configuration, not secrets — safe to
+   * show in the UI.
+   */
+  env?: Record<string, string>
+  /**
+   * Secret declarations (batch L, F8): names whose VALUES live in
+   * the macOS Keychain and are resolved in main at run start. Only
+   * the declaration is stored here — never a value.
+   */
+  secrets?: import('./project-env').ProjectSecretDeclaration[]
 }
 
 /**
@@ -998,13 +1012,50 @@ function normalizeProjects(raw: unknown): ProjectRef[] {
     if (typeof path !== 'string' || !path) continue
     if (projects.some((project) => project.path === path)) continue
     const name = entry['name']
+    const env = normalizeProjectEnv(entry['env'])
+    const secrets = normalizeProjectSecrets(entry['secrets'])
     projects.push({
       path,
       name: typeof name === 'string' && name.trim() ? name : basename(path),
-      kind: entry['kind'] === 'git' ? 'git' : 'folder'
+      kind: entry['kind'] === 'git' ? 'git' : 'folder',
+      ...(env ? { env } : {}),
+      ...(secrets ? { secrets } : {})
     })
   }
   return projects
+}
+
+/** A project's literal env map, read back: string values only, empty = absent. */
+function normalizeProjectEnv(raw: unknown): Record<string, string> | undefined {
+  if (!isRecordValue(raw)) return undefined
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') env[key] = value
+  }
+  return Object.keys(env).length > 0 ? env : undefined
+}
+
+/** A project's secret declarations, read back (declarations only, never values). */
+function normalizeProjectSecrets(
+  raw: unknown
+): import('./project-env').ProjectSecretDeclaration[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const secrets: import('./project-env').ProjectSecretDeclaration[] = []
+  for (const entry of raw) {
+    if (!isRecordValue(entry)) continue
+    const name = entry['name']
+    const service = entry['keychainService']
+    if (typeof name !== 'string' || !name) continue
+    if (typeof service !== 'string' || !service) continue
+    const account = entry['keychainAccount']
+    secrets.push({
+      name,
+      keychainService: service,
+      ...(typeof account === 'string' && account ? { keychainAccount: account } : {}),
+      ...(entry['required'] === true ? { required: true } : {})
+    })
+  }
+  return secrets.length > 0 ? secrets : undefined
 }
 
 /**
@@ -1065,7 +1116,12 @@ export function detectProjectKind(path: string): ProjectKind {
  */
 export function updateBotProjects(
   name: string,
-  input: Array<{ path: string; name?: string }>,
+  input: Array<{
+    path: string
+    name?: string
+    env?: Record<string, string>
+    secrets?: import('./project-env').ProjectSecretDeclaration[]
+  }>,
   defaultProject?: string | null
 ): BotDefinition {
   const bot = readBot(name)
@@ -1087,7 +1143,20 @@ export function updateBotProjects(
     }
     if (projects.some((project) => project.path === path)) continue
     const display = typeof entry.name === 'string' ? entry.name.trim() : ''
-    projects.push({ path, name: display || basename(path), kind: detectProjectKind(path) })
+    const candidate: ProjectRef = {
+      path,
+      name: display || basename(path),
+      kind: detectProjectKind(path),
+      ...(entry.env && Object.keys(entry.env).length > 0 ? { env: { ...entry.env } } : {}),
+      ...(entry.secrets && entry.secrets.length > 0
+        ? { secrets: entry.secrets.map((secret) => ({ ...secret })) }
+        : {})
+    }
+    // The env/secret shape is validated at save time (batch L, F8):
+    // a reserved name or a value-less declaration is refused here,
+    // not discovered at run start.
+    assertProjectEnvShape(candidate)
+    projects.push(candidate)
   }
   if (defaultProject !== undefined) {
     if (defaultProject !== null && !projects.some((p) => p.path === defaultProject)) {

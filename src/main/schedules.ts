@@ -128,6 +128,14 @@ export interface ScheduleDefinition {
   nextRunAt: string | null
   /** The conversation thread of the most recent run, when it has one. */
   lastThreadId?: string | null
+  /**
+   * Restart continuation guard (batch L, D7 extension): the firedAt
+   * of the interrupted run this schedule has already re-fired once
+   * after a restart. A run is continued at most once — if the
+   * continuation itself dies with the app, it settles as interrupted
+   * and is not re-fired again (Orca's resume-once rule).
+   */
+  restartContinuedFor?: string | null
 }
 
 /** The renderer's view of a schedule: the definition is the summary. */
@@ -178,6 +186,8 @@ export interface ScheduleRunRecord {
   detail?: string
   /** The conversation thread the run executed in, when it fired. */
   threadId?: string
+  /** This record's run was a post-restart continuation (batch L). */
+  restartContinuation?: boolean
 }
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -325,7 +335,10 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
         ? (lastRunStatus as ScheduleRunStatus)
         : null,
     nextRunAt: typeof raw['nextRunAt'] === 'string' ? raw['nextRunAt'] : null,
-    lastThreadId: typeof raw['lastThreadId'] === 'string' ? raw['lastThreadId'] : null
+    lastThreadId: typeof raw['lastThreadId'] === 'string' ? raw['lastThreadId'] : null,
+    ...(typeof raw['restartContinuedFor'] === 'string' && raw['restartContinuedFor']
+      ? { restartContinuedFor: raw['restartContinuedFor'] }
+      : {})
   }
 }
 
@@ -570,7 +583,10 @@ export function setBotSchedules(
       lastRunAt: kept?.lastRunAt ?? null,
       lastRunStatus: kept?.lastRunStatus ?? null,
       nextRunAt: null,
-      lastThreadId: kept?.lastThreadId ?? null
+      lastThreadId: kept?.lastThreadId ?? null,
+      ...(kept?.restartContinuedFor
+        ? { restartContinuedFor: kept.restartContinuedFor }
+        : {})
     }
     // The stored next run is kept only while it is still ahead; one
     // already in the past (the app was closed, a hand edit) is
@@ -914,6 +930,9 @@ function scanRunHistory(path: string): { records: ScheduleRunRecord[]; corruptCo
         ...(typeof parsed['detail'] === 'string' ? { detail: parsed['detail'] } : {}),
         ...(typeof parsed['threadId'] === 'string' && parsed['threadId']
           ? { threadId: parsed['threadId'] }
+          : {}),
+        ...(parsed['restartContinuation'] === true
+          ? { restartContinuation: true }
           : {})
       })
     } else {
@@ -966,6 +985,8 @@ interface PendingRun {
   /** The slot the run fired for (its due time, which may be in the past). */
   slotAt: string
   threadId: string
+  /** This run is a post-restart continuation (batch L). */
+  restartContinuation?: boolean
 }
 
 export interface SchedulerDeps {
@@ -1061,17 +1082,41 @@ export class Scheduler {
       let changed = false
       for (const schedule of schedules) {
         if (schedule.lastRunStatus === 'running') {
+          // Restart survival (batch L, D7 extension — Orca resumes
+          // work on restart): the interrupted run is re-fired ONCE
+          // as a continuation, in a fresh thread with the
+          // interruption stated in front of the prompt. The guard is
+          // written before the firing, so a second death during the
+          // continuation settles instead of looping. A paused bot's
+          // run does not continue (its schedules never fire while
+          // paused); it settles with the plain interruption record.
+          const interruptedAt = schedule.lastRunAt ?? now.toISOString()
+          const willContinue =
+            !bot.paused && schedule.restartContinuedFor !== interruptedAt
           schedule.lastRunStatus = 'failed'
           changed = true
           this.recordRun(bot.name, {
             scheduleId: schedule.id,
             name: schedule.name,
-            firedAt: schedule.lastRunAt ?? now.toISOString(),
+            firedAt: interruptedAt,
             finishedAt: now.toISOString(),
             status: 'failed',
-            detail: 'アプリの再起動で中断されました。',
+            detail: willContinue
+              ? 'アプリの再起動で中断されました。再起動後に継続実行されました。'
+              : 'アプリの再起動で中断されました。',
             ...(schedule.lastThreadId ? { threadId: schedule.lastThreadId } : {})
           })
+          if (willContinue) {
+            schedule.restartContinuedFor = interruptedAt
+            writeSchedules(bot.name, schedules)
+            this.fire(bot, schedule, schedules, now, now, true, {
+              promptOverride:
+                '[アプリの再起動で中断された実行の継続]\n' +
+                '前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください。\n\n元の指示:\n' +
+                schedule.prompt,
+              restartContinuation: true
+            })
+          }
         }
         if (!schedule.enabled) continue
         if (this.judgeDue(bot, schedule, schedules, now)) changed = true
@@ -1251,7 +1296,8 @@ export class Scheduler {
     schedules: ScheduleDefinition[],
     slot: Date,
     now: Date,
-    manual = false
+    manual = false,
+    opts: { promptOverride?: string; restartContinuation?: boolean } = {}
   ): void {
     if (!manual) {
       schedule.lastRunAt = now.toISOString()
@@ -1268,7 +1314,7 @@ export class Scheduler {
     const threadId = this.sessions.runScheduled(
       bot,
       { id: schedule.id, name: schedule.name },
-      schedule.prompt,
+      opts.promptOverride ?? schedule.prompt,
       (outcome) => this.finalizeRun(threadId, outcome),
       {
         ...(schedule.model !== undefined ? { model: schedule.model } : {}),
@@ -1281,7 +1327,8 @@ export class Scheduler {
       scheduleId: schedule.id,
       name: schedule.name,
       slotAt: slot.toISOString(),
-      threadId
+      threadId,
+      ...(opts.restartContinuation ? { restartContinuation: true } : {})
     })
     writeSchedules(bot.name, schedules)
     this.emit(bot.name, schedules)
@@ -1299,7 +1346,8 @@ export class Scheduler {
       finishedAt: this.nowFn().toISOString(),
       status: outcome,
       ...(outcome === 'cancelled' ? { detail: '所有者が取り消しました。' } : {}),
-      threadId: run.threadId
+      threadId: run.threadId,
+      ...(run.restartContinuation ? { restartContinuation: true } : {})
     })
     const schedules = listSchedules(run.botName)
     const schedule = schedules.find((s) => s.id === run.scheduleId)

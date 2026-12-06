@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { accountDir, listAccounts } from './accounts'
+import { agyMethodIdentityEmail, agyMethodLoggedIn } from './agy-auth'
 import type { AgentKind } from './bots'
 import { probeClaudeKeychain } from './keychain'
 
@@ -199,8 +200,14 @@ export async function getLoginStatus(
       return claudeStatus(dir)
     case 'codex':
       return codexStatus(dir)
-    case 'antigravity':
+    case 'antigravity': {
+      // A method account (batch L, F9 — Gemini API key / Agent
+      // Platform) is judged by its own store, not the OAuth token
+      // file: a sealed key's existence, an ADC file's existence.
+      const method = agyMethodLoggedIn(accountName)
+      if (method !== null) return { loggedIn: method }
       return agyStatus(dir)
+    }
   }
 }
 
@@ -329,7 +336,14 @@ function readAgyCredentialIdentity(dir: string): { email?: string; subject?: str
   return raw === null ? null : agyCredentialIdentity(raw)
 }
 
-function agyIdentity(dir: string): AccountIdentity | null {
+function agyIdentity(dir: string, accountName: string): AccountIdentity | null {
+  // A method account (batch L, F9) names itself from its own store:
+  // an Agent Platform service account's client_email; an API key
+  // names nobody. Undefined means the Google flow — the token read.
+  const methodEmail = agyMethodIdentityEmail(accountName)
+  if (methodEmail !== undefined) {
+    return methodEmail ? { email: methodEmail } : null
+  }
   const identity = readAgyCredentialIdentity(dir)
   return identity?.email ? { email: identity.email } : null
 }
@@ -345,7 +359,7 @@ export function getAccountIdentity(
     case 'codex':
       return codexIdentity(dir)
     case 'antigravity':
-      return agyIdentity(dir)
+      return agyIdentity(dir, accountName)
   }
 }
 

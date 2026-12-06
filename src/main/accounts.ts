@@ -9,8 +9,10 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { agyAuthEnvironment, type AgyAuthSettings } from './agy-auth'
 import type { AccountIdentity, LoginStatus } from './auth'
 import type { AgentKind } from './bots'
+import type { ConfigSyncState } from './config-mirror'
 import { deleteClaudeKeychainCredentials } from './keychain'
 
 /**
@@ -41,6 +43,12 @@ export interface AccountDefinition {
    * simply lack it.
    */
   lastAuthenticatedAt?: string
+  /**
+   * Antigravity only (batch L, F9): the account's sign-in method
+   * (agy-auth.ts). Absent = the Google browser sign-in. The API key
+   * itself never lands here — it is sealed beside account.json.
+   */
+  agyAuth?: AgyAuthSettings
 }
 
 /** An account plus its current login state, as shown in the UI. */
@@ -48,6 +56,15 @@ export interface AccountSummary extends AccountDefinition {
   loginStatus: LoginStatus
   /** Who the account is signed in as, when its files say (display only). */
   identity: AccountIdentity | null
+  /**
+   * Config-inheritance state (batch L, F3; config-mirror.ts),
+   * assembled by the index.ts handlers. `warning` is the line the
+   * account card shows while the owner's real config can't be
+   * mirrored.
+   */
+  configSync?: ConfigSyncState | null
+  /** The agy sign-in method summary (batch L, F9), antigravity only. */
+  agyAuthSummary?: import('./agy-auth').AgyAuthSummary | null
 }
 
 export interface CreateAccountInput {
@@ -127,6 +144,24 @@ export function markAccountAuthenticated(
     ...account,
     lastAuthenticatedAt: new Date().toISOString()
   }
+  writeJsonFileAtomic(join(accountDir(provider, name), 'account.json'), updated)
+  return updated
+}
+
+/**
+ * Merge a patch into an account record (other fields preserved as
+ * stored). Returns the updated record, or null when the account does
+ * not exist. The generic form of markAccountAuthenticated, for
+ * settings that live on the record (the agy sign-in method, F9).
+ */
+export function updateAccountRecord(
+  provider: AgentKind,
+  name: string,
+  patch: Partial<AccountDefinition>
+): AccountDefinition | null {
+  const account = readAccount(provider, name)
+  if (!account) return null
+  const updated: AccountDefinition = { ...account, ...patch }
   writeJsonFileAtomic(join(accountDir(provider, name), 'account.json'), updated)
   return updated
 }
@@ -296,6 +331,18 @@ export function accountEnv(provider: AgentKind, name: string): Record<string, st
       // account folder (DESIGN.md §2 — verified on the real machine: a
       // scratch HOME does not see the real login and grows a fresh state
       // tree). The rest of the environment is inherited unchanged.
-      return { HOME: dir }
+      //
+      // Two additions ride on every agy launch (batch L):
+      // - AGY_CLI_DISABLE_AUTO_UPDATE (F4): Orca sets this in its agy
+      //   ACP launch spec so agy's background updater never replaces
+      //   the CLI mid-session (antigravity-acp-launch-spec.ts).
+      // - the sign-in method's credential environment (F9,
+      //   agy-auth.ts): a saved Gemini API key as GEMINI_API_KEY, or
+      //   the Agent Platform project/location/ADC projection.
+      return {
+        HOME: dir,
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        ...agyAuthEnvironment(name, process.env)
+      }
   }
 }

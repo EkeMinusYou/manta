@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
 import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
+import { getAgyAuth } from './agy-auth'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   findDuplicateAccount,
@@ -228,6 +229,33 @@ export class LoginManager {
   start(target: LoginTarget): void {
     const key = loginKey(target)
     if (this.processes.has(key)) return
+    // An agy account on an alternative sign-in method (batch L, F9)
+    // has no browser flow to run: the API key is pasted in the panel
+    // (saved sealed), and Agent Platform reads this Mac's ADC file.
+    // Starting the Google flow for such an account would sign it
+    // into the wrong thing, so the manager answers immediately with
+    // the method's own status and where its sign-in lives.
+    if (target.provider === 'antigravity') {
+      const method = getAgyAuth(target.name)
+      if (method && method.method !== 'google') {
+        void getLoginStatus(target.provider, target.name).then((status) => {
+          this.emit(target, {
+            type: 'done',
+            ok: status.loggedIn,
+            status,
+            message:
+              method.method === 'gemini-api-key'
+                ? status.loggedIn
+                  ? 'Gemini API キーでサインインしています。'
+                  : 'Gemini API キーが保存されていません。下の欄に貼り付けて保存してください。'
+                : status.loggedIn
+                  ? 'Google Agent Platform（この Mac の ADC）でサインインしています。'
+                  : 'この Mac に ADC（application_default_credentials.json）が見つかりません。gcloud auth application-default login で用意してください。'
+          })
+        })
+        return
+      }
+    }
     const binary = resolveAgentBinary(target.provider)
     if (!binary) {
       void getLoginStatus(target.provider, target.name).then((status) => {

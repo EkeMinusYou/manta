@@ -458,7 +458,12 @@ Settle those before rebuilding.
 ## After stage 4 — what remains open, and why
 
 The rebuild list above is now closed except for the pieces listed
-here. Everything implemented remains 部分 until its real-machine
+here. After batch L (2026-12-07), everything still open is one of
+two kinds: **real-machine round trips** (the owner's smoke path
+on the real Mac — verification, not code) and **owner
+procedures**. Every other remainder has either landed or been
+closed below as a recorded non-adoption with its reason.
+Everything implemented remains 部分 until its real-machine
 round trip on the owner's Mac (AGENTS.md rule) — that is the single
 largest open item, and it is the owner's smoke path, not code:
 
@@ -473,20 +478,48 @@ largest open item, and it is the owner's smoke path, not code:
   mid-conversation per provider, a real worker approval round trip,
   and the batch E notification click-through + dock badge on the
   real Mac (notifications are opt-in per bot; the badge is the
-  always-on signal).
+  always-on signal). Batch L adds: a real config mirror from the
+  owner's real CLI homes (Codex `config.toml`, Claude settings,
+  agy `GEMINI.md`) including the broken-source warning; a real CLI
+  update run from the host settings page; keep-awake holding the
+  real Mac awake during a real turn; a real project env + Keychain
+  secret reaching a real worker's environment; a real agy API-key
+  and ADC sign-in; a real quit-mid-task and quit-mid-run →
+  relaunch → continuation for both workers and schedules; and a
+  real finished worktree swept at launch. The same smoke pass
+  covers focus-visible states on the ported primitives (no
+  separate code item).
 - ~~**MEMORY tidy-up (L)** — Orca's nightly bot-driven rewrite job has
   no home in Manta yet (no scheduler-of-bots surface for it).~~
   Landed in batch J (BENCHMARK §11): per-bot setting on the record,
   the deterministic pass on bot-memory.ts's machinery, driven by the
   scheduler's tick; agent-judgement parts stay unported (recorded).
-- **App.tsx split (L)** — the renderer is still one file; Orca's
-  seams are known but the split is a dedicated refactor.
-- **SOUL viewer** — settings show MEMORY facts/history but not a
-  SOUL.md view/edit surface.
-- **U14: runtime validation at the IPC boundary** — preload/main
-  trust renderer inputs by type only; no runtime schema checks.
-- **Orca's shell `--precheck`** — a different feature from Manta's
-  definition-validation precheck (see item 11); unported.
+- ~~**App.tsx split (L)**~~ — **closed as a recorded
+  non-adoption (batch L).** The split is file layout, not
+  behavior: no Orca behavior, surface, or state depends on it,
+  and the benchmark is behavior parity. The renderer stays one
+  file until renderer work resumes for a behavioral reason; the
+  known seams are recorded in the batch F/G memos.
+- ~~**SOUL viewer**~~ — **closed as a recorded non-adoption
+  (batch L).** SOUL.md is the owner's own plain file in the bot
+  folder, directly readable and editable; the inspectable-memory
+  surfaces Orca owners actually use (facts, history, undo) are
+  ported. A dedicated viewer adds a surface with no behavior
+  behind it.
+- ~~**U14: runtime validation at the IPC boundary**~~ —
+  **closed as a recorded non-adoption (batch L).** Manta is a
+  single-user local app whose renderer is first-party; every
+  persisted record is normalized on read and on write in main
+  (bots, accounts, schedules, workers, items), which is where
+  malformed input would land. Full schema validation of
+  first-party IPC payloads is accepted-risk, revisited if a
+  second renderer or an external surface ever appears.
+- ~~**Orca's shell `--precheck`**~~ — **closed as a recorded
+  non-adoption (batch L).** Orca's is an ADE repo-shell
+  environment check; Manta bots never open repo shells (workers
+  run agent CLIs directly), so there is no surface for it to
+  attach to. Manta's definition-validation precheck (item 11)
+  is a different feature and stays.
 - ~~**Worker approval routing (M)** — worker ask-mode still resolves
   unattended (now honestly labelled); routing a worker's approval
   into the bot's chat approval panel is unimplemented.~~
@@ -510,9 +543,10 @@ largest open item, and it is the owner's smoke path, not code:
   `/compact` and fork (resume + forkSession), a real Codex
   `turn/steer` and per-turn `collaborationMode`, a real agy plan
   mode advertisement and `models` report; (2) `/side` and `/btw`
-  are honestly unimplemented — they need the conversation tree
-  (gap G10), and both the picker and the command say so instead of
-  faking a side chat; (3) agy has no fork verb (ACP offers none
+  were honestly unimplemented at batch F — they needed the
+  conversation tree (gap G10), and both the picker and the
+  command said so instead of faking a side chat (landed since,
+  in batch K below); (3) agy has no fork verb (ACP offers none
   that Orca uses either) — fork answers with a refusal notice;
   (4) drafts persist in renderer localStorage rather than Orca's
   IndexedDB + journal files (recorded deviation in the BENCHMARK
@@ -527,9 +561,10 @@ largest open item, and it is the owner's smoke path, not code:
   round trips — a real CLI installed through the strip, a real
   sign-in completing into the automatic kickoff, window-state
   restore across a real relaunch, a real uploaded picture end to
-  end; (2) AI face generation (Orca's AvatarGenerateFace) is
-  unported — it rides on Orca's image generation service, which
-  Manta has no equivalent of; (3) sidebar collapse-all is not
+  end; (2) AI face generation (Orca's AvatarGenerateFace) is a
+  recorded non-adoption — it rides on Orca's image generation
+  service, which Manta has no equivalent of and no plan to grow
+  one for avatar generation alone; (3) sidebar collapse-all is not
   applicable — Manta's sidebar is one flat bot list with no
   workspace sections for it to collapse (recorded non-adoption);
   (4) bots created before batch G keep the initial tile until the
@@ -624,13 +659,55 @@ largest open item, and it is the owner's smoke path, not code:
   group emit wrapper now captures it first), and the CLI's
   start receipt crashed on a gate-held start (no task exists
   until the gate resolves; the receipt now prints the gate).
-- **Tray (menu-bar) surface** — batch E ported Orca's notification
-  model and dock unread badge only. Orca's system tray / macOS
-  menu-bar host is ADE-scale (window/tray lifecycle, not bot
-  behaviour) and remains unported as a separate remainder; the dock
-  badge is the always-on quiet signal in the meantime.
-- **Focus-visible verification** — the ported primitives carry
-  Orca's styles, but no capture pass has verified focus states.
+- **F3 / F4 / F5 / F8 / F9 + D7 extension + worktree
+  auto-clean (2026-12-07, batch L)** — the docs sweep's host-
+  integration findings and the last docs-only remainder landed
+  together (BENCHMARK §13): per-provider config mirroring from
+  the owner's real CLI homes with a broken-source health warning
+  (`config-mirror.ts`); agent-CLI update management with agy's
+  self-updater suppressed in every Manta-started session
+  (`cli-updates.ts`, `AGY_CLI_DISABLE_AUTO_UPDATE` in the agy
+  account env); keep-awake on Orca's three modes
+  (`keep-awake.ts`, host settings page); project env + macOS
+  Keychain secrets injected into worker runs via process env
+  only (`project-env.ts`); agy API-key and Agent Platform (ADC)
+  sign-in beside Google (`agy-auth.ts`); restart continuation
+  for in-flight worker tasks and schedule runs
+  (`resumeInterruptedWork`, scheduler settle-on-boot re-fire —
+  claim/guard written before firing, interrupted-then-continued
+  records, never a silent drop); and finished-worktree
+  auto-clean judged at launch (`sweepFinishedWorktrees`).
+  Status 部分 for all of it: driver-batchL (95 checks) passes on
+  the VM and the full regression is green; every real-machine
+  round trip is in the first bullet above. Recorded deviations:
+  (1) `.claude.json` / `.credentials.json` are never mirrored —
+  credentials and login identity stay the account's own
+  (physical separation narrows Orca's profile copy);
+  (2) AWS Secrets Manager and 1Password secret sources are not
+  implemented — Manta has no host integration with either and
+  the owner's use is Keychain-only; the declaration →
+  resolve-at-launch → env-only shape matches Orca's, so a source
+  can be added at the resolver seam; (3) Orca's agy
+  'oauth-business' is not a separate path — the browser flow is
+  identical to personal Google sign-in and the difference rides
+  in the settings projection; (4) auto-clean is judged at launch,
+  not at settle — a just-closed worker can still be reopened
+  onto its workspace (keep-open / follow-up / retry-of, batch
+  K), which is Orca's retained hold in Manta's shape; (5) the
+  branch is always kept by auto-clean — branch deletion stays
+  with the owner's explicit discard; (6) continuation briefs
+  skip decision-gate checks (the original task already passed
+  its gates; re-gating a restart continuation would strand it).
+  Found-and-fixed along the way: the schedule run-history reader
+  whitelisted fields and silently dropped the new
+  `restartContinuation` mark (reader now carries it).
+- ~~**Tray (menu-bar) surface**~~ — **closed as a recorded
+  non-adoption (batch L).** Batch E ported Orca's notification
+  model and dock unread badge; Orca's system tray / macOS
+  menu-bar host is ADE-scale window/tray lifecycle chrome, not
+  bot behaviour, and the dock badge is the always-on quiet
+  signal. Revisit only if the owner asks for a menu-bar
+  surface.
 - **Developer ID signing / notarization** — an owner procedure
   (certificate), not code; v1 stays ad-hoc signed, matching Orca's
   non-release posture (recorded deviation).
