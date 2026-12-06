@@ -8,9 +8,10 @@ import { botDir } from './bots'
  * folder, next to bot.json:
  *
  * - `conversation.jsonl` — the chat journal: one JSON object per line,
- *   appended as the conversation happens (user messages, the final
- *   assistant text of each turn, and system/error lines). Append-only, the
- *   way Orca's conversation journal is; rows are never rewritten.
+ *   appended as the conversation happens (user messages, the assistant
+ *   text of each turn, system/error lines, and one compact line per
+ *   completed tool call). Append-only, the way Orca's conversation
+ *   journal is; rows are never rewritten.
  * - `session.json` — the provider session handles (Claude session id /
  *   Codex thread id) so a conversation can resume after an app restart.
  *
@@ -21,10 +22,18 @@ import { botDir } from './bots'
  */
 
 export interface JournalMessage {
-  role: 'user' | 'assistant' | 'system'
+  role: 'user' | 'assistant' | 'system' | 'tool'
   text: string
   /** ISO timestamp of when the line was recorded. */
   at: string
+  /**
+   * Tool entries (role 'tool') only: the tool's display name, and whether
+   * the call failed. One journal line is written per completed tool call,
+   * with `text` holding the one-line summary — enough for restored history
+   * to show what the bot did without replaying full tool output.
+   */
+  toolName?: string
+  failed?: boolean
 }
 
 export function journalPath(botName: string): string {
@@ -41,7 +50,10 @@ function isJournalMessage(value: unknown): value is JournalMessage {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
   return (
-    (record['role'] === 'user' || record['role'] === 'assistant' || record['role'] === 'system') &&
+    (record['role'] === 'user' ||
+      record['role'] === 'assistant' ||
+      record['role'] === 'system' ||
+      record['role'] === 'tool') &&
     typeof record['text'] === 'string'
   )
 }
@@ -65,11 +77,14 @@ export function loadJournal(botName: string): JournalMessage[] {
     try {
       const parsed: unknown = JSON.parse(line)
       if (isJournalMessage(parsed)) {
-        messages.push({
+        const message: JournalMessage = {
           role: parsed.role,
           text: parsed.text,
           at: typeof parsed.at === 'string' ? parsed.at : ''
-        })
+        }
+        if (typeof parsed.toolName === 'string') message.toolName = parsed.toolName
+        if (typeof parsed.failed === 'boolean') message.failed = parsed.failed
+        messages.push(message)
       }
     } catch {
       // Torn or corrupt line: skip it and keep the rest of the history.

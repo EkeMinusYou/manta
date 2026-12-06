@@ -22,6 +22,22 @@ export type SessionEvent =
   | { type: 'notice'; message: string }
   | { type: 'exit' }
   | {
+      /**
+       * A tool call the agent made, normalized from both providers'
+       * streams. `start` fires when the call is announced, `end` when its
+       * result is known; `id` correlates the two. `summary` is one human
+       * line (the command, the file, the pattern…); `detail` is the
+       * capped input (start) or output (end), when there is any.
+       */
+      type: 'tool'
+      phase: 'start' | 'end'
+      id: string
+      tool: string
+      summary: string
+      detail?: string
+      failed?: boolean
+    }
+  | {
       type: 'approval_request'
       requestId: string
       toolName: string
@@ -29,6 +45,9 @@ export type SessionEvent =
       detail: string
     }
   | { type: 'approval_resolved'; requestId: string; decision: ApprovalDecision | 'dismissed' }
+
+/** The tool-activity variant of SessionEvent, for producers of tool rows. */
+export type ToolSessionEvent = Extract<SessionEvent, { type: 'tool' }>
 
 type Emit = (event: SessionEvent) => void
 type Listener = (botName: string, event: SessionEvent) => void
@@ -150,6 +169,35 @@ function approvalDetail(input: Record<string, unknown>): string {
   return text.length > 2000 ? text.slice(0, 2000) + '\n…' : text
 }
 
+/** Cap for a tool result shown in the chat's expandable detail. */
+const TOOL_DETAIL_CAP = 4000
+
+function capToolDetail(text: string): string {
+  return text.length > TOOL_DETAIL_CAP ? text.slice(0, TOOL_DETAIL_CAP) + '\n…' : text
+}
+
+/**
+ * Flatten a Claude tool_result content — a plain string, or an array of
+ * content blocks of which only the text blocks are shown — into capped
+ * plain text for the tool row's detail.
+ */
+function toolResultText(content: unknown): string {
+  let text = ''
+  if (typeof content === 'string') {
+    text = content
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((block) =>
+        isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string'
+          ? block['text']
+          : ''
+      )
+      .filter(Boolean)
+      .join('\n')
+  }
+  return capToolDetail(text)
+}
+
 /**
  * Claude Code runs as one long-lived process per bot, speaking stream-json.
  * The process cwd is the bot home (the Orca shape), so the agent can read
@@ -188,6 +236,8 @@ class ClaudeSession implements BotSession {
   private textThisTurn = false
   /** Children whose exit was already handled by the resume fallback. */
   private silenced = new WeakSet<ChildProcess>()
+  /** Tool calls announced in the stream whose result has not arrived yet. */
+  private pendingTools = new Map<string, { tool: string; summary: string }>()
 
   constructor(
     private bot: BotDefinition,
@@ -260,6 +310,7 @@ class ClaudeSession implements BotSession {
         this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
       }
       this.pendingApprovals.clear()
+      this.pendingTools.clear()
       // A resume the provider no longer knows fails before any reply: retry
       // the turn on a fresh session instead of reporting an error.
       if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
@@ -308,6 +359,7 @@ class ClaudeSession implements BotSession {
         description?: string
       }
       event?: { type?: string; delta?: { type?: string; text?: string } }
+      message?: { role?: string; content?: unknown }
       is_error?: boolean
       result?: unknown
     }
@@ -327,6 +379,13 @@ class ClaudeSession implements BotSession {
       if (typeof msg.request_id === 'string' && this.pendingApprovals.delete(msg.request_id)) {
         this.emit({ type: 'approval_resolved', requestId: msg.request_id, decision: 'dismissed' })
       }
+    } else if (
+      (msg.type === 'assistant' || msg.type === 'user') &&
+      Array.isArray(msg.message?.content)
+    ) {
+      // Complete messages carry the tool blocks the text deltas skip:
+      // tool_use in assistant messages, tool_result in user messages.
+      this.handleContentBlocks(msg.message.content, msg.type)
     } else if (
       msg.type === 'stream_event' &&
       msg.event?.type === 'content_block_delta' &&
@@ -397,6 +456,55 @@ class ClaudeSession implements BotSession {
     this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
     this.send(this.pendingText)
     return true
+  }
+
+  /**
+   * Turn the tool blocks of complete stream messages into tool events.
+   * A tool_use block starts a row; its tool_result (matched by id) ends
+   * it. Text blocks are ignored here — text reaches the chat through the
+   * partial-message deltas. The approval channel is separate: a call the
+   * owner must approve still gets its own approval_request, and the row
+   * simply shows the call as running meanwhile.
+   */
+  private handleContentBlocks(content: unknown[], from: 'assistant' | 'user'): void {
+    for (const block of content) {
+      if (!isRecord(block)) continue
+      if (from === 'assistant' && block['type'] === 'tool_use') {
+        const id = typeof block['id'] === 'string' ? block['id'] : ''
+        if (!id || this.pendingTools.has(id)) continue
+        const tool =
+          typeof block['name'] === 'string' && block['name'] ? block['name'] : 'tool'
+        const input = isRecord(block['input']) ? block['input'] : {}
+        const summary = approvalSummary(tool, input)
+        this.pendingTools.set(id, { tool, summary })
+        this.emit({
+          type: 'tool',
+          phase: 'start',
+          id,
+          tool,
+          summary,
+          detail: approvalDetail(input)
+        })
+      } else if (from === 'user' && block['type'] === 'tool_result') {
+        const id = typeof block['tool_use_id'] === 'string' ? block['tool_use_id'] : ''
+        const pending = id ? this.pendingTools.get(id) : undefined
+        if (!pending) continue
+        this.pendingTools.delete(id)
+        // A tool result proves the session is alive and producing output;
+        // a later failure in this turn is not a forgotten-resume case.
+        this.textThisTurn = true
+        const detail = toolResultText(block['content'])
+        this.emit({
+          type: 'tool',
+          phase: 'end',
+          id,
+          tool: pending.tool,
+          summary: pending.summary,
+          ...(detail ? { detail } : {}),
+          failed: block['is_error'] === true
+        })
+      }
+    }
   }
 
   /**
@@ -479,6 +587,7 @@ class ClaudeSession implements BotSession {
     this.disposed = true
     this.turnActive = false
     this.pendingApprovals.clear()
+    this.pendingTools.clear()
     this.child?.kill()
     this.child = null
   }
@@ -495,6 +604,24 @@ class ClaudeSession implements BotSession {
  */
 /** A Codex turn that produces nothing for this long is treated as stalled. */
 const CODEX_TURN_TIMEOUT_MS = 120_000
+
+/** The subset of a Codex exec `--json` item this host reads. */
+interface CodexItem {
+  id?: string
+  type?: string
+  text?: string
+  command?: string
+  aggregated_output?: string
+  exit_code?: number | null
+  status?: string
+  changes?: { path?: string; kind?: string }[]
+  server?: string
+  tool?: string
+  query?: string
+  arguments?: unknown
+  result?: unknown
+  error?: unknown
+}
 
 class CodexSession implements BotSession {
   private threadId: string | null = null
@@ -517,6 +644,8 @@ class CodexSession implements BotSession {
   private resumeRetried = false
   /** An error line held back while a resume failure is still possible. */
   private heldError: string | null = null
+  /** Counter for synthesizing an item id when Codex omits one. */
+  private itemCounter = 0
 
   constructor(
     private bot: BotDefinition,
@@ -676,11 +805,109 @@ class CodexSession implements BotSession {
     }
   }
 
+  /**
+   * Normalize a Codex item into a tool event, for the item types that
+   * represent tool activity. Display names follow the Claude Code tool
+   * names where an equivalent exists, so a shell command is "Bash" in
+   * both chats. Returns null for items that are not tool activity
+   * (messages, reasoning, todo lists…).
+   */
+  private toolItemEvent(phase: 'start' | 'end', item: CodexItem): ToolSessionEvent | null {
+    const id =
+      typeof item.id === 'string' && item.id ? item.id : `codex-item-${++this.itemCounter}`
+    const failed =
+      phase === 'end' &&
+      (item.status === 'failed' ||
+        item.status === 'declined' ||
+        (typeof item.exit_code === 'number' && item.exit_code !== 0) ||
+        (item.error !== undefined && item.error !== null))
+    const endFields = phase === 'end' ? { failed } : {}
+    switch (item.type) {
+      case 'command_execution': {
+        const summary =
+          typeof item.command === 'string' && item.command ? item.command : 'command'
+        const detail =
+          phase === 'end' && typeof item.aggregated_output === 'string'
+            ? capToolDetail(item.aggregated_output)
+            : ''
+        return {
+          type: 'tool',
+          phase,
+          id,
+          tool: 'Bash',
+          summary,
+          ...(detail ? { detail } : {}),
+          ...endFields
+        }
+      }
+      case 'file_change': {
+        const changes = Array.isArray(item.changes) ? item.changes : []
+        const paths = changes
+          .map((change) => (typeof change?.path === 'string' ? change.path : ''))
+          .filter(Boolean)
+        const summary = paths.length > 0 ? paths.join(', ') : 'files'
+        const detail = capToolDetail(
+          changes
+            .map(
+              (change) =>
+                `${typeof change?.kind === 'string' ? change.kind : 'update'} ${typeof change?.path === 'string' ? change.path : ''}`
+            )
+            .join('\n')
+        )
+        return {
+          type: 'tool',
+          phase,
+          id,
+          tool: 'Edit',
+          summary,
+          ...(detail ? { detail } : {}),
+          ...endFields
+        }
+      }
+      case 'mcp_tool_call': {
+        const tool = typeof item.tool === 'string' && item.tool ? item.tool : 'mcp'
+        const summary =
+          typeof item.server === 'string' && item.server ? `${item.server} · ${tool}` : tool
+        let detail = ''
+        if (phase === 'start' && item.arguments !== undefined) {
+          detail = capToolDetail(JSON.stringify(item.arguments, null, 2) ?? '')
+        } else if (phase === 'end') {
+          if (item.error !== undefined && item.error !== null) {
+            detail = capToolDetail(
+              typeof item.error === 'string' ? item.error : JSON.stringify(item.error)
+            )
+          } else if (item.result !== undefined) {
+            detail = capToolDetail(
+              typeof item.result === 'string'
+                ? item.result
+                : (JSON.stringify(item.result, null, 2) ?? '')
+            )
+          }
+        }
+        return {
+          type: 'tool',
+          phase,
+          id,
+          tool,
+          summary,
+          ...(detail ? { detail } : {}),
+          ...endFields
+        }
+      }
+      case 'web_search': {
+        const summary = typeof item.query === 'string' && item.query ? item.query : 'search'
+        return { type: 'tool', phase, id, tool: 'WebSearch', summary, ...endFields }
+      }
+      default:
+        return null
+    }
+  }
+
   private handleLine(line: string): void {
     let msg: {
       type?: string
       thread_id?: string
-      item?: { type?: string; text?: string }
+      item?: CodexItem
       message?: string
     }
     try {
@@ -696,6 +923,18 @@ class CodexSession implements BotSession {
       if (typeof msg.item.text === 'string' && msg.item.text) {
         this.textThisTurn = true
         this.emit({ type: 'text', text: msg.item.text })
+      }
+    } else if (
+      (msg.type === 'item.started' || msg.type === 'item.completed') &&
+      msg.item &&
+      msg.item.type !== 'agent_message'
+    ) {
+      const event = this.toolItemEvent(msg.type === 'item.started' ? 'start' : 'end', msg.item)
+      if (event) {
+        // A completed tool call proves the turn is progressing on a live
+        // thread, so a later failure is not a forgotten-resume retry case.
+        if (event.phase === 'end') this.textThisTurn = true
+        this.emit(event)
       }
     } else if (msg.type === 'turn.completed') {
       this.sawTurnEnd = true
@@ -759,6 +998,23 @@ export class SessionManager {
           bot.name,
           (this.turnText.get(bot.name) ?? '') + event.text + (bot.agent === 'codex' ? '\n\n' : '')
         )
+        break
+      case 'tool':
+        // One compact journal line per completed tool call, written where
+        // it happened: any assistant text streamed before it is flushed
+        // first, so restored history keeps the turn's shape (text, tool,
+        // text) instead of merging everything into one bubble. The full
+        // tool output is not journaled — the summary is the record.
+        if (event.phase === 'end') {
+          flushAssistant()
+          appendJournal(bot.name, {
+            role: 'tool',
+            text: event.summary,
+            toolName: event.tool,
+            ...(event.failed ? { failed: true } : {}),
+            at: new Date().toISOString()
+          })
+        }
         break
       case 'turn_end':
         flushAssistant()

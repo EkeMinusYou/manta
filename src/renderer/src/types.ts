@@ -48,9 +48,12 @@ export type ApprovalDecision = 'allow' | 'deny'
 
 /** One persisted conversation line, as read back from the bot's journal. */
 export interface JournalMessage {
-  role: 'user' | 'assistant' | 'system'
+  role: 'user' | 'assistant' | 'system' | 'tool'
   text: string
   at: string
+  /** Tool lines only: the tool's display name, and whether it failed. */
+  toolName?: string
+  failed?: boolean
 }
 
 export type SessionEvent =
@@ -59,6 +62,15 @@ export type SessionEvent =
   | { type: 'error'; message: string }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
+  | {
+      type: 'tool'
+      phase: 'start' | 'end'
+      id: string
+      tool: string
+      summary: string
+      detail?: string
+      failed?: boolean
+    }
   | {
       type: 'approval_request'
       requestId: string

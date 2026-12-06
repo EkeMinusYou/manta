@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import type {
   AccountSummary,
   AgentKind,
@@ -9,9 +11,39 @@ import type {
   PermissionMode
 } from './types'
 
-interface ChatMessage {
-  role: 'user' | 'assistant' | 'system'
-  text: string
+/** One row of the chat: a message bubble, or a tool call's activity row. */
+type ChatItem =
+  | { kind: 'message'; role: 'user' | 'assistant' | 'system'; text: string }
+  | {
+      kind: 'tool'
+      id: string
+      tool: string
+      summary: string
+      detail?: string
+      state: 'running' | 'completed' | 'failed'
+      open: boolean
+    }
+
+type ToolItem = Extract<ChatItem, { kind: 'tool' }>
+
+function systemItem(text: string): ChatItem {
+  return { kind: 'message', role: 'system', text }
+}
+
+function appendSystem(list: ChatItem[], text: string): ChatItem[] {
+  return [...list, systemItem(text)]
+}
+
+/**
+ * A turn that ends (or a process that exits) with a tool row still marked
+ * running means the call's result never arrived; show it as failed rather
+ * than spinning forever.
+ */
+function closeRunningTools(list: ChatItem[]): ChatItem[] {
+  if (!list.some((item) => item.kind === 'tool' && item.state === 'running')) return list
+  return list.map((item) =>
+    item.kind === 'tool' && item.state === 'running' ? { ...item, state: 'failed' } : item
+  )
 }
 
 interface PendingApproval {
@@ -104,6 +136,52 @@ function LoginPanel(props: {
   )
 }
 
+/**
+ * Assistant replies render as Markdown (react-markdown + remark-gfm, the
+ * same stack Orca uses). Raw HTML in the reply is never rendered as HTML
+ * and link URLs go through react-markdown's protocol sanitization, so an
+ * agent's output cannot inject markup into the window; links open
+ * externally like the login panel's.
+ */
+function MarkdownMessage(props: { text: string }): React.JSX.Element {
+  return (
+    <div className="markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noreferrer">
+              {children}
+            </a>
+          )
+        }}
+      >
+        {props.text}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
+/**
+ * One tool call as a compact row: state mark, tool name, one-line summary.
+ * The capped input/output sits behind the row's expand toggle.
+ */
+function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Element {
+  const { item } = props
+  const mark = item.state === 'running' ? '…' : item.state === 'failed' ? '✗' : '✓'
+  return (
+    <div className={`tool-row ${item.state}`}>
+      <button className="tool-row-head" onClick={props.onToggle} disabled={!item.detail}>
+        <span className="tool-state">{mark}</span>
+        <span className="tool-name">{item.tool}</span>
+        <span className="tool-summary">{item.summary}</span>
+        {item.detail && <span className="tool-chevron">{item.open ? '▾' : '▸'}</span>}
+      </button>
+      {item.open && item.detail && <pre className="tool-detail">{item.detail}</pre>}
+    </div>
+  )
+}
+
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
@@ -119,7 +197,7 @@ export default function App(): React.JSX.Element {
   const [accountName, setAccountName] = useState('')
   const [accountProvider, setAccountProvider] = useState<AgentKind>('claude-code')
   const [accountError, setAccountError] = useState<string | null>(null)
-  const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({})
+  const [messages, setMessages] = useState<Record<string, ChatItem[]>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
@@ -152,7 +230,18 @@ export default function App(): React.JSX.Element {
             if ((prev[bot.name] ?? []).length > 0) return prev
             return {
               ...prev,
-              [bot.name]: history.map((entry) => ({ role: entry.role, text: entry.text }))
+              [bot.name]: history.map((entry, index): ChatItem =>
+                entry.role === 'tool'
+                  ? {
+                      kind: 'tool',
+                      id: `history-${index}`,
+                      tool: entry.toolName ?? 'tool',
+                      summary: entry.text,
+                      state: entry.failed ? 'failed' : 'completed',
+                      open: false
+                    }
+                  : { kind: 'message', role: entry.role, text: entry.text }
+              )
             }
           })
         }
@@ -173,23 +262,69 @@ export default function App(): React.JSX.Element {
         setMessages((prev) => {
           const list = [...(prev[botName] ?? [])]
           const last = list[list.length - 1]
-          if (last && last.role === 'assistant') {
+          if (last && last.kind === 'message' && last.role === 'assistant') {
             list[list.length - 1] = { ...last, text: last.text + event.text }
           } else {
-            list.push({ role: 'assistant', text: event.text })
+            list.push({ kind: 'message', role: 'assistant', text: event.text })
           }
           return { ...prev, [botName]: list }
+        })
+      } else if (event.type === 'tool') {
+        setMessages((prev) => {
+          const list = prev[botName] ?? []
+          if (event.phase === 'start') {
+            if (list.some((item) => item.kind === 'tool' && item.id === event.id)) {
+              return prev
+            }
+            return {
+              ...prev,
+              [botName]: [
+                ...list,
+                {
+                  kind: 'tool',
+                  id: event.id,
+                  tool: event.tool,
+                  summary: event.summary,
+                  detail: event.detail,
+                  state: 'running',
+                  open: false
+                }
+              ]
+            }
+          }
+          let found = false
+          const next = list.map((item) => {
+            if (item.kind !== 'tool' || item.id !== event.id) return item
+            found = true
+            return {
+              ...item,
+              state: event.failed ? ('failed' as const) : ('completed' as const),
+              detail: event.detail ?? item.detail
+            }
+          })
+          if (!found) {
+            next.push({
+              kind: 'tool',
+              id: event.id,
+              tool: event.tool,
+              summary: event.summary,
+              detail: event.detail,
+              state: event.failed ? 'failed' : 'completed',
+              open: false
+            })
+          }
+          return { ...prev, [botName]: next }
         })
       } else if (event.type === 'error') {
         setMessages((prev) => ({
           ...prev,
-          [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
+          [botName]: appendSystem(closeRunningTools(prev[botName] ?? []), event.message)
         }))
         setBusy((prev) => ({ ...prev, [botName]: false }))
       } else if (event.type === 'notice') {
         setMessages((prev) => ({
           ...prev,
-          [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
+          [botName]: appendSystem(prev[botName] ?? [], event.message)
         }))
       } else if (event.type === 'approval_request') {
         setApprovals((prev) => {
@@ -215,9 +350,17 @@ export default function App(): React.JSX.Element {
         }))
       } else if (event.type === 'turn_end') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: closeRunningTools(prev[botName] ?? [])
+        }))
       } else if (event.type === 'exit') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setApprovals((prev) => ({ ...prev, [botName]: [] }))
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: closeRunningTools(prev[botName] ?? [])
+        }))
       }
     })
     return off
@@ -252,10 +395,7 @@ export default function App(): React.JSX.Element {
           setMessages((prev) => {
             const next = { ...prev }
             for (const bot of users) {
-              next[bot.name] = [
-                ...(next[bot.name] ?? []),
-                { role: 'system', text: event.message }
-              ]
+              next[bot.name] = appendSystem(next[bot.name] ?? [], event.message)
             }
             return next
           })
@@ -352,7 +492,7 @@ export default function App(): React.JSX.Element {
       setMessages((prev) => {
         const next = { ...prev }
         for (const bot of users) {
-          next[bot.name] = [...(next[bot.name] ?? []), { role: 'system', text: message }]
+          next[bot.name] = appendSystem(next[bot.name] ?? [], message)
         }
         return next
       })
@@ -408,10 +548,10 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       setMessages((prev) => ({
         ...prev,
-        [botName]: [
-          ...(prev[botName] ?? []),
-          { role: 'system', text: err instanceof Error ? err.message : String(err) }
-        ]
+        [botName]: appendSystem(
+          prev[botName] ?? [],
+          err instanceof Error ? err.message : String(err)
+        )
       }))
     }
   }
@@ -441,8 +581,8 @@ export default function App(): React.JSX.Element {
       ...prev,
       [botName]: [
         ...(prev[botName] ?? []),
-        { role: 'user', text },
-        { role: 'assistant', text: '' }
+        { kind: 'message', role: 'user', text },
+        { kind: 'message', role: 'assistant', text: '' }
       ]
     }))
     setBusy((prev) => ({ ...prev, [botName]: true }))
@@ -451,13 +591,22 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       setMessages((prev) => ({
         ...prev,
-        [botName]: [
-          ...(prev[botName] ?? []),
-          { role: 'system', text: err instanceof Error ? err.message : String(err) }
-        ]
+        [botName]: appendSystem(
+          prev[botName] ?? [],
+          err instanceof Error ? err.message : String(err)
+        )
       }))
       setBusy((prev) => ({ ...prev, [botName]: false }))
     }
+  }
+
+  const toggleTool = (botName: string, id: string): void => {
+    setMessages((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).map((item) =>
+        item.kind === 'tool' && item.id === id ? { ...item, open: !item.open } : item
+      )
+    }))
   }
 
   const sidebarLoginRuns = Object.values(loginRuns).filter(
@@ -683,11 +832,23 @@ export default function App(): React.JSX.Element {
                   </p>
                 </div>
               )}
-              {currentMessages.map((message, index) => (
-                <div key={index} className={`message ${message.role}`}>
-                  {message.text || (message.role === 'assistant' && currentBusy ? '…' : '')}
-                </div>
-              ))}
+              {currentMessages.map((item, index) =>
+                item.kind === 'tool' ? (
+                  <ToolRow
+                    key={item.id}
+                    item={item}
+                    onToggle={() => current && toggleTool(current.name, item.id)}
+                  />
+                ) : (
+                  <div key={index} className={`message ${item.role}`}>
+                    {item.role === 'assistant' && item.text ? (
+                      <MarkdownMessage text={item.text} />
+                    ) : (
+                      item.text || (item.role === 'assistant' && currentBusy ? '…' : '')
+                    )}
+                  </div>
+                )
+              )}
               <div ref={messagesEndRef} />
             </div>
             {currentApprovals.map((approval) => (
