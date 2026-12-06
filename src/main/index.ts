@@ -38,7 +38,9 @@ import {
   type CreateBotInput,
   type WorkerDefinitionInput
 } from './bots'
+import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { BotNotificationService } from './notifications'
+import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
 import {
   getChatAppearance,
@@ -321,11 +323,33 @@ const items = new ItemManager(
   }
 )
 
+/**
+ * Bot proposals (proposals.ts, F10): a bot proposes another bot; the
+ * record waits here until the owner's Create press runs createBot.
+ * Changes broadcast to the renderer (its Needs you rows carry the
+ * Create/Dismiss buttons), and pending counts feed the badge.
+ */
+const proposals = new ProposalManager({
+  onChange: () => broadcast('proposals:event', {}),
+  onAttention: (botName, count) => notifications.setProposalAttention(botName, count)
+})
+
 // The bot-facing CLI's local endpoint (orchestration-server.ts): the
 // same WorkerManager and ItemManager behind a Unix socket in
 // MANTA_HOME, so a bot's `./manta` launcher reaches exactly the
-// machinery the UI uses.
-const orchestration = new OrchestrationServer(workers, items)
+// machinery the UI uses. The batch-I ports add the live Scheduler
+// (bot-run automations), the proposal store, and the session host
+// line (import cards).
+const orchestration = new OrchestrationServer(workers, items, {
+  scheduler: {
+    runNow: (botName, scheduleId) => {
+      if (!scheduler) throw new Error('Scheduler is not running')
+      return scheduler.runNow(botName, scheduleId)
+    }
+  },
+  proposals,
+  sessions
+})
 
 function findBot(botName: string) {
   const bot = listBots().find((candidate) => candidate.name === botName)
@@ -1100,6 +1124,40 @@ void app.whenReady().then(() => {
       return scheduler.cancelRun(botName, scheduleId)
     }
   )
+  // Bot proposals (proposals.ts, F10): the owner's two decisions.
+  // Create runs the ordinary creation path and answers with the new
+  // bot's summary, so the renderer can select it and start the
+  // streamlined login flow when the proposal named no account.
+  ipcMain.handle('proposals:list', () => listProposals())
+  ipcMain.handle(
+    'proposals:create',
+    async (_event, proposalId: string): Promise<BotSummary> => {
+      const { bot } = proposals.createFromProposal(proposalId)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle('proposals:dismiss', (_event, proposalId: string) =>
+    proposals.dismissProposal(proposalId)
+  )
+  // Import discovery (bot-import.ts, D3): the other apps' bots on
+  // this computer, from folder names and one name line only.
+  ipcMain.handle('bots:importSources', () => findBotImportSources())
+  // An import Update: the owner asks an already-imported bot to
+  // re-read its predecessor and post a fresh (delta) plan. Delivered
+  // as a host message in the bot's own conversation — the same wake
+  // shape worker and item notices use.
+  ipcMain.handle('bots:requestImportUpdate', (_event, botName: string): void => {
+    const bot = findBot(botName)
+    if (!bot.importedFrom) throw new Error(`Bot "${botName}" was not imported`)
+    const app = BOT_IMPORT_APP_LABELS[bot.importedFrom.app]
+    sessions.send(
+      bot,
+      `[Manta: your owner asked for an import update from ${app}. Its files are in ${bot.importedFrom.path}. ` +
+        'Re-read the old bot through `./manta bot import-read`, post an updated plan with `./manta bot import-plan` ' +
+        '(set "again": true and put what is already here in the "already" group), and wait for your owner\u2019s answer before changing anything.]'
+    )
+  })
+
   // One scheduled run's conversation thread, read from its own journal
   // stream under the bot's threads/ folder (journal.ts scopes).
   ipcMain.handle(
@@ -1123,6 +1181,12 @@ void app.whenReady().then(() => {
   // seed never raises a notification).
   for (const bot of listBots()) {
     notifications.seedItemAttention(bot.name, items.needsYouCount(bot))
+  }
+
+  // The proposal attention seed: pending bot proposals join the
+  // badge the same way (silently).
+  for (const [botName, count] of proposals.pendingCounts()) {
+    notifications.seedProposalAttention(botName, count)
   }
 
   // The bot-facing CLI: point the generated `./manta` launchers at

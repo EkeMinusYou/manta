@@ -92,6 +92,8 @@ export class BotNotificationService {
   private unseenFailures = new Set<string>()
   /** botName → its bot items currently in Needs you (items.ts syncs the count). */
   private itemAttention = new Map<string, number>()
+  /** botName → its pending bot proposals (proposals.ts syncs the count, batch I). */
+  private proposalAttention = new Map<string, number>()
   private badgeCount = -1
 
   constructor(private ports: NotificationPorts) {}
@@ -151,12 +153,35 @@ export class BotNotificationService {
     this.syncBadge()
   }
 
+  /**
+   * A bot's pending bot-proposal count, synced from the proposal
+   * store (proposals.ts): a proposal is durable owner-facing news
+   * exactly like a Needs you item — the count is set, not
+   * incremented; a rise is blocked news; the badge follows either
+   * way. The seed variant is badge-only, as with items.
+   */
+  setProposalAttention(botName: string, count: number): void {
+    const before = this.proposalAttention.get(botName) ?? 0
+    if (count <= 0) this.proposalAttention.delete(botName)
+    else this.proposalAttention.set(botName, count)
+    this.syncBadge()
+    if (count > before) this.notify(botName, { kind: 'blocked' })
+  }
+
+  /** The startup seed of setProposalAttention: badge only, never a notification. */
+  seedProposalAttention(botName: string, count: number): void {
+    if (count <= 0) this.proposalAttention.delete(botName)
+    else this.proposalAttention.set(botName, count)
+    this.syncBadge()
+  }
+
   /** Bots currently needing the owner (the badge count). */
   attentionCount(): number {
     const names = new Set<string>([
       ...this.openPrompts.keys(),
       ...this.unseenFailures,
-      ...this.itemAttention.keys()
+      ...this.itemAttention.keys(),
+      ...this.proposalAttention.keys()
     ])
     return names.size
   }

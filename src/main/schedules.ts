@@ -75,6 +75,17 @@ export type ScheduleRunStatus =
   | 'skipped-paused'
   | 'skipped-missed'
 
+/**
+ * Who authored a schedule: the owner in Settings (the absent value —
+ * every definition saved before origins existed, and every owner save
+ * since), the bot itself through its CLI (batch I, D2: Orca's
+ * chat-first automation creation), or an import (automations that
+ * came over from another app, paused). Owner surfaces mark the
+ * non-owner origins so a bot-made automation is never mistaken for
+ * an owner-made one.
+ */
+export type ScheduleOrigin = 'owner' | 'bot' | 'import'
+
 export interface ScheduleDefinition {
   id: string
   name: string
@@ -82,6 +93,8 @@ export interface ScheduleDefinition {
   trigger: ScheduleTrigger
   enabled: boolean
   createdAt: string
+  /** Who created the schedule; absent reads as 'owner'. */
+  origin?: ScheduleOrigin
   /**
    * The IANA zone the trigger's hours and days are read in, when the
    * owner named one (Orca stores a timezone per automation; an
@@ -119,6 +132,11 @@ export interface ScheduleInput {
   timezone?: string | null
   /** The missed-run grace in minutes; omit for Orca's default (720). */
   missedRunGraceMinutes?: number
+  /**
+   * Who is creating the schedule (see ScheduleOrigin). An edit keeps
+   * the stored origin — origins record creation, not the last save.
+   */
+  origin?: ScheduleOrigin
 }
 
 /** One finished or skipped firing, appended to schedule-runs.jsonl. */
@@ -262,6 +280,7 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
   const lastRunStatus = raw['lastRunStatus']
   const timezone = raw['timezone']
   const grace = raw['missedRunGraceMinutes']
+  const origin = raw['origin']
   return {
     id,
     name,
@@ -269,6 +288,7 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
     trigger,
     enabled: raw['enabled'] !== false,
     createdAt: typeof raw['createdAt'] === 'string' ? raw['createdAt'] : '',
+    ...(origin === 'bot' || origin === 'import' ? { origin } : {}),
     ...(typeof timezone === 'string' && timezone ? { timezone } : {}),
     ...(typeof grace === 'number' && Number.isInteger(grace) && grace >= 0
       ? { missedRunGraceMinutes: grace }
@@ -307,7 +327,11 @@ function writeSchedules(botName: string, schedules: ScheduleDefinition[]): void 
   writeJsonFileAtomic(schedulesPath(botName), schedules)
 }
 
-function validateTrigger(trigger: ScheduleTrigger, now: Date): ScheduleTrigger {
+function validateTrigger(
+  trigger: ScheduleTrigger,
+  now: Date,
+  carried = false
+): ScheduleTrigger {
   const normalized = normalizeTrigger(trigger)
   if (!normalized) {
     throw new Error(
@@ -317,10 +341,21 @@ function validateTrigger(trigger: ScheduleTrigger, now: Date): ScheduleTrigger {
   if (normalized.kind === 'interval' && normalized.everyMinutes > INTERVAL_MAX_MINUTES) {
     throw new Error(`Interval is too long: up to ${INTERVAL_MAX_MINUTES} minutes (30 days)`)
   }
-  if (normalized.kind === 'once' && Date.parse(normalized.at) <= now.getTime()) {
+  // `carried`: the trigger is byte-identical to the stored one it
+  // edits — a definition being carried through a whole-list save,
+  // not new input. The creation-time gates below (a one-shot still
+  // in the future, the strict expression gate) judge what is being
+  // CREATED; applying them to a carried definition made a fired
+  // one-shot — disabled, its time past — poison every later save of
+  // the bot's whole list (found in batch I: a bot's second timer
+  // could never be added). Stored definitions are read under legacy
+  // cadence everywhere else in this file (normalizeTrigger); the
+  // save path now agrees. A changed trigger is new input and gates
+  // in full.
+  if (!carried && normalized.kind === 'once' && Date.parse(normalized.at) <= now.getTime()) {
     throw new Error('A one-shot schedule must be set in the future')
   }
-  if (normalized.kind === 'custom') {
+  if (normalized.kind === 'custom' && !carried) {
     // New input passes Orca's stricter gate (its
     // getAutomationScheduleInputError): strict field parsing, a cron
     // that can actually occur, and no RRULE part the scheduler would
@@ -354,6 +389,7 @@ interface ValidatedScheduleInput {
   trigger: ScheduleTrigger
   timezone?: string
   grace?: number
+  origin?: ScheduleOrigin
 }
 
 /**
@@ -379,7 +415,10 @@ function validateScheduleInput(
   if (prompt.length > PROMPT_MAX_LENGTH) {
     throw new Error(`Schedule prompt is too long: up to ${PROMPT_MAX_LENGTH} characters`)
   }
-  const trigger = validateTrigger(input.trigger, now)
+  const carried =
+    kept !== undefined &&
+    JSON.stringify(normalizeTrigger(input.trigger)) === JSON.stringify(kept.trigger)
+  const trigger = validateTrigger(input.trigger, now, carried)
   const timezone =
     input.timezone === undefined ? kept?.timezone : (input.timezone ?? undefined)
   if (timezone !== undefined && !isKnownTimeZone(timezone)) {
@@ -392,12 +431,20 @@ function validateScheduleInput(
   if (grace !== undefined && (!Number.isInteger(grace) || grace < 0)) {
     throw new Error('Missed-run grace must be a whole number of minutes, 0 or more')
   }
+  // Origins record creation: a stored schedule keeps its origin
+  // across every later save (Settings edits a bot-made automation
+  // without adopting it); only a new schedule takes the input's.
+  const origin = kept?.origin ?? input.origin
+  if (origin !== undefined && origin !== 'owner' && origin !== 'bot' && origin !== 'import') {
+    throw new Error(`Invalid schedule origin: ${String(origin)}`)
+  }
   return {
     name,
     prompt,
     trigger,
     ...(timezone !== undefined ? { timezone } : {}),
-    ...(grace !== undefined ? { grace } : {})
+    ...(grace !== undefined ? { grace } : {}),
+    ...(origin !== undefined ? { origin } : {})
   }
 }
 
@@ -453,7 +500,7 @@ export function setBotSchedules(
   const schedules: ScheduleDefinition[] = []
   for (const input of inputs) {
     const kept = input?.id ? existing.get(input.id) : undefined
-    const { name, prompt, trigger, timezone, grace } = validateScheduleInput(
+    const { name, prompt, trigger, timezone, grace, origin } = validateScheduleInput(
       input,
       kept,
       now
@@ -472,6 +519,7 @@ export function setBotSchedules(
       trigger,
       enabled: input.enabled !== false,
       createdAt: kept?.createdAt ?? now.toISOString(),
+      ...(origin === 'bot' || origin === 'import' ? { origin } : {}),
       ...(timezone !== undefined ? { timezone } : {}),
       ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
       lastRunAt: kept?.lastRunAt ?? null,
@@ -495,6 +543,82 @@ export function setBotSchedules(
   }
   writeSchedules(botName, schedules)
   return schedules
+}
+
+/** A stored definition back in input shape, for a whole-list save. */
+function scheduleToInput(schedule: ScheduleDefinition): ScheduleInput {
+  return {
+    id: schedule.id,
+    name: schedule.name,
+    prompt: schedule.prompt,
+    trigger: schedule.trigger,
+    enabled: schedule.enabled,
+    timezone: schedule.timezone ?? null,
+    ...(schedule.missedRunGraceMinutes !== undefined
+      ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
+      : {}),
+    ...(schedule.origin ? { origin: schedule.origin } : {})
+  }
+}
+
+/**
+ * Add one schedule to a bot's list (the bot-facing CLI's create, and
+ * an import's paused arrivals). This is the settings save path —
+ * setBotSchedules over the whole list — with a single addition, so
+ * validation, state preservation and next-run computation are the
+ * same code the owner's form goes through; nothing here is a second
+ * scheduler. The Scheduler re-reads definitions from disk on every
+ * tick, so the new schedule arms without any cache to invalidate.
+ */
+export function addSchedule(
+  botName: string,
+  input: ScheduleInput,
+  now: Date = new Date()
+): ScheduleDefinition {
+  const before = new Set(listSchedules(botName).map((s) => s.id))
+  const saved = setBotSchedules(botName, [...listSchedules(botName).map(scheduleToInput), input], now)
+  const created = saved.find((s) => !before.has(s.id))
+  if (!created) throw new Error('The schedule was not saved')
+  return created
+}
+
+/**
+ * Edit one schedule in place: the patch's present fields replace the
+ * stored ones (a null timezone clears back to the host's clock), the
+ * rest carry over. Same whole-list save as Settings; the schedule's
+ * runtime state and origin survive by id, as any settings save
+ * preserves them.
+ */
+export function updateSchedule(
+  botName: string,
+  scheduleId: string,
+  patch: Partial<ScheduleInput>,
+  now: Date = new Date()
+): ScheduleDefinition {
+  const existing = listSchedules(botName)
+  const target = existing.find((s) => s.id === scheduleId)
+  if (!target) throw new Error(`Unknown schedule: ${scheduleId}`)
+  const inputs = existing.map((schedule) =>
+    schedule.id === scheduleId
+      ? { ...scheduleToInput(schedule), ...patch, id: scheduleId }
+      : scheduleToInput(schedule)
+  )
+  const saved = setBotSchedules(botName, inputs, now)
+  const updated = saved.find((s) => s.id === scheduleId)
+  if (!updated) throw new Error('The schedule was not saved')
+  return updated
+}
+
+/** Remove one schedule; returns the definition that was removed. */
+export function removeSchedule(botName: string, scheduleId: string): ScheduleDefinition {
+  const existing = listSchedules(botName)
+  const target = existing.find((s) => s.id === scheduleId)
+  if (!target) throw new Error(`Unknown schedule: ${scheduleId}`)
+  setBotSchedules(
+    botName,
+    existing.filter((s) => s.id !== scheduleId).map(scheduleToInput)
+  )
+  return target
 }
 
 /**

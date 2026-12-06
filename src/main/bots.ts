@@ -117,6 +117,27 @@ export interface WorkerDefinition {
   placement: WorkerPlacement
 }
 
+/** The apps a bot can be imported from (Orca's BOT_IMPORT_APPS, minus its export-folder kind). */
+export type BotImportApp = 'openclaw' | 'hermes' | 'openbot'
+
+/**
+ * Where an imported bot came from (batch I, D3 — Orca's
+ * BotImportedFrom): the other app, the old bot's id in it, and its
+ * folder on this computer (absolute — the importing bot reads the
+ * old bot's files from it through the guarded import read). Kept on
+ * the record permanently: it is the bot's provenance, and what a
+ * later import Update re-reads.
+ */
+export interface BotImportedFrom {
+  app: BotImportApp
+  /** The old bot's id in its app (an OpenClaw agent id, a Hermes profile name). */
+  agent?: string
+  /** The old bot's folder, absolute. */
+  path: string
+  /** The old bot's name in its app. */
+  name?: string
+}
+
 export interface BotDefinition {
   /**
    * Stable identity, generated at creation and never changed by a
@@ -125,6 +146,8 @@ export interface BotDefinition {
    * can key off this value instead of a mutable name.
    */
   id: string
+  /** Provenance for a bot made by importing another app's bot; absent otherwise. */
+  importedFrom?: BotImportedFrom
   /** Current display/addressing name. Mutable; identity is `id`. */
   name: string
   /**
@@ -227,6 +250,30 @@ export interface CreateBotInput {
    * bot's id (Orca gives every bot a face).
    */
   avatar?: string
+  /**
+   * Set when this creation is an import: the new bot's first turn is
+   * the import itself (it reads the old bot's files and brings them
+   * over), not the usual first-run setup. See bot-import.ts.
+   */
+  importedFrom?: BotImportedFrom
+}
+
+/** Validate an import provenance record; returns it normalized, or null. */
+export function normalizeImportedFrom(raw: unknown): BotImportedFrom | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const value = raw as Record<string, unknown>
+  const app = value['app']
+  if (app !== 'openclaw' && app !== 'hermes' && app !== 'openbot') return null
+  const path = value['path']
+  if (typeof path !== 'string' || !path || path.length > 1024) return null
+  const agent = value['agent']
+  const name = value['name']
+  return {
+    app,
+    path,
+    ...(typeof agent === 'string' && agent ? { agent } : {}),
+    ...(typeof name === 'string' && name ? { name } : {})
+  }
 }
 
 /** A bot definition plus its current login state, as shown in the UI. */
@@ -335,6 +382,7 @@ export function botAgentsPointer(bot: BotDefinition): string {
     '- Keep memory current, and never store secrets in it.',
     '- ./manta is the app\u2019s command line for delegating work to your workers; your session instructions describe it under "Delegating work".',
     '- ./manta also carries your work items (the `orchestration item-*` commands): the persistent board your owner sees in the app; your session instructions describe it under "Your items".',
+    '- ./manta also carries your automations (the `orchestration automation-*` commands) and, when a task needs a second bot, a way to propose one (the `bot propose` command); your session instructions describe both.',
     '- bot.json, conversation.jsonl and session.json are Manta\u2019s own files; edits to them are replaced or ignored.',
     '',
     'Manta writes this file and CLAUDE.md; edits to them are replaced.',
@@ -532,6 +580,14 @@ function readBotFolder(folder: string): BotDefinition | null {
     if (parsed.firstRun !== true) parsed.firstRun = false
     if (typeof parsed.kickoffCount !== 'number' || !(parsed.kickoffCount >= 0)) {
       parsed.kickoffCount = 0
+    }
+    // Import provenance: a well-formed record stands; a malformed
+    // one is dropped (the bot stays a plain bot) rather than losing
+    // the whole record over provenance.
+    if (parsed.importedFrom !== undefined) {
+      const importedFrom = normalizeImportedFrom(parsed.importedFrom)
+      if (importedFrom) parsed.importedFrom = importedFrom
+      else delete parsed.importedFrom
     }
     if (typeof parsed.account !== 'string' || parsed.account === '') {
       migrateLegacyAccount(parsed)
@@ -735,6 +791,13 @@ export function createBot(input: CreateBotInput): BotDefinition {
       ? input.avatar
       : defaultAvatarFor(id)
 
+  const importedFrom = input.importedFrom
+    ? (normalizeImportedFrom(input.importedFrom) ?? undefined)
+    : undefined
+  if (input.importedFrom && !importedFrom) {
+    throw new Error('Invalid import source for this bot')
+  }
+
   const bot: BotDefinition = {
     id,
     name: input.name,
@@ -743,6 +806,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     sortOrder,
     folder,
     agent: input.agent,
+    ...(importedFrom ? { importedFrom } : {}),
     permissionMode: isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     notificationsMuted: false,

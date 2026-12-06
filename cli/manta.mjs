@@ -43,6 +43,18 @@ const USAGE = `Usage:
   manta orchestration item-cancel --item <number> --reason <text> [--force]
   manta orchestration item-link --item <number> <ref> [<ref> ...]
   manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note <text>]
+  manta orchestration automation-list
+  manta orchestration automation-add --name <text> --prompt <text> | --prompt-file <file> <trigger> [--timezone <IANA zone>] [--disabled] [--origin import]
+  manta orchestration automation-edit --id <id> [--name <text>] [--prompt <text> | --prompt-file <file>] [<trigger>] [--timezone <IANA zone> | --no-timezone] [--enable | --disable]
+  manta orchestration automation-delete --id <id>
+  manta orchestration automation-run --id <id>
+      <trigger> is exactly one of: --every <minutes> | --daily <HH:MM> | --weekdays <HH:MM> |
+      --weekly <0-6> --time <HH:MM> | --once-at <ISO datetime> | --in <minutes> | --expr <expression>
+  manta bot propose --name <bot-name> [--purpose <text>] [--agent claude-code|codex|antigravity] [--account <account-name>] [--permission <mode>]
+  manta bot import-sources
+  manta bot import-read --path <path>
+  manta bot import-plan --file <plan.json>
+  manta bot import-done --file <done.json>
 
 Global flags: --bot <name-or-id>, --json
 `
@@ -112,7 +124,12 @@ function scanBots() {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'))
       if (typeof parsed.id === 'string' && typeof parsed.name === 'string') {
-        bots.push({ id: parsed.id, name: parsed.name, dir: join(botsDir, entry.name) })
+        bots.push({
+          id: parsed.id,
+          name: parsed.name,
+          agent: typeof parsed.agent === 'string' ? parsed.agent : undefined,
+          dir: join(botsDir, entry.name)
+        })
       }
     } catch {
       // An unreadable bot.json is not this CLI's to repair; skip it.
@@ -159,6 +176,11 @@ function resolveBotId(flags) {
   fail(
     'Cannot tell which bot this is for. Run it through the ./manta launcher in a bot home, pass --bot <name>, or cd into a bot home.'
   )
+}
+
+/** The agent of an already resolved bot, read from its bot.json. */
+function botAgentById(id) {
+  return scanBots().find((bot) => bot.id === id)?.agent
 }
 
 /** One request to the app; resolves with the result, exits on any failure. */
@@ -384,11 +406,188 @@ function itemNumber(flags) {
   return number
 }
 
+const TRIGGER_FLAGS = ['every', 'daily', 'weekdays', 'weekly', 'once-at', 'in', 'expr']
+
+/**
+ * The trigger the flags name, or null when no trigger flag is given
+ * (automation-edit leaves the stored trigger alone then). Exactly
+ * one trigger flag is required when any is given.
+ */
+function triggerFromFlags(flags, required) {
+  const given = TRIGGER_FLAGS.filter((name) => flags.has(name))
+  if (given.length === 0) {
+    if (required) {
+      fail(`Give a trigger: --every, --daily, --weekdays, --weekly, --once-at, --in or --expr.\n${USAGE}`)
+    }
+    return null
+  }
+  if (given.length > 1) {
+    fail(`Give exactly one trigger (got ${given.map((name) => `--${name}`).join(', ')}).\n${USAGE}`)
+  }
+  switch (given[0]) {
+    case 'every': {
+      const minutes = Number(requiredFlag(flags, 'every', USAGE))
+      if (!Number.isInteger(minutes) || minutes < 1) fail('--every must be a whole number of minutes.')
+      return { kind: 'interval', everyMinutes: minutes }
+    }
+    case 'daily':
+      return { kind: 'daily', time: requiredFlag(flags, 'daily', USAGE) }
+    case 'weekdays':
+      return { kind: 'weekdays', time: requiredFlag(flags, 'weekdays', USAGE) }
+    case 'weekly': {
+      const day = Number(requiredFlag(flags, 'weekly', USAGE))
+      if (!Number.isInteger(day) || day < 0 || day > 6) fail('--weekly must be a day of week, 0 (Sunday) to 6.')
+      return { kind: 'weekly', dayOfWeek: day, time: requiredFlag(flags, 'time', USAGE) }
+    }
+    case 'once-at': {
+      const at = requiredFlag(flags, 'once-at', USAGE)
+      if (Number.isNaN(Date.parse(at))) fail(`--once-at must be a datetime (got "${at}").`)
+      return { kind: 'once', at: new Date(at).toISOString() }
+    }
+    case 'in': {
+      const minutes = Number(requiredFlag(flags, 'in', USAGE))
+      if (!Number.isInteger(minutes) || minutes < 1) fail('--in must be a whole number of minutes.')
+      return { kind: 'once', at: new Date(Date.now() + minutes * 60_000).toISOString() }
+    }
+    case 'expr':
+      return { kind: 'custom', expression: requiredFlag(flags, 'expr', USAGE) }
+    default:
+      return null
+  }
+}
+
+function triggerText(trigger) {
+  switch (trigger.kind) {
+    case 'interval':
+      return `every ${trigger.everyMinutes} minutes`
+    case 'daily':
+      return `daily at ${trigger.time}`
+    case 'weekdays':
+      return `weekdays at ${trigger.time}`
+    case 'weekly':
+      return `weekly on day ${trigger.dayOfWeek} at ${trigger.time}`
+    case 'once':
+      return `once at ${trigger.at}`
+    case 'custom':
+      return `expression ${trigger.expression}`
+    default:
+      return String(trigger.kind)
+  }
+}
+
+function printAutomationLine(schedule) {
+  const origin =
+    schedule.origin === 'bot'
+      ? 'created by you'
+      : schedule.origin === 'import'
+        ? 'from an import'
+        : 'created by your owner'
+  process.stdout.write(
+    `${schedule.id}  "${schedule.name}"  ${triggerText(schedule.trigger)}${schedule.timezone ? ` (${schedule.timezone})` : ''}  ${schedule.enabled ? 'enabled' : 'paused'}  ${origin}  next: ${schedule.enabled && schedule.nextRunAt ? schedule.nextRunAt : '—'}\n`
+  )
+}
+
+function printAutomationReceipt(verb, schedule) {
+  process.stdout.write(
+    `${verb} automation ${schedule.id} "${schedule.name}" — ${triggerText(schedule.trigger)}${schedule.timezone ? ` (${schedule.timezone})` : ''}, ${schedule.enabled ? 'enabled' : 'paused'}.\n`
+  )
+  process.stdout.write(
+    `It runs in its own thread in this bot, and shows in the app next to your owner's own automations.\n`
+  )
+  process.stdout.write(`next: ./manta orchestration automation-list\n`)
+}
+
+function printProposalReceipt(result) {
+  const { proposal } = result
+  process.stdout.write(
+    `Proposed bot "${proposal.name}" (${proposal.agent}, ${proposal.account ? `account ${proposal.account}` : 'new login'}, permission ${proposal.permissionMode}).\n`
+  )
+  if (proposal.purpose) process.stdout.write(`Purpose: ${proposal.purpose}\n`)
+  process.stdout.write(
+    'Nothing has been created. The proposal waits in the app until your owner presses Create.\n'
+  )
+}
+
+const IMPORT_APP_LABELS = {
+  openclaw: 'OpenClaw',
+  hermes: 'Hermes',
+  openbot: 'OpenBot'
+}
+
+function printImportSources(result) {
+  const sources = result.sources ?? []
+  if (sources.length === 0) {
+    process.stdout.write('No OpenClaw, Hermes or OpenBot bots on this computer.\n')
+    return
+  }
+  for (const source of sources) {
+    const label = IMPORT_APP_LABELS[source.app] ?? source.app
+    process.stdout.write(`${label} (${source.home})\n`)
+    if (!source.bots || source.bots.length === 0) {
+      process.stdout.write('  No bots found.\n')
+      continue
+    }
+    for (const bot of source.bots) {
+      const imported = bot.importedAs ? `  imported as ${bot.importedAs.name}` : ''
+      process.stdout.write(`  ${bot.name}  agent: ${bot.agent}  folder: ${bot.path}${imported}\n`)
+    }
+  }
+}
+
+function readJsonFileArg(flags, name) {
+  const file = requiredFlag(flags, name, USAGE)
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (err) {
+    fail(`Cannot read --${name} file: ${err.message}`)
+  }
+  try {
+    return JSON.parse(text)
+  } catch (err) {
+    fail(`--${name} file is not valid JSON: ${err.message}`)
+  }
+}
+
 async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2))
   const asJson = flags.has('json')
   const [area, command] = positionals
-  if (area !== 'orchestration' || !command) {
+  const orchestrationCommands = new Set([
+    'worker-start',
+    'send',
+    'worker-list',
+    'worker-read',
+    'worker-stop',
+    'worker-discard',
+    'item-add',
+    'item-list',
+    'item-show',
+    'item-set',
+    'item-comment',
+    'item-done',
+    'item-cancel',
+    'item-link',
+    'item-reassign',
+    'automation-list',
+    'automation-add',
+    'automation-edit',
+    'automation-delete',
+    'automation-run'
+  ])
+  const botCommands = new Set([
+    'propose',
+    'import-sources',
+    'import-read',
+    'import-plan',
+    'import-done'
+  ])
+  if (
+    !command ||
+    (area === 'orchestration' && !orchestrationCommands.has(command)) ||
+    (area === 'bot' && !botCommands.has(command)) ||
+    (area !== 'orchestration' && area !== 'bot')
+  ) {
     process.stdout.write(USAGE)
     process.exit(area === undefined ? 0 : 1)
   }
@@ -562,6 +761,133 @@ async function main() {
       print(result, ({ item }) =>
         printItemReceipt('Reassigned', item, `item-show --item ${item.number}`)
       )
+      break
+    }
+    case 'automation-list': {
+      const result = await rpc('schedules.list', { botId })
+      print(result, ({ schedules }) => {
+        if (!schedules || schedules.length === 0) {
+          process.stdout.write('No automations yet. Create one with automation-add.\n')
+          return
+        }
+        for (const schedule of schedules) printAutomationLine(schedule)
+      })
+      break
+    }
+    case 'automation-add': {
+      const prompt = readTextArg(flags, 'prompt', 'prompt-file', USAGE)
+      const input = {
+        name: requiredFlag(flags, 'name', USAGE),
+        prompt,
+        trigger: triggerFromFlags(flags, true)
+      }
+      if (flags.has('timezone')) input.timezone = requiredFlag(flags, 'timezone', USAGE)
+      if (flags.has('disabled')) input.enabled = false
+      if (flags.has('origin')) {
+        const origin = requiredFlag(flags, 'origin', USAGE)
+        if (origin !== 'import') fail(`--origin must be "import" when given (got "${origin}").`)
+        input.origin = origin
+      }
+      const result = await rpc('schedules.add', { botId, input })
+      print(result, ({ schedule }) => printAutomationReceipt('Created', schedule))
+      break
+    }
+    case 'automation-edit': {
+      const patch = {}
+      if (flags.has('name')) patch.name = requiredFlag(flags, 'name', USAGE)
+      if (flags.has('prompt') || flags.has('prompt-file')) {
+        patch.prompt = readTextArg(flags, 'prompt', 'prompt-file', USAGE)
+      }
+      const trigger = triggerFromFlags(flags, false)
+      if (trigger) patch.trigger = trigger
+      if (flags.has('timezone') && flags.has('no-timezone')) {
+        fail(`Use only one of --timezone and --no-timezone.\n${USAGE}`)
+      }
+      if (flags.has('timezone')) patch.timezone = requiredFlag(flags, 'timezone', USAGE)
+      if (flags.has('no-timezone')) patch.timezone = null
+      if (flags.has('enable') && flags.has('disable')) {
+        fail(`Use only one of --enable and --disable.\n${USAGE}`)
+      }
+      if (flags.has('enable')) patch.enabled = true
+      if (flags.has('disable')) patch.enabled = false
+      if (Object.keys(patch).length === 0) {
+        fail(`automation-edit needs at least one change.\n${USAGE}`)
+      }
+      const result = await rpc('schedules.update', {
+        botId,
+        scheduleId: requiredFlag(flags, 'id', USAGE),
+        patch
+      })
+      print(result, ({ schedule }) => printAutomationReceipt('Updated', schedule))
+      break
+    }
+    case 'automation-delete': {
+      const result = await rpc('schedules.remove', {
+        botId,
+        scheduleId: requiredFlag(flags, 'id', USAGE)
+      })
+      print(result, ({ schedule }) =>
+        process.stdout.write(`Deleted automation ${schedule.id} "${schedule.name}".\n`)
+      )
+      break
+    }
+    case 'automation-run': {
+      const scheduleId = requiredFlag(flags, 'id', USAGE)
+      const result = await rpc('schedules.runNow', { botId, scheduleId })
+      print(result, ({ schedules }) => {
+        const schedule = (schedules ?? []).find((entry) => entry.id === scheduleId)
+        if (schedule) {
+          process.stdout.write(
+            `Ran automation ${schedule.id} "${schedule.name}" now; its regular schedule is unchanged.\n`
+          )
+        } else {
+          process.stdout.write(`Ran automation ${scheduleId} now.\n`)
+        }
+        process.stdout.write(`next: ./manta orchestration automation-list\n`)
+      })
+      break
+    }
+    case 'propose': {
+      const agent = flagText(flags, 'agent') ?? botAgentById(botId)
+      if (!agent) fail(`--agent is required because the proposing bot's agent is unknown.\n${USAGE}`)
+      const result = await rpc('bots.propose', {
+        botId,
+        name: requiredFlag(flags, 'name', USAGE),
+        purpose: flagText(flags, 'purpose'),
+        agent,
+        account: flagText(flags, 'account'),
+        permissionMode: flagText(flags, 'permission')
+      })
+      print(result, printProposalReceipt)
+      break
+    }
+    case 'import-sources': {
+      const result = await rpc('bot.importSources', { botId })
+      print(result, printImportSources)
+      break
+    }
+    case 'import-read': {
+      const result = await rpc('bot.importRead', {
+        botId,
+        path: requiredFlag(flags, 'path', USAGE)
+      })
+      print(result, ({ text }) => process.stdout.write(text.endsWith('\n') ? text : `${text}\n`))
+      break
+    }
+    case 'import-plan': {
+      const result = await rpc('bot.importPlan', {
+        botId,
+        plan: readJsonFileArg(flags, 'file')
+      })
+      print(result, ({ message }) => process.stdout.write(`${message}\n`))
+      break
+    }
+    case 'import-done': {
+      const result = await rpc('bot.importDone', {
+        botId,
+        done: readJsonFileArg(flags, 'file')
+      })
+      print(result, ({ message }) => process.stdout.write(`${message}\n`))
       break
     }
     default:

@@ -552,6 +552,34 @@ largest open item, and it is the owner's smoke path, not code:
   per-bot setting; the unseen-first ordering is unported (no owner
   seen-mark); the CLI spells the commands `orchestration item-*`
   in Manta's existing CLI shape.
+- **D2 / F10 / D3: bot-initiated creation flows (2026-12-07,
+  batch I)** — the docs sweep's remaining creation findings
+  landed together: bot-managed automations (D2, BENCHMARK §5
+  memo), bot-proposes-a-bot (F10, BENCHMARK §9), and import a
+  bot (D3, BENCHMARK §10). Status 部分 for all three:
+  driver-batchI (76 checks) and capture-batchI (17 checks) pass
+  on the VM; the real-machine round trips — a real bot setting
+  up its own automation from a chat request, proposing a bot
+  the owner then creates, and importing a real other-app bot —
+  are still open. Recorded adaptations: automations carry an
+  `origin` ('owner' | 'bot' | 'import', absent = owner) that
+  records creation and survives later edits, shown as a mark in
+  the settings and panel schedule rows; the CLI's single-
+  schedule operations ride the same `setBotSchedules` path the
+  settings UI uses (one code path, two front doors); one-time
+  bot timers are the CLI's `--in <minutes>` computing an `at`
+  once-trigger; proposals live in `MANTA_HOME/
+  bot-proposals.json` and only the owner's Create press runs
+  the existing createBot path (a null-account proposal then
+  enters the streamlined login flow); import discovery, the
+  guarded read, and the plan/done card shapes are a sync port
+  of Orca's bot-import modules, with one recorded adaptation —
+  Orca's redactString cross-check is unported because Manta has
+  no log redactor, so redaction is line-shape rules only.
+  Found-and-fixed along the way: the whole-list schedule
+  re-save threw `A one-shot schedule must be set in the future`
+  once any fired one-shot existed; a trigger byte-identical to
+  the stored one now skips the creation-time gates.
 - **Tray (menu-bar) surface** — batch E ported Orca's notification
   model and dock unread badge only. Orca's system tray / macOS
   menu-bar host is ADE-scale (window/tray lifecycle, not bot

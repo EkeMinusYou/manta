@@ -22,6 +22,7 @@ import {
   CircleHelp,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   FilePenLine,
   FileText,
@@ -108,6 +109,8 @@ import type {
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
+  BotImportCandidate,
+  BotImportSource,
   BotItemDetail,
   BotItemStatus,
   BotItemView,
@@ -116,6 +119,7 @@ import type {
   BotMemoryHistoryView,
   BotMemorySurface,
   BotNotifications,
+  BotProposal,
   BotSummary,
   ChatAppearance,
   ComposerCatalog,
@@ -289,6 +293,30 @@ function scheduleStatusLabel(schedule: ScheduleSummary): string {
     default:
       return '未実行'
   }
+}
+
+/** A schedule's non-owner origin, marked wherever the schedule is listed. */
+function scheduleOriginLabel(schedule: ScheduleSummary): string | null {
+  if (schedule.origin === 'bot') return 'Bot作成'
+  if (schedule.origin === 'import') return 'インポート'
+  return null
+}
+
+const BOT_IMPORT_APP_LABELS: Record<BotImportSource['app'], string> = {
+  openclaw: 'OpenClaw',
+  hermes: 'Hermes',
+  openbot: 'OpenBot'
+}
+
+/** A Manta bot-name suggestion from an imported bot's display name. */
+function botNameSuggestion(value: string): string {
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+    .replace(/-+$/g, '')
+  return slug || 'imported-bot'
 }
 
 /** An ISO timestamp in the reader's clock, with its date. */
@@ -1489,7 +1517,7 @@ function BotRow(props: {
   )
 }
 
-type NeedKind = 'approval' | 'question' | 'failure' | 'auth'
+type NeedKind = 'approval' | 'question' | 'failure' | 'auth' | 'proposal'
 
 interface NeedEntry {
   key: string
@@ -1498,6 +1526,8 @@ interface NeedEntry {
   detail: string
   /** Approvals sort first and never fold (Orca's needsYouFold). */
   approval: boolean
+  /** A pending bot proposal's id, when this row carries its Create/Dismiss actions. */
+  proposalId?: string
 }
 
 /** How many needs-you rows show before the fold (Orca's NEEDS_YOU_CAP). */
@@ -1515,6 +1545,8 @@ function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
       return <CircleAlert className={cn(glyph, 'text-destructive')} />
     case 'auth':
       return <CircleAlert className={cn(glyph, 'text-muted-foreground')} />
+    case 'proposal':
+      return <Bot className={cn(glyph, 'text-agent-question')} />
   }
 }
 
@@ -1534,6 +1566,8 @@ function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
 function NeedsYouSection(props: {
   entries: NeedEntry[]
   onOpen: (botName: string) => void
+  onCreateProposal?: (entry: NeedEntry) => void
+  onDismissProposal?: (entry: NeedEntry) => void
 }): React.JSX.Element | null {
   const [expanded, setExpanded] = useState(false)
   const ordered = [
@@ -1581,12 +1615,33 @@ function NeedsYouSection(props: {
                 {entry.detail}
               </span>
             </button>
-            <span
-              aria-hidden
-              className="pointer-events-none absolute top-1 right-1 flex h-6 items-center rounded-md px-2 text-xs font-medium text-muted-foreground opacity-0 group-hover/item:opacity-100"
-            >
-              開く
-            </span>
+            {entry.proposalId && (
+              <span className="flex shrink-0 items-center gap-1 pt-0.5">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => props.onCreateProposal?.(entry)}
+                >
+                  作成
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="text-muted-foreground"
+                  onClick={() => props.onDismissProposal?.(entry)}
+                >
+                  却下
+                </Button>
+              </span>
+            )}
+            {!entry.proposalId && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute top-1 right-1 flex h-6 items-center rounded-md px-2 text-xs font-medium text-muted-foreground opacity-0 group-hover/item:opacity-100"
+              >
+                開く
+              </span>
+            )}
           </div>
         ))}
       </div>
@@ -2426,6 +2481,8 @@ function BotPanel(props: {
   avatarSrc?: string | null
   needEntries: NeedEntry[]
   onOpenNeed: (botName: string) => void
+  onCreateProposal: (entry: NeedEntry) => void
+  onDismissProposal: (entry: NeedEntry) => void
   dispatches: DispatchSummary[]
   onOpenDispatch: (dispatchId: string) => void
   schedules: ScheduleSummary[]
@@ -2548,7 +2605,12 @@ function BotPanel(props: {
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-            <NeedsYouSection entries={props.needEntries} onOpen={props.onOpenNeed} />
+            <NeedsYouSection
+              entries={props.needEntries}
+              onOpen={props.onOpenNeed}
+              onCreateProposal={props.onCreateProposal}
+              onDismissProposal={props.onDismissProposal}
+            />
             <PanelSection title="ワーカー" summary={dispatches.length}>
               {dispatches.map((dispatch) => (
                 <PanelRow
@@ -2574,7 +2636,11 @@ function BotPanel(props: {
                   key={schedule.id}
                   glyph={scheduleGlyph(schedule)}
                   title={schedule.name}
-                  detail={scheduleTriggerLabel(schedule.trigger)}
+                  detail={`${scheduleTriggerLabel(schedule.trigger)}${
+                    scheduleOriginLabel(schedule)
+                      ? ` · ${scheduleOriginLabel(schedule)}`
+                      : ''
+                  }`}
                   trailing={
                     schedule.enabled && schedule.nextRunAt
                       ? nextRunShort(schedule.nextRunAt)
@@ -3072,6 +3138,15 @@ export default function App(): React.JSX.Element {
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
   /** Bot item boards per bot, for the panel's アイテム tab. */
   const [items, setItems] = useState<Record<string, BotItemsSurface>>({})
+  /** Pending and resolved bot proposals, for the Needs you rows (F10). */
+  const [proposals, setProposals] = useState<BotProposal[]>([])
+  /** The create dialog's import mode and its discovered sources (D3). */
+  const [createMode, setCreateMode] = useState<'create' | 'import'>('create')
+  const [importSources, setImportSources] = useState<BotImportSource[]>([])
+  const [importSourcesLoaded, setImportSourcesLoaded] = useState(false)
+  const [importSourcesLoading, setImportSourcesLoading] = useState(false)
+  const [selectedImportKey, setSelectedImportKey] = useState<string | null>(null)
+  const [importError, setImportError] = useState<string | null>(null)
   /** The dispatch form (from the chat, to one of the bot's workers). */
   const [showDispatch, setShowDispatch] = useState(false)
   const [dispatchWorker, setDispatchWorker] = useState('')
@@ -3217,13 +3292,15 @@ export default function App(): React.JSX.Element {
   const historyLoadedRef = useRef<Set<string>>(new Set())
 
   const refresh = useCallback(async () => {
-    const [botList, accountList] = await Promise.all([
+    const [botList, accountList, proposalList] = await Promise.all([
       window.manta.listBots(),
-      window.manta.listAccounts()
+      window.manta.listAccounts(),
+      window.manta.listProposals()
     ])
     botsRef.current = botList
     setBots(botList)
     setAccounts(accountList)
+    setProposals(proposalList)
     setBotsLoaded(true)
     // Keep the selection while its bot exists; after a deletion it falls
     // back to the first remaining bot instead of pointing at a ghost.
@@ -3527,6 +3604,18 @@ export default function App(): React.JSX.Element {
         .then((surface) => setItems((prev) => ({ ...prev, [botName]: surface })))
         .catch(() => {
           // The next refresh reloads the board; the records are in main.
+        })
+    })
+    return off
+  }, [])
+
+  useEffect(() => {
+    const off = window.manta.onProposalsEvent(() => {
+      void window.manta
+        .listProposals()
+        .then((list) => setProposals(list))
+        .catch(() => {
+          // The next refresh reloads proposals; the records are in main.
         })
     })
     return off
@@ -4060,16 +4149,93 @@ export default function App(): React.JSX.Element {
   const createAccountName =
     effectiveAccountChoice === NEW_ACCOUNT ? null : effectiveAccountChoice
 
+  const importCandidateKey = (
+    source: BotImportSource,
+    candidate: BotImportCandidate
+  ): string => `${source.app}:${candidate.absolutePath}`
+  const selectedImport = importSources
+    .flatMap((source) => source.bots.map((candidate) => ({ source, candidate })))
+    .find(({ source, candidate }) => importCandidateKey(source, candidate) === selectedImportKey)
+
+  /** Load the other apps' bots for the create dialog's import view. */
+  const loadImportSources = async (): Promise<void> => {
+    setImportSourcesLoading(true)
+    setImportError(null)
+    try {
+      const sources = await window.manta.listBotImportSources()
+      setImportSources(sources)
+      setImportSourcesLoaded(true)
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setImportSourcesLoading(false)
+    }
+  }
+
+  const enterImportMode = (): void => {
+    setCreateMode('import')
+    setImportError(null)
+    if (!importSourcesLoaded) void loadImportSources()
+  }
+
+  const selectImportCandidate = (
+    source: BotImportSource,
+    candidate: BotImportCandidate
+  ): void => {
+    setSelectedImportKey(importCandidateKey(source, candidate))
+    setImportError(null)
+    if (!candidate.importedAs) {
+      setName(botNameSuggestion(candidate.name || candidate.agent))
+    }
+  }
+
+  /** Ask an already-imported bot to re-read its predecessor and post a delta plan. */
+  const handleRequestImportUpdate = async (botName: string): Promise<void> => {
+    try {
+      await window.manta.requestImportUpdate(botName)
+      setShowForm(false)
+      setCreateMode('create')
+      setSelected(botName)
+      setView('chat')
+      toast.success(`Bot「${botName}」にインポートの更新を依頼しました`)
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const handleCreate = async (): Promise<void> => {
     setError(null)
+    setImportError(null)
     try {
+      if (createMode === 'import') {
+        if (!selectedImport) {
+          setImportError('インポートする Bot を選んでください。')
+          return
+        }
+        if (selectedImport.candidate.importedAs) {
+          setImportError(
+            `この Bot はすでに「${selectedImport.candidate.importedAs.name}」としてインポート済みです。更新ボタンを使ってください。`
+          )
+          return
+        }
+      }
       const bot = await window.manta.createBot({
         name: name.trim(),
         agent,
         permissionMode,
         ...(createAccountName ? { account: createAccountName } : {}),
         ...(purpose.trim() ? { purpose: purpose.trim() } : {}),
-        ...(newAvatar ? { avatar: newAvatar } : {})
+        ...(newAvatar ? { avatar: newAvatar } : {}),
+        ...(createMode === 'import' && selectedImport
+          ? {
+              importedFrom: {
+                app: selectedImport.source.app,
+                agent: selectedImport.candidate.agent,
+                path: selectedImport.candidate.absolutePath,
+                name: selectedImport.candidate.name
+              }
+            }
+          : {})
       })
       const freshLogin = createAccountName === null
       try {
@@ -4080,6 +4246,8 @@ export default function App(): React.JSX.Element {
       setName('')
       setPurpose('')
       setNewAvatar(null)
+      setSelectedImportKey(null)
+      setCreateMode('create')
       setShowForm(false)
       await refresh()
       setSelected(bot.name)
@@ -5386,6 +5554,22 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  for (const proposal of proposals) {
+    if (proposal.status !== 'pending') continue
+    needEntries.push({
+      key: `proposal:${proposal.id}`,
+      botName: proposal.fromBotName,
+      kind: 'proposal',
+      detail: `新しい Bot の提案：「${proposal.name}」${
+        proposal.purpose ? ` — ${proposal.purpose}` : ''
+      }（${agentLabel(proposal.agent)} · ${
+        proposal.account ? `アカウント ${proposal.account}` : '新規ログイン'
+      }）`,
+      approval: false,
+      proposalId: proposal.id
+    })
+  }
+
   /** A Needs you row's jump: select its bot (its pending card renders there). */
   const handleOpenNeed = (botName: string): void => {
     setView('chat')
@@ -5398,6 +5582,47 @@ export default function App(): React.JSX.Element {
       setShowJump(false)
     } else {
       setSelected(botName)
+    }
+  }
+
+  /** The owner's Create press on a bot proposal: the ordinary creation path, then the streamlined login when it named no account. */
+  const handleCreateProposal = async (entry: NeedEntry): Promise<void> => {
+    if (!entry.proposalId) return
+    const proposal = proposals.find((entryProposal) => entryProposal.id === entry.proposalId)
+    try {
+      const bot = await window.manta.createProposalBot(entry.proposalId)
+      await refresh()
+      setSelected(bot.name)
+      toast.success(`Bot「${bot.name}」を作成しました`)
+      if (proposal && proposal.account === null) {
+        const target: LoginTarget = { provider: bot.agent, name: bot.account }
+        beginLoginRun(target)
+        try {
+          await window.manta.startLogin(bot.name)
+        } catch (err) {
+          failLoginRun(target, err instanceof Error ? err.message : String(err))
+        }
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /** The owner's dismiss on a bot proposal: record it; nothing is created. */
+  const handleDismissProposal = async (entry: NeedEntry): Promise<void> => {
+    if (!entry.proposalId) return
+    try {
+      await window.manta.dismissProposal(entry.proposalId)
+      setProposals((prev) =>
+        prev.map((proposal) =>
+          proposal.id === entry.proposalId
+            ? { ...proposal, status: 'dismissed' as const }
+            : proposal
+        )
+      )
+      toast.success('Bot の提案を却下しました')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -6128,7 +6353,7 @@ export default function App(): React.JSX.Element {
                         <div key={schedule.id} className="flex flex-col">
                           <SettingsRow
                             label={schedule.name}
-                            description={`${scheduleTriggerLabel(schedule.trigger)}${schedule.timezone ? ` · ${schedule.timezone}` : ''} · 前回：${schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : '未実行'} · 次回：${schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—'} · ${schedule.prompt}`}
+                            description={`${scheduleTriggerLabel(schedule.trigger)}${schedule.timezone ? ` · ${schedule.timezone}` : ''}${scheduleOriginLabel(schedule) ? ` · ${scheduleOriginLabel(schedule)}` : ''} · 前回：${schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : '未実行'} · 次回：${schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—'} · ${schedule.prompt}`}
                           >
                             <Switch
                               checked={schedule.enabled}
@@ -8094,6 +8319,8 @@ export default function App(): React.JSX.Element {
             failed={!!failures[current.name]}
             needEntries={needEntries}
             onOpenNeed={handleOpenNeed}
+            onCreateProposal={(entry) => void handleCreateProposal(entry)}
+            onDismissProposal={(entry) => void handleDismissProposal(entry)}
             dispatches={dispatches[current.name] ?? []}
             onOpenDispatch={handleOpenDispatch}
             schedules={schedules[current.name] ?? []}
@@ -8115,7 +8342,16 @@ export default function App(): React.JSX.Element {
       </main>
         </>
       )}
-      <Dialog open={showForm} onOpenChange={setShowForm}>
+      <Dialog
+        open={showForm}
+        onOpenChange={(open) => {
+          setShowForm(open)
+          if (!open) {
+            setCreateMode('create')
+            setImportError(null)
+          }
+        }}
+      >
         <DialogContent size="form">
           <div className="flex h-[84px] items-end rounded-lg bg-gradient-to-r from-foreground/15 via-foreground/5 to-transparent p-3">
             {newAvatar || name.trim() ? (
@@ -8131,6 +8367,105 @@ export default function App(): React.JSX.Element {
             )}
           </div>
           <BotPicturePicker value={newAvatar} onPick={setNewAvatar} />
+          {createMode === 'create' ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="self-start text-muted-foreground"
+              onClick={enterImportMode}
+            >
+              <Download />
+              他のアプリからインポート…
+            </Button>
+          ) : (
+            <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] font-medium text-foreground">
+                  他のアプリからインポート
+                </span>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="text-muted-foreground"
+                  onClick={() => setCreateMode('create')}
+                >
+                  通常の作成に戻る
+                </Button>
+              </div>
+              {importSourcesLoading && (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  インポートできる Bot を探しています…
+                </p>
+              )}
+              {importSourcesLoaded && importSources.length === 0 && (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  このコンピューターに OpenClaw、Hermes、OpenBot の Bot
+                  は見つかりませんでした。
+                </p>
+              )}
+              {importSources.map((source) => (
+                <div key={source.app} className="flex flex-col gap-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {BOT_IMPORT_APP_LABELS[source.app]}（{source.home}）
+                  </div>
+                  {source.bots.length === 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      Bot は見つかりませんでした。
+                    </p>
+                  )}
+                  {source.bots.map((candidate) => {
+                    const key = importCandidateKey(source, candidate)
+                    const selectedCandidate = selectedImportKey === key
+                    return (
+                      <div
+                        key={key}
+                        className={cn(
+                          'flex items-center gap-2 rounded-md border px-2 py-1.5',
+                          selectedCandidate
+                            ? 'border-foreground/40 bg-accent'
+                            : 'border-border'
+                        )}
+                      >
+                        <button
+                          type="button"
+                          className="min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                          onClick={() => selectImportCandidate(source, candidate)}
+                        >
+                          <span className="block truncate text-[13px] text-foreground">
+                            {candidate.name}
+                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            agent: {candidate.agent} · {candidate.path}
+                            {candidate.importedAs
+                              ? ` · インポート済み：${candidate.importedAs.name}`
+                              : ''}
+                          </span>
+                        </button>
+                        {candidate.importedAs && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() =>
+                              void handleRequestImportUpdate(candidate.importedAs!.name)
+                            }
+                          >
+                            更新
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ))}
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                作成された Bot が旧 Bot
+                のファイルを自分で読み、変更する前に計画を表示します。自動化は一時停止した状態で取り込まれます。
+              </p>
+              {importError && (
+                <div className="form-error text-xs text-destructive">{importError}</div>
+              )}
+            </div>
+          )}
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -8218,7 +8553,15 @@ export default function App(): React.JSX.Element {
                 キャンセル
               </Button>
             </DialogClose>
-            <Button size="sm" onClick={() => void handleCreate()} disabled={!name.trim()}>
+            <Button
+              size="sm"
+              onClick={() => void handleCreate()}
+              disabled={
+                !name.trim() ||
+                (createMode === 'import' &&
+                  (!selectedImport || Boolean(selectedImport.candidate.importedAs)))
+              }
+            >
               作成
             </Button>
           </DialogFooter>

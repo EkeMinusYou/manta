@@ -15,7 +15,27 @@
 import { existsSync, unlinkSync } from 'node:fs'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
+import {
+  botImportDoneText,
+  botImportPlanText,
+  findBotImportSources,
+  readForImport,
+  recordBotImportDone,
+  recordBotImportPlan,
+  validateBotImportDone,
+  validateBotImportPlan
+} from './bot-import'
 import { getBotById, listBots, mantaHome, type BotDefinition } from './bots'
+import type { ProposalManager } from './proposals'
+import {
+  addSchedule,
+  listSchedules,
+  removeSchedule,
+  updateSchedule,
+  type ScheduleInput,
+  type ScheduleSummary,
+  type ScheduleTrigger
+} from './schedules'
 import type { WorkerManager } from './workers'
 import {
   botItemActor,
@@ -60,13 +80,31 @@ function optionalStringParam(
   return typeof value === 'string' && value ? value : undefined
 }
 
+/**
+ * The batch-I ports: the pieces of the host the bot-initiated
+ * creation flows need beyond the worker/item managers — the live
+ * Scheduler (run-now fires through it; schedule CRUD itself is the
+ * stateless store in schedules.ts), the proposal store, and the
+ * session host line the import cards land through.
+ */
+export interface OrchestrationDeps {
+  scheduler?: {
+    runNow: (botName: string, scheduleId: string) => ScheduleSummary[]
+  }
+  proposals?: ProposalManager
+  sessions?: {
+    postHostLine: (bot: BotDefinition, text: string) => void
+  }
+}
+
 export class OrchestrationServer {
   private server: Server | null = null
   private sockets = new Set<Socket>()
 
   constructor(
     private workers: WorkerManager,
-    private items?: ItemManager
+    private items?: ItemManager,
+    private deps: OrchestrationDeps = {}
   ) {}
 
   /**
@@ -348,9 +386,115 @@ export class OrchestrationServer {
         )
         return { item: viewItem(item, this.dispatchFacts(item.ownerBotName ?? bot.name)) }
       }
+      // Automations (schedules.ts): the bot manages its OWN
+      // automations through the same store the owner's Settings
+      // form edits — add/update/remove land on the whole-list save,
+      // run-now on the live Scheduler. Origin is stamped here, the
+      // one place bot-created definitions enter ('bot', or 'import'
+      // for the automations an import brings over).
+      case 'schedules.list': {
+        const bot = this.botFor(params)
+        return { schedules: listSchedules(bot.name) }
+      }
+      case 'schedules.add': {
+        const bot = this.botFor(params)
+        const input = scheduleInputParam(params)
+        const schedule = addSchedule(bot.name, {
+          ...input,
+          // The import flow (bot-import.ts) marks the automations it
+          // brings over; every other bot-created schedule is 'bot'.
+          origin: input.origin === 'import' ? 'import' : 'bot'
+        })
+        return { schedule }
+      }
+      case 'schedules.update': {
+        const bot = this.botFor(params)
+        const patch = isRecord(params['patch']) ? params['patch'] : {}
+        const schedule = updateSchedule(bot.name, stringParam(params, 'scheduleId'), {
+          ...(typeof patch['name'] === 'string' ? { name: patch['name'] } : {}),
+          ...(typeof patch['prompt'] === 'string' ? { prompt: patch['prompt'] } : {}),
+          ...(isRecord(patch['trigger'])
+            ? { trigger: patch['trigger'] as unknown as ScheduleTrigger }
+            : {}),
+          ...(typeof patch['enabled'] === 'boolean' ? { enabled: patch['enabled'] } : {}),
+          ...(typeof patch['timezone'] === 'string' || patch['timezone'] === null
+            ? { timezone: patch['timezone'] as string | null }
+            : {})
+        })
+        return { schedule }
+      }
+      case 'schedules.remove': {
+        const bot = this.botFor(params)
+        const schedule = removeSchedule(bot.name, stringParam(params, 'scheduleId'))
+        return { schedule }
+      }
+      case 'schedules.runNow': {
+        const bot = this.botFor(params)
+        if (!this.deps.scheduler) {
+          throw new Error('The scheduler is not available on this server.')
+        }
+        const schedules = this.deps.scheduler.runNow(
+          bot.name,
+          stringParam(params, 'scheduleId')
+        )
+        return { schedules }
+      }
+      // Bot proposals (proposals.ts, F10): a bot proposes; the
+      // record waits for the owner's Create press in the app. The
+      // CLI gets the pending proposal back as its receipt.
+      case 'bots.propose': {
+        const bot = this.botFor(params)
+        const proposal = this.proposalManager().propose(bot, {
+          name: stringParam(params, 'name'),
+          purpose: optionalStringParam(params, 'purpose') ?? null,
+          agent: stringParam(params, 'agent') as BotDefinition['agent'],
+          account: optionalStringParam(params, 'account') ?? null,
+          ...(optionalStringParam(params, 'permissionMode')
+            ? {
+                permissionMode: optionalStringParam(
+                  params,
+                  'permissionMode'
+                ) as BotDefinition['permissionMode']
+              }
+            : {})
+        })
+        return { proposal }
+      }
+      // Bot import (bot-import.ts, D3): the importing bot's own
+      // surface — discovery is the host's list, the read is guarded,
+      // and the plan/done cards are recorded in the bot's home and
+      // posted into its chat as host lines.
+      case 'bot.importSources': {
+        this.botFor(params)
+        return { sources: findBotImportSources() }
+      }
+      case 'bot.importRead': {
+        this.botFor(params)
+        return { text: readForImport(stringParam(params, 'path')) }
+      }
+      case 'bot.importPlan': {
+        const bot = this.botFor(params)
+        const plan = validateBotImportPlan(params['plan'])
+        recordBotImportPlan(bot.name, plan)
+        this.deps.sessions?.postHostLine(bot, botImportPlanText(plan))
+        return { message: 'Plan posted in your chat. Wait for your owner\u2019s answer before setting anything up.' }
+      }
+      case 'bot.importDone': {
+        const bot = this.botFor(params)
+        const done = validateBotImportDone(params['done'])
+        recordBotImportDone(bot.name, done)
+        this.deps.sessions?.postHostLine(bot, botImportDoneText(done))
+        return { message: 'Import summary posted in your chat.' }
+      }
       default:
         throw new Error(`Unknown method: ${method || '(none)'}`)
     }
+  }
+
+  /** The proposal manager, or a refusal when this server was built without one. */
+  private proposalManager(): ProposalManager {
+    if (!this.deps.proposals) throw new Error('Proposals are not available on this server.')
+    return this.deps.proposals
   }
 
   /** The item manager, or a refusal when this server was built without one. */
@@ -368,6 +512,23 @@ export class OrchestrationServer {
       ...(dispatch.discarded ? { discarded: true } : {}),
       task: dispatch.task
     }))
+  }
+}
+
+/**
+ * A ScheduleInput out of RPC params (the CLI's automation-add). The
+ * trigger rides through as-is: schedules.ts validates it under the
+ * strict new-input gate and throws its own field-naming errors.
+ */
+function scheduleInputParam(params: Record<string, unknown>): ScheduleInput {
+  const input = isRecord(params['input']) ? params['input'] : {}
+  return {
+    name: stringParam(input, 'name'),
+    prompt: stringParam(input, 'prompt'),
+    trigger: input['trigger'] as ScheduleTrigger,
+    ...(typeof input['enabled'] === 'boolean' ? { enabled: input['enabled'] } : {}),
+    ...(typeof input['timezone'] === 'string' ? { timezone: input['timezone'] } : {}),
+    ...(input['origin'] === 'import' ? { origin: 'import' as const } : {})
   }
 }
 

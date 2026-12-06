@@ -10,6 +10,7 @@ import type {
 } from '../main/bot-memory'
 import type {
   AgentKind,
+  BotImportedFrom,
   BotNotifications,
   BotSummary,
   CreateBotInput,
@@ -20,6 +21,8 @@ import type {
   WorkerDefinitionInput,
   WorkerPlacement
 } from '../main/bots'
+import type { BotImportCandidate, BotImportSource } from '../main/bot-import'
+import type { BotProposal } from '../main/proposals'
 import type { PermissionChoice } from '../main/permission-modes'
 import type { ChatAppearance } from '../main/settings'
 import type { FailureInfo, FailureKind } from '../main/failures'
@@ -66,10 +69,14 @@ export type {
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
+  BotImportCandidate,
+  BotImportSource,
+  BotImportedFrom,
   BotItemEvent,
   BotItemStatus,
   BotItemView,
   BotMemoryAuthor,
+  BotProposal,
   BotMemoryFactView,
   BotMemoryHistoryView,
   BotMemoryLine,
@@ -331,6 +338,11 @@ export interface MantaApi {
     target: { kind: 'owner' } | { kind: 'bot'; botId: string },
     note?: string
   ) => Promise<BotItemsSurface>
+  listProposals: () => Promise<BotProposal[]>
+  createProposalBot: (proposalId: string) => Promise<BotSummary>
+  dismissProposal: (proposalId: string) => Promise<BotProposal>
+  listBotImportSources: () => Promise<BotImportSource[]>
+  requestImportUpdate: (botName: string) => Promise<void>
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
   listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
@@ -347,6 +359,7 @@ export interface MantaApi {
     callback: (payload: WorkerPromptResolvedPayload) => void
   ) => () => void
   onItemsEvent: (callback: (payload: ItemsEventPayload) => void) => () => void
+  onProposalsEvent: (callback: () => void) => () => void
   onFocusBot: (callback: (payload: FocusBotPayload) => void) => () => void
 }
 
@@ -534,6 +547,15 @@ const api: MantaApi = {
       target,
       note
     ) as Promise<BotItemsSurface>,
+  listProposals: () => ipcRenderer.invoke('proposals:list') as Promise<BotProposal[]>,
+  createProposalBot: (proposalId) =>
+    ipcRenderer.invoke('proposals:create', proposalId) as Promise<BotSummary>,
+  dismissProposal: (proposalId) =>
+    ipcRenderer.invoke('proposals:dismiss', proposalId) as Promise<BotProposal>,
+  listBotImportSources: () =>
+    ipcRenderer.invoke('bots:importSources') as Promise<BotImportSource[]>,
+  requestImportUpdate: (botName) =>
+    ipcRenderer.invoke('bots:requestImportUpdate', botName) as Promise<void>,
   listSchedules: (botName) =>
     ipcRenderer.invoke('schedules:list', botName) as Promise<ScheduleSummary[]>,
   setSchedules: (botName, schedules) =>
@@ -595,6 +617,11 @@ const api: MantaApi = {
       callback(payload)
     ipcRenderer.on('items:event', handler)
     return () => ipcRenderer.removeListener('items:event', handler)
+  },
+  onProposalsEvent: (callback) => {
+    const handler = (): void => callback()
+    ipcRenderer.on('proposals:event', handler)
+    return () => ipcRenderer.removeListener('proposals:event', handler)
   },
   onFocusBot: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: FocusBotPayload): void =>
