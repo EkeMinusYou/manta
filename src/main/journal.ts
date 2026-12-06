@@ -101,6 +101,16 @@ export interface JournalMessage {
   workerWakeId?: string
   workerWakeName?: string
   /**
+   * User entries that are a bot-item wake (items.ts) only: the item
+   * whose handoff or owner comment woke the bot, by uid, its number
+   * in the bot's store, and its title, so restored history can tag
+   * the bubble the way the live chat did. Optional and additive —
+   * older readers simply ignore them.
+   */
+  itemWakeUid?: string
+  itemWakeNumber?: number
+  itemWakeTitle?: string
+  /**
    * Tool entries (role 'tool') only: the tool's display name, and whether
    * the call failed. One journal line is written per completed tool call,
    * with `text` holding the one-line summary — enough for restored history
@@ -349,6 +359,15 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   if (typeof parsed.workerWakeName === 'string' && parsed.workerWakeName) {
     message.workerWakeName = parsed.workerWakeName
   }
+  if (typeof parsed.itemWakeUid === 'string' && parsed.itemWakeUid) {
+    message.itemWakeUid = parsed.itemWakeUid
+  }
+  if (typeof parsed.itemWakeNumber === 'number') {
+    message.itemWakeNumber = parsed.itemWakeNumber
+  }
+  if (typeof parsed.itemWakeTitle === 'string' && parsed.itemWakeTitle) {
+    message.itemWakeTitle = parsed.itemWakeTitle
+  }
   return message
 }
 
@@ -514,6 +533,8 @@ export interface PersistedQueuedMessage {
   schedule?: { id: string; name: string }
   /** The worker whose completion woke the bot with this message, when it is one. */
   worker?: { id: string; name: string }
+  /** The bot item whose handoff or owner comment woke the bot, when it is one. */
+  item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
   /**
@@ -567,6 +588,11 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     if (event.message.worker) {
       row['workerId'] = event.message.worker.id
       row['workerName'] = event.message.worker.name
+    }
+    if (event.message.item) {
+      row['itemUid'] = event.message.item.uid
+      row['itemNumber'] = event.message.item.number
+      row['itemTitle'] = event.message.item.title
     }
     if (event.message.autoContinue) row['autoContinue'] = true
     if (event.message.steered) row['steered'] = true
@@ -637,6 +663,17 @@ export function loadSendQueue(botName: string): {
           typeof parsed['workerName'] === 'string'
         ) {
           message.worker = { id: parsed['workerId'], name: parsed['workerName'] }
+        }
+        if (
+          typeof parsed['itemUid'] === 'string' &&
+          typeof parsed['itemNumber'] === 'number' &&
+          typeof parsed['itemTitle'] === 'string'
+        ) {
+          message.item = {
+            uid: parsed['itemUid'],
+            number: parsed['itemNumber'],
+            title: parsed['itemTitle']
+          }
         }
         if (parsed['autoContinue'] === true) message.autoContinue = true
         if (parsed['steered'] === true) message.steered = true

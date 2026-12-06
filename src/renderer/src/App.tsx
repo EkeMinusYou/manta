@@ -108,6 +108,10 @@ import type {
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
+  BotItemDetail,
+  BotItemStatus,
+  BotItemView,
+  BotItemsSurface,
   BotMemoryFactView,
   BotMemoryHistoryView,
   BotMemorySurface,
@@ -150,6 +154,9 @@ type ChatItem =
       scheduleName?: string
       /** User lines that are a worker-completion wake: the worker definition's name. */
       workerWakeName?: string
+      /** User lines that are a bot-item wake: the item's number and title. */
+      itemWakeNumber?: number
+      itemWakeTitle?: string
       /** User lines that are the host's auto-continue after a usage limit reset. */
       autoContinue?: boolean
       /** When the line was recorded (ISO), for the hover timestamp. */
@@ -1598,7 +1605,7 @@ function NeedsYouSection(props: {
 }
 
 /** The right Bot panel's tabs (Orca's right-sidebar bot tabs, Manta's subset). */
-type PanelTab = 'activity' | 'memory' | 'details'
+type PanelTab = 'activity' | 'items' | 'memory' | 'details'
 
 /**
  * One section of the right Bot panel: Orca's BotPanelSection anatomy —
@@ -1717,6 +1724,683 @@ function scheduleGlyph(schedule: ScheduleSummary): React.JSX.Element {
   return <CalendarClock className="size-3.5 text-muted-foreground" />
 }
 
+/** Item status labels (Orca's bot item statuses, Japanese). */
+const ITEM_STATUS_LABELS: Record<BotItemStatus, string> = {
+  planned: '予定',
+  working: '進行中',
+  waiting: '待ち',
+  needs_you: '対応待ち',
+  done: '完了',
+  canceled: 'キャンセル'
+}
+
+/** The board's group sections (Orca's bot-item-groups order and folds). */
+const ITEM_GROUPS: { id: BotItemView['group']; label: string; foldedByDefault: boolean }[] = [
+  { id: 'needs_you', label: '対応待ち', foldedByDefault: false },
+  { id: 'working', label: '進行中', foldedByDefault: false },
+  { id: 'waiting', label: '待ち', foldedByDefault: false },
+  { id: 'planned', label: '予定', foldedByDefault: true },
+  { id: 'snoozed', label: 'スヌーズ中', foldedByDefault: true },
+  { id: 'stale', label: '停滞', foldedByDefault: true },
+  { id: 'closed', label: '完了・終了', foldedByDefault: true }
+]
+
+/** An item row's state glyph (the panel's status set). */
+function itemGlyph(item: BotItemView): React.JSX.Element {
+  if (item.snoozed) return <Moon className="size-3.5 text-muted-foreground" />
+  switch (item.status) {
+    case 'needs_you':
+      return <CircleHelp className="size-3.5 text-agent-question" />
+    case 'working':
+      return <Loader2 className="size-3.5 animate-spin text-agent-working" />
+    case 'waiting':
+      return <Clock className="size-3.5 text-muted-foreground" />
+    case 'done':
+      return <Check className="size-3.5 text-status-success" />
+    case 'canceled':
+      return <X className="size-3.5 text-muted-foreground" />
+    default:
+      return item.stale ? (
+        <AlertTriangle className="size-3.5 text-muted-foreground" />
+      ) : (
+        <Circle className="size-3.5 text-muted-foreground" />
+      )
+  }
+}
+
+/**
+ * Snooze presets (Orca's bot-item-snooze picker): later today, tomorrow,
+ * Monday, next week — 9:00 local, "later" at 18:00 or three hours out.
+ * The main process holds the same math for the store (items.ts); the
+ * panel computes the instant it asks for.
+ */
+function itemSnoozeOptions(now = new Date()): { id: string; label: string; until: number }[] {
+  const at = (day: Date, hour: number): number => {
+    const value = new Date(day)
+    value.setHours(hour, 0, 0, 0)
+    return value.getTime()
+  }
+  const options: { id: string; label: string; until: number }[] = []
+  const later = new Date(now)
+  if (now.getHours() >= 17) later.setHours(now.getHours() + 3)
+  else later.setHours(18, 0, 0, 0)
+  options.push({ id: 'later', label: 'あとで', until: later.getTime() })
+  const tomorrow = new Date(now)
+  tomorrow.setDate(tomorrow.getDate() + 1)
+  options.push({ id: 'tomorrow', label: '明日', until: at(tomorrow, 9) })
+  const monday = new Date(now)
+  monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7 || 7))
+  options.push({ id: 'monday', label: '月曜', until: at(monday, 9) })
+  const week = new Date(now)
+  week.setDate(week.getDate() + 7)
+  options.push({ id: 'week', label: '来週', until: at(week, 9) })
+  return options
+}
+
+/** Who an item sits with, as the board names it. */
+function itemAssigneeLabel(item: BotItemView, bot: BotSummary, allBots: BotSummary[]): string {
+  const assignee = item.assignee
+  if (!assignee) return bot.name
+  if (assignee.kind === 'owner') return 'あなた'
+  return (
+    allBots.find((candidate) => candidate.id === assignee.botId)?.name ??
+    assignee.name ??
+    '別の Bot'
+  )
+}
+
+/** One event of an item's history, as a thread line. */
+function itemEventLine(
+  event: BotItemDetail['events'][number],
+  botNameFor: (botId: string) => string
+): string {
+  const actor =
+    event.actor.kind === 'owner'
+      ? 'あなた'
+      : event.actor.kind === 'bot'
+        ? botNameFor(event.actor.botId)
+        : 'Manta'
+  const data = event.data
+  const text = typeof data['text'] === 'string' ? data['text'] : ''
+  const note = typeof data['note'] === 'string' ? data['note'] : ''
+  const ask = typeof data['ask'] === 'string' ? data['ask'] : ''
+  switch (event.kind) {
+    case 'made':
+      return `${actor} が作成`
+    case 'commented':
+      return `${actor}: ${text}`
+    case 'status': {
+      const to = typeof data['to'] === 'string' ? (data['to'] as BotItemStatus) : null
+      const label = to ? ITEM_STATUS_LABELS[to] : '変更'
+      const extra = ask || note
+      return `${actor} が「${label}」に変更${extra ? `: ${extra}` : ''}`
+    }
+    case 'edited':
+      return `${actor} が編集`
+    case 'linked': {
+      const link = data['link'] as { label?: string } | undefined
+      return `${actor} がリンクを追加${link?.label ? `: ${link.label}` : ''}`
+    }
+    case 'reassigned': {
+      const to = data['to'] as { kind?: string; name?: string | null } | undefined
+      const target = to?.kind === 'owner' ? 'あなた' : (to?.name ?? '別の Bot')
+      return `${actor} が担当を ${target} に変更${note ? `: ${note}` : ''}`
+    }
+    case 'snoozed':
+      return `${actor} がスヌーズ`
+    case 'unsnoozed':
+      return `${actor} がスヌーズを解除`
+    default:
+      return actor
+  }
+}
+
+/**
+ * The panel's アイテム tab (Orca's bot items board, in the right Bot
+ * panel per the panel batch's anatomy): the bot's persistent work
+ * items in Orca's group sections, with the owner's full action set —
+ * create, comment (an answer to a Needs you question), status moves,
+ * links, snooze, close, and reassignment (which wakes the target
+ * bot). Mutations answer with the fresh board from main, so the tab
+ * renders the record, never optimism.
+ */
+function ItemsTab(props: {
+  bot: BotSummary
+  surface: BotItemsSurface | undefined
+  allBots: BotSummary[]
+  onSurface: (surface: BotItemsSurface) => void
+}): React.JSX.Element {
+  const { bot, surface } = props
+  const [expandedUid, setExpandedUid] = useState<string | null>(null)
+  const [detail, setDetail] = useState<BotItemDetail | null>(null)
+  const [folded, setFolded] = useState<ReadonlySet<string>>(
+    () => new Set(ITEM_GROUPS.filter((group) => group.foldedByDefault).map((g) => g.id))
+  )
+  const [error, setError] = useState<string | null>(null)
+  const [commentDraft, setCommentDraft] = useState('')
+  const [linkDraft, setLinkDraft] = useState('')
+  const [pendingAction, setPendingAction] = useState<'waiting' | 'needs_you' | 'cancel' | null>(
+    null
+  )
+  const [pendingText, setPendingText] = useState('')
+  const [newTitle, setNewTitle] = useState('')
+  const [newDescription, setNewDescription] = useState('')
+  const [newDoneMeans, setNewDoneMeans] = useState('')
+  const [newStatus, setNewStatus] = useState<BotItemStatus>('planned')
+  const [newForOwner, setNewForOwner] = useState(false)
+  const [showCreateDetails, setShowCreateDetails] = useState(false)
+
+  const items = surface?.items ?? []
+  const expanded = items.find((item) => item.uid === expandedUid) ?? null
+
+  useEffect(() => {
+    setExpandedUid(null)
+    setDetail(null)
+    setError(null)
+  }, [bot.name])
+
+  useEffect(() => {
+    if (!expandedUid) {
+      setDetail(null)
+      return
+    }
+    let live = true
+    window.manta
+      .showItem(bot.name, expandedUid)
+      .then((next) => {
+        if (live) setDetail(next)
+      })
+      .catch(() => {
+        if (live) setDetail(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [bot.name, expandedUid, surface])
+
+  const run = async (action: () => Promise<BotItemsSurface>): Promise<void> => {
+    try {
+      setError(null)
+      props.onSurface(await action())
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
+  const createItem = async (): Promise<void> => {
+    const title = newTitle.trim()
+    if (!title) return
+    await run(() =>
+      window.manta.createItem(bot.name, {
+        title,
+        ...(newDescription.trim() ? { description: newDescription.trim() } : {}),
+        ...(newDoneMeans.trim() ? { doneMeans: newDoneMeans.trim() } : {}),
+        status: newStatus,
+        ...(newForOwner ? { forOwner: true } : {})
+      })
+    )
+    setNewTitle('')
+    setNewDescription('')
+    setNewDoneMeans('')
+    setNewForOwner(false)
+  }
+
+  const applyPendingAction = async (): Promise<void> => {
+    if (!expanded || !pendingAction) return
+    const text = pendingText.trim()
+    if (pendingAction === 'waiting') {
+      if (!text) return
+      await run(() =>
+        window.manta.setItem(bot.name, expanded.uid, { status: 'waiting', note: text })
+      )
+    } else if (pendingAction === 'needs_you') {
+      await run(() =>
+        window.manta.setItem(bot.name, expanded.uid, {
+          status: 'needs_you',
+          ...(text ? { ask: text } : {})
+        })
+      )
+    } else {
+      if (!text) return
+      await run(() => window.manta.cancelItem(bot.name, expanded.uid, text))
+    }
+    setPendingAction(null)
+    setPendingText('')
+  }
+
+  return (
+    <div className="flex flex-col gap-3.5" data-items-tab="">
+      <div className="flex flex-col gap-1.5 px-2">
+        <div className="flex items-center gap-1.5">
+          <Input
+            value={newTitle}
+            onChange={(event) => setNewTitle(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                void createItem()
+              }
+            }}
+            placeholder="新しいアイテムのタイトル"
+            aria-label="新しいアイテムのタイトル"
+            className="h-8 flex-1 text-[13px]"
+          />
+          <Button
+            size="sm"
+            onClick={() => void createItem()}
+            disabled={!newTitle.trim()}
+            data-item-create=""
+          >
+            <Plus />
+            追加
+          </Button>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowCreateDetails((value) => !value)}
+          className="self-start text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {showCreateDetails ? '詳細を閉じる' : '詳細（説明・完了条件・担当）'}
+        </button>
+        {showCreateDetails && (
+          <div className="flex flex-col gap-1.5">
+            <Textarea
+              value={newDescription}
+              onChange={(event) => setNewDescription(event.target.value)}
+              placeholder="説明"
+              aria-label="説明"
+              rows={3}
+              className="resize-none text-[13px]"
+            />
+            <Input
+              value={newDoneMeans}
+              onChange={(event) => setNewDoneMeans(event.target.value)}
+              placeholder="完了とは何か"
+              aria-label="完了とは何か"
+              className="h-8 text-[13px]"
+            />
+            <div className="flex items-center gap-2">
+              <Select
+                value={newStatus}
+                onValueChange={(value) => setNewStatus(value as BotItemStatus)}
+              >
+                <SelectTrigger className="h-8 w-28 text-[13px]" aria-label="状態">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="planned">予定</SelectItem>
+                  <SelectItem value="working">進行中</SelectItem>
+                </SelectContent>
+              </Select>
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Switch checked={newForOwner} onCheckedChange={setNewForOwner} />
+                担当はあなた
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+      {error && (
+        <div className="px-2 text-xs leading-4 text-destructive" role="alert">
+          {error}
+        </div>
+      )}
+      {(surface?.corruptCount ?? 0) > 0 && (
+        <div className="px-2 text-xs leading-4 text-destructive">
+          アイテムの記録に読み取れない行が {surface?.corruptCount} 件あります（記録は保護のため
+          書き込みを停止しています）
+        </div>
+      )}
+      {ITEM_GROUPS.map((group) => {
+        const groupItems = items.filter((item) => item.group === group.id)
+        if (groupItems.length === 0) return null
+        const isFolded = folded.has(group.id)
+        return (
+          <section key={group.id} className="flex flex-col gap-0.5" aria-label={group.label}>
+            <button
+              type="button"
+              onClick={() =>
+                setFolded((prev) => {
+                  const next = new Set(prev)
+                  if (next.has(group.id)) next.delete(group.id)
+                  else next.add(group.id)
+                  return next
+                })
+              }
+              className="flex h-7 min-w-0 items-center gap-1 px-2 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              {isFolded ? (
+                <ChevronRight className="size-3.5 text-muted-foreground" />
+              ) : (
+                <ChevronDown className="size-3.5 text-muted-foreground" />
+              )}
+              <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
+                {group.label}
+              </h3>
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                {groupItems.length}
+              </span>
+            </button>
+            {!isFolded &&
+              groupItems.map((item) => {
+                const isExpanded = item.uid === expandedUid
+                const detailLine =
+                  item.status === 'needs_you' && item.question
+                    ? item.question.text
+                    : item.status === 'waiting' && item.wait
+                      ? item.wait.text
+                      : `担当: ${itemAssigneeLabel(item, bot, props.allBots)}`
+                return (
+                  <div key={item.uid} className="flex flex-col">
+                    <PanelRow
+                      glyph={itemGlyph(item)}
+                      title={`#${item.number} ${item.title}`}
+                      detail={detailLine}
+                      trailing={relativeAge(item.lastActivityAt)}
+                      onClick={() => {
+                        setExpandedUid(isExpanded ? null : item.uid)
+                        setPendingAction(null)
+                        setCommentDraft('')
+                        setLinkDraft('')
+                      }}
+                    />
+                    {isExpanded && (
+                      <div
+                        className="flex flex-col gap-2 px-2 pt-1 pb-2 pl-8"
+                        data-item-detail={item.number}
+                      >
+                        {item.description && (
+                          <p className="text-[13px] leading-5 whitespace-pre-wrap text-foreground">
+                            {item.description}
+                          </p>
+                        )}
+                        {item.doneMeans && (
+                          <p className="text-xs leading-4 text-muted-foreground">
+                            完了条件: {item.doneMeans}
+                          </p>
+                        )}
+                        {item.status === 'needs_you' && item.question && (
+                          <div className="rounded-md bg-foreground/5 px-2 py-1.5 text-[13px] leading-5 text-foreground">
+                            質問: {item.question.text}
+                            <span className="block text-xs text-muted-foreground">
+                              下のコメントで答えると、この Bot に伝わって進行中に戻ります
+                            </span>
+                          </div>
+                        )}
+                        {item.links.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {item.links.map((link) => (
+                              <span
+                                key={`${link.kind}:${link.ref}`}
+                                className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-muted-foreground"
+                              >
+                                {link.kind === 'dispatch'
+                                  ? (link.title ?? link.ref)
+                                  : link.ref}
+                                {link.kind === 'dispatch' && link.state === 'working'
+                                  ? ' · 実行中'
+                                  : link.kind === 'dispatch' && link.state === 'completed'
+                                    ? ' · 完了'
+                                    : link.kind === 'dispatch' && link.state === 'failed'
+                                      ? ' · 失敗'
+                                      : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {detail && detail.item.uid === item.uid && (
+                          <div className="flex flex-col gap-1 border-l border-border pl-2">
+                            {detail.events.map((event) => (
+                              <div
+                                key={event.id}
+                                className="text-xs leading-4 break-words whitespace-pre-wrap text-muted-foreground"
+                              >
+                                {itemEventLine(
+                                  event,
+                                  (botId) =>
+                                    props.allBots.find(
+                                      (candidate) => candidate.id === botId
+                                    )?.name ?? 'Bot'
+                                )}
+                                <span className="ml-1 tabular-nums">
+                                  {relativeAge(event.at)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {item.status !== 'done' && item.status !== 'canceled' && (
+                          <>
+                            <div className="flex items-start gap-1.5">
+                              <Textarea
+                                value={commentDraft}
+                                onChange={(event) => setCommentDraft(event.target.value)}
+                                placeholder="コメント（Bot に届きます）"
+                                aria-label="コメント"
+                                rows={2}
+                                className="flex-1 resize-none text-[13px]"
+                              />
+                              <Button
+                                size="sm"
+                                disabled={!commentDraft.trim()}
+                                onClick={() => {
+                                  const text = commentDraft.trim()
+                                  setCommentDraft('')
+                                  void run(() =>
+                                    window.manta.commentItem(bot.name, item.uid, text)
+                                  )
+                                }}
+                              >
+                                送信
+                              </Button>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                value={linkDraft}
+                                onChange={(event) => setLinkDraft(event.target.value)}
+                                placeholder="リンク（URL や PR）"
+                                aria-label="リンク"
+                                className="h-8 flex-1 text-[13px]"
+                              />
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!linkDraft.trim()}
+                                onClick={() => {
+                                  const ref = linkDraft.trim()
+                                  setLinkDraft('')
+                                  void run(() =>
+                                    window.manta.linkItem(bot.name, item.uid, ref)
+                                  )
+                                }}
+                              >
+                                追加
+                              </Button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button size="sm" variant="secondary">
+                                    状態: {ITEM_STATUS_LABELS[item.status]}
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="start">
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      void run(() =>
+                                        window.manta.setItem(bot.name, item.uid, {
+                                          status: 'working'
+                                        })
+                                      )
+                                    }
+                                  >
+                                    進行中にする
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      void run(() =>
+                                        window.manta.setItem(bot.name, item.uid, {
+                                          status: 'planned'
+                                        })
+                                      )
+                                    }
+                                  >
+                                    予定にする
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() => setPendingAction('waiting')}
+                                  >
+                                    待ちにする（理由つき）
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() => setPendingAction('needs_you')}
+                                  >
+                                    対応待ちにする（質問つき）
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button size="sm" variant="secondary">
+                                    <Moon />
+                                    スヌーズ
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="start">
+                                  {itemSnoozeOptions().map((option) => (
+                                    <DropdownMenuItem
+                                      key={option.id}
+                                      onSelect={() =>
+                                        void run(() =>
+                                          window.manta.snoozeItem(
+                                            bot.name,
+                                            item.uid,
+                                            option.until
+                                          )
+                                        )
+                                      }
+                                    >
+                                      {option.label}
+                                    </DropdownMenuItem>
+                                  ))}
+                                  {item.snoozedUntil !== null && (
+                                    <DropdownMenuItem
+                                      onSelect={() =>
+                                        void run(() =>
+                                          window.manta.unsnoozeItem(bot.name, item.uid)
+                                        )
+                                      }
+                                    >
+                                      スヌーズを解除
+                                    </DropdownMenuItem>
+                                  )}
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button size="sm" variant="secondary">
+                                    担当を変更
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="start">
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      void run(() =>
+                                        window.manta.reassignItem(bot.name, item.uid, {
+                                          kind: 'owner'
+                                        })
+                                      )
+                                    }
+                                  >
+                                    あなた
+                                  </DropdownMenuItem>
+                                  {props.allBots
+                                    .filter((candidate) => candidate.id !== bot.id)
+                                    .map((candidate) => (
+                                      <DropdownMenuItem
+                                        key={candidate.id}
+                                        onSelect={() =>
+                                          void run(() =>
+                                            window.manta.reassignItem(bot.name, item.uid, {
+                                              kind: 'bot',
+                                              botId: candidate.id
+                                            })
+                                          )
+                                        }
+                                      >
+                                        {candidate.name}（起こします）
+                                      </DropdownMenuItem>
+                                    ))}
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                              <Button
+                                size="sm"
+                                onClick={() =>
+                                  void run(() => window.manta.doneItem(bot.name, item.uid))
+                                }
+                              >
+                                <Check />
+                                完了
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setPendingAction('cancel')}
+                              >
+                                キャンセル
+                              </Button>
+                            </div>
+                            {pendingAction && (
+                              <div className="flex items-start gap-1.5">
+                                <Textarea
+                                  value={pendingText}
+                                  onChange={(event) => setPendingText(event.target.value)}
+                                  placeholder={
+                                    pendingAction === 'waiting'
+                                      ? '何を待っているか'
+                                      : pendingAction === 'needs_you'
+                                        ? '質問（空でも可）'
+                                        : 'キャンセルの理由'
+                                  }
+                                  aria-label="理由や質問"
+                                  rows={2}
+                                  className="flex-1 resize-none text-[13px]"
+                                />
+                                <Button
+                                  size="sm"
+                                  disabled={
+                                    pendingAction !== 'needs_you' && !pendingText.trim()
+                                  }
+                                  onClick={() => void applyPendingAction()}
+                                >
+                                  適用
+                                </Button>
+                              </div>
+                            )}
+                          </>
+                        )}
+                        {item.closeNote && (
+                          <p className="text-xs leading-4 text-muted-foreground">
+                            {item.status === 'done' ? '完了メモ' : '理由'}: {item.closeNote}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+          </section>
+        )
+      })}
+      {items.length === 0 && (
+        <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+          アイテムはまだありません。上の欄から追加できます。Bot 自身も CLI
+          から追加できます。
+        </div>
+      )}
+    </div>
+  )
+}
+
 /**
  * The right Bot panel (Orca's bot-activity right sidebar, ported): a
  * tabbed panel beside the chat column. Activity carries the panel
@@ -1745,6 +2429,9 @@ function BotPanel(props: {
   dispatches: DispatchSummary[]
   onOpenDispatch: (dispatchId: string) => void
   schedules: ScheduleSummary[]
+  itemsSurface: BotItemsSurface | undefined
+  allBots: BotSummary[]
+  onItemsSurface: (botName: string, surface: BotItemsSurface) => void
   memory: BotMemorySurface | undefined
   onMemoryForget: (fact: BotMemoryFactView) => void
   onMemoryUndo: (rowId: string) => void
@@ -1752,6 +2439,9 @@ function BotPanel(props: {
   onTogglePaused: () => void
 }): React.JSX.Element {
   const { bot } = props
+  const needsYouItems = (props.itemsSurface?.items ?? []).filter(
+    (item) => item.group === 'needs_you'
+  ).length
   const tabs: { id: PanelTab; label: string; Icon: typeof Activity; badge?: number }[] = [
     {
       id: 'activity',
@@ -1759,6 +2449,7 @@ function BotPanel(props: {
       Icon: Activity,
       badge: props.needEntries.length
     },
+    { id: 'items', label: 'アイテム', Icon: ListTodo, badge: needsYouItems },
     { id: 'memory', label: '記憶', Icon: Brain },
     { id: 'details', label: '詳細', Icon: Info }
   ]
@@ -1899,6 +2590,14 @@ function BotPanel(props: {
               )}
             </PanelSection>
           </>
+        )}
+        {props.tab === 'items' && (
+          <ItemsTab
+            bot={bot}
+            surface={props.itemsSurface}
+            allBots={props.allBots}
+            onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
+          />
         )}
         {props.tab === 'memory' && (
           <>
@@ -2371,6 +3070,8 @@ export default function App(): React.JSX.Element {
   const [memory, setMemory] = useState<Record<string, BotMemorySurface>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
+  /** Bot item boards per bot, for the panel's アイテム tab. */
+  const [items, setItems] = useState<Record<string, BotItemsSurface>>({})
   /** The dispatch form (from the chat, to one of the bot's workers). */
   const [showDispatch, setShowDispatch] = useState(false)
   const [dispatchWorker, setDispatchWorker] = useState('')
@@ -2573,6 +3274,18 @@ export default function App(): React.JSX.Element {
         // Cards are a convenience display; the records are in main.
       }
     }
+    // The bot's item board, for the panel's アイテム tab. Items
+    // change outside session events too (the bot's own CLI writes),
+    // so the board is loaded on refresh and kept current by item
+    // events.
+    for (const bot of botList) {
+      try {
+        const surface = await window.manta.listItems(bot.name)
+        setItems((prev) => ({ ...prev, [bot.name]: surface }))
+      } catch {
+        // The tab is a convenience display; the records are in main.
+      }
+    }
     // The bot's schedules, for the settings section. The scheduler
     // fires outside session events, so — like dispatches — the list is
     // loaded on refresh and kept current by schedule events.
@@ -2668,6 +3381,12 @@ export default function App(): React.JSX.Element {
                   ...(entry.at ? { at: entry.at } : {}),
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
                   ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
+                  ...(entry.itemWakeNumber !== undefined
+                    ? {
+                        itemWakeNumber: entry.itemWakeNumber,
+                        ...(entry.itemWakeTitle ? { itemWakeTitle: entry.itemWakeTitle } : {})
+                      }
+                    : {}),
                   ...(entry.autoContinue ? { autoContinue: true } : {}),
                   ...(entry.steered ? { steered: true } : {}),
                   ...(entry.attachments ? { attachments: entry.attachments } : {}),
@@ -2802,6 +3521,18 @@ export default function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
+    const off = window.manta.onItemsEvent(({ botName }) => {
+      void window.manta
+        .listItems(botName)
+        .then((surface) => setItems((prev) => ({ ...prev, [botName]: surface })))
+        .catch(() => {
+          // The next refresh reloads the board; the records are in main.
+        })
+    })
+    return off
+  }, [])
+
+  useEffect(() => {
     const offPrompt = window.manta.onWorkerPrompt(({ prompt }) => {
       setWorkerPrompts((prev) => {
         const list = prev[prompt.botName] ?? []
@@ -2863,6 +3594,12 @@ export default function App(): React.JSX.Element {
               at: new Date().toISOString(),
               ...(event.scheduleName ? { scheduleName: event.scheduleName } : {}),
               ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {}),
+              ...(event.itemWakeNumber !== undefined
+                ? {
+                    itemWakeNumber: event.itemWakeNumber,
+                    ...(event.itemWakeTitle ? { itemWakeTitle: event.itemWakeTitle } : {})
+                  }
+                : {}),
               ...(event.autoContinue ? { autoContinue: true } : {}),
               ...(event.steered ? { steered: true } : {}),
               ...(event.attachments ? { attachments: event.attachments } : {})
@@ -4410,7 +5147,7 @@ export default function App(): React.JSX.Element {
     const prompts: string[] = []
     for (const item of messages[botName] ?? []) {
       if (item.kind !== 'message' || item.role !== 'user') continue
-      if (item.scheduleName || item.workerWakeName || item.autoContinue) continue
+      if (item.scheduleName || item.workerWakeName || item.itemWakeNumber !== undefined || item.autoContinue) continue
       if (prompts[prompts.length - 1] !== item.text) prompts.push(item.text)
     }
     return prompts
@@ -6408,6 +7145,13 @@ export default function App(): React.JSX.Element {
                               ワーカー「{item.workerWakeName}」
                             </div>
                           )}
+                          {item.itemWakeNumber !== undefined && (
+                            <div className="message-item-wake mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
+                              <ListTodo className="size-3" />
+                              アイテム「#{item.itemWakeNumber}
+                              {item.itemWakeTitle ? ` ${item.itemWakeTitle}` : ''}」
+                            </div>
+                          )}
                           {item.autoContinue && (
                             <div className="message-auto-continue mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
                               <Clock className="size-3" />
@@ -7353,6 +8097,11 @@ export default function App(): React.JSX.Element {
             dispatches={dispatches[current.name] ?? []}
             onOpenDispatch={handleOpenDispatch}
             schedules={schedules[current.name] ?? []}
+            itemsSurface={items[current.name]}
+            allBots={bots}
+            onItemsSurface={(botName, surface) =>
+              setItems((prev) => ({ ...prev, [botName]: surface }))
+            }
             memory={memory[current.name]}
             onMemoryForget={(fact) => void handleMemoryForget(fact)}
             onMemoryUndo={(rowId) => void handleMemoryUndo(rowId)}

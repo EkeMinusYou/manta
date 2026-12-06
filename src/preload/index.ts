@@ -54,6 +54,11 @@ import type {
   WorkerPrompt,
   WorkerQuestionPrompt
 } from '../main/workers'
+import type {
+  BotItemEvent,
+  BotItemStatus,
+  BotItemView
+} from '../main/items'
 
 export type {
   AccountIdentity,
@@ -61,6 +66,9 @@ export type {
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
+  BotItemEvent,
+  BotItemStatus,
+  BotItemView,
   BotMemoryAuthor,
   BotMemoryFactView,
   BotMemoryHistoryView,
@@ -110,6 +118,22 @@ export type {
 export interface BotMemorySurface {
   facts: BotMemoryFactView[]
   history: BotMemoryHistoryView[]
+}
+
+/** The items board payload (items.ts): dressed items plus the store's corruption count. */
+export interface BotItemsSurface {
+  items: BotItemView[]
+  corruptCount: number
+}
+
+/** One item with its full event history, for the board's detail view. */
+export interface BotItemDetail {
+  item: BotItemView
+  events: BotItemEvent[]
+}
+
+export interface ItemsEventPayload {
+  botName: string
 }
 
 export interface SessionEventPayload {
@@ -271,6 +295,42 @@ export interface MantaApi {
     answers: QuestionAnswers
   ) => Promise<void>
   dismissWorkerQuestion: (botName: string, requestId: string) => Promise<void>
+  listItems: (botName: string) => Promise<BotItemsSurface>
+  showItem: (botName: string, uid: string) => Promise<BotItemDetail>
+  createItem: (
+    botName: string,
+    input: {
+      title: string
+      description?: string
+      doneMeans?: string
+      status?: BotItemStatus
+      forOwner?: boolean
+    }
+  ) => Promise<BotItemsSurface>
+  commentItem: (botName: string, uid: string, text: string) => Promise<BotItemsSurface>
+  setItem: (
+    botName: string,
+    uid: string,
+    patch: {
+      title?: string
+      description?: string | null
+      doneMeans?: string | null
+      status?: BotItemStatus
+      note?: string
+      ask?: string
+    }
+  ) => Promise<BotItemsSurface>
+  doneItem: (botName: string, uid: string, note?: string) => Promise<BotItemsSurface>
+  cancelItem: (botName: string, uid: string, reason: string) => Promise<BotItemsSurface>
+  linkItem: (botName: string, uid: string, ref: string) => Promise<BotItemsSurface>
+  snoozeItem: (botName: string, uid: string, until: number) => Promise<BotItemsSurface>
+  unsnoozeItem: (botName: string, uid: string) => Promise<BotItemsSurface>
+  reassignItem: (
+    botName: string,
+    uid: string,
+    target: { kind: 'owner' } | { kind: 'bot'; botId: string },
+    note?: string
+  ) => Promise<BotItemsSurface>
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
   listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
@@ -286,6 +346,7 @@ export interface MantaApi {
   onWorkerPromptResolved: (
     callback: (payload: WorkerPromptResolvedPayload) => void
   ) => () => void
+  onItemsEvent: (callback: (payload: ItemsEventPayload) => void) => () => void
   onFocusBot: (callback: (payload: FocusBotPayload) => void) => () => void
 }
 
@@ -445,6 +506,34 @@ const api: MantaApi = {
     ) as Promise<void>,
   dismissWorkerQuestion: (botName, requestId) =>
     ipcRenderer.invoke('workers:dismissQuestion', botName, requestId) as Promise<void>,
+  listItems: (botName) =>
+    ipcRenderer.invoke('items:list', botName) as Promise<BotItemsSurface>,
+  showItem: (botName, uid) =>
+    ipcRenderer.invoke('items:show', botName, uid) as Promise<BotItemDetail>,
+  createItem: (botName, input) =>
+    ipcRenderer.invoke('items:create', botName, input) as Promise<BotItemsSurface>,
+  commentItem: (botName, uid, text) =>
+    ipcRenderer.invoke('items:comment', botName, uid, text) as Promise<BotItemsSurface>,
+  setItem: (botName, uid, patch) =>
+    ipcRenderer.invoke('items:set', botName, uid, patch) as Promise<BotItemsSurface>,
+  doneItem: (botName, uid, note) =>
+    ipcRenderer.invoke('items:done', botName, uid, note) as Promise<BotItemsSurface>,
+  cancelItem: (botName, uid, reason) =>
+    ipcRenderer.invoke('items:cancel', botName, uid, reason) as Promise<BotItemsSurface>,
+  linkItem: (botName, uid, ref) =>
+    ipcRenderer.invoke('items:link', botName, uid, ref) as Promise<BotItemsSurface>,
+  snoozeItem: (botName, uid, until) =>
+    ipcRenderer.invoke('items:snooze', botName, uid, until) as Promise<BotItemsSurface>,
+  unsnoozeItem: (botName, uid) =>
+    ipcRenderer.invoke('items:unsnooze', botName, uid) as Promise<BotItemsSurface>,
+  reassignItem: (botName, uid, target, note) =>
+    ipcRenderer.invoke(
+      'items:reassign',
+      botName,
+      uid,
+      target,
+      note
+    ) as Promise<BotItemsSurface>,
   listSchedules: (botName) =>
     ipcRenderer.invoke('schedules:list', botName) as Promise<ScheduleSummary[]>,
   setSchedules: (botName, schedules) =>
@@ -500,6 +589,12 @@ const api: MantaApi = {
     ): void => callback(payload)
     ipcRenderer.on('worker:promptResolved', handler)
     return () => ipcRenderer.removeListener('worker:promptResolved', handler)
+  },
+  onItemsEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: ItemsEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('items:event', handler)
+    return () => ipcRenderer.removeListener('items:event', handler)
   },
   onFocusBot: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: FocusBotPayload): void =>

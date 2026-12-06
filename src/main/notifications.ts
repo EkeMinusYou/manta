@@ -90,6 +90,8 @@ export class BotNotificationService {
   private openPrompts = new Map<string, number>()
   /** Bots with a failure the owner has not yet superseded with a message. */
   private unseenFailures = new Set<string>()
+  /** botName → its bot items currently in Needs you (items.ts syncs the count). */
+  private itemAttention = new Map<string, number>()
   private badgeCount = -1
 
   constructor(private ports: NotificationPorts) {}
@@ -127,9 +129,35 @@ export class BotNotificationService {
     if (this.unseenFailures.delete(botName)) this.syncBadge()
   }
 
+  /**
+   * A bot's Needs you item count, synced from its item store
+   * (items.ts): items are durable, so the count is set, not
+   * incremented — seeded at startup and after every item mutation.
+   * A rise is blocked news (notified when opted in); the badge
+   * follows the count either way.
+   */
+  setItemAttention(botName: string, count: number): void {
+    const before = this.itemAttention.get(botName) ?? 0
+    if (count <= 0) this.itemAttention.delete(botName)
+    else this.itemAttention.set(botName, count)
+    this.syncBadge()
+    if (count > before) this.notify(botName, { kind: 'blocked' })
+  }
+
+  /** The startup seed of setItemAttention: badge only, never a notification. */
+  seedItemAttention(botName: string, count: number): void {
+    if (count <= 0) this.itemAttention.delete(botName)
+    else this.itemAttention.set(botName, count)
+    this.syncBadge()
+  }
+
   /** Bots currently needing the owner (the badge count). */
   attentionCount(): number {
-    const names = new Set<string>([...this.openPrompts.keys(), ...this.unseenFailures])
+    const names = new Set<string>([
+      ...this.openPrompts.keys(),
+      ...this.unseenFailures,
+      ...this.itemAttention.keys()
+    ])
     return names.size
   }
 

@@ -532,6 +532,26 @@ largest open item, and it is the owner's smoke path, not code:
   bots; (5) the create dialog's "default agent" is the last-used
   agent (localStorage), not a settings-level default — Manta has
   no default-agent setting (recorded adaptation).
+- **D1: Bot Items (2026-12-07, batch H)** — the docs sweep's D1
+  finding landed: persistent per-bot work items following Orca's
+  model (BENCHMARK §8 memo has the full adaptation list). Status
+  部分： driver-batchH (77 checks) and capture-batchH (14 checks)
+  pass on the VM; the real-machine round trip — a real bot's item
+  created in the app, reassigned to another real bot, and the
+  handoff arriving as a real turn — is still open, like every other
+  batch's. Recorded adaptations: per-bot append-only `items.jsonl`
+  store with the journal's integrity contract instead of Orca's
+  per-profile SQLite (numbers are per-bot, not per-profile); wakes
+  delivered as item-tagged messages in the target bot's own
+  conversation instead of bot mail (the §7 "no bot mail" line is
+  amended for items only — no relay, nothing leaves the machine);
+  cross-bot reassignment copies the full event history into the
+  target store under a fresh number; the question carries no
+  `--option` quick replies; the close guard watches linked workers
+  only (no PR cache); stale uses Orca's default 5 days with no
+  per-bot setting; the unseen-first ordering is unported (no owner
+  seen-mark); the CLI spells the commands `orchestration item-*`
+  in Manta's existing CLI shape.
 - **Tray (menu-bar) surface** — batch E ported Orca's notification
   model and dock unread badge only. Orca's system tray / macOS
   menu-bar host is ADE-scale (window/tray lifecycle, not bot

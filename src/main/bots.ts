@@ -334,6 +334,7 @@ export function botAgentsPointer(bot: BotDefinition): string {
     '- Manta records MEMORY.md changes after each conversation with their source. A fact line removed during a conversation is put back; ask your owner when a fact should be retired.',
     '- Keep memory current, and never store secrets in it.',
     '- ./manta is the app\u2019s command line for delegating work to your workers; your session instructions describe it under "Delegating work".',
+    '- ./manta also carries your work items (the `orchestration item-*` commands): the persistent board your owner sees in the app; your session instructions describe it under "Your items".',
     '- bot.json, conversation.jsonl and session.json are Manta\u2019s own files; edits to them are replaced or ignored.',
     '',
     'Manta writes this file and CLAUDE.md; edits to them are replaced.',

@@ -86,6 +86,14 @@ import {
   type WorkerInstance,
   type WorkerPrompt
 } from './workers'
+import {
+  ItemManager,
+  ownerItemActor,
+  type BotItemAssignee,
+  type BotItemStatus,
+  type BotItemView,
+  type ItemDispatchFact
+} from './items'
 
 // The scheduler settles its fired runs through per-run callbacks
 // (SessionManager.runScheduled), not by observing session events, so
@@ -278,10 +286,46 @@ function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
   return lines.join('\n')
 }
 
+/**
+ * The bot items board (items.ts — Orca's bot items): persistent work
+ * items per bot. A wake — a reassignment handoff, an item made for a
+ * bot, an owner's comment or answer — is delivered into the target
+ * bot's own conversation as a tagged message (Orca's owed mail,
+ * translated to the no-mail model), and Needs you membership feeds
+ * the notification service's badge. Link views and the close guard
+ * read worker states from the same WorkerManager.
+ */
+const items = new ItemManager(
+  {
+    onWake: (bot, item, text) => {
+      sessions.send(bot, text, {
+        item: { uid: item.uid, number: item.number, title: item.title }
+      })
+    },
+    onChange: (botName) => {
+      broadcast('items:event', { botName })
+    },
+    onAttention: (botName, count) => {
+      notifications.setItemAttention(botName, count)
+    }
+  },
+  {
+    dispatches: (botName): ItemDispatchFact[] =>
+      workers.listDispatches(botName).map((dispatch) => ({
+        id: dispatch.id,
+        ...(dispatch.workerId ? { workerId: dispatch.workerId } : {}),
+        status: dispatch.status,
+        ...(dispatch.discarded ? { discarded: true } : {}),
+        task: dispatch.task
+      }))
+  }
+)
+
 // The bot-facing CLI's local endpoint (orchestration-server.ts): the
-// same WorkerManager behind a Unix socket in MANTA_HOME, so a bot's
-// `./manta` launcher reaches exactly the machinery the UI uses.
-const orchestration = new OrchestrationServer(workers)
+// same WorkerManager and ItemManager behind a Unix socket in
+// MANTA_HOME, so a bot's `./manta` launcher reaches exactly the
+// machinery the UI uses.
+const orchestration = new OrchestrationServer(workers, items)
 
 function findBot(botName: string) {
   const bot = listBots().find((candidate) => candidate.name === botName)
@@ -835,6 +879,133 @@ void app.whenReady().then(() => {
       workers.dismissQuestion(requestId)
     }
   )
+  // The bot items board (items.ts): the owner's surface over the
+  // same ItemManager the bot-facing CLI drives. Reads answer with
+  // the dressed list (link views resolved, corruption counted);
+  // mutations answer with the fresh list, so the panel re-renders
+  // from the record. Cross-bot reassign also fires items:event for
+  // the target bot via the manager's onChange hook.
+  ipcMain.handle(
+    'items:list',
+    (_event, botName: string): { items: BotItemView[]; corruptCount: number } => {
+      return items.listItemViews(findBot(botName))
+    }
+  )
+  ipcMain.handle(
+    'items:show',
+    (_event, botName: string, uid: string) => items.showItem(findBot(botName), uid)
+  )
+  ipcMain.handle(
+    'items:create',
+    (
+      _event,
+      botName: string,
+      input: {
+        title: string
+        description?: string
+        doneMeans?: string
+        status?: BotItemStatus
+        forOwner?: boolean
+      }
+    ): { items: BotItemView[]; corruptCount: number } => {
+      const bot = findBot(botName)
+      items.addItem(bot, ownerItemActor(), {
+        title: input.title,
+        description: input.description ?? null,
+        doneMeans: input.doneMeans ?? null,
+        status: input.status,
+        ...(input.forOwner ? { assignee: { kind: 'owner' } as BotItemAssignee } : {})
+      })
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:comment',
+    (_event, botName: string, uid: string, text: string) => {
+      const bot = findBot(botName)
+      items.commentItem(bot, ownerItemActor(), uid, text)
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:set',
+    (
+      _event,
+      botName: string,
+      uid: string,
+      patch: {
+        title?: string
+        description?: string | null
+        doneMeans?: string | null
+        status?: BotItemStatus
+        note?: string
+        ask?: string
+      }
+    ) => {
+      const bot = findBot(botName)
+      items.setItem(bot, ownerItemActor(), uid, patch)
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:done',
+    (_event, botName: string, uid: string, note?: string) => {
+      const bot = findBot(botName)
+      items.doneItem(bot, ownerItemActor(), uid, { note })
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:cancel',
+    (_event, botName: string, uid: string, reason: string) => {
+      const bot = findBot(botName)
+      items.cancelItem(bot, ownerItemActor(), uid, { reason })
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:link',
+    (_event, botName: string, uid: string, ref: string) => {
+      const bot = findBot(botName)
+      items.linkItem(bot, ownerItemActor(), uid, ref)
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle(
+    'items:snooze',
+    (_event, botName: string, uid: string, until: number) => {
+      const bot = findBot(botName)
+      items.snoozeItem(bot, uid, until)
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle('items:unsnooze', (_event, botName: string, uid: string) => {
+    const bot = findBot(botName)
+    items.unsnoozeItem(bot, uid)
+    return items.listItemViews(bot)
+  })
+  ipcMain.handle(
+    'items:reassign',
+    (
+      _event,
+      botName: string,
+      uid: string,
+      target: { kind: 'owner' } | { kind: 'bot'; botId: string },
+      note?: string
+    ) => {
+      const bot = findBot(botName)
+      const assignee: BotItemAssignee =
+        target.kind === 'owner'
+          ? { kind: 'owner' }
+          : {
+              kind: 'bot',
+              botId: target.botId,
+              name: listBots().find((candidate) => candidate.id === target.botId)?.name ?? null
+            }
+      items.reassignItem(bot, ownerItemActor(), uid, assignee, note)
+      return items.listItemViews(bot)
+    }
+  )
   // The bot's stored always-allow rules (permissions.json), for the
   // chat's rules bar: list them, and revoke one by index.
   ipcMain.handle('bots:permissionRules', (_event, botName: string): PermissionRule[] => {
@@ -946,6 +1117,13 @@ void app.whenReady().then(() => {
   // from its queue log and re-arm any usage-limit auto-continue that
   // was pending when the app closed (sessions.restoreContinues).
   sessions.restoreContinues(listBots())
+
+  // The item board's attention seed: bots with items waiting in
+  // Needs you join the dock badge from the start (silently — the
+  // seed never raises a notification).
+  for (const bot of listBots()) {
+    notifications.seedItemAttention(bot.name, items.needsYouCount(bot))
+  }
 
   // The bot-facing CLI: point the generated `./manta` launchers at
   // this build's CLI script (the packaged resources copy, or the dev

@@ -15,8 +15,17 @@
 import { existsSync, unlinkSync } from 'node:fs'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
-import { getBotById, mantaHome, type BotDefinition } from './bots'
+import { getBotById, listBots, mantaHome, type BotDefinition } from './bots'
 import type { WorkerManager } from './workers'
+import {
+  botItemActor,
+  parseBotItemLinkRef,
+  viewItem,
+  type BotItemAssignee,
+  type BotItemStatus,
+  type ItemDispatchFact,
+  type ItemManager
+} from './items'
 
 /** The socket the CLI connects to: inside the app's home, local only. */
 export function orchestrationSocketPath(): string {
@@ -55,7 +64,10 @@ export class OrchestrationServer {
   private server: Server | null = null
   private sockets = new Set<Socket>()
 
-  constructor(private workers: WorkerManager) {}
+  constructor(
+    private workers: WorkerManager,
+    private items?: ItemManager
+  ) {}
 
   /**
    * Listen on the orchestration socket. A socket file left behind by a
@@ -206,8 +218,163 @@ export class OrchestrationServer {
           interruptLive: true
         })
       }
+      // Bot items (items.ts): the calling bot acts on its own store;
+      // add --for and reassign are the only cross-bot writes, the
+      // same boundary Orca's item writes draw (not_owner).
+      case 'items.add': {
+        const bot = this.botFor(params)
+        const forName = optionalStringParam(params, 'forBotName')
+        const links = Array.isArray(params['links'])
+          ? params['links']
+              .filter((ref): ref is string => typeof ref === 'string')
+              .map((ref) => parseBotItemLinkRef(ref))
+          : []
+        const input = {
+          title: stringParam(params, 'title'),
+          description: optionalStringParam(params, 'description') ?? null,
+          doneMeans: optionalStringParam(params, 'doneMeans') ?? null,
+          status: optionalStringParam(params, 'status') as BotItemStatus | undefined,
+          links
+        }
+        if (forName) {
+          const target = listBots().find((candidate) => candidate.name === forName)
+          if (!target) throw new Error(`Unknown bot: ${forName}`)
+          if (target.id === bot.id) throw new Error('--for names another bot, not your own.')
+          const item = this.itemManager().addItem(target, botItemActor(bot), input, { forBot: true })
+          return { item: viewItem(item, this.dispatchFacts(target.name)) }
+        }
+        const item = this.itemManager().addItem(bot, botItemActor(bot), input)
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.list': {
+        const bot = this.botFor(params)
+        const all = params['all'] === true
+        const statusFilter = optionalStringParam(params, 'status')
+        const facts = this.dispatchFacts(bot.name)
+        const items = this.itemManager()
+          .listItems(bot)
+          .filter(
+            (item) =>
+              (all || item.status === 'planned' || item.status === 'working' ||
+                item.status === 'waiting' || item.status === 'needs_you') &&
+              (!statusFilter || item.status === statusFilter)
+          )
+          .map((item) => viewItem(item, facts))
+        return { items }
+      }
+      case 'items.show': {
+        const bot = this.botFor(params)
+        return this.itemManager().showItem(bot, numberParam(params, 'number'))
+      }
+      case 'items.set': {
+        const bot = this.botFor(params)
+        const patch: Record<string, unknown> = isRecord(params['patch']) ? params['patch'] : {}
+        const item = this.itemManager().setItem(bot, botItemActor(bot), numberParam(params, 'number'), {
+          ...(typeof patch['title'] === 'string' ? { title: patch['title'] } : {}),
+          ...(typeof patch['description'] === 'string' || patch['description'] === null
+            ? { description: patch['description'] as string | null }
+            : {}),
+          ...(typeof patch['doneMeans'] === 'string' || patch['doneMeans'] === null
+            ? { doneMeans: patch['doneMeans'] as string | null }
+            : {}),
+          ...(typeof patch['status'] === 'string'
+            ? { status: patch['status'] as BotItemStatus }
+            : {}),
+          ...(typeof patch['note'] === 'string' ? { note: patch['note'] } : {}),
+          ...(typeof patch['ask'] === 'string' ? { ask: patch['ask'] } : {}),
+          ...(typeof patch['comment'] === 'string' ? { comment: patch['comment'] } : {}),
+          ...(typeof patch['expectedVersion'] === 'number'
+            ? { expectedVersion: patch['expectedVersion'] }
+            : {})
+        })
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.comment': {
+        const bot = this.botFor(params)
+        const item = this.itemManager().commentItem(
+          bot,
+          botItemActor(bot),
+          numberParam(params, 'number'),
+          stringParam(params, 'text')
+        )
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.done': {
+        const bot = this.botFor(params)
+        const item = this.itemManager().doneItem(bot, botItemActor(bot), numberParam(params, 'number'), {
+          note: optionalStringParam(params, 'note'),
+          force: params['force'] === true,
+          reason: optionalStringParam(params, 'reason')
+        })
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.cancel': {
+        const bot = this.botFor(params)
+        const item = this.itemManager().cancelItem(bot, botItemActor(bot), numberParam(params, 'number'), {
+          reason: stringParam(params, 'reason'),
+          force: params['force'] === true
+        })
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.link': {
+        const bot = this.botFor(params)
+        const refs = Array.isArray(params['refs'])
+          ? params['refs'].filter((ref): ref is string => typeof ref === 'string')
+          : []
+        if (refs.length === 0) throw new Error('Missing parameter: refs')
+        let item = this.itemManager().getItem(bot, numberParam(params, 'number'))
+        for (const ref of refs) {
+          item = this.itemManager().linkItem(bot, botItemActor(bot), item.uid, ref)
+        }
+        return { item: viewItem(item, this.dispatchFacts(bot.name)) }
+      }
+      case 'items.reassign': {
+        const bot = this.botFor(params)
+        const to = stringParam(params, 'to')
+        let assignee: BotItemAssignee
+        if (to === 'owner') {
+          assignee = { kind: 'owner' }
+        } else {
+          const target = listBots().find((candidate) => candidate.name === to)
+          if (!target) throw new Error(`Unknown bot: ${to}`)
+          assignee = { kind: 'bot', botId: target.id, name: target.name }
+        }
+        const item = this.itemManager().reassignItem(
+          bot,
+          botItemActor(bot),
+          numberParam(params, 'number'),
+          assignee,
+          optionalStringParam(params, 'note')
+        )
+        return { item: viewItem(item, this.dispatchFacts(item.ownerBotName ?? bot.name)) }
+      }
       default:
         throw new Error(`Unknown method: ${method || '(none)'}`)
     }
   }
+
+  /** The item manager, or a refusal when this server was built without one. */
+  private itemManager(): ItemManager {
+    if (!this.items) throw new Error('Items are not available on this server.')
+    return this.items
+  }
+
+  /** A bot's dispatch records as item-link facts (the close guard's view). */
+  private dispatchFacts(botName: string): ItemDispatchFact[] {
+    return this.workers.listDispatches(botName).map((dispatch) => ({
+      id: dispatch.id,
+      ...(dispatch.workerId ? { workerId: dispatch.workerId } : {}),
+      status: dispatch.status,
+      ...(dispatch.discarded ? { discarded: true } : {}),
+      task: dispatch.task
+    }))
+  }
+}
+
+function numberParam(params: Record<string, unknown>, key: string): number {
+  const value = params[key]
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new Error(`Missing or invalid parameter: ${key}`)
+  }
+  return value
 }

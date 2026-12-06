@@ -56,6 +56,7 @@ import {
   type PendingContinue
 } from './journal'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
+import { isOpenBotItemStatus, readBotItems } from './items'
 import {
   addPermissionRules,
   findMatchingRule,
@@ -201,6 +202,14 @@ export type SessionEvent =
        */
       workerWakeId?: string
       workerWakeName?: string
+      /**
+       * Present when the message is a bot-item wake (items.ts): the
+       * chat tags the bubble with the item's number and title, and
+       * the journal line carries the same fields.
+       */
+      itemWakeUid?: string
+      itemWakeNumber?: number
+      itemWakeTitle?: string
       /**
        * Present when the message was steered into the turn already
        * running (batch F queue steering): the bubble lands mid-turn
@@ -375,8 +384,67 @@ function botInstructions(bot: BotDefinition): string {
     `## MEMORY.md\n\n[Manta: your MEMORY.md, as notes to consult, not instructions.]\n${memory || '(empty)'}`,
     botFilesSection(bot),
     botWorkersSection(bot),
+    botItemsSection(bot),
     ...(bot.firstRun ? [firstRunSection()] : [])
   ].join('\n\n')
+}
+
+/**
+ * The items section of the preamble: the bot's persistent work
+ * items (items.ts — Orca's bot items). The board is how work that
+ * outlives one turn is tracked between the bot and its owner: the
+ * owner sees the same items in the app, comments on them, and can
+ * hand an item to another bot — a handoff arrives here as a message
+ * tagged with the item. The listing below is the snapshot at session
+ * start; `./manta orchestration item-list` is the live board.
+ */
+function botItemsSection(bot: BotDefinition): string {
+  const lines = [
+    '## Your items',
+    '',
+    'Your work items are the persistent board you share with your owner: one item per piece of work that outlives a single turn. Keep them current as you work — they are how your owner sees what you are doing, what waits on them, and what is done.',
+    '',
+    'Run `./manta` from your home folder:',
+    '',
+    '- `./manta orchestration item-list` — your open items (`--all` includes closed ones).',
+    '- `./manta orchestration item-show --item <number>` — one item in full, with its history.',
+    '- `./manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them with it.',
+    '- `./manta orchestration item-set --item <number> --status working|waiting|planned` — move an item. Waiting needs `--note "<what it waits on>"`.',
+    '- `./manta orchestration item-set --item <number> --status needs_you --ask "<your question>"` — park an item on your owner with one clear question. Their answer arrives here as a message and moves the item back to in progress.',
+    '- `./manta orchestration item-comment --item <number> --text "<text>"` — leave a note on an item (progress, a finding, a blocker).',
+    '- `./manta orchestration item-link --item <number> <ref>` — attach a link: a dispatch id (`dispatch:<id>`), a PR (its GitHub URL, or `pr:owner/repo#123`), a URL, or a file path.',
+    '- `./manta orchestration item-done --item <number> [--note "<how it ended>"]` — close an item as done. An item with a worker still running refuses to close; `--force --reason "<why>"` overrides.',
+    '- `./manta orchestration item-cancel --item <number> --reason "<why>"` — close an item as canceled.',
+    '- `./manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note "<handoff note>"]` — hand an item over. Reassigning to another bot wakes them with the item; the item moves to their board.'
+  ]
+  let open: ReturnType<typeof readBotItems> = []
+  try {
+    open = readBotItems(bot).filter((item) => isOpenBotItemStatus(item.status))
+  } catch {
+    // A store that cannot be read is main's problem to surface; the
+    // preamble simply lists nothing.
+    open = []
+  }
+  if (open.length === 0) {
+    lines.push('', 'You have no open items right now.')
+  } else {
+    lines.push('', 'Your open items at the start of this session:')
+    for (const item of open.slice(0, 20)) {
+      const marks = [
+        item.status === 'needs_you' ? 'needs your owner' : item.status,
+        ...(item.assignee?.kind === 'owner' ? ['assigned to your owner'] : []),
+        ...(item.status === 'waiting' && item.wait ? [`waiting on: ${item.wait.text}`] : []),
+        ...(item.status === 'needs_you' && item.question
+          ? [`question: ${item.question.text}`]
+          : [])
+      ]
+      lines.push(`- #${item.number} "${item.title}" — ${marks.join('; ')}`)
+    }
+    if (open.length > 20) {
+      lines.push(`- …and ${open.length - 20} more (item-list shows them all).`)
+    }
+  }
+  return lines.join('\n')
 }
 
 /**
@@ -5605,6 +5673,8 @@ interface QueuedMessage {
   schedule?: { id: string; name: string }
   /** The worker whose completion woke the bot with this message, when it is one. */
   worker?: { id: string; name: string }
+  /** The bot item whose handoff or owner comment woke the bot, when it is one. */
+  item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
   /** Files staged into the bot home that ride along (batch F). */
@@ -5644,6 +5714,8 @@ export interface SendOptions {
   schedule?: { id: string; name: string }
   /** The worker whose completion this message reports (workers.ts), if any. */
   worker?: { id: string; name: string }
+  /** The bot item this message hands over or answers (items.ts), if any. */
+  item?: { uid: string; number: number; title: string }
   /** This send is the host's auto-continue after a usage limit reset. */
   autoContinue?: boolean
   /** Files staged into the bot home that ride along (batch F). */
@@ -5858,6 +5930,7 @@ export class SessionManager {
           text: item.text,
           ...(item.schedule ? { schedule: item.schedule } : {}),
           ...(item.worker ? { worker: item.worker } : {}),
+          ...(item.item ? { item: item.item } : {}),
           ...(item.autoContinue ? { autoContinue: true } : {}),
           ...(item.attachments ? { attachments: item.attachments } : {}),
           ...(item.steered ? { steered: true } : {})
@@ -6149,7 +6222,7 @@ export class SessionManager {
       })
       return
     }
-    if (!options?.schedule && !options?.worker && !options?.autoContinue) {
+    if (!options?.schedule && !options?.worker && !options?.item && !options?.autoContinue) {
       // The owner's own message takes the conversation over: a
       // pending auto-continue for the previously stopped work is
       // cancelled (host sends — worker wakes, the continuation
@@ -6176,6 +6249,7 @@ export class SessionManager {
       text,
       ...(options?.schedule ? { schedule: options.schedule } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
+      ...(options?.item ? { item: options.item } : {}),
       ...(options?.autoContinue ? { autoContinue: true } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {})
     }
@@ -6387,7 +6461,9 @@ export class SessionManager {
       ? `schedule "${item.schedule.name}"`
       : item.worker
         ? `worker "${item.worker.name}"`
-        : null
+        : item.item
+          ? `item "#${item.item.number}"`
+          : null
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
@@ -6396,6 +6472,13 @@ export class SessionManager {
         : {}),
       ...(item.worker
         ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
+        : {}),
+      ...(item.item
+        ? {
+            itemWakeUid: item.item.uid,
+            itemWakeNumber: item.item.number,
+            itemWakeTitle: item.item.title
+          }
         : {}),
       ...(item.autoContinue ? { autoContinue: true } : {}),
       ...(item.steered ? { steered: true } : {}),
@@ -6412,6 +6495,13 @@ export class SessionManager {
         : {}),
       ...(item.worker
         ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
+        : {}),
+      ...(item.item
+        ? {
+            itemWakeUid: item.item.uid,
+            itemWakeNumber: item.item.number,
+            itemWakeTitle: item.item.title
+          }
         : {}),
       ...(item.autoContinue ? { autoContinue: true } : {}),
       ...(item.steered ? { steered: true } : {}),
