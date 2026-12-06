@@ -83,6 +83,81 @@ export function botWorkspaceDir(name: string): string {
   return join(botDir(name), 'workspace')
 }
 
+/** The bot's memory folder: topic files and daily notes live here. */
+export function botMemoryDir(name: string): string {
+  return join(botDir(name), 'memory')
+}
+
+/** Local date as YYYY-MM-DD (the shape memory file names use). */
+export function botMemoryDate(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+/** The bot's running notes file for a day: memory/YYYY-MM-DD.md. */
+export function dailyMemoryPath(name: string, date: Date = new Date()): string {
+  return join(botMemoryDir(name), `${botMemoryDate(date)}.md`)
+}
+
+/**
+ * Make sure the memory folder and today's daily notes file exist, and
+ * return today's daily file path. An existing daily file is never touched:
+ * it is the bot's to append to.
+ */
+export function ensureBotMemoryFiles(bot: BotDefinition, date: Date = new Date()): string {
+  mkdirSync(botMemoryDir(bot.name), { recursive: true })
+  const daily = dailyMemoryPath(bot.name, date)
+  if (!existsSync(daily)) {
+    writeFileSync(daily, `# ${botMemoryDate(date)}\n`)
+  }
+  return daily
+}
+
+/**
+ * The generated pointer file at the root of the bot home (Orca writes the
+ * same shape). It tells the agent — which runs with the home as its working
+ * directory — where its own files are and which of them are Manta's. It
+ * never names the account folder: credentials live outside the home and
+ * stay out of the bot's working set.
+ */
+export function botAgentsPointer(bot: BotDefinition): string {
+  return [
+    `# ${bot.name}`,
+    '',
+    `You are ${bot.name}, a bot that runs in Manta. This folder is your home.`,
+    '',
+    '- SOUL.md says who you are and how you work. Change it only when your owner asks.',
+    "- MEMORY.md is your memory: one line per fact, newest first, each new line dated. Details go in memory/<topic>.md; the day's running notes go in memory/YYYY-MM-DD.md (today's file is named in your session instructions).",
+    '- Keep memory current, and never store secrets in it.',
+    '- workspace/ is scratch space for work in progress.',
+    '- bot.json, conversation.jsonl and session.json are Manta\u2019s own files; edits to them are replaced or ignored.',
+    '',
+    'Manta writes this file and CLAUDE.md; edits to them are replaced.',
+    ''
+  ].join('\n')
+}
+
+/**
+ * Write the generated home files (AGENTS.md pointer, and CLAUDE.md as an
+ * `@AGENTS.md` import for Claude Code) when they differ, the way Orca
+ * rewrites its generated home files. Seeded files (SOUL.md / MEMORY.md)
+ * are the bot's own and are never written here. Codex bots are skipped:
+ * their AGENTS.md carries the full instructions and is owned by the Codex
+ * session (see sessions.ts).
+ */
+export function writeBotHomePointers(bot: BotDefinition): void {
+  if (bot.agent !== 'claude-code') return
+  const agentsPath = join(botDir(bot.name), 'AGENTS.md')
+  const pointer = botAgentsPointer(bot)
+  if (!existsSync(agentsPath) || readFileSync(agentsPath, 'utf8') !== pointer) {
+    writeFileSync(agentsPath, pointer)
+  }
+  const claudePath = join(botDir(bot.name), 'CLAUDE.md')
+  if (!existsSync(claudePath) || readFileSync(claudePath, 'utf8') !== '@AGENTS.md\n') {
+    writeFileSync(claudePath, '@AGENTS.md\n')
+  }
+}
+
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
 
 export function isValidBotName(name: string): boolean {
@@ -214,6 +289,14 @@ export function createBot(input: CreateBotInput): BotDefinition {
     join(dir, 'MEMORY.md'),
     `# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n`
   )
+  // The home is complete from the start: today's daily notes file exists,
+  // and the generated pointer files are in place (for a Codex bot the
+  // session later replaces AGENTS.md with its full instructions).
+  ensureBotMemoryFiles(bot)
+  writeBotHomePointers(bot)
+  if (bot.agent === 'codex') {
+    writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))
+  }
 
   return bot
 }
