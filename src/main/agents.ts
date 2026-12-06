@@ -5,7 +5,8 @@ import type { AgentKind } from './bots'
 
 const BINARY_NAMES: Record<AgentKind, string[]> = {
   'claude-code': ['claude'],
-  codex: ['codex']
+  codex: ['codex'],
+  antigravity: ['agy']
 }
 
 function searchDirs(): string[] {

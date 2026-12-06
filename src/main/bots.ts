@@ -20,7 +20,7 @@ import {
 } from './accounts'
 import type { LoginStatus } from './auth'
 
-export type AgentKind = 'claude-code' | 'codex'
+export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
 export type PermissionMode = 'ask' | 'full'
 
 export interface ProjectRef {
@@ -215,7 +215,13 @@ function readBot(name: string): BotDefinition | null {
     // default instead of losing the whole bot (the way Orca's record
     // schema defaults malformed fields). Only the identity fields — the
     // name above and the agent kind here — are non-negotiable.
-    if (parsed.agent !== 'claude-code' && parsed.agent !== 'codex') return null
+    if (
+      parsed.agent !== 'claude-code' &&
+      parsed.agent !== 'codex' &&
+      parsed.agent !== 'antigravity'
+    ) {
+      return null
+    }
     if (parsed.permissionMode !== 'ask' && parsed.permissionMode !== 'full') {
       parsed.permissionMode = 'ask'
     }
@@ -291,10 +297,11 @@ export function createBot(input: CreateBotInput): BotDefinition {
   )
   // The home is complete from the start: today's daily notes file exists,
   // and the generated pointer files are in place (for a Codex bot the
-  // session later replaces AGENTS.md with its full instructions).
+  // session later replaces AGENTS.md with its full instructions; an
+  // Antigravity bot's session writes its GEMINI.md the same way).
   ensureBotMemoryFiles(bot)
   writeBotHomePointers(bot)
-  if (bot.agent === 'codex') {
+  if (bot.agent === 'codex' || bot.agent === 'antigravity') {
     writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))
   }
 

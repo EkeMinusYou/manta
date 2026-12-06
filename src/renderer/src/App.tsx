@@ -172,7 +172,14 @@ interface LoginRun {
 const NEW_ACCOUNT = '__new__'
 
 function agentLabel(kind: AgentKind): string {
-  return kind === 'claude-code' ? 'Claude Code' : 'Codex'
+  switch (kind) {
+    case 'claude-code':
+      return 'Claude Code'
+    case 'codex':
+      return 'Codex'
+    case 'antigravity':
+      return 'Antigravity'
+  }
 }
 
 function loginKeyOf(target: LoginTarget): string {
@@ -1006,6 +1013,7 @@ export default function App(): React.JSX.Element {
             >
               <option value="claude-code">Claude Code</option>
               <option value="codex">Codex</option>
+              <option value="antigravity">Antigravity</option>
             </select>
             <select value={effectiveAccountChoice} onChange={(e) => setAccountChoice(e.target.value)}>
               {agentAccounts.map((account) => (
@@ -1091,6 +1099,7 @@ export default function App(): React.JSX.Element {
               >
                 <option value="claude-code">Claude Code</option>
                 <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity</option>
               </select>
               {accountError && <div className="form-error">{accountError}</div>}
               <button

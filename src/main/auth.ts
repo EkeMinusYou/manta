@@ -27,6 +27,9 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false, expiresAt: null, expired: 
  *   `tokens.access_token` (ChatGPT OAuth). Expiry comes from
  *   `tokens.expires_at` when recorded, else from the `exp` claim of the
  *   stored id/access token (real auth.json files record no plain expiry).
+ * - Antigravity: `<account>/.gemini/antigravity-cli/antigravity-oauth-token`
+ *   exists (the account folder is agy's HOME). Provisional — see
+ *   agyStatus below.
  */
 function readJsonFile(path: string): unknown {
   try {
@@ -111,7 +114,40 @@ function codexStatus(accountDir: string): LoginStatus {
   return withExpiry(apiKey || accessToken, expiresAt)
 }
 
+/**
+ * Antigravity (agy) login state — PROVISIONAL marker, pending the
+ * real-machine check listed in BENCHMARK §3.
+ *
+ * agy keeps its OAuth token in a file store at
+ * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token`; the mere
+ * existence of that file is the "signed in" test for the file store
+ * (Orca's credential-presence check reads it the same way, and the
+ * account folder is the process HOME here — see accounts.ts). The
+ * token's value is never read.
+ *
+ * Two known gaps until the real machine settles them:
+ * - On macOS agy can prefer the login Keychain over the file store
+ *   (Orca checks the Keychain separately). A Keychain-stored login
+ *   would read as signed out here — a false negative, never a false
+ *   positive.
+ * - `jetski_state.pbtxt` and friends under .gemini/antigravity-cli/
+ *   exist after any agy run, signed in or not, so they prove nothing
+ *   and are deliberately not used.
+ * No expiry is recorded in the file store, so expiresAt stays null.
+ */
+function agyStatus(accountDirPath: string): LoginStatus {
+  const tokenPath = join(accountDirPath, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  return withExpiry(existsSync(tokenPath), null)
+}
+
 export function getLoginStatus(provider: AgentKind, accountName: string): LoginStatus {
   const dir = accountDir(provider, accountName)
-  return provider === 'claude-code' ? claudeStatus(dir) : codexStatus(dir)
+  switch (provider) {
+    case 'claude-code':
+      return claudeStatus(dir)
+    case 'codex':
+      return codexStatus(dir)
+    case 'antigravity':
+      return agyStatus(dir)
+  }
 }

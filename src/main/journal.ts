@@ -122,6 +122,7 @@ export function loadJournal(botName: string): JournalMessage[] {
 export interface ProviderSessionState {
   claudeSessionId?: string
   codexThreadId?: string
+  agyConversationId?: string
 }
 
 export function sessionStatePath(botName: string): string {
@@ -139,6 +140,9 @@ export function loadProviderSession(botName: string): ProviderSessionState {
     }
     if (typeof parsed['codexThreadId'] === 'string' && parsed['codexThreadId']) {
       state.codexThreadId = parsed['codexThreadId']
+    }
+    if (typeof parsed['agyConversationId'] === 'string' && parsed['agyConversationId']) {
+      state.agyConversationId = parsed['agyConversationId']
     }
     return state
   } catch {
@@ -163,6 +167,10 @@ export function saveProviderSession(
   if ('codexThreadId' in patch) {
     if (patch.codexThreadId) next.codexThreadId = patch.codexThreadId
     else delete next.codexThreadId
+  }
+  if ('agyConversationId' in patch) {
+    if (patch.agyConversationId) next.agyConversationId = patch.agyConversationId
+    else delete next.agyConversationId
   }
   writeJsonFileAtomic(sessionStatePath(botName), next)
   return next

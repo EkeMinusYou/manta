@@ -26,12 +26,20 @@ export function loginKey(target: LoginTarget): string {
 
 const LOGIN_ARGS: Record<AgentKind, string[]> = {
   'claude-code': ['auth', 'login'],
-  codex: ['login']
+  codex: ['login'],
+  // agy has no login subcommand: launching it bare IS the sign-in flow
+  // (it prints the sign-in URL / asks for the code on the terminal).
+  // Whether the bare CLI drives that flow without a TTY is the open
+  // real-machine question flagged in BENCHMARK §3 — the manager below
+  // streams its output, opens the URL it prints, and forwards pasted
+  // codes to its stdin, exactly as for the other providers.
+  antigravity: []
 }
 
 const AGENT_LABEL: Record<AgentKind, string> = {
   'claude-code': 'Claude Code',
-  codex: 'Codex'
+  codex: 'Codex',
+  antigravity: 'Antigravity'
 }
 
 const URL_RE = /https?:\/\/[^\s<>"'`)\]]+/g
@@ -50,7 +58,8 @@ function isLocalUrl(url: string): boolean {
 /**
  * In-app login. The agent's own login command runs as a child process of
  * the main process, pinned to the account's folder (CLAUDE_CONFIG_DIR /
- * CODEX_HOME), and everything happens inside Manta — no Terminal window:
+ * CODEX_HOME, or HOME itself for agy), and everything happens inside
+ * Manta — no Terminal window:
  *
  * - the CLI's output streams into the UI as it runs;
  * - the sign-in URL it prints is opened in the user's default browser (the

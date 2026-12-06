@@ -44,7 +44,7 @@ export interface CreateAccountInput {
   name: string
 }
 
-export const PROVIDERS: AgentKind[] = ['claude-code', 'codex']
+export const PROVIDERS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
 
 function mantaHome(): string {
   return process.env['MANTA_HOME'] ?? join(homedir(), '.manta')
@@ -188,5 +188,12 @@ export function accountEnv(provider: AgentKind, name: string): Record<string, st
       return { CLAUDE_CONFIG_DIR: dir }
     case 'codex':
       return { CODEX_HOME: dir }
+    case 'antigravity':
+      // agy has no config-dir variable of its own: its state lives under
+      // $HOME/.gemini/, so the process HOME itself is redirected to the
+      // account folder (DESIGN.md §2 — verified on the real machine: a
+      // scratch HOME does not see the real login and grows a fresh state
+      // tree). The rest of the environment is inherited unchanged.
+      return { HOME: dir }
   }
 }

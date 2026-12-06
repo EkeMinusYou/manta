@@ -1,4 +1,4 @@
-export type AgentKind = 'claude-code' | 'codex'
+export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
 export type PermissionMode = 'ask' | 'full'
 
 export interface LoginStatus {

@@ -1574,6 +1574,410 @@ class CodexSession implements BotSession {
 }
 
 /**
+ * Antigravity CLI (agy) runs as one long-lived process per bot, speaking
+ * stream-json in print mode — the Claude shape — with these differences,
+ * all grounded in what is actually recorded about agy 1.5.25 (DESIGN.md;
+ * its fine protocol details are NOT publicly documented and several
+ * points below are provisional until the real-machine check):
+ *
+ * - The account is pinned by HOME (accountEnv): agy's state lives under
+ *   $HOME/.gemini/, so the account folder is the process HOME. The bot
+ *   home is still the cwd, so the bot reads and updates its own files.
+ * - Persona goes through GEMINI.md in the bot home, rewritten at spawn:
+ *   agy reads GEMINI.md context files (its rules channel), and no
+ *   --append-system-prompt equivalent is recorded for it. The account
+ *   side's ~/.gemini/GEMINI.md is never written — it is shared by every
+ *   bot on that account, so per-bot persona does not belong there.
+ * - Conversations resume with --conversation <id>; the id is learned
+ *   from the stream (init/result messages) and persisted in session.json
+ *   like the other providers' handles.
+ * - Permissions: full mode is --dangerously-skip-permissions. Print mode
+ *   has NO interactive approval channel (no can_use_tool equivalent is
+ *   recorded), so ask mode maps to --mode plan — the only recorded mode
+ *   that cannot execute anything — instead of faking approvals. An ask
+ *   agy bot plans; executing is what full mode is for. (BENCHMARK §2.)
+ * - Stop kills the process tree (no interrupt channel is recorded);
+ *   the next send respawns and resumes the conversation.
+ * - Stream shapes are parsed tolerantly: text deltas when they come,
+ *   complete-message text blocks when they don't, and a string result
+ *   as the last resort, so a turn still answers if agy's print mode
+ *   turns out not to stream partials.
+ */
+class AgySession implements BotSession {
+  private child: ChildProcess | null = null
+  private buffer = ''
+  /** The child's last stderr output, kept so an unexpected exit can say why. */
+  private stderrTail = ''
+  /** True between a send and its result; an exit inside that window is a failure. */
+  private turnActive = false
+  /** Set by dispose(): an exit it causes is expected and stays silent. */
+  private disposed = false
+  /** The provider conversation id, learned from the CLI and persisted per bot. */
+  private conversationId: string | null = null
+  private conversationIdLoaded = false
+  /** Whether the current child was spawned with --conversation. */
+  private spawnResumed = false
+  /** A failed resume is retried fresh at most once per incident. */
+  private resumeRetried = false
+  /** The user text of the turn in flight, so a failed resume can re-send it. */
+  private pendingText: string | null = null
+  /** Whether any assistant text has been emitted for the turn in flight. */
+  private textThisTurn = false
+  /** Whether this process ever streamed a text delta (see handleContentBlocks). */
+  private sawStreamDelta = false
+  /** Children whose exit was already handled by the resume fallback. */
+  private silenced = new WeakSet<ChildProcess>()
+  /** Tool calls announced in the stream whose result has not arrived yet. */
+  private pendingTools = new Map<string, { tool: string; summary: string }>()
+  /** True between the owner's stop (the tree kill) and the exit landing. */
+  private stopped = false
+
+  constructor(
+    private bot: BotDefinition,
+    private emit: Emit
+  ) {}
+
+  private killTree(child: ChildProcess): void {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+        return
+      } catch {
+        // fall through to a direct kill
+      }
+    }
+    child.kill('SIGKILL')
+  }
+
+  private ensure(): ChildProcess | null {
+    if (this.child && !this.child.killed) return this.child
+    const binary = resolveAgentBinary('antigravity')
+    if (!binary) {
+      this.emit({
+        type: 'error',
+        message: 'Antigravity CLI (agy) was not found on this machine.',
+        failure: { kind: 'cli_missing' }
+      })
+      this.emit({ type: 'turn_end' })
+      return null
+    }
+    const args = [
+      '-p',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json'
+    ]
+    if (this.bot.permissionMode === 'full') {
+      args.push('--dangerously-skip-permissions')
+    } else {
+      // No approval channel exists in print mode: ask maps to the plan
+      // mode, which cannot execute (see the class comment).
+      args.push('--mode', 'plan')
+    }
+    if (!this.conversationIdLoaded) {
+      this.conversationId = loadProviderSession(this.bot.name).agyConversationId ?? null
+      this.conversationIdLoaded = true
+    }
+    // Resume the provider conversation when a previous run left an id
+    // behind. The journal in the bot folder is the record either way;
+    // this only restores the agent's own context.
+    this.spawnResumed = this.conversationId !== null
+    if (this.conversationId) args.push('--conversation', this.conversationId)
+
+    // The home the agent is about to run in: today's daily notes file
+    // exists, and GEMINI.md carries the bot's instructions (agy's
+    // context-file channel — the Codex AGENTS.md pattern).
+    ensureBotMemoryFiles(this.bot)
+    const instructions = botInstructions(this.bot)
+    if (instructions) {
+      writeFileSync(join(botDir(this.bot.name), 'GEMINI.md'), instructions + '\n')
+    }
+    this.stderrTail = ''
+    this.sawStreamDelta = false
+    const child = spawn(binary, args, {
+      cwd: botDir(this.bot.name),
+      env: baseEnv(this.bot),
+      detached: true
+    })
+    child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
+    // stderr is drained (an unread pipe can fill and block the child) and
+    // its tail kept for the unexpected-exit message below.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
+    })
+    child.on('error', (err) => {
+      if (this.silenced.has(child)) return
+      if (this.child === child) this.child = null
+      // A spawn error while a stop is landing is the stop, not a failure.
+      if (this.stopped && !this.disposed) {
+        this.stopped = false
+        this.turnActive = false
+        this.pendingText = null
+        this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+        this.emit({ type: 'turn_end' })
+        return
+      }
+      this.turnActive = false
+      this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
+      this.emit({ type: 'turn_end' })
+    })
+    child.on('exit', (code) => {
+      if (this.silenced.has(child)) return
+      if (this.child === child) this.child = null
+      // The process died because the owner stopped the turn: that is the
+      // stop landing, not a failure — no error, no resume fallback (the
+      // stored conversation is still valid; the next send resumes it).
+      if (this.stopped && !this.disposed) {
+        this.stopped = false
+        this.turnActive = false
+        this.pendingText = null
+        this.pendingTools.clear()
+        this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+        this.emit({ type: 'turn_end' })
+        return
+      }
+      this.pendingTools.clear()
+      // A resume the provider no longer knows fails before any reply:
+      // retry the turn on a fresh conversation instead of erroring.
+      if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
+      if (!this.disposed && this.turnActive) {
+        // The process died mid-turn without a result: say so, with what
+        // it printed last, instead of the reply silently stopping.
+        const tail = this.stderrTail.trim()
+        this.emit({
+          type: 'error',
+          message: `Antigravity CLI process exited unexpectedly (code ${code ?? 'unknown'}).`,
+          failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
+        })
+      }
+      this.turnActive = false
+      this.emit({ type: 'exit' })
+    })
+    this.child = child
+    return child
+  }
+
+  private writeLine(value: unknown): void {
+    this.child?.stdin?.write(JSON.stringify(value) + '\n')
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buffer += chunk.toString('utf8')
+    let index = this.buffer.indexOf('\n')
+    while (index >= 0) {
+      const line = this.buffer.slice(0, index)
+      this.buffer = this.buffer.slice(index + 1)
+      if (line.trim()) this.handleLine(line)
+      index = this.buffer.indexOf('\n')
+    }
+  }
+
+  private handleLine(line: string): void {
+    let msg: {
+      type?: string
+      conversation_id?: string
+      conversationId?: string
+      session_id?: string
+      event?: { type?: string; delta?: { type?: string; text?: string } }
+      message?: { role?: string; content?: unknown }
+      is_error?: boolean
+      result?: unknown
+    }
+    try {
+      msg = JSON.parse(line) as typeof msg
+    } catch {
+      return
+    }
+    // The conversation id may ride on the init message or on results;
+    // the field's exact name is one of the provisional points, so the
+    // recorded variants are all accepted.
+    const conversationId =
+      (typeof msg.conversation_id === 'string' && msg.conversation_id) ||
+      (typeof msg.conversationId === 'string' && msg.conversationId) ||
+      (typeof msg.session_id === 'string' && msg.session_id) ||
+      null
+    if (conversationId) this.learnConversationId(conversationId)
+
+    if (
+      msg.type === 'stream_event' &&
+      msg.event?.type === 'content_block_delta' &&
+      msg.event.delta?.type === 'text_delta' &&
+      typeof msg.event.delta.text === 'string'
+    ) {
+      this.sawStreamDelta = true
+      this.textThisTurn = true
+      this.emit({ type: 'text', text: msg.event.delta.text })
+    } else if (
+      (msg.type === 'assistant' || msg.type === 'user') &&
+      Array.isArray(msg.message?.content)
+    ) {
+      // Complete messages carry the tool blocks; their text blocks are
+      // used only when this process never streams deltas (below).
+      this.handleContentBlocks(msg.message.content, msg.type)
+    } else if (msg.type === 'result') {
+      if (msg.is_error) {
+        // An error result on a resumed spawn may mean the provider
+        // forgot the conversation: retry fresh before surfacing it.
+        if (this.tryResumeFallback()) return
+        this.turnActive = false
+        const message =
+          typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
+        this.emit({ type: 'error', message, failure: classifyFailureText(message) })
+      } else {
+        this.turnActive = false
+        // If nothing streamed this turn, a string result is the reply.
+        if (!this.textThisTurn && typeof msg.result === 'string' && msg.result) {
+          this.textThisTurn = true
+          this.emit({ type: 'text', text: msg.result })
+        }
+        this.pendingText = null
+        this.resumeRetried = false
+      }
+      this.emit({ type: 'turn_end' })
+    }
+  }
+
+  /** Record the provider conversation id (in memory and on disk) when it changes. */
+  private learnConversationId(id: string): void {
+    if (this.conversationId === id) return
+    this.conversationId = id
+    this.conversationIdLoaded = true
+    saveProviderSession(this.bot.name, { agyConversationId: id })
+  }
+
+  /**
+   * If the current spawn resumed a stored conversation and the turn
+   * failed before any assistant text arrived, the likeliest cause is
+   * that the provider no longer knows that conversation. Forget the
+   * stored id, tell the user the context restarted (the journal is
+   * untouched), and re-send the pending message on a fresh conversation.
+   * Runs at most once per incident.
+   */
+  private tryResumeFallback(): boolean {
+    if (
+      !this.spawnResumed ||
+      this.resumeRetried ||
+      this.textThisTurn ||
+      this.disposed ||
+      this.pendingText === null
+    ) {
+      return false
+    }
+    this.resumeRetried = true
+    this.conversationId = null
+    saveProviderSession(this.bot.name, { agyConversationId: undefined })
+    const old = this.child
+    if (old) {
+      // Its exit is expected now and must not surface as an error or an
+      // 'exit' event (the retried turn is already under way by then).
+      this.silenced.add(old)
+      if (this.child === old) this.child = null
+      old.kill()
+    }
+    this.turnActive = false
+    this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+    this.send(this.pendingText)
+    return true
+  }
+
+  /**
+   * Turn the tool blocks of complete stream messages into tool events
+   * (the Claude normalization, minus the approval channel agy does not
+   * have): a tool_use block starts a row, its tool_result ends it. Text
+   * blocks are emitted only when this process never streams partial
+   * deltas, so the reply still arrives whole instead of not at all.
+   */
+  private handleContentBlocks(content: unknown[], from: 'assistant' | 'user'): void {
+    for (const block of content) {
+      if (!isRecord(block)) continue
+      if (from === 'assistant' && block['type'] === 'text') {
+        if (!this.sawStreamDelta && typeof block['text'] === 'string' && block['text']) {
+          this.textThisTurn = true
+          this.emit({ type: 'text', text: block['text'] })
+        }
+      } else if (from === 'assistant' && block['type'] === 'tool_use') {
+        const id = typeof block['id'] === 'string' ? block['id'] : ''
+        if (!id || this.pendingTools.has(id)) continue
+        const tool =
+          typeof block['name'] === 'string' && block['name'] ? block['name'] : 'tool'
+        const input = isRecord(block['input']) ? block['input'] : {}
+        const summary = approvalSummary(tool, input)
+        this.pendingTools.set(id, { tool, summary })
+        this.emit({
+          type: 'tool',
+          phase: 'start',
+          id,
+          tool,
+          summary,
+          detail: approvalDetail(input)
+        })
+      } else if (from === 'user' && block['type'] === 'tool_result') {
+        const id = typeof block['tool_use_id'] === 'string' ? block['tool_use_id'] : ''
+        const pending = id ? this.pendingTools.get(id) : undefined
+        if (!pending) continue
+        this.pendingTools.delete(id)
+        // A tool result proves the session is alive and producing
+        // output; a later failure in this turn is not a forgotten-
+        // resume case.
+        this.textThisTurn = true
+        const detail = toolResultText(block['content'])
+        this.emit({
+          type: 'tool',
+          phase: 'end',
+          id,
+          tool: pending.tool,
+          summary: pending.summary,
+          ...(detail ? { detail } : {}),
+          failed: block['is_error'] === true
+        })
+      }
+    }
+  }
+
+  send(text: string): void {
+    const child = this.ensure()
+    if (!child) return
+    this.turnActive = true
+    this.pendingText = text
+    this.textThisTurn = false
+    this.writeLine({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text }] }
+    })
+  }
+
+  /**
+   * Stop the turn in flight. No interrupt channel is recorded for agy's
+   * print mode, so stopping is the process-tree kill (the Codex
+   * pattern); the exit handler recognizes the stop and finalizes the
+   * turn (notice + turn_end) instead of reporting the kill as a
+   * failure. The next send respawns and resumes the conversation.
+   */
+  stop(): void {
+    if (this.disposed || !this.turnActive) return
+    const child = this.child
+    if (!child) {
+      this.turnActive = false
+      this.pendingText = null
+      this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    this.stopped = true
+    this.killTree(child)
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.turnActive = false
+    this.pendingTools.clear()
+    if (this.child) this.killTree(this.child)
+    this.child = null
+  }
+}
+
+/**
  * Per-bot turn bookkeeping for the send queue: whether a turn is in
  * flight, the messages waiting behind it (FIFO), whether a stop left
  * the queue held, and whether the turn in flight was stopped (its
@@ -1740,7 +2144,11 @@ export class SessionManager {
         }
       }
       session =
-        bot.agent === 'claude-code' ? new ClaudeSession(bot, emit) : new CodexSession(bot, emit)
+        bot.agent === 'claude-code'
+          ? new ClaudeSession(bot, emit)
+          : bot.agent === 'codex'
+            ? new CodexSession(bot, emit)
+            : new AgySession(bot, emit)
       this.sessions.set(bot.name, session)
     }
     return session
@@ -1804,7 +2212,9 @@ export class SessionManager {
    * Forward an approval decision to the bot's session. Only Claude Code
    * sessions implement it: Codex runs one `codex exec` per turn with
    * --sandbox workspace-write in ask mode and has no interactive approval
-   * channel, so a decision for a Codex bot is a no-op by design.
+   * channel, and Antigravity's print mode has none either (its ask mode
+   * maps to --mode plan), so a decision for those bots is a no-op by
+   * design.
    */
   respondApproval(bot: BotDefinition, requestId: string, decision: ApprovalDecision): void {
     this.sessions.get(bot.name)?.respondApproval?.(requestId, decision)
@@ -1812,9 +2222,9 @@ export class SessionManager {
 
   /**
    * Forward the owner's answers to a bot's pending AskUserQuestion
-   * request. Only Claude Code sessions implement it — Codex has no
-   * question channel (see respondApproval) — so this is a no-op for
-   * other bots by design.
+   * request. Only Claude Code sessions implement it — Codex and
+   * Antigravity have no question channel (see respondApproval) — so
+   * this is a no-op for other bots by design.
    */
   respondQuestion(bot: BotDefinition, requestId: string, answers: QuestionAnswers): void {
     this.sessions.get(bot.name)?.respondQuestion?.(requestId, answers)
