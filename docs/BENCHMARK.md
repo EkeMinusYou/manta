@@ -192,7 +192,22 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - アプリが閉じていた間の扱い： ミスしたスロットは起動時にバーストで取り戻さない（nextRunAt を未来に再計算する。オフラインキューイングは Orca Cloud 前提で持たないという §8 の線引きどおり）。過ぎた once は 'skipped-missed' を記録して無効化し、再起動をまたいだ 'running' はワーカーと同じく「再起動で中断」として failed に倒す。再保存時も、過去になった nextRunAt は保持せず再計算する（保存操作が即時発火を仕掛けない）。
 - 状態を「部分」とする理由： VM 側では偽時計＋ fake CLI 相手にドライバで確認済み（新規 37/37、回帰 16/16・8/8・26/26・27/27・24/24・22/22・58/58・66/66・57/57）： 間隔発火が通常経路で届いてジャーナルにタグ付きで残ること、一時停止のスキップ記録とスロット消費、実行中ターンの後ろへのキューイングと順序、再起動時の無バースト・過ぎた once の無効化・stale running の後始末、once の単発性と自動無効化、nextRunAt の純計算（daily/weekly/interval/once）。実レンダラーでも ui-check のスクリーンショット（設定面のスケジュール節＝前回・次回表示と追加フォーム、スケジュールタグ付きバブル）で確認済み。ただし実機（Mac 常駐）で実際の時刻に Bot が起きて実 CLI が応える往復は未確認で、実機確認が済むまでは「済」にしない（他の項目の扱いに倣う）。
 
-## 6. 対象外（設計で持たない）
+## 6. パッケージングと配布
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| ローカル配布ビルド | electron-builder で Manta.app が作れ、.command ランチャ無しで起動できる | 部分 |
+| アイコン | アプリにアイコンが付いている | 部分（プレースホルダ） |
+| 署名・公証 | Developer ID 署名＋公証で、他の Mac でも警告なく開ける | 未 |
+
+実装メモ（2026-12-06、パッケージング v1）：
+- 構成は electron-builder 26.15.3（Orca と同じ版）＋リポジトリ直下の `electron-builder.yml`（Orca の config ファイル方式を Manta の規模に縮約）。appId は `com.ekeminusyou.manta`、productName は Manta。mac の target は dir ＋ dmg で、アーキテクチャはビルドホスト依存（universal は作らない）。files は `out/**` と `package.json` のみで、electron-vite の出力と本番依存だけを asar に入れる。成果物は `dist/mac-<arch>/Manta.app` と `dist/Manta-<version>-<arch>.dmg`（dist/ は gitignore 済み）。
+- 署名は v1 では ad-hoc（`identity: "-"`）。Apple Silicon はパッケージングで署名が壊れたバンドルを実行できないため、無署名（identity: null）ではなく ad-hoc がローカルビルドの最低線になる。hardenedRuntime は無効で、公証もしない。ローカルでビルドしてローカルに置く分には検疫属性が付かないので通常はそのまま起動できる想定（ブロックされた場合は初回だけ右クリック→開く）。Developer ID 署名＋公証＋entitlements は次段で、手順は packaging-result.md（2026-12-06）に記録した。
+- ランタイム依存（既知のものとして記録）： agy の PTY ログインはシステムの python3（macOS の `/usr/bin/python3`）に依存する。pty.ts が絶対パスで解決するため、Finder から起動したパッケージ版でも PATH に依存しない。ブリッジの Python ソースは pty.ts に埋め込みで、実行時に MANTA_HOME へ `pty-bridge.py` として書き出されるため、パッケージへ追加で入れるファイルは無い。src 内に process.resourcesPath への参照は無く、全機能が asar のままで動く前提。node-pty への移行は所有者承認済みの方針どおり、パッケージング基盤が固まる段階で再検討する（v1 は Python ブリッジのまま）。
+- アイコンはプレースホルダ： `build/icon.png`（1024px、マンタのグリフを PIL で描いた生成物）。サイズセット（build/icons/）と .iconset のソース（build/icon.iconset/）も同梱し、差し替えは icon.png の置き換え＋サイズ再生成で済む。
+- VM 側で確認した範囲： ui-check スナップショットに同じ設定を入れ、`npm run build`（型チェック込み）通過、electron-builder の Linux `--dir` ビルドで app.asar が生成され、out/main・out/preload・out/renderer と本番 node_modules が含まれ開発ファイルが混ざらないことを確認。パッケージ済みバイナリを xvfb 下で起動し、asar 内の renderer が実際の UI を描画すること（CDP スクリーンショット）まで確認した。Mac の target そのもの（.app の生成、ad-hoc 署名、icon.png からの .icns 生成、/Applications での起動）は Mac での `npm run dist` が済むまで未確認のため「部分」。
+
+## 7. 対象外（設計で持たない）
 
 Orca Bot にはあるが、Manta では設計判断として持たないもの。不足ではなく決定。
 
