@@ -61,6 +61,29 @@ import {
   ruleSubject,
   type PermissionRule
 } from './permissions'
+import {
+  effectivePermissionMode,
+  resolvePermissionChoice,
+  type PermissionChoice,
+  type PermissionMode
+} from './permission-modes'
+import { getChatPermissionChoice } from './settings'
+
+export type { PermissionChoice, PermissionMode }
+
+/**
+ * The mode a session actually runs under for a stored choice: the
+ * choice resolved through the host chat default ('own' inherits it),
+ * then narrowed to what the bot's agent offers (an unoffered mode
+ * asks — permission-modes.ts). Read fresh at every application: the
+ * chat default can change under a stored 'own'.
+ */
+function resolvedModeFor(bot: BotDefinition, choice: PermissionChoice): PermissionMode | 'own' {
+  return effectivePermissionMode(
+    bot.agent,
+    resolvePermissionChoice(choice, getChatPermissionChoice())
+  )
+}
 
 export type { PermissionRule }
 export type { FailureInfo, FailureKind } from './failures'
@@ -371,6 +394,15 @@ interface BotSession {
    * and the next send continues on it.
    */
   stop?: () => void
+  /**
+   * Apply a new permission choice to this conversation. The change
+   * takes effect from the next turn at the latest: a turn in flight
+   * finishes under the mode it started with (each provider class
+   * documents its own live-application path — a live mode write
+   * where the provider has one, a relaunch at the next send where
+   * the mode is a launch-time fact).
+   */
+  applyPermissionChoice?: (choice: PermissionChoice) => void
   dispose: () => void
 }
 
@@ -379,7 +411,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** One-line description of what a tool call wants to do, for the prompt UI. */
-function approvalSummary(
+export function approvalSummary(
   toolName: string,
   input: Record<string, unknown>,
   description?: string
@@ -408,7 +440,7 @@ function approvalSummary(
 }
 
 /** The full tool input as pretty JSON, capped so the prompt stays readable. */
-function approvalDetail(input: Record<string, unknown>): string {
+export function approvalDetail(input: Record<string, unknown>): string {
   const text = JSON.stringify(input, null, 2)
   return text.length > 2000 ? text.slice(0, 2000) + '\n…' : text
 }
@@ -424,7 +456,7 @@ function approvalDetail(input: Record<string, unknown>): string {
  * CLI's own session/settings machinery and are not offered as
  * always-allow here.
  */
-function suggestedRules(suggestions: unknown): PermissionRule[] {
+export function suggestedRules(suggestions: unknown): PermissionRule[] {
   if (!Array.isArray(suggestions)) return []
   const rules: PermissionRule[] = []
   for (const suggestion of suggestions) {
@@ -454,7 +486,7 @@ function suggestedRules(suggestions: unknown): PermissionRule[] {
  * suggestions point at settings files by default, which a host
  * answering on the owner's behalf must not write silently.
  */
-function sessionScopedUpdates(
+export function sessionScopedUpdates(
   suggestions: ClaudePermissionUpdate[] | undefined
 ): ClaudePermissionUpdate[] {
   if (!suggestions) return []
@@ -470,7 +502,7 @@ function sessionScopedUpdates(
  * questions at all means the call falls back to the generic approval
  * prompt rather than an unanswerable question card.
  */
-function parseQuestions(input: Record<string, unknown>): QuestionPrompt[] {
+export function parseQuestions(input: Record<string, unknown>): QuestionPrompt[] {
   if (!Array.isArray(input['questions'])) return []
   const questions: QuestionPrompt[] = []
   for (const raw of input['questions']) {
@@ -509,7 +541,7 @@ const AUTO_ALLOWED_NOTE = 'Manta: 保存済みルールで自動許可しまし�
  * is told the owner chose not to answer and to wait, instead of the
  * generic refusal it would read as a rejected action.
  */
-const QUESTION_DISMISSED_MESSAGE =
+export const QUESTION_DISMISSED_MESSAGE =
   'The user dismissed these questions without answering. End your turn and wait for them.'
 
 /**
@@ -561,7 +593,7 @@ interface PendingQuestion {
 /** Cap for a tool result shown in the chat's expandable detail. */
 const TOOL_DETAIL_CAP = 4000
 
-function capToolDetail(text: string): string {
+export function capToolDetail(text: string): string {
   return text.length > TOOL_DETAIL_CAP ? text.slice(0, TOOL_DETAIL_CAP) + '\n…' : text
 }
 
@@ -687,6 +719,17 @@ class ClaudeSession implements BotSession {
   private stopping = false
   /** Grace timer for an interrupt the CLI never answers; closes the query. */
   private stopTimer: NodeJS.Timeout | null = null
+  /**
+   * This conversation's permission choice (the bot record's, or the
+   * composer's per-conversation override, applied by SessionManager).
+   * Read at every launch; a change mid-conversation goes through
+   * applyPermissionChoice.
+   */
+  private choice: PermissionChoice
+  /** The resolved mode the live query was launched (or last set) with. */
+  private launchedMode: PermissionMode | 'own' | null = null
+  /** A mode change the live query cannot take: relaunch at the next send. */
+  private permissionDirty = false
 
   constructor(
     private bot: BotDefinition,
@@ -699,7 +742,58 @@ class ClaudeSession implements BotSession {
      * provider conversation.
      */
     private scope?: ConversationScope
-  ) {}
+  ) {
+    this.choice = bot.permissionMode
+  }
+
+  /** The mode this conversation runs under for its current choice. */
+  private resolvedMode(): PermissionMode | 'own' {
+    return resolvedModeFor(this.bot, this.choice)
+  }
+
+  /**
+   * Apply a new permission choice (BotSession). Claude's typed modes
+   * (ask / accept-edits / auto) can be set on the live query through
+   * the SDK, and take effect for the calls that follow; full access
+   * and 'own' are launch shapes (the skip-permissions extra arg, an
+   * omitted permissionMode), so a change to or from them waits for
+   * the next send, which relaunches the query (the conversation
+   * resumes from the stored session id). A turn in flight always
+   * finishes under the mode it started with.
+   */
+  applyPermissionChoice(choice: PermissionChoice): void {
+    this.choice = choice
+    if (!this.sdkQuery || this.launchedMode === null) return
+    const target = this.resolvedMode()
+    if (target === this.launchedMode) {
+      this.permissionDirty = false
+      return
+    }
+    const typed = (mode: PermissionMode | 'own'): 'default' | 'acceptEdits' | 'auto' | null =>
+      mode === 'ask'
+        ? 'default'
+        : mode === 'accept-edits'
+          ? 'acceptEdits'
+          : mode === 'auto'
+            ? 'auto'
+            : null
+    const targetTyped = typed(target)
+    const launchedTyped = typed(this.launchedMode)
+    if (targetTyped !== null && launchedTyped !== null) {
+      const query = this.sdkQuery
+      void query
+        .setPermissionMode(targetTyped)
+        .then(() => {
+          if (this.sdkQuery === query) this.launchedMode = target
+        })
+        .catch(() => {
+          // The CLI refused the live set: fall back to the relaunch.
+          if (this.sdkQuery === query) this.permissionDirty = true
+        })
+      return
+    }
+    this.permissionDirty = true
+  }
 
   /**
    * Make sure a query exists, creating one when the session has none.
@@ -789,7 +883,14 @@ class ClaudeSession implements BotSession {
 
     const inbox = createClaudeUserMessageQueue()
     const abort = new AbortController()
-    const fullAccess = this.bot.permissionMode === 'full'
+    // Orca's Claude permission options (claude-structured-permission-
+    // options.ts): ask is the SDK's typed 'default', accept-edits is
+    // 'acceptEdits', auto is the CLI's native 'auto', full access is
+    // the dangerously-skip-permissions extra arg (NOT the typed
+    // bypassPermissions — older binaries reject it), and 'own' omits
+    // permissionMode entirely so the CLI applies its own settings
+    // defaultMode.
+    const mode = this.resolvedMode()
     const instructions = botInstructions(this.bot)
     const query = sdk.query({
       prompt: inbox.messages,
@@ -803,9 +904,17 @@ class ClaudeSession implements BotSession {
           : { type: 'preset', preset: 'claude_code' },
         ...(this.bot.model ? { model: this.bot.model } : {}),
         ...(resumeId ? { resume: resumeId } : {}),
-        ...(fullAccess
+        ...(mode === 'full-access'
           ? { extraArgs: { 'dangerously-skip-permissions': null } }
-          : { permissionMode: 'default' as const }),
+          : mode === 'own'
+            ? {}
+            : {
+                permissionMode: (mode === 'ask'
+                  ? 'default'
+                  : mode === 'accept-edits'
+                    ? 'acceptEdits'
+                    : 'auto') as 'default' | 'acceptEdits' | 'auto'
+              }),
         canUseTool: this.canUseTool,
         // User dialogs (the CLI asking the owner something outside a
         // tool call) are not a Manta surface: decline them, as Orca's
@@ -822,6 +931,8 @@ class ClaudeSession implements BotSession {
     this.inbox = inbox
     this.abort = abort
     this.sdkQuery = query
+    this.launchedMode = mode
+    this.permissionDirty = false
     void this.readLoop(query, generation)
     return true
   }
@@ -1134,7 +1245,7 @@ class ClaudeSession implements BotSession {
     // "call" is a question to the owner: those still park for an
     // answer (Orca's USER_ANSWERED_TOOLS carve-out).
     if (
-      this.bot.permissionMode === 'full' &&
+      this.resolvedMode() === 'full-access' &&
       toolName !== 'AskUserQuestion' &&
       toolName !== 'ExitPlanMode'
     ) {
@@ -1315,6 +1426,14 @@ class ClaudeSession implements BotSession {
 
   send(text: string): void {
     if (this.disposed) return
+    // A permission change the live query could not take is applied
+    // here, between turns: the query is torn down and the send below
+    // relaunches it under the new mode (the conversation resumes
+    // from the stored session id; the journal is untouched).
+    if (this.permissionDirty && this.sdkQuery && !this.turnActive) {
+      this.permissionDirty = false
+      this.teardownQuery()
+    }
     this.turnActive = true
     this.pendingText = text
     this.textThisTurn = false
@@ -1458,17 +1577,34 @@ interface CodexAppItem {
 
 /**
  * The permission policy spread over thread/start and thread/resume, in
- * Orca's shapes (codex-permission-policy.ts). Full never asks. Ask is
- * on-request with the user as reviewer; its sandbox stays
- * workspace-write — a deviation from Orca's read-only chat Ask,
- * recorded in BENCHMARK §2: a Manta bot's home is its workspace, and
- * its own memory files must be writable without a prompt. What the
- * sandbox does not cover (escalated commands, writes outside the
- * roots) asks, and now actually reaches the owner.
+ * Orca's shapes (codex-permission-policy.ts). Full never asks. Auto is
+ * on-request with the app-server's own auto_review reviewer — a
+ * request that still reaches the client is an auto-review denial, and
+ * the owner's approval there is the one retry Orca allows. Ask (and
+ * accept-edits, which Codex does not offer — it falls back to ask in
+ * permission-modes.ts) is on-request with the user as reviewer; its
+ * sandbox stays workspace-write — a deviation from Orca's read-only
+ * chat Ask, recorded in BENCHMARK §2: a Manta bot's home is its
+ * workspace, and its own memory files must be writable without a
+ * prompt. What the sandbox does not cover (escalated commands, writes
+ * outside the roots) asks, and reaches the owner. 'own' states no
+ * policy at all: the CLI's own config decides.
  */
-function codexThreadPolicy(bot: BotDefinition): Record<string, unknown> {
-  if (bot.permissionMode === 'full') {
+function codexThreadPolicy(
+  bot: BotDefinition,
+  choice: PermissionChoice
+): Record<string, unknown> {
+  const mode = resolvedModeFor(bot, choice)
+  if (mode === 'own') return {}
+  if (mode === 'full-access') {
     return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+  }
+  if (mode === 'auto') {
+    return {
+      approvalPolicy: 'on-request',
+      sandbox: 'workspace-write',
+      approvalsReviewer: 'auto_review'
+    }
   }
   return {
     approvalPolicy: 'on-request',
@@ -1514,7 +1650,7 @@ function emptyUserInputReply(questionIds: string[]): Record<string, unknown> {
  * MIT): an elicitation whose _meta names it a tool call and whose
  * requested schema has no form fields to fill.
  */
-function isCodexMcpToolApproval(params: Record<string, unknown>): boolean {
+export function isCodexMcpToolApproval(params: Record<string, unknown>): boolean {
   const meta = isRecord(params['_meta']) ? params['_meta'] : {}
   if (meta['codex_approval_kind'] !== 'mcp_tool_call') return false
   if (params['mode'] !== undefined && params['mode'] !== 'form') return false
@@ -1530,7 +1666,7 @@ function isCodexMcpToolApproval(params: Record<string, unknown>): boolean {
 }
 
 /** The decisions an MCP tool-call approval offers (Orca: session grant only when the request allows persisting it). */
-function codexMcpToolApprovalOffered(params: Record<string, unknown>): string[] {
+export function codexMcpToolApprovalOffered(params: Record<string, unknown>): string[] {
   const meta = isRecord(params['_meta']) ? params['_meta'] : {}
   const persist = meta['persist']
   const session = Array.isArray(persist)
@@ -1540,7 +1676,7 @@ function codexMcpToolApprovalOffered(params: Record<string, unknown>): string[] 
 }
 
 /** The decision reply for command/fileChange approvals, limited to what the server offered. */
-function codexDecisionReply(
+export function codexDecisionReply(
   offered: readonly string[] | null
 ): (decision: ApprovalDecision | 'dismissed') => unknown {
   const can = (decision: string): boolean => offered === null || offered.includes(decision)
@@ -1559,7 +1695,7 @@ function codexDecisionReply(
 }
 
 /** The reply for an MCP tool-call approval, mirroring Codex's own TUI (Orca's codexMcpElicitationReply). */
-function codexMcpApprovalReply(
+export function codexMcpApprovalReply(
   decision: ApprovalDecision | 'dismissed'
 ): Record<string, unknown> {
   if (decision === 'allow' || decision === 'allow_always') {
@@ -1643,6 +1779,12 @@ class CodexSession implements BotSession {
   private stopTimer: NodeJS.Timeout | null = null
   /** Counter for host-side request ids (approvals and questions). */
   private requestCounter = 0
+  /** This conversation's permission choice (see ClaudeSession's note). */
+  private choice: PermissionChoice
+  /** The resolved mode the live thread was opened (or resumed) under. */
+  private launchedMode: PermissionMode | 'own' | null = null
+  /** A mode change the live thread cannot take: re-open at the next send. */
+  private permissionDirty = false
 
   constructor(
     private bot: BotDefinition,
@@ -1655,7 +1797,30 @@ class CodexSession implements BotSession {
      * provider conversation.
      */
     private scope?: ConversationScope
-  ) {}
+  ) {
+    this.choice = bot.permissionMode
+  }
+
+  /** The mode this conversation runs under for its current choice. */
+  private resolvedMode(): PermissionMode | 'own' {
+    return resolvedModeFor(this.bot, this.choice)
+  }
+
+  /**
+   * Apply a new permission choice (BotSession). The policy is a
+   * thread-open fact in Manta's client (spread over thread/start and
+   * thread/resume), so a change is applied by re-resuming the stored
+   * thread under the new policy at the next send: the process is
+   * dropped between turns and the handshake reopens the same thread.
+   * A turn in flight finishes under the policy it started with.
+   */
+  applyPermissionChoice(choice: PermissionChoice): void {
+    this.choice = choice
+    if (!this.child || this.launchedMode === null) return
+    if (this.resolvedMode() !== this.launchedMode) {
+      this.permissionDirty = true
+    }
+  }
 
   private killTree(child: ChildProcess): void {
     if (child.pid) {
@@ -1818,7 +1983,7 @@ class CodexSession implements BotSession {
             'thread/start',
             {
               cwd: botDir(this.bot.name),
-              ...codexThreadPolicy(this.bot),
+              ...codexThreadPolicy(this.bot, this.choice),
               // Codex shows a server's form in Full Access only on a user thread.
               threadSource: 'user',
               ...(this.bot.model ? { model: this.bot.model } : {})
@@ -1830,6 +1995,7 @@ class CodexSession implements BotSession {
           if (!id) throw new Error('Codex app-server did not name the thread it opened.')
           this.learnThreadId(id)
         }
+        this.launchedMode = resolvedModeFor(this.bot, this.choice)
         return true
       } catch (error) {
         if (this.disposed || this.child !== child) return false
@@ -1856,7 +2022,7 @@ class CodexSession implements BotSession {
         {
           threadId,
           cwd: botDir(this.bot.name),
-          ...codexThreadPolicy(this.bot),
+          ...codexThreadPolicy(this.bot, this.choice),
           excludeTurns: true
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
@@ -1926,6 +2092,20 @@ class CodexSession implements BotSession {
   }
 
   send(text: string): void {
+    // A permission change is applied between turns: drop the process
+    // so the handshake re-resumes the stored thread under the new
+    // policy (the thread id is kept; only the process is replaced).
+    if (this.permissionDirty && this.child && !this.turnActive) {
+      this.permissionDirty = false
+      const child = this.child
+      this.silenced.add(child)
+      this.child = null
+      this.peer?.close()
+      this.peer = null
+      this.readyPromise = null
+      this.readyChild = null
+      this.killTree(child)
+    }
     const child = this.ensure()
     if (!child) return
     this.turnActive = true
@@ -2294,7 +2474,7 @@ class CodexSession implements BotSession {
     replyFor: (decision: ApprovalDecision | 'dismissed') => unknown
     persistRules?: PermissionRule[]
   }): Promise<unknown> {
-    if (this.bot.permissionMode === 'full') {
+    if (this.resolvedMode() === 'full-access') {
       return Promise.resolve(args.replyFor('allow'))
     }
     if (args.input) {
@@ -2848,7 +3028,7 @@ interface AcpToolVocabulary {
  * raw input (a content-scoped rule then simply never matches it, which
  * is the conservative outcome).
  */
-function acpToolVocabulary(toolCall: Record<string, unknown>): AcpToolVocabulary {
+export function acpToolVocabulary(toolCall: Record<string, unknown>): AcpToolVocabulary {
   const rawInput = isRecord(toolCall['rawInput']) ? toolCall['rawInput'] : {}
   const kind = typeof toolCall['kind'] === 'string' ? toolCall['kind'] : undefined
   const name =
@@ -2887,7 +3067,7 @@ function acpToolVocabulary(toolCall: Record<string, unknown>): AcpToolVocabulary
 }
 
 /** The one-line summary of an ACP tool call: agy's own title when it sent one. */
-function acpToolSummary(
+export function acpToolSummary(
   toolCall: Record<string, unknown>,
   vocab: AcpToolVocabulary
 ): string {
@@ -2897,7 +3077,7 @@ function acpToolSummary(
 }
 
 /** The capped JSON detail of an ACP tool call's raw input, for rows and prompts. */
-function acpToolDetail(toolCall: Record<string, unknown>): string {
+export function acpToolDetail(toolCall: Record<string, unknown>): string {
   return approvalDetail(isRecord(toolCall['rawInput']) ? toolCall['rawInput'] : {})
 }
 
@@ -2909,7 +3089,7 @@ interface AcpPermissionOption {
   warning?: string
 }
 
-function parseAcpOptions(raw: unknown): AcpPermissionOption[] {
+export function parseAcpOptions(raw: unknown): AcpPermissionOption[] {
   if (!Array.isArray(raw)) return []
   const options: AcpPermissionOption[] = []
   for (const option of raw) {
@@ -2993,7 +3173,7 @@ const AGY_STOP_GRACE_MS = 3000
  * answered with the panel's free-text box. A `<key>_other`-style text
  * companion is folded into its field instead of being asked separately.
  */
-function parseAcpFormFields(
+export function parseAcpFormFields(
   properties: Record<string, unknown>,
   required: ReadonlySet<string>,
   message: string
@@ -3130,7 +3310,7 @@ function acpFormTextValue(type: string, text: string): string | number {
  * it has one and is otherwise the field's write-in value, and a skipped
  * field is simply left out. Mirrors Orca's form reply mapping.
  */
-function buildAcpFormContent(
+export function buildAcpFormContent(
   fields: AcpFormField[],
   answers: QuestionAnswers
 ): Record<string, unknown> {
@@ -3305,6 +3485,22 @@ class AgySession implements BotSession {
   private stopTimer: NodeJS.Timeout | null = null
   /** Counter for host-side request ids (approvals and questions). */
   private requestCounter = 0
+  /** This conversation's permission choice (see ClaudeSession's note). */
+  private choice: PermissionChoice
+  /** The resolved mode the live process was launched (or last set) with. */
+  private launchedMode: PermissionMode | 'own' | null = null
+  /** Whether the live process was launched with the skip-permissions flag. */
+  private launchedWithSkip = false
+  /** A change to or from full access: the launch flag differs, so respawn at the next send. */
+  private permissionDirty = false
+  /**
+   * The mode surface the open session exposed: the id of its 'mode'
+   * config option (current agy) and/or its session mode ids (older
+   * agy), captured from the session/new|load|resume result — the two
+   * channels a mode write can travel (Orca's ACP permission config
+   * and the protocol's session/set_mode).
+   */
+  private modeSurface: { configId?: string; modeIds?: string[] } = {}
 
   constructor(
     private bot: BotDefinition,
@@ -3317,7 +3513,117 @@ class AgySession implements BotSession {
      * provider conversation.
      */
     private scope?: ConversationScope
-  ) {}
+  ) {
+    this.choice = bot.permissionMode
+  }
+
+  /** The mode this conversation runs under for its current choice. */
+  private resolvedMode(): PermissionMode | 'own' {
+    return resolvedModeFor(this.bot, this.choice)
+  }
+
+  /**
+   * Apply a new permission choice (BotSession). agy takes its mode
+   * live: the value is written to the open session (config option or
+   * set_mode, whichever surface the session exposed), and later turns
+   * run under it. Full access is the exception — it is a launch flag
+   * in Orca's spec (fullAccessAtLaunch), so entering or leaving it
+   * respawns the process at the next send (the stored session is
+   * reopened; the conversation is untouched).
+   */
+  applyPermissionChoice(choice: PermissionChoice): void {
+    this.choice = choice
+    if (!this.child || this.launchedMode === null) return
+    const target = this.resolvedMode()
+    if (target === this.launchedMode) {
+      this.permissionDirty = false
+      return
+    }
+    if ((target === 'full-access') !== this.launchedWithSkip) {
+      this.permissionDirty = true
+      return
+    }
+    const peer = this.peer
+    if (peer && this.sessionId) {
+      void this.applyModeToSession(peer).then(() => {
+        this.launchedMode = target
+      })
+    }
+  }
+
+  /** Note what mode surface a session-open result exposed. */
+  private captureModeSurface(result: unknown): void {
+    if (!isRecord(result)) return
+    const surface: { configId?: string; modeIds?: string[] } = {}
+    const options = result['configOptions']
+    if (Array.isArray(options)) {
+      for (const option of options) {
+        if (!isRecord(option) || option['type'] !== 'select') continue
+        if (option['category'] === 'mode' && typeof option['id'] === 'string') {
+          surface.configId = option['id']
+        }
+      }
+      if (!surface.configId) {
+        const byId = options.find(
+          (option) => isRecord(option) && option['id'] === 'mode' && option['type'] === 'select'
+        )
+        if (isRecord(byId)) surface.configId = 'mode'
+      }
+    }
+    const modes = result['modes']
+    if (isRecord(modes) && Array.isArray(modes['availableModes'])) {
+      surface.modeIds = modes['availableModes']
+        .map((mode) => (isRecord(mode) && typeof mode['id'] === 'string' ? mode['id'] : ''))
+        .filter(Boolean)
+    }
+    this.modeSurface = surface
+  }
+
+  /**
+   * Write the current mode to the open session, through whichever
+   * surface it exposed (Orca's permissionModeConfig values: ask →
+   * 'default', accept-edits → 'accept-edits', auto → 'auto'; the
+   * older session-mode ids map ask → 'default', accept-edits →
+   * 'auto_edit'). Best-effort: an agent that refuses or lacks the
+   * surface keeps its mode, and the host-side fallbacks in
+   * handlePermissionRequest (accept-edits allows edit calls, the
+   * rest parks) carry the semantics instead. Full access never
+   * travels this channel — it is the launch flag — and 'own' writes
+   * nothing (the agent's own default stands).
+   */
+  private async applyModeToSession(peer: AcpPeer): Promise<void> {
+    const sessionId = this.sessionId
+    if (!sessionId) return
+    const mode = this.resolvedMode()
+    if (mode === 'own' || mode === 'full-access') return
+    const value =
+      mode === 'ask' ? 'default' : mode === 'accept-edits' ? 'accept-edits' : 'auto'
+    if (this.modeSurface.configId) {
+      try {
+        await peer.call(
+          'session/set_config_option',
+          { sessionId, configId: this.modeSurface.configId, value },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+        return
+      } catch {
+        // Fall through to the session-mode channel.
+      }
+    }
+    const modeId =
+      mode === 'ask' ? 'default' : mode === 'accept-edits' ? 'auto_edit' : null
+    if (modeId && this.modeSurface.modeIds?.includes(modeId)) {
+      try {
+        await peer.call(
+          'session/set_mode',
+          { sessionId, modeId },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+      } catch {
+        // Best-effort: see the header note.
+      }
+    }
+  }
 
   private killTree(child: ChildProcess): void {
     if (child.pid) {
@@ -3344,10 +3650,11 @@ class AgySession implements BotSession {
       return null
     }
     // Orca's launch spec for agy ACP: the skip-permissions flag is the
-    // only difference full mode makes; ask mode relies on the
-    // request_permission channel.
+    // only difference full mode makes; the other modes are written to
+    // the session after it opens (applyModeToSession).
     const args = ['acp']
-    if (this.bot.permissionMode === 'full') args.push('--dangerously-skip-permissions')
+    this.launchedWithSkip = this.resolvedMode() === 'full-access'
+    if (this.launchedWithSkip) args.push('--dangerously-skip-permissions')
     this.stderrTail = ''
     const child = spawn(binary, args, {
       cwd: botDir(this.bot.name),
@@ -3510,6 +3817,7 @@ class AgySession implements BotSession {
             timeoutMs: ACP_OPEN_TIMEOUT_MS
           })
           if (this.disposed || this.child !== child) return false
+          this.captureModeSurface(result)
           const newId =
             isRecord(result) && typeof result['sessionId'] === 'string'
               ? result['sessionId']
@@ -3544,6 +3852,12 @@ class AgySession implements BotSession {
           }
           if (this.disposed || this.child !== child) return false
         }
+        // The session is open: write the conversation's permission
+        // mode to it (a no-op for 'own' and for full access, whose
+        // grant is the launch flag this process already carries).
+        await this.applyModeToSession(peer)
+        if (this.disposed || this.child !== child) return false
+        this.launchedMode = this.resolvedMode()
         return true
       } catch (error) {
         if (this.disposed || this.child !== child) return false
@@ -3566,7 +3880,7 @@ class AgySession implements BotSession {
     // Manta's journal is the record, and the replay is not new reply.
     this.replaying = method === 'session/load'
     try {
-      await peer.call(
+      const result = await peer.call(
         method,
         {
           sessionId,
@@ -3575,6 +3889,7 @@ class AgySession implements BotSession {
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
+      this.captureModeSurface(result)
       return true
     } catch {
       return false
@@ -3645,6 +3960,20 @@ class AgySession implements BotSession {
   }
 
   send(text: string): void {
+    // A change to or from full access is a launch-flag change: the
+    // process is replaced between turns and the handshake reopens
+    // the stored session under the new flag.
+    if (this.permissionDirty && this.child && !this.turnActive) {
+      this.permissionDirty = false
+      const child = this.child
+      this.silenced.add(child)
+      this.child = null
+      this.peer?.close()
+      this.peer = null
+      this.readyPromise = null
+      this.readyChild = null
+      this.killTree(child)
+    }
     const child = this.ensure()
     if (!child) return
     this.turnActive = true
@@ -3955,13 +4284,27 @@ class AgySession implements BotSession {
     // Full mode already granted everything at launch; a request that
     // still arrives is answered allow at once (Orca's full-access
     // handler does the same). Questions above still prompt.
-    if (this.bot.permissionMode === 'full') {
+    if (this.resolvedMode() === 'full-access') {
       const pick = allowOnce ?? allowAlways
       return Promise.resolve(
         pick
           ? { outcome: { outcome: 'selected', optionId: pick.optionId } }
           : { outcome: { outcome: 'cancelled' } }
       )
+    }
+
+    // Accept-edits: file edits are approved without asking (the mode
+    // was also written to the session, so an agent honoring it never
+    // asks for them; this is the host-side half for one that asks
+    // anyway). Everything else follows the normal path below.
+    if (this.resolvedMode() === 'accept-edits' && vocab.ruleToolName === 'Edit') {
+      const pick = allowOnce ?? allowAlways
+      if (pick) {
+        this.autoAllowedTools.add(toolCallId)
+        return Promise.resolve({
+          outcome: { outcome: 'selected', optionId: pick.optionId }
+        })
+      }
     }
 
     // A stored always-allow rule answers before any prompt. The reply
@@ -4334,8 +4677,73 @@ export class SessionManager {
    */
   private pendingContinues = new Map<string, PendingContinue>()
   private continueTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * Each main conversation's current permission choice, and which of
+   * them the owner set explicitly in the composer. The bot record's
+   * choice is the starting permission for a conversation; the
+   * composer picker replaces it for that conversation (Orca's
+   * per-conversation stickiness: a settings change afterwards does
+   * not move a conversation whose mode was set in the composer, while
+   * a conversation without an override follows the record from its
+   * next turn). Held here, not in the record: the record is the
+   * bot's starting choice, the conversation's is live state.
+   */
+  private permissionChoices = new Map<string, PermissionChoice>()
+  private permissionOverrides = new Set<string>()
 
   constructor(private listener: Listener) {}
+
+  /** A main conversation's current permission choice. */
+  permissionChoiceFor(bot: BotDefinition): PermissionChoice {
+    return this.permissionChoices.get(bot.name) ?? bot.permissionMode
+  }
+
+  /**
+   * Set a conversation's permission choice from the composer picker:
+   * the conversation keeps this choice across later bot-settings
+   * changes (stickiness). The live session applies it from the next
+   * turn at the latest (see BotSession.applyPermissionChoice).
+   */
+  setPermissionChoice(bot: BotDefinition, choice: PermissionChoice): void {
+    this.permissionChoices.set(bot.name, choice)
+    this.permissionOverrides.add(bot.name)
+    this.sessions.get(bot.name)?.applyPermissionChoice?.(choice)
+  }
+
+  /**
+   * The composer returned this conversation to the bot record's
+   * choice: the override is dropped and the record's choice applies
+   * from the next turn.
+   */
+  clearPermissionChoice(bot: BotDefinition): void {
+    this.permissionChoices.delete(bot.name)
+    this.permissionOverrides.delete(bot.name)
+    this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+  }
+
+  /**
+   * The bot record's permission choice changed (the settings radio
+   * rows): conversations without a composer override follow the
+   * record; overridden conversations keep theirs.
+   */
+  noteBotPermissionChanged(bot: BotDefinition): void {
+    if (this.permissionOverrides.has(bot.name)) return
+    this.permissionChoices.set(bot.name, bot.permissionMode)
+    this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+  }
+
+  /**
+   * The host chat permission default changed: conversations whose
+   * choice resolves through it (a stored 'own', no composer
+   * override) re-apply their choice so the new resolution takes
+   * effect from the next turn.
+   */
+  refreshPermissionChoices(bots: BotDefinition[]): void {
+    for (const bot of bots) {
+      if (this.permissionOverrides.has(bot.name)) continue
+      this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+    }
+  }
 
   private stateFor(bot: BotDefinition): BotRunState {
     let state = this.runStates.get(bot.name)
@@ -4717,6 +5125,7 @@ export class SessionManager {
         }
       }
       session = this.createSession(bot, emit)
+      session.applyPermissionChoice?.(this.permissionChoiceFor(bot))
       this.sessions.set(bot.name, session)
     }
     return session
@@ -4824,6 +5233,10 @@ export class SessionManager {
       }
     }
     const session = this.createSession(bot, emit, scope)
+    // A scheduled run is a new conversation: it starts from the bot
+    // record's permission choice, never the main conversation's
+    // composer override.
+    session.applyPermissionChoice?.(bot.permissionMode)
     this.threadSessions.set(convKey, session)
     this.threadCancels.set(convKey, () => settle('cancelled'))
     this.journalAppend(

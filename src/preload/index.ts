@@ -9,6 +9,7 @@ import type {
 } from '../main/bot-memory'
 import type {
   AgentKind,
+  BotNotifications,
   BotSummary,
   CreateBotInput,
   PermissionMode,
@@ -18,6 +19,7 @@ import type {
   WorkerDefinitionInput,
   WorkerPlacement
 } from '../main/bots'
+import type { PermissionChoice } from '../main/permission-modes'
 import type { FailureInfo, FailureKind } from '../main/failures'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
@@ -36,7 +38,13 @@ import type {
   QuestionPrompt,
   SessionEvent
 } from '../main/sessions'
-import type { DispatchStatus, DispatchSummary } from '../main/workers'
+import type {
+  DispatchStatus,
+  DispatchSummary,
+  WorkerApprovalPrompt,
+  WorkerPrompt,
+  WorkerQuestionPrompt
+} from '../main/workers'
 
 export type {
   AccountIdentity,
@@ -47,6 +55,7 @@ export type {
   BotMemoryFactView,
   BotMemoryHistoryView,
   BotMemoryLine,
+  BotNotifications,
   BotSummary,
   CreateAccountInput,
   CreateBotInput,
@@ -58,6 +67,7 @@ export type {
   LoginEvent,
   LoginStatus,
   LoginTarget,
+  PermissionChoice,
   PermissionMode,
   PermissionRule,
   ProjectKind,
@@ -71,9 +81,12 @@ export type {
   ScheduleSummary,
   ScheduleTrigger,
   SessionEvent,
+  WorkerApprovalPrompt,
   WorkerDefinition,
   WorkerDefinitionInput,
-  WorkerPlacement
+  WorkerPlacement,
+  WorkerPrompt,
+  WorkerQuestionPrompt
 }
 
 export interface BotMemorySurface {
@@ -101,6 +114,19 @@ export interface LoginEventPayload {
   event: LoginEvent
 }
 
+export interface WorkerPromptPayload {
+  prompt: WorkerPrompt
+}
+
+export interface WorkerPromptResolvedPayload {
+  botName: string
+  requestId: string
+}
+
+export interface FocusBotPayload {
+  botName: string
+}
+
 export interface MantaApi {
   version: string
   listBots: () => Promise<BotSummary[]>
@@ -109,6 +135,15 @@ export interface MantaApi {
   renameBot: (botName: string, newName: string) => Promise<BotSummary>
   setBotModel: (botName: string, model: string | null) => Promise<BotSummary>
   setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
+  setBotPermissionMode: (botName: string, choice: PermissionChoice) => Promise<BotSummary>
+  setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<void>
+  clearSessionPermissionMode: (botName: string) => Promise<void>
+  getChatPermission: () => Promise<PermissionChoice>
+  setChatPermission: (choice: PermissionChoice) => Promise<void>
+  setBotNotifications: (
+    botName: string,
+    patch: Partial<BotNotifications>
+  ) => Promise<BotSummary>
   kickoffBot: (botName: string) => Promise<void>
   getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
@@ -159,6 +194,18 @@ export interface MantaApi {
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
+  listWorkerPrompts: (botName: string) => Promise<WorkerPrompt[]>
+  respondWorkerApproval: (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ) => Promise<void>
+  respondWorkerQuestion: (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ) => Promise<void>
+  dismissWorkerQuestion: (botName: string, requestId: string) => Promise<void>
   listSchedules: (botName: string) => Promise<ScheduleSummary[]>
   setSchedules: (botName: string, schedules: ScheduleInput[]) => Promise<ScheduleSummary[]>
   listScheduleRuns: (botName: string) => Promise<ScheduleRunRecord[]>
@@ -170,6 +217,11 @@ export interface MantaApi {
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
   onWorkerEvent: (callback: (payload: WorkerEventPayload) => void) => () => void
+  onWorkerPrompt: (callback: (payload: WorkerPromptPayload) => void) => () => void
+  onWorkerPromptResolved: (
+    callback: (payload: WorkerPromptResolvedPayload) => void
+  ) => () => void
+  onFocusBot: (callback: (payload: FocusBotPayload) => void) => () => void
 }
 
 const api: MantaApi = {
@@ -184,6 +236,18 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:setModel', botName, model) as Promise<BotSummary>,
   setBotPaused: (botName, paused) =>
     ipcRenderer.invoke('bots:setPaused', botName, paused) as Promise<BotSummary>,
+  setBotPermissionMode: (botName, choice) =>
+    ipcRenderer.invoke('bots:setPermissionMode', botName, choice) as Promise<BotSummary>,
+  setSessionPermissionMode: (botName, choice) =>
+    ipcRenderer.invoke('session:setPermissionMode', botName, choice) as Promise<void>,
+  clearSessionPermissionMode: (botName) =>
+    ipcRenderer.invoke('session:clearPermissionMode', botName) as Promise<void>,
+  getChatPermission: () =>
+    ipcRenderer.invoke('app:getChatPermission') as Promise<PermissionChoice>,
+  setChatPermission: (choice) =>
+    ipcRenderer.invoke('app:setChatPermission', choice) as Promise<void>,
+  setBotNotifications: (botName, patch) =>
+    ipcRenderer.invoke('bots:setNotifications', botName, patch) as Promise<BotSummary>,
   kickoffBot: (botName) => ipcRenderer.invoke('bots:kickoff', botName) as Promise<void>,
   getHistory: (botName) =>
     ipcRenderer.invoke('bots:history', botName) as Promise<JournalMessage[]>,
@@ -251,6 +315,24 @@ const api: MantaApi = {
     ipcRenderer.invoke('workers:list', botName) as Promise<DispatchSummary[]>,
   discardDispatch: (botName, dispatchId) =>
     ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
+  listWorkerPrompts: (botName) =>
+    ipcRenderer.invoke('workers:pendingPrompts', botName) as Promise<WorkerPrompt[]>,
+  respondWorkerApproval: (botName, requestId, decision) =>
+    ipcRenderer.invoke(
+      'workers:respondApproval',
+      botName,
+      requestId,
+      decision
+    ) as Promise<void>,
+  respondWorkerQuestion: (botName, requestId, answers) =>
+    ipcRenderer.invoke(
+      'workers:respondQuestion',
+      botName,
+      requestId,
+      answers
+    ) as Promise<void>,
+  dismissWorkerQuestion: (botName, requestId) =>
+    ipcRenderer.invoke('workers:dismissQuestion', botName, requestId) as Promise<void>,
   listSchedules: (botName) =>
     ipcRenderer.invoke('schedules:list', botName) as Promise<ScheduleSummary[]>,
   setSchedules: (botName, schedules) =>
@@ -292,6 +374,26 @@ const api: MantaApi = {
       callback(payload)
     ipcRenderer.on('login:event', handler)
     return () => ipcRenderer.removeListener('login:event', handler)
+  },
+  onWorkerPrompt: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: WorkerPromptPayload): void =>
+      callback(payload)
+    ipcRenderer.on('worker:prompt', handler)
+    return () => ipcRenderer.removeListener('worker:prompt', handler)
+  },
+  onWorkerPromptResolved: (callback) => {
+    const handler = (
+      _event: IpcRendererEvent,
+      payload: WorkerPromptResolvedPayload
+    ): void => callback(payload)
+    ipcRenderer.on('worker:promptResolved', handler)
+    return () => ipcRenderer.removeListener('worker:promptResolved', handler)
+  },
+  onFocusBot: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: FocusBotPayload): void =>
+      callback(payload)
+    ipcRenderer.on('app:focusBot', handler)
+    return () => ipcRenderer.removeListener('app:focusBot', handler)
   }
 }
 

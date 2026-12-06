@@ -27,7 +27,44 @@ import {
 import type { AccountIdentity, LoginStatus } from './auth'
 
 export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
-export type PermissionMode = 'ask' | 'full'
+
+/**
+ * The permission model lives in permission-modes.ts (Orca's four
+ * modes plus the 'own' choice); it is re-exported here because bot
+ * and worker records are where the rest of the app has always read
+ * the types from.
+ */
+import type { PermissionChoice, PermissionMode } from './permission-modes'
+export type { PermissionChoice, PermissionMode }
+import {
+  isPermissionChoice,
+  migrateLegacyPermissionMode
+} from './permission-modes'
+
+/**
+ * Per-bot desktop-notification opt-ins, Orca's BotNotifications
+ * (shared/bots/bot-record-schemas.ts): which news about this bot may
+ * raise a native notification. Quiet by default (the docs sweep's
+ * S6): every toggle starts OFF and the owner enables the ones they
+ * want per bot; the dock badge is the always-on quiet signal. A
+ * toggle off silences that news entirely — no banner, no badge
+ * contribution beyond the standing attention state, no sound.
+ */
+export interface BotNotifications {
+  /** The bot — or one of its workers — needs the owner's approval or answer. */
+  needsPermission: boolean
+  /** A thread, automation run or worker task finished. */
+  taskComplete: boolean
+  /** An automation run, worker task or turn could not finish. */
+  couldNotFinish: boolean
+}
+
+/** Every notification toggle off: the quiet default a new bot starts with. */
+export const DEFAULT_BOT_NOTIFICATIONS: BotNotifications = {
+  needsPermission: false,
+  taskComplete: false,
+  couldNotFinish: false
+}
 
 /**
  * What a registered project folder is, detected at registration and
@@ -70,9 +107,11 @@ export interface WorkerDefinition {
   /** The model id the worker runs on, or null for the agent's default. */
   model: string | null
   /**
-   * The worker's own permission mode. Workers run unattended in v1 —
-   * there is no interactive approval channel — so `ask` means each
-   * provider's unattended-ask behavior (see workers.ts).
+   * The worker's own permission mode (a concrete mode; a worker has
+   * no conversation to inherit from, so 'own' is not offered here).
+   * Ask-mode workers route their approval and question requests to
+   * the owner through the owning bot (see workers.ts); `auto` uses
+   * the provider's own approval reviewer.
    */
   permissionMode: PermissionMode
   placement: WorkerPlacement
@@ -95,7 +134,20 @@ export interface BotDefinition {
    */
   folder: string
   agent: AgentKind
-  permissionMode: PermissionMode
+  /**
+   * The bot's permission choice: the starting permission for its new
+   * conversations (Orca's bot permission setting). 'own' means "same
+   * as chats" — the conversation inherits the host's chat permission
+   * default (settings.ts). A conversation keeps its own mode once
+   * the composer picker sets one (per-conversation stickiness, held
+   * by SessionManager, not in this record).
+   */
+  permissionMode: PermissionChoice
+  /**
+   * Which of this bot's news may raise a desktop notification
+   * (opt-in per bot; all off unless the owner enables them).
+   */
+  notifications: BotNotifications
   /** Name of the account (under this bot's provider) the bot may use. */
   account: string
   /**
@@ -131,7 +183,7 @@ export interface BotDefinition {
 export interface CreateBotInput {
   name: string
   agent: AgentKind
-  permissionMode: PermissionMode
+  permissionMode: PermissionChoice
   /**
    * Existing account name to use, or a new name to create on the spot.
    * Omit it for the creation flow's "new login" choice: the app then
@@ -425,9 +477,14 @@ function readBotFolder(folder: string): BotDefinition | null {
     ) {
       return null
     }
-    if (parsed.permissionMode !== 'ask' && parsed.permissionMode !== 'full') {
-      parsed.permissionMode = 'ask'
+    // The permission choice: a current choice stands; a two-mode-era
+    // value migrates ('full' → 'full-access'); anything unusable
+    // reads as 'own' — Orca's bot default, "same as chats" — rather
+    // than inventing a grant the record never named.
+    if (!isPermissionChoice(parsed.permissionMode)) {
+      parsed.permissionMode = migrateLegacyPermissionMode(parsed.permissionMode) ?? 'own'
     }
+    parsed.notifications = normalizeNotifications(parsed.notifications)
     if (!Array.isArray(parsed.projects)) parsed.projects = []
     if (!Array.isArray(parsed.workers)) parsed.workers = []
     if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
@@ -575,7 +632,8 @@ export function createBot(input: CreateBotInput): BotDefinition {
     name: input.name,
     folder,
     agent: input.agent,
-    permissionMode: input.permissionMode,
+    permissionMode: isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
+    notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     account: accountName,
     model: null,
     paused: false,
@@ -653,6 +711,20 @@ function isRecordValue(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Notification toggles read back field by field: a toggle is on only
+ * when the record says `true` — a bot written before the field
+ * existed, or a hand-edited record, keeps the quiet default (off).
+ */
+function normalizeNotifications(raw: unknown): BotNotifications {
+  if (!isRecordValue(raw)) return { ...DEFAULT_BOT_NOTIFICATIONS }
+  return {
+    needsPermission: raw['needsPermission'] === true,
+    taskComplete: raw['taskComplete'] === true,
+    couldNotFinish: raw['couldNotFinish'] === true
+  }
+}
+
+/**
  * Project entries read back with their display fields filled in: a
  * missing name becomes the folder's base name, a missing kind reads as
  * a plain folder (registration always writes a detected kind, and
@@ -703,7 +775,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
       agent,
       account: typeof account === 'string' && account ? account : bot.account,
       model: typeof model === 'string' && model ? model : null,
-      permissionMode: entry['permissionMode'] === 'full' ? 'full' : 'ask',
+      permissionMode: migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
       placement:
         placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
           ? placement
@@ -831,7 +903,7 @@ export function updateBotWorkers(
       agent: entry.agent,
       account: entry.account,
       model: validateModelId(entry.model),
-      permissionMode: entry.permissionMode === 'full' ? 'full' : 'ask',
+      permissionMode: migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
       placement:
         entry.placement === 'current' ||
         entry.placement === 'new-child' ||
@@ -864,6 +936,55 @@ export function updateBotPaused(name: string, paused: boolean): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
   bot.paused = paused === true
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Set the bot's permission choice (the starting permission for new
+ * conversations). Like pausing, this never touches a live session:
+ * an open conversation keeps the mode it is running under, and the
+ * new choice applies from its next turn at the earliest — the
+ * SessionManager decides how a conversation follows the record (a
+ * conversation whose mode the owner set in the composer keeps that
+ * mode; see SessionManager.setPermissionChoice).
+ */
+export function updateBotPermissionMode(
+  name: string,
+  choice: PermissionChoice
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.permissionMode = isPermissionChoice(choice) ? choice : 'own'
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Set the bot's desktop-notification opt-ins (any subset; the rest
+ * keep their stored values). Takes effect on the next news event —
+ * the notification service reads the record fresh each time.
+ */
+export function updateBotNotifications(
+  name: string,
+  patch: Partial<BotNotifications>
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.notifications = {
+    needsPermission:
+      patch.needsPermission === undefined
+        ? bot.notifications.needsPermission
+        : patch.needsPermission === true,
+    taskComplete:
+      patch.taskComplete === undefined
+        ? bot.notifications.taskComplete
+        : patch.taskComplete === true,
+    couldNotFinish:
+      patch.couldNotFinish === undefined
+        ? bot.notifications.couldNotFinish
+        : patch.couldNotFinish === true
+  }
   writeBot(bot)
   return bot
 }

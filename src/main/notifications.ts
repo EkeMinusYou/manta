@@ -1,0 +1,146 @@
+import type { BotDefinition, BotNotifications } from './bots'
+
+/**
+ * Desktop notifications, ported from Orca's bot notification model
+ * (shared/bot-notifications.ts, main/bots/bot-item-question-notice.ts,
+ * main/bots/bot-owner-notice-copy.ts, main/dock/unread-badge.ts; MIT).
+ *
+ * The model is quiet by default (the docs sweep's S6): the dock
+ * badge below is the always-on signal, and a native notification is
+ * raised only for news the bot's owner opted into per bot (the
+ * record's notification toggles — every one starts off). This module
+ * is the electron-free core: the decision (which news, whether the
+ * bot's toggles allow it, what the notice says) and the attention
+ * state behind the badge. index.ts wires it to Electron's
+ * Notification and app.dock.
+ */
+
+/** News about a bot, in Orca's agent-session-attention shapes. */
+export type BotNews =
+  /** The bot — or one of its workers — is blocked on the owner (an approval or a question). */
+  | { kind: 'blocked' }
+  /**
+   * A turn, thread, automation run or worker task completed.
+   * `quiet` marks a completion with nothing to show (a main-chat
+   * turn that produced no text and no tool calls): quiet completions
+   * are not news and never notify.
+   */
+  | { kind: 'completed'; quiet: boolean }
+  /** A turn, run or task could not finish. */
+  | { kind: 'failed' }
+
+/** Which per-bot toggle governs a piece of news (Orca's mapping). */
+export function notificationToggleForNews(news: BotNews): keyof BotNotifications {
+  switch (news.kind) {
+    case 'blocked':
+      return 'needsPermission'
+    case 'completed':
+      return 'taskComplete'
+    case 'failed':
+      return 'couldNotFinish'
+  }
+}
+
+/**
+ * Whether this news may raise a notification for this bot: the bot
+ * exists, is not paused (a paused bot's news waits silently — Orca's
+ * gate), the news is not a quiet completion, and the owner opted
+ * into its toggle for this bot.
+ */
+export function shouldNotifyBot(bot: BotDefinition | null, news: BotNews): boolean {
+  if (!bot || bot.paused) return false
+  if (news.kind === 'completed' && news.quiet) return false
+  return bot.notifications[notificationToggleForNews(news)] === true
+}
+
+/** The notice text for a piece of news (Orca's owner-notice copy, Manta's wording). */
+export function noticeCopy(bot: BotDefinition, news: BotNews): { title: string; body: string } {
+  switch (news.kind) {
+    case 'blocked':
+      return { title: bot.name, body: '承認または回答が必要です' }
+    case 'completed':
+      return { title: bot.name, body: 'タスクが完了しました' }
+    case 'failed':
+      return { title: bot.name, body: '完了できませんでした' }
+  }
+}
+
+export interface NotificationPorts {
+  /** Show (or replace) the native notification under `key` for a bot. */
+  show: (key: string, notice: { botName: string; title: string; body: string }) => void
+  /** Set the dock badge to a count of bots needing the owner (0 clears it). */
+  setBadge: (count: number) => void
+  /** Read a bot's current record (null when it no longer exists). */
+  botByName: (name: string) => BotDefinition | null
+}
+
+/**
+ * The attention state behind the dock badge, plus the notification
+ * decisions. A bot needs the owner while it has an open prompt
+ * (approval or question, its own or a worker's) or an unseen
+ * failure; the failure half clears when the owner next sends the bot
+ * a message (they have taken the conversation over). The badge
+ * counts bots, not prompts — Orca's unread-badge shape.
+ */
+export class BotNotificationService {
+  /** botName → number of open prompts (bot sessions + worker prompts). */
+  private openPrompts = new Map<string, number>()
+  /** Bots with a failure the owner has not yet superseded with a message. */
+  private unseenFailures = new Set<string>()
+  private badgeCount = -1
+
+  constructor(private ports: NotificationPorts) {}
+
+  /** A prompt opened for a bot: badge it, and notify when opted in. */
+  promptOpened(botName: string): void {
+    this.openPrompts.set(botName, (this.openPrompts.get(botName) ?? 0) + 1)
+    this.syncBadge()
+    this.notify(botName, { kind: 'blocked' })
+  }
+
+  /** A prompt closed for a bot (answered, dismissed, or its run ended). */
+  promptClosed(botName: string): void {
+    const count = (this.openPrompts.get(botName) ?? 0) - 1
+    if (count <= 0) this.openPrompts.delete(botName)
+    else this.openPrompts.set(botName, count)
+    this.syncBadge()
+  }
+
+  /**
+   * A unit of work settled for a bot: a main-chat turn, a scheduled
+   * run, or a worker task. A failure joins the badge until the
+   * owner's next message; a completion is notification-only news.
+   */
+  workSettled(botName: string, news: Extract<BotNews, { kind: 'completed' | 'failed' }>): void {
+    if (news.kind === 'failed') {
+      this.unseenFailures.add(botName)
+      this.syncBadge()
+    }
+    this.notify(botName, news)
+  }
+
+  /** The owner sent the bot a message: its unseen failure is superseded. */
+  ownerMessaged(botName: string): void {
+    if (this.unseenFailures.delete(botName)) this.syncBadge()
+  }
+
+  /** Bots currently needing the owner (the badge count). */
+  attentionCount(): number {
+    const names = new Set<string>([...this.openPrompts.keys(), ...this.unseenFailures])
+    return names.size
+  }
+
+  private notify(botName: string, news: BotNews): void {
+    const bot = this.ports.botByName(botName)
+    if (!shouldNotifyBot(bot, news)) return
+    const copy = noticeCopy(bot!, news)
+    this.ports.show(`${botName}:${news.kind}`, { botName, title: copy.title, body: copy.body })
+  }
+
+  private syncBadge(): void {
+    const count = this.attentionCount()
+    if (count === this.badgeCount) return
+    this.badgeCount = count
+    this.ports.setBadge(count)
+  }
+}

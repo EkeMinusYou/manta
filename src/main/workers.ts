@@ -37,6 +37,38 @@ import {
   isAgyFailureNotice,
   type FailureInfo
 } from './failures'
+import {
+  addPermissionRules,
+  findMatchingRule,
+  loadPermissionRules,
+  ruleLabel,
+  ruleSubject,
+  type PermissionRule
+} from './permissions'
+import {
+  acpToolDetail,
+  acpToolSummary,
+  acpToolVocabulary,
+  approvalDetail,
+  approvalSummary,
+  buildAcpFormContent,
+  capToolDetail,
+  claudeDenyMessage,
+  codexDecisionReply,
+  codexMcpApprovalReply,
+  codexMcpToolApprovalOffered,
+  isCodexMcpToolApproval,
+  parseAcpFormFields,
+  parseAcpOptions,
+  parseQuestions,
+  QUESTION_DISMISSED_MESSAGE,
+  sessionScopedUpdates,
+  suggestedRules,
+  type ApprovalDecision,
+  type QuestionAnswers,
+  type QuestionPrompt
+} from './sessions'
+import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
 
 /**
@@ -93,13 +125,23 @@ function journalWorkerLine(botName: string, entry: JournalMessage): void {
  * pieces that are genuinely common: the ACP peer, the failure
  * classifiers, the transcript validation, and the account environment.
  *
- * Workers run unattended: there is no interactive approval channel.
- * A worker definition's `ask` mode therefore means each provider's
- * unattended-ask behavior — Claude's SDK default mode without a
- * prompt tool (tools that resolve to "ask" are auto-denied), Codex's
- * app-server `workspace-write` sandbox with escalations declined, and
- * for agy an ACP request_permission answered `cancelled`. `full` is
- * each provider's full bypass.
+ * Workers run unattended, but they are not unanswerable: an
+ * ask-mode worker's approval and question requests are routed to
+ * the owner through the owning bot (the manager's prompt channel
+ * below) — they surface in the bot's needs-you and, when the bot's
+ * notification toggles allow, as a desktop notification, and the
+ * worker WAITS for the answer instead of being silently denied.
+ * The wait is bounded by the run itself: the run's 30-minute
+ * timeout, an interrupt, or the run's end settles every pending
+ * prompt as dismissed (denied / unanswered). A stored always-allow
+ * rule of the owning bot answers before any prompt, exactly as in
+ * the bot's own sessions. `auto` is the boundary Orca draws: the
+ * provider's own approval reviewer decides (Claude's SDK 'auto'
+ * mode, Codex's auto_review reviewer, agy's native auto mode) —
+ * with one exception, Codex: a request that still reaches the
+ * client under auto_review is an auto-review DENIAL, and Orca lets
+ * the owner approve it for exactly one retry, so those park like
+ * ask-mode requests. `full-access` is each provider's full bypass.
  */
 
 export type DispatchStatus = 'running' | 'done' | 'failed'
@@ -233,6 +275,20 @@ export interface WorkerHooks {
     worker: WorkerInstance,
     task: DispatchSummary
   ) => void
+  /**
+   * A task settled, any origin (the host's notification service
+   * hears every worker outcome; the bot wake above stays
+   * bot-origin only).
+   */
+  onTaskSettled?: (
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    task: DispatchSummary
+  ) => void
+  /** A worker's approval or question request parked with the owner. */
+  onPrompt?: (prompt: WorkerPrompt) => void
+  /** A parked worker prompt was answered, dismissed, or settled by its run's end. */
+  onPromptResolved?: (botName: string, requestId: string) => void
 }
 
 /** Results up to this length live inline in the record and the journal. */
@@ -570,6 +626,53 @@ export class RunControl {
   }
 }
 
+/**
+ * A worker's approval request, routed to the owner through the
+ * owning bot (batch E item 3). Mirrors the bot sessions' approval
+ * shape; the UI shows it in the bot's chat as a worker card.
+ */
+export interface WorkerApprovalPrompt {
+  kind: 'approval'
+  requestId: string
+  botName: string
+  taskId: string
+  workerId: string
+  workerName: string
+  toolName: string
+  summary: string
+  detail: string
+  /** Present when an allow-always answer can store a bot rule. */
+  alwaysAllowLabel?: string
+}
+
+/** A worker's question, routed to the owner the same way. */
+export interface WorkerQuestionPrompt {
+  kind: 'question'
+  requestId: string
+  botName: string
+  taskId: string
+  workerId: string
+  workerName: string
+  questions: QuestionPrompt[]
+}
+
+export type WorkerPrompt = WorkerApprovalPrompt | WorkerQuestionPrompt
+
+/**
+ * The channel a runner parks its approval and question requests on.
+ * The promises resolve only when the owner answers (or the run
+ * ends: approval settles 'dismissed', question settles null).
+ */
+export interface WorkerPromptChannel {
+  approval: (request: {
+    toolName: string
+    summary: string
+    detail: string
+    alwaysAllowLabel?: string
+  }) => Promise<ApprovalDecision | 'dismissed'>
+  question: (questions: QuestionPrompt[]) => Promise<QuestionAnswers | null>
+}
+
 interface RunOptions {
   agent: AgentKind
   account: string
@@ -577,6 +680,14 @@ interface RunOptions {
   permissionMode: PermissionMode
   cwd: string
   task: string
+  /** The owning bot (its folder carries the stored rules and name). */
+  botName: string
+  /** The dispatch record this run serves (prompt routing identity). */
+  taskId: string
+  workerId: string
+  workerName: string
+  /** Where approval and question requests park (the owner's channel). */
+  prompts: WorkerPromptChannel
   /** The provider session to resume, when a previous task opened one. */
   resumeSessionId?: string
   /** Reports the provider session handle this run opened or resumed. */
@@ -634,9 +745,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * The run's own child stays visible to the manager through
  * spawnClaudeCodeProcess: Manta spawns it detached, as the hand-rolled
  * runner did, so the manager's timeout and dispose paths keep killing
- * the whole process tree via onChild. No canUseTool is passed: a
- * worker in ask mode gets the same auto-deny for ask-tools the
- * print-mode runner produced without a permission prompt tool.
+ * the whole process tree via onChild. In ask and accept-edits
+ * modes a canUseTool IS passed: it is the prompt channel — a stored
+ * always-allow rule of the owning bot answers first, then the
+ * request parks with the owner (opts.prompts) and the worker waits
+ * for the answer. In auto mode no canUseTool is passed at all: the
+ * SDK's own 'auto' permission mode (the CLI's reviewer) decides,
+ * and its denials are final for the run.
  *
  * Persistence: the session id the CLI names is captured from its
  * messages; a follow-up task passes it back as the SDK's `resume`,
@@ -644,6 +759,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * perform (a stored id whose transcript is gone would fail the turn,
  * so the run starts fresh instead).
  */
+/**
+ * The ask/accept-edits worker's permission tool: the Claude bot
+ * session's canUseTool flow (ClaudeSession) in worker form — the
+ * stored always-allow rules of the owning bot first, then the
+ * request parks on the prompt channel until the owner answers.
+ * AskUserQuestion rides the question channel; an unanswered
+ * question denies with the same guidance text the bot sessions use.
+ */
+function makeWorkerCanUseTool(opts: RunOptions): ClaudeCanUseTool {
+  return async (toolName, input, options) => {
+    if (toolName === 'AskUserQuestion') {
+      const questions = parseQuestions(input)
+      if (questions.length > 0) {
+        const answers = await opts.prompts.question(questions)
+        if (answers === null) {
+          return { behavior: 'deny', message: QUESTION_DISMISSED_MESSAGE }
+        }
+        return {
+          behavior: 'allow',
+          updatedInput: { ...input, answers },
+          toolUseID: options.toolUseID
+        }
+      }
+    }
+    const matched = findMatchingRule(loadPermissionRules(opts.botName), toolName, input)
+    if (matched) {
+      return { behavior: 'allow', updatedInput: input, toolUseID: options.toolUseID }
+    }
+    let persistRules: PermissionRule[] | undefined
+    let updatedPermissions: ReturnType<typeof sessionScopedUpdates> | undefined
+    if (options.suppressAlwaysAllowRule !== true) {
+      const rules = suggestedRules(options.suggestions)
+      if (rules.length > 0) {
+        persistRules = rules
+        updatedPermissions = sessionScopedUpdates(options.suggestions)
+      }
+    }
+    const decision = await opts.prompts.approval({
+      toolName,
+      summary: approvalSummary(toolName, input, options.description),
+      detail: approvalDetail(input),
+      ...(persistRules
+        ? { alwaysAllowLabel: persistRules.map((rule) => ruleLabel(rule)).join(' / ') }
+        : {})
+    })
+    if (decision === 'deny' || decision === 'dismissed') {
+      return { behavior: 'deny', message: claudeDenyMessage(toolName) }
+    }
+    if (decision === 'allow_always' && persistRules) {
+      addPermissionRules(opts.botName, persistRules)
+    }
+    return {
+      behavior: 'allow',
+      updatedInput: input,
+      ...(decision === 'allow_always' && updatedPermissions
+        ? { updatedPermissions }
+        : {}),
+      toolUseID: options.toolUseID
+    }
+  }
+}
+
 async function runClaudeOnce(opts: RunOptions): Promise<string> {
   const binary = resolveAgentBinary('claude-code')
   if (!binary) {
@@ -683,9 +860,16 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
         pathToClaudeCodeExecutable: binary,
         ...(opts.model ? { model: opts.model } : {}),
         ...(resume ? { resume } : {}),
-        ...(opts.permissionMode === 'full'
+        ...(opts.permissionMode === 'full-access'
           ? { extraArgs: { 'dangerously-skip-permissions': null } }
-          : { permissionMode: 'default' as const }),
+          : opts.permissionMode === 'accept-edits'
+            ? { permissionMode: 'acceptEdits' as const }
+            : opts.permissionMode === 'auto'
+              ? { permissionMode: 'auto' as const }
+              : { permissionMode: 'default' as const }),
+        ...((opts.permissionMode === 'ask' || opts.permissionMode === 'accept-edits'
+          ? { canUseTool: makeWorkerCanUseTool(opts) }
+          : {}) as Record<string, unknown>),
         spawnClaudeCodeProcess: (spawnOptions) => {
           const child = spawn(spawnOptions.command, [...spawnOptions.args], {
             cwd: spawnOptions.cwd,
@@ -811,14 +995,116 @@ function emptyUserInputReply(params: Record<string, unknown>): Record<string, un
 
 /** The worker thread policy, in the bot sessions' shapes (codexThreadPolicy). */
 function codexWorkerThreadPolicy(permissionMode: PermissionMode): Record<string, unknown> {
-  if (permissionMode === 'full') {
+  if (permissionMode === 'full-access') {
     return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+  }
+  if (permissionMode === 'auto') {
+    return {
+      approvalPolicy: 'on-request',
+      sandbox: 'workspace-write',
+      approvalsReviewer: 'auto_review'
+    }
   }
   return {
     approvalPolicy: 'on-request',
     sandbox: 'workspace-write',
     approvalsReviewer: 'user'
   }
+}
+
+/**
+ * A codex worker's approval request, answered the bot session's way
+ * (CodexSession.promptApproval): a stored always-allow rule of the
+ * owning bot first, then the request parks with the owner. Under
+ * auto the app-server's own reviewer has already said no — a
+ * request that still arrives is that denial — and the owner's
+ * approval is the one retry Orca allows (no stored rule short-
+ * circuits it, and an allow stores no rule).
+ */
+async function codexWorkerApproval(
+  opts: RunOptions,
+  args: {
+    toolName: string
+    summary: string
+    detail: string
+    input: Record<string, unknown>
+    persistRules?: PermissionRule[]
+  }
+): Promise<ApprovalDecision | 'dismissed'> {
+  if (opts.permissionMode !== 'auto') {
+    const matched = findMatchingRule(
+      loadPermissionRules(opts.botName),
+      args.toolName,
+      args.input
+    )
+    if (matched) return 'allow'
+  }
+  const decision = await opts.prompts.approval({
+    toolName: args.toolName,
+    summary: args.summary,
+    detail: args.detail,
+    ...(args.persistRules && opts.permissionMode !== 'auto'
+      ? {
+          alwaysAllowLabel: args.persistRules
+            .map((rule) => ruleLabel(rule))
+            .join(' / ')
+        }
+      : {})
+  })
+  if (decision === 'allow_always' && args.persistRules && opts.permissionMode !== 'auto') {
+    addPermissionRules(opts.botName, args.persistRules)
+  }
+  return decision
+}
+
+/** Parse a codex requestUserInput's questions into the panel's shape. */
+function codexWorkerQuestions(params: Record<string, unknown>): {
+  prompts: QuestionPrompt[]
+  idsByText: Map<string, string>
+} {
+  const prompts: QuestionPrompt[] = []
+  const idsByText = new Map<string, string>()
+  const list = params['questions']
+  if (!Array.isArray(list)) return { prompts, idsByText }
+  for (const entry of list) {
+    if (!isRecord(entry)) continue
+    const id = typeof entry['id'] === 'string' && entry['id'] ? entry['id'] : null
+    const text =
+      typeof entry['question'] === 'string' && entry['question']
+        ? entry['question']
+        : typeof entry['header'] === 'string' && entry['header']
+          ? entry['header']
+          : null
+    if (!id || !text || idsByText.has(text)) continue
+    const options: { label: string; description?: string }[] = []
+    const rawOptions = entry['options']
+    if (Array.isArray(rawOptions)) {
+      for (const option of rawOptions) {
+        if (!isRecord(option) || typeof option['label'] !== 'string' || !option['label']) {
+          continue
+        }
+        options.push({
+          label: option['label'],
+          ...(typeof option['description'] === 'string'
+            ? { description: option['description'] }
+            : {})
+        })
+      }
+    }
+    idsByText.set(text, id)
+    prompts.push({
+      question: text,
+      ...(typeof entry['header'] === 'string' &&
+      entry['header'] &&
+      entry['header'] !== text
+        ? { header: entry['header'] }
+        : {}),
+      // Codex takes one answer string per question.
+      multiSelect: false,
+      options
+    })
+  }
+  return { prompts, idsByText }
 }
 
 async function runCodexOnce(opts: RunOptions): Promise<string> {
@@ -883,19 +1169,139 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       const p = isRecord(params) ? params : {}
       switch (method) {
         case 'item/commandExecution/requestApproval':
-        case 'item/fileChange/requestApproval':
-          // Unattended: an escalation beyond the sandbox is declined,
-          // the exec transport's sandbox behaviour in app-server form.
-          return { decision: 'decline' }
-        case 'item/tool/requestUserInput':
-          return emptyUserInputReply(p)
-        case 'mcpServer/elicitation/request':
-          // Mirrors Codex's own TUI cancel reply (the sessions' shape).
-          return {
-            action: 'cancel',
-            content: null,
-            _meta: { codex_approval_cancellation_reason: 'user' }
+        case 'item/fileChange/requestApproval': {
+          // An escalation beyond the sandbox asks: the request parks
+          // with the owner (the bot session's shapes — an unmodelable
+          // request is rejected, never answered blindly).
+          const isCommand = method === 'item/commandExecution/requestApproval'
+          const command = typeof p['command'] === 'string' ? p['command'] : ''
+          const paths: string[] = []
+          const grants = isRecord(p['fileChanges']) ? p['fileChanges'] : null
+          if (grants) {
+            for (const key of Object.keys(grants)) {
+              if (key) paths.push(key)
+            }
           }
+          if ((isCommand && !command) || (!isCommand && paths.length === 0)) {
+            throw new AcpRpcError(
+              -32001,
+              `Manta cannot model this approval request (${method}).`
+            )
+          }
+          const offered = isRecord(p['availableDecisions'])
+            ? Object.keys(p['availableDecisions']).filter((key) => key !== '$schema')
+            : ['accept', 'acceptForSession', 'decline', 'cancel']
+          const reply = codexDecisionReply(offered)
+          const toolName = isCommand ? 'Bash' : 'Edit'
+          const input = isCommand ? { command } : { file_path: paths[0] }
+          const decision = await codexWorkerApproval(opts, {
+            toolName,
+            summary: approvalSummary(
+              toolName,
+              input,
+              typeof p['reason'] === 'string' ? p['reason'] : undefined
+            ),
+            detail: approvalDetail(isCommand ? { command } : { paths }),
+            input,
+            ...(opts.permissionMode !== 'auto'
+              ? {
+                  persistRules: [
+                    isCommand
+                      ? { toolName: 'Bash', ruleContent: command }
+                      : { toolName: 'Edit', ruleContent: paths[0]! }
+                  ] as PermissionRule[]
+                }
+              : {})
+          })
+          return reply(decision)
+        }
+        case 'item/tool/requestUserInput': {
+          const { prompts, idsByText } = codexWorkerQuestions(p)
+          if (prompts.length === 0) return emptyUserInputReply(p)
+          const answers = await opts.prompts.question(prompts)
+          if (answers === null) return emptyUserInputReply(p)
+          const wire: Record<string, { answers: string[] }> = {}
+          for (const prompt of prompts) {
+            const id = idsByText.get(prompt.question)
+            if (!id) continue
+            const value = answers[prompt.question]
+            const chosen =
+              typeof value === 'string' ? [value] : Array.isArray(value) ? value : []
+            wire[id] = { answers: [...chosen] }
+          }
+          return { answers: wire }
+        }
+        case 'item/permissions/requestApproval':
+          // In-sandbox network/filesystem grants are the thread
+          // policy's own allowance (the bot session's shape).
+          return { permissions: {}, scope: 'turn', strictAutoReview: true }
+        case 'mcpServer/elicitation/request': {
+          // MCP tool-call approvals and form elicitations park with
+          // the owner (the bot session's handleElicitation shapes);
+          // anything else is declined, per Orca's disposition.
+          if (isCodexMcpToolApproval(p)) {
+            const meta = isRecord(p['_meta']) ? p['_meta'] : {}
+            const message =
+              typeof p['message'] === 'string' && p['message']
+                ? p['message']
+                : 'Allow this tool call?'
+            const toolParams = meta['tool_params']
+            const serverName =
+              typeof p['serverName'] === 'string' && p['serverName']
+                ? p['serverName']
+                : undefined
+            const offered = codexMcpToolApprovalOffered(p)
+            // No rule matching and no 常に許可 storage: the
+            // elicitation carries no stable rule subject (the bot
+            // session's rule), so the park is a plain allow/deny.
+            const decision = await opts.prompts.approval({
+              toolName: serverName ? `MCP · ${serverName}` : 'MCP tool',
+              summary: message,
+              detail:
+                toolParams !== undefined
+                  ? capToolDetail(JSON.stringify(toolParams, null, 2) ?? '')
+                  : message
+            })
+            return decision === 'allow_always' && !offered.includes('acceptForSession')
+              ? codexMcpApprovalReply('allow')
+              : codexMcpApprovalReply(decision)
+          }
+          if (p['mode'] === 'form') {
+            const schema = isRecord(p['requestedSchema']) ? p['requestedSchema'] : {}
+            const properties = isRecord(schema['properties']) ? schema['properties'] : {}
+            const required = new Set(
+              Array.isArray(schema['required'])
+                ? schema['required'].filter(
+                    (key): key is string => typeof key === 'string'
+                  )
+                : []
+            )
+            const message = typeof p['message'] === 'string' ? p['message'] : ''
+            const fields = parseAcpFormFields(properties, required, message)
+            const asked = fields.filter((field) => field.prompt !== null)
+            const requiredShown = fields.filter(
+              (field) => required.has(field.key) && field.prompt !== null
+            ).length
+            const requiredCount = [...required].filter(
+              (key) => key in properties
+            ).length
+            if (asked.length === 0 || requiredShown !== requiredCount) {
+              return { action: 'decline', content: null, _meta: null }
+            }
+            const answers = await opts.prompts.question(
+              asked.map((field) => field.prompt!)
+            )
+            if (answers === null) {
+              return { action: 'cancel', content: null, _meta: null }
+            }
+            return {
+              action: 'accept',
+              content: buildAcpFormContent(fields, answers),
+              _meta: null
+            }
+          }
+          return { action: 'decline', content: null, _meta: null }
+        }
         default:
           throw new AcpRpcError(-32601, `Method not implemented by Manta workers: ${method}`)
       }
@@ -1130,7 +1536,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     })
   }
   const args = ['acp']
-  if (opts.permissionMode === 'full') args.push('--dangerously-skip-permissions')
+  if (opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')
   const watch: ChildWatch = { child: null, timedOut: false, timer: null }
   const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
   watch.child = child
@@ -1171,25 +1577,116 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') {
-          // No interactive approvals for workers: ask mode is answered
-          // `cancelled`. In full mode the launch flag should keep
-          // requests from arriving at all; if one does, answer with
-          // its allow-once option, the way the bot session does.
-          if (opts.permissionMode === 'full' && isRecord(params)) {
-            const options = params['options']
-            if (Array.isArray(options)) {
-              for (const option of options) {
-                if (
-                  isRecord(option) &&
-                  option['kind'] === 'allow_once' &&
-                  typeof option['optionId'] === 'string'
-                ) {
-                  return { outcome: { outcome: 'selected', optionId: option['optionId'] } }
-                }
-              }
-            }
+          // The bot session's flow in worker form
+          // (AgySession.handlePermissionRequest): a question request
+          // rides the question channel; full mode (and accept-edits
+          // for edit calls) answers at once; a stored always-allow
+          // rule of the owning bot answers next; anything else parks
+          // with the owner until they answer.
+          const request = isRecord(params) ? params : {}
+          const toolCall = isRecord(request['toolCall']) ? request['toolCall'] : {}
+          const options = parseAcpOptions(request['options'])
+          const toolCallId =
+            typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : ''
+          if (!toolCallId || options.length === 0) {
+            return { outcome: { outcome: 'cancelled' } }
           }
-          return { outcome: { outcome: 'cancelled' } }
+          if (toolCallId.startsWith('interaction_')) {
+            const questionText =
+              typeof toolCall['title'] === 'string' && toolCall['title']
+                ? toolCall['title']
+                : 'Question'
+            const answers = await opts.prompts.question([
+              {
+                question: questionText,
+                multiSelect: false,
+                options: options.map((option) => ({ label: option.name }))
+              }
+            ])
+            const value = answers?.[questionText]
+            const selected =
+              typeof value === 'string'
+                ? options.find((candidate) => candidate.name === value)
+                : undefined
+            return selected
+              ? { outcome: { outcome: 'selected', optionId: selected.optionId } }
+              : { outcome: { outcome: 'cancelled' } }
+          }
+          const vocab = acpToolVocabulary(toolCall)
+          const allowOnce = options.find((option) => option.kind === 'allow_once')
+          const allowAlways = options.find((option) => option.kind === 'allow_always')
+          const reject =
+            options.find((option) => option.kind === 'reject_once') ??
+            options.find((option) => option.kind === 'reject_always')
+          const warning = options.map((option) => option.warning).find(Boolean)
+          const pick = (option: { optionId: string } | undefined) =>
+            option
+              ? { outcome: { outcome: 'selected', optionId: option.optionId } }
+              : { outcome: { outcome: 'cancelled' } }
+          if (opts.permissionMode === 'full-access') return pick(allowOnce ?? allowAlways)
+          if (opts.permissionMode === 'accept-edits' && vocab.ruleToolName === 'Edit') {
+            const pickEdit = allowOnce ?? allowAlways
+            if (pickEdit) return pick(pickEdit)
+          }
+          const matched = findMatchingRule(
+            loadPermissionRules(opts.botName),
+            vocab.ruleToolName,
+            vocab.input
+          )
+          if (matched && (allowOnce ?? allowAlways)) return pick(allowOnce ?? allowAlways)
+          let persistRule: PermissionRule | undefined
+          if (allowAlways) {
+            const subject = ruleSubject(vocab.ruleToolName, vocab.input)
+            persistRule = subject
+              ? { toolName: vocab.ruleToolName, ruleContent: subject }
+              : { toolName: vocab.ruleToolName }
+          }
+          const decision = await opts.prompts.approval({
+            toolName: vocab.displayName,
+            summary: acpToolSummary(toolCall, vocab),
+            detail: [warning ? `⚠ ${warning}` : null, acpToolDetail(toolCall)]
+              .filter(Boolean)
+              .join('\n\n'),
+            ...(persistRule ? { alwaysAllowLabel: ruleLabel(persistRule) } : {})
+          })
+          if (decision === 'allow_always' && persistRule) {
+            addPermissionRules(opts.botName, [persistRule])
+            return pick(allowAlways ?? allowOnce)
+          }
+          if (decision === 'allow') return pick(allowOnce ?? allowAlways)
+          return reject
+            ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
+            : { outcome: { outcome: 'cancelled' } }
+        }
+        if (method === 'elicitation/create') {
+          // AgySession.handleElicitation's shape: form fields become
+          // panel questions; answers map back to schema values.
+          const request = isRecord(params) ? params : {}
+          if (request['mode'] !== 'form') {
+            throw new AcpRpcError(-32602, 'Unsupported ACP elicitation mode')
+          }
+          const schema = isRecord(request['requestedSchema'])
+            ? request['requestedSchema']
+            : {}
+          const properties = isRecord(schema['properties']) ? schema['properties'] : {}
+          const required = new Set(
+            Array.isArray(schema['required'])
+              ? schema['required'].filter(
+                  (key): key is string => typeof key === 'string'
+                )
+              : []
+          )
+          const message = typeof request['message'] === 'string' ? request['message'] : ''
+          const fields = parseAcpFormFields(properties, required, message)
+          const asked = fields.filter((field) => field.prompt !== null)
+          if (asked.length === 0) {
+            throw new AcpRpcError(-32602, 'Unsupported ACP elicitation form')
+          }
+          const answers = await opts.prompts.question(
+            asked.map((field) => field.prompt!)
+          )
+          if (answers === null) return { action: 'cancel' }
+          return { action: 'accept', content: buildAcpFormContent(fields, answers) }
         }
         throw new AcpRpcError(-32601, `Method not implemented by Manta workers: ${method}`)
       },
@@ -1210,22 +1707,49 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       'initialize',
       {
         protocolVersion: 1,
-        clientCapabilities: {},
+        // The form capability is what lets agy ask the owner
+        // questions through elicitation (the bot session declares
+        // the same).
+        clientCapabilities: { elicitation: { form: {} } },
         clientInfo: { name: 'Manta', version: '1' }
       },
       { timeoutMs: ACP_OPEN_TIMEOUT_MS }
     )
+    // The mode surface the opened session exposes, for the mode
+    // write below (the bot session's captureModeSurface, worker form).
+    let modeSurface: { configId?: string; modeIds?: string[] } = {}
+    const captureModeSurface = (result: unknown): void => {
+      if (!isRecord(result)) return
+      const surface: { configId?: string; modeIds?: string[] } = {}
+      const configOptions = result['configOptions']
+      if (Array.isArray(configOptions)) {
+        for (const option of configOptions) {
+          if (!isRecord(option) || option['type'] !== 'select') continue
+          if (option['category'] === 'mode' && typeof option['id'] === 'string') {
+            surface.configId = option['id']
+          }
+        }
+      }
+      const modes = result['modes']
+      if (isRecord(modes) && Array.isArray(modes['availableModes'])) {
+        surface.modeIds = modes['availableModes']
+          .map((mode) => (isRecord(mode) && typeof mode['id'] === 'string' ? mode['id'] : ''))
+          .filter(Boolean)
+      }
+      modeSurface = surface
+    }
     if (opts.resumeSessionId) {
       // Reopen the worker's session; an agent that no longer knows it
       // (or cannot load) falls back to a fresh session — the sessions'
       // tryOpenStored behaviour, without the chat notice.
       loading = true
       try {
-        await peer.call(
+        const loaded = await peer.call(
           'session/load',
           { sessionId: opts.resumeSessionId, cwd: opts.cwd, mcpServers: [] },
           { timeoutMs: ACP_OPEN_TIMEOUT_MS }
         )
+        captureModeSurface(loaded)
         sessionId = opts.resumeSessionId
       } catch {
         sessionId = null
@@ -1239,6 +1763,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         { cwd: opts.cwd, mcpServers: [] },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
+      captureModeSurface(opened)
       sessionId =
         isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
       if (!sessionId) {
@@ -1246,6 +1771,50 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       }
     }
     opts.onSessionId?.(sessionId)
+    // The worker's mode is written to the session the bot session's
+    // way (best-effort; the host-side paths above carry the semantics
+    // when the agent lacks the surface). Full access is the launch
+    // flag and never travels this channel.
+    if (opts.permissionMode !== 'full-access') {
+      const value =
+        opts.permissionMode === 'ask'
+          ? 'default'
+          : opts.permissionMode === 'accept-edits'
+            ? 'accept-edits'
+            : 'auto'
+      let written = false
+      if (modeSurface.configId) {
+        try {
+          await peer.call(
+            'session/set_config_option',
+            { sessionId, configId: modeSurface.configId, value },
+            { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+          )
+          written = true
+        } catch {
+          // Fall through to the session-mode channel.
+        }
+      }
+      if (!written) {
+        const modeId =
+          opts.permissionMode === 'ask'
+            ? 'default'
+            : opts.permissionMode === 'accept-edits'
+              ? 'auto_edit'
+              : null
+        if (modeId && modeSurface.modeIds?.includes(modeId)) {
+          try {
+            await peer.call(
+              'session/set_mode',
+              { sessionId, modeId },
+              { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+            )
+          } catch {
+            // Best-effort: see the note above.
+          }
+        }
+      }
+    }
     if (opts.model) {
       // A model the agent refuses must not cost the run (the bot
       // session says so in the chat; a worker has no chat of its own,
@@ -1340,11 +1909,20 @@ export interface StartWorkerOptions {
   model?: string | null
 }
 
+/** A parked worker prompt and the settlers of its runner's wait. */
+interface PendingWorkerPrompt {
+  prompt: WorkerPrompt
+  settleApproval?: (decision: ApprovalDecision | 'dismissed') => void
+  settleQuestion?: (answers: QuestionAnswers | null) => void
+}
+
 export class WorkerManager {
   /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
   private liveRuns = new Map<string, LiveRun>()
   /** The child process of each live run, so app quit can stop them. */
   private children = new Map<string, ChildProcess>()
+  /** Worker prompts parked with the owner, keyed by request id. */
+  private pendingPrompts = new Map<string, PendingWorkerPrompt>()
 
   constructor(
     private listener: DispatchListener,
@@ -1357,6 +1935,116 @@ export class WorkerManager {
 
   private emit(record: DispatchRecord): void {
     this.listener(record.botName, toSummary(record))
+  }
+
+  /**
+   * The prompt channel one run parks its approval and question
+   * requests on. A request registers here and with the host (the
+   * needs-you surface and the notification service); the promise
+   * settles when the owner answers through respondApproval /
+   * respondQuestion / dismissQuestion, or when the run ends
+   * (settlePromptsForTask) — a worker never waits past its own run.
+   */
+  private promptChannel(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    record: DispatchRecord
+  ): WorkerPromptChannel {
+    const base = {
+      botName: bot.name,
+      taskId: record.id,
+      workerId: worker.id,
+      workerName: record.workerName
+    }
+    return {
+      approval: (request) =>
+        new Promise<ApprovalDecision | 'dismissed'>((resolve) => {
+          const prompt: WorkerApprovalPrompt = {
+            kind: 'approval',
+            requestId: `wk-a-${randomUUID()}`,
+            ...base,
+            toolName: request.toolName,
+            summary: request.summary,
+            detail: request.detail,
+            ...(request.alwaysAllowLabel
+              ? { alwaysAllowLabel: request.alwaysAllowLabel }
+              : {})
+          }
+          this.pendingPrompts.set(prompt.requestId, {
+            prompt,
+            settleApproval: resolve
+          })
+          this.hooks.onPrompt?.(prompt)
+        }),
+      question: (questions) =>
+        new Promise<QuestionAnswers | null>((resolve) => {
+          const prompt: WorkerQuestionPrompt = {
+            kind: 'question',
+            requestId: `wk-q-${randomUUID()}`,
+            ...base,
+            questions
+          }
+          this.pendingPrompts.set(prompt.requestId, {
+            prompt,
+            settleQuestion: resolve
+          })
+          this.hooks.onPrompt?.(prompt)
+        })
+    }
+  }
+
+  /** The worker prompts currently parked for one bot (the UI's initial load). */
+  listPendingPrompts(botName: string): WorkerPrompt[] {
+    return [...this.pendingPrompts.values()]
+      .map((pending) => pending.prompt)
+      .filter((prompt) => prompt.botName === botName)
+  }
+
+  /** The owner approved or denied a parked worker approval. */
+  respondApproval(requestId: string, decision: ApprovalDecision): boolean {
+    const pending = this.pendingPrompts.get(requestId)
+    if (!pending?.settleApproval) return false
+    this.pendingPrompts.delete(requestId)
+    this.hooks.onPromptResolved?.(pending.prompt.botName, requestId)
+    pending.settleApproval(decision)
+    return true
+  }
+
+  /** The owner answered a parked worker question. */
+  respondQuestion(requestId: string, answers: QuestionAnswers): boolean {
+    const pending = this.pendingPrompts.get(requestId)
+    if (!pending?.settleQuestion) return false
+    this.pendingPrompts.delete(requestId)
+    this.hooks.onPromptResolved?.(pending.prompt.botName, requestId)
+    pending.settleQuestion(answers)
+    return true
+  }
+
+  /** The owner dismissed a parked worker question without answering. */
+  dismissQuestion(requestId: string): boolean {
+    const pending = this.pendingPrompts.get(requestId)
+    if (!pending?.settleQuestion) return false
+    this.pendingPrompts.delete(requestId)
+    this.hooks.onPromptResolved?.(pending.prompt.botName, requestId)
+    pending.settleQuestion(null)
+    return true
+  }
+
+  /**
+   * Settle every prompt a task left parked: the run is over (or its
+   * control was torn down), so its waits end — approvals read as
+   * dismissed, questions as unanswered.
+   */
+  private settlePromptsForTask(botName: string, taskId: string): void {
+    for (const [requestId, pending] of [...this.pendingPrompts]) {
+      if (pending.prompt.botName !== botName || pending.prompt.taskId !== taskId) {
+        continue
+      }
+      this.pendingPrompts.delete(requestId)
+      this.hooks.onPromptResolved?.(botName, requestId)
+      pending.settleApproval?.('dismissed')
+      pending.settleQuestion?.(null)
+    }
   }
 
   private liveCountForBot(botName: string): number {
@@ -1572,6 +2260,9 @@ export class WorkerManager {
     })
     this.emit(record)
     const control = new RunControl()
+    // A torn-down run (timeout, interrupt, dispose) settles its
+    // parked prompts at once: the worker's wait ends with its run.
+    control.onTeardown(() => this.settlePromptsForTask(bot.name, record.id))
     let markSettled: () => void = () => {}
     const settled = new Promise<void>((resolve) => {
       markSettled = resolve
@@ -1629,6 +2320,11 @@ export class WorkerManager {
         permissionMode: def.permissionMode,
         cwd: record.workdir,
         task: record.task,
+        botName: bot.name,
+        taskId: record.id,
+        workerId: worker.id,
+        workerName: record.workerName,
+        prompts: this.promptChannel(bot, worker, record),
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
@@ -1703,6 +2399,15 @@ export class WorkerManager {
       writeInstance(worker)
       const summary = toSummary(record)
       this.emit(record)
+      // No prompt outlives its run (the teardown already settled the
+      // interrupted ones; this covers a run that ended on its own
+      // with a request still parked).
+      this.settlePromptsForTask(bot.name, record.id)
+      try {
+        this.hooks.onTaskSettled?.(bot, { ...worker }, summary)
+      } catch {
+        // A failing hook must not break the settle path.
+      }
       if (worker.origin === 'bot') {
         try {
           this.hooks.onBotTaskSettled?.(bot, { ...worker }, summary)

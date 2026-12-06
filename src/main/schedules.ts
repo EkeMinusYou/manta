@@ -804,6 +804,13 @@ export interface SchedulerDeps {
   getBot?: (name: string) => BotDefinition | null
   /** Called after any schedule state change, with the bot's fresh list. */
   onEvent?: (botName: string, schedules: ScheduleSummary[]) => void
+  /**
+   * A fired run settled (its history record is already written). The
+   * host's notification service hears scheduled outcomes here — the
+   * run's thread events are not broadcast to the renderer, so this
+   * callback is the only settle signal (batch E item 1).
+   */
+  onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
   /** Injectable clock, so tests drive time instead of waiting it out. */
   now?: () => Date
   tickMs?: number
@@ -819,6 +826,7 @@ export class Scheduler {
   private listBotsFn: () => BotDefinition[]
   private getBotFn: (name: string) => BotDefinition | null
   private onEvent?: (botName: string, schedules: ScheduleSummary[]) => void
+  private onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
   private nowFn: () => Date
   private tickMs: number
   private timer: ReturnType<typeof setInterval> | null = null
@@ -835,6 +843,7 @@ export class Scheduler {
     this.listBotsFn = deps.listBots ?? listBots
     this.getBotFn = deps.getBot ?? getBot
     this.onEvent = deps.onEvent
+    this.onRunSettled = deps.onRunSettled
     this.nowFn = deps.now ?? (() => new Date())
     this.tickMs = deps.tickMs ?? TICK_MS
   }
@@ -1100,6 +1109,11 @@ export class Scheduler {
       schedule.lastRunStatus = outcome
       writeSchedules(run.botName, schedules)
       this.emit(run.botName, schedules)
+    }
+    try {
+      this.onRunSettled?.(run.botName, outcome)
+    } catch {
+      // A failing settle hook must not break the scheduler's path.
     }
   }
 

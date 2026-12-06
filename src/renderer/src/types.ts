@@ -18,6 +18,7 @@ export type {
   BotMemoryHistoryView,
   BotMemoryLine,
   BotMemorySurface,
+  BotNotifications,
   BotSummary,
   CreateAccountInput,
   CreateBotInput,
@@ -30,6 +31,7 @@ export type {
   LoginEventPayload,
   LoginStatus,
   LoginTarget,
+  PermissionChoice,
   PermissionMode,
   PermissionRule,
   ProjectKind,
@@ -45,10 +47,13 @@ export type {
   ScheduleTrigger,
   SessionEvent,
   SessionEventPayload,
+  WorkerApprovalPrompt,
   WorkerDefinition,
   WorkerDefinitionInput,
   WorkerEventPayload,
-  WorkerPlacement
+  WorkerPlacement,
+  WorkerPrompt,
+  WorkerQuestionPrompt
 } from '../../preload'
 
 import type { MantaApi } from '../../preload'

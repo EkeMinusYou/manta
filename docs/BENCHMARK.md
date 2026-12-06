@@ -19,7 +19,8 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | 人格と記憶 | SOUL.md（人格）と MEMORY.md（長期記憶）が Bot の前提として読み込まれる | 部分 |
 | メモリファイルの蓄積 | memory/ 配下にトピック別ファイルや journal が積まれ、Bot が参照できる | 部分 |
 | Bot の削除 | Bot を消せる（ホームフォルダは残すのが基本で、フォルダごと消すこともできる） | 部分 |
-| Bot の設定変更 | エージェント・権限モード・プロジェクトを後から変えられる | 部分（アカウント・モデル・一時停止・プロジェクト・ワーカー定義は変更可。エージェント種別・権限モードは未対応） |
+| Bot の設定変更 | エージェント・権限モード・プロジェクトを後から変えられる | 部分（アカウント・モデル・一時停止・プロジェクト・ワーカー定義・権限モードは変更可。エージェント種別は未対応） |
+| デスクトップ通知 | 承認待ち・完了・失敗が Bot ごとの任意トグルで通知され、ドックに要対応の Bot 数が出る | 部分（モデルは Orca の静かな既定どおり実装。実機の通知クリックとバッジは未確認） |
 | Bot の名前変更 | 名前を後から変えられ、ホーム内のファイルにも伝わる | 部分 |
 | Bot の一時停止 | 止めている間は Bot が応答しない | 部分 |
 | モデル・起動オプションの指定 | Bot ごとに使うモデルや起動オプションを決められる | 部分（モデルのみ。起動オプションは未対応） |
@@ -62,6 +63,15 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - `firstRun` は目的の有無によらず全 Bot が持つようになった（Orca の newBotRecord と同じ。従来は目的付きだけ）。所有者の最初の送信で終わる扱いは従来どおり。
 - 日次メモリ規約の決定（台帳の争点に決着）： Manta 独自の「モデルが書く memory/YYYY-MM-DD.md」規約は**廃止**し、Orca に揃えた。根拠： Orca の日付付きメモリ成果物はホストが書く項目ジャーナル（memory/journal/YYYY-MM.md）であり、モデルが日次ファイルを書く規約は Orca に無い。Manta のホスト側蓄積は conversation.jsonl と schedule-runs.jsonl が既に担っている。したがって日次ファイルの自動作成（`ensureBotMemoryFiles`）と、プリアンブル／ポインタでの名指しをやめた。既存の日次ファイルは所有者のデータなので消さない（新規作成と広告だけを止める）。トピック別ファイル（memory/<topic>.md）の規約は Orca にもあるため存置。
 - `workspace/` 残渣の掃除： Bot 作成時の workspace/ サブフォルダ作成をやめ、ポインタ文からも外した（cwd は G1 で Bot ホームへ移行済みで、workspace/ は誰も使っていない残渣だった）。既存フォルダは所有者のデータとして残す。
+
+実装メモ（2026-12-07、バッチE：権限モードの4モード化＋作成後の変更、デスクトップ通知。gap-audit-result.md の G1・G2 と、ドキュメント総点検（gap-audit-docs-result.md）の S1・S6 による範囲修正）：
+- 範囲修正の記録： 当初バッチEは「2モード（ask/full）を作成後に変更可能にする」だったが、ドキュメント総点検 S1 で Orca の実モデルが4モード（ask / accept-edits / auto（"Approve for me"）/ full-access）＋ Bot レコードの継承選択 `own`（チャットの既定に従う）＋会話ごとの粘着性であることが判明し、バッチの対象を4モードモデル全体に広げた。S6 では通知が「静かな既定」であること（未読表示が信号の本体で、通知は Bot ごとの任意オプトイン）が判明し、既定は全オフに揃えた（作成直後の Bot レコードが全トグル true で作られる Orca クローン側の形ではなく、公開ドキュメントと S6 の記述を正とした）。
+- 権限モデル（`src/main/permission-modes.ts`）： `PermissionChoice = PermissionMode | 'own'`。レコードは選択を持ち、`own` はホストのチャット既定（`<MANTA_HOME>/settings.json` の `chatPermissionChoice`）へ解決し、チャット既定自体が `own` のときだけエージェント自身の設定が効く。プロバイダーが提供しないモードは ask へ落とす（Codex に accept-edits は無く ask になる。多く与える方向へは決して落とさない。Orca の agent-chat-permission-support.ts と同じ）。旧レコードの `full` は読み取り時に `full-access` へ移行する（Bot・ワーカー定義とも）。
+- プロバイダーへの写像は Orca の一次資料どおり： Claude は ask='default' / accept-edits='acceptEdits' / auto='auto' の型付き permissionMode、full-access は extraArgs の dangerously-skip-permissions（型付き bypassPermissions ではない）、own は permissionMode を渡さない（claude-structured-permission-options.ts）。Codex は thread/start|resume へポリシーを広げる形で、full=never+danger-full-access、auto=on-request+workspace-write+approvalsReviewer 'auto_review'、ask 系=on-request+workspace-write+'user'（read-only ではなく workspace-write なのは既記録の逸脱。ORCA-ALIGNMENT 参照）。agy はセッションの 'mode' 設定オプションへ default/accept-edits/auto を書き（旧世代は session/set_mode の default/auto_edit へ）、full-access は起動フラグ（fullAccessAtLaunch）で表す。agy の accept-edits にはホスト側の半分もある： ネイティブ書き込みが効かない場合でも Edit 種別の要求はホストが許可する。
+- 変更の効き方（正直な明記）： 変更は次ターンから。実行中のターンは開始時のモードで終わる。Claude の型付きモード間は SDK の setPermissionMode でライブに切り替わり（以降の呼び出しから）、full-access と own は起動形状のため次回送信で再起動して再開する。Codex はポリシーがスレッド開始時の事実のため、次回送信でプロセスを落として同じスレッドを新しいポリシーで resume する。agy は開いているセッションへライブに書き、full-access の出入りだけ次回送信で再起動する。面は Orca どおり2つ： コンポーザーのチップが会話ごとのピッカー（その会話だけの選択。設定で後から変えても動かない＝粘着性。「Bot の設定に戻す」で解除）、設定の権限グループがラジオ行（レコードの選択＋チャットの既定の行）。作成ダイアログの既定は `own` になった。
+- チャット既定の工場値は ask（Orca の full-access からの逸脱として ORCA-ALIGNMENT に記録。Manta の Bot は無人で常駐するため、閉じる側に倒す）。
+- 通知（`src/main/notifications.ts`）： Orca のモデル（shared/bot-notifications.ts、bot-item-question-notice.ts、dock/unread-badge.ts）を移植。ニュースは blocked（承認・質問待ち。Bot 本体とワーカーの両方）/ completed / failed の3種で、Bot レコードのトグル（needsPermission / taskComplete / couldNotFinish、全て既定オフ）が許可したものだけネイティブ通知になる。一時停止中の Bot は通知しない。何も生まなかったメインターンの完了は quiet としてニュースにしない。ドックバッジは常時オンの静かな信号で、要対応の Bot 数（未回答のプロンプトがある、または所有者の次の送信で解消される未見の失敗がある）を示す。通知クリックでアプリにフォーカスし、その Bot のチャットを開く。Electron 側のアダプタは index.ts（Notification と app.dock.setBadge、darwin のみ、99+ で頭打ち）。スケジュール実行の settle は Scheduler の新コールバック onRunSettled、ワーカーの settle は WorkerManager の新フック onTaskSettled から受ける。トレイ（メニューバー常駐）は Orca では ADE 規模の面のため移植せず、別残件として ORCA-ALIGNMENT の残件リストに記録した。
+- 状態を「部分」とする理由： VM 側では新規ドライバ driver-batchE.js 84/84（解決規則・移行・アップデータの永続化、通知の判定行列とバッジ計算、fake SDK／fake app-server／fake ACP 相手のモード適用と粘着性、§4 のワーカー往復）＋全回帰ドライバ通過＋ ui-check の新規ショット（38 ピッカー、39 権限ラジオ行、40 通知トグル、41 ワーカー承認カード）で確認済み。実機の実 CLI でのモード切替の実形（特に agy の mode 設定オプションと Codex の auto_review の実応答）と、実 Mac での通知クリック・ドックバッジは未確認。
 
 ## 2. チャット体験
 
@@ -150,7 +160,7 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - 再開： 起動前にトランスクリプトの実在を検証する（Orca の `claudeLaunchResumesTranscript`）。保存済み session_id のトランスクリプトが、そのアカウントの CLAUDE_CONFIG_DIR 配下（`projects/<bucket>/<id>.jsonl`）に無ければ、失効したものとして破棄し、通知行を出して新規に始める（推測で送り直す従来方式は廃止）。検証を通過した場合のみ SDK の `resume` オプションで再開する。それでもプロバイダーが "no conversation found" の形で拒んだ場合に限り、従来のフォールバック（破棄→通知→同じメッセージを新規セッションで送り直し、1回まで）が働く。session_id は init／result メッセージから学んで session.json に保存する。
 - 停止： `Query.interrupt()`（割り込まれたターンは error_during_execution の result で終わり、それが確定信号）。3 秒の猶予と、応答が無ければ query を閉じてローカルで確定する作法は従来どおり。保留中の承認・質問は応答を書かずに片付ける（割り込みが supersede する）。
 - 失敗： result メッセージの errors／result 文字列を failures.ts で分類する従来の経路を維持し、rate_limit_event（status "rejected" の resetsAt）による上限リセットの補強も SDK メッセージで同じに効く。init 前に query が死んだ場合は spawn 系の失敗として分類し、ターン中の死は stderr 末尾（SDK の stderr コールバックで捕捉）とともに crashed に倒す。
-- ワーカー： `src/main/workers.ts` の Claude ランナーも同じ SDK 輸送のワンショット形（文字列プロンプト）に揃えた。子プロセスは `spawnClaudeCodeProcess` で Manta が detached に spawn し、管理側のタイムアウト／破棄がツリーごと kill できる従来の形を保つ。canUseTool は渡さない（ask のワーカーでは承認が要る道具が自動拒否になる。print 時代と同じ意味論）。
+- ワーカー： `src/main/workers.ts` の Claude ランナーも同じ SDK 輸送のワンショット形（文字列プロンプト）に揃えた。子プロセスは `spawnClaudeCodeProcess` で Manta が detached に spawn し、管理側のタイムアウト／破棄がツリーごと kill できる従来の形を保つ。canUseTool は渡さない（ask のワーカーでは承認が要る道具が自動拒否になる。print 時代と同じ意味論）。→ この意味論は 2026-12-07 のバッチEで置き換えた： ask/accept-edits のワーカーには canUseTool（所有者へのプロンプトチャネル）を渡す。§4 のバッチEメモ参照。
 - 状態を「部分」のままにする理由： VM 側では scripted な fake SDK（境界差し替え）相手に、オプション組み立て（cwd／env／resume／permissionMode／pathToClaudeCodeExecutable）、テキストのストリーミング、道具行、承認の許可／拒否／常に許可（updatedPermissions の往復）、質問の answers 往復と dismiss、保存済みルールの自動許可、トランスクリプト検証による再開可否、"no conversation found" フォールバック、full の extraArgs、interrupt による停止までドライバで確認済み（新規 54/54）。段階1A/1B の回帰（ジャーナル 19/19、キーチェーン 14/14、キュー 16/16、ACP 19/19、メモリ保護 7/7、UUID 32/32）と ui-check のキャプチャ（全ショット再取得）も通過し、strict tsc とビルドも通過。ただし実機の Claude Code 2.1.335 ＋ 実 SDK が実際に返すメッセージ形状と、ログイン済み Claude Bot での実ツール承認の往復は未確認で、実機確認が済むまでは断定しない（他の承認フローの扱いに倣う）。なおログイン完了判定（ORCA-ALIGNMENT 再構築項目3）は本バッチの範囲外として明示的に残す。
 
 実装メモ（2026-12-06、Orca Bot UI の移植・第1段： 基盤＋チャット＋サイドバー＋承認/質問の配置）：
@@ -289,8 +299,17 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - 検証： strict tsc＋ビルド通過。driver-stage2workers.js 67/67： fake SDK・fake codex（app-server）・fake agy（ACP）相手に CLI を実サブプロセスで駆動し、起動→follow-up で同一セッション再開（3プロバイダーとも）→ worker-read → discard で worktree / ブランチ消滅、UI 派遣の回帰、worktree 分離、フェイクが記録した env によるアカウント分離（CODEX_HOME / CLAUDE_CONFIG_DIR / HOME）、同時上限の拒否、busy 拒否と --interrupt、stop→send での再開、ジャーナルの workerId、キューの wake タグ永続化、stale 状態の settle を確認。回帰： stage1a 19/14/16、stage1b 19/7/32、stage2sdk 54、ui-check 全ショット再取得。実機（実 CLI・実アカウント・実リポジトリで Bot 自身が派遣する往復）が未確認のため、状態は「部分」のまま。
 
 実装メモ（2026-12-06、段階4：ワーカー ask ラベルの正直化＋記録の完全性）：
-- ask ラベル： ワーカーは無人で動くため、ask の実態はプロバイダーで違う。設定面のワーカー定義フォームと定義行のラベルを実態に合わせた： Codex は「Ask（ワークスペース内は書込可・外は自動拒否）」、Claude／Antigravity は「Ask（無人時は自動拒否）」。ワーカー節の説明文にもこの違いを明記した。根っこの直し（ワーカーの承認要求を Bot のチャット承認面へルーティングする）は M 規模の別作業として台帳に残す（現状の無人意味論自体は v1 メモどおり意図的）。
+- ask ラベル： ワーカーは無人で動くため、ask の実態はプロバイダーで違う。設定面のワーカー定義フォームと定義行のラベルを実態に合わせた： Codex は「Ask（ワークスペース内は書込可・外は自動拒否）」、Claude／Antigravity は「Ask（無人時は自動拒否）」。ワーカー節の説明文にもこの違いを明記した。根っこの直し（ワーカーの承認要求を Bot のチャット承認面へルーティングする）は M 規模の別作業として台帳に残す（現状の無人意味論自体は v1 メモどおり意図的）。→ この根っこの直しは 2026-12-07 のバッチEで実装した（直下のバッチEメモ）。ラベルも実態に合わせて更新済み。
 - 派遣記録の完全性： ジャーナル完全性（段階1A）と同じ読み飛ばしパターンが派遣記録とワーカー実体の読みにもあったため、状態プローブ（ok／missing／corrupt）を導入した。読み取れない記録は一覧から黙って消えず、失敗マーカー（ファイルの mtime を時刻とし、破損の旨を記す）として並ぶ。読み取りでファイルを書き換えることはしない。
+
+実装メモ（2026-12-07、バッチE：ワーカー承認ルーティング。gap-audit-result.md §3 の最優先記録項目）：
+- 置き換えの宣言： 本メモが、v1 メモ（277行目付近）の「対話的な承認は持たない」意味論と、第2段メモの「無人運転の意味論は不変： 承認は decline、requestUserInput は空回答、elicitation は cancel」という括弧書きを置き換える。ask 系モードのワーカーはもう無言で拒否されない。
+- 仕組み（`src/main/workers.ts` のプロンプトチャネル）： ランナーは承認・質問を WorkerManager の保留ストアに泊め、所有者が答えるまで待つ。表面は所有 Bot 側： その Bot のチャットにワーカー名を冠した承認カード（Bot 本体の承認カードと同じ解剖学。常に許可も同じ作法で Bot の permissions.json に保存される）、質問はコンポーザー枠の質問パネル（Bot 本体の質問の後ろ）、右パネルの Needs you にワーカー名入りの行、サイドバーの要対応表示、そして §1 の通知サービス（blocked ニュース）。UI 派遣・Bot 派遣のどちらも同じ経路。泊める前に、所有 Bot の保存済み常時許可ルールが Bot 本体のセッションと同じ規則で先に答える。
+- プロバイダーごとの形： Claude は canUseTool（ask/accept-edits のときだけ渡す。AskUserQuestion は質問チャネルへ）。Codex は command/fileChange 承認・requestUserInput・MCP ツール承認・フォーム elicitation を Bot セッションと同じ応答ビルダーで返す。agy は session/request_permission（interaction_ は質問チャネル）と elicitation/create フォームを Bot セッションと同じ流れで処理し、モードはセッションへ書き込む（§1メモの写像と同じ）。
+- auto の境界（実装した正確な範囲）： auto は Orca どおりプロバイダー自身のレビューアーが判断する側で、Claude は SDK の 'auto' モード（canUseTool は渡さない。拒否はその実行では最終）、agy はネイティブ auto、Codex は approvalsReviewer 'auto_review'。唯一の例外は Codex： auto_review の下でクライアントに届く要求は自動レビューの「拒否」そのもので、Orca は所有者が1回だけ再試行を許可できるとしているため、それだけは ask と同じく所有者に泊まる（保存済みルールはこの経路では先行しない。再試行の許可でルールも保存しない）。
+- 待ちの上限： 専用のプロンプトタイマーは持たない。待ちはその実行自身に束ねられ、実行の30分タイムアウト・割り込み・実行終了（正常・失敗とも）のいずれかで、泊まっている承認は dismissed（＝拒否として読まれる）、質問は未回答として settle する。アプリ終了（disposeAll の割り込み）でも同じ。
+- ラベル： 設定のワーカー節の説明と定義行・フォームの選択肢は4モードのラベルに揃え、「無人時は自動拒否」の文言は廃止した（実態と違うため）。
+- 状態を「部分」とする理由： VM 側では driver-batchE.js で3プロバイダーとも承認の許可／拒否の往復、Claude・Codex の質問往復、auto の境界（Claude に canUseTool が渡らないこと、Codex の auto_review ポリシー）、割り込みでの settle まで確認済み（84/84 のうちワーカー分）。ui-check 41 で実レンダラーのワーカー承認カードも確認。実機の実 CLI 相手の往復は未確認。
 
 ## 5. スケジュール実行
 

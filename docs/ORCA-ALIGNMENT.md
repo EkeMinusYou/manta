@@ -55,7 +55,20 @@ as a bug.
   Orca's ask policy is unchanged (`approvalPolicy: 'on-request'`,
   `approvalsReviewer: 'user'`), and escalation beyond the sandbox —
   the part that matters — asks through the app-server channel.
-  (BENCHMARK §2, app-server implementation memo.)
+  (BENCHMARK §2, app-server implementation memo.) Batch E (2026-12-07)
+  reaffirmed this for the four-mode model: ask and accept-edits (which
+  falls back to ask on Codex) keep workspace-write for bots and
+  workers alike.
+- **The host chat permission default is `ask`, not Orca's
+  `full-access`.** Orca's global default chat permission is
+  full-access (`default-global-settings.ts`); a bot record's `own`
+  choice in Manta resolves through the host chat default
+  (`<MANTA_HOME>/settings.json`), whose factory value is `ask`.
+  Manta's bots are unattended residents acting on the owner's
+  machine, so the factory default fails closed; the owner can raise
+  it in the settings 権限 group, and no Manta bot is `own` by
+  inheritance accident — `own` is a deliberate record choice.
+  (BENCHMARK §1, batch E memo.)
 - **No automatic account switch on usage limit** (it presumes a global
   active pointer). Same-account auto-continue after the reset **is**
   implemented (stage 4; BENCHMARK §2 stage-4 memo) — Orca's
@@ -453,7 +466,11 @@ largest open item, and it is the owner's smoke path, not code:
   question), real agy identity display, a real in-app Codex ask-mode
   approval round trip, a resident schedule firing across a restart,
   MEMORY put-back with a real CLI, a real usage-limit stop →
-  auto-continue on the real account.
+  auto-continue on the real account, a real permission-mode change
+  mid-conversation per provider, a real worker approval round trip,
+  and the batch E notification click-through + dock badge on the
+  real Mac (notifications are opt-in per bot; the badge is the
+  always-on signal).
 - **MEMORY tidy-up (L)** — Orca's nightly bot-driven rewrite job has
   no home in Manta yet (no scheduler-of-bots surface for it).
 - **App.tsx split (L)** — the renderer is still one file; Orca's
@@ -464,9 +481,25 @@ largest open item, and it is the owner's smoke path, not code:
   trust renderer inputs by type only; no runtime schema checks.
 - **Orca's shell `--precheck`** — a different feature from Manta's
   definition-validation precheck (see item 11); unported.
-- **Worker approval routing (M)** — worker ask-mode still resolves
+- ~~**Worker approval routing (M)** — worker ask-mode still resolves
   unattended (now honestly labelled); routing a worker's approval
-  into the bot's chat approval panel is unimplemented.
+  into the bot's chat approval panel is unimplemented.~~
+  **Done 2026-12-07** (batch E; BENCHMARK §4 batch E memo): worker
+  approval/question requests route to the owner through the owning
+  bot — needs-you entries, worker cards in the bot's chat, the
+  question panel, and the notification service — and the worker
+  waits for the answer, bounded by its own run (30-minute timeout /
+  interrupt / run end settle parked prompts as dismissed). Stored
+  always-allow rules of the owning bot answer first, as in the bot's
+  own sessions. The `auto` boundary is Orca's: the provider's own
+  reviewer decides and its denials are final, except Codex, where a
+  request that still arrives is an auto-review denial the owner may
+  approve for exactly one retry.
+- **Tray (menu-bar) surface** — batch E ported Orca's notification
+  model and dock unread badge only. Orca's system tray / macOS
+  menu-bar host is ADE-scale (window/tray lifecycle, not bot
+  behaviour) and remains unported as a separate remainder; the dock
+  badge is the always-on quiet signal in the meantime.
 - **Focus-visible verification** — the ported primitives carry
   Orca's styles, but no capture pass has verified focus states.
 - **Developer ID signing / notarization** — an owner procedure

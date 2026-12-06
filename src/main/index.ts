@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, Notification, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import {
   createAccount,
@@ -17,13 +17,19 @@ import {
   setCliRuntime,
   updateBotAccount,
   updateBotModel,
+  updateBotNotifications,
   updateBotPaused,
+  updateBotPermissionMode,
   updateBotProjects,
   updateBotWorkers,
+  type BotNotifications,
   type BotSummary,
   type CreateBotInput,
   type WorkerDefinitionInput
 } from './bots'
+import { BotNotificationService } from './notifications'
+import type { PermissionChoice } from './permission-modes'
+import { getChatPermissionChoice, setChatPermissionChoice } from './settings'
 import {
   forgetBotMemoryFact,
   listBotMemoryFacts,
@@ -56,7 +62,8 @@ import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
   type DispatchSummary,
-  type WorkerInstance
+  type WorkerInstance,
+  type WorkerPrompt
 } from './workers'
 
 // The scheduler settles its fired runs through per-run callbacks
@@ -65,17 +72,113 @@ import {
 // the session manager it fires through.
 let scheduler: Scheduler | null = null
 
-const sessions = new SessionManager((botName, event) => {
+function broadcast(channel: string, payload: unknown): void {
   for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('session:event', { botName, event })
+    window.webContents.send(channel, payload)
+  }
+}
+
+/**
+ * The notification service (notifications.ts — Orca's quiet-by-
+ * default model): native notifications only where a bot's owner
+ * opted in per bot; the dock badge is the always-on signal. The
+ * Electron adapter lives here: a notification click focuses the app
+ * on its bot.
+ */
+const notifications = new BotNotificationService({
+  show: (key, notice) => {
+    if (!Notification.isSupported()) return
+    const item = new Notification({
+      title: notice.title,
+      body: notice.body
+    })
+    item.on('click', () => {
+      const window = BrowserWindow.getAllWindows()[0]
+      if (window) {
+        if (window.isMinimized()) window.restore()
+        window.focus()
+      }
+      broadcast('app:focusBot', { botName: notice.botName })
+    })
+    void key
+    item.show()
+  },
+  setBadge: (count) => {
+    // Orca's unread-badge: darwin only, '99+' past two digits.
+    if (process.platform !== 'darwin' || !app.dock) return
+    app.dock.setBadge(count <= 0 ? '' : count > 99 ? '99+' : String(count))
+  },
+  botByName: (name) => listBots().find((bot) => bot.name === name) ?? null
+})
+
+/**
+ * Per-bot main-turn tracking for the notification service: a turn's
+ * outcome is read off its event stream — an error seen during the
+ * turn makes it a failure at turn_end; a turn_end with no assistant
+ * text and no tool calls is a quiet completion (not news).
+ */
+interface TurnTrack {
+  sawError: boolean
+  sawOutput: boolean
+}
+const turnTracks = new Map<string, TurnTrack>()
+
+const sessions = new SessionManager((botName, event) => {
+  broadcast('session:event', { botName, event })
+  switch (event.type) {
+    case 'user_message':
+      // Every turn opens with its user message: it supersedes the
+      // bot's unseen failure and starts a fresh turn track.
+      notifications.ownerMessaged(botName)
+      turnTracks.set(botName, { sawError: false, sawOutput: false })
+      break
+    case 'approval_request':
+    case 'question_request':
+      notifications.promptOpened(botName)
+      break
+    case 'approval_resolved':
+    case 'question_resolved':
+      notifications.promptClosed(botName)
+      break
+    case 'text':
+    case 'tool': {
+      const track = turnTracks.get(botName)
+      if (track) track.sawOutput = true
+      break
+    }
+    case 'error': {
+      const track = turnTracks.get(botName)
+      if (track) track.sawError = true
+      break
+    }
+    case 'turn_end': {
+      const track = turnTracks.get(botName) ?? { sawError: false, sawOutput: false }
+      turnTracks.delete(botName)
+      if (track.sawError) {
+        notifications.workSettled(botName, { kind: 'failed' })
+      } else {
+        notifications.workSettled(botName, {
+          kind: 'completed',
+          quiet: !track.sawOutput
+        })
+      }
+      break
+    }
+    default:
+      break
   }
 })
 
 scheduler = new Scheduler({
   sessions,
   onEvent: (botName, schedules) => {
-    for (const window of BrowserWindow.getAllWindows()) {
-      window.webContents.send('schedule:event', { botName, schedules })
+    broadcast('schedule:event', { botName, schedules })
+  },
+  onRunSettled: (botName, outcome) => {
+    if (outcome === 'done') {
+      notifications.workSettled(botName, { kind: 'completed', quiet: false })
+    } else if (outcome === 'failed') {
+      notifications.workSettled(botName, { kind: 'failed' })
     }
   }
 })
@@ -103,6 +206,25 @@ const workers = new WorkerManager(
       sessions.send(bot, workerWakeText(worker, task), {
         worker: { id: worker.id, name: worker.workerName }
       })
+    },
+    // Every worker outcome reaches the notification service (the bot
+    // wake above stays bot-origin only).
+    onTaskSettled: (bot, _worker, task) => {
+      if (task.status === 'done') {
+        notifications.workSettled(bot.name, { kind: 'completed', quiet: false })
+      } else if (task.status === 'failed') {
+        notifications.workSettled(bot.name, { kind: 'failed' })
+      }
+    },
+    // A worker's parked prompt: the renderer's needs-you surface and
+    // the notification service both hear it (batch E item 3).
+    onPrompt: (prompt: WorkerPrompt) => {
+      broadcast('worker:prompt', { prompt })
+      notifications.promptOpened(prompt.botName)
+    },
+    onPromptResolved: (botName, requestId) => {
+      broadcast('worker:promptResolved', { botName, requestId })
+      notifications.promptClosed(botName)
     }
   }
 )
@@ -243,6 +365,48 @@ void app.whenReady().then(() => {
       // turn (and the session) exactly as it is.
       return botSummary(updateBotPaused(botName, paused))
     }
+  )
+  // The bot's permission choice (batch E item 2): the settings radio
+  // rows write the record; the live session is NOT dropped — it
+  // applies the new choice from the next turn (mid-turn turns finish
+  // under the mode they started with). A conversation whose mode was
+  // set in the composer keeps it (stickiness, sessions.ts).
+  ipcMain.handle(
+    'bots:setPermissionMode',
+    (_event, botName: string, choice: PermissionChoice): Promise<BotSummary> => {
+      const bot = updateBotPermissionMode(botName, choice)
+      sessions.noteBotPermissionChanged(bot)
+      return botSummary(bot)
+    }
+  )
+  // The composer's per-conversation permission picker: live state in
+  // the session manager, not the record.
+  ipcMain.handle(
+    'session:setPermissionMode',
+    (_event, botName: string, choice: PermissionChoice) => {
+      sessions.setPermissionChoice(findBot(botName), choice)
+    }
+  )
+  ipcMain.handle('session:clearPermissionMode', (_event, botName: string) => {
+    sessions.clearPermissionChoice(findBot(botName))
+  })
+  // The host chat permission default (the record choice 'own'
+  // resolves through it): read and written from the settings 権限
+  // group; a change re-resolves every conversation running on 'own'.
+  ipcMain.handle('app:getChatPermission', (): PermissionChoice => getChatPermissionChoice())
+  ipcMain.handle('app:setChatPermission', (_event, choice: PermissionChoice) => {
+    setChatPermissionChoice(choice)
+    sessions.refreshPermissionChoices(listBots())
+  })
+  // The bot's notification toggles (batch E item 1): per-bot opt-in,
+  // off by default; the record is the whole surface.
+  ipcMain.handle(
+    'bots:setNotifications',
+    (
+      _event,
+      botName: string,
+      patch: Partial<BotNotifications>
+    ): Promise<BotSummary> => botSummary(updateBotNotifications(botName, patch))
   )
   // Opening a first-run bot's chat sends its creation kickoff (at most
   // twice ever; the manager guards every repeat).
@@ -392,6 +556,38 @@ void app.whenReady().then(() => {
     async (_event, botName: string, dispatchId: string): Promise<DispatchSummary> => {
       findBot(botName)
       return workers.discard(botName, dispatchId)
+    }
+  )
+  // Worker prompts (batch E item 3): the approvals and questions a
+  // worker parked with the owner, answered from the owning bot's
+  // chat. The initial list covers prompts parked before the window
+  // (re)loaded; live ones arrive as worker:prompt broadcasts.
+  ipcMain.handle('workers:pendingPrompts', (_event, botName: string): WorkerPrompt[] => {
+    findBot(botName)
+    return workers.listPendingPrompts(botName)
+  })
+  ipcMain.handle(
+    'workers:respondApproval',
+    (_event, botName: string, requestId: string, decision: ApprovalDecision) => {
+      findBot(botName)
+      workers.respondApproval(
+        requestId,
+        decision === 'allow' || decision === 'allow_always' ? decision : 'deny'
+      )
+    }
+  )
+  ipcMain.handle(
+    'workers:respondQuestion',
+    (_event, botName: string, requestId: string, answers: QuestionAnswers) => {
+      findBot(botName)
+      workers.respondQuestion(requestId, answers)
+    }
+  )
+  ipcMain.handle(
+    'workers:dismissQuestion',
+    (_event, botName: string, requestId: string) => {
+      findBot(botName)
+      workers.dismissQuestion(requestId)
     }
   )
   // The bot's stored always-allow rules (permissions.json), for the

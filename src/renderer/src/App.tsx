@@ -20,8 +20,10 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  FilePenLine,
   FileText,
   Globe,
+  Hand,
   Info,
   KeyRound,
   Loader2,
@@ -36,6 +38,7 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
   Square,
@@ -52,6 +55,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@renderer/components/ui/dropdown-menu'
@@ -83,11 +88,13 @@ import type {
   BotMemoryFactView,
   BotMemoryHistoryView,
   BotMemorySurface,
+  BotNotifications,
   BotSummary,
   DispatchSummary,
   FailureInfo,
   JournalMessage,
   LoginTarget,
+  PermissionChoice,
   PermissionMode,
   PermissionRule,
   QuestionAnswers,
@@ -96,7 +103,8 @@ import type {
   ScheduleRunRecord,
   ScheduleSummary,
   ScheduleTrigger,
-  WorkerPlacement
+  WorkerPlacement,
+  WorkerPrompt
 } from './types'
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
@@ -357,6 +365,51 @@ function agentLabel(kind: AgentKind): string {
 
 /** The three agent CLIs, in picker order. */
 const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+
+/**
+ * The permission model (main's permission-modes.ts, Orca's four
+ * modes): picker order runs from least to most access. Codex offers
+ * no accept-edits — a saved accept-edits falls back to ask there.
+ */
+const PERMISSION_MODES: PermissionMode[] = ['ask', 'accept-edits', 'auto', 'full-access']
+
+function supportedPermissionModes(agent: AgentKind): PermissionMode[] {
+  return agent === 'codex'
+    ? PERMISSION_MODES.filter((mode) => mode !== 'accept-edits')
+    : PERMISSION_MODES
+}
+
+/** Orca's mode labels (native-chat-permission-mode-labels.ts). */
+const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
+  ask: 'Ask for approval',
+  'accept-edits': 'Accept edits',
+  auto: 'Approve for me',
+  'full-access': 'Full access'
+}
+
+/** One-line explanations under the labels, in the pickers and settings rows. */
+const PERMISSION_MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
+  ask: '編集やコマンドの前に確認します',
+  'accept-edits': 'ファイル編集は自動で許可し、それ以外は確認します',
+  auto: '承認リクエストをエージェント側のレビューで自動判断します',
+  'full-access': '確認なしで全て許可します'
+}
+
+const PERMISSION_MODE_ICONS: Record<
+  PermissionMode,
+  React.ComponentType<{ className?: string }>
+> = {
+  ask: Hand,
+  'accept-edits': FilePenLine,
+  auto: ShieldCheck,
+  'full-access': ShieldAlert
+}
+
+/** The label of a stored permission choice (a bot record's, or a conversation's). */
+function permissionChoiceLabel(choice: PermissionChoice, agent: AgentKind): string {
+  void agent
+  return choice === 'own' ? 'チャットの既定と同じ' : PERMISSION_MODE_LABELS[choice]
+}
 
 /**
  * The name prefilled into the settings add-account form: the same
@@ -1579,8 +1632,7 @@ function BotPanel(props: {
                   {
                     Icon: Shield,
                     title: '権限',
-                    value:
-                      bot.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'
+                    value: permissionChoiceLabel(bot.permissionMode, bot.agent)
                   },
                   {
                     Icon: Clock,
@@ -1843,7 +1895,7 @@ export default function App(): React.JSX.Element {
   const [showForm, setShowForm] = useState(false)
   const [name, setName] = useState('')
   const [agent, setAgent] = useState<AgentKind>('claude-code')
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
+  const [permissionMode, setPermissionMode] = useState<PermissionChoice>('own')
   const [purpose, setPurpose] = useState('')
   /** The top-level surface: the chat, or the settings shell (map §6). */
   const [view, setView] = useState<'chat' | 'settings'>('chat')
@@ -1873,6 +1925,22 @@ export default function App(): React.JSX.Element {
   const [loginCode, setLoginCode] = useState('')
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
   const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
+  /**
+   * Worker prompts parked with the owner, per bot (batch E item 3):
+   * approvals and questions a bot's workers routed here. Loaded on
+   * refresh and kept current by worker:prompt broadcasts.
+   */
+  const [workerPrompts, setWorkerPrompts] = useState<Record<string, WorkerPrompt[]>>({})
+  /**
+   * Composer permission overrides per bot: the choice the owner set
+   * in the composer picker. Absent = the conversation follows the
+   * bot record's choice (the main process holds the same rule).
+   */
+  const [composerChoices, setComposerChoices] = useState<
+    Record<string, PermissionChoice>
+  >({})
+  /** The host chat permission default (the record choice 'own' resolves through it). */
+  const [chatPermission, setChatPermission] = useState<PermissionChoice>('ask')
   /** Stored always-allow rules per bot, for the settings Permissions page. */
   const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
   /** The latest unresolved turn failure per bot, for the Needs you section. */
@@ -2025,6 +2093,21 @@ export default function App(): React.JSX.Element {
         // The section is a convenience display; the records are in main.
       }
     }
+    // Worker prompts parked before this window (re)loaded, and the
+    // host chat permission default for the settings 権限 group.
+    for (const bot of botList) {
+      try {
+        const list = await window.manta.listWorkerPrompts(bot.name)
+        setWorkerPrompts((prev) => ({ ...prev, [bot.name]: list }))
+      } catch {
+        // Live prompts still arrive as broadcasts; the records are in main.
+      }
+    }
+    try {
+      setChatPermission(await window.manta.getChatPermission())
+    } catch {
+      // The settings row keeps its last known value.
+    }
     // Load each bot's persisted conversation once. A bot that already has
     // in-memory messages (a live session this run) is left alone: those
     // messages are in the journal too, and replacing them would duplicate.
@@ -2157,6 +2240,34 @@ export default function App(): React.JSX.Element {
       setSchedules((prev) => ({ ...prev, [botName]: list }))
     })
     return off
+  }, [])
+
+  useEffect(() => {
+    const offPrompt = window.manta.onWorkerPrompt(({ prompt }) => {
+      setWorkerPrompts((prev) => {
+        const list = prev[prompt.botName] ?? []
+        if (list.some((item) => item.requestId === prompt.requestId)) return prev
+        return { ...prev, [prompt.botName]: [...list, prompt] }
+      })
+      if (prompt.botName !== selectedRef.current) {
+        setUnread((prev) => ({ ...prev, [prompt.botName]: true }))
+      }
+    })
+    const offResolved = window.manta.onWorkerPromptResolved(({ botName, requestId }) => {
+      setWorkerPrompts((prev) => ({
+        ...prev,
+        [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+      }))
+    })
+    const offFocus = window.manta.onFocusBot(({ botName }) => {
+      setView('chat')
+      setSelected(botName)
+    })
+    return () => {
+      offPrompt()
+      offResolved()
+      offFocus()
+    }
   }, [])
 
   useEffect(() => {
@@ -2747,6 +2858,110 @@ export default function App(): React.JSX.Element {
     await window.manta.dismissQuestion(botName, requestId)
   }
 
+  /** Answer a worker's parked approval (the worker waits on this). */
+  const handleWorkerApproval = async (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ): Promise<void> => {
+    setWorkerPrompts((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.respondWorkerApproval(botName, requestId, decision)
+  }
+
+  /** Answer a worker's parked question. */
+  const handleWorkerAnswerQuestion = async (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ): Promise<void> => {
+    setWorkerPrompts((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.respondWorkerQuestion(botName, requestId, answers)
+  }
+
+  /** Dismiss a worker's parked question without answering it. */
+  const handleWorkerDismissQuestion = async (
+    botName: string,
+    requestId: string
+  ): Promise<void> => {
+    setWorkerPrompts((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((item) => item.requestId !== requestId)
+    }))
+    await window.manta.dismissWorkerQuestion(botName, requestId)
+  }
+
+  /**
+   * The settings 権限 radio rows: write the bot record's choice. The
+   * live session is not dropped — the new choice applies from the
+   * next turn (a turn in flight finishes under its starting mode),
+   * and a conversation whose mode was set in the composer keeps it.
+   */
+  const handleSetBotPermission = async (choice: PermissionChoice): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const updated = await window.manta.setBotPermissionMode(botName, choice)
+      setBots((prev) => prev.map((bot) => (bot.name === botName ? updated : bot)))
+      botsRef.current = botsRef.current.map((bot) =>
+        bot.name === botName ? updated : bot
+      )
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** The composer picker: this conversation's own permission choice. */
+  const handleComposerPermission = async (choice: PermissionChoice): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setComposerChoices((prev) => ({ ...prev, [botName]: choice }))
+    await window.manta.setSessionPermissionMode(botName, choice)
+  }
+
+  /** The composer picker: return this conversation to the bot record's choice. */
+  const handleComposerReset = async (): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setComposerChoices((prev) => {
+      const next = { ...prev }
+      delete next[botName]
+      return next
+    })
+    await window.manta.clearSessionPermissionMode(botName)
+  }
+
+  /** The host chat permission default (settings 権限 group). */
+  const handleSetChatPermission = async (choice: PermissionChoice): Promise<void> => {
+    setChatPermission(choice)
+    await window.manta.setChatPermission(choice)
+  }
+
+  /** One of the bot's notification opt-in toggles (settings 通知 group). */
+  const handleToggleNotification = async (
+    key: keyof BotNotifications,
+    value: boolean
+  ): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const updated = await window.manta.setBotNotifications(botName, {
+        [key]: value
+      } as Partial<BotNotifications>)
+      setBots((prev) => prev.map((bot) => (bot.name === botName ? updated : bot)))
+      botsRef.current = botsRef.current.map((bot) =>
+        bot.name === botName ? updated : bot
+      )
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
   const handleRevokeRule = async (index: number): Promise<void> => {
     if (!current) return
     const botName = current.name
@@ -3137,7 +3352,13 @@ export default function App(): React.JSX.Element {
   /** The sidebar row's needs-attention badge, most urgent first. */
   const botAttention = (bot: BotSummary): BotAttention => {
     if ((approvals[bot.name] ?? []).length > 0) return 'approval'
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'approval')) {
+      return 'approval'
+    }
     if ((questions[bot.name] ?? []).length > 0) return 'question'
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'question')) {
+      return 'question'
+    }
     if (!bot.loginStatus.loggedIn) return 'auth'
     return null
   }
@@ -3145,7 +3366,13 @@ export default function App(): React.JSX.Element {
   /** The sidebar row's one-line state summary under the bot's name. */
   const botActivity = (bot: BotSummary): string => {
     if ((approvals[bot.name] ?? []).length > 0) return '承認待ちです'
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'approval')) {
+      return 'ワーカーの承認待ちです'
+    }
     if ((questions[bot.name] ?? []).length > 0) return '回答待ちです'
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'question')) {
+      return 'ワーカーの回答待ちです'
+    }
     if (busy[bot.name]) return '作業中…'
     if (bot.paused) return '一時停止中'
     if (!bot.loginStatus.loggedIn) return '未ログイン'
@@ -3175,6 +3402,30 @@ export default function App(): React.JSX.Element {
         botName: bot.name,
         kind: 'question',
         detail: first ? first.question : '回答待ちです',
+        approval: false
+      })
+    }
+    const botWorkerPrompts = workerPrompts[bot.name] ?? []
+    const workerApproval = botWorkerPrompts.find((prompt) => prompt.kind === 'approval')
+    if (workerApproval && workerApproval.kind === 'approval') {
+      needEntries.push({
+        key: `${bot.name}:worker-approval`,
+        botName: bot.name,
+        kind: 'approval',
+        detail: `ワーカー「${workerApproval.workerName}」の承認待ち：${workerApproval.toolName}`,
+        approval: true
+      })
+    }
+    const workerQuestion = botWorkerPrompts.find((prompt) => prompt.kind === 'question')
+    if (workerQuestion && workerQuestion.kind === 'question') {
+      const first = workerQuestion.questions[0]
+      needEntries.push({
+        key: `${bot.name}:worker-question`,
+        botName: bot.name,
+        kind: 'question',
+        detail: first
+          ? `ワーカー「${workerQuestion.workerName}」からの質問：${first.question}`
+          : 'ワーカーの回答待ちです',
         approval: false
       })
     }
@@ -3254,6 +3505,27 @@ export default function App(): React.JSX.Element {
   const currentMemory = current ? memory[current.name] : undefined
 
   const currentQuestion = currentQuestions[0] ?? null
+
+  /** The current bot's parked worker prompts, split by kind. */
+  const currentWorkerPrompts = current ? (workerPrompts[current.name] ?? []) : []
+  const currentWorkerApprovals = currentWorkerPrompts.filter(
+    (prompt) => prompt.kind === 'approval'
+  )
+  const currentWorkerQuestion = currentWorkerPrompts.find(
+    (prompt) => prompt.kind === 'question'
+  )
+  /** The composer slot's question: the bot's own first, then a worker's. */
+  const currentWorkerQuestionPending: PendingQuestion | null =
+    currentWorkerQuestion && currentWorkerQuestion.kind === 'question'
+      ? {
+          requestId: currentWorkerQuestion.requestId,
+          questions: currentWorkerQuestion.questions
+        }
+      : null
+  /** The current conversation's permission choice (composer override, else the record). */
+  const currentPermissionChoice: PermissionChoice = current
+    ? (composerChoices[current.name] ?? current.permissionMode)
+    : 'own'
 
   /** One settings-shell nav row (Orca's SettingsSidebar item anatomy). */
   const settingsNavItem = (
@@ -3469,7 +3741,7 @@ export default function App(): React.JSX.Element {
                 <>
                   <SettingsSection
                     title={current.name}
-                    description={`${agentLabel(current.agent)} · アカウント ${current.account} · ${current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}${current.paused ? ' · 一時停止中' : ''}`}
+                    description={`${agentLabel(current.agent)} · アカウント ${current.account} · ${permissionChoiceLabel(current.permissionMode, current.agent)}${current.paused ? ' · 一時停止中' : ''}`}
                   >
                     <SettingsGroup title="Bot">
                       <SettingsRow
@@ -3590,13 +3862,13 @@ export default function App(): React.JSX.Element {
                     </SettingsGroup>
                     <SettingsGroup
                       title="ワーカー"
-                      description="ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。ワーカーは無人で動くため、Ask の意味はエージェントごとに違います：Claude と Antigravity は確認が要る操作を自動で拒否し、Codex はワークスペース内の書込まで進みます（外への操作は自動拒否）。"
+                      description="ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。Ask のワーカーは、承認や質問が必要になると所有者に届けて回答を待ちます（待ち時間はそのタスクの実行時間内まで）。Auto はエージェント側のレビューが判断します。"
                     >
                       {current.workers.map((worker) => (
                         <SettingsRow
                           key={worker.name}
                           label={worker.name}
-                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${worker.permissionMode === 'full' ? 'Full access' : worker.agent === 'codex' ? 'Ask（ワークスペース内書込可）' : 'Ask（無人時は自動拒否）'} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
+                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
                         >
                           <Button
                             size="xs"
@@ -3645,16 +3917,12 @@ export default function App(): React.JSX.Element {
                             onValueChange={(value) =>
                               setWorkerPermission(value as PermissionMode)
                             }
-                            options={[
-                              {
-                                value: 'ask',
-                                label:
-                                  workerAgent === 'codex'
-                                    ? 'Ask（ワークスペース内は書込可・外は自動拒否）'
-                                    : 'Ask（無人時は自動拒否）'
-                              },
-                              { value: 'full', label: 'Full access' }
-                            ]}
+                            options={supportedPermissionModes(workerAgent).map(
+                              (mode) => ({
+                                value: mode,
+                                label: PERMISSION_MODE_LABELS[mode]
+                              })
+                            )}
                           />
                           <FormSelect
                             value={workerPlacement}
@@ -3925,16 +4193,74 @@ export default function App(): React.JSX.Element {
                         )}
                       </div>
                     </SettingsGroup>
-                    <SettingsGroup title="権限">
+                    <SettingsGroup
+                      title="権限"
+                      description="新しいセッションの開始時の権限です。それ以上の操作はセッション内で確認されます。変更は次のターンから反映されます（実行中のターンは開始時のモードのまま終わります）。コンポーザーでこの会話だけのモードを選んだ場合、その会話はここでの変更の影響を受けません。"
+                    >
+                      {(['own', ...supportedPermissionModes(current.agent)] as PermissionChoice[]).map(
+                        (choice) => {
+                          const active = current.permissionMode === choice
+                          const Icon =
+                            choice === 'own'
+                              ? Settings
+                              : PERMISSION_MODE_ICONS[choice as PermissionMode]
+                          return (
+                            <SettingsRow
+                              key={choice}
+                              label={
+                                choice === 'own'
+                                  ? 'チャットの既定と同じ'
+                                  : PERMISSION_MODE_LABELS[choice as PermissionMode]
+                              }
+                              description={
+                                choice === 'own'
+                                  ? `この Bot はチャットの既定（現在：${permissionChoiceLabel(chatPermission, current.agent)}）に従います`
+                                  : PERMISSION_MODE_DESCRIPTIONS[choice as PermissionMode]
+                              }
+                            >
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                aria-label={
+                                  choice === 'own'
+                                    ? 'チャットの既定と同じ'
+                                    : PERMISSION_MODE_LABELS[choice as PermissionMode]
+                                }
+                                onClick={() => void handleSetBotPermission(choice)}
+                                className={cn(
+                                  'flex size-7 items-center justify-center rounded-full border',
+                                  active
+                                    ? 'border-primary bg-primary text-primary-foreground'
+                                    : 'border-border text-muted-foreground hover:bg-foreground/5',
+                                  choice === 'full-access' &&
+                                    !active &&
+                                    'text-destructive'
+                                )}
+                              >
+                                <Icon className="size-3.5" />
+                              </button>
+                            </SettingsRow>
+                          )
+                        }
+                      )}
                       <SettingsRow
-                        label="権限モード"
-                        description="Bot 作成時に決まります（変更は未対応）"
+                        label="チャットの既定"
+                        description="アプリ全体の既定です。「チャットの既定と同じ」を選んだ Bot と会話に影響します"
                       >
-                        <span className="text-[13px] text-muted-foreground">
-                          {current.permissionMode === 'ask'
-                            ? 'Ask for approval'
-                            : 'Full access'}
-                        </span>
+                        <FormSelect
+                          value={chatPermission}
+                          onValueChange={(value) =>
+                            void handleSetChatPermission(value as PermissionChoice)
+                          }
+                          options={[
+                            { value: 'own', label: 'エージェント自身の設定' },
+                            ...PERMISSION_MODES.map((mode) => ({
+                              value: mode,
+                              label: PERMISSION_MODE_LABELS[mode]
+                            }))
+                          ]}
+                        />
                       </SettingsRow>
                       {currentRules.map((rule, index) => (
                         <SettingsRow
@@ -3960,6 +4286,44 @@ export default function App(): React.JSX.Element {
                           <span />
                         </SettingsRow>
                       )}
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="通知"
+                      description="デスクトップ通知は Bot ごとに任意です（既定はすべてオフ）。オフでも、対応が必要な Bot はドックのバッジと Needs you に静かに表示されます。"
+                    >
+                      {(
+                        [
+                          {
+                            key: 'needsPermission',
+                            label: '承認・回答が必要なとき',
+                            description: 'この Bot またはそのワーカーが承認や回答を待っているとき'
+                          },
+                          {
+                            key: 'taskComplete',
+                            label: 'タスクが完了したとき',
+                            description: 'スレッド・スケジュール実行・ワーカーのタスクが終わったとき'
+                          },
+                          {
+                            key: 'couldNotFinish',
+                            label: '完了できなかったとき',
+                            description: 'スケジュール実行やワーカーのタスクが失敗したとき'
+                          }
+                        ] as const
+                      ).map((row) => (
+                        <SettingsRow
+                          key={row.key}
+                          label={row.label}
+                          description={row.description}
+                        >
+                          <Switch
+                            checked={current.notifications[row.key]}
+                            onCheckedChange={(value) =>
+                              void handleToggleNotification(row.key, value)
+                            }
+                            aria-label={row.label}
+                          />
+                        </SettingsRow>
+                      ))}
                     </SettingsGroup>
                     <SettingsGroup
                       title="記憶"
@@ -4458,6 +4822,103 @@ export default function App(): React.JSX.Element {
                       </div>
                     </SecuritySurface>
                   ))}
+                  {currentWorkerApprovals.map(
+                    (prompt) =>
+                      prompt.kind === 'approval' && (
+                        <SecuritySurface key={prompt.requestId}>
+                          <div className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]">
+                            <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
+                              <div className="flex items-start gap-1.5">
+                                <Workflow className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
+                                <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
+                                  ワーカー「{prompt.workerName}」の承認待ち：
+                                  {prompt.toolName}
+                                </span>
+                              </div>
+                              <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
+                                {prompt.summary}
+                              </div>
+                              {prompt.alwaysAllowLabel && (
+                                <div className="pl-5 text-xs text-chat-foreground-faint">
+                                  常に許可の範囲：{prompt.alwaysAllowLabel}
+                                </div>
+                              )}
+                              {prompt.detail && prompt.detail !== '{}' && (
+                                <div className="pl-5">
+                                  <button
+                                    type="button"
+                                    className="inline-flex h-6 items-center gap-0.5 rounded-md px-1.5 text-xs font-medium text-chat-foreground-faint hover:bg-chat-foreground/5"
+                                    onClick={() =>
+                                      setApprovalDetailsOpen((prev) => ({
+                                        ...prev,
+                                        [prompt.requestId]: !prev[prompt.requestId]
+                                      }))
+                                    }
+                                  >
+                                    詳細
+                                    <ChevronDown
+                                      className={cn(
+                                        'size-3.5 transition-transform',
+                                        approvalDetailsOpen[prompt.requestId] &&
+                                          '-rotate-180'
+                                      )}
+                                    />
+                                  </button>
+                                  {approvalDetailsOpen[prompt.requestId] && (
+                                    <pre className="scrollbar-sleek mt-1 max-h-64 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface p-2 font-mono text-chat-code break-words whitespace-pre-wrap text-chat-foreground">
+                                      {prompt.detail}
+                                    </pre>
+                                  )}
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
+                                <Button
+                                  size="xs"
+                                  onClick={() =>
+                                    void handleWorkerApproval(
+                                      current.name,
+                                      prompt.requestId,
+                                      'allow'
+                                    )
+                                  }
+                                >
+                                  許可
+                                </Button>
+                                {prompt.alwaysAllowLabel && (
+                                  <Button
+                                    size="xs"
+                                    className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
+                                    onClick={() =>
+                                      void handleWorkerApproval(
+                                        current.name,
+                                        prompt.requestId,
+                                        'allow_always'
+                                      )
+                                    }
+                                  >
+                                    常に許可
+                                  </Button>
+                                )}
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="text-muted-foreground"
+                                  onClick={() =>
+                                    void handleWorkerApproval(
+                                      current.name,
+                                      prompt.requestId,
+                                      'deny'
+                                    )
+                                  }
+                                >
+                                  拒否
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        </SecuritySurface>
+                      )
+                  )}
                 </div>
               </div>
               {showJump && (
@@ -4617,6 +5078,17 @@ export default function App(): React.JSX.Element {
                     }
                     onDismiss={(requestId) => void handleDismissQuestion(requestId)}
                   />
+                ) : currentWorkerQuestionPending ? (
+                  <QuestionPanel
+                    key={currentWorkerQuestionPending.requestId}
+                    pending={currentWorkerQuestionPending}
+                    onAnswer={(requestId, answers) =>
+                      void handleWorkerAnswerQuestion(current.name, requestId, answers)
+                    }
+                    onDismiss={(requestId) =>
+                      void handleWorkerDismissQuestion(current.name, requestId)
+                    }
+                  />
                 ) : (
                   <div className="composer rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs">
                     <textarea
@@ -4655,11 +5127,82 @@ export default function App(): React.JSX.Element {
                       >
                         <Workflow className="size-4" />
                       </button>
-                      <span className="flex shrink-0 items-center rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-                        {current.permissionMode === 'ask'
-                          ? 'Ask for approval'
-                          : 'Full access'}
-                      </span>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="この会話の権限モード"
+                            title="この会話の権限モード"
+                            className={cn(
+                              'permission-chip flex shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                              currentPermissionChoice === 'full-access'
+                                ? 'text-destructive'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {(() => {
+                              const Icon =
+                                currentPermissionChoice === 'own'
+                                  ? Settings
+                                  : PERMISSION_MODE_ICONS[
+                                      currentPermissionChoice as PermissionMode
+                                    ]
+                              return <Icon className="size-3" />
+                            })()}
+                            {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-72">
+                          <DropdownMenuLabel>この会話の権限</DropdownMenuLabel>
+                          {composerChoices[current.name] !== undefined && (
+                            <>
+                              <DropdownMenuItem onSelect={() => void handleComposerReset()}>
+                                <span className="flex flex-col">
+                                  <span>Bot の設定に戻す</span>
+                                  <span className="text-xs text-muted-foreground">
+                                    現在：{permissionChoiceLabel(current.permissionMode, current.agent)}
+                                  </span>
+                                </span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                            </>
+                          )}
+                          <DropdownMenuRadioGroup
+                            value={currentPermissionChoice}
+                            onValueChange={(value) =>
+                              void handleComposerPermission(value as PermissionChoice)
+                            }
+                          >
+                            {supportedPermissionModes(current.agent).map((mode) => {
+                              const Icon = PERMISSION_MODE_ICONS[mode]
+                              return (
+                                <DropdownMenuRadioItem key={mode} value={mode}>
+                                  <span className="flex items-start gap-1.5">
+                                    <Icon
+                                      className={cn(
+                                        'mt-0.5 size-3.5 shrink-0',
+                                        mode === 'full-access' && 'text-destructive'
+                                      )}
+                                    />
+                                    <span className="flex flex-col">
+                                      <span
+                                        className={cn(
+                                          mode === 'full-access' && 'text-destructive'
+                                        )}
+                                      >
+                                        {PERMISSION_MODE_LABELS[mode]}
+                                      </span>
+                                      <span className="text-xs text-muted-foreground">
+                                        {PERMISSION_MODE_DESCRIPTIONS[mode]}
+                                      </span>
+                                    </span>
+                                  </span>
+                                </DropdownMenuRadioItem>
+                              )
+                            })}
+                          </DropdownMenuRadioGroup>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                       <span className="flex-1" />
                       {currentBusy && (
                         <Button
@@ -4754,8 +5297,19 @@ export default function App(): React.JSX.Element {
                 className="w-full"
                 value={agent}
                 onValueChange={(value) => {
-                  setAgent(value as AgentKind)
+                  const next = value as AgentKind
+                  setAgent(next)
                   setAccountChoice(NEW_ACCOUNT)
+                  // A mode the new agent does not offer falls back to
+                  // the inherit choice rather than a hidden fallback.
+                  if (
+                    permissionMode !== 'own' &&
+                    !supportedPermissionModes(next).includes(
+                      permissionMode as PermissionMode
+                    )
+                  ) {
+                    setPermissionMode('own')
+                  }
                 }}
                 options={AGENT_KINDS.map((kind) => ({
                   value: kind,
@@ -4768,10 +5322,13 @@ export default function App(): React.JSX.Element {
               <FormSelect
                 className="w-full"
                 value={permissionMode}
-                onValueChange={(value) => setPermissionMode(value as PermissionMode)}
+                onValueChange={(value) => setPermissionMode(value as PermissionChoice)}
                 options={[
-                  { value: 'ask', label: 'Ask for approval' },
-                  { value: 'full', label: 'Full access' }
+                  { value: 'own', label: 'チャットの既定と同じ' },
+                  ...supportedPermissionModes(agent).map((mode) => ({
+                    value: mode,
+                    label: PERMISSION_MODE_LABELS[mode]
+                  }))
                 ]}
               />
             </div>
