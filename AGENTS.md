@@ -11,6 +11,11 @@ making design decisions.
   going without asking for approval at each step.
 - Verify with `npm run build` (includes typecheck). Do not run UI automation
   tests on the owner's machine.
+- Development is benchmark-driven: `docs/BENCHMARK.md` lists the acceptance
+  criteria derived from Orca Bot's behavior. Work the gaps in order, verify
+  each item against the benchmark, and update its status in the same commit.
+  The owner reviews milestones only — do not push detail decisions to them
+  one by one.
 
 ## Core invariants (do not break these)
 
