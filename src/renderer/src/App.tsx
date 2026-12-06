@@ -10,13 +10,15 @@ import type {
   AgentKind,
   ApprovalDecision,
   BotSummary,
+  DispatchSummary,
   FailureInfo,
   JournalMessage,
   LoginTarget,
   PermissionMode,
   PermissionRule,
   QuestionAnswers,
-  QuestionPrompt
+  QuestionPrompt,
+  WorkerPlacement
 } from './types'
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
@@ -36,6 +38,16 @@ type ChatItem =
       detail?: string
       state: 'running' | 'completed' | 'failed'
       open: boolean
+    }
+  | {
+      /**
+       * A worker dispatch card. The card's data lives in the dispatches
+       * state (loaded from the main process's records and kept current
+       * by worker events); the chat item only marks where in the
+       * conversation the dispatch belongs.
+       */
+      kind: 'worker'
+      dispatchId: string
     }
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
@@ -521,6 +533,97 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
   )
 }
 
+function placementLabel(placement: WorkerPlacement): string {
+  switch (placement) {
+    case 'current':
+      return 'そのフォルダで実行'
+    case 'new-child':
+      return 'Bot ホーム配下にワークツリー'
+    case 'new-top-level':
+      return 'ワークツリー（ホスト管理）'
+  }
+}
+
+/**
+ * One worker dispatch as a card in the chat: who ran what where, its
+ * status, and — when done — the worker's final output. A worktree
+ * dispatch keeps its worktree until the owner discards it here.
+ */
+function WorkerCard(props: {
+  dispatch: DispatchSummary
+  onDiscard: (dispatchId: string) => void
+}): React.JSX.Element {
+  const { dispatch } = props
+  const mark =
+    dispatch.status === 'running' ? '…' : dispatch.status === 'failed' ? '✗' : '✓'
+  const statusLabel =
+    dispatch.status === 'running'
+      ? '実行中'
+      : dispatch.status === 'failed'
+        ? '失敗'
+        : '完了'
+  return (
+    <div className={`worker-card ${dispatch.status}`}>
+      <div className="worker-card-head">
+        <span className="tool-state">{mark}</span>
+        <span className="worker-card-title">
+          ワーカー「{dispatch.workerName}」 · {dispatch.projectName}
+        </span>
+        <span className="worker-card-status">{statusLabel}</span>
+      </div>
+      <div className="worker-card-task">{dispatch.task}</div>
+      <div className="worker-card-meta">
+        {agentLabel(dispatch.agent)} · アカウント {dispatch.account} · 作業場所{' '}
+        {dispatch.workdir}
+        {dispatch.branch ? ` · ブランチ ${dispatch.branch}` : ''}
+        {dispatch.effectivePlacement === 'worktree' && dispatch.placement === 'current'
+          ? ' · リポジトリのためワークツリーで実行'
+          : ''}
+      </div>
+      {dispatch.status === 'done' && dispatch.resultText && (
+        <div className="worker-card-result">
+          <MarkdownMessage text={dispatch.resultText} />
+          {dispatch.resultTruncated && dispatch.resultFile && (
+            <div className="worker-card-note">
+              結果が長いため省略されました。全文： {dispatch.resultFile}
+            </div>
+          )}
+        </div>
+      )}
+      {dispatch.status === 'done' && !dispatch.resultText && (
+        <div className="worker-card-note">（出力はありませんでした）</div>
+      )}
+      {dispatch.status === 'failed' && (
+        <div className="worker-card-error">
+          {dispatch.errorMessage ?? 'ワーカーが失敗しました。'}
+          {dispatch.failure?.kind === 'not_authenticated' && (
+            <div className="worker-card-note">
+              ワーカーのアカウント（{dispatch.account}）が未ログインのようです。
+              アカウント欄からログインしてください。
+            </div>
+          )}
+        </div>
+      )}
+      {dispatch.effectivePlacement === 'worktree' && (
+        <div className="worker-card-actions">
+          {dispatch.discarded ? (
+            <span className="worker-card-note">ワークツリーは破棄済みです</span>
+          ) : (
+            <button
+              className="header-button"
+              disabled={dispatch.status === 'running'}
+              title="ワークツリーとブランチを削除します（変更は失われます）"
+              onClick={() => props.onDiscard(dispatch.id)}
+            >
+              ワークツリーを破棄
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
@@ -555,6 +658,22 @@ export default function App(): React.JSX.Element {
   const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
   /** Stored always-allow rules per bot, for the rules bar. */
   const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
+  /** Worker dispatch records per bot, for the chat's worker cards. */
+  const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
+  /** The dispatch form (from the chat, to one of the bot's workers). */
+  const [showDispatch, setShowDispatch] = useState(false)
+  const [dispatchWorker, setDispatchWorker] = useState('')
+  const [dispatchProject, setDispatchProject] = useState('')
+  const [dispatchTask, setDispatchTask] = useState('')
+  const [dispatchError, setDispatchError] = useState<string | null>(null)
+  /** The settings surface's project/worker editing state. */
+  const [projectPath, setProjectPath] = useState('')
+  const [workerName, setWorkerName] = useState('')
+  const [workerAgent, setWorkerAgent] = useState<AgentKind>('claude-code')
+  const [workerAccount, setWorkerAccount] = useState('')
+  const [workerModel, setWorkerModel] = useState('')
+  const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
+  const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
   const [draft, setDraft] = useState('')
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const botsRef = useRef<BotSummary[]>([])
@@ -586,6 +705,18 @@ export default function App(): React.JSX.Element {
         // Rules are a convenience display; the main process enforces them.
       }
     }
+    // The bot's worker dispatch records, for the worker cards. Loaded
+    // on every refresh (records change outside session events too —
+    // e.g. a stale run settled at startup); live updates arrive as
+    // worker events between refreshes.
+    for (const bot of botList) {
+      try {
+        const list = await window.manta.listDispatches(bot.name)
+        setDispatches((prev) => ({ ...prev, [bot.name]: list }))
+      } catch {
+        // Cards are a convenience display; the records are in main.
+      }
+    }
     // Load each bot's persisted conversation once. A bot that already has
     // in-memory messages (a live session this run) is left alone: those
     // messages are in the journal too, and replacing them would duplicate.
@@ -597,35 +728,48 @@ export default function App(): React.JSX.Element {
         if (history.length > 0) {
           setMessages((prev) => {
             if ((prev[bot.name] ?? []).length > 0) return prev
-            return {
-              ...prev,
-              [bot.name]: history.map((entry, index): ChatItem =>
-                entry.role === 'tool'
-                  ? {
-                      kind: 'tool',
-                      id: `history-${index}`,
-                      tool: entry.toolName ?? 'tool',
-                      summary: entry.text,
-                      state: entry.failed ? 'failed' : 'completed',
-                      open: false
-                    }
-                  : {
-                      kind: 'message',
-                      role: entry.role,
-                      text: entry.text,
-                      ...(entry.failureKind
-                        ? {
-                            failure: {
-                              kind: entry.failureKind,
-                              ...(entry.failureResetsAt
-                                ? { resetsAt: entry.failureResetsAt }
-                                : {})
-                            }
-                          }
-                        : {})
-                    }
-              )
-            }
+            const items: ChatItem[] = []
+            const seenDispatches = new Set<string>()
+            history.forEach((entry, index) => {
+              if (entry.role === 'tool') {
+                items.push({
+                  kind: 'tool',
+                  id: `history-${index}`,
+                  tool: entry.toolName ?? 'tool',
+                  summary: entry.text,
+                  state: entry.failed ? 'failed' : 'completed',
+                  open: false
+                })
+              } else if (entry.role === 'worker') {
+                // All journal lines of one dispatch fold into a single
+                // card at the dispatch's position; the card's state
+                // comes from the dispatch record.
+                if (entry.dispatchId) {
+                  if (seenDispatches.has(entry.dispatchId)) return
+                  seenDispatches.add(entry.dispatchId)
+                  items.push({ kind: 'worker', dispatchId: entry.dispatchId })
+                } else {
+                  items.push({ kind: 'message', role: 'system', text: entry.text })
+                }
+              } else {
+                items.push({
+                  kind: 'message',
+                  role: entry.role,
+                  text: entry.text,
+                  ...(entry.failureKind
+                    ? {
+                        failure: {
+                          kind: entry.failureKind,
+                          ...(entry.failureResetsAt
+                            ? { resetsAt: entry.failureResetsAt }
+                            : {})
+                        }
+                      }
+                    : {})
+                })
+              }
+            })
+            return { ...prev, [bot.name]: items }
           })
         }
       } catch {
@@ -638,6 +782,33 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => {
+    const off = window.manta.onWorkerEvent(({ botName, dispatch }) => {
+      setDispatches((prev) => {
+        const list = prev[botName] ?? []
+        const index = list.findIndex((entry) => entry.id === dispatch.id)
+        const next =
+          index >= 0
+            ? list.map((entry) => (entry.id === dispatch.id ? dispatch : entry))
+            : [...list, dispatch]
+        return { ...prev, [botName]: next }
+      })
+      // The card joins the chat at the end (a dispatch is always "now"
+      // live); restored conversations place it from the journal.
+      setMessages((prev) => {
+        const items = prev[botName] ?? []
+        if (items.some((item) => item.kind === 'worker' && item.dispatchId === dispatch.id)) {
+          return prev
+        }
+        return {
+          ...prev,
+          [botName]: [...items, { kind: 'worker', dispatchId: dispatch.id }]
+        }
+      })
+    })
+    return off
+  }, [])
 
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
@@ -851,10 +1022,28 @@ export default function App(): React.JSX.Element {
     ? (queues[current.name] ?? { items: [], held: false })
     : { items: [], held: false }
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
+  const currentDispatches = current ? (dispatches[current.name] ?? []) : []
+  const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
+  /** The dispatch form's effective choices (fall back to the first option). */
+  const effectiveDispatchWorker =
+    current && current.workers.some((worker) => worker.name === dispatchWorker)
+      ? dispatchWorker
+      : (current?.workers[0]?.name ?? '')
+  const effectiveDispatchProject =
+    current && current.projects.some((project) => project.path === dispatchProject)
+      ? dispatchProject
+      : (current?.defaultProject ?? current?.projects[0]?.path ?? '')
+  /** Accounts the worker form's agent can use, and its effective choice. */
+  const workerAccounts = accounts.filter((account) => account.provider === workerAgent)
+  const effectiveWorkerAccount = workerAccounts.some(
+    (account) => account.name === workerAccount
+  )
+    ? workerAccount
+    : (workerAccounts[0]?.name ?? '')
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [currentMessages, currentBusy])
+  }, [currentMessages, currentBusy, currentDispatches])
 
   // Opening a first-run bot's chat sends its creation kickoff. The main
   // process guards every repeat (paused, busy, already answered, both
@@ -1151,6 +1340,125 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const handleAddProject = async (): Promise<void> => {
+    if (!current || !projectPath.trim()) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotProjects(
+        current.name,
+        [
+          ...current.projects.map((project) => ({ path: project.path, name: project.name })),
+          { path: projectPath.trim() }
+        ],
+        current.defaultProject
+      )
+      setProjectPath('')
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleRemoveProject = async (path: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotProjects(
+        current.name,
+        current.projects
+          .filter((project) => project.path !== path)
+          .map((project) => ({ path: project.path, name: project.name })),
+        current.defaultProject === path ? null : current.defaultProject
+      )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleSetDefaultProject = async (path: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotProjects(
+        current.name,
+        current.projects.map((project) => ({ path: project.path, name: project.name })),
+        path
+      )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleAddWorker = async (): Promise<void> => {
+    if (!current || !workerName.trim()) return
+    if (!effectiveWorkerAccount) {
+      setSettingsError('ワーカーに使うアカウントがありません。先にアカウントを作成してください。')
+      return
+    }
+    setSettingsError(null)
+    try {
+      await window.manta.setBotWorkers(current.name, [
+        ...current.workers,
+        {
+          name: workerName.trim(),
+          agent: workerAgent,
+          account: effectiveWorkerAccount,
+          model: workerModel.trim() || null,
+          permissionMode: workerPermission,
+          placement: workerPlacement
+        }
+      ])
+      setWorkerName('')
+      setWorkerModel('')
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleRemoveWorker = async (workerName: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotWorkers(
+        current.name,
+        current.workers.filter((worker) => worker.name !== workerName)
+      )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleDispatch = async (): Promise<void> => {
+    if (!current || !effectiveDispatchWorker || !effectiveDispatchProject) return
+    if (!dispatchTask.trim()) return
+    setDispatchError(null)
+    try {
+      await window.manta.dispatchWorker(
+        current.name,
+        effectiveDispatchWorker,
+        effectiveDispatchProject,
+        dispatchTask
+      )
+      setDispatchTask('')
+      setShowDispatch(false)
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleDiscardDispatch = async (dispatchId: string): Promise<void> => {
+    if (!current) return
+    try {
+      await window.manta.discardDispatch(current.name, dispatchId)
+    } catch {
+      // The card keeps its last known state; the record is unchanged.
+    }
+  }
+
   const handleSend = async (): Promise<void> => {
     if (!current || !draft.trim()) return
     const botName = current.name
@@ -1440,6 +1748,13 @@ export default function App(): React.JSX.Element {
               >
                 設定
               </button>
+              <button
+                className="header-button"
+                onClick={() => setShowDispatch((v) => !v)}
+                title="この Bot のワーカーにプロジェクト作業を依頼する"
+              >
+                ワーカーに依頼
+              </button>
             </div>
             {showSettings && (
               <div className="settings-panel">
@@ -1491,6 +1806,125 @@ export default function App(): React.JSX.Element {
                     {current.paused ? '再開する' : '一時停止する'}
                   </button>
                 </div>
+                <div className="settings-section">プロジェクト</div>
+                {current.projects.map((project) => (
+                  <div key={project.path} className="settings-row">
+                    <span className="settings-label">{project.name}</span>
+                    <span className="settings-state">
+                      {project.kind === 'git' ? 'Git' : 'フォルダ'} · {project.path}
+                      {current.defaultProject === project.path ? ' · 既定' : ''}
+                    </span>
+                    <span className="chat-header-spacer" />
+                    {current.defaultProject !== project.path && (
+                      <button
+                        className="header-button"
+                        onClick={() => void handleSetDefaultProject(project.path)}
+                      >
+                        既定にする
+                      </button>
+                    )}
+                    <button
+                      className="header-button"
+                      onClick={() => void handleRemoveProject(project.path)}
+                    >
+                      削除
+                    </button>
+                  </div>
+                ))}
+                <div className="settings-row">
+                  <span className="settings-label">追加</span>
+                  <input
+                    value={projectPath}
+                    onChange={(e) => setProjectPath(e.target.value)}
+                    placeholder="/Users/you/src/project"
+                  />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleAddProject()}
+                    disabled={!projectPath.trim()}
+                  >
+                    プロジェクトを追加
+                  </button>
+                </div>
+                <div className="settings-section">ワーカー</div>
+                {current.workers.map((worker) => (
+                  <div key={worker.name} className="settings-row">
+                    <span className="settings-label">{worker.name}</span>
+                    <span className="settings-state">
+                      {agentLabel(worker.agent)} · {worker.account} ·{' '}
+                      {worker.permissionMode === 'full' ? 'Full access' : 'Ask'} ·{' '}
+                      {placementLabel(worker.placement)}
+                      {worker.model ? ` · ${worker.model}` : ''}
+                    </span>
+                    <span className="chat-header-spacer" />
+                    <button
+                      className="header-button"
+                      onClick={() => void handleRemoveWorker(worker.name)}
+                    >
+                      削除
+                    </button>
+                  </div>
+                ))}
+                <div className="settings-row">
+                  <span className="settings-label">追加</span>
+                  <input
+                    value={workerName}
+                    onChange={(e) => setWorkerName(e.target.value)}
+                    placeholder="worker-name"
+                  />
+                  <select
+                    value={workerAgent}
+                    onChange={(e) => setWorkerAgent(e.target.value as AgentKind)}
+                  >
+                    <option value="claude-code">Claude Code</option>
+                    <option value="codex">Codex</option>
+                    <option value="antigravity">Antigravity</option>
+                  </select>
+                  <select
+                    value={effectiveWorkerAccount}
+                    onChange={(e) => setWorkerAccount(e.target.value)}
+                  >
+                    {workerAccounts.map((account) => (
+                      <option key={account.name} value={account.name}>
+                        {account.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label" />
+                  <input
+                    value={workerModel}
+                    onChange={(e) => setWorkerModel(e.target.value)}
+                    placeholder="モデル（任意）"
+                  />
+                  <select
+                    value={workerPermission}
+                    onChange={(e) => setWorkerPermission(e.target.value as PermissionMode)}
+                  >
+                    <option value="ask">Ask（無人時は自動拒否）</option>
+                    <option value="full">Full access</option>
+                  </select>
+                  <select
+                    value={workerPlacement}
+                    onChange={(e) => setWorkerPlacement(e.target.value as WorkerPlacement)}
+                  >
+                    <option value="new-top-level">ワークツリー（ホスト管理）</option>
+                    <option value="new-child">Bot ホーム配下にワークツリー</option>
+                    <option value="current">そのフォルダで実行</option>
+                  </select>
+                  <button
+                    className="header-button"
+                    onClick={() => void handleAddWorker()}
+                    disabled={!workerName.trim() || !effectiveWorkerAccount}
+                  >
+                    ワーカーを追加
+                  </button>
+                </div>
+                <div className="settings-note">
+                  ワーカーは Bot と別のエージェント・アカウントで動けます。Git
+                  リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。
+                </div>
                 <div className="settings-row">
                   <span className="settings-label">削除</span>
                   {!deleteConfirm ? (
@@ -1541,6 +1975,18 @@ export default function App(): React.JSX.Element {
                     item={item}
                     onToggle={() => current && toggleTool(current.name, item.id)}
                   />
+                ) : item.kind === 'worker' ? (
+                  dispatchById.get(item.dispatchId) ? (
+                    <WorkerCard
+                      key={`worker-${item.dispatchId}`}
+                      dispatch={dispatchById.get(item.dispatchId)!}
+                      onDiscard={(dispatchId) => void handleDiscardDispatch(dispatchId)}
+                    />
+                  ) : (
+                    <div key={`worker-${item.dispatchId}`} className="worker-card">
+                      <div className="worker-card-task">ワーカーの記録を読み込んでいます…</div>
+                    </div>
+                  )
                 ) : (
                   <div key={index} className={`message ${item.role}`}>
                     {item.role === 'assistant' && item.text ? (
@@ -1679,6 +2125,73 @@ export default function App(): React.JSX.Element {
                 >
                   再開する
                 </button>
+              </div>
+            )}
+            {showDispatch && (
+              <div className="dispatch-panel">
+                <div className="dispatch-head">
+                  <span className="approval-title">ワーカーに作業を依頼</span>
+                  <span className="chat-header-spacer" />
+                  <button
+                    className="header-button"
+                    onClick={() => setShowDispatch(false)}
+                  >
+                    閉じる
+                  </button>
+                </div>
+                {current.workers.length === 0 || current.projects.length === 0 ? (
+                  <div className="settings-note">
+                    依頼にはワーカーとプロジェクトが必要です。「設定」から
+                    プロジェクトとワーカーを追加してください。
+                  </div>
+                ) : (
+                  <>
+                    <div className="dispatch-row">
+                      <select
+                        value={effectiveDispatchWorker}
+                        onChange={(e) => setDispatchWorker(e.target.value)}
+                      >
+                        {current.workers.map((worker) => (
+                          <option key={worker.name} value={worker.name}>
+                            {worker.name}（{agentLabel(worker.agent)} · {worker.account}）
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={effectiveDispatchProject}
+                        onChange={(e) => setDispatchProject(e.target.value)}
+                      >
+                        {current.projects.map((project) => (
+                          <option key={project.path} value={project.path}>
+                            {project.name}（{project.kind === 'git' ? 'Git' : 'フォルダ'}）
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <textarea
+                      value={dispatchTask}
+                      onChange={(e) => setDispatchTask(e.target.value)}
+                      placeholder="ワーカーへの作業内容（例： README の誤字を直して）"
+                      rows={3}
+                      autoFocus
+                    />
+                    {dispatchError && <div className="form-error">{dispatchError}</div>}
+                    <div className="dispatch-row">
+                      <span className="settings-note">
+                        Git リポジトリでは新しいワークツリーで作業します。結果は
+                        このチャットに戻ります。
+                      </span>
+                      <span className="chat-header-spacer" />
+                      <button
+                        className="header-button"
+                        onClick={() => void handleDispatch()}
+                        disabled={!dispatchTask.trim()}
+                      >
+                        依頼する
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
             <div className="composer">

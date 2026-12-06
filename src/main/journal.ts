@@ -10,9 +10,11 @@ import { FAILURE_KINDS, type FailureKind } from './failures'
  *
  * - `conversation.jsonl` — the chat journal: one JSON object per line,
  *   appended as the conversation happens (user messages, the assistant
- *   text of each turn, system/error lines, and one compact line per
- *   completed tool call). Append-only, the way Orca's conversation
- *   journal is; rows are never rewritten.
+ *   text of each turn, system/error lines, one compact line per
+ *   completed tool call, and worker dispatch lines — the task when a
+ *   worker is dispatched and its result, or a pointer to it, when it
+ *   finishes). Append-only, the way Orca's conversation journal is;
+ *   rows are never rewritten.
  * - `session.json` — the provider session handles (Claude session id /
  *   Codex thread id) so a conversation can resume after an app restart.
  *
@@ -23,10 +25,22 @@ import { FAILURE_KINDS, type FailureKind } from './failures'
  */
 
 export interface JournalMessage {
-  role: 'user' | 'assistant' | 'system' | 'tool'
+  role: 'user' | 'assistant' | 'system' | 'tool' | 'worker'
   text: string
   /** ISO timestamp of when the line was recorded. */
   at: string
+  /**
+   * Worker entries (role 'worker') only: the dispatch this line belongs
+   * to, and the dispatch's status at the time of the line ('running' on
+   * the dispatch line, 'done' / 'failed' on the completion line). The
+   * chat folds all lines of one dispatch into a single worker card,
+   * whose live state comes from the dispatch record (see workers.ts);
+   * these lines are the compact durable record of the task and its
+   * result (or a pointer to the full result file). Optional and
+   * additive — older readers simply ignore them.
+   */
+  dispatchId?: string
+  workerStatus?: string
   /**
    * Tool entries (role 'tool') only: the tool's display name, and whether
    * the call failed. One journal line is written per completed tool call,
@@ -68,7 +82,8 @@ function isJournalMessage(value: unknown): value is JournalMessage {
     (record['role'] === 'user' ||
       record['role'] === 'assistant' ||
       record['role'] === 'system' ||
-      record['role'] === 'tool') &&
+      record['role'] === 'tool' ||
+      record['role'] === 'worker') &&
     typeof record['text'] === 'string'
   )
 }
@@ -108,6 +123,12 @@ export function loadJournal(botName: string): JournalMessage[] {
         }
         if (typeof parsed.failureResetsAt === 'string' && parsed.failureResetsAt) {
           message.failureResetsAt = parsed.failureResetsAt
+        }
+        if (typeof parsed.dispatchId === 'string' && parsed.dispatchId) {
+          message.dispatchId = parsed.dispatchId
+        }
+        if (typeof parsed.workerStatus === 'string' && parsed.workerStatus) {
+          message.workerStatus = parsed.workerStatus
         }
         messages.push(message)
       }

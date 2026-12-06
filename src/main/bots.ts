@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -6,10 +7,11 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  statSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import {
   accountDir,
   accountEnv,
@@ -24,13 +26,53 @@ import type { AccountIdentity, LoginStatus } from './auth'
 export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
 export type PermissionMode = 'ask' | 'full'
 
+/**
+ * What a registered project folder is, detected at registration and
+ * again at dispatch (a folder can gain or lose its .git in between):
+ * a git repository (or a folder inside one) gets worktrees; a plain
+ * folder is worked in place.
+ */
+export type ProjectKind = 'git' | 'folder'
+
 export interface ProjectRef {
   path: string
+  /** Display name; defaults to the folder's base name. */
+  name: string
+  kind: ProjectKind
 }
+
+/**
+ * Where a worker runs, chosen per worker definition (DESIGN.md §7,
+ * following Orca's worker-start --worktree):
+ * - `current`: the place itself. In Manta this takes effect for plain
+ *   folders (and the bot home class of work); repository work always
+ *   cuts a worktree, so for a git project `current` resolves to
+ *   `new-top-level` and the dispatch record keeps both values.
+ * - `new-child`: a fresh worktree under the dispatching bot's home.
+ * - `new-top-level`: a fresh worktree under the host's worktree area
+ *   (<MANTA_HOME>/worktrees/<bot>/<dispatch>), parentless.
+ */
+export type WorkerPlacement = 'current' | 'new-child' | 'new-top-level'
 
 export interface WorkerDefinition {
   name: string
   agent: AgentKind
+  /**
+   * Name of the account (under this worker's provider) the worker runs
+   * on. May differ from the bot's own account — that is the point of a
+   * worker (DESIGN.md §7). Physically separated the same way: the
+   * account's env pins the worker process to the account folder.
+   */
+  account: string
+  /** The model id the worker runs on, or null for the agent's default. */
+  model: string | null
+  /**
+   * The worker's own permission mode. Workers run unattended in v1 —
+   * there is no interactive approval channel — so `ask` means each
+   * provider's unattended-ask behavior (see workers.ts).
+   */
+  permissionMode: PermissionMode
+  placement: WorkerPlacement
 }
 
 export interface BotDefinition {
@@ -282,6 +324,14 @@ function readBot(name: string): BotDefinition | null {
     if (typeof parsed.account !== 'string' || parsed.account === '') {
       migrateLegacyAccount(parsed)
     }
+    parsed.projects = normalizeProjects(parsed.projects)
+    parsed.workers = normalizeWorkers(parsed, parsed.workers)
+    if (
+      parsed.defaultProject !== null &&
+      !parsed.projects.some((project) => project.path === parsed.defaultProject)
+    ) {
+      parsed.defaultProject = parsed.projects[0]?.path ?? null
+    }
     return parsed
   } catch {
     return null
@@ -408,6 +458,203 @@ export function getBot(name: string): BotDefinition | null {
   return readBot(name)
 }
 
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Project entries read back with their display fields filled in: a
+ * missing name becomes the folder's base name, a missing kind reads as
+ * a plain folder (registration always writes a detected kind, and
+ * dispatch re-detects before choosing a worktree anyway). Entries
+ * without a usable path, and duplicates, are dropped.
+ */
+function normalizeProjects(raw: unknown): ProjectRef[] {
+  if (!Array.isArray(raw)) return []
+  const projects: ProjectRef[] = []
+  for (const entry of raw) {
+    if (!isRecordValue(entry)) continue
+    const path = entry['path']
+    if (typeof path !== 'string' || !path) continue
+    if (projects.some((project) => project.path === path)) continue
+    const name = entry['name']
+    projects.push({
+      path,
+      name: typeof name === 'string' && name.trim() ? name : basename(path),
+      kind: entry['kind'] === 'git' ? 'git' : 'folder'
+    })
+  }
+  return projects
+}
+
+/**
+ * Worker entries read back with defaults, the way the other bot fields
+ * are read: a worker written before accounts were part of the shape
+ * runs on the bot's own account, `ask` is the permission default, and
+ * `new-top-level` the placement default. Entries whose identity (name
+ * or agent) is unusable are dropped — a worker that cannot be named
+ * cannot be dispatched to.
+ */
+function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] {
+  if (!Array.isArray(raw)) return []
+  const workers: WorkerDefinition[] = []
+  for (const entry of raw) {
+    if (!isRecordValue(entry)) continue
+    const name = entry['name']
+    const agent = entry['agent']
+    if (typeof name !== 'string' || !isValidBotName(name)) continue
+    if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'antigravity') continue
+    if (workers.some((worker) => worker.name === name)) continue
+    const account = entry['account']
+    const model = entry['model']
+    const placement = entry['placement']
+    workers.push({
+      name,
+      agent,
+      account: typeof account === 'string' && account ? account : bot.account,
+      model: typeof model === 'string' && model ? model : null,
+      permissionMode: entry['permissionMode'] === 'full' ? 'full' : 'ask',
+      placement:
+        placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
+          ? placement
+          : 'new-top-level'
+    })
+  }
+  return workers
+}
+
+/**
+ * Whether a folder is a git repository (or inside one), asked of git
+ * itself at registration time. Dispatch asks again — a folder can gain
+ * or lose its .git after it was registered.
+ */
+export function detectProjectKind(path: string): ProjectKind {
+  try {
+    execFileSync('git', ['-C', path, 'rev-parse', '--git-dir'], { stdio: 'ignore' })
+    return 'git'
+  } catch {
+    return 'folder'
+  }
+}
+
+/**
+ * Replace a bot's registered projects (and optionally its default).
+ * Every path must be an existing directory — registration is the moment
+ * a typo is cheap to catch — and its kind is detected now (dispatch
+ * re-detects). The default must be one of the registered paths.
+ */
+export function updateBotProjects(
+  name: string,
+  input: Array<{ path: string; name?: string }>,
+  defaultProject?: string | null
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const projects: ProjectRef[] = []
+  for (const entry of input) {
+    const path = typeof entry?.path === 'string' ? entry.path.trim() : ''
+    if (!path || !isAbsolute(path)) {
+      throw new Error(`Project path must be absolute: ${entry?.path ?? ''}`)
+    }
+    let stat
+    try {
+      stat = statSync(path)
+    } catch {
+      throw new Error(`Project folder does not exist: ${path}`)
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Project path is not a folder: ${path}`)
+    }
+    if (projects.some((project) => project.path === path)) continue
+    const display = typeof entry.name === 'string' ? entry.name.trim() : ''
+    projects.push({ path, name: display || basename(path), kind: detectProjectKind(path) })
+  }
+  if (defaultProject !== undefined) {
+    if (defaultProject !== null && !projects.some((p) => p.path === defaultProject)) {
+      throw new Error(`Default project is not registered: ${defaultProject}`)
+    }
+    bot.defaultProject = defaultProject
+  } else if (
+    bot.defaultProject !== null &&
+    !projects.some((p) => p.path === bot.defaultProject)
+  ) {
+    bot.defaultProject = projects[0]?.path ?? null
+  }
+  bot.projects = projects
+  writeBot(bot)
+  return bot
+}
+
+/** Validate a model id the way bot models are validated; null means default. */
+export function validateModelId(model: string | null | undefined): string | null {
+  const trimmed = typeof model === 'string' ? model.trim() : ''
+  if (trimmed && (trimmed.length > 200 || /[\s\u0000-\u001f\u007f]/.test(trimmed))) {
+    throw new Error(
+      'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
+    )
+  }
+  return trimmed || null
+}
+
+export interface WorkerDefinitionInput {
+  name: string
+  agent: AgentKind
+  account: string
+  model?: string | null
+  permissionMode?: PermissionMode
+  placement?: WorkerPlacement
+}
+
+/**
+ * Replace a bot's worker definitions. A worker names its own agent and
+ * account — the account must already exist under the worker's provider
+ * (creating accounts is a separate, explicit act, as with bots).
+ */
+export function updateBotWorkers(
+  name: string,
+  input: WorkerDefinitionInput[]
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const workers: WorkerDefinition[] = []
+  for (const entry of input) {
+    if (!entry || !isValidBotName(entry.name ?? '')) {
+      throw new Error(
+        `Invalid worker name: ${entry?.name ?? ''} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
+      )
+    }
+    if (workers.some((worker) => worker.name === entry.name)) {
+      throw new Error(`Duplicate worker name: ${entry.name}`)
+    }
+    if (
+      entry.agent !== 'claude-code' &&
+      entry.agent !== 'codex' &&
+      entry.agent !== 'antigravity'
+    ) {
+      throw new Error(`Unknown agent for worker ${entry.name}: ${String(entry.agent)}`)
+    }
+    if (!entry.account || !accountExists(entry.agent, entry.account)) {
+      throw new Error(`Unknown account: ${entry.agent}/${entry.account ?? ''}`)
+    }
+    workers.push({
+      name: entry.name,
+      agent: entry.agent,
+      account: entry.account,
+      model: validateModelId(entry.model),
+      permissionMode: entry.permissionMode === 'full' ? 'full' : 'ask',
+      placement:
+        entry.placement === 'current' ||
+        entry.placement === 'new-child' ||
+        entry.placement === 'new-top-level'
+          ? entry.placement
+          : 'new-top-level'
+    })
+  }
+  bot.workers = workers
+  writeBot(bot)
+  return bot
+}
+
 /**
  * Set the bot's model (null = the agent's own default). Callers should
  * drop the bot's live session afterwards: the model is a launch-time
@@ -417,13 +664,7 @@ export function getBot(name: string): BotDefinition | null {
 export function updateBotModel(name: string, model: string | null): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  const trimmed = typeof model === 'string' ? model.trim() : ''
-  if (trimmed && (trimmed.length > 200 || /[\s\u0000-\u001f\u007f]/.test(trimmed))) {
-    throw new Error(
-      'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
-    )
-  }
-  bot.model = trimmed || null
+  bot.model = validateModelId(model)
   writeBot(bot)
   return bot
 }

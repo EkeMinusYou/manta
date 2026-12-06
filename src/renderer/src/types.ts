@@ -13,6 +13,34 @@ export interface AccountIdentity {
   organizationName?: string
 }
 
+export type ProjectKind = 'git' | 'folder'
+
+export interface ProjectRef {
+  path: string
+  name: string
+  kind: ProjectKind
+}
+
+export type WorkerPlacement = 'current' | 'new-child' | 'new-top-level'
+
+export interface WorkerDefinition {
+  name: string
+  agent: AgentKind
+  account: string
+  model: string | null
+  permissionMode: PermissionMode
+  placement: WorkerPlacement
+}
+
+export interface WorkerDefinitionInput {
+  name: string
+  agent: AgentKind
+  account: string
+  model?: string | null
+  permissionMode?: PermissionMode
+  placement?: WorkerPlacement
+}
+
 export interface BotSummary {
   name: string
   agent: AgentKind
@@ -22,9 +50,9 @@ export interface BotSummary {
   paused: boolean
   firstRun: boolean
   kickoffCount: number
-  projects: { path: string }[]
+  projects: ProjectRef[]
   defaultProject: string | null
-  workers: { name: string; agent: AgentKind }[]
+  workers: WorkerDefinition[]
   createdAt: string
   loginStatus: LoginStatus
   identity: AccountIdentity | null
@@ -98,7 +126,7 @@ export interface FailureInfo {
 
 /** One persisted conversation line, as read back from the bot's journal. */
 export interface JournalMessage {
-  role: 'user' | 'assistant' | 'system' | 'tool'
+  role: 'user' | 'assistant' | 'system' | 'tool' | 'worker'
   text: string
   at: string
   /** Tool lines only: the tool's display name, and whether it failed. */
@@ -109,6 +137,43 @@ export interface JournalMessage {
   /** Failed-turn system lines only: the classified failure kind and reset. */
   failureKind?: FailureKind
   failureResetsAt?: string
+  /** Worker lines only: the dispatch this line belongs to, and its status then. */
+  dispatchId?: string
+  workerStatus?: string
+}
+
+export type DispatchStatus = 'running' | 'done' | 'failed'
+
+/** One worker dispatch, as recorded by the main process (workers.ts). */
+export interface DispatchSummary {
+  id: string
+  botName: string
+  workerName: string
+  agent: AgentKind
+  account: string
+  projectPath: string
+  projectName: string
+  placement: WorkerPlacement
+  effectivePlacement: 'worktree' | 'current'
+  workdir: string
+  branch?: string
+  repoRoot?: string
+  task: string
+  status: DispatchStatus
+  createdAt: string
+  finishedAt?: string
+  result?: string
+  resultFile?: string
+  errorMessage?: string
+  failure?: FailureInfo
+  discarded?: boolean
+  resultText: string
+  resultTruncated: boolean
+}
+
+export interface WorkerEventPayload {
+  botName: string
+  dispatch: DispatchSummary
 }
 
 export type SessionEvent =
@@ -197,8 +262,23 @@ export interface MantaBridge {
   dismissQuestion: (botName: string, requestId: string) => Promise<void>
   getPermissionRules: (botName: string) => Promise<PermissionRule[]>
   revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
+  setBotProjects: (
+    botName: string,
+    projects: Array<{ path: string; name?: string }>,
+    defaultProject?: string | null
+  ) => Promise<BotSummary>
+  setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
+  dispatchWorker: (
+    botName: string,
+    workerName: string,
+    projectPath: string,
+    task: string
+  ) => Promise<DispatchSummary>
+  listDispatches: (botName: string) => Promise<DispatchSummary[]>
+  discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
+  onWorkerEvent: (callback: (payload: WorkerEventPayload) => void) => () => void
 }
 
 declare global {

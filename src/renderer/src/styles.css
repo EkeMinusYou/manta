@@ -957,3 +957,138 @@ body {
   word-break: break-all;
   opacity: 0.85;
 }
+
+/* A section heading inside the bot settings panel (projects/workers). */
+.settings-section {
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 6px;
+  opacity: 0.85;
+}
+
+/* Worker dispatch cards in the chat (BENCHMARK §4). */
+.worker-card {
+  align-self: flex-start;
+  max-width: 85%;
+  width: 100%;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.07);
+  font-size: 12px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.worker-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.worker-card .tool-state {
+  flex-shrink: 0;
+  width: 12px;
+  text-align: center;
+}
+
+.worker-card.done .tool-state {
+  color: #2f9e44;
+}
+
+.worker-card.failed .tool-state {
+  color: #d33;
+}
+
+.worker-card.running .tool-state {
+  animation: tool-pulse 1.1s ease-in-out infinite;
+}
+
+.worker-card-title {
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+}
+
+.worker-card-status {
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.worker-card-task {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.worker-card-meta {
+  font-size: 11px;
+  opacity: 0.65;
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.worker-card-result {
+  border-top: 1px solid rgba(128, 128, 128, 0.25);
+  padding-top: 6px;
+}
+
+.worker-card-error {
+  color: #d33;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.worker-card-note {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.worker-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The dispatch form above the composer. */
+.dispatch-panel {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dispatch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dispatch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dispatch-panel select,
+.dispatch-panel textarea {
+  padding: 5px 8px;
+  font-size: 12px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+  min-width: 0;
+}
+
+.dispatch-panel select {
+  flex: 1 1 0;
+}
+
+.dispatch-panel textarea {
+  resize: vertical;
+}

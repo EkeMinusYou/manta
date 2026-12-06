@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
-import type { BotSummary, CreateBotInput } from '../main/bots'
+import type { BotSummary, CreateBotInput, WorkerDefinitionInput } from '../main/bots'
 import type { JournalMessage } from '../main/journal'
 import type { LoginEvent, LoginTarget } from '../main/login'
 import type {
@@ -9,20 +9,28 @@ import type {
   QuestionAnswers,
   SessionEvent
 } from '../main/sessions'
+import type { DispatchSummary } from '../main/workers'
 
 export type {
   ApprovalDecision,
+  DispatchSummary,
   JournalMessage,
   LoginEvent,
   LoginTarget,
   PermissionRule,
   QuestionAnswers,
-  SessionEvent
+  SessionEvent,
+  WorkerDefinitionInput
 }
 
 export interface SessionEventPayload {
   botName: string
   event: SessionEvent
+}
+
+export interface WorkerEventPayload {
+  botName: string
+  dispatch: DispatchSummary
 }
 
 export interface LoginEventPayload {
@@ -69,8 +77,23 @@ export interface MantaApi {
   dismissQuestion: (botName: string, requestId: string) => Promise<void>
   getPermissionRules: (botName: string) => Promise<PermissionRule[]>
   revokePermissionRule: (botName: string, index: number) => Promise<PermissionRule[]>
+  setBotProjects: (
+    botName: string,
+    projects: Array<{ path: string; name?: string }>,
+    defaultProject?: string | null
+  ) => Promise<BotSummary>
+  setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
+  dispatchWorker: (
+    botName: string,
+    workerName: string,
+    projectPath: string,
+    task: string
+  ) => Promise<DispatchSummary>
+  listDispatches: (botName: string) => Promise<DispatchSummary[]>
+  discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
   onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
+  onWorkerEvent: (callback: (payload: WorkerEventPayload) => void) => () => void
 }
 
 const api: MantaApi = {
@@ -128,11 +151,33 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:revokePermissionRule', botName, index) as Promise<
       PermissionRule[]
     >,
+  setBotProjects: (botName, projects, defaultProject) =>
+    ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
+  setBotWorkers: (botName, workers) =>
+    ipcRenderer.invoke('bots:setWorkers', botName, workers) as Promise<BotSummary>,
+  dispatchWorker: (botName, workerName, projectPath, task) =>
+    ipcRenderer.invoke(
+      'workers:dispatch',
+      botName,
+      workerName,
+      projectPath,
+      task
+    ) as Promise<DispatchSummary>,
+  listDispatches: (botName) =>
+    ipcRenderer.invoke('workers:list', botName) as Promise<DispatchSummary[]>,
+  discardDispatch: (botName, dispatchId) =>
+    ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
   onSessionEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: SessionEventPayload): void =>
       callback(payload)
     ipcRenderer.on('session:event', handler)
     return () => ipcRenderer.removeListener('session:event', handler)
+  },
+  onWorkerEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: WorkerEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('worker:event', handler)
+    return () => ipcRenderer.removeListener('worker:event', handler)
   },
   onLoginEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: LoginEventPayload): void =>

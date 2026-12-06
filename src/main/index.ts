@@ -16,8 +16,11 @@ import {
   updateBotAccount,
   updateBotModel,
   updateBotPaused,
+  updateBotProjects,
+  updateBotWorkers,
   type BotSummary,
-  type CreateBotInput
+  type CreateBotInput,
+  type WorkerDefinitionInput
 } from './bots'
 import { loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
@@ -27,6 +30,7 @@ import {
   type ApprovalDecision,
   type QuestionAnswers
 } from './sessions'
+import { WorkerManager, type DispatchSummary } from './workers'
 
 const sessions = new SessionManager((botName, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -37,6 +41,12 @@ const sessions = new SessionManager((botName, event) => {
 const logins = new LoginManager((target, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('login:event', { account: target, event })
+  }
+})
+
+const workers = new WorkerManager((botName, dispatch) => {
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send('worker:event', { botName, dispatch })
   }
 })
 
@@ -221,6 +231,45 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:dismissQuestion', (_event, botName: string, requestId: string) => {
     sessions.dismissQuestion(findBot(botName), requestId)
   })
+  // Projects and workers (BENCHMARK §4): the bot's registered project
+  // folders and worker definitions, edited from the settings surface.
+  // Changing them does not touch the bot's live session — they take
+  // effect at the next dispatch.
+  ipcMain.handle(
+    'bots:setProjects',
+    (
+      _event,
+      botName: string,
+      projects: Array<{ path: string; name?: string }>,
+      defaultProject?: string | null
+    ): BotSummary => botSummary(updateBotProjects(botName, projects, defaultProject))
+  )
+  ipcMain.handle(
+    'bots:setWorkers',
+    (_event, botName: string, input: WorkerDefinitionInput[]): BotSummary =>
+      botSummary(updateBotWorkers(botName, input))
+  )
+  // Worker dispatch (BENCHMARK §4): run a task on a registered project
+  // through one of the bot's workers; status and results stream back
+  // as worker:event payloads and are listed from the dispatch records.
+  ipcMain.handle(
+    'workers:dispatch',
+    (_event, botName: string, workerName: string, projectPath: string, task: string): DispatchSummary => {
+      const bot = findBot(botName)
+      return workers.dispatch(bot, workerName, projectPath, task)
+    }
+  )
+  ipcMain.handle('workers:list', (_event, botName: string): DispatchSummary[] => {
+    findBot(botName)
+    return workers.listDispatches(botName)
+  })
+  ipcMain.handle(
+    'workers:discard',
+    async (_event, botName: string, dispatchId: string): Promise<DispatchSummary> => {
+      findBot(botName)
+      return workers.discard(botName, dispatchId)
+    }
+  )
   // The bot's stored always-allow rules (permissions.json), for the
   // chat's rules bar: list them, and revoke one by index.
   ipcMain.handle('bots:permissionRules', (_event, botName: string): PermissionRule[] => {
@@ -245,6 +294,7 @@ void app.whenReady().then(() => {
 app.on('before-quit', () => {
   sessions.disposeAll()
   logins.disposeAll()
+  workers.disposeAll()
 })
 
 app.on('window-all-closed', () => {
