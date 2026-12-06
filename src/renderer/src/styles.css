@@ -51,6 +51,7 @@ body {
 .account-item {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 6px 8px;
   border-radius: 8px;
@@ -63,11 +64,17 @@ body {
 .account-name {
   font-size: 13px;
   font-weight: 500;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .account-provider {
   font-size: 11px;
   opacity: 0.6;
+  flex-shrink: 0;
 }
 
 .account-action {
@@ -145,6 +152,8 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .login-dot {
@@ -165,11 +174,19 @@ body {
 .bot-name {
   font-size: 14px;
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bot-agent {
   font-size: 12px;
   opacity: 0.6;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .new-bot-button {
