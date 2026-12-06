@@ -1390,17 +1390,52 @@
   max-width: 100%;
 }
 
-/* Antigravity's PTY sign-in terminal (xterm.js mounts inside). The
-   terminal paints its own dark scheme (the xterm theme in App.tsx), so
-   the well stays dark in both app themes. */
-.login-terminal {
-  height: 300px;
-  background: #14161a;
-  border-radius: 8px;
-  padding: 6px 2px 6px 8px;
-  overflow: hidden;
+/* The settings shell's density rules, ported verbatim from Orca
+   (src/renderer/src/assets/main.css, the .settings-view-shell block),
+   trimmed to the selectors Manta's settings surfaces use: leaf-row
+   padding, label/detail scaling, the 28px select trigger, and the
+   group heading/description sizes. Orca is MIT-licensed — Copyright
+   (c) 2026 Lovecast Inc. See THIRD-PARTY-NOTICES.md. */
+@keyframes settings-shell-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
-.login-terminal .xterm {
-  height: 100%;
+.settings-view-shell {
+  animation: settings-shell-enter 180ms ease-out;
+}
+
+.settings-view-shell [data-settings-row] {
+  padding-block: 9px;
+  min-height: 44px;
+}
+
+.settings-view-shell [data-slot='label'] {
+  font-size: 14px;
+}
+
+.settings-view-shell [data-slot='description'],
+.settings-view-shell p.text-xs {
+  font-size: var(--text-settings-detail);
+  line-height: 1.45;
+}
+
+.settings-view-shell [data-slot='select-trigger'] {
+  height: 28px;
+  font-size: 13px;
+}
+
+.settings-view-shell [data-settings-group-heading] {
+  font-size: 15px;
+}
+
+.settings-view-shell [data-settings-group-description] {
+  font-size: var(--text-settings-detail);
 }

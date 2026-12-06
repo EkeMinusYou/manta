@@ -5,6 +5,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   Bot,
   Check,
@@ -14,14 +15,18 @@ import {
   CircleAlert,
   CircleHelp,
   Clock,
+  Copy,
+  ExternalLink,
   FileText,
   Globe,
   Info,
+  KeyRound,
   Loader2,
   MessageCircleQuestionMark,
   Pencil,
   Plus,
   Search,
+  Settings,
   ShieldCheck,
   ShieldQuestion,
   Square,
@@ -30,12 +35,28 @@ import {
   Wrench,
   X
 } from 'lucide-react'
-import { Terminal } from '@xterm/xterm'
-import { FitAddon } from '@xterm/addon-fit'
-import { WebLinksAddon } from '@xterm/addon-web-links'
-import '@xterm/xterm/css/xterm.css'
 import { Button } from '@renderer/components/ui/button'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '@renderer/components/ui/select'
+import { Input } from '@renderer/components/ui/input'
+import { Textarea } from '@renderer/components/ui/textarea'
+import { Switch } from '@renderer/components/ui/switch'
+import { Badge } from '@renderer/components/ui/badge'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@renderer/components/ui/dialog'
 import { cn } from '@renderer/lib/class-names'
 import type {
   AccountSummary,
@@ -286,7 +307,6 @@ function permissionRuleLabel(rule: PermissionRule): string {
 interface LoginRun {
   target: LoginTarget
   active: boolean
-  output: string
   url: string | null
 }
 
@@ -303,109 +323,23 @@ function agentLabel(kind: AgentKind): string {
   }
 }
 
+/** The three agent CLIs, in picker order. */
+const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+
 function loginKeyOf(target: LoginTarget): string {
   return `${target.provider}/${target.name}`
 }
 
-// PTY login output (Antigravity) is high-frequency terminal data, so it
-// bypasses React state entirely: chunks accumulate in a per-account
-// buffer and flow straight to the mounted terminal component, which
-// also replays the buffer when it (re)mounts — switching bots away and
-// back keeps the sign-in screen. The buffer is a display convenience
-// only; nothing is persisted anywhere.
-const ptyBuffers = new Map<string, string>()
-const ptyListeners = new Map<string, Set<(text: string) => void>>()
-const PTY_BUFFER_CAP = 200_000
-
-function feedPtyOutput(key: string, text: string): void {
-  ptyBuffers.set(key, ((ptyBuffers.get(key) ?? '') + text).slice(-PTY_BUFFER_CAP))
-  const listeners = ptyListeners.get(key)
-  if (listeners) {
-    for (const listener of [...listeners]) listener(text)
-  }
-}
-
-function subscribePtyOutput(key: string, listener: (text: string) => void): () => void {
-  let set = ptyListeners.get(key)
-  if (!set) {
-    set = new Set()
-    ptyListeners.set(key, set)
-  }
-  set.add(listener)
-  return () => {
-    set.delete(listener)
-  }
-}
-
-function clearPtyOutput(key: string): void {
-  ptyBuffers.delete(key)
-}
-
 /**
- * The terminal view for Antigravity's PTY sign-in. xterm.js interprets
- * the TUI's escape sequences (the pipe providers' plain <pre> would show
- * them as garbage); keystrokes and pastes go back verbatim, resizes are
- * forwarded so the TUI redraws at the panel's real size, and links the
- * TUI paints are clickable (WebLinksAddon → window.open → the app's
- * external-open handler), with the panel's ブラウザを開く button as the
- * non-terminal alternative.
+ * The sign-in panel, on Orca's anatomy (CodexLoginLinkNotice +
+ * HostAccountSignInPrompt + the Antigravity paste-code panel): a
+ * status line, the sign-in URL as a mono chip with copy/open actions,
+ * and a paste-code form while the flow is live. All three providers
+ * run the same pipe-based flow (the CLI prints its URL and reads the
+ * pasted code from stdin), so one panel serves every provider — there
+ * is no embedded terminal. The run's outcome lands in the chat as a
+ * system line, as it always has.
  */
-function LoginTerminal(props: {
-  target: LoginTarget
-  onData: (target: LoginTarget, data: string) => void
-  onResize: (target: LoginTarget, cols: number, rows: number) => void
-}): React.JSX.Element {
-  const hostRef = useRef<HTMLDivElement>(null)
-  const propsRef = useRef(props)
-  propsRef.current = props
-
-  useEffect(() => {
-    const host = hostRef.current
-    if (!host) return
-    const term = new Terminal({
-      cursorBlink: true,
-      fontSize: 12,
-      fontFamily: 'Menlo, Consolas, "Liberation Mono", monospace',
-      theme: { background: '#14161a', foreground: '#e6e6e6' }
-    })
-    const fit = new FitAddon()
-    term.loadAddon(fit)
-    term.loadAddon(
-      new WebLinksAddon((_event, uri) => {
-        window.open(uri, '_blank')
-      })
-    )
-    term.open(host)
-    fit.fit()
-    const target = propsRef.current.target
-    const key = loginKeyOf(target)
-    const buffered = ptyBuffers.get(key)
-    if (buffered) term.write(buffered)
-    const unsubscribe = subscribePtyOutput(key, (text) => term.write(text))
-    const dataSub = term.onData((data) => propsRef.current.onData(propsRef.current.target, data))
-    const resizeSub = term.onResize(({ cols, rows }) =>
-      propsRef.current.onResize(propsRef.current.target, cols, rows)
-    )
-    // The session spawns at 80x24; report the fitted size once up front
-    // (onResize also fires for every later fit).
-    propsRef.current.onResize(target, term.cols, term.rows)
-    const observer = new ResizeObserver(() => fit.fit())
-    observer.observe(host)
-    return () => {
-      observer.disconnect()
-      unsubscribe()
-      dataSub.dispose()
-      resizeSub.dispose()
-      term.dispose()
-    }
-    // One terminal per mounted panel; the target never changes under a
-    // mounted panel (panels are keyed by login target).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  return <div className="login-terminal mt-2" ref={hostRef} />
-}
-
 function LoginPanel(props: {
   run: LoginRun
   code: string
@@ -413,63 +347,108 @@ function LoginPanel(props: {
   onSend: (target: LoginTarget) => void
   onCancel: (target: LoginTarget) => void
   onDismiss: (target: LoginTarget) => void
-  onPtyData: (target: LoginTarget, data: string) => void
-  onPtyResize: (target: LoginTarget, cols: number, rows: number) => void
 }): React.JSX.Element {
   const { run } = props
   const target = run.target
+  const [copied, setCopied] = useState(false)
+
+  const copyUrl = (): void => {
+    if (!run.url) return
+    void navigator.clipboard
+      .writeText(run.url)
+      .then(() => {
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 2000)
+      })
+      .catch(() => {
+        // Clipboard access can fail in a background window; the URL
+        // stays visible in the chip for a manual copy.
+      })
+  }
+
   return (
-    <div className="login-panel rounded-xl border border-border bg-card p-3">
-      <div className="flex items-center gap-1.5">
-        <span className="login-panel-title min-w-0 flex-1 truncate text-sm font-medium text-card-foreground">
-          {run.active
-            ? `ログイン中（${agentLabel(target.provider)} / ${target.name}）… ブラウザでサインインしてください`
-            : `ログインは終了しました（${agentLabel(target.provider)} / ${target.name}）`}
-        </span>
-        {run.active && run.url && (
-          <Button size="xs" variant="ghost" asChild>
-            <a href={run.url} target="_blank" rel="noreferrer">
-              ブラウザを開く
-            </a>
-          </Button>
-        )}
+    <div className="login-panel space-y-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2">
+      <div className="flex items-start justify-between gap-2">
+        <p
+          role="status"
+          className="login-panel-title flex min-w-0 items-center gap-1.5 pt-0.5 text-xs text-muted-foreground"
+        >
+          {run.active && <Loader2 className="size-3 shrink-0 animate-spin" />}
+          <span className="min-w-0">
+            {run.active
+              ? `ログイン中（${agentLabel(target.provider)} / ${target.name}）… ブラウザでサインインしてください`
+              : `ログインは終了しました（${agentLabel(target.provider)} / ${target.name}）`}
+          </span>
+        </p>
         {run.active ? (
-          <Button size="xs" variant="secondary" onClick={() => props.onCancel(target)}>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground"
+            onClick={() => props.onCancel(target)}
+          >
+            <X />
             キャンセル
           </Button>
         ) : (
-          <Button size="xs" variant="secondary" onClick={() => props.onDismiss(target)}>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground"
+            onClick={() => props.onDismiss(target)}
+          >
+            <X />
             閉じる
           </Button>
         )}
       </div>
-      {target.provider === 'antigravity' ? (
-        <LoginTerminal target={target} onData={props.onPtyData} onResize={props.onPtyResize} />
-      ) : (
-        run.output && (
-          <pre className="login-output scrollbar-sleek mt-2 max-h-48 overflow-auto font-mono text-chat-code break-words whitespace-pre-wrap text-chat-foreground">
-            {run.output}
-          </pre>
-        )
-      )}
-      {target.provider !== 'antigravity' && run.active && (
-        <div className="mt-2 flex items-center gap-2">
-          <input
-            className="h-8 min-w-0 flex-1 rounded-md border border-input bg-transparent px-2.5 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
-            value={props.code}
-            onChange={(e) => props.onCodeChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                props.onSend(target)
-              }
-            }}
-            placeholder="コードの入力を求められたら、ここに貼り付けて送信"
-          />
-          <Button size="sm" onClick={() => props.onSend(target)} disabled={!props.code.trim()}>
-            送信
+      {run.url && (
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-1 font-mono text-[11px] text-foreground/80">
+            {run.url}
+          </span>
+          <Button size="xs" variant="outline" className="shrink-0" onClick={copyUrl}>
+            {copied ? <Check /> : <Copy />}
+            {copied ? 'コピーしました' : 'リンクをコピー'}
+          </Button>
+          <Button size="xs" variant="ghost" className="shrink-0" asChild>
+            <a href={run.url} target="_blank" rel="noreferrer">
+              <ExternalLink />
+              開く
+            </a>
           </Button>
         </div>
+      )}
+      {run.active && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            props.onSend(target)
+          }}
+        >
+          <p className="pb-1.5 text-xs text-muted-foreground">
+            サインイン後にページにコードが表示されたら、ここに貼り付けてください。
+          </p>
+          <div className="flex items-center gap-2">
+            <Input
+              className="h-8 flex-1"
+              value={props.code}
+              onChange={(e) => props.onCodeChange(e.target.value)}
+              placeholder="コードを貼り付け"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Button
+              type="submit"
+              size="sm"
+              variant="outline"
+              className="min-w-20 shrink-0"
+              disabled={!props.code.trim()}
+            >
+              続ける
+            </Button>
+          </div>
+        </form>
       )}
     </div>
   )
@@ -645,8 +624,8 @@ function QuestionPanel(props: {
         })}
       </div>
       <div className="px-3.5 pt-1.5">
-        <input
-          className="question-other h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        <Input
+          className="question-other h-8 w-full rounded-lg"
           value={texts[index] ?? ''}
           onChange={(e) => setTexts((prev) => ({ ...prev, [index]: e.target.value }))}
           onKeyDown={(e) => {
@@ -1021,9 +1000,190 @@ function BotRow(props: {
   )
 }
 
-/** Shared field styling for the sidebar/settings forms (native controls). */
-const fieldClass =
-  'h-8 min-w-0 rounded-md border border-input bg-transparent px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50'
+/**
+ * A form dropdown on the ported Radix Select primitive — the renderer
+ * has no native <select> left. Options are plain value/label pairs;
+ * the trigger takes Orca's sizes (the settings shell's density rules
+ * shrink triggers there, as in Orca).
+ */
+function FormSelect(props: {
+  value: string
+  onValueChange: (value: string) => void
+  options: { value: string; label: string }[]
+  className?: string
+  size?: 'xs' | 'sm' | 'default'
+  disabled?: boolean
+  title?: string
+}): React.JSX.Element {
+  return (
+    <Select value={props.value} onValueChange={props.onValueChange} disabled={props.disabled}>
+      <SelectTrigger size={props.size ?? 'sm'} className={props.className} title={props.title}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {props.options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
+/**
+ * The settings shell's section anatomy, copied from Orca's
+ * SettingsSection: a ruled header (title + description) over a stack
+ * of groups.
+ */
+function SettingsSection(props: {
+  title: string
+  description?: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <section className="space-y-6">
+      <div className="border-b border-border/60 pb-5">
+        <h2 className="text-2xl font-semibold leading-tight">{props.title}</h2>
+        {props.description && (
+          <p className="pt-1 text-sm leading-6 text-muted-foreground">{props.description}</p>
+        )}
+      </div>
+      <div className="flex flex-col gap-8">{props.children}</div>
+    </section>
+  )
+}
+
+/**
+ * One settings group, copied from Orca's SettingsGroup: the title sits
+ * outside the card; rows inside divide by hairlines the group body
+ * draws (nested rows — an add form's second line — stay undivided,
+ * Orca's own rule).
+ */
+function SettingsGroup(props: {
+  title: string
+  description?: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <section className="space-y-3">
+      <div>
+        <h3 data-settings-group-heading="" className="text-base font-semibold">
+          {props.title}
+        </h3>
+        {props.description && (
+          <p
+            data-settings-group-description=""
+            className="pt-0.5 text-xs leading-relaxed text-muted-foreground"
+          >
+            {props.description}
+          </p>
+        )}
+      </div>
+      <div className="overflow-hidden rounded-xl border border-border bg-card/50 shadow-xs">
+        <div className="px-5 [&_[data-settings-row]:not(:where([data-settings-row] [data-settings-row]))]:border-t [&_[data-settings-row]:not(:where([data-settings-row] [data-settings-row]))]:border-t-border [&_[data-settings-row]:not(:where([data-settings-row] [data-settings-row])):first-child]:border-t-0">
+          {props.children}
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * One leaf row inside a settings group: label + detail on the left,
+ * the control on the right. The shell's density CSS gives the row its
+ * padding and scales the label/detail text.
+ */
+function SettingsRow(props: {
+  label: string
+  description?: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <div data-settings-row="" className="flex items-center gap-4">
+      <div className="min-w-0 flex-1">
+        <div data-slot="label" className="truncate font-medium">
+          {props.label}
+        </div>
+        {props.description && (
+          <p className="truncate text-xs text-muted-foreground" title={props.description}>
+            {props.description}
+          </p>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">{props.children}</div>
+    </div>
+  )
+}
+
+/**
+ * One account in the settings Accounts page, on Orca's AccountCard
+ * anatomy: name + runtime tag (+ an attention tag when signed out),
+ * the identity line under it, and the sign-in action on the right.
+ * Manta has no "active account" state to mark — accounts are only
+ * referenced by bots — so the card's states are signed-in and
+ * needs-sign-in only (map adaptation A10).
+ */
+function AccountCard(props: {
+  account: AccountSummary
+  loginActive: boolean
+  onLogin: (account: AccountSummary) => void
+  onDelete: (account: AccountSummary) => void
+}): React.JSX.Element {
+  const { account } = props
+  const attention = !account.loginStatus.loggedIn
+  return (
+    <div
+      className={cn(
+        'account-card relative flex items-center justify-between gap-2.5 rounded-md border px-3 py-2.5',
+        attention ? 'border-destructive/50 bg-destructive/5' : 'border-border/70'
+      )}
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-sm leading-5 font-medium">{account.name}</span>
+          <Badge variant="accountRuntimeTag">{agentLabel(account.provider)}</Badge>
+          {attention && <Badge variant="accountAttentionTag">要ログイン</Badge>}
+        </div>
+        <div
+          className={cn(
+            'truncate text-2xs leading-4',
+            attention ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          {account.loginStatus.loggedIn
+            ? account.identity
+              ? `${account.identity.email}${account.identity.organizationName ? ` · ${account.identity.organizationName}` : ''}`
+              : 'ログイン済み'
+            : '未ログイン — ログインすると Bot が使えるようになります'}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={() => props.onLogin(account)}
+          disabled={props.loginActive}
+        >
+          {props.loginActive
+            ? 'ログイン中…'
+            : account.loginStatus.loggedIn
+              ? 'ログインし直す'
+              : 'ログインする'}
+        </Button>
+        <button
+          type="button"
+          className="flex size-[26px] items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          title="アカウントを削除"
+          aria-label="アカウントを削除"
+          onClick={() => props.onDelete(account)}
+        >
+          <Trash2 className="size-3.5" />
+        </button>
+      </div>
+    </div>
+  )
+}
 
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
@@ -1034,8 +1194,10 @@ export default function App(): React.JSX.Element {
   const [agent, setAgent] = useState<AgentKind>('claude-code')
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
   const [purpose, setPurpose] = useState('')
-  /** The per-bot settings surface (rename / model / pause / delete). */
-  const [showSettings, setShowSettings] = useState(false)
+  /** The top-level surface: the chat, or the settings shell (map §6). */
+  const [view, setView] = useState<'chat' | 'settings'>('chat')
+  /** The settings shell's page: 'accounts', 'about', or `bot:<name>`. */
+  const [settingsPage, setSettingsPage] = useState('accounts')
   const [settingsName, setSettingsName] = useState('')
   const [settingsModel, setSettingsModel] = useState('')
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -1047,6 +1209,10 @@ export default function App(): React.JSX.Element {
   const [accountName, setAccountName] = useState('')
   const [accountProvider, setAccountProvider] = useState<AgentKind>('claude-code')
   const [accountError, setAccountError] = useState<string | null>(null)
+  /** The account whose delete confirmation dialog is open, if any. */
+  const [accountDeleteTarget, setAccountDeleteTarget] = useState<AccountSummary | null>(
+    null
+  )
   const [messages, setMessages] = useState<Record<string, ChatItem[]>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   /** Send-queue snapshots from the main process, per bot. */
@@ -1057,7 +1223,7 @@ export default function App(): React.JSX.Element {
   const [loginCode, setLoginCode] = useState('')
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
   const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
-  /** Stored always-allow rules per bot, for the rules bar. */
+  /** Stored always-allow rules per bot, for the settings Permissions page. */
   const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
@@ -1120,8 +1286,8 @@ export default function App(): React.JSX.Element {
         ? current
         : (botList[0]?.name ?? null)
     )
-    // The stored always-allow rules, for the rules bar. A failed load
-    // just leaves the bar showing what it already has.
+    // The stored always-allow rules, for the settings Permissions
+    // page. A failed load just leaves the page showing what it has.
     for (const bot of botList) {
       try {
         const botRules = await window.manta.getPermissionRules(bot.name)
@@ -1430,26 +1596,14 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onLoginEvent(({ account, event }) => {
       const key = loginKeyOf(account)
-      if (event.type === 'pty_output') {
-        // Terminal data goes straight to the terminal component; it
-        // must not churn React state at keystroke/redraw rates.
-        feedPtyOutput(key, event.text)
-      } else if (event.type === 'output') {
+      if (event.type === 'url') {
         setLoginRuns((prev) => {
-          const run = prev[key] ?? { target: account, active: true, output: '', url: null }
-          return {
-            ...prev,
-            [key]: { ...run, active: true, output: (run.output + event.text).slice(-8000) }
-          }
-        })
-      } else if (event.type === 'url') {
-        setLoginRuns((prev) => {
-          const run = prev[key] ?? { target: account, active: true, output: '', url: null }
+          const run = prev[key] ?? { target: account, active: true, url: null }
           return { ...prev, [key]: { ...run, url: event.url } }
         })
       } else if (event.type === 'done') {
         setLoginRuns((prev) => {
-          const run = prev[key] ?? { target: account, active: false, output: '', url: null }
+          const run = prev[key] ?? { target: account, active: false, url: null }
           return { ...prev, [key]: { ...run, active: false } }
         })
         // The result message goes to every bot that uses this account.
@@ -1543,11 +1697,11 @@ export default function App(): React.JSX.Element {
     }
   }, [selectedName, selectedFirstRun])
 
-  // The settings surface edits the selected bot; switching bots closes
-  // it and re-seeds its fields, so a half-typed rename never leaks
-  // across bots.
+  // The settings shell edits the selected bot; switching bots re-seeds
+  // its fields, so a half-typed rename never leaks across bots. (The
+  // shell itself stays open across a switch — its bot page follows the
+  // nav, and the nav selects the bot it opens.)
   useEffect(() => {
-    setShowSettings(false)
     setDeleteConfirm(false)
     setSettingsError(null)
     // A freshly opened conversation starts followed, at its latest line,
@@ -1623,10 +1777,9 @@ export default function App(): React.JSX.Element {
   }
 
   const beginLoginRun = (target: LoginTarget): void => {
-    clearPtyOutput(loginKeyOf(target))
     setLoginRuns((prev) => ({
       ...prev,
-      [loginKeyOf(target)]: { target, active: true, output: '', url: null }
+      [loginKeyOf(target)]: { target, active: true, url: null }
     }))
   }
 
@@ -1681,17 +1834,8 @@ export default function App(): React.JSX.Element {
     await window.manta.sendAccountLoginInput(target, code)
   }
 
-  const handleLoginPtyData = (target: LoginTarget, data: string): void => {
-    void window.manta.sendAccountLoginPtyInput(target, data)
-  }
-
-  const handleLoginPtyResize = (target: LoginTarget, cols: number, rows: number): void => {
-    void window.manta.resizeAccountLoginPty(target, cols, rows)
-  }
-
   const dismissLogin = (target: LoginTarget): void => {
     const key = loginKeyOf(target)
-    clearPtyOutput(key)
     setLoginRuns((prev) => {
       const next = { ...prev }
       delete next[key]
@@ -1772,7 +1916,7 @@ export default function App(): React.JSX.Element {
     setSettingsError(null)
     try {
       await window.manta.deleteBot(botName)
-      setShowSettings(false)
+      setView('chat')
       setDeleteConfirm(false)
       historyLoadedRef.current.delete(botName)
       setMessages((prev) => {
@@ -2081,10 +2225,6 @@ export default function App(): React.JSX.Element {
     }))
   }
 
-  const sidebarLoginRuns = Object.values(loginRuns).filter(
-    (run) => !currentTarget || loginKeyOf(run.target) !== loginKeyOf(currentTarget)
-  )
-
   /** The sidebar row's needs-attention badge, most urgent first. */
   const botAttention = (bot: BotSummary): BotAttention => {
     if ((approvals[bot.name] ?? []).length > 0) return 'approval'
@@ -2105,8 +2245,576 @@ export default function App(): React.JSX.Element {
 
   const currentQuestion = currentQuestions[0] ?? null
 
+  /** One settings-shell nav row (Orca's SettingsSidebar item anatomy). */
+  const settingsNavItem = (
+    page: string,
+    icon: React.ReactNode,
+    label: string,
+    onNavigate?: () => void
+  ): React.JSX.Element => (
+    <button
+      key={page}
+      type="button"
+      onClick={() => {
+        onNavigate?.()
+        setSettingsPage(page)
+      }}
+      className={cn(
+        'flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px]',
+        settingsPage === page
+          ? 'bg-worktree-sidebar-accent font-medium text-foreground ring-1 ring-worktree-sidebar-ring/25'
+          : 'text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground'
+      )}
+    >
+      {icon}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+    </button>
+  )
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+      {view === 'settings' ? (
+        <div className="settings-view-shell flex min-h-0 flex-1 overflow-hidden bg-background">
+          <aside className="flex w-[280px] shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar">
+            <div className="box-border flex h-12 shrink-0 items-center px-3">
+              <button
+                type="button"
+                onClick={() => setView('chat')}
+                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[13px] font-medium text-foreground hover:bg-worktree-sidebar-accent"
+              >
+                <ArrowLeft className="size-4" />
+                チャットに戻る
+              </button>
+            </div>
+            <nav className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4">
+              <div className="space-y-5">
+                <div className="space-y-2">
+                  <p className="px-3 text-[11px] font-medium tracking-[0.18em] text-muted-foreground uppercase">
+                    全般
+                  </p>
+                  <div className="space-y-0.5">
+                    {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, 'アカウント')}
+                    {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'について')}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <p className="px-3 text-[11px] font-medium tracking-[0.18em] text-muted-foreground uppercase">
+                    Bots
+                  </p>
+                  <div className="space-y-0.5">
+                    {bots.map((bot) =>
+                      settingsNavItem(
+                        `bot:${bot.name}`,
+                        <span className="flex size-4 shrink-0 items-center justify-center rounded-[4px] bg-muted text-3xs font-medium text-foreground/70">
+                          {bot.name.slice(0, 1).toUpperCase()}
+                        </span>,
+                        bot.name,
+                        () => setSelected(bot.name)
+                      )
+                    )}
+                    {bots.length === 0 && (
+                      <p className="px-3 text-xs text-muted-foreground">No bots yet</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </nav>
+          </aside>
+          <div className="scrollbar-sleek min-w-0 flex-1 overflow-y-auto">
+            <div className="mx-auto flex w-full max-w-[784px] flex-col gap-6 px-8 pt-6 pb-24">
+              {settingsPage === 'accounts' && (
+                <SettingsSection
+                  title="アカウント"
+                  description="エージェント CLI のログインはアカウントごとに一度だけ。Bot は作成時に選んだアカウントを参照するので、ログイン状態はそのアカウントを使うすべての Bot で共有されます。「アクティブなアカウント」という概念はありません。"
+                >
+                  {AGENT_KINDS.map((provider) => {
+                    const providerAccounts = accounts.filter((a) => a.provider === provider)
+                    return (
+                      <section key={provider} className="space-y-3">
+                        <div>
+                          <h3 data-settings-group-heading="" className="text-base font-semibold">
+                            {agentLabel(provider)}
+                          </h3>
+                          <p
+                            data-settings-group-description=""
+                            className="pt-0.5 text-xs leading-relaxed text-muted-foreground"
+                          >
+                            {agentLabel(provider)} のログインを保持するアカウントです。
+                          </p>
+                        </div>
+                        <div className="space-y-2">
+                          {providerAccounts.map((account) => {
+                            const target: LoginTarget = {
+                              provider: account.provider,
+                              name: account.name
+                            }
+                            const run = loginRuns[loginKeyOf(target)]
+                            return (
+                              <div key={account.name}>
+                                <AccountCard
+                                  account={account}
+                                  loginActive={run?.active ?? false}
+                                  onLogin={(a) => void handleAccountLogin(a)}
+                                  onDelete={setAccountDeleteTarget}
+                                />
+                                {run && (
+                                  <div className="pt-2">
+                                    <LoginPanel
+                                      run={run}
+                                      code={loginCode}
+                                      onCodeChange={setLoginCode}
+                                      onSend={(t) => void handleLoginInput(t)}
+                                      onCancel={(t) => void handleLoginCancel(t)}
+                                      onDismiss={dismissLogin}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                          {providerAccounts.length === 0 && (
+                            <p className="text-xs text-muted-foreground">
+                              アカウントはまだありません
+                            </p>
+                          )}
+                        </div>
+                        {showAccountForm && accountProvider === provider ? (
+                          <div className="flex items-center gap-2">
+                            <Input
+                              className="flex-1"
+                              value={accountName}
+                              onChange={(e) => setAccountName(e.target.value)}
+                              placeholder="account-name"
+                              autoFocus
+                            />
+                            <Button
+                              size="sm"
+                              onClick={() => void handleCreateAccount()}
+                              disabled={!accountName.trim()}
+                            >
+                              追加
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setShowAccountForm(false)}
+                            >
+                              キャンセル
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              setAccountProvider(provider)
+                              setAccountName('')
+                              setAccountError(null)
+                              setShowAccountForm(true)
+                            }}
+                          >
+                            <Plus />
+                            アカウントを追加
+                          </Button>
+                        )}
+                      </section>
+                    )
+                  })}
+                  {accountError && (
+                    <p className="form-error text-xs text-destructive">{accountError}</p>
+                  )}
+                </SettingsSection>
+              )}
+              {settingsPage === 'about' && (
+                <SettingsSection
+                  title="Manta について"
+                  description="Bot ごとにアカウントとエージェントを分け、頭脳は割り当てたエージェント CLI が担う常駐 Bot アプリです。"
+                >
+                  <SettingsGroup title="アプリ">
+                    <SettingsRow label="バージョン">
+                      <span className="text-[13px] text-muted-foreground">
+                        {window.manta.version}
+                      </span>
+                    </SettingsRow>
+                    <SettingsRow
+                      label="データの場所"
+                      description="~/.manta — アカウントは ~/.manta/accounts/<provider>/<name>/ に物理的に分かれています"
+                    >
+                      <span className="text-[13px] text-muted-foreground">~/.manta</span>
+                    </SettingsRow>
+                  </SettingsGroup>
+                </SettingsSection>
+              )}
+              {settingsPage.startsWith('bot:') && current && (
+                <>
+                  <SettingsSection
+                    title={current.name}
+                    description={`${agentLabel(current.agent)} · アカウント ${current.account} · ${current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}${current.paused ? ' · 一時停止中' : ''}`}
+                  >
+                    <SettingsGroup title="Bot">
+                      <SettingsRow
+                        label="名前"
+                        description="一覧とフォルダ名に使われます"
+                      >
+                        <Input
+                          className="w-44"
+                          value={settingsName}
+                          onChange={(e) => setSettingsName(e.target.value)}
+                          placeholder="bot-name"
+                        />
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => void handleRename()}
+                          disabled={
+                            !settingsName.trim() || settingsName.trim() === current.name
+                          }
+                        >
+                          名前を変更
+                        </Button>
+                      </SettingsRow>
+                      <SettingsRow
+                        label="モデル"
+                        description="次にエージェントを起動するときから適用されます（空欄でデフォルト）"
+                      >
+                        <Input
+                          className="w-44"
+                          value={settingsModel}
+                          onChange={(e) => setSettingsModel(e.target.value)}
+                          placeholder="デフォルト（エージェント標準）"
+                        />
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => void handleSaveModel()}
+                          disabled={settingsModel.trim() === (current.model ?? '')}
+                        >
+                          保存
+                        </Button>
+                      </SettingsRow>
+                      <SettingsRow label="アカウント" description="この Bot が使うログイン">
+                        <FormSelect
+                          className="w-44"
+                          value={current.account}
+                          onValueChange={(value) => void handleSetAccount(value)}
+                          options={[
+                            ...currentAccounts.map((account) => ({
+                              value: account.name,
+                              label: account.name
+                            })),
+                            ...(currentAccounts.some((a) => a.name === current.account)
+                              ? []
+                              : [{ value: current.account, label: current.account }])
+                          ]}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label="一時停止"
+                        description={
+                          current.paused ? '一時停止中（送信は拒否されます）' : '稼働中'
+                        }
+                      >
+                        <Switch
+                          checked={!current.paused}
+                          onCheckedChange={() => void handleTogglePaused()}
+                          aria-label="一時停止"
+                        />
+                      </SettingsRow>
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="プロジェクト"
+                      description="ワーカーの作業先フォルダです。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。"
+                    >
+                      {current.projects.map((project) => (
+                        <SettingsRow
+                          key={project.path}
+                          label={project.name}
+                          description={`${project.kind === 'git' ? 'Git' : 'フォルダ'} · ${project.path}${current.defaultProject === project.path ? ' · 既定' : ''}`}
+                        >
+                          {current.defaultProject !== project.path && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
+                              onClick={() => void handleSetDefaultProject(project.path)}
+                            >
+                              既定にする
+                            </Button>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handleRemoveProject(project.path)}
+                          >
+                            削除
+                          </Button>
+                        </SettingsRow>
+                      ))}
+                      <SettingsRow label="追加">
+                        <Input
+                          className="w-64"
+                          value={projectPath}
+                          onChange={(e) => setProjectPath(e.target.value)}
+                          placeholder="/Users/you/src/project"
+                        />
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => void handleAddProject()}
+                          disabled={!projectPath.trim()}
+                        >
+                          プロジェクトを追加
+                        </Button>
+                      </SettingsRow>
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="ワーカー"
+                      description="ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。"
+                    >
+                      {current.workers.map((worker) => (
+                        <SettingsRow
+                          key={worker.name}
+                          label={worker.name}
+                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${worker.permissionMode === 'full' ? 'Full access' : 'Ask'} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
+                        >
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handleRemoveWorker(worker.name)}
+                          >
+                            削除
+                          </Button>
+                        </SettingsRow>
+                      ))}
+                      <div data-settings-row="" className="flex flex-col gap-2">
+                        <div className="flex items-center gap-2">
+                          <Input
+                            className="flex-1"
+                            value={workerName}
+                            onChange={(e) => setWorkerName(e.target.value)}
+                            placeholder="worker-name"
+                          />
+                          <FormSelect
+                            value={workerAgent}
+                            onValueChange={(value) => setWorkerAgent(value as AgentKind)}
+                            options={AGENT_KINDS.map((kind) => ({
+                              value: kind,
+                              label: agentLabel(kind)
+                            }))}
+                          />
+                          <FormSelect
+                            value={effectiveWorkerAccount}
+                            onValueChange={setWorkerAccount}
+                            options={workerAccounts.map((account) => ({
+                              value: account.name,
+                              label: account.name
+                            }))}
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            className="flex-1"
+                            value={workerModel}
+                            onChange={(e) => setWorkerModel(e.target.value)}
+                            placeholder="モデル（任意）"
+                          />
+                          <FormSelect
+                            value={workerPermission}
+                            onValueChange={(value) =>
+                              setWorkerPermission(value as PermissionMode)
+                            }
+                            options={[
+                              { value: 'ask', label: 'Ask（無人時は自動拒否）' },
+                              { value: 'full', label: 'Full access' }
+                            ]}
+                          />
+                          <FormSelect
+                            value={workerPlacement}
+                            onValueChange={(value) =>
+                              setWorkerPlacement(value as WorkerPlacement)
+                            }
+                            options={[
+                              { value: 'new-top-level', label: 'ワークツリー（ホスト管理）' },
+                              { value: 'new-child', label: 'Bot ホーム配下にワークツリー' },
+                              { value: 'current', label: 'そのフォルダで実行' }
+                            ]}
+                          />
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => void handleAddWorker()}
+                            disabled={!workerName.trim() || !effectiveWorkerAccount}
+                          >
+                            ワーカーを追加
+                          </Button>
+                        </div>
+                      </div>
+                    </SettingsGroup>
+                    <SettingsGroup
+                      title="スケジュール"
+                      description="時刻になると、その Bot のチャットにプロンプトが送られます。実行中は通常の送信と同じくキューに入り、一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間の分は取り戻さず、次回から再開します。"
+                    >
+                      {currentSchedules.map((schedule) => (
+                        <SettingsRow
+                          key={schedule.id}
+                          label={schedule.name}
+                          description={`${scheduleTriggerLabel(schedule.trigger)} · 前回：${schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : '未実行'} · 次回：${schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—'} · ${schedule.prompt}`}
+                        >
+                          <Switch
+                            checked={schedule.enabled}
+                            onCheckedChange={() => void handleToggleSchedule(schedule.id)}
+                            aria-label="スケジュールの有効・無効"
+                          />
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handleRemoveSchedule(schedule.id)}
+                          >
+                            削除
+                          </Button>
+                        </SettingsRow>
+                      ))}
+                      <div data-settings-row="" className="flex flex-col gap-2">
+                        <div className="flex items-center gap-2">
+                          <Input
+                            className="flex-1"
+                            value={schedName}
+                            onChange={(e) => setSchedName(e.target.value)}
+                            placeholder="schedule-name"
+                          />
+                          <FormSelect
+                            value={schedKind}
+                            onValueChange={(value) =>
+                              setSchedKind(value as ScheduleTrigger['kind'])
+                            }
+                            options={[
+                              { value: 'interval', label: '間隔' },
+                              { value: 'daily', label: '毎日' },
+                              { value: 'weekly', label: '毎週' },
+                              { value: 'once', label: '一回限り' }
+                            ]}
+                          />
+                          {schedKind === 'interval' && (
+                            <>
+                              <Input
+                                className="w-20"
+                                value={schedInterval}
+                                onChange={(e) => setSchedInterval(e.target.value)}
+                                placeholder="分"
+                                inputMode="numeric"
+                              />
+                              <span className="text-[13px] text-foreground">分ごと</span>
+                            </>
+                          )}
+                          {(schedKind === 'daily' || schedKind === 'weekly') && (
+                            <Input
+                              className="w-28"
+                              type="time"
+                              value={schedTime}
+                              onChange={(e) => setSchedTime(e.target.value)}
+                            />
+                          )}
+                          {schedKind === 'weekly' && (
+                            <FormSelect
+                              value={schedDay}
+                              onValueChange={setSchedDay}
+                              options={WEEKDAY_LABELS.map((label, day) => ({
+                                value: String(day),
+                                label: `${label}曜`
+                              }))}
+                            />
+                          )}
+                          {schedKind === 'once' && (
+                            <Input
+                              className="w-52"
+                              type="datetime-local"
+                              value={schedOnceAt}
+                              onChange={(e) => setSchedOnceAt(e.target.value)}
+                            />
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            className="flex-1"
+                            value={schedPrompt}
+                            onChange={(e) => setSchedPrompt(e.target.value)}
+                            placeholder="実行するプロンプト"
+                          />
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => void handleAddSchedule()}
+                            disabled={!schedName.trim() || !schedPrompt.trim()}
+                          >
+                            スケジュールを追加
+                          </Button>
+                        </div>
+                      </div>
+                    </SettingsGroup>
+                    <SettingsGroup title="権限">
+                      <SettingsRow
+                        label="権限モード"
+                        description="Bot 作成時に決まります（変更は未対応）"
+                      >
+                        <span className="text-[13px] text-muted-foreground">
+                          {current.permissionMode === 'ask'
+                            ? 'Ask for approval'
+                            : 'Full access'}
+                        </span>
+                      </SettingsRow>
+                      {currentRules.map((rule, index) => (
+                        <SettingsRow
+                          key={index}
+                          label={rule.toolName}
+                          description={rule.ruleContent ?? 'このツールのすべて'}
+                        >
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => void handleRevokeRule(index)}
+                          >
+                            取り消す
+                          </Button>
+                        </SettingsRow>
+                      ))}
+                      {currentRules.length === 0 && (
+                        <SettingsRow
+                          label="常に許可"
+                          description="まだありません。承認カードの「常に許可」で追加されます"
+                        >
+                          <span />
+                        </SettingsRow>
+                      )}
+                    </SettingsGroup>
+                    <SettingsGroup title="削除">
+                      <SettingsRow
+                        label="Bot を削除"
+                        description="フォルダは Manta の trash へ移動し、一覧から消えます。アカウントは削除されません"
+                      >
+                        <Button
+                          size="xs"
+                          variant="destructive"
+                          onClick={() => setDeleteConfirm(true)}
+                        >
+                          Bot を削除
+                        </Button>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  </SettingsSection>
+                  {settingsError && (
+                    <p className="form-error text-xs text-destructive">{settingsError}</p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
       <aside className="sidebar flex w-60 shrink-0 flex-col border-r border-border bg-worktree-sidebar">
         <div className="flex h-11 shrink-0 items-center px-3">
           <span className="text-[13px] font-semibold text-foreground">Manta</span>
@@ -2137,205 +2845,25 @@ export default function App(): React.JSX.Element {
             variant="ghost"
             size="sm"
             className="new-bot-button mt-1 w-full justify-start text-muted-foreground"
-            onClick={() => setShowForm((v) => !v)}
+            onClick={() => setShowForm(true)}
           >
             <Plus className="size-4" />
             New bot
           </Button>
-          {showForm && (
-            <div className="bot-form mx-1 mt-1 flex flex-col gap-2 rounded-lg border border-border bg-card p-2.5">
-              <input
-                className={cn(fieldClass, 'w-full')}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="bot-name"
-                autoFocus
-              />
-              <select
-                className={cn(fieldClass, 'w-full')}
-                value={agent}
-                onChange={(e) => {
-                  setAgent(e.target.value as AgentKind)
-                  setAccountChoice(NEW_ACCOUNT)
-                }}
-              >
-                <option value="claude-code">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="antigravity">Antigravity</option>
-              </select>
-              <select
-                className={cn(fieldClass, 'w-full')}
-                value={effectiveAccountChoice}
-                onChange={(e) => setAccountChoice(e.target.value)}
-              >
-                {agentAccounts.map((account) => (
-                  <option key={account.name} value={account.name}>
-                    アカウント：{account.name}
-                    {account.loginStatus.loggedIn ? '（ログイン済み）' : '（未ログイン）'}
-                  </option>
-                ))}
-                <option value={NEW_ACCOUNT}>アカウント：新規作成…</option>
-              </select>
-              {effectiveAccountChoice === NEW_ACCOUNT && (
-                <input
-                  className={cn(fieldClass, 'w-full')}
-                  value={newAccountName}
-                  onChange={(e) => setNewAccountName(e.target.value)}
-                  placeholder="new-account-name"
-                />
-              )}
-              <select
-                className={cn(fieldClass, 'w-full')}
-                value={permissionMode}
-                onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
-              >
-                <option value="ask">Ask for approval</option>
-                <option value="full">Full access</option>
-              </select>
-              <textarea
-                className="min-w-0 w-full resize-none rounded-md border border-input bg-transparent px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                value={purpose}
-                onChange={(e) => setPurpose(e.target.value)}
-                placeholder="目的（任意）：この Bot が何をするか一文で"
-                rows={2}
-              />
-              {error && <div className="form-error text-xs text-destructive">{error}</div>}
-              <Button
-                size="sm"
-                className="w-full"
-                onClick={() => void handleCreate()}
-                disabled={!name.trim() || !createAccountName}
-              >
-                Create
-              </Button>
-            </div>
-          )}
-          <div className="mt-3 flex h-8 items-center px-2">
-            <span className="text-xs font-semibold text-muted-foreground/80">Accounts</span>
-          </div>
-          <div className="flex flex-col gap-1">
-            {accounts.map((account) => {
-              const target: LoginTarget = { provider: account.provider, name: account.name }
-              const run = loginRuns[loginKeyOf(target)]
-              return (
-                <div
-                  key={loginKeyOf(target)}
-                  className={cn(
-                    'account-item group ml-1 flex w-[calc(100%-4px)] flex-col gap-1.5 rounded-md border px-2.5 py-2',
-                    account.loginStatus.loggedIn
-                      ? 'border-border bg-card/40'
-                      : 'border-destructive/50 bg-destructive/5'
-                  )}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-xs font-medium text-foreground/70">
-                      {account.name.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[13px] leading-4 font-medium text-foreground">
-                      {account.name}
-                      <span className="font-normal text-muted-foreground">
-                        {' '}
-                        · {agentLabel(account.provider)}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-accent hover:text-foreground"
-                      title="アカウントを削除"
-                      onClick={() => void handleDeleteAccount(account)}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
-                      {account.loginStatus.loggedIn
-                        ? account.identity
-                          ? `${account.identity.email}${account.identity.organizationName ? ` · ${account.identity.organizationName}` : ''}`
-                          : 'ログイン済み'
-                        : '未ログイン'}
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      className="shrink-0"
-                      onClick={() => void handleAccountLogin(account)}
-                      disabled={run?.active ?? false}
-                    >
-                      {run?.active
-                        ? 'ログイン中…'
-                        : account.loginStatus.loggedIn
-                          ? 'ログインし直す'
-                          : 'ログインする'}
-                    </Button>
-                  </div>
-                </div>
-              )
-            })}
-            {accounts.length === 0 && (
-              <div className="bot-list-empty px-2 py-1 text-xs text-muted-foreground">
-                No accounts yet
-              </div>
-            )}
-          </div>
+        </div>
+        <div className="shrink-0 border-t border-border p-2">
           <Button
             variant="ghost"
             size="sm"
-            className="new-bot-button mt-1 w-full justify-start text-muted-foreground"
-            onClick={() => setShowAccountForm((v) => !v)}
+            className="w-full justify-start text-muted-foreground"
+            onClick={() => {
+              setSettingsPage('accounts')
+              setView('settings')
+            }}
           >
-            <Plus className="size-4" />
-            New account
+            <Settings className="size-4" />
+            設定
           </Button>
-          {showAccountForm && (
-            <div className="bot-form mx-1 mt-1 flex flex-col gap-2 rounded-lg border border-border bg-card p-2.5">
-              <input
-                className={cn(fieldClass, 'w-full')}
-                value={accountName}
-                onChange={(e) => setAccountName(e.target.value)}
-                placeholder="account-name"
-                autoFocus
-              />
-              <select
-                className={cn(fieldClass, 'w-full')}
-                value={accountProvider}
-                onChange={(e) => setAccountProvider(e.target.value as AgentKind)}
-              >
-                <option value="claude-code">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="antigravity">Antigravity</option>
-              </select>
-              {accountError && (
-                <div className="form-error text-xs text-destructive">{accountError}</div>
-              )}
-              <Button
-                size="sm"
-                className="w-full"
-                onClick={() => void handleCreateAccount()}
-                disabled={!accountName.trim()}
-              >
-                Add account
-              </Button>
-            </div>
-          )}
-          {accountError && !showAccountForm && (
-            <div className="form-error px-2 pt-1 text-xs text-destructive">{accountError}</div>
-          )}
-          <div className="mt-2 flex flex-col gap-2">
-            {sidebarLoginRuns.map((run) => (
-              <LoginPanel
-                key={loginKeyOf(run.target)}
-                run={run}
-                code={loginCode}
-                onCodeChange={setLoginCode}
-                onSend={(target) => void handleLoginInput(target)}
-                onCancel={(target) => void handleLoginCancel(target)}
-                onDismiss={dismissLogin}
-                onPtyData={handleLoginPtyData}
-                onPtyResize={handleLoginPtyResize}
-              />
-            ))}
-          </div>
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col bg-chat-canvas">
@@ -2351,21 +2879,22 @@ export default function App(): React.JSX.Element {
                 {current.model ? ` · ${current.model}` : ''}
                 {current.paused ? ' · 一時停止中' : ''}
               </span>
-              <select
-                className="h-7 max-w-36 shrink-0 rounded-md border border-input bg-transparent px-1.5 text-xs outline-none focus-visible:border-ring"
+              <FormSelect
+                size="xs"
+                className="max-w-36 shrink-0"
                 value={current.account}
-                onChange={(e) => void handleSetAccount(e.target.value)}
+                onValueChange={(value) => void handleSetAccount(value)}
                 title="この Bot が使うアカウント"
-              >
-                {currentAccounts.map((account) => (
-                  <option key={account.name} value={account.name}>
-                    {account.name}
-                  </option>
-                ))}
-                {!currentAccounts.some((a) => a.name === current.account) && (
-                  <option value={current.account}>{current.account}</option>
-                )}
-              </select>
+                options={[
+                  ...currentAccounts.map((account) => ({
+                    value: account.name,
+                    label: account.name
+                  })),
+                  ...(currentAccounts.some((a) => a.name === current.account)
+                    ? []
+                    : [{ value: current.account, label: current.account }])
+                ]}
+              />
               <span className="flex-1" />
               {current.loginStatus.loggedIn ? (
                 <span className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-muted-foreground">
@@ -2401,7 +2930,10 @@ export default function App(): React.JSX.Element {
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => setShowSettings((v) => !v)}
+                onClick={() => {
+                  setSettingsPage(`bot:${current.name}`)
+                  setView('settings')
+                }}
                 title="この Bot の設定"
               >
                 設定
@@ -2415,390 +2947,6 @@ export default function App(): React.JSX.Element {
                 ワーカーに依頼
               </Button>
             </div>
-            {showSettings && (
-              <div className="settings-panel scrollbar-sleek max-h-[55%] shrink-0 overflow-y-auto border-b border-border bg-background">
-                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px] py-3">
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      名前
-                    </span>
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={settingsName}
-                      onChange={(e) => setSettingsName(e.target.value)}
-                      placeholder="bot-name"
-                    />
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleRename()}
-                      disabled={
-                        !settingsName.trim() || settingsName.trim() === current.name
-                      }
-                    >
-                      名前を変更
-                    </Button>
-                  </div>
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      モデル
-                    </span>
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={settingsModel}
-                      onChange={(e) => setSettingsModel(e.target.value)}
-                      placeholder="デフォルト（エージェント標準）"
-                    />
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleSaveModel()}
-                      disabled={settingsModel.trim() === (current.model ?? '')}
-                    >
-                      保存
-                    </Button>
-                  </div>
-                  <div className="settings-note text-xs leading-relaxed text-muted-foreground">
-                    モデルは次にエージェントを起動するときから適用されます（空欄でデフォルト）。
-                  </div>
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      一時停止
-                    </span>
-                    <span className="settings-state min-w-0 flex-1 text-[13px] break-words text-foreground">
-                      {current.paused ? '一時停止中（送信は拒否されます）' : '稼働中'}
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleTogglePaused()}
-                    >
-                      {current.paused ? '再開する' : '一時停止する'}
-                    </Button>
-                  </div>
-                  <div className="settings-section mt-2 text-xs font-semibold text-muted-foreground/80">
-                    プロジェクト
-                  </div>
-                  {current.projects.map((project) => (
-                    <div key={project.path} className="settings-row flex items-center gap-2">
-                      <span className="settings-label w-16 shrink-0 truncate text-xs font-medium text-muted-foreground">
-                        {project.name}
-                      </span>
-                      <span className="settings-state min-w-0 flex-1 text-[13px] break-words text-foreground">
-                        {project.kind === 'git' ? 'Git' : 'フォルダ'} · {project.path}
-                        {current.defaultProject === project.path ? ' · 既定' : ''}
-                      </span>
-                      {current.defaultProject !== project.path && (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="text-muted-foreground"
-                          onClick={() => void handleSetDefaultProject(project.path)}
-                        >
-                          既定にする
-                        </Button>
-                      )}
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-muted-foreground"
-                        onClick={() => void handleRemoveProject(project.path)}
-                      >
-                        削除
-                      </Button>
-                    </div>
-                  ))}
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      追加
-                    </span>
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={projectPath}
-                      onChange={(e) => setProjectPath(e.target.value)}
-                      placeholder="/Users/you/src/project"
-                    />
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleAddProject()}
-                      disabled={!projectPath.trim()}
-                    >
-                      プロジェクトを追加
-                    </Button>
-                  </div>
-                  <div className="settings-section mt-2 text-xs font-semibold text-muted-foreground/80">
-                    ワーカー
-                  </div>
-                  {current.workers.map((worker) => (
-                    <div key={worker.name} className="settings-row flex items-center gap-2">
-                      <span className="settings-label w-16 shrink-0 truncate text-xs font-medium text-muted-foreground">
-                        {worker.name}
-                      </span>
-                      <span className="settings-state min-w-0 flex-1 text-[13px] break-words text-foreground">
-                        {agentLabel(worker.agent)} · {worker.account} ·{' '}
-                        {worker.permissionMode === 'full' ? 'Full access' : 'Ask'} ·{' '}
-                        {placementLabel(worker.placement)}
-                        {worker.model ? ` · ${worker.model}` : ''}
-                      </span>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-muted-foreground"
-                        onClick={() => void handleRemoveWorker(worker.name)}
-                      >
-                        削除
-                      </Button>
-                    </div>
-                  ))}
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      追加
-                    </span>
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={workerName}
-                      onChange={(e) => setWorkerName(e.target.value)}
-                      placeholder="worker-name"
-                    />
-                    <select
-                      className={cn(fieldClass, 'shrink-0')}
-                      value={workerAgent}
-                      onChange={(e) => setWorkerAgent(e.target.value as AgentKind)}
-                    >
-                      <option value="claude-code">Claude Code</option>
-                      <option value="codex">Codex</option>
-                      <option value="antigravity">Antigravity</option>
-                    </select>
-                    <select
-                      className={cn(fieldClass, 'shrink-0')}
-                      value={effectiveWorkerAccount}
-                      onChange={(e) => setWorkerAccount(e.target.value)}
-                    >
-                      {workerAccounts.map((account) => (
-                        <option key={account.name} value={account.name}>
-                          {account.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground" />
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={workerModel}
-                      onChange={(e) => setWorkerModel(e.target.value)}
-                      placeholder="モデル（任意）"
-                    />
-                    <select
-                      className={cn(fieldClass, 'shrink-0')}
-                      value={workerPermission}
-                      onChange={(e) =>
-                        setWorkerPermission(e.target.value as PermissionMode)
-                      }
-                    >
-                      <option value="ask">Ask（無人時は自動拒否）</option>
-                      <option value="full">Full access</option>
-                    </select>
-                    <select
-                      className={cn(fieldClass, 'shrink-0')}
-                      value={workerPlacement}
-                      onChange={(e) =>
-                        setWorkerPlacement(e.target.value as WorkerPlacement)
-                      }
-                    >
-                      <option value="new-top-level">ワークツリー（ホスト管理）</option>
-                      <option value="new-child">Bot ホーム配下にワークツリー</option>
-                      <option value="current">そのフォルダで実行</option>
-                    </select>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleAddWorker()}
-                      disabled={!workerName.trim() || !effectiveWorkerAccount}
-                    >
-                      ワーカーを追加
-                    </Button>
-                  </div>
-                  <div className="settings-note text-xs leading-relaxed text-muted-foreground">
-                    ワーカーは Bot と別のエージェント・アカウントで動けます。Git
-                    リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。
-                  </div>
-                  <div className="settings-section mt-2 text-xs font-semibold text-muted-foreground/80">
-                    スケジュール
-                  </div>
-                  {currentSchedules.map((schedule) => (
-                    <div key={schedule.id} className="settings-row flex items-center gap-2">
-                      <span className="settings-label w-16 shrink-0 truncate text-xs font-medium text-muted-foreground">
-                        {schedule.name}
-                      </span>
-                      <span className="settings-state min-w-0 flex-1 text-[13px] break-words text-foreground">
-                        {scheduleTriggerLabel(schedule.trigger)} ·{' '}
-                        {schedule.enabled ? '有効' : '無効'}
-                        {' · '}前回：
-                        {schedule.lastRunAt
-                          ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）`
-                          : '未実行'}
-                        {' · '}次回：
-                        {schedule.enabled && schedule.nextRunAt
-                          ? formatDateTime(schedule.nextRunAt)
-                          : '—'}
-                      </span>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-muted-foreground"
-                        onClick={() => void handleToggleSchedule(schedule.id)}
-                      >
-                        {schedule.enabled ? '無効にする' : '有効にする'}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-muted-foreground"
-                        onClick={() => void handleRemoveSchedule(schedule.id)}
-                      >
-                        削除
-                      </Button>
-                    </div>
-                  ))}
-                  {currentSchedules.map((schedule) => (
-                    <div
-                      key={`prompt-${schedule.id}`}
-                      className="settings-note text-xs leading-relaxed text-muted-foreground"
-                    >
-                      {schedule.name}：{schedule.prompt}
-                    </div>
-                  ))}
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      追加
-                    </span>
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={schedName}
-                      onChange={(e) => setSchedName(e.target.value)}
-                      placeholder="schedule-name"
-                    />
-                    <select
-                      className={cn(fieldClass, 'shrink-0')}
-                      value={schedKind}
-                      onChange={(e) =>
-                        setSchedKind(e.target.value as ScheduleTrigger['kind'])
-                      }
-                    >
-                      <option value="interval">間隔</option>
-                      <option value="daily">毎日</option>
-                      <option value="weekly">毎週</option>
-                      <option value="once">一回限り</option>
-                    </select>
-                    {schedKind === 'interval' && (
-                      <>
-                        <input
-                          className={cn(fieldClass, 'w-20 shrink-0')}
-                          value={schedInterval}
-                          onChange={(e) => setSchedInterval(e.target.value)}
-                          placeholder="分"
-                          inputMode="numeric"
-                        />
-                        <span className="settings-state text-[13px] text-foreground">
-                          分ごと
-                        </span>
-                      </>
-                    )}
-                    {(schedKind === 'daily' || schedKind === 'weekly') && (
-                      <input
-                        className={cn(fieldClass, 'shrink-0')}
-                        type="time"
-                        value={schedTime}
-                        onChange={(e) => setSchedTime(e.target.value)}
-                      />
-                    )}
-                    {schedKind === 'weekly' && (
-                      <select
-                        className={cn(fieldClass, 'shrink-0')}
-                        value={schedDay}
-                        onChange={(e) => setSchedDay(e.target.value)}
-                      >
-                        {WEEKDAY_LABELS.map((label, day) => (
-                          <option key={day} value={day}>
-                            {label}曜
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    {schedKind === 'once' && (
-                      <input
-                        className={cn(fieldClass, 'shrink-0')}
-                        type="datetime-local"
-                        value={schedOnceAt}
-                        onChange={(e) => setSchedOnceAt(e.target.value)}
-                      />
-                    )}
-                  </div>
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground" />
-                    <input
-                      className={cn(fieldClass, 'flex-1')}
-                      value={schedPrompt}
-                      onChange={(e) => setSchedPrompt(e.target.value)}
-                      placeholder="実行するプロンプト"
-                    />
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleAddSchedule()}
-                      disabled={!schedName.trim() || !schedPrompt.trim()}
-                    >
-                      スケジュールを追加
-                    </Button>
-                  </div>
-                  <div className="settings-note text-xs leading-relaxed text-muted-foreground">
-                    スケジュールの時刻になると、その Bot
-                    のチャットにプロンプトが送られます。実行中は通常の送信と同じくキューに入り、一時停止中の
-                    Bot では実行されずスキップが記録されます。アプリを閉じていた間の分は取り戻さず、次回から再開します。
-                  </div>
-                  <div className="settings-row flex items-center gap-2">
-                    <span className="settings-label w-16 shrink-0 text-xs font-medium text-muted-foreground">
-                      削除
-                    </span>
-                    {!deleteConfirm ? (
-                      <Button
-                        size="xs"
-                        variant="destructive"
-                        onClick={() => setDeleteConfirm(true)}
-                      >
-                        Bot を削除
-                      </Button>
-                    ) : (
-                      <>
-                        <span className="settings-state min-w-0 flex-1 text-[13px] break-words text-foreground">
-                          フォルダは Manta の trash
-                          へ移動し、一覧から消えます。アカウントは削除されません。
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="destructive"
-                          onClick={() => void handleDeleteBot()}
-                        >
-                          本当に削除する
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => setDeleteConfirm(false)}
-                        >
-                          やめる
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                  {settingsError && (
-                    <div className="form-error text-xs text-destructive">{settingsError}</div>
-                  )}
-                </div>
-              </div>
-            )}
             <div className="relative min-h-0 flex-1">
               <div
                 ref={scrollRef}
@@ -2992,30 +3140,6 @@ export default function App(): React.JSX.Element {
             </div>
             <div className="shrink-0 pb-3">
               <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
-                {currentRules.length > 0 && (
-                  <div className="rules-bar flex flex-wrap items-center gap-1.5 px-1">
-                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <ShieldCheck className="size-3.5" />
-                      常に許可
-                    </span>
-                    {currentRules.map((rule, index) => (
-                      <span
-                        key={index}
-                        className="rule-chip flex h-6 items-center gap-1 rounded-full bg-foreground/5 pr-1 pl-2.5 text-xs text-foreground"
-                      >
-                        <span className="rule-text">{permissionRuleLabel(rule)}</span>
-                        <button
-                          type="button"
-                          className="rule-revoke flex size-4 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                          title="このルールを取り消す"
-                          onClick={() => void handleRevokeRule(index)}
-                        >
-                          <X className="size-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
                 {currentQueue.items.length > 0 && (
                   <div className="queued-bar flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
                     {currentQueue.items.map((text, index) => (
@@ -3070,8 +3194,6 @@ export default function App(): React.JSX.Element {
                     onSend={(target) => void handleLoginInput(target)}
                     onCancel={(target) => void handleLoginCancel(target)}
                     onDismiss={dismissLogin}
-                    onPtyData={handleLoginPtyData}
-                    onPtyResize={handleLoginPtyResize}
                   />
                 )}
                 {showDispatch && (
@@ -3096,31 +3218,27 @@ export default function App(): React.JSX.Element {
                     ) : (
                       <>
                         <div className="mt-2.5 flex gap-2">
-                          <select
-                            className={cn(fieldClass, 'flex-1')}
+                          <FormSelect
+                            className="flex-1"
                             value={effectiveDispatchWorker}
-                            onChange={(e) => setDispatchWorker(e.target.value)}
-                          >
-                            {current.workers.map((worker) => (
-                              <option key={worker.name} value={worker.name}>
-                                {worker.name}（{agentLabel(worker.agent)} · {worker.account}）
-                              </option>
-                            ))}
-                          </select>
-                          <select
-                            className={cn(fieldClass, 'flex-1')}
+                            onValueChange={setDispatchWorker}
+                            options={current.workers.map((worker) => ({
+                              value: worker.name,
+                              label: `${worker.name}（${agentLabel(worker.agent)} · ${worker.account}）`
+                            }))}
+                          />
+                          <FormSelect
+                            className="flex-1"
                             value={effectiveDispatchProject}
-                            onChange={(e) => setDispatchProject(e.target.value)}
-                          >
-                            {current.projects.map((project) => (
-                              <option key={project.path} value={project.path}>
-                                {project.name}（{project.kind === 'git' ? 'Git' : 'フォルダ'}）
-                              </option>
-                            ))}
-                          </select>
+                            onValueChange={setDispatchProject}
+                            options={current.projects.map((project) => ({
+                              value: project.path,
+                              label: `${project.name}（${project.kind === 'git' ? 'Git' : 'フォルダ'}）`
+                            }))}
+                          />
                         </div>
-                        <textarea
-                          className="mt-2 w-full resize-none rounded-md border border-input bg-transparent px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                        <Textarea
+                          className="mt-2 w-full resize-none"
                           value={dispatchTask}
                           onChange={(e) => setDispatchTask(e.target.value)}
                           placeholder="ワーカーへの作業内容（例： README の誤字を直して）"
@@ -3223,6 +3341,161 @@ export default function App(): React.JSX.Element {
           </div>
         )}
       </main>
+        </>
+      )}
+      <Dialog open={showForm} onOpenChange={setShowForm}>
+        <DialogContent size="form">
+          <div className="flex h-[84px] items-end rounded-lg bg-gradient-to-r from-foreground/15 via-foreground/5 to-transparent p-3">
+            <span className="flex size-10 items-center justify-center rounded-lg bg-muted text-base font-semibold text-foreground/70">
+              {name.trim() ? name.trim().slice(0, 1).toUpperCase() : <Bot className="size-5" />}
+            </span>
+          </div>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Name"
+            className="w-full bg-transparent text-xl font-semibold outline-none placeholder:text-muted-foreground/60"
+          />
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium text-foreground">Identity</span>
+            <Textarea
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+              placeholder="この Bot が何をするか一文で（SOUL.md の種になります）"
+              rows={3}
+              className="resize-none"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">Agent</span>
+              <FormSelect
+                className="w-full"
+                value={agent}
+                onValueChange={(value) => {
+                  setAgent(value as AgentKind)
+                  setAccountChoice(NEW_ACCOUNT)
+                }}
+                options={AGENT_KINDS.map((kind) => ({
+                  value: kind,
+                  label: agentLabel(kind)
+                }))}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">Permissions</span>
+              <FormSelect
+                className="w-full"
+                value={permissionMode}
+                onValueChange={(value) => setPermissionMode(value as PermissionMode)}
+                options={[
+                  { value: 'ask', label: 'Ask for approval' },
+                  { value: 'full', label: 'Full access' }
+                ]}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium text-foreground">Account</span>
+            <FormSelect
+              className="w-full"
+              value={effectiveAccountChoice}
+              onValueChange={setAccountChoice}
+              options={[
+                ...agentAccounts.map((account) => ({
+                  value: account.name,
+                  label: `${account.name}${account.loginStatus.loggedIn ? '（ログイン済み）' : '（未ログイン）'}`
+                })),
+                { value: NEW_ACCOUNT, label: '新規作成…' }
+              ]}
+            />
+            {effectiveAccountChoice === NEW_ACCOUNT && (
+              <Input
+                value={newAccountName}
+                onChange={(e) => setNewAccountName(e.target.value)}
+                placeholder="new-account-name"
+              />
+            )}
+          </div>
+          {error && <div className="form-error text-xs text-destructive">{error}</div>}
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              size="sm"
+              onClick={() => void handleCreate()}
+              disabled={!name.trim() || !createAccountName}
+            >
+              Create
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={accountDeleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setAccountDeleteTarget(null)
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>
+              アカウント「{accountDeleteTarget?.name}」を削除しますか？
+            </DialogTitle>
+            <DialogDescription>
+              ログイン情報のフォルダが削除されます。このアカウントを使っている Bot
+              がある場合は削除できません。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                if (!accountDeleteTarget) return
+                const target = accountDeleteTarget
+                setAccountDeleteTarget(null)
+                void handleDeleteAccount(target)
+              }}
+            >
+              削除する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={deleteConfirm} onOpenChange={setDeleteConfirm}>
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>「{current?.name}」を削除しますか？</DialogTitle>
+            <DialogDescription>
+              フォルダは Manta の trash
+              へ移動し、一覧から消えます。アカウントは削除されません。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => void handleDeleteBot()}
+            >
+              削除する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

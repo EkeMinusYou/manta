@@ -4,12 +4,9 @@ import { accountDir, accountEnv } from './accounts'
 import { resolveAgentBinary, spawnPath } from './agents'
 import { getLoginStatus, type LoginStatus } from './auth'
 import type { AgentKind, BotDefinition } from './bots'
-import { PtySession } from './pty'
 
 export type LoginEvent =
   | { type: 'output'; text: string }
-  /** Raw terminal output (ANSI escapes intact) — Antigravity's PTY login only. */
-  | { type: 'pty_output'; text: string }
   | { type: 'url'; url: string }
   | { type: 'done'; ok: boolean; status: LoginStatus; message: string }
 
@@ -30,13 +27,13 @@ export function loginKey(target: LoginTarget): string {
 const LOGIN_ARGS: Record<AgentKind, string[]> = {
   'claude-code': ['auth', 'login'],
   codex: ['login'],
-  // agy has no login subcommand: launching it bare IS the sign-in flow.
-  // It never reaches this table — start() routes antigravity to the
-  // PTY path (startPty), because bare agy refuses to run without a
-  // terminal (probed on the real machine 2026-12-06: bubbletea fails
-  // with "could not open TTY: open /dev/tty"). The entry stays so the
-  // record remains exhaustive.
-  antigravity: []
+  // agy's sign-in is its ACP entry point with --login: probed on the
+  // real machine 2026-12-06, `agy acp --login` runs over pipes — it
+  // prints the Google sign-in URL and accepts the pasted code on
+  // stdin. (Bare `agy`, the TUI, still needs a TTY — bubbletea fails
+  // with "could not open TTY: open /dev/tty" — but it is never used
+  // for login.)
+  antigravity: ['acp', '--login']
 }
 
 const AGENT_LABEL: Record<AgentKind, string> = {
@@ -60,8 +57,7 @@ function isLocalUrl(url: string): boolean {
 
 /**
  * Finds sign-in URLs in a login run's output. Feed it ANSI-stripped text
- * (the pipe flow strips escapes up front; the PTY flow strips a shadow
- * copy — the terminal itself needs the raw bytes). A rolling tail keeps
+ * (the pipe flow strips escapes up front). A rolling tail keeps
  * a URL that is split across chunks findable whole, and each URL is
  * reported once per run.
  */
@@ -96,33 +92,29 @@ class UrlScanner {
  * - when the process ends, the login state is re-judged from the credential
  *   files the CLI wrote into the account's folder.
  *
- * Antigravity is the one exception to the pipe transport: bare `agy`
- * refuses to run without a terminal (bubbletea opens /dev/tty), so its
- * sign-in runs under a pseudo-terminal instead (see pty.ts and
- * startPty below). The renderer shows a real terminal for it; output,
- * URL surfacing, cancel, and the end-of-run status re-judgement behave
- * exactly as above.
+ * All providers use this uniform pipe flow, Antigravity included: its
+ * sign-in is `agy acp --login`, which — probed on the real machine
+ * 2026-12-06 — runs over pipes, printing the Google sign-in URL and
+ * accepting the pasted code on stdin. Bare `agy` (the TUI) still
+ * needs a TTY, but it is never used for login.
  *
  * Manta never sees or stores the credentials themselves: the CLI writes
- * them, Manta only watches for their arrival via getLoginStatus. PTY
- * output is streamed to the renderer for display only — it is never
- * written to a file or a journal (a sign-in screen can show codes).
+ * them, Manta only watches for their arrival via getLoginStatus.
  */
 export class LoginManager {
   private processes = new Map<string, ChildProcess>()
-  private ptySessions = new Map<string, PtySession>()
   private cancelled = new Set<string>()
 
   constructor(private emit: (target: LoginTarget, event: LoginEvent) => void) {}
 
   isRunning(target: LoginTarget): boolean {
     const key = loginKey(target)
-    return this.processes.has(key) || this.ptySessions.has(key)
+    return this.processes.has(key)
   }
 
   start(target: LoginTarget): void {
     const key = loginKey(target)
-    if (this.processes.has(key) || this.ptySessions.has(key)) return
+    if (this.processes.has(key)) return
     const binary = resolveAgentBinary(target.provider)
     if (!binary) {
       this.emit(target, {
@@ -134,10 +126,6 @@ export class LoginManager {
       return
     }
     this.cancelled.delete(key)
-    if (target.provider === 'antigravity') {
-      this.startPty(target, binary)
-      return
-    }
     const proc = spawn(binary, LOGIN_ARGS[target.provider], {
       cwd: accountDir(target.provider, target.name),
       env: { ...process.env, PATH: spawnPath(), ...accountEnv(target.provider, target.name) },
@@ -186,71 +174,6 @@ export class LoginManager {
     )
   }
 
-  /**
-   * Antigravity sign-in under a pseudo-terminal (see pty.ts for the
-   * mechanism). Bare `agy` runs with HOME pinned to the account folder,
-   * exactly like the pipe flow pins the other providers' config homes;
-   * the only difference is the transport. Terminal output streams to
-   * the renderer raw (`pty_output`); URL detection runs on an
-   * ANSI-stripped shadow of the same stream, and the run settles —
-   * status re-judged from the account folder — when the process exits.
-   */
-  private startPty(target: LoginTarget, binary: string): void {
-    const key = loginKey(target)
-    const scanner = new UrlScanner((url) => {
-      this.emit(target, { type: 'url', url })
-      if (!isLocalUrl(url)) void shell.openExternal(url)
-    })
-    let settled = false
-    const finish = (failureMessage: string): void => {
-      if (settled) return
-      settled = true
-      this.ptySessions.delete(key)
-      const status = getLoginStatus(target.provider, target.name)
-      const wasCancelled = this.cancelled.delete(key)
-      this.emit(target, {
-        type: 'done',
-        ok: status.loggedIn,
-        status,
-        message: status.loggedIn
-          ? 'ログインできました。'
-          : wasCancelled
-            ? 'ログインをキャンセルしました。'
-            : failureMessage
-      })
-    }
-    let session: PtySession
-    try {
-      session = PtySession.spawn(
-        {
-          command: binary,
-          args: [],
-          cwd: accountDir(target.provider, target.name),
-          env: { ...process.env, PATH: spawnPath(), ...accountEnv(target.provider, target.name) },
-          cols: 80,
-          rows: 24
-        },
-        (text) => {
-          this.emit(target, { type: 'pty_output', text })
-          scanner.feed(text.replace(ANSI_RE, ''))
-        },
-        (info) => {
-          finish(
-            info.code === null
-              ? `ログインを開始できませんでした: ${info.stderrTail.trim() || 'PTY の起動に失敗しました'}`
-              : info.code === 0
-                ? 'ログインは完了しませんでした。もう一度お試しください。'
-                : 'ログインが途中で終わりました。もう一度お試しください。'
-          )
-        }
-      )
-    } catch (error) {
-      finish(`ログインを開始できませんでした: ${error instanceof Error ? error.message : String(error)}`)
-      return
-    }
-    this.ptySessions.set(key, session)
-  }
-
   /** Shortcut: log in to the account the given bot is assigned to. */
   startForBot(bot: BotDefinition): void {
     this.start({ provider: bot.agent, name: bot.account })
@@ -261,24 +184,8 @@ export class LoginManager {
     this.processes.get(loginKey(target))?.stdin?.write(text + '\n')
   }
 
-  /** Forward terminal input (keystrokes, pastes) to a PTY login, verbatim. */
-  sendPtyInput(target: LoginTarget, data: string): void {
-    this.ptySessions.get(loginKey(target))?.write(data)
-  }
-
-  /** Forward a terminal resize to a PTY login. */
-  resizePty(target: LoginTarget, cols: number, rows: number): void {
-    this.ptySessions.get(loginKey(target))?.resize(cols, rows)
-  }
-
   cancel(target: LoginTarget): void {
     const key = loginKey(target)
-    const session = this.ptySessions.get(key)
-    if (session) {
-      this.cancelled.add(key)
-      session.kill()
-      return
-    }
     const proc = this.processes.get(key)
     if (!proc) return
     this.cancelled.add(key)
@@ -294,10 +201,5 @@ export class LoginManager {
       proc.kill('SIGTERM')
     }
     this.processes.clear()
-    for (const [key, session] of this.ptySessions) {
-      this.cancelled.add(key)
-      session.kill()
-    }
-    this.ptySessions.clear()
   }
 }
