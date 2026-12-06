@@ -73,23 +73,31 @@ function withExpiry(loggedIn: boolean, expiresAt: string | null): LoginStatus {
 }
 
 /**
+ * Decode a JWT's payload claims. The claims object itself stays inside
+ * this module's callers here: only single, named claims (an expiry, an
+ * email) are ever read out of it, and the token value never leaves.
+ */
+function jwtPayload(token: unknown): Record<string, unknown> | null {
+  if (!nonEmptyString(token)) return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as unknown
+    return isRecord(payload) ? payload : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * The `exp` claim of a JWT, as an ISO string; null when the token is not a
  * readable JWT. Codex records no plain expiry field in auth.json — the
  * expiry lives in the id/access token itself (Orca reads it the same way).
  * Only the exp claim is decoded; the token value never leaves this module.
  */
 function jwtExpiresAt(token: unknown): string | null {
-  if (!nonEmptyString(token)) return null
-  const parts = token.split('.')
-  if (parts.length !== 3) return null
-  try {
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
-      exp?: unknown
-    }
-    return readExpiresAt(payload.exp)
-  } catch {
-    return null
-  }
+  const payload = jwtPayload(token)
+  return payload ? readExpiresAt(payload['exp']) : null
 }
 
 function claudeStatus(accountDir: string): LoginStatus {
@@ -149,5 +157,76 @@ export function getLoginStatus(provider: AgentKind, accountName: string): LoginS
       return codexStatus(dir)
     case 'antigravity':
       return agyStatus(dir)
+  }
+}
+
+/**
+ * Who an account is signed in as, when the provider's own files say —
+ * the identification shown next to the account's local name (audit
+ * G11). Display-only: the identity string goes to the local UI and
+ * nowhere else (never into a bot's journal, a session, or a log), and
+ * no token material is read into it — only the identity claims below.
+ *
+ * - Claude Code: the CLI's global config file in the account folder —
+ *   `.config.json` (legacy, preferred) or `.claude.json` — carries
+ *   `oauthAccount.emailAddress` and `oauthAccount.organizationName`
+ *   (Orca reads the same file and fields).
+ * - Codex: the `email` claim of the id_token in auth.json, falling back
+ *   to the `https://api.openai.com/profile` claim's email (Orca's
+ *   readCodexAuthIdentity reads the same claims). API-key accounts have
+ *   no id_token and therefore no identity.
+ * - Antigravity: the file store's token file is opaque and carries no
+ *   readable identity, so there is nothing safe to show.
+ */
+export interface AccountIdentity {
+  email: string
+  /** Claude Code only: the organization the account belongs to, when recorded. */
+  organizationName?: string
+}
+
+function claudeIdentity(dir: string): AccountIdentity | null {
+  for (const file of ['.config.json', '.claude.json']) {
+    const data = readJsonFile(join(dir, file))
+    if (!isRecord(data)) continue
+    const oauthAccount = data['oauthAccount']
+    if (!isRecord(oauthAccount)) continue
+    const email = oauthAccount['emailAddress']
+    if (!nonEmptyString(email)) continue
+    const organizationName = oauthAccount['organizationName']
+    return {
+      email,
+      ...(nonEmptyString(organizationName) ? { organizationName } : {})
+    }
+  }
+  return null
+}
+
+function codexIdentity(dir: string): AccountIdentity | null {
+  const data = readJsonFile(join(dir, 'auth.json'))
+  if (!isRecord(data)) return null
+  const tokens = data['tokens']
+  if (!isRecord(tokens)) return null
+  const payload = jwtPayload(tokens['id_token'])
+  if (!payload) return null
+  if (nonEmptyString(payload['email'])) return { email: payload['email'] }
+  const profile = payload['https://api.openai.com/profile']
+  if (isRecord(profile) && nonEmptyString(profile['email'])) {
+    return { email: profile['email'] }
+  }
+  return null
+}
+
+export function getAccountIdentity(
+  provider: AgentKind,
+  accountName: string
+): AccountIdentity | null {
+  const dir = accountDir(provider, accountName)
+  switch (provider) {
+    case 'claude-code':
+      return claudeIdentity(dir)
+    case 'codex':
+      return codexIdentity(dir)
+    case 'antigravity':
+      return null
   }
 }

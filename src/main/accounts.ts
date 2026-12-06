@@ -9,7 +9,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { LoginStatus } from './auth'
+import type { AccountIdentity, LoginStatus } from './auth'
 import type { AgentKind } from './bots'
 
 /**
@@ -37,6 +37,8 @@ export interface AccountDefinition {
 /** An account plus its current login state, as shown in the UI. */
 export interface AccountSummary extends AccountDefinition {
   loginStatus: LoginStatus
+  /** Who the account is signed in as, when its files say (display only). */
+  identity: AccountIdentity | null
 }
 
 export interface CreateAccountInput {

@@ -529,6 +529,13 @@ export default function App(): React.JSX.Element {
   const [name, setName] = useState('')
   const [agent, setAgent] = useState<AgentKind>('claude-code')
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
+  const [purpose, setPurpose] = useState('')
+  /** The per-bot settings surface (rename / model / pause / delete). */
+  const [showSettings, setShowSettings] = useState(false)
+  const [settingsName, setSettingsName] = useState('')
+  const [settingsModel, setSettingsModel] = useState('')
+  const [settingsError, setSettingsError] = useState<string | null>(null)
+  const [deleteConfirm, setDeleteConfirm] = useState(false)
   const [accountChoice, setAccountChoice] = useState<string>(NEW_ACCOUNT)
   const [newAccountName, setNewAccountName] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -562,7 +569,13 @@ export default function App(): React.JSX.Element {
     botsRef.current = botList
     setBots(botList)
     setAccounts(accountList)
-    setSelected((current) => current ?? botList[0]?.name ?? null)
+    // Keep the selection while its bot exists; after a deletion it falls
+    // back to the first remaining bot instead of pointing at a ghost.
+    setSelected((current) =>
+      current && botList.some((bot) => bot.name === current)
+        ? current
+        : (botList[0]?.name ?? null)
+    )
     // The stored always-allow rules, for the rules bar. A failed load
     // just leaves the bar showing what it already has.
     for (const bot of botList) {
@@ -843,6 +856,32 @@ export default function App(): React.JSX.Element {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [currentMessages, currentBusy])
 
+  // Opening a first-run bot's chat sends its creation kickoff. The main
+  // process guards every repeat (paused, busy, already answered, both
+  // sends spent), so firing this when the selection settles is safe —
+  // and switching back to a bot whose first kickoff went unanswered is
+  // what gives it its one retry.
+  const selectedFirstRun = current?.firstRun ?? false
+  const selectedName = current?.name ?? null
+  useEffect(() => {
+    if (selectedName && selectedFirstRun) {
+      void window.manta.kickoffBot(selectedName)
+    }
+  }, [selectedName, selectedFirstRun])
+
+  // The settings surface edits the selected bot; switching bots closes
+  // it and re-seeds its fields, so a half-typed rename never leaks
+  // across bots.
+  useEffect(() => {
+    setShowSettings(false)
+    setDeleteConfirm(false)
+    setSettingsError(null)
+    setSettingsName(current?.name ?? '')
+    setSettingsModel(current?.model ?? '')
+    // Only the bot's identity reseeds the form, not its other fields.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedName])
+
   const agentAccounts = accounts.filter((a) => a.provider === agent)
   const effectiveAccountChoice =
     accountChoice === NEW_ACCOUNT || agentAccounts.some((a) => a.name === accountChoice)
@@ -858,10 +897,12 @@ export default function App(): React.JSX.Element {
         name: name.trim(),
         agent,
         permissionMode,
-        account: createAccountName
+        account: createAccountName,
+        ...(purpose.trim() ? { purpose: purpose.trim() } : {})
       })
       setName('')
       setNewAccountName('')
+      setPurpose('')
       setShowForm(false)
       await refresh()
       setSelected(bot.name)
@@ -989,6 +1030,77 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const settingsFail = (err: unknown): void => {
+    setSettingsError(err instanceof Error ? err.message : String(err))
+  }
+
+  const handleRename = async (): Promise<void> => {
+    if (!current) return
+    const oldName = current.name
+    const newName = settingsName.trim()
+    if (!newName || newName === oldName) return
+    setSettingsError(null)
+    try {
+      await window.manta.renameBot(oldName, newName)
+      // In-memory chat state is keyed by name; the journal moved with
+      // the folder, so dropping the old key and letting the new name's
+      // history load restores the same conversation.
+      historyLoadedRef.current.delete(newName)
+      setMessages((prev) => {
+        const next = { ...prev }
+        delete next[oldName]
+        return next
+      })
+      setSelected(newName)
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleSaveModel = async (): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotModel(current.name, settingsModel.trim() || null)
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleTogglePaused = async (): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotPaused(current.name, !current.paused)
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleDeleteBot = async (): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    setSettingsError(null)
+    try {
+      await window.manta.deleteBot(botName)
+      setShowSettings(false)
+      setDeleteConfirm(false)
+      historyLoadedRef.current.delete(botName)
+      setMessages((prev) => {
+        const next = { ...prev }
+        delete next[botName]
+        return next
+      })
+      // refresh() moves the selection to a remaining bot.
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
   const handleApproval = async (
     requestId: string,
     decision: ApprovalDecision
@@ -1111,7 +1223,11 @@ export default function App(): React.JSX.Element {
               <span className="bot-agent">
                 {agentLabel(bot.agent)} · {bot.account} ·{' '}
                 {bot.loginStatus.loggedIn ? 'ログイン済み' : '未ログイン'}
+                {bot.paused ? ' · 一時停止中' : ''}
               </span>
+              {bot.identity && (
+                <span className="bot-agent">{bot.identity.email}</span>
+              )}
             </button>
           ))}
           {bots.length === 0 && <div className="bot-list-empty">No bots yet</div>}
@@ -1161,6 +1277,12 @@ export default function App(): React.JSX.Element {
               <option value="ask">Ask for approval</option>
               <option value="full">Full access</option>
             </select>
+            <textarea
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value)}
+              placeholder="目的（任意）：この Bot が何をするか一文で"
+              rows={2}
+            />
             {error && <div className="form-error">{error}</div>}
             <button
               onClick={() => void handleCreate()}
@@ -1184,6 +1306,14 @@ export default function App(): React.JSX.Element {
                   />
                   <span className="account-name">{account.name}</span>
                   <span className="account-provider">{agentLabel(account.provider)}</span>
+                  {account.identity && (
+                    <span className="account-identity">
+                      {account.identity.email}
+                      {account.identity.organizationName
+                        ? ` · ${account.identity.organizationName}`
+                        : ''}
+                    </span>
+                  )}
                   {!account.loginStatus.loggedIn && (
                     <button
                       className="header-button account-action"
@@ -1259,6 +1389,8 @@ export default function App(): React.JSX.Element {
               <span className="chat-bot-meta">
                 {agentLabel(current.agent)} ·{' '}
                 {current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}
+                {current.model ? ` · ${current.model}` : ''}
+                {current.paused ? ' · 一時停止中' : ''}
               </span>
               <select
                 className="header-select"
@@ -1279,6 +1411,7 @@ export default function App(): React.JSX.Element {
               {current.loginStatus.loggedIn ? (
                 <span className="login-state on">
                   ログイン済み
+                  {current.identity ? `（${current.identity.email}）` : ''}
                   {current.loginStatus.expired ? '（有効期限切れ）' : ''}
                 </span>
               ) : (
@@ -1300,7 +1433,97 @@ export default function App(): React.JSX.Element {
               >
                 再確認
               </button>
+              <button
+                className="header-button"
+                onClick={() => setShowSettings((v) => !v)}
+                title="この Bot の設定"
+              >
+                設定
+              </button>
             </div>
+            {showSettings && (
+              <div className="settings-panel">
+                <div className="settings-row">
+                  <span className="settings-label">名前</span>
+                  <input
+                    value={settingsName}
+                    onChange={(e) => setSettingsName(e.target.value)}
+                    placeholder="bot-name"
+                  />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleRename()}
+                    disabled={
+                      !settingsName.trim() || settingsName.trim() === current.name
+                    }
+                  >
+                    名前を変更
+                  </button>
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">モデル</span>
+                  <input
+                    value={settingsModel}
+                    onChange={(e) => setSettingsModel(e.target.value)}
+                    placeholder="デフォルト（エージェント標準）"
+                  />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleSaveModel()}
+                    disabled={settingsModel.trim() === (current.model ?? '')}
+                  >
+                    保存
+                  </button>
+                </div>
+                <div className="settings-note">
+                  モデルは次にエージェントを起動するときから適用されます（空欄でデフォルト）。
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">一時停止</span>
+                  <span className="settings-state">
+                    {current.paused ? '一時停止中（送信は拒否されます）' : '稼働中'}
+                  </span>
+                  <span className="chat-header-spacer" />
+                  <button
+                    className="header-button"
+                    onClick={() => void handleTogglePaused()}
+                  >
+                    {current.paused ? '再開する' : '一時停止する'}
+                  </button>
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">削除</span>
+                  {!deleteConfirm ? (
+                    <button
+                      className="header-button danger"
+                      onClick={() => setDeleteConfirm(true)}
+                    >
+                      Bot を削除
+                    </button>
+                  ) : (
+                    <>
+                      <span className="settings-state">
+                        フォルダは Manta の trash
+                        へ移動し、一覧から消えます。アカウントは削除されません。
+                      </span>
+                      <button
+                        className="header-button danger"
+                        onClick={() => void handleDeleteBot()}
+                      >
+                        本当に削除する
+                      </button>
+                      <button
+                        className="header-button"
+                        onClick={() => setDeleteConfirm(false)}
+                      >
+                        やめる
+                      </button>
+                    </>
+                  )}
+                </div>
+                {settingsError && <div className="form-error">{settingsError}</div>}
+              </div>
+            )}
             <div className="messages">
               {currentMessages.length === 0 && (
                 <div className="chat-empty">
@@ -1446,6 +1669,18 @@ export default function App(): React.JSX.Element {
                 )}
               </div>
             )}
+            {current.paused && (
+              <div className="paused-banner">
+                <span>この Bot は一時停止中です。送信は拒否されます。</span>
+                <span className="chat-header-spacer" />
+                <button
+                  className="header-button"
+                  onClick={() => void handleTogglePaused()}
+                >
+                  再開する
+                </button>
+              </div>
+            )}
             <div className="composer">
               <textarea
                 value={draft}
@@ -1457,18 +1692,24 @@ export default function App(): React.JSX.Element {
                   }
                 }}
                 placeholder={
-                  currentBusy
-                    ? '応答中… 送信するとキューに入ります'
-                    : `Message ${current.name}`
+                  current.paused
+                    ? '一時停止中です'
+                    : currentBusy
+                      ? '応答中… 送信するとキューに入ります'
+                      : `Message ${current.name}`
                 }
                 rows={2}
+                disabled={current.paused}
               />
               {currentBusy && (
                 <button className="stop-button" onClick={() => void handleStop()}>
                   Stop
                 </button>
               )}
-              <button onClick={() => void handleSend()} disabled={!draft.trim()}>
+              <button
+                onClick={() => void handleSend()}
+                disabled={!draft.trim() || current.paused}
+              >
                 Send
               </button>
             </div>

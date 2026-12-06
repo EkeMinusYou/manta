@@ -7,16 +7,27 @@ export interface LoginStatus {
   expired: boolean
 }
 
+/** Who an account is signed in as, when its files say (display only). */
+export interface AccountIdentity {
+  email: string
+  organizationName?: string
+}
+
 export interface BotSummary {
   name: string
   agent: AgentKind
   permissionMode: PermissionMode
   account: string
+  model: string | null
+  paused: boolean
+  firstRun: boolean
+  kickoffCount: number
   projects: { path: string }[]
   defaultProject: string | null
   workers: { name: string; agent: AgentKind }[]
   createdAt: string
   loginStatus: LoginStatus
+  identity: AccountIdentity | null
 }
 
 export interface CreateBotInput {
@@ -24,6 +35,7 @@ export interface CreateBotInput {
   agent: AgentKind
   permissionMode: PermissionMode
   account: string
+  purpose?: string
 }
 
 export interface AccountSummary {
@@ -31,6 +43,7 @@ export interface AccountSummary {
   name: string
   createdAt: string
   loginStatus: LoginStatus
+  identity: AccountIdentity | null
 }
 
 export interface CreateAccountInput {
@@ -149,6 +162,11 @@ export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  deleteBot: (botName: string) => Promise<{ archivedTo: string }>
+  renameBot: (botName: string, newName: string) => Promise<BotSummary>
+  setBotModel: (botName: string, model: string | null) => Promise<BotSummary>
+  setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
+  kickoffBot: (botName: string) => Promise<void>
   getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>

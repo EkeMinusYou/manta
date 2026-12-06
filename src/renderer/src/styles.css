@@ -208,6 +208,7 @@ body {
 
 .bot-form input,
 .bot-form select,
+.bot-form textarea,
 .bot-form button {
   padding: 7px 9px;
   font-size: 13px;
@@ -597,6 +598,77 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* The per-bot settings surface (rename / model / pause / delete),
+   opened from the chat header's 設定 button. */
+.settings-panel {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-label {
+  flex: 0 0 64px;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.settings-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+}
+
+.settings-state {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.settings-note {
+  font-size: 11px;
+  opacity: 0.6;
+  padding-left: 72px;
+}
+
+.header-button.danger {
+  border-color: rgba(200, 60, 60, 0.65);
+  color: rgb(200, 60, 60);
+}
+
+/* Shown above the composer while a bot is paused; the composer itself
+   is disabled underneath it. */
+.paused-banner {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+/* The signed-in identity under an account's local name (G11). */
+.account-identity {
+  flex-basis: 100%;
+  font-size: 11px;
+  opacity: 0.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .queued-row {

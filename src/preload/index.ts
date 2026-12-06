@@ -34,6 +34,11 @@ export interface MantaApi {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  deleteBot: (botName: string) => Promise<{ archivedTo: string }>
+  renameBot: (botName: string, newName: string) => Promise<BotSummary>
+  setBotModel: (botName: string, model: string | null) => Promise<BotSummary>
+  setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
+  kickoffBot: (botName: string) => Promise<void>
   getHistory: (botName: string) => Promise<JournalMessage[]>
   setBotAccount: (botName: string, accountName: string) => Promise<BotSummary>
   startLogin: (botName: string) => Promise<void>
@@ -72,6 +77,15 @@ const api: MantaApi = {
   version: '0.0.1',
   listBots: () => ipcRenderer.invoke('bots:list') as Promise<BotSummary[]>,
   createBot: (input) => ipcRenderer.invoke('bots:create', input) as Promise<BotSummary>,
+  deleteBot: (botName) =>
+    ipcRenderer.invoke('bots:delete', botName) as Promise<{ archivedTo: string }>,
+  renameBot: (botName, newName) =>
+    ipcRenderer.invoke('bots:rename', botName, newName) as Promise<BotSummary>,
+  setBotModel: (botName, model) =>
+    ipcRenderer.invoke('bots:setModel', botName, model) as Promise<BotSummary>,
+  setBotPaused: (botName, paused) =>
+    ipcRenderer.invoke('bots:setPaused', botName, paused) as Promise<BotSummary>,
+  kickoffBot: (botName) => ipcRenderer.invoke('bots:kickoff', botName) as Promise<void>,
   getHistory: (botName) =>
     ipcRenderer.invoke('bots:history', botName) as Promise<JournalMessage[]>,
   setBotAccount: (botName, accountName) =>

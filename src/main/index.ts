@@ -7,11 +7,15 @@ import {
   type AccountSummary,
   type CreateAccountInput
 } from './accounts'
-import { getLoginStatus } from './auth'
+import { getAccountIdentity, getLoginStatus } from './auth'
 import {
   createBot,
+  deleteBot,
   listBots,
+  renameBot,
   updateBotAccount,
+  updateBotModel,
+  updateBotPaused,
   type BotSummary,
   type CreateBotInput
 } from './bots'
@@ -47,6 +51,15 @@ function botTarget(botName: string): LoginTarget {
   return { provider: bot.agent, name: bot.account }
 }
 
+/** A bot definition dressed as its summary (login state + identity). */
+function botSummary(bot: ReturnType<typeof findBot>): BotSummary {
+  return {
+    ...bot,
+    loginStatus: getLoginStatus(bot.agent, bot.account),
+    identity: getAccountIdentity(bot.agent, bot.account)
+  }
+}
+
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
     width: 1100,
@@ -79,10 +92,43 @@ void app.whenReady().then(() => {
   // Login state is judged in the main process at list time, from the
   // credential files inside each account's folder. A bot's status is the
   // status of the account it references.
-  ipcMain.handle('bots:list', (): BotSummary[] =>
-    listBots().map((bot) => ({ ...bot, loginStatus: getLoginStatus(bot.agent, bot.account) }))
-  )
+  ipcMain.handle('bots:list', (): BotSummary[] => listBots().map(botSummary))
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  // Bot administration (BENCHMARK §1): delete archives the bot's folder
+  // under the trash dir (the account is untouched); rename moves the
+  // folder; a model change drops the live session like an account
+  // switch does, since the model is a launch-time choice.
+  ipcMain.handle('bots:delete', (_event, botName: string): { archivedTo: string } => {
+    findBot(botName)
+    sessions.disposeBot(botName)
+    return { archivedTo: deleteBot(botName) }
+  })
+  ipcMain.handle('bots:rename', (_event, botName: string, newName: string): BotSummary => {
+    findBot(botName)
+    sessions.disposeBot(botName)
+    return botSummary(renameBot(botName, newName))
+  })
+  ipcMain.handle(
+    'bots:setModel',
+    (_event, botName: string, model: string | null): BotSummary => {
+      const bot = updateBotModel(botName, model)
+      sessions.disposeBot(botName)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle(
+    'bots:setPaused',
+    (_event, botName: string, paused: boolean): BotSummary => {
+      // No session drop: pausing refuses new sends and leaves a running
+      // turn (and the session) exactly as it is.
+      return botSummary(updateBotPaused(botName, paused))
+    }
+  )
+  // Opening a first-run bot's chat sends its creation kickoff (at most
+  // twice ever; the manager guards every repeat).
+  ipcMain.handle('bots:kickoff', (_event, botName: string) => {
+    sessions.kickoff(findBot(botName))
+  })
   // The persisted conversation, read back from the bot's journal so the
   // chat survives app restarts.
   ipcMain.handle('bots:history', (_event, botName: string): JournalMessage[] => {
@@ -93,7 +139,7 @@ void app.whenReady().then(() => {
     const bot = updateBotAccount(botName, accountName)
     // The live session still runs with the old account's environment.
     sessions.disposeBot(botName)
-    return { ...bot, loginStatus: getLoginStatus(bot.agent, bot.account) }
+    return botSummary(bot)
   })
   // Bot-scoped login handlers are a shortcut for "log in to this bot's
   // account"; the account-scoped handlers below are the primary surface.
@@ -109,12 +155,17 @@ void app.whenReady().then(() => {
   ipcMain.handle('accounts:list', (): AccountSummary[] =>
     listAccounts().map((account) => ({
       ...account,
-      loginStatus: getLoginStatus(account.provider, account.name)
+      loginStatus: getLoginStatus(account.provider, account.name),
+      identity: getAccountIdentity(account.provider, account.name)
     }))
   )
   ipcMain.handle('accounts:create', (_event, input: CreateAccountInput): AccountSummary => {
     const account = createAccount(input)
-    return { ...account, loginStatus: getLoginStatus(account.provider, account.name) }
+    return {
+      ...account,
+      loginStatus: getLoginStatus(account.provider, account.name),
+      identity: getAccountIdentity(account.provider, account.name)
+    }
   })
   ipcMain.handle('accounts:delete', (_event, target: LoginTarget) => {
     deleteAccount(target.provider, target.name)

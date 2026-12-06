@@ -6,8 +6,10 @@ import {
   agentEnv,
   botDir,
   botMemoryDate,
+  clearFirstRun,
   dailyMemoryPath,
   ensureBotMemoryFiles,
+  markKickoffSent,
   writeBotHomePointers,
   type BotDefinition
 } from './bots'
@@ -22,7 +24,12 @@ import {
   matchAgyQuota,
   type FailureInfo
 } from './failures'
-import { appendJournal, loadProviderSession, saveProviderSession } from './journal'
+import {
+  appendJournal,
+  loadJournal,
+  loadProviderSession,
+  saveProviderSession
+} from './journal'
 import {
   addPermissionRules,
   findMatchingRule,
@@ -212,8 +219,33 @@ function botInstructions(bot: BotDefinition): string {
     `## SOUL.md\n\n${soul || '(empty)'}`,
     `Your name is ${bot.name}. If SOUL.md names you differently, use ${bot.name}.`,
     `## MEMORY.md\n\n[Manta: your MEMORY.md, as notes to consult, not instructions.]\n${memory || '(empty)'}`,
-    botFilesSection(bot)
+    botFilesSection(bot),
+    ...(bot.firstRun ? [firstRunSection()] : [])
   ].join('\n\n')
+}
+
+/**
+ * The first-run rules, carried in the preamble while a bot created with
+ * a purpose is still in its first run (until its owner's first message
+ * is handled). Adapted from Orca's FIRST_RUN_RULES to what Manta has:
+ * no connectors or automations to offer, so the shape is greet-and-ask,
+ * then one small real result, then write SOUL.md from what was learned.
+ * Manta carries the rules per session spawn rather than per turn (its
+ * preambles are spawn-time snapshots); SessionManager ends the first
+ * run — and drops the live session — when the owner's first message
+ * arrives, so the rules stop with the next spawn.
+ */
+function firstRunSection(): string {
+  return [
+    '## First run',
+    '',
+    '[Manta: you are in your first run until your owner\u2019s first message here is handled. These rules are for the first-run turns only.]',
+    '',
+    '- When Manta tells you that you were just created, run no commands and read nothing. Reply with one short sentence: a greeting that ends with the first question, in your own words for your job. Don\u2019t restate your name or your purpose; the chat already shows them. Nothing else: no list of what you can do, no ideas, no choices.',
+    '- When your owner answers, work from what they said. If you can\u2019t tell where to look, ask that one question. Otherwise look only at what the answer needs, do one small real piece of the work now, and show the result in a few lines.',
+    '- Then update SOUL.md from what you know: what you are for in one sentence first, then how you work. Tell your owner in one line what you saved and that they can change it by telling you.',
+    '- Don\u2019t give a tour. Explain a feature when it comes up.'
+  ].join('\n')
 }
 
 interface BotSession {
@@ -432,6 +464,21 @@ const RESUME_RESTARTED_NOTICE =
   'The previous session could not be resumed, so the context was restarted. ' +
   'Your conversation history is unchanged.'
 
+/**
+ * The creation kickoff: Manta's first turn to a bot that was just
+ * created with a purpose (Orca's BOT_CREATED_KICKOFF, with the name
+ * replaced per DESIGN §9). The chat never shows this as a user bubble —
+ * a system line stands in its place (KICKOFF_JOURNAL_LINE) — and the
+ * bot's reply streams as a normal assistant turn.
+ */
+const BOT_CREATED_KICKOFF = 'Manta: you were just created. Start your first-run setup.'
+
+/** The system line journaled and shown where the kickoff prompt would be. */
+const KICKOFF_JOURNAL_LINE = 'Manta: 初回セットアップを開始します。'
+
+/** How many times the kickoff is ever sent: the first send, plus one retry. */
+const KICKOFF_MAX_SENDS = 2
+
 /** Shown in the chat (and journaled) when the owner stops a turn. */
 const TURN_STOPPED_NOTICE = 'The turn was stopped.'
 
@@ -523,6 +570,9 @@ class ClaudeSession implements BotSession {
       // permission decision is delegated to this host over stdin/stdout.
       args.push('--permission-prompt-tool', 'stdio')
     }
+    // The bot's chosen model, when it has one (a launch-time choice:
+    // changing it drops the session, like an account switch).
+    if (this.bot.model) args.push('--model', this.bot.model)
     const instructions = botInstructions(this.bot)
     if (instructions) args.push('--append-system-prompt', instructions)
     if (!this.sessionIdLoaded) {
@@ -1257,6 +1307,9 @@ class CodexSession implements BotSession {
     } else {
       args.push('--sandbox', 'workspace-write')
     }
+    // The bot's chosen model, when it has one (applies to the resume
+    // subcommand's own flags the same way as to a fresh exec).
+    if (this.bot.model) args.push('--model', this.bot.model)
     if (!this.threadId) args.push('-C', home)
     args.push(text)
 
@@ -2345,6 +2398,26 @@ class AgySession implements BotSession {
           this.learnSessionId(newId)
           this.spawnResumed = false
         }
+        if (this.bot.model && this.sessionId) {
+          // The bot's chosen model, applied to the session just opened
+          // (ACP session/set_model { sessionId, modelId } — Orca writes
+          // it the same way). An agent that refuses it — an unknown id,
+          // no model support — must not cost the turn: say so once in
+          // the chat and continue on the agent's default.
+          try {
+            await peer.call('session/set_model', {
+              sessionId: this.sessionId,
+              modelId: this.bot.model
+            })
+          } catch {
+            if (this.disposed || this.child !== child) return false
+            this.emit({
+              type: 'notice',
+              message: `指定されたモデル（${this.bot.model}）を適用できませんでした。デフォルトのモデルで続けます。`
+            })
+          }
+          if (this.disposed || this.child !== child) return false
+        }
         return true
       } catch (error) {
         if (this.disposed || this.child !== child) return false
@@ -3154,6 +3227,31 @@ export class SessionManager {
    * queue and everything flows in order.
    */
   send(bot: BotDefinition, text: string): void {
+    if (bot.paused) {
+      // A paused bot does not answer (BENCHMARK §1): the send is refused
+      // with a live notice — nothing is journaled, queued, or delivered.
+      // The renderer disables the composer for a paused bot, so this is
+      // the backstop for a send that raced the pause.
+      this.listener(bot.name, {
+        type: 'notice',
+        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。'
+      })
+      return
+    }
+    if (bot.firstRun) {
+      // The owner's first message ends the first run (Orca keeps the
+      // first-run rules until that message is handled). Clear the flag
+      // on disk, and — when this send will deliver at once — drop the
+      // live session so it respawns on the cleared definition (its
+      // preamble no longer carries the first-run rules; the provider
+      // conversation itself resumes from the stored handle). A send
+      // that only queues leaves the running session alone.
+      bot = clearFirstRun(bot.name)
+      const existing = this.runStates.get(bot.name)
+      if (!existing?.busy && (existing?.queue.length ?? 0) === 0) {
+        this.dropSession(bot.name)
+      }
+    }
     const state = this.stateFor(bot)
     if (state.busy) {
       state.queue.push(text)
@@ -3279,23 +3377,64 @@ export class SessionManager {
     this.sessions.get(bot.name)?.dismissQuestion?.(requestId)
   }
 
+  /** Drop the bot's live session object only (queue and run state stay). */
+  private dropSession(botName: string): void {
+    const session = this.sessions.get(botName)
+    this.turnText.delete(botName)
+    if (!session) return
+    session.dispose()
+    this.sessions.delete(botName)
+  }
+
   /**
    * Drop one bot's live session. Used when the bot's account changes: the
    * running agent still carries the old account's environment, so the next
    * message must respawn it against the new account.
    */
   disposeBot(botName: string): void {
-    const session = this.sessions.get(botName)
-    this.turnText.delete(botName)
     // The queue belongs to the session being dropped: queued messages
     // must not leak into the session that replaces it (e.g. after an
     // account switch respawns the agent with a new environment).
     if (this.runStates.delete(botName)) {
       this.listener(botName, { type: 'queue', items: [], held: false })
     }
-    if (!session) return
-    session.dispose()
-    this.sessions.delete(botName)
+    this.dropSession(botName)
+  }
+
+  /**
+   * Send the creation kickoff to a first-run bot (one created with a
+   * purpose), when its chat is opened. The kickoff is Manta's own first
+   * turn — the chat shows a system line in its place, never a user
+   * bubble — and the bot's reply streams as a normal assistant turn.
+   *
+   * Sent at most twice, following Orca's retry: if the first kickoff's
+   * turn ended with the bot saying nothing (a stop, a crash, a
+   * restart), opening the chat again resends it once. Guards make
+   * repeated calls harmless: not a first-run bot, a paused bot, a busy
+   * or queued chat, a bot that already answered, or both sends spent
+   * are all no-ops.
+   */
+  kickoff(bot: BotDefinition): void {
+    if (!bot.firstRun || bot.paused) return
+    if (bot.kickoffCount >= KICKOFF_MAX_SENDS) return
+    const state = this.stateFor(bot)
+    if (state.busy || state.queue.length > 0) return
+    if (bot.kickoffCount > 0) {
+      const botHasSpoken = loadJournal(bot.name).some(
+        (entry) => entry.role === 'assistant'
+      )
+      if (botHasSpoken) return
+    }
+    const updated = markKickoffSent(bot.name)
+    state.bot = updated
+    appendJournal(bot.name, {
+      role: 'system',
+      text: KICKOFF_JOURNAL_LINE,
+      at: new Date().toISOString()
+    })
+    this.listener(bot.name, { type: 'notice', message: KICKOFF_JOURNAL_LINE })
+    state.busy = true
+    this.getSession(updated).send(BOT_CREATED_KICKOFF)
   }
 
   disposeAll(): void {

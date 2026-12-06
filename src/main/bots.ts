@@ -5,6 +5,7 @@ import {
   readdirSync,
   renameSync,
   rmdirSync,
+  rmSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -18,7 +19,7 @@ import {
   MAX_NAME_LENGTH,
   writeJsonFileAtomic
 } from './accounts'
-import type { LoginStatus } from './auth'
+import type { AccountIdentity, LoginStatus } from './auth'
 
 export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
 export type PermissionMode = 'ask' | 'full'
@@ -38,6 +39,28 @@ export interface BotDefinition {
   permissionMode: PermissionMode
   /** Name of the account (under this bot's provider) the bot may use. */
   account: string
+  /**
+   * The model id the agent runs on, or null for the agent's own default.
+   * Passed to the CLI at session start (Claude/Codex `--model`, agy via
+   * ACP `session/set_model`); changing it drops the live session, like
+   * an account switch (Orca's bot launch model applies from a new chat
+   * the same way).
+   */
+  model: string | null
+  /**
+   * A paused bot does not answer: sends are refused with a notice until
+   * it is resumed. A turn already running is not interrupted. The
+   * scheduler and workers will key off this same flag later.
+   */
+  paused: boolean
+  /**
+   * True from creation (when a purpose was given) until the owner's
+   * first message is handled: the bot is in its first-run setup, gets
+   * the first-run preamble rules, and is owed a creation kickoff.
+   */
+  firstRun: boolean
+  /** How many times the creation kickoff has been sent (0, 1, or 2). */
+  kickoffCount: number
   projects: ProjectRef[]
   defaultProject: string | null
   workers: WorkerDefinition[]
@@ -50,11 +73,19 @@ export interface CreateBotInput {
   permissionMode: PermissionMode
   /** Existing account name to use, or a new name to create on the spot. */
   account: string
+  /**
+   * Optional one-line statement of what this bot is for. When given, it
+   * becomes SOUL.md's first paragraph (Orca's proposal seed does the
+   * same) and the bot starts in first-run mode.
+   */
+  purpose?: string
 }
 
 /** A bot definition plus its current login state, as shown in the UI. */
 export interface BotSummary extends BotDefinition {
   loginStatus: LoginStatus
+  /** Who the bot's account is signed in as, when its files say (display only). */
+  identity: AccountIdentity | null
 }
 
 export function mantaHome(): string {
@@ -63,6 +94,19 @@ export function mantaHome(): string {
 
 export function botsDir(): string {
   return join(mantaHome(), 'bots')
+}
+
+/**
+ * Where deleted bots' folders are archived. Deleting a bot in Manta
+ * never destroys its home in v1: the folder moves here (named
+ * `<name>--<timestamp>`), out of the bot list, and the owner can pull
+ * anything back out of it by hand. (Orca's basic delete likewise keeps
+ * the folder on disk with its soul and memory; Manta has no separate
+ * record store — the folder IS the record — so the folder itself has
+ * to move out of bots/ for the bot to stop being listed.)
+ */
+export function trashDir(): string {
+  return join(mantaHome(), 'trash')
 }
 
 export function botDir(name: string): string {
@@ -229,6 +273,12 @@ function readBot(name: string): BotDefinition | null {
     if (!Array.isArray(parsed.workers)) parsed.workers = []
     if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
     if (typeof parsed.createdAt !== 'string') parsed.createdAt = ''
+    if (typeof parsed.model !== 'string' || !parsed.model) parsed.model = null
+    if (parsed.paused !== true) parsed.paused = false
+    if (parsed.firstRun !== true) parsed.firstRun = false
+    if (typeof parsed.kickoffCount !== 'number' || !(parsed.kickoffCount >= 0)) {
+      parsed.kickoffCount = 0
+    }
     if (typeof parsed.account !== 'string' || parsed.account === '') {
       migrateLegacyAccount(parsed)
     }
@@ -246,6 +296,21 @@ export function listBots(): BotDefinition[] {
     .map((entry) => readBot(entry.name))
     .filter((bot): bot is BotDefinition => bot !== null)
     .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+/** Orca's BOT_PURPOSE_MAX_LENGTH: a purpose is one statement, not an essay. */
+export const PURPOSE_MAX_LENGTH = 1000
+
+/**
+ * Normalize the owner's purpose text for seeding: one line, trimmed,
+ * capped. Returns null when nothing usable was given — an empty purpose
+ * means creation behaves exactly as it did before purposes existed.
+ */
+export function normalizePurpose(purpose: string | undefined): string | null {
+  if (typeof purpose !== 'string') return null
+  const oneLine = purpose.replace(/\s+/g, ' ').trim()
+  if (!oneLine) return null
+  return oneLine.slice(0, PURPOSE_MAX_LENGTH)
 }
 
 export function createBot(input: CreateBotInput): BotDefinition {
@@ -270,11 +335,20 @@ export function createBot(input: CreateBotInput): BotDefinition {
     createAccount({ provider: input.agent, name: input.account })
   }
 
+  const purpose = normalizePurpose(input.purpose)
+
   const bot: BotDefinition = {
     name: input.name,
     agent: input.agent,
     permissionMode: input.permissionMode,
     account: input.account,
+    model: null,
+    paused: false,
+    // A purpose given at creation is what makes this a first run: the
+    // bot gets the kickoff and the first-run preamble rules. Without a
+    // purpose, creation behaves exactly as before.
+    firstRun: purpose !== null,
+    kickoffCount: 0,
     projects: [],
     defaultProject: null,
     workers: [],
@@ -286,10 +360,14 @@ export function createBot(input: CreateBotInput): BotDefinition {
   writeBot(bot)
   // Seed wording follows Orca's bot home seeds: the soul seed tells the
   // owner what to write, the memory seed states the one-fact-per-line
-  // format the loader expects.
+  // format the loader expects. A purpose, when given, becomes SOUL.md's
+  // first paragraph instead of the starter line (Orca's proposalSoul
+  // puts the purpose there, so listings can show what the bot is for).
   writeFileSync(
     join(dir, 'SOUL.md'),
-    `# ${input.name}\n\nDescribe ${input.name} here: what it is for, how it talks, and what it must never do.\n`
+    purpose
+      ? `# ${input.name}\n\n${purpose}\n`
+      : `# ${input.name}\n\nDescribe ${input.name} here: what it is for, how it talks, and what it must never do.\n`
   )
   writeFileSync(
     join(dir, 'MEMORY.md'),
@@ -322,5 +400,137 @@ export function updateBotAccount(name: string, accountName: string): BotDefiniti
   }
   bot.account = accountName
   writeBot(bot)
+  return bot
+}
+
+/** Read one bot by name (null when there is no such bot). */
+export function getBot(name: string): BotDefinition | null {
+  return readBot(name)
+}
+
+/**
+ * Set the bot's model (null = the agent's own default). Callers should
+ * drop the bot's live session afterwards: the model is a launch-time
+ * choice for Claude/Codex and a session-open choice for agy, so the
+ * next message must start the agent over with it.
+ */
+export function updateBotModel(name: string, model: string | null): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const trimmed = typeof model === 'string' ? model.trim() : ''
+  if (trimmed && (trimmed.length > 200 || /[\s\u0000-\u001f\u007f]/.test(trimmed))) {
+    throw new Error(
+      'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
+    )
+  }
+  bot.model = trimmed || null
+  writeBot(bot)
+  return bot
+}
+
+/** Pause or resume a bot. Pausing never touches a running turn or session. */
+export function updateBotPaused(name: string, paused: boolean): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.paused = paused === true
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Delete a bot: its folder is archived under the trash dir (see
+ * trashDir) and it stops being listed. The account it referenced is a
+ * separate first-class entity and is NOT deleted — other bots may share
+ * it. Callers dispose the bot's live session first. Returns the archive
+ * path so the UI can tell the owner where the folder went.
+ */
+export function deleteBot(name: string): string {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  mkdirSync(trashDir(), { recursive: true })
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let target = join(trashDir(), `${name}--${stamp}`)
+  for (let suffix = 2; existsSync(target); suffix++) {
+    target = join(trashDir(), `${name}--${stamp}-${suffix}`)
+  }
+  renameSync(botDir(name), target)
+  return target
+}
+
+/**
+ * Rename a bot. Orca keeps the folder slug from creation and only
+ * rewrites the record — but Manta's name IS the folder name (the unique
+ * handle every path derives from), so a rename here is a folder move:
+ * bot.json is rewritten with the new name and the generated home files
+ * that carry the name are regenerated. Everything else in the home
+ * (SOUL.md, MEMORY.md, memory/, conversation.jsonl, session.json,
+ * permissions.json) rides along inside the folder untouched — SOUL.md
+ * keeps whatever name it was written with, which is the bot's own file
+ * (the preamble already tells the agent the current name wins).
+ * Callers dispose the live session first; if anything after the move
+ * fails, the folder is moved back and the old bot.json restored.
+ */
+export function renameBot(oldName: string, newName: string): BotDefinition {
+  if (!isValidBotName(newName)) {
+    throw new Error(
+      `Invalid bot name: ${newName} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
+    )
+  }
+  const bot = readBot(oldName)
+  if (!bot) throw new Error(`Unknown bot: ${oldName}`)
+  if (newName === oldName) return bot
+  const from = botDir(oldName)
+  const to = botDir(newName)
+  if (existsSync(to)) {
+    throw new Error(`Bot already exists: ${newName}`)
+  }
+  renameSync(from, to)
+  try {
+    bot.name = newName
+    writeBot(bot)
+    // The generated home files embed the name; regenerate them the way
+    // creation does (an Antigravity bot's GEMINI.md is generated too —
+    // the session rewrites it at spawn, so dropping the stale one is
+    // enough).
+    writeBotHomePointers(bot)
+    if (bot.agent === 'codex' || bot.agent === 'antigravity') {
+      writeFileSync(join(to, 'AGENTS.md'), botAgentsPointer(bot))
+    }
+    if (bot.agent === 'antigravity') {
+      rmSync(join(to, 'GEMINI.md'), { force: true })
+    }
+  } catch (error) {
+    // Roll back: move the folder home and put the old name back, so a
+    // failed rename leaves the bot exactly as it was.
+    try {
+      renameSync(to, from)
+      bot.name = oldName
+      writeBot(bot)
+    } catch {
+      // The folder is at the new path with the old name inside bot.json;
+      // it will not list under either name. Surface the original error.
+    }
+    throw error
+  }
+  return bot
+}
+
+/** Record that the creation kickoff was sent once more; returns the bot. */
+export function markKickoffSent(name: string): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.kickoffCount += 1
+  writeBot(bot)
+  return bot
+}
+
+/** End the bot's first run (its owner's first message has been handled). */
+export function clearFirstRun(name: string): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  if (bot.firstRun) {
+    bot.firstRun = false
+    writeBot(bot)
+  }
   return bot
 }
