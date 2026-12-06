@@ -1352,6 +1352,36 @@
   color: inherit;
 }
 
+/* Shiki dual-theme output (CodeBlock): colors ride the --shiki-light /
+   --shiki-dark variables the highlighter emits; the app's .dark class
+   picks the dark set. The block's own surface stays the chat code
+   surface, so the shiki <pre> background is suppressed. */
+.code-block-body .shiki {
+  background: transparent !important;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-chat-code);
+  line-height: 1.45;
+}
+
+.code-block-body .shiki,
+.code-block-body .shiki span {
+  color: var(--shiki-light);
+}
+
+.dark .code-block-body .shiki,
+.dark .code-block-body .shiki span {
+  color: var(--shiki-dark);
+}
+
+.code-block-body .shiki code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+}
+
 .markdown a {
   color: var(--chat-link);
   text-underline-offset: 2px;

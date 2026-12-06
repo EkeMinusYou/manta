@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Notification, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, Notification, dialog, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import {
   createAccount,
@@ -56,8 +56,12 @@ import {
 import {
   SessionManager,
   type ApprovalDecision,
-  type QuestionAnswers
+  type QuestionAnswers,
+  type SessionAttachment
 } from './sessions'
+import { stageAttachmentFile, validateAttachments } from './attachments'
+import { catalogModels } from './models'
+import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
@@ -481,17 +485,91 @@ void app.whenReady().then(() => {
   ipcMain.handle('accounts:loginCancel', (_event, target: LoginTarget) => {
     logins.cancel(target)
   })
-  ipcMain.handle('session:send', (_event, botName: string, text: string) => {
-    sessions.send(findBot(botName), text)
-  })
+  ipcMain.handle(
+    'session:send',
+    (_event, botName: string, text: string, attachments?: SessionAttachment[]) => {
+      const staged = validateAttachments(botName, attachments)
+      sessions.send(findBot(botName), text, staged ? { attachments: staged } : undefined)
+    }
+  )
+  ipcMain.handle(
+    'session:steer',
+    (_event, botName: string, text: string, attachments?: SessionAttachment[]) => {
+      sessions.steer(findBot(botName), text, attachments)
+    }
+  )
   ipcMain.handle('session:stop', (_event, botName: string) => {
     sessions.stop(findBot(botName))
   })
-  ipcMain.handle('session:removeQueued', (_event, botName: string, index: number) => {
-    sessions.removeQueued(findBot(botName), index)
+  ipcMain.handle('session:removeQueued', (_event, botName: string, id: string) => {
+    sessions.removeQueuedById(findBot(botName), id)
+  })
+  ipcMain.handle('session:steerQueued', (_event, botName: string, id: string) => {
+    sessions.steerQueued(findBot(botName), id)
+  })
+  ipcMain.handle(
+    'session:editQueued',
+    (_event, botName: string, id: string, text: string) => {
+      sessions.editQueued(findBot(botName), id, text)
+    }
+  )
+  ipcMain.handle('session:reorderQueued', (_event, botName: string, ids: string[]) => {
+    sessions.reorderQueued(findBot(botName), ids)
+  })
+  ipcMain.handle('session:sendAllQueued', (_event, botName: string) => {
+    sessions.sendAllQueued(findBot(botName))
   })
   ipcMain.handle('session:releaseQueue', (_event, botName: string) => {
     sessions.releaseQueue(findBot(botName))
+  })
+  ipcMain.handle(
+    'session:setModel',
+    (_event, botName: string, model: string | null) => {
+      sessions.setModelChoice(findBot(botName), model)
+    }
+  )
+  ipcMain.handle('session:composerCatalog', (_event, botName: string) => {
+    const bot = findBot(botName)
+    const live = sessions.liveSessionInfo(bot)
+    return {
+      models: live.models ?? catalogModels(bot.agent),
+      modelChoice: sessions.modelChoiceFor(bot),
+      skills: listSkills(bot),
+      commands: live.commands ?? [],
+      planAvailable: live.planAvailable,
+      planOn: sessions.planModeFor(bot)
+    }
+  })
+  ipcMain.handle('session:pickAttachments', async (_event, botName: string) => {
+    const bot = findBot(botName)
+    const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options = { properties: ['openFile', 'multiSelections'] as const }
+    const result = window
+      ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] })
+    if (result.canceled) return []
+    const staged: SessionAttachment[] = []
+    for (const path of result.filePaths) {
+      try {
+        staged.push(stageAttachmentFile(bot.name, path))
+      } catch {
+        // Oversized or unreadable: skipped; the picker stays honest
+        // about what actually got attached (the chips show the rest).
+      }
+    }
+    return staged
+  })
+  ipcMain.handle('session:clearConversation', (_event, botName: string) => {
+    return sessions.clearConversation(findBot(botName))
+  })
+  ipcMain.handle('session:forkConversation', (_event, botName: string) => {
+    return sessions.forkConversation(findBot(botName))
+  })
+  ipcMain.handle('session:compactConversation', (_event, botName: string) => {
+    return sessions.compactConversation(findBot(botName))
+  })
+  ipcMain.handle('session:setPlanMode', (_event, botName: string, on: boolean) => {
+    return sessions.setPlanMode(findBot(botName), on)
   })
   ipcMain.handle(
     'session:approval',

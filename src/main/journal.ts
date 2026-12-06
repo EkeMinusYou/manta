@@ -1,4 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
@@ -137,6 +144,19 @@ export interface JournalMessage {
    * Optional and additive.
    */
   autoContinue?: boolean
+  /**
+   * User entries only: the names of files staged into the bot home
+   * that rode along with this message (batch F composer attachments).
+   * Names only — the files themselves live under the bot's
+   * attachments directory. Optional and additive.
+   */
+  attachments?: string[]
+  /**
+   * User entries only: this message was steered into the turn that
+   * was already running (batch F queue steering), rather than
+   * delivered as its own turn. Optional and additive.
+   */
+  steered?: boolean
   /**
    * Assistant entries only: the turn was stopped by the owner, so this
    * text is the partial reply as it stood when the stop landed. Optional
@@ -291,6 +311,13 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
     message.questionOutcome = parsed.questionOutcome
   }
   if (typeof parsed.autoContinue === 'boolean') message.autoContinue = parsed.autoContinue
+  if (Array.isArray(parsed.attachments)) {
+    const names = parsed.attachments.filter(
+      (entry): entry is string => typeof entry === 'string' && entry.length > 0
+    )
+    if (names.length > 0) message.attachments = names
+  }
+  if (typeof parsed.steered === 'boolean') message.steered = parsed.steered
   if (typeof parsed.stopped === 'boolean') message.stopped = parsed.stopped
   if (
     typeof parsed.failureKind === 'string' &&
@@ -489,6 +516,15 @@ export interface PersistedQueuedMessage {
   worker?: { id: string; name: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
+  /**
+   * Files staged into the bot home that ride along with this message
+   * (batch F composer attachments). Paths are absolute and always
+   * under the bot's own attachments directory; the row survives a
+   * restart so a queued message keeps its files.
+   */
+  attachments?: { name: string; mimeType: string; path: string }[]
+  /** This message was steered into a running turn (batch F queue steering). */
+  steered?: boolean
 }
 
 /** A pending usage-limit auto-continue intent (see the header). */
@@ -504,6 +540,10 @@ export type SendQueueEvent =
   | { kind: 'queued'; message: PersistedQueuedMessage }
   | { kind: 'handed-over'; id: string }
   | { kind: 'removed'; id: string }
+  /** In-place edit of a waiting message's text (batch F, Orca's queue edit). */
+  | { kind: 'edited'; id: string; text: string }
+  /** The waiting queue's new order, as message ids (batch F drag reorder). */
+  | { kind: 'reordered'; ids: string[] }
   | { kind: 'held' }
   | { kind: 'released' }
   | { kind: 'cleared' }
@@ -529,6 +569,15 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
       row['workerName'] = event.message.worker.name
     }
     if (event.message.autoContinue) row['autoContinue'] = true
+    if (event.message.steered) row['steered'] = true
+    if (event.message.attachments && event.message.attachments.length > 0) {
+      row['attachments'] = event.message.attachments
+    }
+  } else if (event.kind === 'edited') {
+    row['id'] = event.id
+    row['text'] = event.text
+  } else if (event.kind === 'reordered') {
+    row['ids'] = event.ids
   } else if (
     event.kind === 'handed-over' ||
     event.kind === 'removed' ||
@@ -590,7 +639,47 @@ export function loadSendQueue(botName: string): {
           message.worker = { id: parsed['workerId'], name: parsed['workerName'] }
         }
         if (parsed['autoContinue'] === true) message.autoContinue = true
+        if (parsed['steered'] === true) message.steered = true
+        if (Array.isArray(parsed['attachments'])) {
+          const attachments = parsed['attachments'].filter(
+            (entry): entry is { name: string; mimeType: string; path: string } =>
+              isRecordLike(entry) &&
+              typeof entry['name'] === 'string' &&
+              typeof entry['mimeType'] === 'string' &&
+              typeof entry['path'] === 'string'
+          )
+          if (attachments.length > 0) message.attachments = attachments
+        }
         result.items.push(message)
+        break
+      }
+      case 'edited': {
+        const text = parsed['text']
+        const item = result.items.find((entry) => entry.id === id)
+        if (item && typeof text === 'string') item.text = text
+        break
+      }
+      case 'reordered': {
+        const ids = parsed['ids']
+        if (Array.isArray(ids)) {
+          const byId = new Map(result.items.map((item) => [item.id, item]))
+          const next: PersistedQueuedMessage[] = []
+          for (const entry of ids) {
+            if (typeof entry !== 'string') continue
+            const item = byId.get(entry)
+            if (item) {
+              next.push(item)
+              byId.delete(entry)
+            }
+          }
+          // Anything the reorder row did not name keeps its relative
+          // place at the tail — a reorder written by an older build
+          // must never drop a waiting message.
+          for (const item of result.items) {
+            if (byId.has(item.id)) next.push(item)
+          }
+          result.items = next
+        }
         break
       }
       case 'handed-over':
@@ -690,4 +779,38 @@ export function saveProviderSession(
   mkdirSync(dirname(path), { recursive: true })
   writeJsonFileAtomic(path, next)
   return next
+}
+
+/**
+ * Archive the main conversation for a `/clear` (batch F slash commands):
+ * the conversation journal and the send-queue log are renamed aside
+ * with a shared timestamp stamp — never deleted — and the provider
+ * session handles are forgotten, so the bot starts a genuinely fresh
+ * conversation while the old one stays on disk under the bot's folder
+ * (`conversation-archive-<stamp>.jsonl`). The integrity verdict cache
+ * is dropped for the archived path so the fresh journal is scanned on
+ * its own merits. Returns the stamp, or null when there was nothing
+ * to archive.
+ */
+export function archiveConversation(botName: string): string | null {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const dir = botDir(botName)
+  let archived = false
+  const journal = journalPath(botName)
+  if (existsSync(journal)) {
+    renameSync(journal, join(dir, `conversation-archive-${stamp}.jsonl`))
+    integrityVerdicts.delete(journal)
+    archived = true
+  }
+  const queue = queuePath(botName)
+  if (existsSync(queue)) {
+    renameSync(queue, join(dir, `queue-archive-${stamp}.jsonl`))
+    archived = true
+  }
+  saveProviderSession(botName, {
+    claudeSessionId: undefined,
+    codexThreadId: undefined,
+    agyConversationId: undefined
+  })
+  return archived ? stamp : null
 }

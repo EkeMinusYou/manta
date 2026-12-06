@@ -495,6 +495,22 @@ largest open item, and it is the owner's smoke path, not code:
   reviewer decides and its denials are final, except Codex, where a
   request that still arrives is an auto-review denial the owner may
   approve for exactly one retry.
+- **Batch F remainders (2026-12-07)** — the composer/chat-feel batch
+  landed (IME wiring, per-bot drafts, prompt recall, status line +
+  plan panel + background strip, model picker + attach, slash
+  commands, queue steering, code highlighting, tool-run grouping;
+  BENCHMARK §2 batch F memo). What stays open: (1) real-machine
+  round trips for the new transport surface — a real Claude
+  `/compact` and fork (resume + forkSession), a real Codex
+  `turn/steer` and per-turn `collaborationMode`, a real agy plan
+  mode advertisement and `models` report; (2) `/side` and `/btw`
+  are honestly unimplemented — they need the conversation tree
+  (gap G10), and both the picker and the command say so instead of
+  faking a side chat; (3) agy has no fork verb (ACP offers none
+  that Orca uses either) — fork answers with a refusal notice;
+  (4) drafts persist in renderer localStorage rather than Orca's
+  IndexedDB + journal files (recorded deviation in the BENCHMARK
+  batch F memo: the scoping rule is Orca's, the store is not).
 - **Tray (menu-bar) surface** — batch E ported Orca's notification
   model and dock unread badge only. Orca's system tray / macOS
   menu-bar host is ADE-scale (window/tray lifecycle, not bot

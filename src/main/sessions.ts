@@ -28,6 +28,7 @@ import {
   type ClaudePermissionUpdate,
   type ClaudeSdkMessage,
   type ClaudeSdkQuery,
+  type ClaudeSdkUserMessage,
   type ClaudeUserMessageQueue
 } from './claude-sdk'
 import {
@@ -43,6 +44,7 @@ import {
 import {
   appendJournal,
   appendQueueEvent,
+  archiveConversation,
   JournalIntegrityError,
   loadJournal,
   loadPendingContinue,
@@ -53,6 +55,7 @@ import {
   type JournalMessage,
   type PendingContinue
 } from './journal'
+import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import {
   addPermissionRules,
   findMatchingRule,
@@ -107,6 +110,51 @@ export interface QuestionPrompt {
 /** The owner's answers to a question request: question text → chosen label(s). */
 export type QuestionAnswers = Record<string, string | string[]>
 
+/**
+ * A file staged into the bot's own attachments directory, riding along
+ * with a message (batch F composer attachments, Orca's
+ * NativeChatAttachButton path). The path is absolute and always under
+ * the bot's folder; sessions read image bytes from it at send time.
+ */
+export interface SessionAttachment {
+  name: string
+  mimeType: string
+  path: string
+}
+
+/** One step of the agent's plan (TodoWrite / Codex plan items / ACP plan updates). */
+export interface PlanEntry {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+/** A waiting queue message as the chat shows it (batch F: ids, so a row
+ * can be edited, reordered, removed and steered individually). */
+export interface QueuedItemView {
+  id: string
+  text: string
+  attachments?: { name: string; mimeType: string }[]
+}
+
+/** A slash command the picker can offer, host or agent owned. */
+export interface SlashCommandInfo {
+  name: string
+  description?: string
+}
+
+/**
+ * What the bot is doing right now, for the transcript tail's status
+ * line (batch F, Orca's NativeChatWorkingStatus). Sessions emit these
+ * as their streams move; the chat shows the latest one while a turn
+ * runs and clears it at turn end. `waiting` is not emitted — the chat
+ * derives it from pending approval/question cards, which it already
+ * holds.
+ */
+export type TurnActivity =
+  | { kind: 'thinking' }
+  | { kind: 'working'; text?: string }
+  | { kind: 'retrying'; text?: string }
+
 export type SessionEvent =
   | { type: 'text'; text: string }
   | { type: 'turn_end' }
@@ -153,6 +201,14 @@ export type SessionEvent =
        */
       workerWakeId?: string
       workerWakeName?: string
+      /**
+       * Present when the message was steered into the turn already
+       * running (batch F queue steering): the bubble lands mid-turn
+       * and the turn does not end for it.
+       */
+      steered?: boolean
+      /** Names of staged files that rode along with the message. */
+      attachments?: string[]
     }
   | {
       /**
@@ -162,8 +218,35 @@ export type SessionEvent =
        * them instead of flowing automatically.
        */
       type: 'queue'
-      items: string[]
+      items: QueuedItemView[]
       held: boolean
+    }
+  | {
+      /** The running turn's current activity (batch F status line). */
+      type: 'activity'
+      activity: TurnActivity
+    }
+  | {
+      /** The agent's latest plan snapshot (batch F plan panel). */
+      type: 'plan'
+      entries: PlanEntry[]
+    }
+  | {
+      /**
+       * Host-internal: a steered message's own result boundary inside
+       * a Claude turn (the injection settles as its own CLI result).
+       * SessionManager folds it into the journal; renderers ignore it —
+       * the visible turn is still running.
+       */
+      type: 'turn_boundary'
+    }
+  | {
+      /**
+       * The conversation was cleared (`/clear`): the renderer drops
+       * the bot's transcript and starts the pane fresh. The old
+       * journal is archived on disk, never deleted.
+       */
+      type: 'conversation_cleared'
     }
   | {
       /**
@@ -374,7 +457,54 @@ function firstRunSection(): string {
 }
 
 interface BotSession {
-  send: (text: string) => void
+  send: (text: string, attachments?: SessionAttachment[]) => void
+  /**
+   * Steer a message into the turn already running, provider-native
+   * where the wire has one (batch F, Orca's follow-up steering):
+   * Claude injects into the SDK input stream, Codex calls
+   * `turn/steer`, ACP has no steer verb. Returns false when this
+   * session cannot steer right now — SessionManager then falls back
+   * to interrupt-steer (end the turn early, deliver at once).
+   */
+  steer?: (text: string, attachments?: SessionAttachment[]) => boolean
+  /**
+   * End the turn in flight WITHOUT the stop semantics: no stop
+   * notice, no queue hold. Used by interrupt-steer, where ending the
+   * turn is the delivery mechanism for the message behind it.
+   */
+  interruptTurn?: () => void
+  /**
+   * Apply the conversation's model choice (batch F composer picker).
+   * Live where the provider has a verb (SDK setModel, app-server
+   * per-turn model, ACP session/set_model); otherwise it is the
+   * model the next launch or turn uses.
+   */
+  setModelChoice?: (model: string | null) => void
+  /**
+   * Turn plan mode on or off for this conversation (`/plan`). Returns
+   * false when the provider cannot plan in this conversation's
+   * current shape — the caller surfaces that instead of pretending.
+   */
+  applyPlanMode?: (on: boolean) => boolean
+  /**
+   * Fork the conversation (`/fork`): the provider session branches
+   * and this conversation continues on the branch. Returns false
+   * when the provider has no fork on this transport.
+   */
+  forkConversation?: () => Promise<boolean>
+  /**
+   * Compact the conversation (`/compact`) through the provider's own
+   * mechanism. Returns false when there is none on this transport.
+   */
+  compactConversation?: () => Promise<boolean>
+  /** Models this live session reports (app-server model/list, ACP
+   * session models) — refines the static catalog for the picker. */
+  dynamicModels?: () => { id: string; label: string; description?: string }[] | null
+  /** Slash commands this live session advertises (ACP
+   * available_commands_update) for the picker's agent section. */
+  dynamicCommands?: () => SlashCommandInfo[] | null
+  /** Whether `/plan` can be applied to this conversation right now. */
+  planModeAvailable?: () => boolean
   /**
    * Answer a pending tool-approval request, when the agent supports
    * it. `feedback` is the owner's own words written with a denial;
@@ -720,6 +850,25 @@ class ClaudeSession implements BotSession {
   /** Grace timer for an interrupt the CLI never answers; closes the query. */
   private stopTimer: NodeJS.Timeout | null = null
   /**
+   * Messages steered into the running turn (BotSession.steer) whose
+   * injection has not yet been answered: each injected message makes
+   * the CLI close the segment before it with its own result, and that
+   * result is a boundary inside the turn, not the turn's end
+   * (batch F; Orca's Claude steering is 'inject' the same way).
+   */
+  private injectedSteers = 0
+  /** True between interruptTurn() and its finalization (no stop notice). */
+  private interrupting = false
+  /** This conversation's model choice from the composer picker. */
+  private modelChoice: string | null = null
+  private modelChoiceSet = false
+  /** Plan mode for this conversation (`/plan`): a mode overlay. */
+  private planOn = false
+  /** A fork was requested: the next launch resumes with forkSession. */
+  private forkPending = false
+  /** The last activity emitted this turn, so repeats are not re-sent. */
+  private lastActivityKey = ''
+  /**
    * This conversation's permission choice (the bot record's, or the
    * composer's per-conversation override, applied by SessionManager).
    * Read at every launch; a change mid-conversation goes through
@@ -727,7 +876,7 @@ class ClaudeSession implements BotSession {
    */
   private choice: PermissionChoice
   /** The resolved mode the live query was launched (or last set) with. */
-  private launchedMode: PermissionMode | 'own' | null = null
+  private launchedMode: PermissionMode | 'own' | 'plan' | null = null
   /** A mode change the live query cannot take: relaunch at the next send. */
   private permissionDirty = false
 
@@ -752,6 +901,77 @@ class ClaudeSession implements BotSession {
   }
 
   /**
+   * The mode the launch (or a live set) should carry: plan mode is an
+   * overlay on the conversation's choice — the SDK's typed 'plan'
+   * permission mode — except under full access, where plan has no
+   * meaning and applyPlanMode refuses it instead.
+   */
+  private launchMode(): PermissionMode | 'own' | 'plan' {
+    const resolved = this.resolvedMode()
+    return this.planOn && resolved !== 'full-access' ? 'plan' : resolved
+  }
+
+  /** Emit a turn-activity update, suppressing consecutive duplicates. */
+  private emitActivity(activity: TurnActivity): void {
+    const key =
+      activity.kind + ('text' in activity && activity.text ? `:${activity.text}` : '')
+    if (key === this.lastActivityKey) return
+    this.lastActivityKey = key
+    this.emit({ type: 'activity', activity })
+  }
+
+  /**
+   * Apply plan mode (BotSession). Plan is the SDK's 'plan' permission
+   * mode, applied through the same channel as the permission choice
+   * (live set on the running query, or the launch shape when there is
+   * none). Under a full-access resolution there is no plan mode to
+   * apply — refused, so `/plan` can say so.
+   */
+  applyPlanMode(on: boolean): boolean {
+    if (on && this.resolvedMode() === 'full-access') return false
+    this.planOn = on
+    this.applyPermissionChoice(this.choice)
+    return true
+  }
+
+  planModeAvailable(): boolean {
+    return this.resolvedMode() !== 'full-access'
+  }
+
+  /**
+   * Apply the conversation's model choice (BotSession): the SDK's
+   * setModel on the live query; a query launched later starts with
+   * it. Null returns the conversation to the record's model (and the
+   * provider default beyond that).
+   */
+  setModelChoice(model: string | null): void {
+    this.modelChoice = model
+    this.modelChoiceSet = true
+    if (this.sdkQuery) {
+      void this.sdkQuery.setModel(model ?? undefined).catch(() => undefined)
+    }
+  }
+
+  /**
+   * Fork the conversation (BotSession): relaunch the query resuming
+   * the stored session WITH forkSession, so the provider branches
+   * the transcript and this conversation continues on the branch
+   * (the new session id is learned from the forked query's init and
+   * persisted, replacing the parent's). Refused mid-turn and before
+   * any session exists.
+   */
+  async forkConversation(): Promise<boolean> {
+    if (this.disposed || this.turnActive || !this.sessionId) return false
+    const binary = resolveAgentBinary('claude-code')
+    if (!binary) return false
+    this.forkPending = true
+    this.teardownQuery()
+    const started = await this.startQuery(binary)
+    if (!started) this.forkPending = false
+    return started
+  }
+
+  /**
    * Apply a new permission choice (BotSession). Claude's typed modes
    * (ask / accept-edits / auto) can be set on the live query through
    * the SDK, and take effect for the calls that follow; full access
@@ -764,19 +984,23 @@ class ClaudeSession implements BotSession {
   applyPermissionChoice(choice: PermissionChoice): void {
     this.choice = choice
     if (!this.sdkQuery || this.launchedMode === null) return
-    const target = this.resolvedMode()
+    const target = this.launchMode()
     if (target === this.launchedMode) {
       this.permissionDirty = false
       return
     }
-    const typed = (mode: PermissionMode | 'own'): 'default' | 'acceptEdits' | 'auto' | null =>
+    const typed = (
+      mode: PermissionMode | 'own' | 'plan'
+    ): 'default' | 'acceptEdits' | 'auto' | 'plan' | null =>
       mode === 'ask'
         ? 'default'
         : mode === 'accept-edits'
           ? 'acceptEdits'
           : mode === 'auto'
             ? 'auto'
-            : null
+            : mode === 'plan'
+              ? 'plan'
+              : null
     const targetTyped = typed(target)
     const launchedTyped = typed(this.launchedMode)
     if (targetTyped !== null && launchedTyped !== null) {
@@ -890,7 +1114,9 @@ class ClaudeSession implements BotSession {
     // bypassPermissions — older binaries reject it), and 'own' omits
     // permissionMode entirely so the CLI applies its own settings
     // defaultMode.
-    const mode = this.resolvedMode()
+    const mode = this.launchMode()
+    const fork = this.forkPending
+    this.forkPending = false
     const instructions = botInstructions(this.bot)
     const query = sdk.query({
       prompt: inbox.messages,
@@ -902,8 +1128,14 @@ class ClaudeSession implements BotSession {
         systemPrompt: instructions
           ? { type: 'preset', preset: 'claude_code', append: instructions }
           : { type: 'preset', preset: 'claude_code' },
-        ...(this.bot.model ? { model: this.bot.model } : {}),
-        ...(resumeId ? { resume: resumeId } : {}),
+        ...(this.modelChoiceSet
+          ? this.modelChoice
+            ? { model: this.modelChoice }
+            : {}
+          : this.bot.model
+            ? { model: this.bot.model }
+            : {}),
+        ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
         ...(mode === 'full-access'
           ? { extraArgs: { 'dangerously-skip-permissions': null } }
           : mode === 'own'
@@ -913,7 +1145,9 @@ class ClaudeSession implements BotSession {
                   ? 'default'
                   : mode === 'accept-edits'
                     ? 'acceptEdits'
-                    : 'auto') as 'default' | 'acceptEdits' | 'auto'
+                    : mode === 'plan'
+                      ? 'plan'
+                      : 'auto') as 'default' | 'acceptEdits' | 'auto' | 'plan'
               }),
         canUseTool: this.canUseTool,
         // User dialogs (the CLI asking the owner something outside a
@@ -968,8 +1202,13 @@ class ClaudeSession implements BotSession {
     this.sdkQuery = null
     this.inbox = null
     this.abort = null
+    this.injectedSteers = 0
     if (this.stopping && !this.disposed) {
       this.finishStop()
+      return
+    }
+    if (this.interrupting && !this.disposed) {
+      this.finishInterrupt()
       return
     }
     for (const [requestId, pending] of this.pendingApprovals) {
@@ -1038,6 +1277,12 @@ class ClaudeSession implements BotSession {
           // The init message names the provider session; keep it for resume.
           this.initSeen = true
           if (msg.session_id) this.learnSessionId(msg.session_id)
+        } else if (msg.subtype === 'compact_boundary') {
+          // A `/compact` (the owner's, or the CLI's own) replaced the
+          // history with a summary: the chat marks the seam.
+          this.emit({ type: 'notice', message: '会話をコンパクトしました。' })
+        } else if (msg.subtype === 'api_retry') {
+          this.emitActivity({ kind: 'retrying' })
         }
         return
       case 'rate_limit_event': {
@@ -1054,11 +1299,21 @@ class ClaudeSession implements BotSession {
       case 'stream_event': {
         const event = msg.event
         if (
+          event.type === 'content_block_start' &&
+          event.content_block.type === 'thinking'
+        ) {
+          this.emitActivity({ kind: 'thinking' })
+        }
+        if (event.type === 'content_block_delta' && event.delta.type === 'thinking_delta') {
+          this.emitActivity({ kind: 'thinking' })
+        }
+        if (
           event.type === 'content_block_delta' &&
           event.delta.type === 'text_delta' &&
           typeof event.delta.text === 'string'
         ) {
           this.textThisTurn = true
+          this.emitActivity({ kind: 'working' })
           this.emit({ type: 'text', text: event.delta.text })
         }
         return
@@ -1093,7 +1348,24 @@ class ClaudeSession implements BotSession {
       this.finishStop()
       return
     }
+    if (this.interrupting) {
+      this.finishInterrupt()
+      return
+    }
     if (msg.session_id) this.learnSessionId(msg.session_id)
+    if (this.injectedSteers > 0) {
+      // A steered message's boundary (batch F): the segment before
+      // the injection closed with this result, and the turn continues
+      // into the steered message. The segment's text flushes as its
+      // own journal entry (turn_boundary); an error here belongs to
+      // the superseded segment — the steered work replaces it, so it
+      // is not surfaced. (A usage limit stops the steered work too:
+      // its own result, arriving with no steers left pending, takes
+      // the normal failure path below.)
+      this.injectedSteers--
+      this.emit({ type: 'turn_boundary' })
+      return
+    }
     if (msg.subtype === 'success' && !msg.is_error) {
       this.turnActive = false
       this.pendingText = null
@@ -1168,6 +1440,10 @@ class ClaudeSession implements BotSession {
     this.pendingTools.clear()
     this.teardownQuery()
     this.turnActive = false
+    // The re-send below IS the continuation: any steered message
+    // pushed into the dead query's inbox was dropped with it, so no
+    // boundary result is owed to anyone.
+    this.injectedSteers = 0
     this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
     this.send(this.pendingText)
     return true
@@ -1192,6 +1468,25 @@ class ClaudeSession implements BotSession {
         const input = isRecord(block['input']) ? block['input'] : {}
         const summary = approvalSummary(tool, input)
         this.pendingTools.set(id, { tool, summary })
+        this.emitActivity({ kind: 'working', text: summary })
+        if (tool === 'TodoWrite' && Array.isArray(input['todos'])) {
+          // The plan panel's source (batch F): TodoWrite's input IS
+          // the whole checklist, replaced on every call.
+          const entries: PlanEntry[] = []
+          for (const todo of input['todos']) {
+            if (!isRecord(todo) || typeof todo['content'] !== 'string') continue
+            entries.push({
+              content: todo['content'],
+              status:
+                todo['status'] === 'completed'
+                  ? 'completed'
+                  : todo['status'] === 'in_progress'
+                    ? 'in_progress'
+                    : 'pending'
+            })
+          }
+          this.emit({ type: 'plan', entries })
+        }
         this.emit({
           type: 'tool',
           phase: 'start',
@@ -1424,7 +1719,7 @@ class ClaudeSession implements BotSession {
     this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
   }
 
-  send(text: string): void {
+  send(text: string, attachments?: SessionAttachment[]): void {
     if (this.disposed) return
     // A permission change the live query could not take is applied
     // here, between turns: the query is torn down and the send below
@@ -1438,14 +1733,104 @@ class ClaudeSession implements BotSession {
     this.pendingText = text
     this.textThisTurn = false
     this.limitResetsAt = null
+    this.lastActivityKey = ''
     void this.ensureStarted().then((started) => {
       if (!started || this.disposed) return
-      this.inbox?.push({
-        type: 'user',
-        message: { role: 'user', content: [{ type: 'text', text }] },
-        parent_tool_use_id: null
-      })
+      this.pushUserMessage(text, attachments)
     })
+  }
+
+  /**
+   * Push one user message into the live query's inbox: the text
+   * (with the attachment note naming the staged files) plus an image
+   * block per image attachment, read from the staged copy in the
+   * bot's folder.
+   */
+  private pushUserMessage(text: string, attachments?: SessionAttachment[]): void {
+    if (!this.inbox) return
+    const content: Record<string, unknown>[] = [
+      { type: 'text', text: text + attachmentNote(attachments) }
+    ]
+    for (const attachment of attachments ?? []) {
+      if (!isImageAttachment(attachment)) continue
+      try {
+        content.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: attachment.mimeType,
+            data: readFileSync(attachment.path).toString('base64')
+          }
+        })
+      } catch {
+        // A staged file that vanished between picking and sending:
+        // the note in the text still names it; the turn goes on.
+      }
+    }
+    this.inbox.push({
+      type: 'user',
+      message: { role: 'user', content },
+      parent_tool_use_id: null
+    } as unknown as ClaudeSdkUserMessage)
+  }
+
+  /**
+   * Steer a message into the running turn (BotSession): push it into
+   * the SDK input stream, where the CLI answers it in-turn — the
+   * segment before it closes with a result this session consumes as
+   * a boundary (handleResult), so the visible turn never ends.
+   */
+  steer(text: string, attachments?: SessionAttachment[]): boolean {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return false
+    if (!this.inbox || !this.sdkQuery) return false
+    this.injectedSteers++
+    this.pushUserMessage(text, attachments)
+    return true
+  }
+
+  /**
+   * End the turn early without stop semantics (BotSession): the same
+   * SDK interrupt as a stop, but the finalization carries no stop
+   * notice — SessionManager's interrupt-steer delivers the steered
+   * message as the next turn.
+   */
+  interruptTurn(): void {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return
+    this.interrupting = true
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(null)
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    for (const requestId of [...this.pendingQuestions.keys()]) {
+      this.dropQuestion(requestId)
+    }
+    const query = this.sdkQuery
+    if (!query) {
+      this.finishInterrupt()
+      return
+    }
+    void query.interrupt().catch(() => undefined)
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.interrupting || !this.turnActive) return
+      this.teardownQuery()
+      this.finishInterrupt()
+    }, CLAUDE_STOP_GRACE_MS)
+  }
+
+  /** Finalize an interrupt-steer: turn end, no notice, nothing marked stopped. */
+  private finishInterrupt(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.interrupting = false
+    this.injectedSteers = 0
+    this.turnActive = false
+    this.pendingText = null
+    this.pendingTools.clear()
+    this.emit({ type: 'turn_end' })
   }
 
   /**
@@ -1504,6 +1889,7 @@ class ClaudeSession implements BotSession {
       this.stopTimer = null
     }
     this.stopping = false
+    this.injectedSteers = 0
     this.turnActive = false
     this.pendingText = null
     this.pendingTools.clear()
@@ -1573,6 +1959,8 @@ interface CodexAppItem {
   arguments?: unknown
   result?: unknown
   error?: unknown
+  /** Plan items only: the checklist steps (batch F plan panel). */
+  plan?: { step?: string; status?: string }[]
 }
 
 /**
@@ -1737,6 +2125,26 @@ function isCodexThreadBusyError(error: unknown, threadId: string): boolean {
   )
 }
 
+/**
+ * turn/start and turn/steer input (batch F): the text — with the
+ * attachment note naming the staged files — plus a `localImage`
+ * item per image attachment, the app-server's own image shape.
+ */
+function codexTurnInput(
+  text: string,
+  attachments?: SessionAttachment[]
+): Record<string, unknown>[] {
+  const input: Record<string, unknown>[] = [
+    { type: 'text', text: text + attachmentNote(attachments) }
+  ]
+  for (const attachment of attachments ?? []) {
+    if (isImageAttachment(attachment)) {
+      input.push({ type: 'localImage', path: attachment.path })
+    }
+  }
+  return input
+}
+
 class CodexSession implements BotSession {
   private child: ChildProcess | null = null
   private peer: AcpPeer | null = null
@@ -1777,6 +2185,25 @@ class CodexSession implements BotSession {
   private stopping = false
   /** Grace timer for an interrupt the server never honors; kills the tree. */
   private stopTimer: NodeJS.Timeout | null = null
+  /** True between interruptTurn() and its finalization (no stop notice). */
+  private interrupting = false
+  /**
+   * A steer whose `turn/steer` the server refused: the message is
+   * delivered as the next turn the moment the current one settles,
+   * inside this session, so the steered message is never lost
+   * (batch F; Orca's steer falls back the same way).
+   */
+  private steerFallback: { text: string; attachments?: SessionAttachment[] } | null = null
+  /** This conversation's model choice from the composer picker. */
+  private modelChoice: string | null = null
+  private modelChoiceSet = false
+  /** Plan mode for this conversation (`/plan`): sent per turn. */
+  private planOn = false
+  /** Models the live server reported via `model/list` (picker refinement). */
+  private liveModels: { id: string; label: string; description?: string }[] | null = null
+  private modelsRequested = false
+  /** The last activity emitted this turn, so repeats are not re-sent. */
+  private lastActivityKey = ''
   /** Counter for host-side request ids (approvals and questions). */
   private requestCounter = 0
   /** This conversation's permission choice (see ClaudeSession's note). */
@@ -1819,6 +2246,157 @@ class CodexSession implements BotSession {
     if (!this.child || this.launchedMode === null) return
     if (this.resolvedMode() !== this.launchedMode) {
       this.permissionDirty = true
+    }
+  }
+
+  /** Emit a turn-activity update, suppressing consecutive duplicates. */
+  private emitActivity(activity: TurnActivity): void {
+    const key =
+      activity.kind + ('text' in activity && activity.text ? `:${activity.text}` : '')
+    if (key === this.lastActivityKey) return
+    this.lastActivityKey = key
+    this.emit({ type: 'activity', activity })
+  }
+
+  /**
+   * Apply plan mode (BotSession): Codex carries the mode per turn
+   * (turn/start's collaborationMode), so it is simply the flag the
+   * next turn/start reads — a turn in flight keeps its own mode.
+   */
+  applyPlanMode(on: boolean): boolean {
+    this.planOn = on
+    return true
+  }
+
+  planModeAvailable(): boolean {
+    return true
+  }
+
+  /** Apply the conversation's model choice (BotSession): per-turn on
+   * turn/start, so it takes effect from the next turn. */
+  setModelChoice(model: string | null): void {
+    this.modelChoice = model
+    this.modelChoiceSet = true
+  }
+
+  /** The model the next turn/start carries. */
+  private turnModel(): string | null {
+    return this.modelChoiceSet ? this.modelChoice : (this.bot.model ?? null)
+  }
+
+  dynamicModels(): { id: string; label: string; description?: string }[] | null {
+    return this.liveModels
+  }
+
+  /**
+   * Steer a message into the running turn (BotSession): the
+   * app-server's real `turn/steer` verb, addressed at the turn in
+   * flight. A refusal (an older server, a turn that just ended) is
+   * not the end of it: the message is kept and delivered as the
+   * next turn the moment this one settles — see steerFallback.
+   * Returns false only when there is nothing to steer into yet (no
+   * turn id known), where the caller interrupt-steers instead.
+   */
+  steer(text: string, attachments?: SessionAttachment[]): boolean {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return false
+    const peer = this.peer
+    const threadId = this.threadId
+    const turnId = this.turnId
+    if (!peer || !threadId || !turnId) return false
+    void peer
+      .call('turn/steer', {
+        threadId,
+        expectedTurnId: turnId,
+        clientUserMessageId: `manta-${randomUUID()}`,
+        input: codexTurnInput(text, attachments)
+      })
+      .catch(() => {
+        if (this.disposed || this.turnSettled) return
+        this.steerFallback = { text, ...(attachments ? { attachments } : {}) }
+      })
+    return true
+  }
+
+  /**
+   * End the turn early without stop semantics (BotSession): the same
+   * turn/interrupt as a stop, but the finalization carries no stop
+   * notice and marks nothing stopped.
+   */
+  interruptTurn(): void {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return
+    this.interrupting = true
+    this.settlePendingsDismissed()
+    const peer = this.peer
+    const threadId = this.threadId
+    const turnId = this.turnId
+    if (peer && threadId && turnId) {
+      void peer.call('turn/interrupt', { threadId, turnId }).catch(() => {})
+    }
+    if (!this.child) {
+      this.finishInterrupt()
+      return
+    }
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.interrupting || !this.turnActive) return
+      const current = this.child
+      if (current) {
+        this.silenced.add(current)
+        if (this.child === current) this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(current)
+      }
+      this.finishInterrupt()
+    }, CODEX_STOP_GRACE_MS)
+  }
+
+  /** Finalize an interrupt-steer: turn end, no notice, nothing marked stopped. */
+  private finishInterrupt(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.interrupting = false
+    this.turnActive = false
+    this.turnSettled = true
+    this.pendingText = null
+    this.turnFailure = null
+    this.emit({ type: 'turn_end' })
+  }
+
+  /**
+   * Fork the conversation (BotSession): `thread/fork` branches the
+   * thread and this conversation continues on the branch (the new
+   * thread id is learned and persisted in place of the parent's).
+   */
+  async forkConversation(): Promise<boolean> {
+    if (this.disposed || this.turnActive || !this.peer || !this.threadId) return false
+    try {
+      const result = await this.peer.call('thread/fork', { threadId: this.threadId })
+      const id = readCodexThreadId(result)
+      if (!id) return false
+      this.learnThreadId(id)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Compact the conversation (BotSession): `thread/compact/start`
+   * compacts the thread in place; the `thread/compacted` frame
+   * announces it in the chat when it lands.
+   */
+  async compactConversation(): Promise<boolean> {
+    if (this.disposed || !this.peer || !this.threadId) return false
+    try {
+      await this.peer.call('thread/compact/start', { threadId: this.threadId })
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -1866,6 +2444,10 @@ class CodexSession implements BotSession {
         this.finishStop()
         return
       }
+      if (this.interrupting && !this.disposed) {
+        this.finishInterrupt()
+        return
+      }
       this.turnActive = false
       this.turnSettled = true
       this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
@@ -1881,6 +2463,10 @@ class CodexSession implements BotSession {
       this.readyChild = null
       if (this.stopping && !this.disposed) {
         this.finishStop()
+        return
+      }
+      if (this.interrupting && !this.disposed) {
+        this.finishInterrupt()
         return
       }
       if (!this.disposed && this.turnActive && !this.turnSettled) {
@@ -2091,7 +2677,7 @@ class CodexSession implements BotSession {
     }
   }
 
-  send(text: string): void {
+  send(text: string, attachments?: SessionAttachment[]): void {
     // A permission change is applied between turns: drop the process
     // so the handshake re-resumes the stored thread under the new
     // policy (the thread id is kept; only the process is replaced).
@@ -2114,6 +2700,7 @@ class CodexSession implements BotSession {
     this.textThisTurn = false
     this.turnFailure = null
     this.turnId = null
+    this.lastActivityKey = ''
     this.deltaItems.clear()
     // Keep the home AGENTS.md at the current instructions: a respawn
     // (or a fresh thread) picks up SOUL/MEMORY edits without waiting
@@ -2122,10 +2709,10 @@ class CodexSession implements BotSession {
     if (instructions) {
       writeFileSync(join(botDir(this.bot.name), 'AGENTS.md'), instructions + '\n')
     }
-    void this.runTurn(text)
+    void this.runTurn(text, attachments)
   }
 
-  private async runTurn(text: string): Promise<void> {
+  private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
     const ready = this.readyPromise
     const ok = ready ? await ready : false
     if (this.disposed || this.turnSettled) return
@@ -2175,11 +2762,52 @@ class CodexSession implements BotSession {
       this.emit({ type: 'turn_end' })
       return
     }
+    if (!this.modelsRequested) {
+      // Ask the live server what models this account can use, once
+      // per process: the composer picker's refinement over the
+      // static catalog. Best-effort — a server without the verb
+      // leaves the catalog in place.
+      this.modelsRequested = true
+      void peer
+        .call('model/list', {})
+        .then((result) => {
+          const data = isRecord(result) && Array.isArray(result['data']) ? result['data'] : []
+          const models: { id: string; label: string; description?: string }[] = []
+          for (const entry of data) {
+            if (!isRecord(entry) || typeof entry['id'] !== 'string' || !entry['id']) continue
+            models.push({
+              id: entry['id'],
+              label:
+                typeof entry['displayName'] === 'string' && entry['displayName']
+                  ? entry['displayName']
+                  : entry['id'],
+              ...(typeof entry['description'] === 'string' && entry['description']
+                ? { description: entry['description'] }
+                : {})
+            })
+          }
+          if (models.length > 0) this.liveModels = models
+        })
+        .catch(() => undefined)
+    }
     try {
+      const model = this.turnModel()
       const result = await peer.call('turn/start', {
         threadId,
         clientUserMessageId: `manta-${randomUUID()}`,
-        input: [{ type: 'text', text }]
+        input: codexTurnInput(text, attachments),
+        ...(model ? { model } : {}),
+        // Orca sends the collaboration mode on every turn: 'plan'
+        // while plan mode is on for this conversation, 'default'
+        // otherwise, with the turn's model in its settings.
+        collaborationMode: {
+          mode: this.planOn ? 'plan' : 'default',
+          settings: {
+            ...(model ? { model } : {}),
+            reasoning_effort: null,
+            developer_instructions: null
+          }
+        }
       })
       const turn = isRecord(result) ? result['turn'] : undefined
       if (isRecord(turn) && typeof turn['id'] === 'string' && !this.turnId) {
@@ -2234,10 +2862,20 @@ class CodexSession implements BotSession {
         if (delta) {
           if (itemId) this.deltaItems.add(itemId)
           this.textThisTurn = true
+          this.emitActivity({ kind: 'working' })
           this.emit({ type: 'text', text: delta })
         }
         return
       }
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta':
+        this.emitActivity({ kind: 'thinking' })
+        return
+      case 'thread/compacted':
+        // A `/compact` (the owner's, or the server's own) replaced
+        // the thread's history with a summary: mark the seam.
+        this.emit({ type: 'notice', message: '会話をコンパクトしました。' })
+        return
       case 'error': {
         // A retrying error is progress (the app-server's form of the
         // exec transport's "Reconnecting..." lines); a terminal one is
@@ -2247,6 +2885,7 @@ class CodexSession implements BotSession {
         const message = typeof err['message'] === 'string' ? err['message'] : ''
         if (!message) return
         if (p['willRetry'] === true) {
+          this.emitActivity({ kind: 'retrying', text: message })
           this.emit({ type: 'notice', message })
         } else if (this.turnFailure === null) {
           this.turnFailure = message
@@ -2266,8 +2905,24 @@ class CodexSession implements BotSession {
   /** Settle the turn at its completion frame, exactly once. */
   private handleTurnCompleted(p: Record<string, unknown>): void {
     if (this.turnSettled) return
+    if (this.interrupting) {
+      this.finishInterrupt()
+      return
+    }
     if (this.stopping) {
       this.finishStop()
+      return
+    }
+    if (this.steerFallback) {
+      // A steer the server refused at steer time is delivered as the
+      // next turn instead — inside this session, so the visible turn
+      // (and SessionManager's bookkeeping) simply continues.
+      const fallback = this.steerFallback
+      this.steerFallback = null
+      this.turnFailure = null
+      this.turnId = null
+      this.settlePendingsDismissed()
+      void this.runTurn(fallback.text, fallback.attachments)
       return
     }
     this.turnSettled = true
@@ -2293,6 +2948,31 @@ class CodexSession implements BotSession {
   private handleItem(phase: 'start' | 'end', raw: unknown): void {
     if (!isRecord(raw)) return
     const item = raw as CodexAppItem
+    if (item.type === 'reasoning') {
+      this.emitActivity({ kind: 'thinking' })
+      return
+    }
+    if (item.type === 'plan') {
+      // The plan panel's source (batch F): a plan item carries the
+      // whole checklist, replaced on every update.
+      if (Array.isArray(item.plan)) {
+        const entries: PlanEntry[] = []
+        for (const step of item.plan) {
+          if (!isRecord(step) || typeof step['step'] !== 'string') continue
+          entries.push({
+            content: step['step'],
+            status:
+              step['status'] === 'completed'
+                ? 'completed'
+                : step['status'] === 'inProgress'
+                  ? 'in_progress'
+                  : 'pending'
+          })
+        }
+        this.emit({ type: 'plan', entries })
+      }
+      return
+    }
     if (item.type === 'agentMessage') {
       // Streamed deltas already carried this text; the completed item
       // is the fallback for a server that did not stream.
@@ -2309,6 +2989,7 @@ class CodexSession implements BotSession {
     }
     const event = this.appItemEvent(phase, item)
     if (!event) return
+    if (phase === 'start') this.emitActivity({ kind: 'working', text: event.summary })
     if (phase === 'end' && this.autoAllowedItems.delete(event.id)) {
       // A stored rule let this call through: its row carries the note,
       // the same announcement the other providers make.
@@ -3483,6 +4164,19 @@ class AgySession implements BotSession {
   private stopping = false
   /** Grace timer for a cancel the agent never honors; kills the tree. */
   private stopTimer: NodeJS.Timeout | null = null
+  /** True between interruptTurn() and its finalization (no stop notice). */
+  private interrupting = false
+  /** Plan mode requested for this conversation (`/plan`, batch F). */
+  private planOn = false
+  /** This conversation's model choice from the composer picker. */
+  private modelChoice: string | null = null
+  private modelChoiceSet = false
+  /** Slash commands the agent advertised (available_commands_update). */
+  private availableCommands: SlashCommandInfo[] | null = null
+  /** Models the session reported at open (ACP session models). */
+  private liveModels: { id: string; label: string; description?: string }[] | null = null
+  /** The last activity emitted this turn, so repeats are not re-sent. */
+  private lastActivityKey = ''
   /** Counter for host-side request ids (approvals and questions). */
   private requestCounter = 0
   /** This conversation's permission choice (see ClaudeSession's note). */
@@ -3500,7 +4194,14 @@ class AgySession implements BotSession {
    * channels a mode write can travel (Orca's ACP permission config
    * and the protocol's session/set_mode).
    */
-  private modeSurface: { configId?: string; modeIds?: string[] } = {}
+  private modeSurface: {
+    configId?: string
+    /** The mode config option's offered values (plan lives here when offered). */
+    modeValues?: string[]
+    modeIds?: string[]
+    /** The 'model' config option's id, when the session exposes one. */
+    modelConfigId?: string
+  } = {}
 
   constructor(
     private bot: BotDefinition,
@@ -3554,13 +4255,23 @@ class AgySession implements BotSession {
   /** Note what mode surface a session-open result exposed. */
   private captureModeSurface(result: unknown): void {
     if (!isRecord(result)) return
-    const surface: { configId?: string; modeIds?: string[] } = {}
+    const surface: typeof this.modeSurface = {}
     const options = result['configOptions']
     if (Array.isArray(options)) {
       for (const option of options) {
         if (!isRecord(option) || option['type'] !== 'select') continue
         if (option['category'] === 'mode' && typeof option['id'] === 'string') {
           surface.configId = option['id']
+          if (Array.isArray(option['options'])) {
+            surface.modeValues = option['options']
+              .map((entry) =>
+                isRecord(entry) && typeof entry['value'] === 'string' ? entry['value'] : ''
+              )
+              .filter(Boolean)
+          }
+        }
+        if (option['category'] === 'model' && typeof option['id'] === 'string') {
+          surface.modelConfigId = option['id']
         }
       }
       if (!surface.configId) {
@@ -3577,6 +4288,30 @@ class AgySession implements BotSession {
         .filter(Boolean)
     }
     this.modeSurface = surface
+    // The session's model report (ACP models state): what the
+    // composer picker offers for this account.
+    const models = result['models']
+    if (isRecord(models) && Array.isArray(models['availableModels'])) {
+      const list: { id: string; label: string; description?: string }[] = []
+      for (const entry of models['availableModels']) {
+        if (!isRecord(entry)) continue
+        const id =
+          typeof entry['modelId'] === 'string'
+            ? entry['modelId']
+            : typeof entry['id'] === 'string'
+              ? entry['id']
+              : ''
+        if (!id) continue
+        list.push({
+          id,
+          label: typeof entry['name'] === 'string' && entry['name'] ? entry['name'] : id,
+          ...(typeof entry['description'] === 'string' && entry['description']
+            ? { description: entry['description'] }
+            : {})
+        })
+      }
+      if (list.length > 0) this.liveModels = list
+    }
   }
 
   /**
@@ -3594,6 +4329,10 @@ class AgySession implements BotSession {
   private async applyModeToSession(peer: AcpPeer): Promise<void> {
     const sessionId = this.sessionId
     if (!sessionId) return
+    if (this.planOn) {
+      await this.writePlanMode(peer)
+      return
+    }
     const mode = this.resolvedMode()
     if (mode === 'own' || mode === 'full-access') return
     const value =
@@ -3623,6 +4362,122 @@ class AgySession implements BotSession {
         // Best-effort: see the header note.
       }
     }
+  }
+
+  /** Emit a turn-activity update, suppressing consecutive duplicates. */
+  private emitActivity(activity: TurnActivity): void {
+    const key =
+      activity.kind + ('text' in activity && activity.text ? `:${activity.text}` : '')
+    if (key === this.lastActivityKey) return
+    this.lastActivityKey = key
+    this.emit({ type: 'activity', activity })
+  }
+
+  /** Whether the open session advertises a plan mode on either surface. */
+  private planAdvertised(): boolean {
+    return (
+      (this.modeSurface.modeIds?.includes('plan') ?? false) ||
+      (this.modeSurface.modeValues?.includes('plan') ?? false)
+    )
+  }
+
+  planModeAvailable(): boolean {
+    return this.planAdvertised()
+  }
+
+  /**
+   * Apply plan mode (BotSession): ACP carries modes on the session,
+   * so plan is a mode write through the same surfaces as the
+   * permission mode — but only when the session actually advertises
+   * a plan mode. agy sessions that do not advertise one refuse, and
+   * `/plan` says so rather than pretending.
+   */
+  applyPlanMode(on: boolean): boolean {
+    if (on && this.peer && this.sessionId && !this.planAdvertised()) return false
+    this.planOn = on
+    const peer = this.peer
+    if (peer && this.sessionId) {
+      if (on) void this.writePlanMode(peer)
+      else void this.applyModeToSession(peer)
+    }
+    return true
+  }
+
+  /** Write plan mode through whichever surface the session exposed. */
+  private async writePlanMode(peer: AcpPeer): Promise<void> {
+    const sessionId = this.sessionId
+    if (!sessionId) return
+    if (this.modeSurface.configId && this.modeSurface.modeValues?.includes('plan')) {
+      try {
+        await peer.call(
+          'session/set_config_option',
+          { sessionId, configId: this.modeSurface.configId, value: 'plan' },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+        return
+      } catch {
+        // Fall through to the session-mode channel.
+      }
+    }
+    if (this.modeSurface.modeIds?.includes('plan')) {
+      try {
+        await peer.call(
+          'session/set_mode',
+          { sessionId, modeId: 'plan' },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+      } catch {
+        // Best-effort, like the permission-mode write.
+      }
+    }
+  }
+
+  /**
+   * Apply the conversation's model choice (BotSession): through the
+   * session's 'model' config option when it exposes one, else the
+   * protocol's session/set_model. A session opened later applies the
+   * stored choice at open (applyModelToSession).
+   */
+  setModelChoice(model: string | null): void {
+    this.modelChoice = model
+    this.modelChoiceSet = true
+    const peer = this.peer
+    if (peer && this.sessionId) void this.applyModelToSession(peer)
+  }
+
+  private async applyModelToSession(peer: AcpPeer): Promise<void> {
+    const sessionId = this.sessionId
+    if (!sessionId || !this.modelChoiceSet || !this.modelChoice) return
+    if (this.modeSurface.modelConfigId) {
+      try {
+        await peer.call(
+          'session/set_config_option',
+          { sessionId, configId: this.modeSurface.modelConfigId, value: this.modelChoice },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+        return
+      } catch {
+        // Fall through to set_model.
+      }
+    }
+    try {
+      await peer.call(
+        'session/set_model',
+        { sessionId, modelId: this.modelChoice },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
+    } catch {
+      // No model verb on this agent: the choice stays recorded and
+      // the picker says the session did not confirm it (BENCHMARK §2).
+    }
+  }
+
+  dynamicModels(): { id: string; label: string; description?: string }[] | null {
+    return this.liveModels
+  }
+
+  dynamicCommands(): SlashCommandInfo[] | null {
+    return this.availableCommands
   }
 
   private killTree(child: ChildProcess): void {
@@ -3675,6 +4530,10 @@ class AgySession implements BotSession {
         this.finishStop()
         return
       }
+      if (this.interrupting && !this.disposed) {
+        this.finishInterrupt()
+        return
+      }
       this.turnActive = false
       this.turnSettled = true
       this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
@@ -3689,6 +4548,10 @@ class AgySession implements BotSession {
       this.peer = null
       if (this.stopping && !this.disposed) {
         this.finishStop()
+        return
+      }
+      if (this.interrupting && !this.disposed) {
+        this.finishInterrupt()
         return
       }
       for (const [requestId, pending] of this.pendingApprovals) {
@@ -3828,8 +4691,10 @@ class AgySession implements BotSession {
           this.learnSessionId(newId)
           this.spawnResumed = false
         }
-        if (this.bot.model && this.sessionId) {
-          // The bot's chosen model, applied to the session just opened
+        const openModel = this.modelChoiceSet ? this.modelChoice : this.bot.model
+        if (openModel && this.sessionId) {
+          // The chosen model (the record's, or the conversation's
+          // picker choice), applied to the session just opened
           // (ACP session/set_model { sessionId, modelId } — Orca writes
           // it the same way). An agent that refuses it — an unknown id,
           // no model support — must not cost the turn: say so once in
@@ -3839,7 +4704,7 @@ class AgySession implements BotSession {
               'session/set_model',
               {
                 sessionId: this.sessionId,
-                modelId: this.bot.model
+                modelId: openModel
               },
               { timeoutMs: ACP_OPEN_TIMEOUT_MS }
             )
@@ -3847,7 +4712,7 @@ class AgySession implements BotSession {
             if (this.disposed || this.child !== child) return false
             this.emit({
               type: 'notice',
-              message: `指定されたモデル（${this.bot.model}）を適用できませんでした。デフォルトのモデルで続けます。`
+              message: `指定されたモデル（${openModel}）を適用できませんでした。デフォルトのモデルで続けます。`
             })
           }
           if (this.disposed || this.child !== child) return false
@@ -3959,7 +4824,7 @@ class AgySession implements BotSession {
     }
   }
 
-  send(text: string): void {
+  send(text: string, attachments?: SessionAttachment[]): void {
     // A change to or from full access is a launch-flag change: the
     // process is replaced between turns and the handshake reopens
     // the stored session under the new flag.
@@ -3982,10 +4847,46 @@ class AgySession implements BotSession {
     this.textThisTurn = false
     this.turnFailure = null
     this.sessionLost = false
-    void this.runTurn(text)
+    this.lastActivityKey = ''
+    void this.runTurn(text, attachments)
   }
 
-  private async runTurn(text: string): Promise<void> {
+  /**
+   * The prompt blocks for one message (batch F): the text — with the
+   * attachment note naming the staged files — plus ACP image blocks
+   * for images and resource_link blocks for the rest.
+   */
+  private promptBlocks(
+    text: string,
+    attachments?: SessionAttachment[]
+  ): Record<string, unknown>[] {
+    const blocks: Record<string, unknown>[] = [
+      { type: 'text', text: text + attachmentNote(attachments) }
+    ]
+    for (const attachment of attachments ?? []) {
+      if (isImageAttachment(attachment)) {
+        try {
+          blocks.push({
+            type: 'image',
+            data: readFileSync(attachment.path).toString('base64'),
+            mimeType: attachment.mimeType
+          })
+        } catch {
+          // The note in the text still names the staged file.
+        }
+      } else {
+        blocks.push({
+          type: 'resource_link',
+          uri: `file://${attachment.path}`,
+          name: attachment.name,
+          mimeType: attachment.mimeType
+        })
+      }
+    }
+    return blocks
+  }
+
+  private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
     const ready = this.readyPromise
     const ok = ready ? await ready : false
     if (this.disposed || this.turnSettled) return
@@ -4038,7 +4939,7 @@ class AgySession implements BotSession {
     try {
       const result = await peer.call('session/prompt', {
         sessionId,
-        prompt: [{ type: 'text', text }]
+        prompt: this.promptBlocks(text, attachments)
       })
       this.finishTurn(result)
     } catch (error) {
@@ -4049,6 +4950,10 @@ class AgySession implements BotSession {
   /** Settle a prompt that answered: apply the turn's failure notice, if any, then end. */
   private finishTurn(result: unknown): void {
     if (this.turnSettled) return
+    if (this.interrupting) {
+      this.finishInterrupt()
+      return
+    }
     if (this.stopping) {
       this.finishStop()
       return
@@ -4086,6 +4991,10 @@ class AgySession implements BotSession {
   /** Settle a prompt that failed with an RPC error (or a closed connection). */
   private failTurn(error: unknown): void {
     if (this.turnSettled) return
+    if (this.interrupting) {
+      this.finishInterrupt()
+      return
+    }
     if (this.stopping) {
       this.finishStop()
       return
@@ -4150,9 +5059,53 @@ class AgySession implements BotSession {
           if (isAgySessionLostText(text, this.sessionId)) this.sessionLost = true
           return
         }
-        if (ACP_RETRY_NOTICE.test(text)) return
+        if (ACP_RETRY_NOTICE.test(text)) {
+          this.emitActivity({ kind: 'retrying' })
+          return
+        }
         this.textThisTurn = true
+        this.emitActivity({ kind: 'working' })
         this.emit({ type: 'text', text })
+        return
+      }
+      case 'agent_thought_chunk':
+        this.emitActivity({ kind: 'thinking' })
+        return
+      case 'plan': {
+        // The plan panel's source (batch F): an ACP plan update
+        // carries the whole entry list, replaced on every update.
+        const raw = Array.isArray(update['entries']) ? update['entries'] : []
+        const entries: PlanEntry[] = []
+        for (const entry of raw) {
+          if (!isRecord(entry) || typeof entry['content'] !== 'string') continue
+          entries.push({
+            content: entry['content'],
+            status:
+              entry['status'] === 'completed'
+                ? 'completed'
+                : entry['status'] === 'in_progress'
+                  ? 'in_progress'
+                  : 'pending'
+          })
+        }
+        this.emit({ type: 'plan', entries })
+        return
+      }
+      case 'available_commands_update': {
+        const raw = Array.isArray(update['availableCommands'])
+          ? update['availableCommands']
+          : []
+        const commands: SlashCommandInfo[] = []
+        for (const entry of raw) {
+          if (!isRecord(entry) || typeof entry['name'] !== 'string' || !entry['name']) continue
+          commands.push({
+            name: entry['name'],
+            ...(typeof entry['description'] === 'string' && entry['description']
+              ? { description: entry['description'] }
+              : {})
+          })
+        }
+        this.availableCommands = commands
         return
       }
       case 'tool_call':
@@ -4160,7 +5113,7 @@ class AgySession implements BotSession {
         this.handleToolUpdate(update)
         return
       default:
-        // Thoughts, plans, usage, mode/config updates: not displayed.
+        // Usage, mode/config updates: not displayed.
         return
     }
   }
@@ -4181,6 +5134,7 @@ class AgySession implements BotSession {
       const summary = acpToolSummary(update, vocab)
       pending = { tool: vocab.displayName, summary }
       this.pendingTools.set(id, pending)
+      this.emitActivity({ kind: 'working', text: summary })
       this.emit({
         type: 'tool',
         phase: 'start',
@@ -4486,6 +5440,65 @@ class AgySession implements BotSession {
    * ignores for the grace period falls back to the tree kill; the next
    * send respawns and reopens the session.
    */
+  /**
+   * End the turn early without stop semantics (BotSession): ACP has
+   * no steer verb, so interrupt-steer is Manta's only steer for this
+   * provider — the same session/cancel as a stop, but the
+   * finalization carries no stop notice and marks nothing stopped;
+   * SessionManager delivers the steered message as the next turn.
+   */
+  interruptTurn(): void {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return
+    this.interrupting = true
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle({ outcome: { outcome: 'cancelled' } })
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(
+        pending.flavor === 'form' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } }
+      )
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
+    this.pendingQuestions.clear()
+    if (!this.peer || !this.sessionId) {
+      this.finishInterrupt()
+      return
+    }
+    this.peer.notify('session/cancel', { sessionId: this.sessionId })
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null
+      if (!this.interrupting || !this.turnActive) return
+      const current = this.child
+      if (current) {
+        this.silenced.add(current)
+        if (this.child === current) this.child = null
+        this.peer?.close()
+        this.peer = null
+        this.readyPromise = null
+        this.readyChild = null
+        this.killTree(current)
+      }
+      this.finishInterrupt()
+    }, AGY_STOP_GRACE_MS)
+  }
+
+  /** Finalize an interrupt-steer: turn end, no notice, nothing marked stopped. */
+  private finishInterrupt(): void {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+    this.interrupting = false
+    this.turnActive = false
+    this.turnSettled = true
+    this.pendingText = null
+    this.pendingTools.clear()
+    if (this.sessionLost) this.dropSession()
+    this.emit({ type: 'turn_end' })
+  }
+
   stop(): void {
     if (this.disposed || !this.turnActive || this.stopping) return
     this.stopping = true
@@ -4594,6 +5607,10 @@ interface QueuedMessage {
   worker?: { id: string; name: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
+  /** Files staged into the bot home that ride along (batch F). */
+  attachments?: SessionAttachment[]
+  /** This message is to be marked as steered when delivered (batch F). */
+  steered?: boolean
 }
 
 interface BotRunState {
@@ -4629,6 +5646,8 @@ export interface SendOptions {
   worker?: { id: string; name: string }
   /** This send is the host's auto-continue after a usage limit reset. */
   autoContinue?: boolean
+  /** Files staged into the bot home that ride along (batch F). */
+  attachments?: SessionAttachment[]
 }
 
 /**
@@ -4690,8 +5709,88 @@ export class SessionManager {
    */
   private permissionChoices = new Map<string, PermissionChoice>()
   private permissionOverrides = new Set<string>()
+  /**
+   * Each main conversation's model choice from the composer picker
+   * (batch F): the bot record's `model` is the starting point, the
+   * picker's choice replaces it for that conversation — the same
+   * per-conversation stickiness as the permission choice. Live state
+   * only; a restart returns the conversation to the record's model.
+   */
+  private modelChoices = new Map<string, string | null>()
+  /** Each main conversation's plan-mode state (`/plan`, batch F). */
+  private planModes = new Map<string, boolean>()
 
   constructor(private listener: Listener) {}
+
+  /** A main conversation's current model choice (null = provider default). */
+  modelChoiceFor(bot: BotDefinition): string | null {
+    if (this.modelChoices.has(bot.name)) return this.modelChoices.get(bot.name) ?? null
+    return bot.model ?? null
+  }
+
+  /**
+   * Set a conversation's model from the composer picker (null returns
+   * it to the provider default). The live session applies it through
+   * its provider verb; a session created later starts with it.
+   */
+  setModelChoice(bot: BotDefinition, model: string | null): void {
+    this.modelChoices.set(bot.name, model)
+    this.sessions.get(bot.name)?.setModelChoice?.(model)
+  }
+
+  /** A main conversation's plan-mode state. */
+  planModeFor(bot: BotDefinition): boolean {
+    return this.planModes.get(bot.name) ?? false
+  }
+
+  /**
+   * Turn plan mode on or off for a conversation (`/plan`). When a
+   * live session refuses (the provider cannot plan in this
+   * conversation's shape), the stored state is reverted and false is
+   * returned so the caller can say so instead of pretending.
+   */
+  setPlanMode(bot: BotDefinition, on: boolean): boolean {
+    const session = this.sessions.get(bot.name)
+    if (session?.applyPlanMode) {
+      if (!session.applyPlanMode(on)) return false
+    } else if (on && !this.planAvailableWithoutSession(bot)) {
+      return false
+    }
+    this.planModes.set(bot.name, on)
+    return true
+  }
+
+  /**
+   * Whether `/plan` can apply to a conversation with no live session
+   * yet: Claude refuses under a full-access resolution (plan is a
+   * permission mode of its own there), Codex carries the mode per
+   * turn, and Antigravity's answer depends on the modes its session
+   * advertises — unknowable until one starts, so it is refused here
+   * rather than promised.
+   */
+  private planAvailableWithoutSession(bot: BotDefinition): boolean {
+    if (bot.agent === 'codex') return true
+    if (bot.agent === 'claude-code') {
+      return resolvedModeFor(bot, this.permissionChoiceFor(bot)) !== 'full-access'
+    }
+    return false
+  }
+
+  /** Live-session facts the composer catalog refines itself with. */
+  liveSessionInfo(bot: BotDefinition): {
+    models: { id: string; label: string; description?: string }[] | null
+    commands: SlashCommandInfo[] | null
+    planAvailable: boolean
+  } {
+    const session = this.sessions.get(bot.name)
+    return {
+      models: session?.dynamicModels?.() ?? null,
+      commands: session?.dynamicCommands?.() ?? null,
+      planAvailable: session?.planModeAvailable
+        ? session.planModeAvailable()
+        : this.planAvailableWithoutSession(bot)
+    }
+  }
 
   /** A main conversation's current permission choice. */
   permissionChoiceFor(bot: BotDefinition): PermissionChoice {
@@ -4759,7 +5858,9 @@ export class SessionManager {
           text: item.text,
           ...(item.schedule ? { schedule: item.schedule } : {}),
           ...(item.worker ? { worker: item.worker } : {}),
-          ...(item.autoContinue ? { autoContinue: true } : {})
+          ...(item.autoContinue ? { autoContinue: true } : {}),
+          ...(item.attachments ? { attachments: item.attachments } : {}),
+          ...(item.steered ? { steered: true } : {})
         })),
         holdQueue: persisted.held,
         stopRequested: false
@@ -4822,7 +5923,18 @@ export class SessionManager {
     if (!state) return
     this.listener(botName, {
       type: 'queue',
-      items: state.queue.map((item) => item.text),
+      items: state.queue.map((item) => ({
+        id: item.id,
+        text: item.text,
+        ...(item.attachments
+          ? {
+              attachments: item.attachments.map((attachment) => ({
+                name: attachment.name,
+                mimeType: attachment.mimeType
+              }))
+            }
+          : {})
+      })),
       held: state.holdQueue
     })
   }
@@ -4970,6 +6082,13 @@ export class SessionManager {
         )
         break
       }
+      case 'turn_boundary':
+        // A steered message's own result boundary inside a Claude
+        // turn: the text streamed so far is a completed assistant
+        // segment of the SAME turn — flush it as its own journal
+        // entry and keep going (no turn end, no state change).
+        flushAssistant()
+        break
       case 'turn_end':
         flushAssistant()
         // Tool starts whose end never arrived leave their stash here.
@@ -5057,7 +6176,8 @@ export class SessionManager {
       text,
       ...(options?.schedule ? { schedule: options.schedule } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
-      ...(options?.autoContinue ? { autoContinue: true } : {})
+      ...(options?.autoContinue ? { autoContinue: true } : {}),
+      ...(options?.attachments ? { attachments: options.attachments } : {})
     }
     if (state.busy) {
       appendQueueEvent(bot.name, { kind: 'queued', message: item })
@@ -5126,6 +6246,10 @@ export class SessionManager {
       }
       session = this.createSession(bot, emit)
       session.applyPermissionChoice?.(this.permissionChoiceFor(bot))
+      if (this.modelChoices.has(bot.name)) {
+        session.setModelChoice?.(this.modelChoices.get(bot.name) ?? null)
+      }
+      if (this.planModes.get(bot.name)) session.applyPlanMode?.(true)
       this.sessions.set(bot.name, session)
     }
     return session
@@ -5274,6 +6398,10 @@ export class SessionManager {
         ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
         : {}),
       ...(item.autoContinue ? { autoContinue: true } : {}),
+      ...(item.steered ? { steered: true } : {}),
+      ...(item.attachments
+        ? { attachments: item.attachments.map((attachment) => attachment.name) }
+        : {}),
       at: new Date().toISOString()
     })
     this.listener(state.bot.name, {
@@ -5285,9 +6413,13 @@ export class SessionManager {
       ...(item.worker
         ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
         : {}),
-      ...(item.autoContinue ? { autoContinue: true } : {})
+      ...(item.autoContinue ? { autoContinue: true } : {}),
+      ...(item.steered ? { steered: true } : {}),
+      ...(item.attachments
+        ? { attachments: item.attachments.map((attachment) => attachment.name) }
+        : {})
     })
-    this.getSession(state.bot).send(item.text)
+    this.getSession(state.bot).send(item.text, item.attachments)
   }
 
   /** Dispatch the queue's front message when the bot is free to take it. */
@@ -5334,6 +6466,276 @@ export class SessionManager {
     state.holdQueue = false
     this.emitQueue(bot.name)
     this.dispatchNext(bot.name)
+  }
+
+  // -----------------------------------------------------------------
+  // Steering (batch F, Orca's follow-up behavior).
+  //
+  // Orca's structured chats offer two follow-ups while a turn runs:
+  // queue (the message waits its turn) and steer (the message joins
+  // the running turn). Steering is provider-shaped: Claude injects
+  // into the SDK input stream and the turn answers the injection
+  // in-turn; Codex has a real `turn/steer` verb; ACP has neither, so
+  // there — and wherever a native steer refuses — Manta steers by
+  // interruption: the message takes the front of the queue and the
+  // turn is ended early WITHOUT a stop (no hold, no stop notice), so
+  // the steered message is what the bot does next. Either way the
+  // bubble is journaled and shown when it is handed over, marked as
+  // steered, and the queue's persistence/hold semantics are untouched.
+  // -----------------------------------------------------------------
+
+  /**
+   * Steer a message into the bot's running turn (the composer's
+   * alternate send while busy). With no turn running it is simply
+   * the next message, delivered at once through the normal path.
+   */
+  steer(bot: BotDefinition, text: string, attachments?: SessionAttachment[]): void {
+    if (bot.paused) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。'
+      })
+      return
+    }
+    const staged = validateAttachments(bot.name, attachments)
+    this.cancelPendingContinue(bot.name, true)
+    const state = this.stateFor(bot)
+    const item: QueuedMessage = {
+      id: randomUUID(),
+      text,
+      steered: true,
+      ...(staged ? { attachments: staged } : {})
+    }
+    if (!state.busy) {
+      this.deliver(state, item)
+      return
+    }
+    const session = this.sessions.get(bot.name)
+    if (session?.steer?.(text, staged)) {
+      // The message joined the running turn: it is part of the work
+      // now (an auto-continue would continue IT), and the record
+      // shows it where it landed — mid-turn, marked steered.
+      state.lastDeliveredText = text
+      this.journalAppend(bot.name, {
+        role: 'user',
+        text,
+        steered: true,
+        ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {}),
+        at: new Date().toISOString()
+      })
+      this.listener(bot.name, {
+        type: 'user_message',
+        text,
+        steered: true,
+        ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {})
+      })
+      return
+    }
+    // Interrupt-steer: front of the queue, then end the turn early.
+    // The queue log gets the 'queued' row and a 'reordered' row, so
+    // a restart folds the same front position.
+    appendQueueEvent(bot.name, { kind: 'queued', message: item })
+    state.queue.unshift(item)
+    appendQueueEvent(bot.name, {
+      kind: 'reordered',
+      ids: state.queue.map((queued) => queued.id)
+    })
+    this.emitQueue(bot.name)
+    if (session?.interruptTurn) session.interruptTurn()
+    else session?.stop?.()
+  }
+
+  /**
+   * Send a waiting queue message NOW (the queue row's send-now
+   * action): it leaves the queue and steers into the running turn.
+   */
+  steerQueued(bot: BotDefinition, id: string): void {
+    const state = this.runStates.get(bot.name)
+    if (!state) return
+    const index = state.queue.findIndex((item) => item.id === id)
+    if (index < 0) return
+    const [item] = state.queue.splice(index, 1)
+    if (!item) return
+    appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
+    this.emitQueue(bot.name)
+    this.steer(bot, item.text, item.attachments)
+  }
+
+  /** Edit a waiting queue message's text in place (journaled). */
+  editQueued(bot: BotDefinition, id: string, text: string): void {
+    const state = this.runStates.get(bot.name)
+    if (!state) return
+    const item = state.queue.find((entry) => entry.id === id)
+    if (!item || item.text === text) return
+    appendQueueEvent(bot.name, { kind: 'edited', id, text })
+    item.text = text
+    this.emitQueue(bot.name)
+  }
+
+  /** Reorder the waiting queue (journaled). Only a true permutation
+   * of the current ids is accepted — anything else is ignored. */
+  reorderQueued(bot: BotDefinition, ids: string[]): void {
+    const state = this.runStates.get(bot.name)
+    if (!state) return
+    if (ids.length !== state.queue.length) return
+    const byId = new Map(state.queue.map((item) => [item.id, item]))
+    const next: QueuedMessage[] = []
+    for (const id of ids) {
+      const item = byId.get(id)
+      if (!item) return
+      byId.delete(id)
+      next.push(item)
+    }
+    appendQueueEvent(bot.name, { kind: 'reordered', ids })
+    state.queue = next
+    this.emitQueue(bot.name)
+  }
+
+  /** Remove one queued message by id (the queue row's remove action). */
+  removeQueuedById(bot: BotDefinition, id: string): void {
+    const state = this.runStates.get(bot.name)
+    if (!state) return
+    const index = state.queue.findIndex((item) => item.id === id)
+    if (index < 0) return
+    const [removed] = state.queue.splice(index, 1)
+    if (removed) appendQueueEvent(bot.name, { kind: 'removed', id: removed.id })
+    this.emitQueue(bot.name)
+  }
+
+  /**
+   * Send the whole queue as ONE combined message (Orca's Send-all):
+   * the waiting owner messages merge into a single turn, in order.
+   * Only a queue of plain owner messages combines — a schedule
+   * firing, a worker wake or an auto-continue keeps its own origin
+   * and its own turn, so a mixed queue refuses with a notice.
+   */
+  sendAllQueued(bot: BotDefinition): void {
+    const state = this.runStates.get(bot.name)
+    if (!state || state.queue.length === 0) return
+    if (state.queue.some((item) => item.schedule || item.worker || item.autoContinue)) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message:
+          'キューにスケジュール実行やワーカーからのメッセージが含まれているため、まとめて送信できません。それぞれ個別のターンとして送られます。'
+      })
+      return
+    }
+    const items = state.queue
+    state.queue = []
+    for (const item of items) {
+      appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
+    }
+    const combined: QueuedMessage = {
+      id: randomUUID(),
+      text: items.map((item) => item.text).join('\n\n'),
+      ...(items.some((item) => item.attachments)
+        ? { attachments: items.flatMap((item) => item.attachments ?? []) }
+        : {})
+    }
+    if (state.busy || state.holdQueue) {
+      appendQueueEvent(bot.name, { kind: 'queued', message: combined })
+      state.queue = [combined]
+      this.emitQueue(bot.name)
+      return
+    }
+    this.emitQueue(bot.name)
+    this.deliver(state, combined)
+  }
+
+  /**
+   * `/clear`: archive the conversation and start fresh. The journal
+   * and queue log are renamed aside (never deleted), the provider
+   * session is forgotten, and the renderer is told to drop the pane.
+   * Refused while a turn runs — clearing mid-turn would orphan the
+   * work in flight; the owner stops first, like Orca's clear.
+   */
+  clearConversation(bot: BotDefinition): boolean {
+    const state = this.runStates.get(bot.name)
+    if (state?.busy) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: '実行中はクリアできません。停止してからもう一度どうぞ。'
+      })
+      return false
+    }
+    this.cancelPendingContinue(bot.name, false)
+    this.dropSession(bot.name)
+    this.runStates.delete(bot.name)
+    archiveConversation(bot.name)
+    this.listener(bot.name, { type: 'conversation_cleared' })
+    this.listener(bot.name, {
+      type: 'notice',
+      message:
+        '会話をクリアしました。これまでの履歴は Bot のフォルダにアーカイブとして残っています。'
+    })
+    return true
+  }
+
+  /**
+   * `/fork`: branch the provider session and continue this
+   * conversation on the branch. The transcript keeps flowing in the
+   * same pane (Manta has one conversation per bot — the chat-tree
+   * half of Orca's fork is G10, still open), with a divider line
+   * where the branch happened.
+   */
+  async forkConversation(bot: BotDefinition): Promise<boolean> {
+    const session = this.sessions.get(bot.name)
+    if (!session?.forkConversation) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: 'このエージェントでは会話の分岐は使えません。'
+      })
+      return false
+    }
+    const ok = await session.forkConversation()
+    if (!ok) {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: '会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。'
+      })
+      return false
+    }
+    this.journalAppend(bot.name, {
+      role: 'system',
+      text: '会話を分岐しました。ここからは分岐先の会話です。',
+      at: new Date().toISOString()
+    })
+    this.listener(bot.name, {
+      type: 'notice',
+      message: '会話を分岐しました。ここからは分岐先の会話です。'
+    })
+    return true
+  }
+
+  /**
+   * `/compact`: shrink the conversation through the provider's own
+   * mechanism. Claude takes `/compact` as a turn of its own (it
+   * queues politely behind a running turn, the way Orca's compact
+   * does); Codex compacts its thread in place; Antigravity only
+   * when its session advertises a compact command.
+   */
+  async compactConversation(bot: BotDefinition): Promise<boolean> {
+    if (bot.agent === 'claude-code') {
+      this.send(bot, '/compact')
+      return true
+    }
+    const session = this.sessions.get(bot.name)
+    if (session?.compactConversation) {
+      const ok = await session.compactConversation()
+      if (ok) return true
+    }
+    if (
+      bot.agent === 'antigravity' &&
+      (session?.dynamicCommands?.() ?? []).some((command) => command.name === 'compact')
+    ) {
+      this.send(bot, '/compact')
+      return true
+    }
+    this.listener(bot.name, {
+      type: 'notice',
+      message: 'このエージェントではコンパクトは使えません。'
+    })
+    return false
   }
 
   /**

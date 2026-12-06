@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { isValidElement, useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -15,6 +15,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   CircleAlert,
   CircleHelp,
   Clock,
@@ -23,13 +24,16 @@ import {
   FilePenLine,
   FileText,
   Globe,
+  GripVertical,
   Hand,
   Info,
   KeyRound,
+  ListTodo,
   Loader2,
   MessageCircleQuestionMark,
   MoreHorizontal,
   PanelRight,
+  Paperclip,
   Pause,
   Pencil,
   Play,
@@ -48,6 +52,8 @@ import {
   Wrench,
   X
 } from 'lucide-react'
+import { CodeBlock } from '@renderer/components/CodeBlock'
+import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
 import { Button } from '@renderer/components/ui/button'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
@@ -90,6 +96,7 @@ import type {
   BotMemorySurface,
   BotNotifications,
   BotSummary,
+  ComposerCatalog,
   DispatchSummary,
   FailureInfo,
   JournalMessage,
@@ -97,12 +104,16 @@ import type {
   PermissionChoice,
   PermissionMode,
   PermissionRule,
+  PlanEntry,
   QuestionAnswers,
   QuestionPrompt,
+  QueuedItemView,
   ScheduleInput,
   ScheduleRunRecord,
   ScheduleSummary,
   ScheduleTrigger,
+  SessionAttachment,
+  TurnActivity,
   WorkerPlacement,
   WorkerPrompt
 } from './types'
@@ -123,6 +134,12 @@ type ChatItem =
       workerWakeName?: string
       /** User lines that are the host's auto-continue after a usage limit reset. */
       autoContinue?: boolean
+      /** When the line was recorded (ISO), for the hover timestamp. */
+      at?: string
+      /** User lines: names of the files that rode along (batch F). */
+      attachments?: string[]
+      /** User lines steered into the turn already running (batch F). */
+      steered?: boolean
     }
   | {
       kind: 'tool'
@@ -147,10 +164,67 @@ type ChatItem =
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
 
 function systemItem(text: string, tone?: 'error'): ChatItem {
-  return { kind: 'message', role: 'system', text, ...(tone ? { tone } : {}) }
+  return {
+    kind: 'message',
+    role: 'system',
+    text,
+    at: new Date().toISOString(),
+    ...(tone ? { tone } : {})
+  }
 }
 
 const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土']
+
+/**
+ * Host slash commands (batch F, D4): the commands Manta itself runs
+ * for a bot chat — Orca's owned rows in its slash menu. `/side` is
+ * listed so its absence is honest (it needs the conversation tree,
+ * G10): invoking it says so instead of faking a side chat.
+ */
+const HOST_SLASH_COMMANDS: { name: string; description: string }[] = [
+  { name: 'plan', description: 'プランモードのオン / オフ' },
+  { name: 'clear', description: '会話をクリアする（履歴はアーカイブされます）' },
+  { name: 'compact', description: '会話を要約してコンパクトにする' },
+  { name: 'fork', description: '会話を分岐する' },
+  { name: 'side', description: 'サイド会話（未対応）' },
+  { name: 'help', description: '使えるコマンドを表示する' }
+]
+
+/**
+ * Agent commands the slash picker offers as pass-through inserts,
+ * per provider (Orca's curated catalogs, trimmed to the commands a
+ * bot chat can honestly forward): picking one inserts it into the
+ * draft; the agent itself runs it when the message is sent.
+ * Antigravity's come from the live session instead (its advertised
+ * available_commands_update, in the composer catalog).
+ */
+const AGENT_SLASH_COMMANDS: Record<
+  string,
+  { name: string; description: string }[]
+> = {
+  'claude-code': [
+    { name: 'init', description: 'Initialize a CLAUDE.md' },
+    { name: 'review', description: 'Review the current changes' }
+  ],
+  codex: [
+    { name: 'goal', description: 'Set or view the goal' },
+    { name: 'review', description: 'Review the current changes' },
+    { name: 'init', description: 'Create an AGENTS.md file' },
+    { name: 'mcp', description: 'List configured MCP tools' },
+    { name: 'diff', description: 'Show the working diff' },
+    { name: 'status', description: 'Show session configuration and usage' }
+  ],
+  antigravity: []
+}
+
+/** One row of the composer's slash picker. */
+interface SlashPickerItem {
+  key: string
+  label: string
+  description?: string
+  section: string
+  action: { kind: 'host'; name: string } | { kind: 'insert'; text: string }
+}
 
 /** A schedule's trigger as one human line (e.g. 毎日 09:00). */
 function scheduleTriggerLabel(trigger: ScheduleTrigger): string {
@@ -573,11 +647,75 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
             <a href={href} target="_blank" rel="noreferrer">
               {children}
             </a>
-          )
+          ),
+          // Fenced blocks render as CodeBlock (highlighting + copy,
+          // batch F): the <pre> carries a single <code> child whose
+          // class names the language.
+          pre: ({ children }) => {
+            const codeEl = Array.isArray(children) ? children[0] : children
+            if (isValidElement(codeEl)) {
+              const codeProps = codeEl.props as {
+                className?: string
+                children?: React.ReactNode
+              }
+              const language = /language-(\S+)/.exec(codeProps.className ?? '')?.[1]
+              return (
+                <CodeBlock
+                  code={String(codeProps.children ?? '').replace(/\n$/, '')}
+                  language={language}
+                />
+              )
+            }
+            return <pre>{children}</pre>
+          }
         }}
       >
         {props.text}
       </ReactMarkdown>
+    </div>
+  )
+}
+
+/** A clock time (HH:mm) for a message's hover timestamp. */
+function formatTime(iso: string | undefined): string {
+  if (!iso) return ''
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return ''
+  return new Intl.DateTimeFormat('ja-JP', { hour: 'numeric', minute: '2-digit' }).format(
+    at
+  )
+}
+
+/**
+ * The hover affordances of a message row (batch F, Orca's response
+ * actions): a copy button and the time, hung under the row and shown
+ * while the row is hovered (the row carries the `group` class).
+ */
+function MessageActions(props: { text: string; at?: string }): React.JSX.Element {
+  const [copied, setCopied] = useState(false)
+  const copy = (): void => {
+    void navigator.clipboard
+      .writeText(props.text)
+      .then(() => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1200)
+      })
+      .catch(() => undefined)
+  }
+  return (
+    <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+      <button
+        type="button"
+        aria-label="メッセージをコピー"
+        title="コピー"
+        onClick={copy}
+        className="flex size-5 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+      >
+        {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+      </button>
+      {props.at && (
+        <span className="text-xs text-chat-foreground-faint">{formatTime(props.at)}</span>
+      )}
     </div>
   )
 }
@@ -845,6 +983,171 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
           {item.detail}
         </pre>
       )}
+    </div>
+  )
+}
+
+/**
+ * A run of consecutive tool rows folded into one (batch F, Orca's
+ * NativeChatToolRun): the header counts the run and its state; the
+ * rows themselves sit behind the toggle. A run with anything still
+ * running defaults open; a settled run defaults closed.
+ */
+function ToolRun(props: {
+  items: ToolItem[]
+  open: boolean
+  onToggleRun: () => void
+  onToggleItem: (id: string) => void
+}): React.JSX.Element {
+  const running = props.items.some((item) => item.state === 'running')
+  const failed = props.items.some((item) => item.state === 'failed')
+  return (
+    <div className="tool-run">
+      <button
+        type="button"
+        className="tool-run-head flex min-h-6.5 w-full items-center gap-2 rounded-md text-left font-sans text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+        onClick={props.onToggleRun}
+      >
+        <span className="relative flex size-4 shrink-0 items-center justify-center">
+          <Wrench
+            className="size-3.5 text-chat-foreground-faint"
+            strokeWidth={1.75}
+          />
+          {running && (
+            <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin text-chat-foreground-faint" />
+          )}
+          {failed && !running && (
+            <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
+              <X className="size-1.5 text-white" strokeWidth={3.5} />
+            </span>
+          )}
+        </span>
+        <span className="shrink-0 font-medium text-chat-foreground-faint">
+          ツール {props.items.length} 件
+        </span>
+        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
+          {props.items[props.items.length - 1]?.summary ?? ''}
+        </span>
+        {props.open ? (
+          <ChevronDown className="size-3.5 shrink-0 text-chat-foreground-faint" />
+        ) : (
+          <ChevronRight className="size-3.5 shrink-0 text-chat-foreground-faint" />
+        )}
+      </button>
+      {props.open && (
+        <div className="mt-0.5 flex flex-col gap-5">
+          {props.items.map((item) => (
+            <ToolRow
+              key={item.id}
+              item={item}
+              onToggle={() => props.onToggleItem(item.id)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The running turn's status line at the transcript tail (batch F,
+ * Orca's NativeChatWorkingStatus): what the bot is doing right now —
+ * thinking, working (with the current activity), retrying, or waiting
+ * on the owner — and how long the turn has been running. Waiting is
+ * derived from the pending cards, which outrank the stream's word.
+ */
+function TurnStatusLine(props: {
+  activity: TurnActivity | undefined
+  waiting: boolean
+  elapsedSeconds: number
+}): React.JSX.Element {
+  let icon: React.ReactNode
+  let label: string
+  if (props.waiting) {
+    icon = <Hand className="size-3.5 shrink-0 text-chat-warning" />
+    label = '承認・回答を待っています'
+  } else if (props.activity?.kind === 'thinking') {
+    icon = <Brain className="size-3.5 shrink-0 animate-pulse text-chat-foreground-faint" />
+    label = '考え中…'
+  } else if (props.activity?.kind === 'retrying') {
+    icon = (
+      <RefreshCw className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+    )
+    label = props.activity.text ? `再試行中： ${props.activity.text}` : '再試行中…'
+  } else {
+    icon = (
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+    )
+    label =
+      props.activity?.kind === 'working' && props.activity.text
+        ? props.activity.text
+        : '作業中…'
+  }
+  return (
+    <div className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint">
+      {icon}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className="shrink-0 tabular-nums">{props.elapsedSeconds}秒</span>
+    </div>
+  )
+}
+
+/**
+ * The agent's plan checklist above the composer (batch F, Orca's
+ * plan surface): the latest TodoWrite / plan snapshot, collapsible,
+ * with its progress in the header.
+ */
+function PlanPanel(props: {
+  entries: PlanEntry[]
+  open: boolean
+  onToggle: () => void
+}): React.JSX.Element {
+  const done = props.entries.filter((entry) => entry.status === 'completed').length
+  return (
+    <div className="plan-panel rounded-xl border border-border bg-card p-1.5">
+      <button
+        type="button"
+        className="flex min-h-6.5 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[13px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        onClick={props.onToggle}
+      >
+        <ListTodo className="size-4 shrink-0 text-chat-foreground-faint" />
+        <span className="shrink-0 font-medium text-card-foreground">計画</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {done}/{props.entries.length} 完了
+        </span>
+        <span className="flex-1" />
+        {props.open ? (
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+        ) : (
+          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+        )}
+      </button>
+      {props.open &&
+        props.entries.map((entry, index) => (
+          <div
+            key={index}
+            className="flex items-start gap-2 px-2 py-0.5 text-[13px]"
+          >
+            {entry.status === 'completed' ? (
+              <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full bg-status-success">
+                <Check className="size-2.5 text-white" strokeWidth={3} />
+              </span>
+            ) : entry.status === 'in_progress' ? (
+              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+            ) : (
+              <Circle className="mt-0.5 size-3.5 shrink-0 text-chat-foreground-faint" />
+            )}
+            <span
+              className={
+                entry.status === 'completed'
+                  ? 'text-muted-foreground line-through'
+                  : 'text-card-foreground'
+              }
+            >
+              {entry.content}
+            </span>
+          </div>
+        ))}
     </div>
   )
 }
@@ -1918,9 +2221,33 @@ export default function App(): React.JSX.Element {
   const [messages, setMessages] = useState<Record<string, ChatItem[]>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   /** Send-queue snapshots from the main process, per bot. */
-  const [queues, setQueues] = useState<Record<string, { items: string[]; held: boolean }>>(
-    {}
-  )
+  const [queues, setQueues] = useState<
+    Record<string, { items: QueuedItemView[]; held: boolean }>
+  >({})
+  /**
+   * The running turn's latest activity per bot (batch F status line),
+   * and when the turn started (for its elapsed clock).
+   */
+  const [activities, setActivities] = useState<Record<string, TurnActivity>>({})
+  const [turnStartedAt, setTurnStartedAt] = useState<Record<string, number>>({})
+  /** The agent's latest plan snapshot per bot (batch F plan panel). */
+  const [plans, setPlans] = useState<Record<string, PlanEntry[]>>({})
+  /** Bots whose plan panel the owner collapsed. */
+  const [planCollapsed, setPlanCollapsed] = useState<Record<string, boolean>>({})
+  /** Composer catalogs per bot (models / skills / commands / plan). */
+  const [catalogs, setCatalogs] = useState<Record<string, ComposerCatalog>>({})
+  /** Files picked to attach to the next message, per bot. */
+  const [pendingAttachments, setPendingAttachments] = useState<
+    Record<string, SessionAttachment[]>
+  >({})
+  /** The queue row being edited in place, and its working text. */
+  const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
+  /** Grouped tool runs the owner toggled, by first item id. */
+  const [toolRunOpen, setToolRunOpen] = useState<Record<string, boolean>>({})
+  /** The slash picker's highlighted row. */
+  const [slashIndex, setSlashIndex] = useState(0)
+  /** A one-second tick while a turn runs, for the status line's clock. */
+  const [tickNow, setTickNow] = useState(() => Date.now())
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
@@ -1985,7 +2312,35 @@ export default function App(): React.JSX.Element {
   const [workerModel, setWorkerModel] = useState('')
   const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
   const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
-  const [draft, setDraft] = useState('')
+  /**
+   * Composer drafts, per bot (batch F, F1): a draft belongs to the
+   * bot it was written for — switching bots swaps the text instead of
+   * carrying it into another bot's composer — and drafts persist
+   * across restarts in localStorage (Orca scopes a draft to its
+   * conversation the same way; the store differs, the rule is its).
+   */
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+    try {
+      const parsed: unknown = JSON.parse(
+        window.localStorage.getItem('manta.composer.drafts') ?? '{}'
+      )
+      if (typeof parsed !== 'object' || parsed === null) return {}
+      return Object.fromEntries(
+        Object.entries(parsed as Record<string, unknown>).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string'
+        )
+      )
+    } catch {
+      return {}
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('manta.composer.drafts', JSON.stringify(drafts))
+    } catch {
+      // A full or unavailable store: drafts live for the run only.
+    }
+  }, [drafts])
   /** Bots with unseen activity, for the sidebar's unread weight. */
   const [unread, setUnread] = useState<Record<string, boolean>>({})
   /** Last session/worker activity per bot, for the sidebar's age. */
@@ -2174,9 +2529,12 @@ export default function App(): React.JSX.Element {
                   kind: 'message',
                   role: entry.role,
                   text: entry.text,
+                  ...(entry.at ? { at: entry.at } : {}),
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
                   ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
                   ...(entry.autoContinue ? { autoContinue: true } : {}),
+                  ...(entry.steered ? { steered: true } : {}),
+                  ...(entry.attachments ? { attachments: entry.attachments } : {}),
                   ...(entry.failureKind
                     ? {
                         failure: {
@@ -2301,14 +2659,20 @@ export default function App(): React.JSX.Element {
               kind: 'message',
               role: 'user',
               text: event.text,
+              at: new Date().toISOString(),
               ...(event.scheduleName ? { scheduleName: event.scheduleName } : {}),
               ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {}),
-              ...(event.autoContinue ? { autoContinue: true } : {})
+              ...(event.autoContinue ? { autoContinue: true } : {}),
+              ...(event.steered ? { steered: true } : {}),
+              ...(event.attachments ? { attachments: event.attachments } : {})
             },
             { kind: 'message', role: 'assistant', text: '' }
           ]
         }))
         setBusy((prev) => ({ ...prev, [botName]: true }))
+        setTurnStartedAt((prev) =>
+          prev[botName] ? prev : { ...prev, [botName]: Date.now() }
+        )
       } else if (event.type === 'queue') {
         setQueues((prev) => ({
           ...prev,
@@ -2371,6 +2735,30 @@ export default function App(): React.JSX.Element {
           }
           return { ...prev, [botName]: next }
         })
+      } else if (event.type === 'activity') {
+        setActivities((prev) => ({ ...prev, [botName]: event.activity }))
+      } else if (event.type === 'plan') {
+        setPlans((prev) => ({ ...prev, [botName]: event.entries }))
+      } else if (event.type === 'conversation_cleared') {
+        // `/clear`: the pane starts fresh; the old conversation is
+        // archived on disk in the bot's folder.
+        setMessages((prev) => ({ ...prev, [botName]: [] }))
+        setPlans((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setActivities((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setQueues((prev) => ({ ...prev, [botName]: { items: [], held: false } }))
+        setFailures((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
       } else if (event.type === 'error') {
         setFailures((prev) => ({
           ...prev,
@@ -2379,6 +2767,16 @@ export default function App(): React.JSX.Element {
             ...(event.failure ? { failure: event.failure } : {})
           }
         }))
+        setActivities((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setTurnStartedAt((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         setMessages((prev) => ({
           ...prev,
           [botName]: [
@@ -2387,6 +2785,7 @@ export default function App(): React.JSX.Element {
               kind: 'message',
               role: 'system',
               text: event.message,
+              at: new Date().toISOString(),
               ...(event.failure ? { failure: event.failure } : {})
             }
           ]
@@ -2438,12 +2837,41 @@ export default function App(): React.JSX.Element {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
-        setMessages((prev) => ({
-          ...prev,
-          [botName]: closeRunningTools(prev[botName] ?? [])
-        }))
+        setActivities((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setTurnStartedAt((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setMessages((prev) => {
+          // Stamp the finished reply with its completion time (the
+          // hover timestamp), then close any tool rows left running.
+          const list = [...closeRunningTools(prev[botName] ?? [])]
+          for (let i = list.length - 1; i >= 0; i--) {
+            const item = list[i]
+            if (item?.kind === 'message' && item.role === 'assistant' && !item.at) {
+              list[i] = { ...item, at: new Date().toISOString() }
+              break
+            }
+          }
+          return { ...prev, [botName]: list }
+        })
       } else if (event.type === 'exit') {
         setBusy((prev) => ({ ...prev, [botName]: false }))
+        setActivities((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
+        setTurnStartedAt((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         setApprovals((prev) => ({ ...prev, [botName]: [] }))
         setQuestions((prev) => ({ ...prev, [botName]: [] }))
         setMessages((prev) => ({
@@ -2487,8 +2915,46 @@ export default function App(): React.JSX.Element {
     return off
   }, [refresh])
 
+  /** Load (or refresh) one bot's composer catalog. */
+  const loadCatalog = useCallback(async (botName: string): Promise<void> => {
+    try {
+      const catalog = await window.manta.getComposerCatalog(botName)
+      setCatalogs((prev) => ({ ...prev, [botName]: catalog }))
+    } catch {
+      // The composer still works without a catalog (defaults only).
+    }
+  }, [])
+
+  useEffect(() => {
+    if (selected) void loadCatalog(selected)
+  }, [selected, loadCatalog])
+
+  const prevBusyRef = useRef<Record<string, boolean>>({})
+  useEffect(() => {
+    // A turn's end can bring new catalog facts (a live session's
+    // models, an ACP agent's advertised commands): refresh then.
+    for (const [botName, isBusy] of Object.entries(busy)) {
+      if (prevBusyRef.current[botName] && !isBusy) void loadCatalog(botName)
+    }
+    prevBusyRef.current = busy
+  }, [busy, loadCatalog])
+
+  /** The status line's elapsed clock ticks while any turn runs. */
+  const anyBusy = Object.values(busy).some(Boolean)
+  useEffect(() => {
+    if (!anyBusy) return
+    const timer = setInterval(() => setTickNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [anyBusy])
+
   selectedRef.current = selected
   const current = bots.find((bot) => bot.name === selected) ?? null
+  /** The selected bot's composer draft (per-bot, see the drafts state). */
+  const draft = current ? (drafts[current.name] ?? '') : ''
+  const setDraft = (value: string): void => {
+    if (!selected) return
+    setDrafts((prev) => ({ ...prev, [selected]: value }))
+  }
   const currentMessages = current ? (messages[current.name] ?? []) : []
   const currentBusy = current ? (busy[current.name] ?? false) : false
   const currentTarget: LoginTarget | null = current
@@ -2501,8 +2967,15 @@ export default function App(): React.JSX.Element {
   const currentQueue = current
     ? (queues[current.name] ?? { items: [], held: false })
     : { items: [], held: false }
+  const currentActivity = current ? activities[current.name] : undefined
+  const currentPlan = current ? (plans[current.name] ?? []) : []
+  const currentCatalog = current ? catalogs[current.name] : undefined
+  const currentAttachments = current ? (pendingAttachments[current.name] ?? []) : []
+  const currentTurnStartedAt = current ? turnStartedAt[current.name] : undefined
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
+  /** Dispatches still running for the background-task strip (batch F). */
+  const runningDispatches = currentDispatches.filter((entry) => entry.status === 'running')
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
   /** The dispatch form's effective choices (fall back to the first option). */
@@ -3303,17 +3776,96 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const appendLocalSystem = (botName: string, text: string): void => {
+    setMessages((prev) => ({
+      ...prev,
+      [botName]: appendSystem(prev[botName] ?? [], text)
+    }))
+  }
+
+  /**
+   * Run a host slash command (batch F, D4). Returns true when the
+   * input was one; anything else starting with '/' is an agent
+   * command and passes through as a normal message.
+   */
+  const runHostCommand = async (name: string, args: string): Promise<boolean> => {
+    if (!current) return false
+    const botName = current.name
+    switch (name) {
+      case 'plan': {
+        const arg = args.trim()
+        const on =
+          arg === 'off' ? false : arg === 'on' ? true : !(currentCatalog?.planOn ?? false)
+        const ok = await window.manta.setPlanMode(botName, on)
+        if (ok) {
+          appendLocalSystem(
+            botName,
+            on
+              ? 'プランモードをオンにしました。次のターンから計画モードで動きます。'
+              : 'プランモードをオフにしました。'
+          )
+          void loadCatalog(botName)
+        } else {
+          appendLocalSystem(botName, 'この会話ではプランモードを使えません。')
+        }
+        return true
+      }
+      case 'clear':
+        await window.manta.clearConversation(botName)
+        return true
+      case 'compact':
+        await window.manta.compactConversation(botName)
+        return true
+      case 'fork':
+        await window.manta.forkConversation(botName)
+        return true
+      case 'side':
+      case 'btw':
+        appendLocalSystem(
+          botName,
+          'サイド会話はまだ使えません（会話を分ける仕組みが未実装です）。'
+        )
+        return true
+      case 'help': {
+        const lines = HOST_SLASH_COMMANDS.map((c) => `/${c.name} — ${c.description}`)
+        appendLocalSystem(
+          botName,
+          `使えるコマンド:\n${lines.join('\n')}\nこのほかに、スキルとエージェントのコマンドが「/」の候補に出ます。`
+        )
+        return true
+      }
+      default:
+        return false
+    }
+  }
+
   const handleSend = async (): Promise<void> => {
     if (!current || !draft.trim()) return
     const botName = current.name
     const text = draft
+    const atts = currentAttachments
+    // Host slash commands run locally; the draft and any picked
+    // files are consumed by the command, not sent as a message.
+    const slashMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
+    const commandName = slashMatch?.[1]
+    if (
+      slashMatch &&
+      (HOST_SLASH_COMMANDS.some((c) => c.name === commandName) || commandName === 'btw')
+    ) {
+      setDraft('')
+      recallRef.current = null
+      await runHostCommand(commandName ?? '', slashMatch[2] ?? '')
+      return
+    }
     setDraft('')
+    recallRef.current = null
+    setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
     setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
     // No optimistic bubble: the main process answers with a user_message
     // event when the message is actually dispatched, or a queue event
     // when it waits behind the running turn.
     try {
-      await window.manta.sendMessage(botName, text)
+      await window.manta.sendMessage(botName, text, atts.length > 0 ? atts : undefined)
     } catch (err) {
       setMessages((prev) => ({
         ...prev,
@@ -3325,19 +3877,209 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /** Steer the draft into the running turn (the alternate send, ⌘/Ctrl+Enter). */
+  const handleSteerSend = async (): Promise<void> => {
+    if (!current || !draft.trim() || !currentBusy) return
+    const botName = current.name
+    const text = draft
+    const atts = currentAttachments
+    setDraft('')
+    recallRef.current = null
+    setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
+    setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+    try {
+      await window.manta.steerMessage(botName, text, atts.length > 0 ? atts : undefined)
+    } catch (err) {
+      appendLocalSystem(botName, err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const handleStop = async (): Promise<void> => {
     if (!current) return
     await window.manta.stopTurn(current.name)
   }
 
-  const handleRemoveQueued = async (index: number): Promise<void> => {
+  const handleRemoveQueued = async (id: string): Promise<void> => {
     if (!current) return
-    await window.manta.removeQueued(current.name, index)
+    await window.manta.removeQueued(current.name, id)
+  }
+
+  const handleSteerQueued = async (id: string): Promise<void> => {
+    if (!current) return
+    await window.manta.steerQueued(current.name, id)
+  }
+
+  const handleSaveQueuedEdit = async (): Promise<void> => {
+    if (!current || !queueEdit) return
+    await window.manta.editQueued(current.name, queueEdit.id, queueEdit.text)
+    setQueueEdit(null)
+  }
+
+  const handleSendAllQueued = async (): Promise<void> => {
+    if (!current) return
+    await window.manta.sendAllQueued(current.name)
   }
 
   const handleReleaseQueue = async (): Promise<void> => {
     if (!current) return
     await window.manta.releaseQueue(current.name)
+  }
+
+  const handlePickAttachments = async (): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const picked = await window.manta.pickAttachments(botName)
+      if (picked.length > 0) {
+        setPendingAttachments((prev) => ({
+          ...prev,
+          [botName]: [...(prev[botName] ?? []), ...picked]
+        }))
+      }
+    } catch {
+      // The picker is best-effort; nothing attaches on a failure.
+    }
+  }
+
+  const handleRemoveAttachment = (path: string): void => {
+    if (!current) return
+    const botName = current.name
+    setPendingAttachments((prev) => ({
+      ...prev,
+      [botName]: (prev[botName] ?? []).filter((entry) => entry.path !== path)
+    }))
+  }
+
+  const handleComposerModel = async (model: string): Promise<void> => {
+    if (!current) return
+    await window.manta.setSessionModel(current.name, model || null)
+    void loadCatalog(current.name)
+  }
+
+  // -----------------------------------------------------------------
+  // Prompt history recall (batch F, D5): Up/Down step through this
+  // bot's own sent prompts — derived from the visible conversation
+  // the way Orca derives them (host-fired lines are not the owner's
+  // prompts, consecutive duplicates collapse, recall starts only
+  // from an empty input and editing the text ends it).
+  // -----------------------------------------------------------------
+  const recallRef = useRef<{
+    prompts: string[]
+    index: number
+    stash: string
+    recalled: string
+  } | null>(null)
+
+  const sentPromptsFor = (botName: string): string[] => {
+    const prompts: string[] = []
+    for (const item of messages[botName] ?? []) {
+      if (item.kind !== 'message' || item.role !== 'user') continue
+      if (item.scheduleName || item.workerWakeName || item.autoContinue) continue
+      if (prompts[prompts.length - 1] !== item.text) prompts.push(item.text)
+    }
+    return prompts
+  }
+
+  /** Step the recall; returns true when the key was consumed. */
+  const stepRecall = (direction: 'back' | 'forward'): boolean => {
+    if (!current) return false
+    let recall = recallRef.current
+    if (direction === 'back') {
+      if (!recall) {
+        if (draft !== '') return false
+        const prompts = sentPromptsFor(current.name)
+        if (prompts.length === 0) return false
+        recall = { prompts, index: prompts.length, stash: draft, recalled: '' }
+        recallRef.current = recall
+      }
+      if (recall.index <= 0) return true
+      recall.index--
+      recall.recalled = recall.prompts[recall.index] ?? ''
+      setDraft(recall.recalled)
+      return true
+    }
+    if (!recall) return false
+    if (recall.index >= recall.prompts.length - 1) {
+      const stash = recall.stash
+      recallRef.current = null
+      setDraft(stash)
+      return true
+    }
+    recall.index++
+    recall.recalled = recall.prompts[recall.index] ?? ''
+    setDraft(recall.recalled)
+    return true
+  }
+
+  // -----------------------------------------------------------------
+  // The slash picker (batch F, D4): while the draft is a lone first
+  // token starting with '/', offer host commands, this bot's skills,
+  // and the agent's commands — filtered by the typed prefix.
+  // -----------------------------------------------------------------
+  const slashQuery = /^\/(\S*)$/.exec(draft)
+  const slashItems: SlashPickerItem[] = (() => {
+    if (!current || !slashQuery) return []
+    const query = (slashQuery[1] ?? '').toLowerCase()
+    const items: SlashPickerItem[] = []
+    for (const command of HOST_SLASH_COMMANDS) {
+      if (command.name.startsWith(query)) {
+        items.push({
+          key: `host-${command.name}`,
+          label: `/${command.name}`,
+          description: command.description,
+          section: 'コマンド',
+          action: { kind: 'host', name: command.name }
+        })
+      }
+    }
+    for (const skill of currentCatalog?.skills ?? []) {
+      if (skill.name.toLowerCase().includes(query)) {
+        items.push({
+          key: `skill-${skill.name}`,
+          label: skill.invoke,
+          description: skill.description,
+          section: 'スキル',
+          action: { kind: 'insert', text: `${skill.invoke} ` }
+        })
+      }
+    }
+    const agentCommands =
+      currentCatalog && currentCatalog.commands.length > 0
+        ? currentCatalog.commands
+        : (AGENT_SLASH_COMMANDS[current.agent] ?? [])
+    for (const command of agentCommands) {
+      if (!command.name.toLowerCase().startsWith(query)) continue
+      if (HOST_SLASH_COMMANDS.some((c) => c.name === command.name)) continue
+      items.push({
+        key: `agent-${command.name}`,
+        label: `/${command.name}`,
+        description: command.description,
+        section: 'エージェント',
+        action: { kind: 'insert', text: `/${command.name} ` }
+      })
+    }
+    return items
+  })()
+  /** The draft the owner dismissed the slash picker for (Escape). */
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null)
+  const slashOpen =
+    slashItems.length > 0 && !current?.paused && slashDismissed !== draft
+
+  /** IME composition ownership for the composer (ported helper). */
+  const ime = useImeEnterGestureOwnership()
+
+  useEffect(() => {
+    setSlashIndex(0)
+  }, [draft])
+
+  const pickSlashItem = (item: SlashPickerItem): void => {
+    if (item.action.kind === 'host') {
+      setDraft('')
+      recallRef.current = null
+      void runHostCommand(item.action.name, '')
+    } else {
+      setDraft(item.action.text)
+    }
   }
 
   const toggleTool = (botName: string, id: string): void => {
@@ -3553,6 +4295,34 @@ export default function App(): React.JSX.Element {
     </button>
   )
 
+  /**
+   * The transcript with tool runs folded (batch F): consecutive tool
+   * rows of 3+ collapse into one ToolRun node; shorter runs stay
+   * individual rows, the way Orca's transcript treats them.
+   */
+  type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
+  const transcriptItems: TranscriptItem[] = []
+  {
+    let run: ToolItem[] = []
+    const flushRun = (): void => {
+      if (run.length >= 3) {
+        transcriptItems.push({ kind: 'toolrun', items: run })
+      } else {
+        for (const toolItem of run) transcriptItems.push(toolItem)
+      }
+      run = []
+    }
+    for (const item of currentMessages) {
+      if (item.kind === 'tool') {
+        run.push(item)
+      } else {
+        flushRun()
+        transcriptItems.push(item)
+      }
+    }
+    flushRun()
+  }
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {view === 'settings' ? (
@@ -3767,13 +4537,25 @@ export default function App(): React.JSX.Element {
                       </SettingsRow>
                       <SettingsRow
                         label="モデル"
-                        description="次にエージェントを起動するときから適用されます（空欄でデフォルト）"
+                        description="次にエージェントを起動するときから適用されます（デフォルト＝エージェント標準）"
                       >
-                        <Input
+                        <FormSelect
                           className="w-44"
                           value={settingsModel}
-                          onChange={(e) => setSettingsModel(e.target.value)}
-                          placeholder="デフォルト（エージェント標準）"
+                          onValueChange={setSettingsModel}
+                          options={[
+                            { value: '', label: 'デフォルト（エージェント標準）' },
+                            ...(catalogs[current.name]?.models ?? []).map((model) => ({
+                              value: model.id,
+                              label: model.label
+                            })),
+                            ...(settingsModel &&
+                            !(catalogs[current.name]?.models ?? []).some(
+                              (model) => model.id === settingsModel
+                            )
+                              ? [{ value: settingsModel, label: settingsModel }]
+                              : [])
+                          ]}
                         />
                         <Button
                           size="xs"
@@ -4647,8 +5429,28 @@ export default function App(): React.JSX.Element {
                       </p>
                     </div>
                   )}
-                  {currentMessages.map((item, index) =>
-                    item.kind === 'tool' ? (
+                  {transcriptItems.map((item, index) =>
+                    item.kind === 'toolrun' ? (
+                      <ToolRun
+                        key={`run-${item.items[0]?.id ?? index}`}
+                        items={item.items}
+                        open={
+                          toolRunOpen[item.items[0]?.id ?? ''] ??
+                          item.items.some((entry) => entry.state === 'running')
+                        }
+                        onToggleRun={() => {
+                          const firstId = item.items[0]?.id
+                          if (!firstId) return
+                          setToolRunOpen((prev) => ({
+                            ...prev,
+                            [firstId]:
+                              !(prev[firstId] ??
+                                item.items.some((entry) => entry.state === 'running'))
+                          }))
+                        }}
+                        onToggleItem={(id) => current && toggleTool(current.name, id)}
+                      />
+                    ) : item.kind === 'tool' ? (
                       <ToolRow
                         key={item.id}
                         item={item}
@@ -4672,7 +5474,7 @@ export default function App(): React.JSX.Element {
                         </div>
                       )
                     ) : item.role === 'user' ? (
-                      <div key={index} className="flex w-full justify-end">
+                      <div key={index} className="group flex w-full flex-col items-end">
                         <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
                           {item.scheduleName && (
                             <div className="message-schedule mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
@@ -4692,8 +5494,28 @@ export default function App(): React.JSX.Element {
                               使用量制限のリセット後に自動再開
                             </div>
                           )}
+                          {item.steered && (
+                            <div className="message-steered mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
+                              <ArrowUp className="size-3" />
+                              実行中のターンへ割り込み
+                            </div>
+                          )}
                           <div className="break-words whitespace-pre-wrap">{item.text}</div>
+                          {item.attachments && item.attachments.length > 0 && (
+                            <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
+                              {item.attachments.map((name) => (
+                                <span
+                                  key={name}
+                                  className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
+                                >
+                                  <Paperclip className="size-3" />
+                                  {name}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
+                        <MessageActions text={item.text} at={item.at} />
                       </div>
                     ) : item.role === 'assistant' ? (
                       <div
@@ -4701,7 +5523,10 @@ export default function App(): React.JSX.Element {
                         className="group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text"
                       >
                         {item.text ? (
-                          <MarkdownMessage text={item.text} />
+                          <>
+                            <MarkdownMessage text={item.text} />
+                            <MessageActions text={item.text} at={item.at} />
+                          </>
                         ) : currentBusy ? (
                           <span className="text-chat-foreground-faint">…</span>
                         ) : null}
@@ -4919,6 +5744,25 @@ export default function App(): React.JSX.Element {
                         </SecuritySurface>
                       )
                   )}
+                  {currentBusy && (
+                    <TurnStatusLine
+                      activity={currentActivity}
+                      waiting={
+                        currentApprovals.length > 0 ||
+                        currentWorkerApprovals.length > 0 ||
+                        !!currentQuestion ||
+                        !!currentWorkerQuestionPending
+                      }
+                      elapsedSeconds={
+                        currentTurnStartedAt
+                          ? Math.max(
+                              0,
+                              Math.floor((tickNow - currentTurnStartedAt) / 1000)
+                            )
+                          : 0
+                      }
+                    />
+                  )}
                 </div>
               </div>
               {showJump && (
@@ -4942,27 +5786,160 @@ export default function App(): React.JSX.Element {
             </div>
             <div className="shrink-0 pb-3">
               <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
-                {currentQueue.items.length > 0 && (
-                  <div className="queued-bar flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
-                    {currentQueue.items.map((text, index) => (
+                {runningDispatches.length > 0 && (
+                  <div className="background-strip flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
+                    {runningDispatches.map((dispatch) => (
                       <div
-                        key={index}
+                        key={dispatch.id}
                         className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px]"
                       >
+                        <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
                         <span className="shrink-0 text-xs text-muted-foreground">
-                          {currentQueue.held ? '保留中' : '送信待ち'}
+                          ワーカー「{dispatch.workerName}」
                         </span>
-                        <span className="queued-text min-w-0 flex-1 truncate text-foreground">
-                          {text}
+                        <span className="min-w-0 flex-1 truncate text-foreground">
+                          {dispatch.task}
                         </span>
                         <button
                           type="button"
-                          className="queued-remove flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                          title="キューから取り除く"
-                          onClick={() => void handleRemoveQueued(index)}
+                          className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                          title="ワーカーを破棄"
+                          onClick={() => void handleDiscardDispatch(dispatch.id)}
                         >
                           <X className="size-3.5" />
                         </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {currentPlan.length > 0 && (
+                  <PlanPanel
+                    entries={currentPlan}
+                    open={!(planCollapsed[current.name] ?? false)}
+                    onToggle={() =>
+                      setPlanCollapsed((prev) => ({
+                        ...prev,
+                        [current.name]: !(prev[current.name] ?? false)
+                      }))
+                    }
+                  />
+                )}
+                {currentQueue.items.length > 0 && (
+                  <div className="queued-bar flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
+                    {currentQueue.items.length >= 2 && (
+                      <div className="flex items-center gap-2 px-2 py-0.5">
+                        <span className="min-w-0 flex-1 text-xs text-muted-foreground">
+                          {currentQueue.held
+                            ? '保留中のキュー'
+                            : '送信待ちのキュー'}
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() => void handleSendAllQueued()}
+                        >
+                          すべてまとめて送信
+                        </Button>
+                      </div>
+                    )}
+                    {currentQueue.items.map((item) => (
+                      <div
+                        key={item.id}
+                        className="queued-row flex items-start gap-1.5 rounded-lg px-1.5 py-1 text-[13px]"
+                        draggable={queueEdit?.id !== item.id}
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData('text/plain', item.id)
+                          e.dataTransfer.effectAllowed = 'move'
+                        }}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault()
+                          const draggedId = e.dataTransfer.getData('text/plain')
+                          if (!draggedId || draggedId === item.id) return
+                          const ids = currentQueue.items.map((entry) => entry.id)
+                          const from = ids.indexOf(draggedId)
+                          const to = ids.indexOf(item.id)
+                          if (from < 0 || to < 0) return
+                          ids.splice(from, 1)
+                          ids.splice(to, 0, draggedId)
+                          void window.manta.reorderQueued(current.name, ids)
+                        }}
+                      >
+                        <GripVertical className="mt-0.5 size-3.5 shrink-0 cursor-grab text-muted-foreground" />
+                        <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">
+                          {currentQueue.held ? '保留中' : '送信待ち'}
+                        </span>
+                        {queueEdit?.id === item.id ? (
+                          <span className="flex min-w-0 flex-1 flex-col gap-1">
+                            <textarea
+                              className="queued-edit w-full resize-none rounded-md border border-border bg-background px-2 py-1 text-[13px] text-foreground outline-none"
+                              rows={2}
+                              value={queueEdit.text}
+                              onChange={(e) =>
+                                setQueueEdit({ id: item.id, text: e.target.value })
+                              }
+                              autoFocus
+                            />
+                            <span className="flex gap-1">
+                              <Button
+                                size="xs"
+                                onClick={() => void handleSaveQueuedEdit()}
+                                disabled={!queueEdit.text.trim()}
+                              >
+                                保存
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                onClick={() => setQueueEdit(null)}
+                              >
+                                キャンセル
+                              </Button>
+                            </span>
+                          </span>
+                        ) : (
+                          <>
+                            <span className="queued-text min-w-0 flex-1 break-words whitespace-pre-wrap text-foreground">
+                              {item.text}
+                            </span>
+                            {item.attachments && item.attachments.length > 0 && (
+                              <span className="mt-0.5 flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
+                                <Paperclip className="size-3" />
+                                {item.attachments.length}
+                              </span>
+                            )}
+                            {currentBusy && !currentQueue.held && (
+                              <button
+                                type="button"
+                                className="queued-steer shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                                title="実行中のターンへ割り込ませる"
+                                onClick={() => void handleSteerQueued(item.id)}
+                              >
+                                今すぐ送信
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="queued-edit-button flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                              title="キューの内容を編集"
+                              onClick={() =>
+                                setQueueEdit({ id: item.id, text: item.text })
+                              }
+                            >
+                              <Pencil className="size-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              className="queued-remove flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                              title="キューから取り除く"
+                              onClick={() => void handleRemoveQueued(item.id)}
+                            >
+                              <X className="size-3.5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     ))}
                     {currentQueue.held && (
@@ -5090,21 +6067,147 @@ export default function App(): React.JSX.Element {
                     }
                   />
                 ) : (
-                  <div className="composer rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs">
+                  <div className="composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs">
+                    {slashOpen && (
+                      <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
+                        {slashItems.map((item, itemIndex) => (
+                          <button
+                            key={item.key}
+                            type="button"
+                            className={cn(
+                              'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
+                              itemIndex === slashIndex && 'bg-accent'
+                            )}
+                            onMouseEnter={() => setSlashIndex(itemIndex)}
+                            onMouseDown={(e) => {
+                              e.preventDefault()
+                              pickSlashItem(item)
+                            }}
+                          >
+                            <span className="shrink-0 font-medium text-popover-foreground">
+                              {item.label}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                              {item.description}
+                            </span>
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {item.section}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {currentAttachments.length > 0 && (
+                      <div className="attachment-chips flex flex-wrap gap-1 px-1 pb-1">
+                        {currentAttachments.map((attachment) => (
+                          <span
+                            key={attachment.path}
+                            className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-foreground"
+                          >
+                            <FileText className="size-3 shrink-0" />
+                            <span className="max-w-48 truncate">{attachment.name}</span>
+                            <button
+                              type="button"
+                              aria-label={`${attachment.name} を外す`}
+                              className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                              onClick={() => handleRemoveAttachment(attachment.path)}
+                            >
+                              <X className="size-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <textarea
                       value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      onChange={(e) => {
+                        const value = e.target.value
+                        // Editing a recalled prompt ends the recall
+                        // (Orca's rule): Up/Down go back to moving
+                        // the caret until the next recall starts.
+                        if (
+                          recallRef.current &&
+                          value !== recallRef.current.recalled
+                        ) {
+                          recallRef.current = null
+                        }
+                        setDraft(value)
+                      }}
+                      onCompositionStart={() => ime.setComposing(true)}
+                      onCompositionEnd={() => ime.setComposing(false)}
                       onKeyDown={(e) => {
+                        // IME: an Enter that belongs to a composition
+                        // (confirming a conversion) must never send,
+                        // and no composer shortcut fires mid-composition.
+                        if (ime.ownsKeyDown(e)) return
+                        if (ime.isComposing()) return
+                        if (slashOpen) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault()
+                            setSlashIndex((index) =>
+                              Math.min(index + 1, slashItems.length - 1)
+                            )
+                            return
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault()
+                            setSlashIndex((index) => Math.max(index - 1, 0))
+                            return
+                          }
+                          if (e.key === 'Enter' || e.key === 'Tab') {
+                            e.preventDefault()
+                            const item = slashItems[slashIndex] ?? slashItems[0]
+                            if (item) pickSlashItem(item)
+                            return
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setSlashDismissed(draft)
+                            return
+                          }
+                        }
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault()
-                          void handleSend()
+                          // The alternate send while a turn runs:
+                          // ⌘/Ctrl+Enter steers into the running turn
+                          // instead of queueing (Orca's follow-up split).
+                          if ((e.metaKey || e.ctrlKey) && currentBusy) {
+                            void handleSteerSend()
+                          } else {
+                            void handleSend()
+                          }
+                          return
+                        }
+                        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                          // Prompt recall only takes the key when the
+                          // caret sits on the edge line, so multi-line
+                          // drafts keep their caret movement.
+                          const el = e.currentTarget
+                          const start = el.selectionStart ?? 0
+                          const end = el.selectionEnd ?? start
+                          const onFirstLine = !el.value.slice(0, start).includes('\n')
+                          const onLastLine = !el.value.slice(end).includes('\n')
+                          if (
+                            e.key === 'ArrowUp' &&
+                            onFirstLine &&
+                            stepRecall('back')
+                          ) {
+                            e.preventDefault()
+                          }
+                          if (
+                            e.key === 'ArrowDown' &&
+                            onLastLine &&
+                            stepRecall('forward')
+                          ) {
+                            e.preventDefault()
+                          }
                         }
                       }}
                       placeholder={
                         current.paused
                           ? '一時停止中です'
                           : currentBusy
-                            ? '応答中… 送信するとキューに入ります'
+                            ? '応答中… Enter でキュー、⌘Enter で割り込み'
                             : `Message ${current.name}`
                       }
                       rows={2}
@@ -5126,6 +6229,16 @@ export default function App(): React.JSX.Element {
                         onClick={() => setShowDispatch((v) => !v)}
                       >
                         <Workflow className="size-4" />
+                      </button>
+                      <button
+                        type="button"
+                        className="attach-button flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+                        aria-label="ファイルを添付"
+                        title="ファイルを添付"
+                        disabled={current.paused}
+                        onClick={() => void handlePickAttachments()}
+                      >
+                        <Paperclip className="size-4" />
                       </button>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
@@ -5200,6 +6313,59 @@ export default function App(): React.JSX.Element {
                                 </DropdownMenuRadioItem>
                               )
                             })}
+                          </DropdownMenuRadioGroup>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="この会話のモデル"
+                            title="この会話のモデル"
+                            className="model-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                          >
+                            <span className="truncate">
+                              {currentCatalog?.modelChoice ?? '既定のモデル'}
+                            </span>
+                            <ChevronDown className="size-3 shrink-0" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-72">
+                          <DropdownMenuLabel>この会話のモデル</DropdownMenuLabel>
+                          <DropdownMenuRadioGroup
+                            value={currentCatalog?.modelChoice ?? ''}
+                            onValueChange={(value) => void handleComposerModel(value)}
+                          >
+                            <DropdownMenuRadioItem value="">
+                              <span className="flex flex-col">
+                                <span>既定のモデル</span>
+                                <span className="text-xs text-muted-foreground">
+                                  Bot の設定
+                                  {current.model ? `（${current.model}）` : '（エージェント標準）'}
+                                  に従います
+                                </span>
+                              </span>
+                            </DropdownMenuRadioItem>
+                            {(currentCatalog?.models ?? []).map((model) => (
+                              <DropdownMenuRadioItem key={model.id} value={model.id}>
+                                <span className="flex flex-col">
+                                  <span>{model.label}</span>
+                                  {model.description && (
+                                    <span className="text-xs text-muted-foreground">
+                                      {model.description}
+                                    </span>
+                                  )}
+                                </span>
+                              </DropdownMenuRadioItem>
+                            ))}
+                            {currentCatalog?.modelChoice &&
+                              !currentCatalog.models.some(
+                                (model) => model.id === currentCatalog.modelChoice
+                              ) && (
+                                <DropdownMenuRadioItem value={currentCatalog.modelChoice}>
+                                  {currentCatalog.modelChoice}
+                                </DropdownMenuRadioItem>
+                              )}
                           </DropdownMenuRadioGroup>
                         </DropdownMenuContent>
                       </DropdownMenu>

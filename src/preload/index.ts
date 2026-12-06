@@ -34,10 +34,17 @@ import type {
 import type {
   ApprovalDecision,
   PermissionRule,
+  PlanEntry,
   QuestionAnswers,
   QuestionPrompt,
-  SessionEvent
+  QueuedItemView,
+  SessionAttachment,
+  SessionEvent,
+  SlashCommandInfo,
+  TurnActivity
 } from '../main/sessions'
+import type { ModelOption } from '../main/models'
+import type { SkillInfo } from '../main/skills'
 import type {
   DispatchStatus,
   DispatchSummary,
@@ -70,17 +77,24 @@ export type {
   PermissionChoice,
   PermissionMode,
   PermissionRule,
+  PlanEntry,
   ProjectKind,
   ProjectRef,
   QuestionAnswers,
   QuestionPrompt,
+  QueuedItemView,
   ScheduleInput,
   SchedulePrecheckResult,
   ScheduleRunRecord,
   ScheduleRunStatus,
   ScheduleSummary,
   ScheduleTrigger,
+  SessionAttachment,
   SessionEvent,
+  SlashCommandInfo,
+  TurnActivity,
+  ModelOption,
+  SkillInfo,
   WorkerApprovalPrompt,
   WorkerDefinition,
   WorkerDefinitionInput,
@@ -97,6 +111,21 @@ export interface BotMemorySurface {
 export interface SessionEventPayload {
   botName: string
   event: SessionEvent
+}
+
+/**
+ * Everything the composer needs for one bot (batch F): the model
+ * picker's options and the conversation's current choice, the skills
+ * picker rows, the agent-advertised slash commands, and whether
+ * `/plan` can apply to this conversation.
+ */
+export interface ComposerCatalog {
+  models: ModelOption[]
+  modelChoice: string | null
+  skills: SkillInfo[]
+  commands: SlashCommandInfo[]
+  planAvailable: boolean
+  planOn: boolean
 }
 
 export interface WorkerEventPayload {
@@ -156,10 +185,30 @@ export interface MantaApi {
   startAccountLogin: (target: LoginTarget) => Promise<void>
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
-  sendMessage: (botName: string, text: string) => Promise<void>
+  sendMessage: (
+    botName: string,
+    text: string,
+    attachments?: SessionAttachment[]
+  ) => Promise<void>
+  steerMessage: (
+    botName: string,
+    text: string,
+    attachments?: SessionAttachment[]
+  ) => Promise<void>
   stopTurn: (botName: string) => Promise<void>
-  removeQueued: (botName: string, index: number) => Promise<void>
+  removeQueued: (botName: string, id: string) => Promise<void>
+  steerQueued: (botName: string, id: string) => Promise<void>
+  editQueued: (botName: string, id: string, text: string) => Promise<void>
+  reorderQueued: (botName: string, ids: string[]) => Promise<void>
+  sendAllQueued: (botName: string) => Promise<void>
   releaseQueue: (botName: string) => Promise<void>
+  setSessionModel: (botName: string, model: string | null) => Promise<void>
+  getComposerCatalog: (botName: string) => Promise<ComposerCatalog>
+  pickAttachments: (botName: string) => Promise<SessionAttachment[]>
+  clearConversation: (botName: string) => Promise<boolean>
+  forkConversation: (botName: string) => Promise<boolean>
+  compactConversation: (botName: string) => Promise<boolean>
+  setPlanMode: (botName: string, on: boolean) => Promise<boolean>
   respondApproval: (
     botName: string,
     requestId: string,
@@ -268,13 +317,37 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:loginInput', target, text) as Promise<void>,
   cancelAccountLogin: (target) =>
     ipcRenderer.invoke('accounts:loginCancel', target) as Promise<void>,
-  sendMessage: (botName, text) =>
-    ipcRenderer.invoke('session:send', botName, text) as Promise<void>,
+  sendMessage: (botName, text, attachments) =>
+    ipcRenderer.invoke('session:send', botName, text, attachments) as Promise<void>,
+  steerMessage: (botName, text, attachments) =>
+    ipcRenderer.invoke('session:steer', botName, text, attachments) as Promise<void>,
   stopTurn: (botName) => ipcRenderer.invoke('session:stop', botName) as Promise<void>,
-  removeQueued: (botName, index) =>
-    ipcRenderer.invoke('session:removeQueued', botName, index) as Promise<void>,
+  removeQueued: (botName, id) =>
+    ipcRenderer.invoke('session:removeQueued', botName, id) as Promise<void>,
+  steerQueued: (botName, id) =>
+    ipcRenderer.invoke('session:steerQueued', botName, id) as Promise<void>,
+  editQueued: (botName, id, text) =>
+    ipcRenderer.invoke('session:editQueued', botName, id, text) as Promise<void>,
+  reorderQueued: (botName, ids) =>
+    ipcRenderer.invoke('session:reorderQueued', botName, ids) as Promise<void>,
+  sendAllQueued: (botName) =>
+    ipcRenderer.invoke('session:sendAllQueued', botName) as Promise<void>,
   releaseQueue: (botName) =>
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
+  setSessionModel: (botName, model) =>
+    ipcRenderer.invoke('session:setModel', botName, model) as Promise<void>,
+  getComposerCatalog: (botName) =>
+    ipcRenderer.invoke('session:composerCatalog', botName) as Promise<ComposerCatalog>,
+  pickAttachments: (botName) =>
+    ipcRenderer.invoke('session:pickAttachments', botName) as Promise<SessionAttachment[]>,
+  clearConversation: (botName) =>
+    ipcRenderer.invoke('session:clearConversation', botName) as Promise<boolean>,
+  forkConversation: (botName) =>
+    ipcRenderer.invoke('session:forkConversation', botName) as Promise<boolean>,
+  compactConversation: (botName) =>
+    ipcRenderer.invoke('session:compactConversation', botName) as Promise<boolean>,
+  setPlanMode: (botName, on) =>
+    ipcRenderer.invoke('session:setPlanMode', botName, on) as Promise<boolean>,
   respondApproval: (botName, requestId, decision, feedback) =>
     ipcRenderer.invoke(
       'session:approval',

@@ -86,7 +86,17 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | 質問への回答 | エージェントからの質問（AskUserQuestion）に選択肢で答えられる | 部分 |
 | 送信キュー | 応答中に送ったメッセージがキューに入り、ターン終了後に送られる | 部分 |
 | ターンの停止 | 実行中のターンを止められる | 部分 |
-| 作業中表示 | 応答中であることが分かる | 部分（…表示のみ） |
+| 作業中表示 | 応答中であることが分かる | 部分（ステータス行： 考え中／作業中／再試行中／承認・回答待ち＋経過秒数。下記のバッチFメモ参照） |
+| 下書きの保持 | 入力途中の文が Bot ごとに保持され、再起動を越える | 部分（バッチF） |
+| IME の扱い | 日本語入力の確定 Enter で送信しない | 部分（バッチF） |
+| プロンプト履歴 | ↑↓で過去の送信を呼び戻せる | 部分（バッチF） |
+| スラッシュコマンド | /plan・/clear・/compact・/fork・スキル・/help | 部分（バッチF。/side は未対応として明示） |
+| モデルの選択 | コンポーザから会話ごとのモデルを選べる | 部分（バッチF） |
+| ファイル添付 | コンポーザからファイルを添付できる | 部分（バッチF） |
+| 計画の表示 | エージェントの計画（TodoWrite 等）が一覧で見える | 部分（バッチF） |
+| キューの割り込み・編集 | キュー行を今すぐ送る／編集／並べ替え／まとめて送信 | 部分（バッチF） |
+| コードブロック | ハイライト＋コピーボタン付きで表示される | 部分（バッチF） |
+| 道具行の集約 | 連続する道具行がまとまる | 部分（バッチF） |
 | エラーの提示 | ログイン切れ等の失敗が理由とともに表示される | 済 |
 | 失敗の種別案内 | 未ログインならログイン導線、といった失敗の種類に応じた案内が出る | 部分 |
 | 利用上限の検知 | 利用上限で止まったことが分かり、リセット後に自動で続けられる | 部分（同一アカウントでの自動継続まで実装。自動切替は持たない。下記の段階4メモ参照） |
@@ -266,6 +276,20 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 - サインイン URL の検証： 出力中の URL は全て公開するのをやめ、プロバイダーごとの検証を通ったものだけを {type:'url'} イベント＋ブラウザ起動の対象にした（検証は Orca の移植： Codex はマーカー行 `navigate to this url to authenticate:` より後でホストが auth.openai.com のものだけ。Claude は claude.com / claude.ai の https で redirect_uri が localhost / 127.0.0.1 への http のもの。agy は accounts.google.com の /o/oauth2/auth（v2 含む）で response_type=code が1つ・redirect_uri が agy のコールバックと完全一致・state が空白なし 1–512 文字のもの）。末尾に届いていない URL は次チャンクまで保留し、切れた URL を公開しない。検証に落ちた URL は出力テキストには残る。
 - 重複アイデンティティ： 完了時に `findDuplicateAccount` が同一プロバイダーの他アカウントの識別事実（`readIdentityFacts`： Claude は email ＋ organizationUuid で Orca の isSameClaudeLogin の規則、Codex は providerAccountId 優先・無ければ email で Orca の readCodexAuthIdentity の読み）と照合し、一致すれば完了メッセージで「同じログインがアカウント「X」にも登録されています」と知らせる。Orca は自前レコードへの重複サインインを拒否してロールバックするが、Manta のアカウントは所有者が作るフォルダなので、レコードには触れず表面化だけする（記録済みの適応）。agy も段階3残り以降は事実が読めるため重複判定の対象になった（`readIdentityFacts`： providerAccountId ＝ Google の sub、email は検証済みのときだけ。判定規則は Codex と同じ providerAccountId 優先）。完了したログインはアカウント記録に `lastAuthenticatedAt` を刻む（Orca の登録スタンプと同じ）。
 - 検証： driver-stage2login.js 28/28（fake CLI 相手： 初回書き込み＝完了／無変更の再ログイン＝未完了／変更あり＝完了／同一アイデンティティの第2アカウント＝完了＋重複の表面化／ハングするフローの期限 settle／3プロバイダーの URL 検証の正例・反例／スナップショット原語の単体確認）。ui-check の agy フィクスチャは実物の Google OAuth 形状の URL を印字するよう更新し（旧 .invalid ダミーは新検証で正しく弾かれるため）、キャプチャ全ショット再取得済み。実機（実 CLI・実アカウントでの再ログイン往復、Claude のキーチェーン経由スナップショット）が未確認のため、関連項目の状態は従来どおり「部分」のまま。
+
+実装メモ（2026-12-07、コンポーザとチャットの手触り — バッチF。ギャップ監査 G3/G4/G8、ドキュメント監査 D4/D5/F1、S2/S4 の実装）：
+- IME： 移植済みの Orca の IME ヘルパー（`lib/text-input/ime/`、逐語移植）へコンポーザを接続した。composition 中の Enter は確定であって送信ではなく、ショートカットも発火しない。検証は capture-batchF の合成イベント（compositionstart → Enter で送信されない／compositionend → Enter で送信される）。
+- 下書き（F1）： 下書きは Bot ごとに持ち、localStorage（`manta.composer.drafts`）に永続化する。以前はアプリ全体で1つの文字列だったため、Bot を切り替えると書きかけが別の Bot のコンポーザへ漏れた。**記録する逸脱**： Orca は下書きを会話スコープ（`agent-session:<id>`）で IndexedDB＋ジャーナルファイルに置く。Manta のレンダラーには IndexedDB の下書き基盤が無く、会話も Bot 単位で1本のため、保存先は localStorage、スコープは Bot 単位とした（規則＝「下書きはそれが書かれた会話のもの」は Orca と同じ）。
+- プロンプト履歴（D5）： ↑↓の呼び戻しは表示中の会話から導出する（Orca の `native-chat-sent-prompt-history` と同じ規則： ホスト発の行＝スケジュール／ワーカー覚醒／自動継続は所有者のプロンプトではないので除外、連続重複は1つに畳む、呼び戻しは空の入力からのみ開始、呼び戻した文を編集すると呼び戻しは終わる、端の行ではキャレット移動を奪わない）。
+- ステータス行と計画（G4＋S4）： セッションイベントに `activity`（thinking／working／retrying）と `plan` を追加した。Claude は thinking ブロックと stream の thinking delta、system の api_retry、TodoWrite から。Codex は reasoning item と summary delta、plan item、willRetry から。agy は agent_thought_chunk、plan 更新、リトライ通知チャンクから。画面はトランスクリプト末尾のステータス行（承認・回答待ちが最優先、経過秒数つき）と、コンポーザ上の折りたたみ可能な計画パネル＋実行中ワーカーの背景ストリップ。重複する activity はセッション側で畳む（lastActivityKey、送信ごとにリセット）。
+- コンポーザのモデル選択（G3）： 設定の自由文フィールドをやめ、Orca のカタログ（`agent-session-option-catalog-claude-codex.ts`）の行を移植した `src/main/models.ts` から供給するピッカーにした（Claude： fable/opus/sonnet/haiku、Codex： gpt-5.6-sol 等5件）。会話ごとの選択は権限モードの選択と同じく会話に付着する。Codex はセッション確立後に `model/list` を1回だけ探査して実一覧に差し替え、agy は Orca のカタログ自体が空（可用性はアカウント依存）なのと同じ理由でセッションの `models` 報告からのみ得る。設定画面のモデル欄も同じカタログの選択式にした（カタログ外の既存値は追加の選択肢として保持）。
+- 添付： Orca の NativeChatAttachButton と同じ場所・形（ゴーストの丸ボタン）。ピッカーで選んだファイルは Bot フォルダの `attachments/` へコピーしてから送る（25MB 上限）。送信時にパスがそのフォルダ配下にあることを再検証する（`src/main/attachments.ts`）。配送はプロバイダーごと： Claude は画像を base64 ブロック、その他はパスを記した注記文。Codex は画像を `localImage` item、その他は注記文。agy は画像を ACP の image ブロック、その他は resource_link＋注記文。
+- スラッシュコマンド（D4）： ホスト側で実行するのは /plan（プランモードの切替）・/clear（会話のクリア。ジャーナルとキューは `conversation-archive-<時刻>.jsonl` / `queue-archive-<時刻>.jsonl` へ改名して残す。削除はしない）・/compact（Claude は `/compact` をターンとして送る、Codex は `thread/compact/start`、agy は広告されたコマンドにある場合のみ）・/fork（Claude は resume＋forkSession で同じ会話を分岐、Codex は `thread/fork`、agy は不可）・/help。スキルは `src/main/skills.ts` がアカウントと Bot ホームの skills フォルダだけを走査して候補に出す（実ホームは走査しない。Claude は `/名前`、Codex は `$名前` を挿入）。未知の `/xxx` はエージェント自身のコマンドとしてそのまま送る。**未実装として記録**： /side と /btw は会話ツリー（G10）が無いため実装せず、ピッカーにも実行時にも「未対応」と明示する（何も起きないコマンドを装わない）。
+- プランモード： Claude は SDK の permissionMode 'plan' の重ね合わせ（full-access では拒否。Orca と同じ）、Codex はターンごとの `collaborationMode`（この段で毎ターン送るよう Orca に揃えた）、agy はセッションが plan モードを広告している場合のみ（mode 値または set_mode）。
+- キューの割り込み（S2）： 送信経路は3段構え。プロバイダーの原生割り込み（Claude はインボックスへの注入＝結果境界は `turn_boundary` としてジャーナルに区切られ、ターン終了にはならない。Codex は `turn/steer` RPC＝非同期に拒否されたら次ターンとして配送し直す）。原生が無い場合（agy、および原生が失敗した場合）はマネージャ段の割り込み割り当て： キューの先頭へ入れ直し（`reordered` として記録）、停止通知も保持も出さずにターンを中断し、turn_end で即配送する。コンポーザでは Enter＝キュー、⌘/Ctrl+Enter＝割り込み（Orca の queue/steer の follow-up 分け）。キュー行はその場で編集（`edited` イベントとして永続化）、ドラッグで並べ替え（`reordered`）、「すべてまとめて送信」（所有者の素の行だけを改行2つで結合。スケジュール／ワーカー／自動継続の行が混ざる場合は拒否して通知する）。Manta の永続化・保持の意味論はそのまま下に残した。
+- メッセージの手触り（G8）： 行ホバーでコピーボタンと時刻（HH:mm）を出す。コードブロックは shiki の二重テーマ（github-light/github-dark、`defaultColor:false` で `--shiki-light`/`--shiki-dark` を出し、アプリの `.dark` で切り替える Orca と同じ手法。言語は厳選した27種＋別名、それ以外はプレーン＋コピーのみ）。連続する道具行は3件以上で1つの折りたたみ行にまとめる（実行中を含む行は開いた状態が既定）。**依存追加： `shiki` ^3.23.0**（出荷時に Mac 側 package.json への追加が必要）。
+- 検証： strict tsc（node/web）＋electron-vite ビルド通過。driver-batchF.js 33/33（fake SDK 相手： 割り込み注入の境界とジャーナル区切り、編集・並べ替えの fold 永続化、まとめて送信の結合と永続化、ID 削除、/clear のアーカイブ、セッション無し /fork の正直な拒否、カタログ、スキル発見、添付のステージングと検証）。capture-batchF.mjs 14/14（実レンダラー： 下書きの分離と永続化、IME の合成イベント、スラッシュピッカーと Esc、計画テストターンのステータス行と計画パネル、キュー行の編集と割り込みボタンの出現、プロンプト呼び戻し、/clear）。この検証で実際のバグを1件直した（ピッカーの Esc 解除が ref の書き換えで再描画されず効かなかった → state 化）。capture.mjs の全ショット回帰も通過（フィクスチャの claude シムに「計画テスト」分岐を追加）。driver-stage1a-queue の期待値は新しい {id, text} 形に合わせて正規化した（バッチF 自身の形変更）。
+- 状態を全て「部分」とする理由： 実機の実セッション（実 Claude の /compact・fork の往復、実 Codex の turn/steer と collaborationMode の受理、実 agy の plan モード広告とモデル報告）での往復が未確認のため。ドライバとフィクスチャでは輸送の形までしか証明できない。
 
 ## 4. ワーカーとオーケストレーション
 
