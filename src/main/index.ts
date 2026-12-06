@@ -1,6 +1,13 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import { createBot, listBots, type CreateBotInput } from './bots'
+import { SessionManager } from './sessions'
+
+const sessions = new SessionManager((botName, event) => {
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send('session:event', { botName, event })
+  }
+})
 
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
@@ -33,12 +40,21 @@ function createWindow(): void {
 void app.whenReady().then(() => {
   ipcMain.handle('bots:list', () => listBots())
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
+  ipcMain.handle('session:send', (_event, botName: string, text: string) => {
+    const bot = listBots().find((candidate) => candidate.name === botName)
+    if (!bot) throw new Error(`Unknown bot: ${botName}`)
+    sessions.send(bot, text)
+  })
 
   createWindow()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+})
+
+app.on('before-quit', () => {
+  sessions.disposeAll()
 })
 
 app.on('window-all-closed', () => {

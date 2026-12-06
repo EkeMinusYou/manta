@@ -17,10 +17,23 @@ export interface CreateBotInput {
   permissionMode: PermissionMode
 }
 
+export type SessionEvent =
+  | { type: 'text'; text: string }
+  | { type: 'turn_end' }
+  | { type: 'error'; message: string }
+  | { type: 'exit' }
+
+export interface SessionEventPayload {
+  botName: string
+  event: SessionEvent
+}
+
 export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
+  sendMessage: (botName: string, text: string) => Promise<void>
+  onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
 }
 
 declare global {

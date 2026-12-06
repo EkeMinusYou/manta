@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AgentKind, BotSummary, PermissionMode } from './types'
+
+interface ChatMessage {
+  role: 'user' | 'assistant' | 'system'
+  text: string
+}
 
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
@@ -9,6 +14,10 @@ export default function App(): React.JSX.Element {
   const [agent, setAgent] = useState<AgentKind>('claude-code')
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
   const [error, setError] = useState<string | null>(null)
+  const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({})
+  const [busy, setBusy] = useState<Record<string, boolean>>({})
+  const [draft, setDraft] = useState('')
+  const messagesEndRef = useRef<HTMLDivElement | null>(null)
 
   const refresh = useCallback(async () => {
     const list = await window.manta.listBots()
@@ -19,6 +28,40 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => {
+    const off = window.manta.onSessionEvent(({ botName, event }) => {
+      if (event.type === 'text') {
+        setMessages((prev) => {
+          const list = [...(prev[botName] ?? [])]
+          const last = list[list.length - 1]
+          if (last && last.role === 'assistant') {
+            list[list.length - 1] = { ...last, text: last.text + event.text }
+          } else {
+            list.push({ role: 'assistant', text: event.text })
+          }
+          return { ...prev, [botName]: list }
+        })
+      } else if (event.type === 'error') {
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
+        }))
+        setBusy((prev) => ({ ...prev, [botName]: false }))
+      } else if (event.type === 'turn_end' || event.type === 'exit') {
+        setBusy((prev) => ({ ...prev, [botName]: false }))
+      }
+    })
+    return off
+  }, [])
+
+  const current = bots.find((bot) => bot.name === selected) ?? null
+  const currentMessages = current ? (messages[current.name] ?? []) : []
+  const currentBusy = current ? (busy[current.name] ?? false) : false
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [currentMessages, currentBusy])
 
   const handleCreate = async (): Promise<void> => {
     setError(null)
@@ -33,7 +76,33 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const current = bots.find((bot) => bot.name === selected) ?? null
+  const handleSend = async (): Promise<void> => {
+    if (!current || !draft.trim() || currentBusy) return
+    const botName = current.name
+    const text = draft
+    setDraft('')
+    setMessages((prev) => ({
+      ...prev,
+      [botName]: [
+        ...(prev[botName] ?? []),
+        { role: 'user', text },
+        { role: 'assistant', text: '' }
+      ]
+    }))
+    setBusy((prev) => ({ ...prev, [botName]: true }))
+    try {
+      await window.manta.sendMessage(botName, text)
+    } catch (err) {
+      setMessages((prev) => ({
+        ...prev,
+        [botName]: [
+          ...(prev[botName] ?? []),
+          { role: 'system', text: err instanceof Error ? err.message : String(err) }
+        ]
+      }))
+      setBusy((prev) => ({ ...prev, [botName]: false }))
+    }
+  }
 
   return (
     <div className="app">
@@ -47,7 +116,9 @@ export default function App(): React.JSX.Element {
               onClick={() => setSelected(bot.name)}
             >
               <span className="bot-name">{bot.name}</span>
-              <span className="bot-agent">{bot.agent === 'claude-code' ? 'Claude Code' : 'Codex'}</span>
+              <span className="bot-agent">
+                {bot.agent === 'claude-code' ? 'Claude Code' : 'Codex'}
+              </span>
             </button>
           ))}
           {bots.length === 0 && <div className="bot-list-empty">No bots yet</div>}
@@ -91,12 +162,38 @@ export default function App(): React.JSX.Element {
                 {current.permissionMode === 'ask' ? 'Ask for approval' : 'Full access'}
               </span>
             </div>
-            <div className="chat-empty">
-              <p>Agent sessions are not wired up yet.</p>
-              <p className="chat-empty-sub">This bot&apos;s folder and account are ready.</p>
+            <div className="messages">
+              {currentMessages.length === 0 && (
+                <div className="chat-empty">
+                  <p>Say something to {current.name}.</p>
+                  <p className="chat-empty-sub">
+                    The agent runs in this bot&apos;s own folder, with its own account.
+                  </p>
+                </div>
+              )}
+              {currentMessages.map((message, index) => (
+                <div key={index} className={`message ${message.role}`}>
+                  {message.text || (message.role === 'assistant' && currentBusy ? '…' : '')}
+                </div>
+              ))}
+              <div ref={messagesEndRef} />
             </div>
             <div className="composer">
-              <input disabled placeholder="Agent sessions come next" />
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    void handleSend()
+                  }
+                }}
+                placeholder={currentBusy ? 'Working…' : `Message ${current.name}`}
+                rows={2}
+              />
+              <button onClick={() => void handleSend()} disabled={!draft.trim() || currentBusy}>
+                Send
+              </button>
             </div>
           </>
         ) : (
