@@ -13,6 +13,8 @@ import { AcpPeer, AcpRpcError } from './acp'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   botDir,
+  getBot,
+  getBotById,
   mantaHome,
   type AgentKind,
   type BotDefinition,
@@ -86,6 +88,8 @@ export type DispatchStatus = 'running' | 'done' | 'failed'
 
 export interface DispatchRecord {
   id: string
+  /** The dispatching bot's stable UUID: the identity that survives a rename. */
+  botId: string
   botName: string
   workerName: string
   agent: AgentKind
@@ -135,6 +139,8 @@ const RESULT_INLINE_CAP = 4000
 const RESULT_DISPLAY_CAP = 20_000
 /** A worker run is stopped after this long (see the header note). */
 const WORKER_TIMEOUT_MS = 30 * 60 * 1000
+/** ACP open/option calls get Orca's 30-second bound; the prompt itself does not. */
+const ACP_OPEN_TIMEOUT_MS = 30_000
 /** A task is one dispatch's spec, not a document. */
 const TASK_MAX_LENGTH = 20_000
 
@@ -150,9 +156,9 @@ function resultPath(botName: string, id: string): string {
   return join(dispatchesDir(botName), `${id}.result.md`)
 }
 
-/** Where `new-top-level` worktrees live: the host's worktree area. */
-function topLevelWorktreeDir(botName: string, id: string): string {
-  return join(mantaHome(), 'worktrees', botName, id)
+/** Where `new-top-level` worktrees live: the host's worktree area, keyed by bot UUID. */
+function topLevelWorktreeDir(botId: string, id: string): string {
+  return join(mantaHome(), 'worktrees', botId, id)
 }
 
 /** Where `new-child` worktrees live: under the dispatching bot's home. */
@@ -168,9 +174,18 @@ function newDispatchId(): string {
   return `w-${stamp}-${random}`
 }
 
+function currentBotName(record: DispatchRecord): string {
+  if (record.botId) {
+    const bot = getBotById(record.botId)
+    if (bot) record.botName = bot.name
+  }
+  return record.botName
+}
+
 function writeRecord(record: DispatchRecord): void {
-  mkdirSync(dispatchesDir(record.botName), { recursive: true })
-  writeJsonFileAtomic(dispatchPath(record.botName, record.id), record)
+  const botName = currentBotName(record)
+  mkdirSync(dispatchesDir(botName), { recursive: true })
+  writeJsonFileAtomic(dispatchPath(botName, record.id), record)
 }
 
 function isDispatchRecord(value: unknown): value is DispatchRecord {
@@ -178,6 +193,7 @@ function isDispatchRecord(value: unknown): value is DispatchRecord {
   const record = value as Record<string, unknown>
   return (
     typeof record['id'] === 'string' &&
+    (record['botId'] === undefined || typeof record['botId'] === 'string') &&
     typeof record['botName'] === 'string' &&
     typeof record['task'] === 'string' &&
     (record['status'] === 'running' ||
@@ -579,12 +595,20 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         }
       }
     })
-    await peer.call('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'Manta', version: '1' }
-    })
-    const opened = await peer.call('session/new', { cwd: opts.cwd, mcpServers: [] })
+    await peer.call(
+      'initialize',
+      {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'Manta', version: '1' }
+      },
+      { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+    )
+    const opened = await peer.call(
+      'session/new',
+      { cwd: opts.cwd, mcpServers: [] },
+      { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+    )
     const sessionId =
       isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
     if (!sessionId) {
@@ -595,7 +619,11 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       // session says so in the chat; a worker has no chat of its own,
       // so it just continues on the default).
       try {
-        await peer.call('session/set_model', { sessionId, modelId: opts.model })
+        await peer.call(
+          'session/set_model',
+          { sessionId, modelId: opts.model },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
       } catch {
         // Continue on the agent's default model.
       }
@@ -688,6 +716,7 @@ export class WorkerManager {
     }
     const record: DispatchRecord = {
       id: newDispatchId(),
+      botId: bot.id,
       botName: bot.name,
       workerName: worker.name,
       agent: worker.agent,
@@ -727,7 +756,7 @@ export class WorkerManager {
         const child = worker.placement === 'new-child'
         const base = child
           ? join(botDir(bot.name), 'worktrees')
-          : join(mantaHome(), 'worktrees', bot.name)
+          : join(mantaHome(), 'worktrees', bot.id)
         mkdirSync(base, { recursive: true })
         const workdir = join(base, record.id)
         const branch = `manta/${bot.name}/${record.id}`
@@ -809,7 +838,12 @@ export class WorkerManager {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
-      if (record && record.botName === botName) records.push(record)
+      if (!record) continue
+      const owner = getBot(botName)
+      const matches = record.botId
+        ? owner !== null && record.botId === owner.id
+        : record.botName === botName
+      if (matches) records.push(record)
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     for (const record of records) {

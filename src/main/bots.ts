@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -76,7 +77,21 @@ export interface WorkerDefinition {
 }
 
 export interface BotDefinition {
+  /**
+   * Stable identity, generated at creation and never changed by a
+   * rename. Orca splits bot identity, display name and folder slug;
+   * Manta keeps the same split here so worktrees and host-side records
+   * can key off this value instead of a mutable name.
+   */
+  id: string
+  /** Current display/addressing name. Mutable; identity is `id`. */
   name: string
+  /**
+   * Folder under bots/ that holds this bot's home. It is allocated
+   * from the creation name (with -2, -3, ... when taken, following
+   * Orca's makeBotsHome) and never moves afterwards.
+   */
+  folder: string
   agent: AgentKind
   permissionMode: PermissionMode
   /** Name of the account (under this bot's provider) the bot may use. */
@@ -151,8 +166,47 @@ export function trashDir(): string {
   return join(mantaHome(), 'trash')
 }
 
+let folderByName: Map<string, string> | null = null
+
+function invalidateBotRegistry(): void {
+  folderByName = null
+}
+
+function botFolderPath(folder: string): string {
+  return join(botsDir(), folder)
+}
+
+/**
+ * Resolve a bot's current name to its immutable folder. The scan reads
+ * only bot.json's identity fields; full definitions are loaded by
+ * readBotFolder. Unknown names fall back to the name itself so path
+ * helpers retain their old behaviour for diagnostics and fixtures that
+ * address a folder directly.
+ */
+export function resolveBotFolder(name: string): string | null {
+  if (folderByName?.has(name)) return folderByName.get(name) ?? null
+  const dir = botsDir()
+  if (!existsSync(dir)) return null
+  const map = new Map<string, string>()
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
+      ) as Partial<BotDefinition>
+      if (typeof parsed.name === 'string' && parsed.name) {
+        map.set(parsed.name, entry.name)
+      }
+    } catch {
+      // A malformed folder is not addressable by name.
+    }
+  }
+  folderByName = map
+  return map.get(name) ?? null
+}
+
 export function botDir(name: string): string {
-  return join(botsDir(), name)
+  return botFolderPath(resolveBotFolder(name) ?? name)
 }
 
 /**
@@ -214,6 +268,7 @@ export function botAgentsPointer(bot: BotDefinition): string {
     '',
     '- SOUL.md says who you are and how you work. Change it only when your owner asks.',
     "- MEMORY.md is your memory: one line per fact, newest first, each new line dated. Details go in memory/<topic>.md; the day's running notes go in memory/YYYY-MM-DD.md (today's file is named in your session instructions).",
+    '- Manta records MEMORY.md changes after each conversation with their source. A fact line removed during a conversation is put back; ask your owner when a fact should be retired.',
     '- Keep memory current, and never store secrets in it.',
     '- workspace/ is scratch space for work in progress.',
     '- bot.json, conversation.jsonl and session.json are Manta\u2019s own files; edits to them are replaced or ignored.',
@@ -256,7 +311,8 @@ export function agentEnv(bot: BotDefinition): Record<string, string> {
 }
 
 function writeBot(bot: BotDefinition): void {
-  writeJsonFileAtomic(join(botDir(bot.name), 'bot.json'), bot)
+  writeJsonFileAtomic(join(botFolderPath(bot.folder), 'bot.json'), bot)
+  invalidateBotRegistry()
 }
 
 /**
@@ -291,12 +347,21 @@ function migrateLegacyAccount(bot: BotDefinition): void {
   writeBot(bot)
 }
 
-function readBot(name: string): BotDefinition | null {
-  const file = join(botDir(name), 'bot.json')
+function readBotFolder(folder: string): BotDefinition | null {
+  const file = join(botFolderPath(folder), 'bot.json')
   if (!existsSync(file)) return null
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as BotDefinition
-    if (parsed.name !== name) return null
+    if (typeof parsed.name !== 'string' || !isValidBotName(parsed.name)) return null
+    let migrated = false
+    if (typeof parsed.id !== 'string' || !parsed.id) {
+      parsed.id = randomUUID()
+      migrated = true
+    }
+    if (parsed.folder !== folder) {
+      parsed.folder = folder
+      migrated = true
+    }
     // A field an older or hand-edited bot.json got wrong reads as its
     // default instead of losing the whole bot (the way Orca's record
     // schema defaults malformed fields). Only the identity fields — the
@@ -332,10 +397,21 @@ function readBot(name: string): BotDefinition | null {
     ) {
       parsed.defaultProject = parsed.projects[0]?.path ?? null
     }
+    if (migrated) writeBot(parsed)
     return parsed
   } catch {
     return null
   }
+}
+
+function readBot(name: string): BotDefinition | null {
+  const folder = resolveBotFolder(name)
+  return folder ? readBotFolder(folder) : null
+}
+
+/** Read one bot by its stable UUID (null when there is no such bot). */
+export function getBotById(id: string): BotDefinition | null {
+  return listBots().find((bot) => bot.id === id) ?? null
 }
 
 export function listBots(): BotDefinition[] {
@@ -343,7 +419,7 @@ export function listBots(): BotDefinition[] {
   if (!existsSync(dir)) return []
   return readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
-    .map((entry) => readBot(entry.name))
+    .map((entry) => readBotFolder(entry.name))
     .filter((bot): bot is BotDefinition => bot !== null)
     .sort((a, b) => a.name.localeCompare(b.name))
 }
@@ -377,10 +453,17 @@ export function createBot(input: CreateBotInput): BotDefinition {
       'Choose an account for this bot: an existing account name, or a new name to create one'
     )
   }
-  const dir = botDir(input.name)
-  if (existsSync(dir)) {
+  if (getBot(input.name)) {
     throw new Error(`Bot already exists: ${input.name}`)
   }
+  // Orca's allocateBotHome shape: the creation name is the preferred
+  // folder, and a folder already retained by a renamed bot gets the
+  // next numeric suffix. The chosen folder never changes afterwards.
+  let folder = input.name
+  for (let suffix = 2; existsSync(botFolderPath(folder)); suffix++) {
+    folder = `${input.name}-${suffix}`
+  }
+  const dir = botFolderPath(folder)
   if (!accountExists(input.agent, input.account)) {
     createAccount({ provider: input.agent, name: input.account })
   }
@@ -388,7 +471,9 @@ export function createBot(input: CreateBotInput): BotDefinition {
   const purpose = normalizePurpose(input.purpose)
 
   const bot: BotDefinition = {
+    id: randomUUID(),
     name: input.name,
+    folder,
     agent: input.agent,
     permissionMode: input.permissionMode,
     account: input.account,
@@ -406,7 +491,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
   }
 
   mkdirSync(join(dir, 'memory'), { recursive: true })
-  mkdirSync(botWorkspaceDir(input.name), { recursive: true })
+  mkdirSync(join(dir, 'workspace'), { recursive: true })
   writeBot(bot)
   // Seed wording follows Orca's bot home seeds: the soul seed tells the
   // owner what to write, the memory seed states the one-fact-per-line
@@ -690,26 +775,27 @@ export function deleteBot(name: string): string {
   if (!bot) throw new Error(`Unknown bot: ${name}`)
   mkdirSync(trashDir(), { recursive: true })
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  let target = join(trashDir(), `${name}--${stamp}`)
+  let target = join(trashDir(), `${bot.folder}--${stamp}`)
   for (let suffix = 2; existsSync(target); suffix++) {
-    target = join(trashDir(), `${name}--${stamp}-${suffix}`)
+    target = join(trashDir(), `${bot.folder}--${stamp}-${suffix}`)
   }
-  renameSync(botDir(name), target)
+  renameSync(botFolderPath(bot.folder), target)
+  invalidateBotRegistry()
   return target
 }
 
 /**
- * Rename a bot. Orca keeps the folder slug from creation and only
- * rewrites the record — but Manta's name IS the folder name (the unique
- * handle every path derives from), so a rename here is a folder move:
- * bot.json is rewritten with the new name and the generated home files
- * that carry the name are regenerated. Everything else in the home
- * (SOUL.md, MEMORY.md, memory/, conversation.jsonl, session.json,
- * permissions.json) rides along inside the folder untouched — SOUL.md
- * keeps whatever name it was written with, which is the bot's own file
- * (the preamble already tells the agent the current name wins).
- * Callers dispose the live session first; if anything after the move
- * fails, the folder is moved back and the old bot.json restored.
+ * Rename a bot. Following Orca's identity split, the stable UUID and
+ * folder stay exactly where they were: only bot.json's name and the
+ * generated home files that carry the name are rewritten, in place.
+ * Everything else in the home (SOUL.md, MEMORY.md, memory/,
+ * conversation.jsonl, session.json, schedules, permissions and
+ * dispatches) is addressed through the resolved folder, so it keeps
+ * resolving under the new name. Worktrees are outside the folder and
+ * keyed by bot UUID (or by absolute dispatch-record paths), so a
+ * rename cannot orphan them.
+ * Callers dispose the live session first; if pointer regeneration
+ * fails, the old name is restored in place.
  */
 export function renameBot(oldName: string, newName: string): BotDefinition {
   if (!isValidBotName(newName)) {
@@ -720,12 +806,11 @@ export function renameBot(oldName: string, newName: string): BotDefinition {
   const bot = readBot(oldName)
   if (!bot) throw new Error(`Unknown bot: ${oldName}`)
   if (newName === oldName) return bot
-  const from = botDir(oldName)
-  const to = botDir(newName)
-  if (existsSync(to)) {
+  const existing = getBot(newName)
+  if (existing && existing.id !== bot.id) {
     throw new Error(`Bot already exists: ${newName}`)
   }
-  renameSync(from, to)
+  const dir = botFolderPath(bot.folder)
   try {
     bot.name = newName
     writeBot(bot)
@@ -735,21 +820,17 @@ export function renameBot(oldName: string, newName: string): BotDefinition {
     // enough).
     writeBotHomePointers(bot)
     if (bot.agent === 'codex' || bot.agent === 'antigravity') {
-      writeFileSync(join(to, 'AGENTS.md'), botAgentsPointer(bot))
+      writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))
     }
     if (bot.agent === 'antigravity') {
-      rmSync(join(to, 'GEMINI.md'), { force: true })
+      rmSync(join(dir, 'GEMINI.md'), { force: true })
     }
   } catch (error) {
-    // Roll back: move the folder home and put the old name back, so a
-    // failed rename leaves the bot exactly as it was.
     try {
-      renameSync(to, from)
       bot.name = oldName
       writeBot(bot)
     } catch {
-      // The folder is at the new path with the old name inside bot.json;
-      // it will not list under either name. Surface the original error.
+      // Surface the original failure; bot.json remains the record.
     }
     throw error
   }

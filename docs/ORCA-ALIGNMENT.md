@@ -60,9 +60,9 @@ as a bug.
 - **Worker dispatches time out at 30 minutes** and are classified
   failures. (BENCHMARK §4.)
 - **Bot deletion archives the folder to `trash/`**; accounts are never
-  deleted with a bot. Rename moves the folder with rollback. Both are
-  consequences of name == folder (see rebuild list, item 4).
-  (BENCHMARK §1.)
+  deleted with a bot. (Rename used to move the folder with rollback —
+  that was a consequence of name == folder, removed by rebuild item 4:
+  rename now rewrites the record in place, as Orca does.) (BENCHMARK §1.)
 - **Event triggers and offline queueing are out of scope** (Orca Cloud
   premises; no-relay invariant). This reason does *not* cover local
   cron/RRULE or local catch-up — see the rebuild list. (DESIGN §8.)
@@ -111,10 +111,25 @@ Settle those before rebuilding.
 3. **Login completion must require the credential to have changed**,
    plus per-provider login deadlines and validated sign-in URLs; guard
    against two local accounts holding the same real identity. (S–M)
-4. **Give bots a stable UUID** separate from name and folder slug
+4. ~~**Give bots a stable UUID** separate from name and folder slug
    (Orca splits all three). Rename/delete/name rules/worktree orphans
    are all downstream of collapsing them. Do this before any CLI
-   surface hard-codes name addressing. (L)
+   surface hard-codes name addressing. (L)~~
+   **Done 2026-12-06** (stage 1B; BENCHMARK §1, stage-1B memo).
+   bot.json carries `id` (UUID, generated at creation, migrated on
+   first read for existing bots) and `folder` (allocated from the
+   creation name, `-2`/`-3` suffixes as in Orca's makeBotsHome, never
+   moved afterwards). `botDir(name)` resolves the current name to the
+   folder, so journal/queue/session/schedules/permissions/dispatch
+   paths keep working across a rename; rename rewrites the record and
+   generated pointers in place. Top-level worktrees are keyed by bot
+   UUID and dispatch records carry `botId` (their absolute paths keep
+   pre-rename dispatches listable and discardable). Driver 32/32
+   (create→rename→resolution of history/queue/schedules/worker defs,
+   worktree survival + discard, legacy migration, name reuse).
+   Remaining: the real-machine round trip — the owner's existing bot
+   `test` migrating in place, and a rename against real data — so the
+   status stays 部分 until then.
 5. ~~**Persist the send queue** (Orca journals it). Queued messages
    currently vanish silently on restart. (M)~~
    **Done 2026-12-06** (stage 1A; BENCHMARK §2, stage-1A memo).
@@ -124,8 +139,25 @@ Settle those before rebuilding.
    restore + in-order resume happen on first touch (`bots:history`).
    Driver 16/16 (restart, crash, removal, dispose). Remaining: the
    real-machine restart round trip — status stays 部分 until then.
-6. **Harden the ACP peer** — line cap, request timeout, write queue,
-   as in Orca's transport limits. (M)
+6. ~~**Harden the ACP peer** — line cap, request timeout, write queue,
+   as in Orca's transport limits. (M)~~
+   **Done 2026-12-06** (stage 1B; BENCHMARK §1, stage-1B memo).
+   `src/main/acp.ts` now ports Orca's limits: 31 MiB line cap with
+   prefix-classified settlement of oversized frames (-32600 refusal
+   for server requests, per-call FrameTooLarge for known responses,
+   connection close for unidentifiable responses), a serialized
+   byte-capped write queue (2× the line cap), pending cap 128,
+   incoming cap 128 (-32603 on overflow, duplicate ids ignored), and
+   per-request deadlines. Call sites follow Orca's constants:
+   handshake/open/option calls 30 s (Codex initialize 15 s), turn and
+   prompt calls unbounded. Not ported: relay/drain machinery (the
+   peer owns the child's stdio directly) and late-reply/abort-withdraw
+   plumbing (a timed-out call rejects; a late reply drops as an
+   unknown id). Driver 19/19 (oversized notification/response/request,
+   stalled-call timeout surfacing as a classified failure, 50
+   interleaved writes in order, pending cap). Remaining: a
+   real-machine round trip against real agy / Codex app-server —
+   status stays 部分 until then.
 7. **Journal integrity**: stop silently skipping invalid lines
    (distinguish a torn final line from mid-file corruption), and record
    tool inputs/outputs and approval decisions, not just summaries.
@@ -142,6 +174,24 @@ Settle those before rebuilding.
 8. **MEMORY.md host protections**: change history outside the home,
    source tagging, put-back of lines removed outside a forget action.
    (M; tidy-up later, L)
+   **History/tagging/put-back done 2026-12-06** (stage 1B; BENCHMARK
+   §1, stage-1B memo): `src/main/bot-memory.ts` ports Orca's fact
+   model (one fact per line, fences excluded, anchored put-back,
+   ` · from: ` provenance). SessionManager snapshots MEMORY.md at
+   delivery and applies the guard once at turn end: facts lost during
+   the turn are put back, new facts are tagged with the turn's source
+   (a schedule's name; owner turns untagged), and both movements are
+   recorded in `<MANTA_HOME>/memory-history/<bot UUID>.json` (90
+   days, ≤1000 rows, authors chat/kept; removed with the bot).
+   Driver 7/7. **Still open**: the forget action and tidy-up (L) —
+   Manta has no memory CLI or Settings memory editor yet, so there is
+   no sanctioned retirement surface; until one exists, an owner's
+   direct edit between turns becomes the next turn's baseline.
+   Adaptations recorded in BENCHMARK: per-turn snapshot instead of
+   Orca's persistent cross-turn record, and no secret-redaction of
+   history rows (no redactor in Manta; the history never leaves the
+   owner's data folder). Status stays 部分 until a real-machine
+   round trip with a real CLI rewriting MEMORY.md in a live session.
 9. **Claude transport: hand-rolled print stream-json → Agent SDK**
    host, as Orca's structured sessions. Also validate transcript
    existence before resuming instead of guess-and-resend (both

@@ -22,6 +22,7 @@ import {
   type CreateBotInput,
   type WorkerDefinitionInput
 } from './bots'
+import { removeBotMemoryHistory } from './bot-memory'
 import { loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
@@ -129,13 +130,17 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle('bots:create', (_event, input: CreateBotInput) => createBot(input))
   // Bot administration (BENCHMARK §1): delete archives the bot's folder
-  // under the trash dir (the account is untouched); rename moves the
-  // folder; a model change drops the live session like an account
-  // switch does, since the model is a launch-time choice.
+  // under the trash dir (the account is untouched) and removes its
+  // out-of-home memory history; rename rewrites the record in place
+  // (the folder and stable UUID do not move); a model change drops the
+  // live session like an account switch does, since the model is a
+  // launch-time choice.
   ipcMain.handle('bots:delete', (_event, botName: string): { archivedTo: string } => {
-    findBot(botName)
+    const bot = findBot(botName)
     sessions.disposeBot(botName)
-    return { archivedTo: deleteBot(botName) }
+    const archivedTo = deleteBot(botName)
+    removeBotMemoryHistory(bot.id)
+    return { archivedTo }
   })
   ipcMain.handle(
     'bots:rename',

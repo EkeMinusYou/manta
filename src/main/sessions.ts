@@ -15,6 +15,7 @@ import {
   type BotDefinition
 } from './bots'
 import { AcpPeer, AcpRpcError } from './acp'
+import { guardBotMemory, readBotMemoryText } from './bot-memory'
 import {
   classifyAgyNotice,
   classifyCrash,
@@ -197,6 +198,7 @@ function botFilesSection(bot: BotDefinition): string {
     '',
     `- SOUL.md (${join(dir, 'SOUL.md')}) — who you are and how you work. Change it only when your owner asks.`,
     `- MEMORY.md (${join(dir, 'MEMORY.md')}) — durable facts that help in any conversation: your owner's rules, preferences and decisions, lessons, and lasting facts. One line per fact, newest first, each new line dated (YYYY-MM-DD). Never store secrets.`,
+    '- Manta records MEMORY.md changes after each conversation with their source. A fact line removed during a conversation is put back; ask your owner when a fact should be retired.',
     `- Today's daily notes: memory/${botMemoryDate(new Date())}.md (${daily}) — the day's running notes: what happened, what you worked on, loose ends. Append to it as the day goes; promote anything durable to MEMORY.md.`,
     '- memory/<topic>.md — longer notes on a topic, pointed to from a MEMORY.md line.',
     "- Before you state a past choice, rule or preference that MEMORY.md doesn't show, search the files under memory/ for it; when nothing comes up, say you did not find a record of it.",
@@ -1220,6 +1222,12 @@ class ClaudeSession implements BotSession {
  */
 /** How long the app-server gets to answer `initialize` (Orca's handshake bound). */
 const CODEX_INITIALIZE_TIMEOUT_MS = 15_000
+/**
+ * How long an ACP/app-server open or option call gets to answer
+ * (Orca's ACP_OPTION_WRITE_TIMEOUT_MS). Turn and prompt calls carry
+ * no deadline: a long turn is a working turn.
+ */
+const ACP_OPEN_TIMEOUT_MS = 30_000
 /** How long a stop's turn/interrupt gets to land before the tree is killed. */
 const CODEX_STOP_GRACE_MS = 3000
 
@@ -1545,9 +1553,12 @@ class CodexSession implements BotSession {
       try {
         // Orca's handshake (codex-app-server-handshake.ts): the same
         // client capabilities, with Manta's own client identity, and
-        // Orca's 15-second bound on the initialize reply.
-        await this.withTimeout(
-          peer.call('initialize', {
+        // Orca's 15-second bound on the initialize reply — now enforced
+        // by the peer itself, so the pending call is settled and
+        // removed rather than left behind by a racing wrapper.
+        await peer.call(
+          'initialize',
+          {
             clientInfo: { name: 'manta_desktop', title: 'Manta', version: '0.0.0' },
             capabilities: {
               experimentalApi: true,
@@ -1556,9 +1567,8 @@ class CodexSession implements BotSession {
               // Lets a user thread in Full Access show an MCP server's form instead of Codex declining it.
               extensions: { 'openai/standard-form-input': {} }
             }
-          }),
-          CODEX_INITIALIZE_TIMEOUT_MS,
-          'Codex app-server did not answer initialize in time.'
+          },
+          { timeoutMs: CODEX_INITIALIZE_TIMEOUT_MS }
         )
         if (this.disposed || this.child !== child) return false
         peer.notify('initialized', undefined)
@@ -1590,13 +1600,17 @@ class CodexSession implements BotSession {
           }
         }
         if (!this.threadId) {
-          const result = await peer.call('thread/start', {
-            cwd: botDir(this.bot.name),
-            ...codexThreadPolicy(this.bot),
-            // Codex shows a server's form in Full Access only on a user thread.
-            threadSource: 'user',
-            ...(this.bot.model ? { model: this.bot.model } : {})
-          })
+          const result = await peer.call(
+            'thread/start',
+            {
+              cwd: botDir(this.bot.name),
+              ...codexThreadPolicy(this.bot),
+              // Codex shows a server's form in Full Access only on a user thread.
+              threadSource: 'user',
+              ...(this.bot.model ? { model: this.bot.model } : {})
+            },
+            { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+          )
           if (this.disposed || this.child !== child) return false
           const id = readCodexThreadId(result)
           if (!id) throw new Error('Codex app-server did not name the thread it opened.')
@@ -1623,12 +1637,16 @@ class CodexSession implements BotSession {
    */
   private async tryResumeThread(peer: AcpPeer, threadId: string): Promise<boolean> {
     const attempt = async (): Promise<void> => {
-      const result = await peer.call('thread/resume', {
-        threadId,
-        cwd: botDir(this.bot.name),
-        ...codexThreadPolicy(this.bot),
-        excludeTurns: true
-      })
+      const result = await peer.call(
+        'thread/resume',
+        {
+          threadId,
+          cwd: botDir(this.bot.name),
+          ...codexThreadPolicy(this.bot),
+          excludeTurns: true
+        },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
       const id = readCodexThreadId(result)
       if (id && id !== threadId) {
         throw new Error(`Codex app-server resumed ${id} instead of ${threadId}`)
@@ -1647,7 +1665,7 @@ class CodexSession implements BotSession {
           // An archived thread was saved, so it is never replaced by a
           // new one: unarchive it and reopen the same conversation.
           await peer
-            .call('thread/unarchive', { threadId })
+            .call('thread/unarchive', { threadId }, { timeoutMs: ACP_OPEN_TIMEOUT_MS })
             .catch((unarchiveError: unknown) => {
               // Something else already unarchived it; the retry reopens it.
               if (
@@ -1677,23 +1695,6 @@ class CodexSession implements BotSession {
     this.threadId = id
     this.threadIdLoaded = true
     saveProviderSession(this.bot.name, { codexThreadId: id })
-  }
-
-  /** Race a promise against a deadline (the initialize bound); the loser is left to settle on its own. */
-  private withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(message)), ms)
-      promise.then(
-        (value) => {
-          clearTimeout(timer)
-          resolve(value)
-        },
-        (error: unknown) => {
-          clearTimeout(timer)
-          reject(error instanceof Error ? error : new Error(String(error)))
-        }
-      )
-    })
   }
 
   /** Classify an app-server-side failure (handshake, open, or turn/start) into the chat's error shape. */
@@ -3215,11 +3216,15 @@ class AgySession implements BotSession {
     this.handshakeError = null
     const run = (async (): Promise<boolean> => {
       try {
-        const initialized = await peer.call('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: { elicitation: { form: {} } },
-          clientInfo: { name: 'Manta', version: '1' }
-        })
+        const initialized = await peer.call(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientCapabilities: { elicitation: { form: {} } },
+            clientInfo: { name: 'Manta', version: '1' }
+          },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
         if (this.disposed || this.child !== child) return false
         const caps = isRecord(initialized) ? initialized['agentCapabilities'] : undefined
         const meta = isRecord(caps) ? caps['_meta'] : undefined
@@ -3279,7 +3284,9 @@ class AgySession implements BotSession {
           if (takesSystemPrompt && instructions) {
             params['_meta'] = { antigravity: { systemPrompt: { append: instructions } } }
           }
-          const result = await peer.call('session/new', params)
+          const result = await peer.call('session/new', params, {
+            timeoutMs: ACP_OPEN_TIMEOUT_MS
+          })
           if (this.disposed || this.child !== child) return false
           const newId =
             isRecord(result) && typeof result['sessionId'] === 'string'
@@ -3298,10 +3305,14 @@ class AgySession implements BotSession {
           // no model support — must not cost the turn: say so once in
           // the chat and continue on the agent's default.
           try {
-            await peer.call('session/set_model', {
-              sessionId: this.sessionId,
-              modelId: this.bot.model
-            })
+            await peer.call(
+              'session/set_model',
+              {
+                sessionId: this.sessionId,
+                modelId: this.bot.model
+              },
+              { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+            )
           } catch {
             if (this.disposed || this.child !== child) return false
             this.emit({
@@ -3333,11 +3344,15 @@ class AgySession implements BotSession {
     // Manta's journal is the record, and the replay is not new reply.
     this.replaying = method === 'session/load'
     try {
-      await peer.call(method, {
-        sessionId,
-        cwd: botDir(this.bot.name),
-        mcpServers: []
-      })
+      await peer.call(
+        method,
+        {
+          sessionId,
+          cwd: botDir(this.bot.name),
+          mcpServers: []
+        },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
       return true
     } catch {
       return false
@@ -4014,6 +4029,13 @@ interface BotRunState {
   queue: QueuedMessage[]
   holdQueue: boolean
   stopRequested: boolean
+  /**
+   * MEMORY.md exactly as it was when the turn in flight was
+   * delivered, and the provenance label for facts that turn adds.
+   * Consumed once when the turn's end is observed (bot-memory.ts).
+   */
+  memoryBefore?: string | null
+  memorySource?: string | null
 }
 
 /** Options for a send that does not come straight from the composer. */
@@ -4246,6 +4268,13 @@ export class SessionManager {
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.runStates.get(bot.name)
           if (state) {
+            if (state.memoryBefore !== undefined) {
+              const before = state.memoryBefore
+              const source = state.memorySource ?? null
+              state.memoryBefore = undefined
+              state.memorySource = undefined
+              guardBotMemory(state.bot, before, source)
+            }
             state.busy = false
             state.stopRequested = false
             this.dispatchNext(bot.name)
@@ -4266,6 +4295,8 @@ export class SessionManager {
   /** Hand one message to the agent now: journal it, show it, send it. */
   private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
+    state.memoryBefore = readBotMemoryText(state.bot.name)
+    state.memorySource = item.schedule ? `schedule "${item.schedule.name}"` : null
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,

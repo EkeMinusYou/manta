@@ -40,7 +40,9 @@ export interface WorkerDefinitionInput {
 }
 
 export interface BotSummary {
+  id: string
   name: string
+  folder: string
   agent: AgentKind
   permissionMode: PermissionMode
   account: string
