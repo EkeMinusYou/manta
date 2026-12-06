@@ -2,12 +2,18 @@ import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import { getLoginStatus } from './auth'
 import { createBot, listBots, type BotSummary, type CreateBotInput } from './bots'
-import { openLoginTerminal } from './login'
+import { LoginManager } from './login'
 import { SessionManager } from './sessions'
 
 const sessions = new SessionManager((botName, event) => {
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('session:event', { botName, event })
+  }
+})
+
+const logins = new LoginManager((botName, event) => {
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send('login:event', { botName, event })
   }
 })
 
@@ -49,7 +55,13 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:login', (_event, botName: string) => {
     const bot = listBots().find((candidate) => candidate.name === botName)
     if (!bot) throw new Error(`Unknown bot: ${botName}`)
-    return openLoginTerminal(bot)
+    logins.start(bot)
+  })
+  ipcMain.handle('bots:loginInput', (_event, botName: string, text: string) => {
+    logins.sendInput(botName, text)
+  })
+  ipcMain.handle('bots:loginCancel', (_event, botName: string) => {
+    logins.cancel(botName)
   })
   ipcMain.handle('session:send', (_event, botName: string, text: string) => {
     const bot = listBots().find((candidate) => candidate.name === botName)
@@ -66,6 +78,7 @@ void app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   sessions.disposeAll()
+  logins.disposeAll()
 })
 
 app.on('window-all-closed', () => {

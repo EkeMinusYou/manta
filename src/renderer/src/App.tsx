@@ -6,6 +6,12 @@ interface ChatMessage {
   text: string
 }
 
+interface LoginRun {
+  active: boolean
+  output: string
+  url: string | null
+}
+
 export default function App(): React.JSX.Element {
   const [bots, setBots] = useState<BotSummary[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -16,6 +22,8 @@ export default function App(): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
+  const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
+  const [loginCode, setLoginCode] = useState('')
   const [draft, setDraft] = useState('')
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -55,9 +63,40 @@ export default function App(): React.JSX.Element {
     return off
   }, [])
 
+  useEffect(() => {
+    const off = window.manta.onLoginEvent(({ botName, event }) => {
+      if (event.type === 'output') {
+        setLoginRuns((prev) => {
+          const run = prev[botName] ?? { active: true, output: '', url: null }
+          return {
+            ...prev,
+            [botName]: { ...run, active: true, output: (run.output + event.text).slice(-8000) }
+          }
+        })
+      } else if (event.type === 'url') {
+        setLoginRuns((prev) => {
+          const run = prev[botName] ?? { active: true, output: '', url: null }
+          return { ...prev, [botName]: { ...run, url: event.url } }
+        })
+      } else if (event.type === 'done') {
+        setLoginRuns((prev) => {
+          const run = prev[botName] ?? { active: false, output: '', url: null }
+          return { ...prev, [botName]: { ...run, active: false } }
+        })
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [...(prev[botName] ?? []), { role: 'system', text: event.message }]
+        }))
+        if (event.ok) void refresh()
+      }
+    })
+    return off
+  }, [refresh])
+
   const current = bots.find((bot) => bot.name === selected) ?? null
   const currentMessages = current ? (messages[current.name] ?? []) : []
   const currentBusy = current ? (busy[current.name] ?? false) : false
+  const currentLogin = current ? (loginRuns[current.name] ?? null) : null
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -79,19 +118,14 @@ export default function App(): React.JSX.Element {
   const handleLogin = async (): Promise<void> => {
     if (!current) return
     const botName = current.name
+    setLoginRuns((prev) => ({ ...prev, [botName]: { active: true, output: '', url: null } }))
     try {
-      await window.manta.openLogin(botName)
-      setMessages((prev) => ({
-        ...prev,
-        [botName]: [
-          ...(prev[botName] ?? []),
-          {
-            role: 'system',
-            text: 'ターミナルでログインを開きました。ブラウザでサインインを終えたら「再確認」を押してください。'
-          }
-        ]
-      }))
+      await window.manta.startLogin(botName)
     } catch (err) {
+      setLoginRuns((prev) => ({
+        ...prev,
+        [botName]: { active: false, output: '', url: null }
+      }))
       setMessages((prev) => ({
         ...prev,
         [botName]: [
@@ -100,6 +134,28 @@ export default function App(): React.JSX.Element {
         ]
       }))
     }
+  }
+
+  const handleLoginCancel = async (): Promise<void> => {
+    if (!current) return
+    await window.manta.cancelLogin(current.name)
+  }
+
+  const handleLoginInput = async (): Promise<void> => {
+    if (!current || !loginCode.trim()) return
+    const code = loginCode
+    setLoginCode('')
+    await window.manta.sendLoginInput(current.name, code)
+  }
+
+  const dismissLogin = (): void => {
+    if (!current) return
+    const botName = current.name
+    setLoginRuns((prev) => {
+      const next = { ...prev }
+      delete next[botName]
+      return next
+    })
   }
 
   const handleSend = async (): Promise<void> => {
@@ -205,8 +261,12 @@ export default function App(): React.JSX.Element {
               ) : (
                 <>
                   <span className="login-state off">未ログイン</span>
-                  <button className="header-button" onClick={() => void handleLogin()}>
-                    ログインする
+                  <button
+                    className="header-button"
+                    onClick={() => void handleLogin()}
+                    disabled={currentLogin?.active ?? false}
+                  >
+                    {currentLogin?.active ? 'ログイン中…' : 'ログインする'}
                   </button>
                 </>
               )}
@@ -234,6 +294,65 @@ export default function App(): React.JSX.Element {
               ))}
               <div ref={messagesEndRef} />
             </div>
+            {currentLogin && (
+              <div className="login-panel">
+                <div className="login-panel-head">
+                  <span className="login-panel-title">
+                    {currentLogin.active
+                      ? 'ログイン中… ブラウザでサインインしてください'
+                      : 'ログインは終了しました'}
+                  </span>
+                  <span className="chat-header-spacer" />
+                  {currentLogin.active && currentLogin.url && (
+                    <a
+                      className="header-button login-open-link"
+                      href={currentLogin.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      ブラウザを開く
+                    </a>
+                  )}
+                  {currentLogin.active ? (
+                    <button
+                      className="header-button"
+                      onClick={() => void handleLoginCancel()}
+                    >
+                      キャンセル
+                    </button>
+                  ) : (
+                    <button className="header-button" onClick={dismissLogin}>
+                      閉じる
+                    </button>
+                  )}
+                </div>
+                {currentLogin.output && (
+                  <pre className="login-output">{currentLogin.output}</pre>
+                )}
+                {currentLogin.active && (
+                  <div className="login-input-row">
+                    <input
+                      value={loginCode}
+                      onChange={(e) => setLoginCode(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleLoginInput()
+                        }
+                      }}
+                      placeholder="コードの入力を求められたら、ここに貼り付けて送信"
+                    />
+                    <button
+                      className="header-button"
+                      onClick={() => void handleLoginInput()}
+                      disabled={!loginCode.trim()}
+                    >
+                      送信
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="composer">
               <textarea
                 value={draft}

@@ -1,28 +1,40 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { BotSummary, CreateBotInput } from '../main/bots'
+import type { LoginEvent } from '../main/login'
 import type { SessionEvent } from '../main/sessions'
 
-export type { SessionEvent }
+export type { LoginEvent, SessionEvent }
 
 export interface SessionEventPayload {
   botName: string
   event: SessionEvent
 }
 
+export interface LoginEventPayload {
+  botName: string
+  event: LoginEvent
+}
+
 export interface MantaApi {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
-  openLogin: (botName: string) => Promise<void>
+  startLogin: (botName: string) => Promise<void>
+  sendLoginInput: (botName: string, text: string) => Promise<void>
+  cancelLogin: (botName: string) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
+  onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }
 
 const api: MantaApi = {
   version: '0.0.1',
   listBots: () => ipcRenderer.invoke('bots:list') as Promise<BotSummary[]>,
   createBot: (input) => ipcRenderer.invoke('bots:create', input) as Promise<BotSummary>,
-  openLogin: (botName) => ipcRenderer.invoke('bots:login', botName) as Promise<void>,
+  startLogin: (botName) => ipcRenderer.invoke('bots:login', botName) as Promise<void>,
+  sendLoginInput: (botName, text) =>
+    ipcRenderer.invoke('bots:loginInput', botName, text) as Promise<void>,
+  cancelLogin: (botName) => ipcRenderer.invoke('bots:loginCancel', botName) as Promise<void>,
   sendMessage: (botName, text) =>
     ipcRenderer.invoke('session:send', botName, text) as Promise<void>,
   onSessionEvent: (callback) => {
@@ -30,6 +42,12 @@ const api: MantaApi = {
       callback(payload)
     ipcRenderer.on('session:event', handler)
     return () => ipcRenderer.removeListener('session:event', handler)
+  },
+  onLoginEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: LoginEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('login:event', handler)
+    return () => ipcRenderer.removeListener('login:event', handler)
   }
 }
 

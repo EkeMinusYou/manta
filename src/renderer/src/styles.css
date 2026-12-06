@@ -191,6 +191,58 @@ body {
   flex-direction: column;
 }
 
+.login-panel {
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.login-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.login-panel-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.login-open-link {
+  text-decoration: none;
+  display: inline-block;
+}
+
+.login-output {
+  margin: 0;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  opacity: 0.8;
+}
+
+.login-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.login-input-row input {
+  flex: 1;
+  padding: 7px 9px;
+  font-size: 13px;
+  font: inherit;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  background: transparent;
+  color: inherit;
+}
+
 .chat-empty {
   flex: 1;
   display: flex;

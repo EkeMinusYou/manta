@@ -35,13 +35,26 @@ export interface SessionEventPayload {
   event: SessionEvent
 }
 
+export type LoginEvent =
+  | { type: 'output'; text: string }
+  | { type: 'url'; url: string }
+  | { type: 'done'; ok: boolean; status: LoginStatus; message: string }
+
+export interface LoginEventPayload {
+  botName: string
+  event: LoginEvent
+}
+
 export interface MantaBridge {
   version: string
   listBots: () => Promise<BotSummary[]>
   createBot: (input: CreateBotInput) => Promise<BotSummary>
-  openLogin: (botName: string) => Promise<void>
+  startLogin: (botName: string) => Promise<void>
+  sendLoginInput: (botName: string, text: string) => Promise<void>
+  cancelLogin: (botName: string) => Promise<void>
   sendMessage: (botName: string, text: string) => Promise<void>
   onSessionEvent: (callback: (payload: SessionEventPayload) => void) => () => void
+  onLoginEvent: (callback: (payload: LoginEventPayload) => void) => () => void
 }
 
 declare global {

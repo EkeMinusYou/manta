@@ -45,9 +45,9 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 
 実装メモ（2026-12-06）：
 - 状態の判定は `src/main/auth.ts`。Bot 一覧の取得時に main 側で判定し、`loginStatus` として返す。Claude Code は Bot の account フォルダ内の `.credentials.json`（`claudeAiOauth.accessToken` の有無・`expiresAt`）、Codex は同じく `auth.json`（`OPENAI_API_KEY` または `tokens.access_token` の有無・`tokens.expires_at`）で判定する。トークンの値は読み取って返さない（有無と期限だけ）。
-- 導線は `src/main/login.ts`。未ログイン時に「ログインする」ボタンで macOS のターミナルを開き、Bot の環境変数（CLAUDE_CONFIG_DIR / CODEX_HOME）を付けた上でエージェント自身の対話ログイン（`claude login` / `codex login`）を走らせる。ログイン自体は所有者の一回限りの行為としてターミナル側で完結させ、Manta は代行しない。アプリ内 PTY ではなくターミナルを選んだ理由：ブラウザ OAuth を含む対話フローをそのまま使え、実装が小さく、所有者が何が起きているか目で見て確認できるため。
+- 導線は `src/main/login.ts` の LoginManager。当初はターミナルを開く方式だったが、所有者のフィードバック（2026-12-06：ターミナルが立ち上がるのは微妙、Orca のように Manta 一つで完結させたい）を受けてアプリ内完結に作り替えた。「ログインする」でエージェント自身のログインコマンド（Claude Code は `claude auth login`、Codex は `codex login`）を Bot の環境変数（CLAUDE_CONFIG_DIR / CODEX_HOME）付きで main プロセスの子プロセスとして実行し、出力はチャット画面内のパネルに流れる。サインイン URL が出力されたら既定ブラウザで開く（OAuth 自体はブラウザの仕事）。コードの貼り付けを求められたら、パネル内の入力欄からプロセスの stdin へ送る。キャンセルもアプリ内。ログイン自体は所有者の一回限りの行為で、Manta は代行しない（認証情報は CLI が Bot の account フォルダへ直接書く）。
 - 送信はログイン状態では止めない（判定が外れたときに動く Bot を止めないため）。未ログインで送るとセッション側のエラー表示が出る。
-- 残る確認：Mac 上の実ファイル形状（`.credentials.json` / `auth.json` のキー名）と `claude login` の有無は、VM 側からの SSH が制限されているため未確認。実機で Bot を作ってログインし、状態表示が切り替わることを見ること。
+- 実機確認：Codex の実ファイル形状は 2026-12-06 に確認済み（Bot「test」で実際にログインが完了し、`auth.json` の `tokens.access_token` を判定が拾える形だった）。Claude Code 側の実機ログイン確認は、最初の Claude Bot 作成時に行う。
 
 ## 4. ワーカーとオーケストレーション
 
