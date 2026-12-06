@@ -1789,15 +1789,17 @@ export default function App(): React.JSX.Element {
                         : ''}
                     </span>
                   )}
-                  {!account.loginStatus.loggedIn && (
-                    <button
-                      className="header-button account-action"
-                      onClick={() => void handleAccountLogin(account)}
-                      disabled={run?.active ?? false}
-                    >
-                      {run?.active ? 'ログイン中…' : 'ログインする'}
-                    </button>
-                  )}
+                  <button
+                    className="header-button account-action"
+                    onClick={() => void handleAccountLogin(account)}
+                    disabled={run?.active ?? false}
+                  >
+                    {run?.active
+                      ? 'ログイン中…'
+                      : account.loginStatus.loggedIn
+                        ? 'ログインし直す'
+                        : 'ログインする'}
+                  </button>
                   <button
                     className="account-delete"
                     title="アカウントを削除"
@@ -1884,11 +1886,19 @@ export default function App(): React.JSX.Element {
               </select>
               <span className="chat-header-spacer" />
               {current.loginStatus.loggedIn ? (
-                <span className="login-state on">
-                  ログイン済み
-                  {current.identity ? `（${current.identity.email}）` : ''}
-                  {current.loginStatus.expired ? '（有効期限切れ）' : ''}
-                </span>
+                <>
+                  <span className="login-state on">
+                    ログイン済み
+                    {current.identity ? `（${current.identity.email}）` : ''}
+                  </span>
+                  <button
+                    className="header-button"
+                    onClick={() => void handleLogin()}
+                    disabled={currentLogin?.active ?? false}
+                  >
+                    {currentLogin?.active ? 'ログイン中…' : 'ログインし直す'}
+                  </button>
+                </>
               ) : (
                 <>
                   <span className="login-state off">未ログイン</span>

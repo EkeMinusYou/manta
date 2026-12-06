@@ -3,8 +3,6 @@ export type PermissionMode = 'ask' | 'full'
 
 export interface LoginStatus {
   loggedIn: boolean
-  expiresAt: string | null
-  expired: boolean
 }
 
 /** Who an account is signed in as, when its files say (display only). */

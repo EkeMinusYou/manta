@@ -1,0 +1,147 @@
+# Orca Alignment
+
+Manta's standing rule (AGENTS.md, owner instruction 2026-12-06): **match
+Orca's behaviour and implementation shape unless there is a specific
+reason, and write the reason down here / in DESIGN.md / in BENCHMARK.md.**
+This page is the condensed record of the full-codebase alignment
+inventory taken on 2026-12-06 (after the login-expiry incident, where
+Manta read the same credential files as Orca but invented its own
+semantics on top of them). The full ledger lives outside the repo
+(`~/workspace/manta/alignment-ledger.md`, with per-area reports in
+`~/workspace/manta/alignment-parts/`).
+
+Inventory totals: **ALIGNED 40 · JUSTIFIED 31 · UNJUSTIFIED 46.**
+
+## Recorded deviations (JUSTIFIED — the reasons)
+
+These are the deliberate differences from Orca. Anything not listed here
+or in DESIGN.md/BENCHMARK.md should be treated as aligned with Orca — or
+as a bug.
+
+- **Account registry is the filesystem; no global active-account
+  pointer.** `~/.manta/accounts/<provider>/<name>/`, accounts are
+  first-class folders, bots reference them. (DESIGN §2; the core
+  physical-separation invariant — this is the Orca flaw Manta exists to
+  fix.)
+- **Accounts are created before login** so bot creation can require an
+  explicit account choice. (BENCHMARK §3.)
+- **agy account separation redirects `HOME`** per account instead of
+  swapping one native login. (DESIGN §2, measured.) ⚠️ Provisional:
+  whether agy prefers the macOS Keychain over the file store is still an
+  open real-machine check; if it does, this separation does not hold.
+- **agy login status is token-file presence only** (provisional, same
+  open check as above). (DESIGN §2, BENCHMARK §3.)
+- **PTY is a python3 stdlib bridge, not node-pty.** No Electron
+  native-rebuild pipeline yet; revisit when the packaging foundation
+  firms up. (DESIGN §2, BENCHMARK §3/§6.) Note: this justifies the
+  *mechanism*, not the need for a PTY login — see the rebuild list.
+- **Persistent always-allow is a per-bot `permissions.json`.** Orca has
+  no persistent store (session scope only); BENCHMARK §2 requires
+  grants to survive restarts, and writing them into Claude's settings
+  would leak across bots sharing an account. The rule *matching*
+  semantics are Manta's reconstruction and still need a real-CLI probe.
+- **No automatic account switch on usage limit** (it presumes a global
+  active pointer). Detection + guidance only. (BENCHMARK §2 G8.)
+- **Conversation journal is a per-bot `conversation.jsonl`**, not
+  SQLite; the folder-is-the-record shape applies to bot definitions too.
+  (journal.ts header, BENCHMARK §1/§2.)
+- **Git projects always get a fresh worker worktree** (`current`
+  resolves to a worktree for repos). (DESIGN §7.)
+- **Worker definitions are stored per bot** (agent/account/model/
+  placement), not chosen per call. (DESIGN §7.)
+- **Worker dispatches time out at 30 minutes** and are classified
+  failures. (BENCHMARK §4.)
+- **Bot deletion archives the folder to `trash/`**; accounts are never
+  deleted with a bot. Rename moves the folder with rollback. Both are
+  consequences of name == folder (see rebuild list, item 4).
+  (BENCHMARK §1.)
+- **Event triggers and offline queueing are out of scope** (Orca Cloud
+  premises; no-relay invariant). This reason does *not* cover local
+  cron/RRULE or local catch-up — see the rebuild list. (DESIGN §8.)
+- **No RPC contract layer in preload** — the only consumer is Manta's
+  own renderer under one typecheck. Expires if the planned `manta` CLI
+  becomes a second consumer. (DESIGN §4/§7, BENCHMARK §7.)
+- **Packaging v1 is ad-hoc signed, no notarization, hardened runtime
+  off** — the same posture as Orca's own non-release builds. Developer
+  ID + notarization is a later, recorded step. Placeholder icon.
+  (BENCHMARK §6.)
+- **agy ACP dialect omissions** (child sessions, model families,
+  compaction, …) are an intentional, itemised scope cut.
+  (BENCHMARK §2.)
+
+## Rebuild list (UNJUSTIFIED — no recorded reason; priority order)
+
+Real-machine probes come first: several items below rest on unverified
+assumptions about the real CLIs (Claude file-vs-Keychain storage,
+agy Keychain precedence, `agy acp --login` over pipes,
+`claude auth login --claudeai`, the Claude 2.1.335 control protocol).
+Settle those before rebuilding.
+
+1. **Codex transport: `codex exec` one-shot → persistent app-server.**
+   The "Codex has no approval channel" premise was wrong — the
+   app-server has approval requests, elicitation, and questions. Codex
+   ask mode currently never asks. (L) First, remove the invented
+   120-second wall-clock turn timeout. (S)
+2. **Claude login status: add the macOS Keychain branch** Orca reads
+   first (`Claude Code-credentials-<sha256(dir)[:8]>`), and delete
+   Keychain items when an account is deleted. (M/S, after probes)
+3. **Login completion must require the credential to have changed**,
+   plus per-provider login deadlines and validated sign-in URLs; guard
+   against two local accounts holding the same real identity. (S–M)
+4. **Give bots a stable UUID** separate from name and folder slug
+   (Orca splits all three). Rename/delete/name rules/worktree orphans
+   are all downstream of collapsing them. Do this before any CLI
+   surface hard-codes name addressing. (L)
+5. **Persist the send queue** (Orca journals it). Queued messages
+   currently vanish silently on restart. (M)
+6. **Harden the ACP peer** — line cap, request timeout, write queue,
+   as in Orca's transport limits. (M)
+7. **Journal integrity**: stop silently skipping invalid lines
+   (distinguish a torn final line from mid-file corruption), and record
+   tool inputs/outputs and approval decisions, not just summaries.
+   (S–M)
+8. **MEMORY.md host protections**: change history outside the home,
+   source tagging, put-back of lines removed outside a forget action.
+   (M; tidy-up later, L)
+9. **Claude transport: hand-rolled print stream-json → Agent SDK**
+   host, as Orca's structured sessions. Also validate transcript
+   existence before resuming instead of guess-and-resend (both
+   providers). (L / M)
+10. **Agent-callable worker dispatch** (`manta worker-start` in Orca's
+    shape) with persistent, addressable workers and a Task layer.
+    (L) Cap concurrent dispatches per bot meanwhile. (S)
+11. **Scheduler**: grace catch-up for missed runs (Orca's is local,
+    not Cloud), cron/RRULE + `weekdays` + stored timezone, run-now.
+    Scheduled runs firing into the bot's main conversation (Orca
+    defaults to a fresh conversation per run) needs multi-chat
+    support. (M / L)
+12. **UI foundation**: design tokens (port the needed subset of Orca's
+    `main.css`; Tailwind v4 + the shadcn primitives actually used),
+    split the single-file `App.tsx` along Orca's seams, sidebar
+    per-bot state + a cross-bot "needs you" surface, a real settings
+    surface with SOUL/MEMORY viewers, the full-width transcript row
+    model, focus-visible states, prompt submit-holds. BENCHMARK needs
+    a UI section so this has acceptance criteria at all. (L, stageable)
+13. **Small bundle**: suppress the tool-wide always-allow fallback
+    when the provider offered no suggestions; ExitPlanMode denial
+    copy + deny feedback text; re-anchor failure regexes to Orca's
+    forms and stop classifying raw stderr tails as auth failures;
+    same-account auto-continue at usage-limit reset; purpose-seed
+    section skeleton; drop the invented daily-memory file convention
+    (Orca's dated memory artefact is the host-written item journal)
+    and the leftover `workspace/` folder; `firstRun` for every new
+    bot; honest worker ask-mode labelling (Codex sandbox-write is not
+    "ask"); delete-vs-live-dispatch guard; agy identity display from
+    the parsed credential; single source for the preload/renderer
+    bridge types. (mostly S)
+
+## Known BENCHMARK misattributions (found by this inventory)
+
+- The daily-memory convention (`memory/YYYY-MM-DD.md`) is presented
+  as Orca-derived; Orca's dated memory file is the host-written
+  `memory/journal/YYYY-MM.md` item journal, which the model never
+  writes.
+- "No catch-up" for missed schedule runs is justified by Orca Cloud's
+  offline queueing, but Orca's grace catch-up
+  (`run_once_within_grace`) is local host behaviour. The same
+  conflation appears in the cron/RRULE exclusion.

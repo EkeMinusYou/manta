@@ -5,28 +5,43 @@ import type { AgentKind } from './bots'
 
 export interface LoginStatus {
   loggedIn: boolean
-  /** ISO timestamp when the stored credential expires, when the CLI records one. */
-  expiresAt: string | null
-  /** True when a recorded expiry is already in the past (a refresh token may still renew it). */
-  expired: boolean
 }
 
-const NOT_LOGGED_IN: LoginStatus = { loggedIn: false, expiresAt: null, expired: false }
+const NOT_LOGGED_IN: LoginStatus = { loggedIn: false }
 
 /**
  * Login state is judged from the credential files the CLIs themselves keep
  * inside the account's folder (the CLAUDE_CONFIG_DIR / CODEX_HOME target).
  * Accounts are first-class (see accounts.ts): the state belongs to the
- * account, and every bot referencing that account shares it. Only presence
- * and expiry ever leave this module: token values are never read into a
- * returned value, never logged, and never written anywhere.
+ * account, and every bot referencing that account shares it.
  *
- * - Claude Code: `<account>/.credentials.json`, `claudeAiOauth.accessToken`
- *   (plus `claudeAiOauth.expiresAt` when present).
- * - Codex: `<account>/auth.json`, either `OPENAI_API_KEY` (API-key auth) or
- *   `tokens.access_token` (ChatGPT OAuth). Expiry comes from
- *   `tokens.expires_at` when recorded, else from the `exp` claim of the
- *   stored id/access token (real auth.json files record no plain expiry).
+ * Semantics follow Orca (owner rule: match Orca unless there is a specific
+ * recorded reason): the presence of a structurally valid credential IS
+ * "signed in", and that is all this module judges. Orca never pre-judges
+ * expiry from token claims — its sign-in warnings ('missing-sign-in' /
+ * 'stale-sign-in' in shared/agent-accounts/codex/codex-account-auth-warning.ts)
+ * are derived from real auth failures the CLI reports when used (the
+ * taxonomy in codex-auth-errors.ts: a refresh token that "has expired /
+ * was already used / was revoked", a 401, and so on). Manta's equivalent
+ * channel is failures.ts: a turn that actually fails classifies as
+ * not_authenticated and offers re-login. Token values are never read into
+ * a returned value, never logged, and never written anywhere; the only
+ * claim ever read out of a token is the identity email (see
+ * getAccountIdentity below).
+ *
+ * Why no expiry here — the 2026-12-06 bug this replaced: a real Codex
+ * auth.json carries an id_token whose exp is ~1 hour after issue, an
+ * access_token good for ~10 days, and a refresh_token the CLI renews
+ * with on use. Reading a token's exp as "the login expiry" declared a
+ * healthy login expired one hour in — while `codex login status` under
+ * the same CODEX_HOME said "Logged in using ChatGPT". An access token's
+ * expiry is not the login's expiry when a refresh token exists, and
+ * without one it is still the CLI, not a clock, that gets the last word.
+ *
+ * - Claude Code: `<account>/.credentials.json` carries
+ *   `claudeAiOauth.accessToken`.
+ * - Codex: `<account>/auth.json`, either `OPENAI_API_KEY` (API-key auth)
+ *   or `tokens.access_token` (ChatGPT OAuth).
  * - Antigravity: `<account>/.gemini/antigravity-cli/antigravity-oauth-token`
  *   exists (the account folder is agy's HOME). Provisional — see
  *   agyStatus below.
@@ -48,34 +63,11 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
-/** An expiry recorded either as an ISO string or as epoch seconds. */
-function readExpiresAt(value: unknown): string | null {
-  if (typeof value === 'string' && value) {
-    const date = new Date(value)
-    return Number.isNaN(date.getTime()) ? null : date.toISOString()
-  }
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    // Epoch seconds (Codex-style). A millisecond value would be far beyond
-    // any real expiry, so values below 1e12 are treated as seconds.
-    const ms = value < 1e12 ? value * 1000 : value
-    const date = new Date(ms)
-    return Number.isNaN(date.getTime()) ? null : date.toISOString()
-  }
-  return null
-}
-
-function withExpiry(loggedIn: boolean, expiresAt: string | null): LoginStatus {
-  return {
-    loggedIn,
-    expiresAt,
-    expired: expiresAt !== null && new Date(expiresAt).getTime() < Date.now()
-  }
-}
-
 /**
  * Decode a JWT's payload claims. The claims object itself stays inside
- * this module's callers here: only single, named claims (an expiry, an
- * email) are ever read out of it, and the token value never leaves.
+ * this module's callers here: only single, named claims (an email, for
+ * the identity below) are ever read out of it, and the token value never
+ * leaves.
  */
 function jwtPayload(token: unknown): Record<string, unknown> | null {
   if (!nonEmptyString(token)) return null
@@ -89,23 +81,12 @@ function jwtPayload(token: unknown): Record<string, unknown> | null {
   }
 }
 
-/**
- * The `exp` claim of a JWT, as an ISO string; null when the token is not a
- * readable JWT. Codex records no plain expiry field in auth.json — the
- * expiry lives in the id/access token itself (Orca reads it the same way).
- * Only the exp claim is decoded; the token value never leaves this module.
- */
-function jwtExpiresAt(token: unknown): string | null {
-  const payload = jwtPayload(token)
-  return payload ? readExpiresAt(payload['exp']) : null
-}
-
 function claudeStatus(accountDir: string): LoginStatus {
   const data = readJsonFile(join(accountDir, '.credentials.json'))
   if (!isRecord(data)) return NOT_LOGGED_IN
   const oauth = data['claudeAiOauth']
   if (!isRecord(oauth)) return NOT_LOGGED_IN
-  return withExpiry(nonEmptyString(oauth['accessToken']), readExpiresAt(oauth['expiresAt']))
+  return { loggedIn: nonEmptyString(oauth['accessToken']) }
 }
 
 function codexStatus(accountDir: string): LoginStatus {
@@ -114,12 +95,7 @@ function codexStatus(accountDir: string): LoginStatus {
   const tokens = data['tokens']
   const apiKey = nonEmptyString(data['OPENAI_API_KEY'])
   const accessToken = isRecord(tokens) && nonEmptyString(tokens['access_token'])
-  const expiresAt = isRecord(tokens)
-    ? (readExpiresAt(tokens['expires_at'] ?? tokens['expiresAt']) ??
-      jwtExpiresAt(tokens['id_token']) ??
-      jwtExpiresAt(tokens['access_token']))
-    : readExpiresAt(data['expires_at'])
-  return withExpiry(apiKey || accessToken, expiresAt)
+  return { loggedIn: apiKey || accessToken }
 }
 
 /**
@@ -141,11 +117,12 @@ function codexStatus(accountDir: string): LoginStatus {
  * - `jetski_state.pbtxt` and friends under .gemini/antigravity-cli/
  *   exist after any agy run, signed in or not, so they prove nothing
  *   and are deliberately not used.
- * No expiry is recorded in the file store, so expiresAt stays null.
+ * Presence is the whole test, as with the other providers: LoginStatus
+ * carries no expiry for anyone (see the semantics note at the top).
  */
 function agyStatus(accountDirPath: string): LoginStatus {
   const tokenPath = join(accountDirPath, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
-  return withExpiry(existsSync(tokenPath), null)
+  return { loggedIn: existsSync(tokenPath) }
 }
 
 export function getLoginStatus(provider: AgentKind, accountName: string): LoginStatus {
