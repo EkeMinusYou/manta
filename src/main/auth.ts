@@ -24,8 +24,9 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false, expiresAt: null, expired: 
  * - Claude Code: `<account>/.credentials.json`, `claudeAiOauth.accessToken`
  *   (plus `claudeAiOauth.expiresAt` when present).
  * - Codex: `<account>/auth.json`, either `OPENAI_API_KEY` (API-key auth) or
- *   `tokens.access_token` (ChatGPT OAuth), plus `tokens.expires_at` when
- *   present.
+ *   `tokens.access_token` (ChatGPT OAuth). Expiry comes from
+ *   `tokens.expires_at` when recorded, else from the `exp` claim of the
+ *   stored id/access token (real auth.json files record no plain expiry).
  */
 function readJsonFile(path: string): unknown {
   try {
@@ -68,6 +69,26 @@ function withExpiry(loggedIn: boolean, expiresAt: string | null): LoginStatus {
   }
 }
 
+/**
+ * The `exp` claim of a JWT, as an ISO string; null when the token is not a
+ * readable JWT. Codex records no plain expiry field in auth.json — the
+ * expiry lives in the id/access token itself (Orca reads it the same way).
+ * Only the exp claim is decoded; the token value never leaves this module.
+ */
+function jwtExpiresAt(token: unknown): string | null {
+  if (!nonEmptyString(token)) return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      exp?: unknown
+    }
+    return readExpiresAt(payload.exp)
+  } catch {
+    return null
+  }
+}
+
 function claudeStatus(accountDir: string): LoginStatus {
   const data = readJsonFile(join(accountDir, '.credentials.json'))
   if (!isRecord(data)) return NOT_LOGGED_IN
@@ -83,7 +104,9 @@ function codexStatus(accountDir: string): LoginStatus {
   const apiKey = nonEmptyString(data['OPENAI_API_KEY'])
   const accessToken = isRecord(tokens) && nonEmptyString(tokens['access_token'])
   const expiresAt = isRecord(tokens)
-    ? readExpiresAt(tokens['expires_at'] ?? tokens['expiresAt'])
+    ? (readExpiresAt(tokens['expires_at'] ?? tokens['expiresAt']) ??
+      jwtExpiresAt(tokens['id_token']) ??
+      jwtExpiresAt(tokens['access_token']))
     : readExpiresAt(data['expires_at'])
   return withExpiry(apiKey || accessToken, expiresAt)
 }

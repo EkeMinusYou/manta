@@ -14,7 +14,9 @@ import {
   accountEnv,
   accountExists,
   createAccount,
-  isValidAccountName
+  isValidAccountName,
+  MAX_NAME_LENGTH,
+  writeJsonFileAtomic
 } from './accounts'
 import type { LoginStatus } from './auth'
 
@@ -84,7 +86,7 @@ export function botWorkspaceDir(name: string): string {
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
 
 export function isValidBotName(name: string): boolean {
-  return NAME_RE.test(name)
+  return name.length <= MAX_NAME_LENGTH && NAME_RE.test(name)
 }
 
 /** Environment overrides that pin an agent process to the bot's account folder. */
@@ -93,7 +95,7 @@ export function agentEnv(bot: BotDefinition): Record<string, string> {
 }
 
 function writeBot(bot: BotDefinition): void {
-  writeFileSync(join(botDir(bot.name), 'bot.json'), JSON.stringify(bot, null, 2) + '\n')
+  writeJsonFileAtomic(join(botDir(bot.name), 'bot.json'), bot)
 }
 
 /**
@@ -134,6 +136,18 @@ function readBot(name: string): BotDefinition | null {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as BotDefinition
     if (parsed.name !== name) return null
+    // A field an older or hand-edited bot.json got wrong reads as its
+    // default instead of losing the whole bot (the way Orca's record
+    // schema defaults malformed fields). Only the identity fields — the
+    // name above and the agent kind here — are non-negotiable.
+    if (parsed.agent !== 'claude-code' && parsed.agent !== 'codex') return null
+    if (parsed.permissionMode !== 'ask' && parsed.permissionMode !== 'full') {
+      parsed.permissionMode = 'ask'
+    }
+    if (!Array.isArray(parsed.projects)) parsed.projects = []
+    if (!Array.isArray(parsed.workers)) parsed.workers = []
+    if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
+    if (typeof parsed.createdAt !== 'string') parsed.createdAt = ''
     if (typeof parsed.account !== 'string' || parsed.account === '') {
       migrateLegacyAccount(parsed)
     }
@@ -155,7 +169,9 @@ export function listBots(): BotDefinition[] {
 
 export function createBot(input: CreateBotInput): BotDefinition {
   if (!isValidBotName(input.name)) {
-    throw new Error(`Invalid bot name: ${input.name} (use lowercase letters, digits, hyphens)`)
+    throw new Error(
+      `Invalid bot name: ${input.name} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
+    )
   }
   // The account is always an explicit choice: an existing account of this
   // bot's provider, or a new name the owner typed. A bot is never created
@@ -187,8 +203,17 @@ export function createBot(input: CreateBotInput): BotDefinition {
   mkdirSync(join(dir, 'memory'), { recursive: true })
   mkdirSync(botWorkspaceDir(input.name), { recursive: true })
   writeBot(bot)
-  writeFileSync(join(dir, 'SOUL.md'), `# ${input.name}\n\nPersona and tone for this bot.\n`)
-  writeFileSync(join(dir, 'MEMORY.md'), `# Memory\n\nDurable facts this bot should remember.\n`)
+  // Seed wording follows Orca's bot home seeds: the soul seed tells the
+  // owner what to write, the memory seed states the one-fact-per-line
+  // format the loader expects.
+  writeFileSync(
+    join(dir, 'SOUL.md'),
+    `# ${input.name}\n\nDescribe ${input.name} here: what it is for, how it talks, and what it must never do.\n`
+  )
+  writeFileSync(
+    join(dir, 'MEMORY.md'),
+    `# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n`
+  )
 
   return bot
 }

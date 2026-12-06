@@ -27,6 +27,13 @@ function baseEnv(bot: BotDefinition): NodeJS.ProcessEnv {
   return { ...process.env, ...agentEnv(bot), PATH: spawnPath() }
 }
 
+/**
+ * How many lines of MEMORY.md are loaded into a session's instructions.
+ * Mirrors Orca's BOT_MEMORY_INDEX_LINE_CAP: the index stays small enough
+ * to hand the agent every start; the rest stays in the file.
+ */
+const MEMORY_LOAD_LINE_CAP = 200
+
 /** The bot's persona/memory files, used as instructions for its agent. */
 function botInstructions(bot: BotDefinition): string {
   const dir = botDir(bot.name)
@@ -34,7 +41,15 @@ function botInstructions(bot: BotDefinition): string {
   for (const file of ['SOUL.md', 'MEMORY.md']) {
     const path = join(dir, file)
     if (existsSync(path)) {
-      const body = readFileSync(path, 'utf8').trim()
+      let body = readFileSync(path, 'utf8').trim()
+      if (file === 'MEMORY.md' && body) {
+        const lines = body.split('\n')
+        if (lines.length > MEMORY_LOAD_LINE_CAP) {
+          body =
+            lines.slice(0, MEMORY_LOAD_LINE_CAP).join('\n') +
+            `\n[${lines.length - MEMORY_LOAD_LINE_CAP} more lines in MEMORY.md]`
+        }
+      }
       if (body) parts.push(body)
     }
   }
@@ -96,6 +111,12 @@ function approvalDetail(input: Record<string, unknown>): string {
 class ClaudeSession implements BotSession {
   private child: ChildProcess | null = null
   private buffer = ''
+  /** The child's last stderr output, kept so an unexpected exit can say why. */
+  private stderrTail = ''
+  /** True between a send and its result; an exit inside that window is a failure. */
+  private turnActive = false
+  /** Set by dispose(): an exit it causes is expected and stays silent. */
+  private disposed = false
   /** requestId → the tool input as received, echoed back as updatedInput on allow. */
   private pendingApprovals = new Map<string, Record<string, unknown>>()
 
@@ -132,21 +153,40 @@ class ClaudeSession implements BotSession {
     const instructions = botInstructions(this.bot)
     if (instructions) args.push('--append-system-prompt', instructions)
 
+    this.stderrTail = ''
     const child = spawn(binary, args, {
       cwd: botWorkspaceDir(this.bot.name),
       env: baseEnv(this.bot)
     })
     child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
+    // stderr is drained (an unread pipe can fill and block the child) and
+    // its tail kept for the unexpected-exit message below.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
+    })
     child.on('error', (err) => {
+      this.turnActive = false
       this.emit({ type: 'error', message: String(err) })
       this.emit({ type: 'turn_end' })
     })
-    child.on('exit', () => {
+    child.on('exit', (code) => {
       if (this.child === child) this.child = null
       for (const requestId of this.pendingApprovals.keys()) {
         this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
       }
       this.pendingApprovals.clear()
+      if (!this.disposed && this.turnActive) {
+        // The process died mid-turn without a result: say so, with what it
+        // printed last, instead of the reply silently stopping.
+        const tail = this.stderrTail.trim()
+        this.emit({
+          type: 'error',
+          message:
+            `Claude Code process exited unexpectedly (code ${code ?? 'unknown'}).` +
+            (tail ? `\n${tail}` : '')
+        })
+      }
+      this.turnActive = false
       this.emit({ type: 'exit' })
     })
     this.child = child
@@ -202,6 +242,7 @@ class ClaudeSession implements BotSession {
     ) {
       this.emit({ type: 'text', text: msg.event.delta.text })
     } else if (msg.type === 'result') {
+      this.turnActive = false
       if (msg.is_error) {
         this.emit({
           type: 'error',
@@ -279,6 +320,7 @@ class ClaudeSession implements BotSession {
   send(text: string): void {
     const child = this.ensure()
     if (!child) return
+    this.turnActive = true
     this.writeLine({
       type: 'user',
       message: { role: 'user', content: [{ type: 'text', text }] }
@@ -286,6 +328,8 @@ class ClaudeSession implements BotSession {
   }
 
   dispose(): void {
+    this.disposed = true
+    this.turnActive = false
     this.pendingApprovals.clear()
     this.child?.kill()
     this.child = null
@@ -307,6 +351,10 @@ class CodexSession implements BotSession {
   private buffer = ''
   private sawTurnEnd = false
   private timer: NodeJS.Timeout | null = null
+  /** The running child's last stderr output, kept so a failed exit can say why. */
+  private stderrTail = ''
+  /** Set by dispose(): the exit it causes is expected and stays silent. */
+  private disposed = false
 
   constructor(
     private bot: BotDefinition,
@@ -358,12 +406,18 @@ class CodexSession implements BotSession {
 
     this.buffer = ''
     this.sawTurnEnd = false
+    this.stderrTail = ''
     const child = spawn(binary, args, {
       cwd: workspace,
       env: baseEnv(this.bot),
       detached: true
     })
     this.running = child
+    // stderr is drained (an unread pipe can fill and block the child) and
+    // its tail kept for the failed-exit message below.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
+    })
     // An unauthenticated Codex can stall for minutes instead of failing, so a
     // turn gets a hard limit: kill the whole process tree and surface it.
     this.clearTimer()
@@ -389,9 +443,14 @@ class CodexSession implements BotSession {
     child.on('exit', (code) => {
       this.clearTimer()
       if (this.running === child) this.running = null
-      if (!this.sawTurnEnd) {
+      if (!this.sawTurnEnd && !this.disposed) {
         if (code !== 0) {
-          this.emit({ type: 'error', message: `Codex exited with code ${code ?? 'unknown'}.` })
+          const tail = this.stderrTail.trim()
+          this.emit({
+            type: 'error',
+            message:
+              `Codex exited with code ${code ?? 'unknown'}.` + (tail ? `\n${tail}` : '')
+          })
         }
         this.emit({ type: 'turn_end' })
       }
@@ -437,6 +496,7 @@ class CodexSession implements BotSession {
   }
 
   dispose(): void {
+    this.disposed = true
     this.clearTimer()
     if (this.running) this.killTree(this.running)
     this.running = null

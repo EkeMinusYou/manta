@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -62,11 +63,26 @@ export function accountDir(provider: AgentKind, name: string): string {
   return join(providerDir(provider), name)
 }
 
-// Same naming rules as bot names (see isValidBotName in bots.ts).
+// Same naming rules as bot names (see isValidBotName in bots.ts). The
+// length cap follows Orca's BOT_NAME_MAX_LENGTH: a name becomes a folder
+// name and is written into the bot's files, so it stays short.
+export const MAX_NAME_LENGTH = 64
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
 
 export function isValidAccountName(name: string): boolean {
-  return NAME_RE.test(name)
+  return name.length <= MAX_NAME_LENGTH && NAME_RE.test(name)
+}
+
+/**
+ * Write a small JSON state file whole-or-not-at-all: write to a temp file
+ * in the same folder, then rename over the target, so a crash mid-write
+ * leaves the previous file intact instead of a torn one the reader would
+ * have to drop. (Orca's bot home writes are durable the same way.)
+ */
+export function writeJsonFileAtomic(path: string, value: unknown): void {
+  const tmp = `${path}.tmp-${process.pid}`
+  writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n')
+  renameSync(tmp, path)
 }
 
 function readAccount(provider: AgentKind, name: string): AccountDefinition | null {
@@ -109,7 +125,7 @@ export function listAccounts(provider?: AgentKind): AccountDefinition[] {
 export function createAccount(input: CreateAccountInput): AccountDefinition {
   if (!isValidAccountName(input.name)) {
     throw new Error(
-      `Invalid account name: ${input.name} (use lowercase letters, digits, hyphens)`
+      `Invalid account name: ${input.name} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
     )
   }
   const dir = accountDir(input.provider, input.name)
@@ -122,7 +138,7 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
     createdAt: new Date().toISOString()
   }
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'account.json'), JSON.stringify(account, null, 2) + '\n')
+  writeJsonFileAtomic(join(dir, 'account.json'), account)
   return account
 }
 
