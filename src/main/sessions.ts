@@ -17,6 +17,18 @@ import {
 import { AcpPeer, AcpRpcError } from './acp'
 import { guardBotMemory, readBotMemoryText } from './bot-memory'
 import {
+  claudeTranscriptExists,
+  createClaudeUserMessageQueue,
+  loadClaudeAgentSdk,
+  type ClaudeAgentSdkModule,
+  type ClaudeCanUseTool,
+  type ClaudePermissionResult,
+  type ClaudePermissionUpdate,
+  type ClaudeSdkMessage,
+  type ClaudeSdkQuery,
+  type ClaudeUserMessageQueue
+} from './claude-sdk'
+import {
   classifyAgyNotice,
   classifyCrash,
   classifyFailureText,
@@ -352,21 +364,20 @@ function suggestedRules(suggestions: unknown): PermissionRule[] {
 
 /**
  * The addRules suggestions rewritten to session destination, for the
- * control_response's updatedPermissions: the CLI then applies the same
- * rules for the rest of this process's life, while Manta's own store
- * (permissions.json) is what carries them across restarts. The rewrite
- * is Orca's own move for its "allow for session" answer — suggestions
- * point at settings files by default, which a host answering on the
- * owner's behalf must not write silently.
+ * answer's updatedPermissions: the CLI then applies the same rules
+ * for the rest of this session's life, while Manta's own store
+ * (permissions.json) is what carries them across restarts. The
+ * rewrite is Orca's own move for its "allow for session" answer —
+ * suggestions point at settings files by default, which a host
+ * answering on the owner's behalf must not write silently.
  */
-function sessionScopedUpdates(suggestions: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(suggestions)) return []
-  return suggestions
-    .filter(
-      (suggestion): suggestion is Record<string, unknown> =>
-        isRecord(suggestion) && suggestion['type'] === 'addRules'
-    )
-    .map((suggestion) => ({ ...suggestion, destination: 'session' }))
+function sessionScopedUpdates(
+  suggestions: ClaudePermissionUpdate[] | undefined
+): ClaudePermissionUpdate[] {
+  if (!suggestions) return []
+  return suggestions.flatMap((suggestion) =>
+    suggestion.type === 'addRules' ? [{ ...suggestion, destination: 'session' as const }] : []
+  )
 }
 
 /**
@@ -426,13 +437,21 @@ interface PendingApproval {
   /** Rules stored for the bot if the owner picks 常に許可. */
   persistRules?: PermissionRule[]
   /** updatedPermissions sent with an always-allow answer, when any. */
-  updatedPermissions?: Record<string, unknown>[]
+  updatedPermissions?: ClaudePermissionUpdate[]
+  /**
+   * Settles the SDK's canUseTool promise: a PermissionResult answers
+   * the request; null writes no response (the request was withdrawn,
+   * superseded by a stop, or the session went away).
+   */
+  settle: (result: ClaudePermissionResult | null) => void
 }
 
 /** A pending AskUserQuestion request, held until the owner answers or dismisses it. */
 interface PendingQuestion {
   input: Record<string, unknown>
   toolUseId?: string
+  /** Settles the SDK's canUseTool promise, like PendingApproval's. */
+  settle: (result: ClaudePermissionResult | null) => void
 }
 
 /** Cap for a tool result shown in the chat's expandable detail. */
@@ -465,13 +484,17 @@ function toolResultText(content: unknown): string {
 }
 
 /**
- * Claude Code runs as one long-lived process per bot, speaking stream-json.
- * The process cwd is the bot home (the Orca shape), so the agent can read
- * and update its own SOUL.md / MEMORY.md / memory/ files during the
- * session; CLAUDE.md in the home imports the generated AGENTS.md pointer.
- * CLAUDE_CONFIG_DIR points at the folder of the account assigned to the
- * bot — outside the home, and never named in anything the bot reads — so
- * login state stays with the account and sessions stay per bot.
+ * Claude Code runs as one long-lived session per bot, driven through
+ * the Claude Agent SDK (the transport Orca uses): the SDK owns the
+ * CLI process and its stream-json protocol, and this session maps its
+ * messages onto Manta's events. The query's cwd is the bot home (the
+ * Orca shape), so the agent can read and update its own SOUL.md /
+ * MEMORY.md / memory/ files during the session; CLAUDE.md in the home
+ * imports the generated AGENTS.md pointer. CLAUDE_CONFIG_DIR — part
+ * of the account env the query is created with — points at the folder
+ * of the account assigned to the bot, outside the home and never
+ * named in anything the bot reads, so login state stays with the
+ * account and sessions stay per bot.
  */
 /** Shown when a stored provider session turns out to be gone and the turn is retried fresh. */
 const RESUME_RESTARTED_NOTICE =
@@ -507,13 +530,28 @@ const TURN_STOPPED_NOTICE = 'The turn was stopped.'
 const CLAUDE_STOP_GRACE_MS = 3000
 
 class ClaudeSession implements BotSession {
-  private child: ChildProcess | null = null
-  private buffer = ''
-  /** The child's last stderr output, kept so an unexpected exit can say why. */
+  /** The live SDK query for this bot, or null between processes. */
+  private sdkQuery: ClaudeSdkQuery | null = null
+  /** The inbox feeding the live query's user messages. */
+  private inbox: ClaudeUserMessageQueue | null = null
+  /** Aborts the live query's process when the session is torn down. */
+  private abort: AbortController | null = null
+  /**
+   * Increments every time a query is created or torn down; a reader
+   * loop whose generation no longer matches ignores its own end (its
+   * query was replaced — the resume fallback and the stop grace kill
+   * both work that way).
+   */
+  private generation = 0
+  /** The in-flight query creation, shared by sends that race it. */
+  private starting: Promise<boolean> | null = null
+  /** Whether the live query's CLI sent its system init (spawn worked). */
+  private initSeen = false
+  /** The CLI's last stderr output, kept so an unexpected end can say why. */
   private stderrTail = ''
-  /** True between a send and its result; an exit inside that window is a failure. */
+  /** True between a send and its result; an end inside that window is a failure. */
   private turnActive = false
-  /** Set by dispose(): an exit it causes is expected and stays silent. */
+  /** Set by dispose(): an end it causes is expected and stays silent. */
   private disposed = false
   /** requestId → the pending can_use_tool request, held until the owner answers. */
   private pendingApprovals = new Map<string, PendingApproval>()
@@ -524,16 +562,14 @@ class ClaudeSession implements BotSession {
   /** The provider session id, learned from the CLI and persisted per bot. */
   private sessionId: string | null = null
   private sessionIdLoaded = false
-  /** Whether the current child was spawned with --resume. */
+  /** Whether the live query was created with `resume`. */
   private spawnResumed = false
   /** A failed resume is retried fresh at most once per incident. */
   private resumeRetried = false
   /** The user text of the turn in flight, so a failed resume can re-send it. */
   private pendingText: string | null = null
-  /** Whether any assistant text has been emitted for the turn in flight. */
+  /** Whether any assistant output has been emitted for the turn in flight. */
   private textThisTurn = false
-  /** Children whose exit was already handled by the resume fallback. */
-  private silenced = new WeakSet<ChildProcess>()
   /** Tool calls announced in the stream whose result has not arrived yet. */
   private pendingTools = new Map<string, { tool: string; summary: string }>()
   /**
@@ -545,241 +581,320 @@ class ClaudeSession implements BotSession {
   private limitResetsAt: string | null = null
   /** True between the owner's stop and the turn's finalization. */
   private stopping = false
-  /** Grace timer for an interrupt the CLI never answers; kills the child. */
+  /** Grace timer for an interrupt the CLI never answers; closes the query. */
   private stopTimer: NodeJS.Timeout | null = null
-  /** Counter for host-initiated control request ids. */
-  private stopCounter = 0
 
   constructor(
     private bot: BotDefinition,
     private emit: Emit
   ) {}
 
-  private ensure(): ChildProcess | null {
-    if (this.child && !this.child.killed) return this.child
+  /**
+   * Make sure a query exists, creating one when the session has none.
+   * Resolves false when the turn cannot start at all (no CLI, SDK
+   * failed to load) — the failure has already been emitted, with a
+   * turn_end, in that case.
+   */
+  private ensureStarted(): Promise<boolean> {
+    if (this.sdkQuery) return Promise.resolve(true)
+    if (this.starting) return this.starting
     const binary = resolveAgentBinary('claude-code')
     if (!binary) {
+      this.turnActive = false
       this.emit({
         type: 'error',
         message: 'Claude Code (claude) was not found on this machine.',
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
-      return null
+      return Promise.resolve(false)
     }
-    const args = [
-      '-p',
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      '--permission-mode',
-      this.bot.permissionMode === 'full' ? 'bypassPermissions' : 'default'
-    ]
-    if (this.bot.permissionMode !== 'full') {
-      // Without this flag the CLI never emits can_use_tool control requests:
-      // tools that resolve to "ask" are auto-denied instead. With it, the
-      // permission decision is delegated to this host over stdin/stdout.
-      args.push('--permission-prompt-tool', 'stdio')
-    }
-    // The bot's chosen model, when it has one (a launch-time choice:
-    // changing it drops the session, like an account switch).
-    if (this.bot.model) args.push('--model', this.bot.model)
-    const instructions = botInstructions(this.bot)
-    if (instructions) args.push('--append-system-prompt', instructions)
+    const starting = this.startQuery(binary).finally(() => {
+      if (this.starting === starting) this.starting = null
+    })
+    this.starting = starting
+    return starting
+  }
+
+  /**
+   * Create the SDK query for this bot. The options are Orca's launch
+   * shape (claude-structured launch resolution + permission options):
+   * the claude_code system-prompt preset with the bot's instructions
+   * appended, partial messages on, ask mode as the SDK's typed
+   * 'default' permission mode with canUseTool answering, full access
+   * as the `dangerously-skip-permissions` extra arg (the typed
+   * bypassPermissions emits a flag older binaries reject). The env is
+   * the account's, so CLAUDE_CONFIG_DIR is the account folder and the
+   * physical separation invariant holds exactly as it did for the
+   * hand-spawned process.
+   */
+  private async startQuery(binary: string): Promise<boolean> {
     if (!this.sessionIdLoaded) {
       this.sessionId = loadProviderSession(this.bot.name).claudeSessionId ?? null
       this.sessionIdLoaded = true
     }
-    // Resume the provider conversation when a previous run left a session
-    // id behind (app restart, or this process died earlier). The journal in
-    // the bot folder is the record either way; this only restores the
-    // agent's own context.
-    this.spawnResumed = this.sessionId !== null
-    if (this.sessionId) args.push('--resume', this.sessionId)
+    // Resume only a session whose transcript exists under THIS
+    // account's config dir (Orca validates the same way before it lets
+    // a launch resume). A stored id with no transcript is one the
+    // provider has forgotten — or another account's — and resuming it
+    // would fail the turn; drop it and start fresh instead. The
+    // journal in the bot folder is the record either way; this only
+    // restores the agent's own context.
+    let resumeId: string | null = null
+    if (this.sessionId) {
+      const configDir = agentEnv(this.bot)['CLAUDE_CONFIG_DIR']
+      if (!configDir || claudeTranscriptExists(configDir, this.sessionId)) {
+        resumeId = this.sessionId
+      } else {
+        this.sessionId = null
+        saveProviderSession(this.bot.name, { claudeSessionId: undefined })
+        this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+      }
+    }
+    this.spawnResumed = resumeId !== null
 
     // The home the agent is about to run in: today's daily notes file
     // exists and the generated pointer files are current.
     ensureBotMemoryFiles(this.bot)
     writeBotHomePointers(this.bot)
     this.stderrTail = ''
-    const child = spawn(binary, args, {
-      cwd: botDir(this.bot.name),
-      env: baseEnv(this.bot)
-    })
-    child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
-    // stderr is drained (an unread pipe can fill and block the child) and
-    // its tail kept for the unexpected-exit message below.
-    child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
-    })
-    child.on('error', (err) => {
-      if (this.silenced.has(child)) return
-      // An error while a stop is being finalized is the stop landing,
-      // not a failure: finish the stop instead of reporting it.
-      if (this.stopping && !this.disposed) {
-        if (this.child === child) this.child = null
-        this.finishStop()
-        return
-      }
-      this.turnActive = false
-      this.emit({ type: 'error', message: String(err), failure: classifySpawnError(err) })
-      this.emit({ type: 'turn_end' })
-    })
-    child.on('exit', (code) => {
-      if (this.silenced.has(child)) return
-      if (this.child === child) this.child = null
-      // The process died while a stop was in flight (the interrupt made
-      // it exit, or it was already on its way out): that is the stop
-      // landing, not an unexpected exit and not a forgotten resume.
-      if (this.stopping && !this.disposed) {
-        this.finishStop()
-        return
-      }
-      for (const requestId of this.pendingApprovals.keys()) {
-        this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
-      }
-      this.pendingApprovals.clear()
-      for (const requestId of this.pendingQuestions.keys()) {
-        this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
-      }
-      this.pendingQuestions.clear()
-      this.pendingTools.clear()
-      // A resume the provider no longer knows fails before any reply: retry
-      // the turn on a fresh session instead of reporting an error.
-      if (!this.disposed && this.turnActive && this.tryResumeFallback()) return
-      if (!this.disposed && this.turnActive) {
-        // The process died mid-turn without a result: say so, with what it
-        // printed last, instead of the reply silently stopping. The tail
-        // rides as the failure's expandable detail (the journal keeps it
-        // inline); its own text may name the real cause, which outranks
-        // the bare fact of the crash.
-        const tail = this.stderrTail.trim()
-        this.emit({
-          type: 'error',
-          message: `Claude Code process exited unexpectedly (code ${code ?? 'unknown'}).`,
-          failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
-        })
-      }
-      this.turnActive = false
-      this.emit({ type: 'exit' })
-    })
-    this.child = child
-    return child
-  }
+    this.initSeen = false
 
-  private writeLine(value: unknown): void {
-    this.child?.stdin?.write(JSON.stringify(value) + '\n')
-  }
-
-  private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString('utf8')
-    let index = this.buffer.indexOf('\n')
-    while (index >= 0) {
-      const line = this.buffer.slice(0, index)
-      this.buffer = this.buffer.slice(index + 1)
-      if (line.trim()) this.handleLine(line)
-      index = this.buffer.indexOf('\n')
-    }
-  }
-
-  private handleLine(line: string): void {
-    let msg: {
-      type?: string
-      request_id?: string
-      session_id?: string
-      request?: {
-        subtype?: string
-        tool_name?: string
-        input?: unknown
-        description?: string
-        permission_suggestions?: unknown
-        tool_use_id?: string
-        suppress_always_allow_rule?: boolean
-      }
-      event?: { type?: string; delta?: { type?: string; text?: string } }
-      message?: { role?: string; content?: unknown }
-      is_error?: boolean
-      result?: unknown
-      rate_limit_info?: { status?: string; resetsAt?: number }
-    }
+    let sdk: ClaudeAgentSdkModule
     try {
-      msg = JSON.parse(line) as typeof msg
-    } catch {
+      sdk = await loadClaudeAgentSdk()
+    } catch (err) {
+      if (this.disposed) return false
+      this.turnActive = false
+      this.emit({
+        type: 'error',
+        message: `Claude Agent SDK failed to load: ${err instanceof Error ? err.message : String(err)}`,
+        failure: classifySpawnError(err instanceof Error ? err : new Error(String(err)))
+      })
+      this.emit({ type: 'turn_end' })
+      return false
+    }
+    if (this.disposed) return false
+
+    const inbox = createClaudeUserMessageQueue()
+    const abort = new AbortController()
+    const fullAccess = this.bot.permissionMode === 'full'
+    const instructions = botInstructions(this.bot)
+    const query = sdk.query({
+      prompt: inbox.messages,
+      options: {
+        cwd: botDir(this.bot.name),
+        env: baseEnv(this.bot),
+        pathToClaudeCodeExecutable: binary,
+        includePartialMessages: true,
+        systemPrompt: instructions
+          ? { type: 'preset', preset: 'claude_code', append: instructions }
+          : { type: 'preset', preset: 'claude_code' },
+        ...(this.bot.model ? { model: this.bot.model } : {}),
+        ...(resumeId ? { resume: resumeId } : {}),
+        ...(fullAccess
+          ? { extraArgs: { 'dangerously-skip-permissions': null } }
+          : { permissionMode: 'default' as const }),
+        canUseTool: this.canUseTool,
+        // User dialogs (the CLI asking the owner something outside a
+        // tool call) are not a Manta surface: decline them, as Orca's
+        // structured launch does, and keep the supported list empty.
+        onUserDialog: () => Promise.resolve({ behavior: 'cancelled' as const }),
+        supportedDialogKinds: [],
+        stderr: (data: string) => {
+          this.stderrTail = (this.stderrTail + data).slice(-1000)
+        },
+        abortController: abort
+      }
+    })
+    const generation = ++this.generation
+    this.inbox = inbox
+    this.abort = abort
+    this.sdkQuery = query
+    void this.readLoop(query, generation)
+    return true
+  }
+
+  /**
+   * Drain one query's messages into the session's events until the
+   * query ends (process exit, close, or a transport failure), then run
+   * the end-of-transport handling — unless this loop's query was
+   * already replaced, in which case its end is expected and silent.
+   */
+  private async readLoop(query: ClaudeSdkQuery, generation: number): Promise<void> {
+    let failure: Error | null = null
+    try {
+      for await (const message of query) {
+        if (generation !== this.generation) return
+        this.handleMessage(message)
+      }
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err))
+    }
+    if (generation !== this.generation || this.disposed) return
+    this.handleTransportEnd(failure)
+  }
+
+  /**
+   * The query's message stream ended. Mirrors what the hand-rolled
+   * transport did on process exit/error: a stop in flight finalizes as
+   * a stop; a failure before the CLI ever initialized is a spawn-class
+   * failure (error + turn_end); a death mid-turn is an error carrying
+   * the stderr tail; an idle death is a plain exit.
+   */
+  private handleTransportEnd(failure: Error | null): void {
+    this.sdkQuery = null
+    this.inbox = null
+    this.abort = null
+    if (this.stopping && !this.disposed) {
+      this.finishStop()
       return
     }
-    if (msg.type === 'system' && typeof msg.session_id === 'string' && msg.session_id) {
-      // The init message names the provider session; keep it for resume.
-      this.learnSessionId(msg.session_id)
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(null)
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
     }
-    if (msg.type === 'rate_limit_event') {
-      // A rejected limit window is announced before the turn's error
-      // result arrives; keep its reset (epoch seconds) for the failure
-      // classification below, whose text may name no reset of its own.
-      const info = msg.rate_limit_info
-      if (info?.status === 'rejected' && typeof info.resetsAt === 'number' && info.resetsAt > 0) {
-        this.limitResetsAt = new Date(info.resetsAt * 1000).toISOString()
-      }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(null)
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
     }
-    if (msg.type === 'control_request') {
-      this.handleControlRequest(msg.request_id, msg.request)
-    } else if (msg.type === 'control_cancel_request') {
-      // The CLI withdrew a request (e.g. the turn moved on): drop the prompt.
-      if (typeof msg.request_id === 'string') {
-        if (this.pendingApprovals.delete(msg.request_id)) {
-          this.emit({ type: 'approval_resolved', requestId: msg.request_id, decision: 'dismissed' })
-        } else if (this.pendingQuestions.delete(msg.request_id)) {
-          this.emit({ type: 'question_resolved', requestId: msg.request_id, outcome: 'dismissed' })
+    this.pendingQuestions.clear()
+    this.pendingTools.clear()
+    if (failure && !this.initSeen) {
+      // The query died before the CLI ever initialized: it never
+      // started, so this is the spawn-error path, not a crash.
+      this.turnActive = false
+      this.emit({ type: 'error', message: failure.message, failure: classifySpawnError(failure) })
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    if (this.turnActive) {
+      // The process died mid-turn without a result: say so, with what
+      // it printed last, instead of the reply silently stopping. The
+      // tail rides as the failure's expandable detail (the journal
+      // keeps it inline); its own text may name the real cause, which
+      // outranks the bare fact of the crash.
+      const tail = this.stderrTail.trim()
+      this.emit({
+        type: 'error',
+        message: 'Claude Code process exited unexpectedly.',
+        failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
+      })
+    }
+    this.turnActive = false
+    this.emit({ type: 'exit' })
+  }
+
+  /** End the live query without emitting anything (dispose / restart paths). */
+  private teardownQuery(): void {
+    this.generation++
+    const query = this.sdkQuery
+    const inbox = this.inbox
+    const abort = this.abort
+    this.sdkQuery = null
+    this.inbox = null
+    this.abort = null
+    inbox?.end()
+    try {
+      abort?.abort()
+    } catch {
+      // An already-aborted controller: nothing to do.
+    }
+    try {
+      query?.close()
+    } catch {
+      // The query was already closed.
+    }
+  }
+
+  /** Map one SDK message onto the session's TurnEvent kinds. */
+  private handleMessage(msg: ClaudeSdkMessage): void {
+    switch (msg.type) {
+      case 'system':
+        if (msg.subtype === 'init') {
+          // The init message names the provider session; keep it for resume.
+          this.initSeen = true
+          if (msg.session_id) this.learnSessionId(msg.session_id)
         }
-      }
-    } else if (
-      (msg.type === 'assistant' || msg.type === 'user') &&
-      Array.isArray(msg.message?.content)
-    ) {
-      // Complete messages carry the tool blocks the text deltas skip:
-      // tool_use in assistant messages, tool_result in user messages.
-      this.handleContentBlocks(msg.message.content, msg.type)
-    } else if (
-      msg.type === 'stream_event' &&
-      msg.event?.type === 'content_block_delta' &&
-      msg.event.delta?.type === 'text_delta' &&
-      typeof msg.event.delta.text === 'string'
-    ) {
-      this.textThisTurn = true
-      this.emit({ type: 'text', text: msg.event.delta.text })
-    } else if (msg.type === 'result') {
-      // A result while stopping is the interrupt landing (the CLI ends
-      // an interrupted turn with an error_during_execution result): the
-      // stop finalizes the turn, with no error shown and no resume
-      // fallback — the session is alive and keeps its context.
-      if (this.stopping) {
-        this.finishStop()
+        return
+      case 'rate_limit_event': {
+        // A rejected limit window is announced before the turn's error
+        // result arrives; keep its reset (epoch seconds) for the
+        // failure classification below, whose text may name no reset
+        // of its own.
+        const info = msg.rate_limit_info
+        if (info.status === 'rejected' && typeof info.resetsAt === 'number' && info.resetsAt > 0) {
+          this.limitResetsAt = new Date(info.resetsAt * 1000).toISOString()
+        }
         return
       }
-      if (msg.is_error) {
-        // An error result on a resumed spawn may mean the provider forgot
-        // the session: retry fresh before surfacing anything.
-        if (this.tryResumeFallback()) return
-        this.turnActive = false
-        const message =
-          typeof msg.result === 'string' ? msg.result : 'The agent returned an error.'
-        const failure = classifyFailureText(message)
-        if (failure.kind === 'usage_limit' && !failure.resetsAt && this.limitResetsAt) {
-          failure.resetsAt = this.limitResetsAt
+      case 'stream_event': {
+        const event = msg.event
+        if (
+          event.type === 'content_block_delta' &&
+          event.delta.type === 'text_delta' &&
+          typeof event.delta.text === 'string'
+        ) {
+          this.textThisTurn = true
+          this.emit({ type: 'text', text: event.delta.text })
         }
-        this.emit({ type: 'error', message, failure })
-      } else {
-        this.turnActive = false
-        if (typeof msg.session_id === 'string' && msg.session_id) {
-          this.learnSessionId(msg.session_id)
-        }
-        this.pendingText = null
-        this.resumeRetried = false
+        return
       }
-      this.emit({ type: 'turn_end' })
+      case 'assistant':
+      case 'user':
+        // Complete messages carry the tool blocks the text deltas
+        // skip: tool_use in assistant messages, tool_result in user
+        // messages.
+        if (Array.isArray(msg.message.content)) {
+          this.handleContentBlocks(msg.message.content, msg.type)
+        }
+        return
+      case 'result':
+        this.handleResult(msg)
+        return
+      default:
+        // Status, task and other informational messages have no place
+        // in Manta's event contract (the same scope the print
+        // transport kept); they are read and dropped.
+        return
     }
+  }
+
+  /** A result message ends the turn in flight: success, or a classified failure. */
+  private handleResult(msg: Extract<ClaudeSdkMessage, { type: 'result' }>): void {
+    // A result while stopping is the interrupt landing (the CLI ends
+    // an interrupted turn with an error_during_execution result): the
+    // stop finalizes the turn, with no error shown and no resume
+    // fallback — the session is alive and keeps its context.
+    if (this.stopping) {
+      this.finishStop()
+      return
+    }
+    if (msg.session_id) this.learnSessionId(msg.session_id)
+    if (msg.subtype === 'success' && !msg.is_error) {
+      this.turnActive = false
+      this.pendingText = null
+      this.resumeRetried = false
+      this.emit({ type: 'turn_end' })
+      return
+    }
+    const message =
+      msg.subtype === 'success'
+        ? typeof msg.result === 'string' && msg.result
+          ? msg.result
+          : 'The agent returned an error.'
+        : msg.errors.filter((line) => line.trim()).join('\n') || 'The agent returned an error.'
+    // An error result on a resumed query may mean the provider forgot
+    // the session: retry fresh before surfacing anything.
+    if (this.tryResumeFallback(message)) return
+    this.turnActive = false
+    const failure = classifyFailureText(message)
+    if (failure.kind === 'usage_limit' && !failure.resetsAt && this.limitResetsAt) {
+      failure.resetsAt = this.limitResetsAt
+    }
+    this.emit({ type: 'error', message, failure })
+    this.emit({ type: 'turn_end' })
   }
 
   /** Record the provider session id (in memory and on disk) when it changes. */
@@ -791,13 +906,18 @@ class ClaudeSession implements BotSession {
   }
 
   /**
-   * If the current spawn resumed a stored session and the turn failed
-   * before any assistant text arrived, the likeliest cause is that the
-   * provider no longer knows that session. Forget the stored id, tell the
-   * user the context restarted (the journal is untouched), and re-send the
-   * pending message on a fresh session. Runs at most once per incident.
+   * If the live query resumed a stored session and the turn failed
+   * before any assistant output arrived WITH the provider's own
+   * session-not-found error, the stored id is one the provider no
+   * longer knows (the launch-time transcript check normally catches
+   * this first; this covers the transcript existing but the provider
+   * still refusing it). Forget the stored id, tell the user the
+   * context restarted (the journal is untouched), and re-send the
+   * pending message on a fresh session. Runs at most once per
+   * incident, and only for that provider-shaped error — any other
+   * early failure is a real failure and surfaces as one.
    */
-  private tryResumeFallback(): boolean {
+  private tryResumeFallback(errorText: string): boolean {
     if (
       !this.spawnResumed ||
       this.resumeRetried ||
@@ -807,17 +927,24 @@ class ClaudeSession implements BotSession {
     ) {
       return false
     }
+    if (!/no conversation found/i.test(errorText)) return false
     this.resumeRetried = true
     this.sessionId = null
     saveProviderSession(this.bot.name, { claudeSessionId: undefined })
-    const old = this.child
-    if (old) {
-      // Its exit is expected now and must not surface as an error or an
-      // 'exit' event (the retried turn is already under way by then).
-      this.silenced.add(old)
-      if (this.child === old) this.child = null
-      old.kill()
+    // Settle any prompts the dead query left hanging; their cards are
+    // dismissed, as on a process exit.
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(null)
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
     }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(null)
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
+    this.pendingQuestions.clear()
+    this.pendingTools.clear()
+    this.teardownQuery()
     this.turnActive = false
     this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
     this.send(this.pendingText)
@@ -879,83 +1006,74 @@ class ClaudeSession implements BotSession {
   }
 
   /**
-   * The stream-json control protocol (Claude Code 2.1.x): the CLI sends
-   * {"type":"control_request","request_id":…,"request":{"subtype":"can_use_tool",…}}
-   * and blocks the tool call until the host answers with a control_response
-   * echoing the same request_id. Every control request must be answered —
-   * an unanswered one stalls the turn — so subtypes Manta does not handle
-   * get an immediate error response instead of a prompt.
+   * The SDK's permission bridge: the CLI delegates every tool call
+   * that resolves to "ask" here and blocks the call until the returned
+   * promise settles. Settling null writes no response (the SDK's
+   * cancellation path, which the abort signal drives when the CLI
+   * withdraws the request). The routing mirrors Orca's inbound
+   * control: the tools that ask the USER (AskUserQuestion, and
+   * ExitPlanMode under full access) are never auto-approved; a stored
+   * always-allow rule answers before any prompt; everything else
+   * parks until the owner answers through respondApproval /
+   * respondQuestion / dismissQuestion.
    */
-  private handleControlRequest(
-    requestId: string | undefined,
-    request:
-      | {
-          subtype?: string
-          tool_name?: string
-          input?: unknown
-          description?: string
-          permission_suggestions?: unknown
-          tool_use_id?: string
-          suppress_always_allow_rule?: boolean
-        }
-      | undefined
-  ): void {
-    if (typeof requestId !== 'string' || !requestId) return
-    if (request?.subtype !== 'can_use_tool') {
-      this.writeLine({
-        type: 'control_response',
-        response: {
-          subtype: 'error',
-          request_id: requestId,
-          error: `Unsupported control request subtype: ${request?.subtype ?? 'unknown'}`
-        }
-      })
-      return
+  private canUseTool: ClaudeCanUseTool = async (toolName, input, options) => {
+    const toolUseId = options.toolUseID
+    // Full access approves the call outright — except the tools whose
+    // "call" is a question to the owner: those still park for an
+    // answer (Orca's USER_ANSWERED_TOOLS carve-out).
+    if (
+      this.bot.permissionMode === 'full' &&
+      toolName !== 'AskUserQuestion' &&
+      toolName !== 'ExitPlanMode'
+    ) {
+      return { behavior: 'allow', updatedInput: input, toolUseID: toolUseId }
     }
-    const input = isRecord(request.input) ? request.input : {}
-    const toolName =
-      typeof request.tool_name === 'string' && request.tool_name ? request.tool_name : 'tool'
-    const toolUseId =
-      typeof request.tool_use_id === 'string' && request.tool_use_id
-        ? request.tool_use_id
-        : undefined
 
     // AskUserQuestion is not a permission: the owner answers the
     // questions, and the answers go back as the call's updatedInput.
     // Orca keeps it (and ExitPlanMode) out of every auto-approval path
-    // for the same reason. ExitPlanMode stays on the approval path here:
-    // its allow/deny already mean "approve the plan" / "keep planning".
+    // for the same reason. ExitPlanMode stays on the approval path
+    // here: its allow/deny already mean "approve the plan" / "keep
+    // planning".
     if (toolName === 'AskUserQuestion') {
       const questions = parseQuestions(input)
       if (questions.length > 0) {
-        this.pendingQuestions.set(requestId, { input, toolUseId })
-        this.emit({ type: 'question_request', requestId, questions })
-        return
+        const requestId = options.requestId
+        return new Promise<ClaudePermissionResult | null>((resolve) => {
+          this.pendingQuestions.set(requestId, {
+            input,
+            toolUseId,
+            settle: (result) => resolve(result)
+          })
+          options.signal.addEventListener(
+            'abort',
+            () => {
+              // The CLI withdrew the request: forget the prompt, mark
+              // its card dismissed, and settle null — no response is
+              // written for a request that no longer exists.
+              if (this.pendingQuestions.delete(requestId)) {
+                this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+                resolve(null)
+              }
+            },
+            { once: true }
+          )
+          this.emit({ type: 'question_request', requestId, questions })
+        })
       }
       // A malformed questions payload falls through to the generic
       // prompt, which at least lets the owner refuse it knowingly.
     }
 
-    // A stored always-allow rule answers before any prompt: the call is
-    // allowed at once, and its tool row carries the note (see
-    // handleContentBlocks). Rules are read from disk per request, so a
-    // revocation in the UI applies to the very next call.
+    // A stored always-allow rule answers before any prompt: the call
+    // is allowed at once, and its tool row carries the note (see
+    // handleContentBlocks). Rules are read from disk per request, so
+    // a revocation in the UI applies to the very next call.
     const matched = findMatchingRule(loadPermissionRules(this.bot.name), toolName, input)
     if (matched) {
       if (toolUseId) this.autoAllowedTools.add(toolUseId)
-      this.writeLine({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: requestId,
-          response: {
-            behavior: 'allow',
-            updatedInput: input,
-            ...(toolUseId ? { toolUseID: toolUseId } : {})
-          }
-        }
-      })
-      return
+      return { behavior: 'allow', updatedInput: input, toolUseID: toolUseId }
     }
 
     // What 常に許可 would store: the CLI's suggested addRules when it
@@ -963,12 +1081,12 @@ class ClaudeSession implements BotSession {
     // evaluate reliably (the tool name must match). A request that
     // suppresses the always-allow rule gets no third action.
     let persistRules: PermissionRule[] | undefined
-    let updatedPermissions: Record<string, unknown>[] | undefined
-    if (request.suppress_always_allow_rule !== true) {
-      const rules = suggestedRules(request.permission_suggestions)
+    let updatedPermissions: ClaudePermissionUpdate[] | undefined
+    if (options.suppressAlwaysAllowRule !== true) {
+      const rules = suggestedRules(options.suggestions)
       if (rules.length > 0) {
         persistRules = rules
-        updatedPermissions = sessionScopedUpdates(request.permission_suggestions)
+        updatedPermissions = sessionScopedUpdates(options.suggestions)
       } else {
         persistRules = [{ toolName }]
         updatedPermissions = [
@@ -981,50 +1099,52 @@ class ClaudeSession implements BotSession {
         ]
       }
     }
-    this.pendingApprovals.set(requestId, {
-      input,
-      toolName,
-      toolUseId,
-      persistRules,
-      updatedPermissions
-    })
-    this.emit({
-      type: 'approval_request',
-      requestId,
-      toolName,
-      summary: approvalSummary(
-        toolName,
+    const requestId = options.requestId
+    return new Promise<ClaudePermissionResult | null>((resolve) => {
+      this.pendingApprovals.set(requestId, {
         input,
-        typeof request.description === 'string' ? request.description : undefined
-      ),
-      detail: approvalDetail(input),
-      ...(persistRules
-        ? { alwaysAllowLabel: persistRules.map(ruleLabel).join(' / ') }
-        : {})
+        toolName,
+        toolUseId,
+        persistRules,
+        updatedPermissions,
+        settle: (result) => resolve(result)
+      })
+      options.signal.addEventListener(
+        'abort',
+        () => {
+          if (this.pendingApprovals.delete(requestId)) {
+            this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+            resolve(null)
+          }
+        },
+        { once: true }
+      )
+      this.emit({
+        type: 'approval_request',
+        requestId,
+        toolName,
+        summary: approvalSummary(toolName, input, options.description),
+        detail: approvalDetail(input),
+        ...(persistRules ? { alwaysAllowLabel: persistRules.map(ruleLabel).join(' / ') } : {})
+      })
     })
   }
 
   /**
-   * Answer a can_use_tool request. Allow must echo the tool input back as
-   * updatedInput (the CLI rejects a bare {"behavior":"allow"}); deny must
-   * carry a message, which becomes the tool's error result. Always-allow
-   * additionally stores the offered rules for this bot (permissions.json)
-   * and echoes them to the CLI as session-scoped updatedPermissions, so
-   * the rest of this process agrees with the store.
+   * Answer a can_use_tool request. Allow must echo the tool input back
+   * as updatedInput (the SDK rejects a bare {"behavior":"allow"});
+   * deny must carry a message, which becomes the tool's error result.
+   * Always-allow additionally stores the offered rules for this bot
+   * (permissions.json) and echoes them to the CLI as session-scoped
+   * updatedPermissions, so the rest of this session agrees with the
+   * store.
    */
   respondApproval(requestId: string, decision: ApprovalDecision): void {
     const pending = this.pendingApprovals.get(requestId)
     if (pending === undefined) return
     this.pendingApprovals.delete(requestId)
     if (decision === 'deny') {
-      this.writeLine({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: requestId,
-          response: { behavior: 'deny', message: 'The user declined this tool call.' }
-        }
-      })
+      pending.settle({ behavior: 'deny', message: 'The user declined this tool call.' })
     } else {
       if (decision === 'allow_always') {
         const rules = addPermissionRules(
@@ -1033,20 +1153,13 @@ class ClaudeSession implements BotSession {
         )
         this.emit({ type: 'permission_rules', rules })
       }
-      this.writeLine({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: requestId,
-          response: {
-            behavior: 'allow',
-            updatedInput: pending.input,
-            ...(decision === 'allow_always' && pending.updatedPermissions
-              ? { updatedPermissions: pending.updatedPermissions }
-              : {}),
-            ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
-          }
-        }
+      pending.settle({
+        behavior: 'allow',
+        updatedInput: pending.input,
+        ...(decision === 'allow_always' && pending.updatedPermissions
+          ? { updatedPermissions: pending.updatedPermissions }
+          : {}),
+        ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
       })
     }
     this.emit({ type: 'approval_resolved', requestId, decision })
@@ -1063,17 +1176,10 @@ class ClaudeSession implements BotSession {
     const pending = this.pendingQuestions.get(requestId)
     if (pending === undefined) return
     this.pendingQuestions.delete(requestId)
-    this.writeLine({
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: requestId,
-        response: {
-          behavior: 'allow',
-          updatedInput: { ...pending.input, answers },
-          ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
-        }
-      }
+    pending.settle({
+      behavior: 'allow',
+      updatedInput: { ...pending.input, answers },
+      ...(pending.toolUseId ? { toolUseID: pending.toolUseId } : {})
     })
     this.emit({ type: 'question_resolved', requestId, outcome: 'answered' })
   }
@@ -1087,81 +1193,74 @@ class ClaudeSession implements BotSession {
     const pending = this.pendingQuestions.get(requestId)
     if (pending === undefined) return
     this.pendingQuestions.delete(requestId)
-    this.writeLine({
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: requestId,
-        response: { behavior: 'deny', message: QUESTION_DISMISSED_MESSAGE }
-      }
-    })
+    pending.settle({ behavior: 'deny', message: QUESTION_DISMISSED_MESSAGE })
     this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
   }
 
   /** Drop a pending question without answering it (stop / exit / cancel paths). */
   private dropQuestion(requestId: string): void {
-    if (this.pendingQuestions.delete(requestId)) {
-      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
-    }
+    const pending = this.pendingQuestions.get(requestId)
+    if (!pending) return
+    this.pendingQuestions.delete(requestId)
+    pending.settle(null)
+    this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
   }
 
   send(text: string): void {
-    const child = this.ensure()
-    if (!child) return
+    if (this.disposed) return
     this.turnActive = true
     this.pendingText = text
     this.textThisTurn = false
     this.limitResetsAt = null
-    this.writeLine({
-      type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] }
+    void this.ensureStarted().then((started) => {
+      if (!started || this.disposed) return
+      this.inbox?.push({
+        type: 'user',
+        message: { role: 'user', content: [{ type: 'text', text }] },
+        parent_tool_use_id: null
+      })
     })
   }
 
   /**
-   * Stop the turn in flight. The control protocol offers an interrupt
-   * (verified against a real CLI capture: the host sends a
-   * control_request with subtype "interrupt" and cancel_queued, and the
-   * CLI ends the turn with an error_during_execution result, keeping the
-   * process — and its context — alive). Pending approvals are dismissed
-   * first: the interrupt supersedes them, and a control_cancel_request
-   * the CLI sends for them afterwards is a no-op here. If no result
-   * arrives within the grace period, the child is killed (silenced, so
-   * its exit reports nothing) and the turn is finalized locally; the
-   * next send respawns the process.
+   * Stop the turn in flight: the SDK's interrupt (Query.interrupt)
+   * asks the CLI to end the turn, which it does with an
+   * error_during_execution result — that result finalizes the stop
+   * here (handleResult), keeping the session and its context alive.
+   * Pending approvals and questions are settled with no response
+   * first: the interrupt supersedes them. If no result arrives within
+   * the grace period, the query is closed (which kills the process)
+   * and the turn is finalized locally; the next send starts a fresh
+   * query, resuming the same provider session.
    */
   stop(): void {
     if (this.disposed || !this.turnActive || this.stopping) return
     this.stopping = true
-    for (const requestId of this.pendingApprovals.keys()) {
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(null)
       this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
     }
     this.pendingApprovals.clear()
     // A pending question is superseded by the interrupt the same way
-    // (Orca routes a question's cancel to Stop); no response is written
-    // for it — the CLI cancels the request as the turn ends.
+    // (Orca routes a question's cancel to Stop); no response is
+    // written for it — the CLI cancels the request as the turn ends.
     for (const requestId of [...this.pendingQuestions.keys()]) {
       this.dropQuestion(requestId)
     }
-    const child = this.child
-    if (!child) {
+    const query = this.sdkQuery
+    if (!query) {
       this.finishStop()
       return
     }
-    this.writeLine({
-      type: 'control_request',
-      request_id: `manta-stop-${++this.stopCounter}`,
-      request: { subtype: 'interrupt', cancel_queued: true }
-    })
+    // The interrupt's own promise resolves when the CLI answers the
+    // control request, which is not the finalization signal — the
+    // result message is — so it is fired and its failure ignored (a
+    // dead CLI is the grace timer's case, not an error here).
+    void query.interrupt().catch(() => undefined)
     this.stopTimer = setTimeout(() => {
       this.stopTimer = null
       if (!this.stopping || !this.turnActive) return
-      const current = this.child
-      if (current) {
-        this.silenced.add(current)
-        if (this.child === current) this.child = null
-        current.kill()
-      }
+      this.teardownQuery()
       this.finishStop()
     }, CLAUDE_STOP_GRACE_MS)
   }
@@ -1170,7 +1269,7 @@ class ClaudeSession implements BotSession {
    * Finalize a stopped turn: the partial reply stands as the turn's
    * answer (SessionManager journals it, marked as stopped), followed by
    * the stop notice and the turn's end. Runs exactly once per stop —
-   * every stop path (interrupt result, process exit/error, grace kill)
+   * every stop path (interrupt result, transport end, grace close)
    * funnels here, and the first one clears `stopping`.
    */
   private finishStop(): void {
@@ -1194,11 +1293,12 @@ class ClaudeSession implements BotSession {
     }
     this.stopping = false
     this.turnActive = false
+    for (const pending of this.pendingApprovals.values()) pending.settle(null)
     this.pendingApprovals.clear()
+    for (const pending of this.pendingQuestions.values()) pending.settle(null)
     this.pendingQuestions.clear()
     this.pendingTools.clear()
-    this.child?.kill()
-    this.child = null
+    this.teardownQuery()
   }
 }
 

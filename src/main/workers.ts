@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { accountEnv, writeJsonFileAtomic } from './accounts'
 import { AcpPeer, AcpRpcError } from './acp'
+import { loadClaudeAgentSdk, type ClaudeAgentSdkModule } from './claude-sdk'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   botDir,
@@ -321,107 +322,109 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // output text and rejects with a WorkerFailure.
 // ---------------------------------------------------------------------------
 
-function runClaudeOnce(opts: RunOptions): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const binary = resolveAgentBinary('claude-code')
-    if (!binary) {
-      reject(
-        new WorkerFailure('Claude Code (claude) was not found on this machine.', {
-          kind: 'cli_missing'
-        })
-      )
-      return
-    }
-    const args = [
-      '-p',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--permission-mode',
-      opts.permissionMode === 'full' ? 'bypassPermissions' : 'default'
-    ]
-    if (opts.model) args.push('--model', opts.model)
-    args.push(opts.task)
-    const watch: ChildWatch = { child: null, timedOut: false, timer: null }
-    const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
-    watch.child = child
-    opts.onChild?.(child)
-    armTimeout(watch)
-    let buffer = ''
-    let stderrTail = ''
-    let settled = false
-    let resultSeen = false
-    let resultText = ''
-    let resultError = false
-    const textParts: string[] = []
-    const settle = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (watch.timer) clearTimeout(watch.timer)
-      opts.onChild?.(null)
-      fn()
-    }
-    child.stdout?.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8')
-      let index = buffer.indexOf('\n')
-      while (index >= 0) {
-        const line = buffer.slice(0, index)
-        buffer = buffer.slice(index + 1)
-        index = buffer.indexOf('\n')
-        if (!line.trim()) continue
-        let msg: Record<string, unknown>
-        try {
-          const parsed: unknown = JSON.parse(line)
-          if (!isRecord(parsed)) continue
-          msg = parsed
-        } catch {
-          continue
-        }
-        if (msg['type'] === 'assistant' && isRecord(msg['message'])) {
-          const content = msg['message']['content']
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
-                textParts.push(block['text'])
-              }
-            }
-          }
-        } else if (msg['type'] === 'result') {
-          resultSeen = true
-          resultError = msg['is_error'] === true
-          resultText = typeof msg['result'] === 'string' ? msg['result'] : ''
+/**
+ * One worker run of Claude Code, through the Claude Agent SDK — the
+ * same transport the bot sessions use, in its one-shot form (a string
+ * prompt; the SDK closes stdin after the turn and the process exits).
+ * The run's own child stays visible to the manager through
+ * spawnClaudeCodeProcess: Manta spawns it detached, as the hand-rolled
+ * runner did, so the manager's timeout and dispose paths keep killing
+ * the whole process tree via onChild. No canUseTool is passed: a
+ * worker in ask mode gets the same auto-deny for ask-tools the
+ * print-mode runner produced without a permission prompt tool.
+ */
+async function runClaudeOnce(opts: RunOptions): Promise<string> {
+  const binary = resolveAgentBinary('claude-code')
+  if (!binary) {
+    throw new WorkerFailure('Claude Code (claude) was not found on this machine.', {
+      kind: 'cli_missing'
+    })
+  }
+  let sdk: ClaudeAgentSdkModule
+  try {
+    sdk = await loadClaudeAgentSdk()
+  } catch (err) {
+    throw new WorkerFailure(
+      `Claude Agent SDK failed to load: ${err instanceof Error ? err.message : String(err)}`,
+      classifySpawnError(err instanceof Error ? err : new Error(String(err)))
+    )
+  }
+  const watch: ChildWatch = { child: null, timedOut: false, timer: null }
+  armTimeout(watch)
+  let stderrTail = ''
+  let sawMessage = false
+  let resultSeen = false
+  let resultError = false
+  let resultText = ''
+  const textParts: string[] = []
+  let transportError: Error | null = null
+  try {
+    const query = sdk.query({
+      prompt: opts.task,
+      options: {
+        cwd: opts.cwd,
+        env: runEnv(opts),
+        pathToClaudeCodeExecutable: binary,
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.permissionMode === 'full'
+          ? { extraArgs: { 'dangerously-skip-permissions': null } }
+          : { permissionMode: 'default' as const }),
+        spawnClaudeCodeProcess: (spawnOptions) => {
+          const child = spawn(spawnOptions.command, [...spawnOptions.args], {
+            cwd: spawnOptions.cwd,
+            env: spawnOptions.env,
+            detached: true,
+            signal: spawnOptions.signal
+          })
+          watch.child = child
+          opts.onChild?.(child)
+          child.stderr?.on('data', (chunk: Buffer) => {
+            stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
+          })
+          return child
         }
       }
     })
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
-    })
-    child.on('error', (err) => {
-      settle(() => {
-        if (watch.timedOut) reject(timeoutFailure())
-        else reject(new WorkerFailure(String(err), classifySpawnError(err)))
-      })
-    })
-    child.on('exit', (code) => {
-      settle(() => {
-        if (watch.timedOut) {
-          reject(timeoutFailure())
-        } else if (resultSeen && !resultError) {
-          resolve(resultText || textParts.join(''))
-        } else if (resultSeen && resultError) {
-          const text = resultText || textParts.join('')
-          reject(new WorkerFailure(text || 'Claude Code reported an error.', classifyFailureText(text)))
-        } else {
-          const tail = stderrTail.trim()
-          reject(
-            new WorkerFailure(
-              `Claude Code process exited unexpectedly (code ${code ?? 'unknown'}).`,
-              { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
-            )
-          )
+    for await (const msg of query) {
+      sawMessage = true
+      if (msg.type === 'assistant' && Array.isArray(msg.message.content)) {
+        for (const block of msg.message.content) {
+          if (block.type === 'text' && typeof block.text === 'string') {
+            textParts.push(block.text)
+          }
         }
-      })
-    })
+      } else if (msg.type === 'result') {
+        resultSeen = true
+        resultError = msg.is_error === true
+        resultText =
+          msg.subtype === 'success'
+            ? typeof msg.result === 'string'
+              ? msg.result
+              : ''
+            : msg.errors.filter((line) => line.trim()).join('\n')
+      }
+    }
+  } catch (err) {
+    transportError = err instanceof Error ? err : new Error(String(err))
+  } finally {
+    if (watch.timer) clearTimeout(watch.timer)
+    opts.onChild?.(null)
+  }
+  if (watch.timedOut) throw timeoutFailure()
+  if (resultSeen && !resultError) return resultText || textParts.join('')
+  if (resultSeen && resultError) {
+    const text = resultText || textParts.join('')
+    throw new WorkerFailure(text || 'Claude Code reported an error.', classifyFailureText(text))
+  }
+  if (transportError && !sawMessage) {
+    // The query died before the CLI produced anything: it never
+    // started, so this is the spawn-error path, not a crash.
+    throw new WorkerFailure(transportError.message, classifySpawnError(transportError))
+  }
+  const tail = stderrTail.trim()
+  throw new WorkerFailure('Claude Code process exited unexpectedly.', {
+    ...classifyCrash(tail),
+    ...(tail ? { detail: tail } : {})
   })
 }
 

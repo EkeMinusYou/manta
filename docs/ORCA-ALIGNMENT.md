@@ -192,10 +192,33 @@ Settle those before rebuilding.
    history rows (no redactor in Manta; the history never leaves the
    owner's data folder). Status stays 部分 until a real-machine
    round trip with a real CLI rewriting MEMORY.md in a live session.
-9. **Claude transport: hand-rolled print stream-json → Agent SDK**
+9. ~~**Claude transport: hand-rolled print stream-json → Agent SDK**
    host, as Orca's structured sessions. Also validate transcript
    existence before resuming instead of guess-and-resend (both
-   providers). (L / M)
+   providers). (L / M)~~
+   **Done 2026-12-06** (stage 2 SDK; BENCHMARK §2, SDK
+   implementation memo). ClaudeSession is an SDK `query()` host
+   behind the fakeable boundary in `src/main/claude-sdk.ts` (lazy
+   ESM load, Orca's user-message queue ported, transcript-existence
+   validation before `resume` — the guess-and-resend fallback now
+   fires only on the provider's own "no conversation found" shape).
+   Options follow Orca's launch resolution: account env
+   (CLAUDE_CONFIG_DIR = the account folder), claude_code preset
+   system prompt with the bot's instructions appended,
+   `pathToClaudeCodeExecutable`, typed `permissionMode: 'default'`
+   + canUseTool for ask, the `dangerously-skip-permissions`
+   extra arg for full. Approvals and AskUserQuestion ride the
+   existing plumbing as typed PermissionResults; stop is
+   `Query.interrupt()`; failures still classify through
+   failures.ts. The workers.ts Claude runner is the same SDK
+   transport in one-shot form (custom `spawnClaudeCodeProcess`
+   keeps the manager's tree-kill). Driver 54/54 against a scripted
+   fake SDK; stage-1A/1B regressions and the ui-check capture
+   suite pass. Dependency to add at ship time:
+   `@anthropic-ai/claude-agent-sdk` ^0.3.330. Remaining: the
+   real-machine round trip with Claude Code 2.1.335 and a logged-in
+   Claude bot — the status stays 部分 until then. (The Codex half
+   of "validate before resume" landed with rebuild item 1.)
 10. **Agent-callable worker dispatch** (`manta worker-start` in Orca's
     shape) with persistent, addressable workers and a Task layer.
     (L) Cap concurrent dispatches per bot meanwhile. (S)
