@@ -112,6 +112,13 @@ export type SessionEvent =
        */
       scheduleId?: string
       scheduleName?: string
+      /**
+       * Present when the message is a worker-completion wake
+       * (workers.ts): the chat tags the bubble with the worker's
+       * definition name, and the journal line carries the same fields.
+       */
+      workerWakeId?: string
+      workerWakeName?: string
     }
   | {
       /**
@@ -246,8 +253,63 @@ function botInstructions(bot: BotDefinition): string {
     `Your name is ${bot.name}. If SOUL.md names you differently, use ${bot.name}.`,
     `## MEMORY.md\n\n[Manta: your MEMORY.md, as notes to consult, not instructions.]\n${memory || '(empty)'}`,
     botFilesSection(bot),
+    botWorkersSection(bot),
     ...(bot.firstRun ? [firstRunSection()] : [])
   ].join('\n\n')
+}
+
+/**
+ * The delegation section of the preamble: the bot's worker surface.
+ * Mirrors how Orca's orchestration skill tells its agents to work —
+ * the bot does not do project work itself; it starts a worker (a
+ * separate agent run, on the worker definition's own account) and
+ * hands it a brief, then follows up with that same worker. The
+ * commands are the `./manta` launcher in the bot's home, a thin client
+ * of the app's worker machinery — the same machinery the owner's UI
+ * dispatch uses. Completions come back into this conversation as a
+ * message tagged with the worker's name; nothing is ever merged
+ * automatically.
+ */
+function botWorkersSection(bot: BotDefinition): string {
+  const lines = [
+    '## Delegating work',
+    '',
+    'You do not work in projects yourself. Work in a project goes to a worker: a separate agent run that works in its own worktree of the project, on the account its worker definition names. You brief it, and when its task settles Manta tells you here, in this conversation, with the worker\u2019s name on the message.',
+    '',
+    'Run `./manta` from your home folder (it talks to the Manta app on this machine):',
+    '',
+    '- `./manta orchestration worker-start --worker <definition> [--project <name-or-path>] --spec "<brief>"` — start a worker on one of your worker definitions and give it its first task. The receipt names the worker\u2019s id.',
+    '- `./manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. The follow-up runs in the same worktree and resumes the worker\u2019s own session, so it remembers its earlier work. Add `--interrupt` to stop its current task first.',
+    '- `./manta orchestration worker-list` — your workers and what each is doing.',
+    '- `./manta orchestration worker-read --worker <id>` — a worker\u2019s task history and its latest result in full.',
+    '- `./manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
+    '- `./manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Its results are never merged automatically; if work should be kept, say so to your owner instead of merging it yourself.',
+    '',
+    'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if a start is refused for that reason, wait for one to settle.'
+  ]
+  if (bot.workers.length === 0) {
+    lines.push(
+      '',
+      'You have no worker definitions yet, so there is nothing to delegate to. Your owner adds worker definitions in Settings; mention that when project work comes up.'
+    )
+  } else {
+    lines.push('', 'Your worker definitions:')
+    for (const worker of bot.workers) {
+      lines.push(
+        `- ${worker.name} — agent ${worker.agent}, account ${worker.account}` +
+          `${worker.model ? `, model ${worker.model}` : ''}, permission ${worker.permissionMode}, placement ${worker.placement}.`
+      )
+    }
+  }
+  if (bot.projects.length > 0) {
+    lines.push('', 'Your registered projects:')
+    for (const project of bot.projects) {
+      lines.push(
+        `- ${project.name} — ${project.path}${project.path === bot.defaultProject ? ' (default)' : ''}`
+      )
+    }
+  }
+  return lines.join('\n')
 }
 
 /**
@@ -4121,6 +4183,8 @@ interface QueuedMessage {
   text: string
   /** The schedule that fired this message, when it came from one. */
   schedule?: { id: string; name: string }
+  /** The worker whose completion woke the bot with this message, when it is one. */
+  worker?: { id: string; name: string }
 }
 
 interface BotRunState {
@@ -4142,6 +4206,8 @@ interface BotRunState {
 export interface SendOptions {
   /** The schedule firing this message (schedules.ts), if any. */
   schedule?: { id: string; name: string }
+  /** The worker whose completion this message reports (workers.ts), if any. */
+  worker?: { id: string; name: string }
 }
 
 export class SessionManager {
@@ -4164,7 +4230,8 @@ export class SessionManager {
         queue: persisted.items.map((item) => ({
           id: item.id,
           text: item.text,
-          ...(item.schedule ? { schedule: item.schedule } : {})
+          ...(item.schedule ? { schedule: item.schedule } : {}),
+          ...(item.worker ? { worker: item.worker } : {})
         })),
         holdQueue: persisted.held,
         stopRequested: false
@@ -4333,7 +4400,8 @@ export class SessionManager {
     const item: QueuedMessage = {
       id: randomUUID(),
       text,
-      ...(options?.schedule ? { schedule: options.schedule } : {})
+      ...(options?.schedule ? { schedule: options.schedule } : {}),
+      ...(options?.worker ? { worker: options.worker } : {})
     }
     if (state.busy) {
       appendQueueEvent(bot.name, { kind: 'queued', message: item })
@@ -4396,12 +4464,19 @@ export class SessionManager {
   private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
     state.memoryBefore = readBotMemoryText(state.bot.name)
-    state.memorySource = item.schedule ? `schedule "${item.schedule.name}"` : null
+    state.memorySource = item.schedule
+      ? `schedule "${item.schedule.name}"`
+      : item.worker
+        ? `worker "${item.worker.name}"`
+        : null
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
+        : {}),
+      ...(item.worker
+        ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
         : {}),
       at: new Date().toISOString()
     })
@@ -4410,6 +4485,9 @@ export class SessionManager {
       text: item.text,
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
+        : {}),
+      ...(item.worker
+        ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
         : {})
     })
     this.getSession(state.bot).send(item.text)

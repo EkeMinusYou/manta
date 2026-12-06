@@ -140,9 +140,14 @@ export interface JournalMessage {
   /** Worker lines only: the dispatch this line belongs to, and its status then. */
   dispatchId?: string
   workerStatus?: string
+  /** Worker lines only: the persistent worker the dispatch belongs to. */
+  workerId?: string
   /** Schedule-fired user lines only: the schedule's id and display name. */
   scheduleId?: string
   scheduleName?: string
+  /** Worker-wake user lines only: the worker that settled, and its definition name. */
+  workerWakeId?: string
+  workerWakeName?: string
 }
 
 /** When a schedule fires (main's schedules.ts; Orca's automation presets). */
@@ -225,7 +230,14 @@ export type SessionEvent =
   | { type: 'error'; message: string; failure?: FailureInfo }
   | { type: 'notice'; message: string }
   | { type: 'exit' }
-  | { type: 'user_message'; text: string; scheduleId?: string; scheduleName?: string }
+  | {
+      type: 'user_message'
+      text: string
+      scheduleId?: string
+      scheduleName?: string
+      workerWakeId?: string
+      workerWakeName?: string
+    }
   | { type: 'queue'; items: string[]; held: boolean }
   | {
       type: 'tool'

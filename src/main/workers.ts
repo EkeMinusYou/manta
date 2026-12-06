@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -8,9 +9,13 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { accountEnv, writeJsonFileAtomic } from './accounts'
+import { accountDir, accountEnv, writeJsonFileAtomic } from './accounts'
 import { AcpPeer, AcpRpcError } from './acp'
-import { loadClaudeAgentSdk, type ClaudeAgentSdkModule } from './claude-sdk'
+import {
+  claudeTranscriptExists,
+  loadClaudeAgentSdk,
+  type ClaudeAgentSdkModule
+} from './claude-sdk'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   botDir,
@@ -51,44 +56,71 @@ function journalWorkerLine(botName: string, entry: JournalMessage): void {
 /**
  * Workers and orchestration (DESIGN.md §7, BENCHMARK §4).
  *
- * A bot never works inside a project itself: the owner dispatches a task
- * from the bot's chat to one of the bot's worker definitions, and the
- * host runs it. A worker is its own one-shot agent run — its own agent
- * kind and account (which may differ from the bot's), physically
- * separated the same way, in an execution context the host prepares:
+ * A bot never works inside a project itself: a task is dispatched to
+ * one of the bot's worker definitions, and the host runs it. A worker
+ * is a persistent, addressable agent run — its own agent kind and
+ * account (which may differ from the bot's), physically separated the
+ * same way, in an execution context the host prepares once:
  *
  * - a git project → a FRESH worktree on a new branch (under the host's
  *   worktree area, or under the bot's home for `new-child` placement);
  * - a plain folder → the folder itself, in place.
  *
- * The bot's conversational session classes are NOT reused for the run:
+ * The layering follows Orca's orchestration model: a worker (the
+ * supervised session in its workspace) takes one Task at a time; each
+ * brief — the first dispatch or a follow-up — is a Task with its own
+ * record (the dispatch records below), and a settled Task never
+ * rewrites an earlier one. The worker keeps its identity and its
+ * provider session across Tasks: a follow-up resumes the same Claude
+ * session / Codex thread / agy session in the same workdir, the way
+ * Orca's `orchestration send` hands a finished worker its next Task.
+ *
+ * Two front doors share this one manager: the owner dispatches from
+ * the chat UI (a one-shot worker — it closes when its Task settles,
+ * the v1 card behaviour), and the bot itself dispatches through the
+ * `manta` CLI (see orchestration-server.ts and cli/manta.mjs), which
+ * is Orca's agent-callable shape. A bot-dispatched Task settling wakes
+ * the bot with a notice in its own conversation (the host hook in
+ * index.ts) — Orca's worker_done wake, translated to Manta's no-mail
+ * model (BENCHMARK §7).
+ *
+ * The bot's conversational session classes are NOT reused for a run:
  * they are bound to the bot's home, persona preamble and provider
  * session handles, and a worker run must touch none of those. Each
- * runner below is a one-shot process modeled on its session class's
- * wire shapes (spawn arguments, stream parsing), sharing the pieces
- * that are genuinely common: the ACP peer, the failure classifiers,
- * and the account environment.
+ * runner below is modeled on its session class's wire shapes (spawn
+ * arguments, stream parsing, resume discrimination), sharing the
+ * pieces that are genuinely common: the ACP peer, the failure
+ * classifiers, the transcript validation, and the account environment.
  *
- * Dispatch in v1 is UI-driven. Orca's bots dispatch by running a CLI
- * (`ORCA orchestration worker-start …`) as their own tool; Manta has no
- * agent-callable surface yet, so the owner dispatches from the chat and
- * the result returns into the same chat. The agent-callable path (a
- * `manta worker-start` CLI in Orca's shape) is the documented next
- * step in BENCHMARK §4 — not faked here.
- *
- * Workers run unattended: there is no interactive approval channel in
- * v1. A worker definition's `ask` mode therefore means each provider's
- * unattended-ask behavior — Claude's `--permission-mode default`
- * without a prompt tool (tools that resolve to "ask" are auto-denied
- * by the CLI, the same fact the bot sessions document), Codex's
- * `--sandbox workspace-write`, and for agy an ACP request_permission
- * answered `cancelled`. `full` is each provider's full bypass.
+ * Workers run unattended: there is no interactive approval channel.
+ * A worker definition's `ask` mode therefore means each provider's
+ * unattended-ask behavior — Claude's SDK default mode without a
+ * prompt tool (tools that resolve to "ask" are auto-denied), Codex's
+ * app-server `workspace-write` sandbox with escalations declined, and
+ * for agy an ACP request_permission answered `cancelled`. `full` is
+ * each provider's full bypass.
  */
 
 export type DispatchStatus = 'running' | 'done' | 'failed'
 
+/** Who dispatched a task: the owner from the chat UI, or the bot via the CLI. */
+export type DispatchOrigin = 'ui' | 'bot'
+
+/**
+ * A persistent worker's lifecycle: `running` while a task executes,
+ * `idle` when settled and addressable for a follow-up, `closed` when
+ * a one-shot worker settled or the worker was stopped (a follow-up
+ * reopens it, as Orca's send does), and `discarded` after teardown —
+ * the worktree is gone and no follow-up is possible.
+ */
+export type WorkerStatus = 'running' | 'idle' | 'closed' | 'discarded'
+
 export interface DispatchRecord {
   id: string
+  /** The persistent worker this task ran on (absent on pre-worker-layer records). */
+  workerId?: string
+  /** Who dispatched this task (absent on pre-worker-layer records: the UI). */
+  origin?: DispatchOrigin
   /** The dispatching bot's stable UUID: the identity that survives a rename. */
   botId: string
   botName: string
@@ -122,6 +154,8 @@ export interface DispatchRecord {
   failure?: FailureInfo
   /** The worktree was discarded (removed, its branch deleted). */
   discarded?: boolean
+  /** The provider session handle this run opened or resumed, when the provider named one. */
+  sessionId?: string
 }
 
 /** A dispatch record dressed for the renderer, with the text to show. */
@@ -132,7 +166,73 @@ export interface DispatchSummary extends DispatchRecord {
   resultTruncated: boolean
 }
 
+/**
+ * A persistent worker: one definition, one execution context, one
+ * provider session, many tasks. Stored per bot under `workers/`.
+ */
+export interface WorkerInstance {
+  id: string
+  /** The owning bot's stable UUID. */
+  botId: string
+  botName: string
+  /** The worker definition this worker was started from. */
+  workerName: string
+  agent: AgentKind
+  /** The account the worker runs on (its definition's, not the bot's). */
+  account: string
+  projectPath: string
+  projectName: string
+  /** The placement the worker definition asked for. */
+  placement: WorkerPlacement
+  /** Where the worker actually runs. */
+  effectivePlacement: 'worktree' | 'current'
+  /** The folder the worker runs in (the worktree, or the project itself). */
+  workdir: string
+  /** The worktree's branch, when a worktree was cut. */
+  branch?: string
+  /** The repository the worktree was cut from, when a worktree was cut. */
+  repoRoot?: string
+  /** Who started this worker: the owner from the UI, or the bot via the CLI. */
+  origin: DispatchOrigin
+  /** One-shot workers close when their task settles (the UI dispatch shape). */
+  oneShot: boolean
+  status: WorkerStatus
+  /** The latest provider session handle; the next task resumes it. */
+  sessionId?: string
+  /** How many tasks this worker has taken. */
+  taskCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+/** A worker instance dressed with its most recent task, for listings. */
+export interface WorkerSummary extends WorkerInstance {
+  /** The most recent task on this worker, when any. */
+  lastTask?: DispatchSummary
+}
+
+/** A worker read back with its task history (worker-read's payload). */
+export interface WorkerReadResult {
+  worker: WorkerSummary
+  tasks: DispatchSummary[]
+}
+
 type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
+
+/** Hooks the host wires around the manager (the bot wake in index.ts). */
+export interface WorkerHooks {
+  /**
+   * A bot-dispatched task settled (done or failed). The host wakes
+   * the bot with the outcome in its own conversation; UI-dispatched
+   * tasks never fire this (their card is already in front of the
+   * owner).
+   */
+  onBotTaskSettled?: (
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    task: DispatchSummary
+  ) => void
+}
 
 /** Results up to this length live inline in the record and the journal. */
 const RESULT_INLINE_CAP = 4000
@@ -142,8 +242,17 @@ const RESULT_DISPLAY_CAP = 20_000
 const WORKER_TIMEOUT_MS = 30 * 60 * 1000
 /** ACP open/option calls get Orca's 30-second bound; the prompt itself does not. */
 const ACP_OPEN_TIMEOUT_MS = 30_000
+/** How long the Codex app-server gets to answer `initialize` (Orca's handshake bound). */
+const CODEX_INITIALIZE_TIMEOUT_MS = 15_000
 /** A task is one dispatch's spec, not a document. */
 const TASK_MAX_LENGTH = 20_000
+/**
+ * How many tasks one bot may have running at once. Orca's
+ * orchestration guidance caps parallel workers at about four; a fifth
+ * start is refused with a clear error instead of spawning unbounded
+ * CLI processes.
+ */
+export const MAX_LIVE_TASKS_PER_BOT = 4
 
 export function dispatchesDir(botName: string): string {
   return join(botDir(botName), 'dispatches')
@@ -157,22 +266,28 @@ function resultPath(botName: string, id: string): string {
   return join(dispatchesDir(botName), `${id}.result.md`)
 }
 
-/** Where `new-top-level` worktrees live: the host's worktree area, keyed by bot UUID. */
-function topLevelWorktreeDir(botId: string, id: string): string {
-  return join(mantaHome(), 'worktrees', botId, id)
+export function workersDir(botName: string): string {
+  return join(botDir(botName), 'workers')
 }
 
-/** Where `new-child` worktrees live: under the dispatching bot's home. */
-function childWorktreeDir(botName: string, id: string): string {
-  return join(botDir(botName), 'worktrees', id)
+function workerPath(botName: string, id: string): string {
+  return join(workersDir(botName), `${id}.json`)
 }
 
-function newDispatchId(): string {
+function newStampedId(prefix: string): string {
   const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
   const random = Math.floor(Math.random() * 0xffff)
     .toString(16)
     .padStart(4, '0')
-  return `w-${stamp}-${random}`
+  return `${prefix}-${stamp}-${random}`
+}
+
+function newDispatchId(): string {
+  return newStampedId('w')
+}
+
+function newWorkerId(): string {
+  return newStampedId('wk')
 }
 
 function currentBotName(record: DispatchRecord): string {
@@ -212,6 +327,53 @@ function readRecord(botName: string, id: string): DispatchRecord | null {
   } catch {
     return null
   }
+}
+
+function isWorkerInstance(value: unknown): value is WorkerInstance {
+  if (typeof value !== 'object' || value === null) return false
+  const worker = value as Record<string, unknown>
+  return (
+    typeof worker['id'] === 'string' &&
+    typeof worker['botName'] === 'string' &&
+    typeof worker['workerName'] === 'string' &&
+    typeof worker['workdir'] === 'string' &&
+    (worker['status'] === 'running' ||
+      worker['status'] === 'idle' ||
+      worker['status'] === 'closed' ||
+      worker['status'] === 'discarded')
+  )
+}
+
+function readInstance(botName: string, id: string): WorkerInstance | null {
+  const path = workerPath(botName, id)
+  if (!existsSync(path)) return null
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    return isWorkerInstance(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeInstance(worker: WorkerInstance): void {
+  const bot = worker.botId ? getBotById(worker.botId) : null
+  if (bot) worker.botName = bot.name
+  worker.updatedAt = new Date().toISOString()
+  mkdirSync(workersDir(worker.botName), { recursive: true })
+  writeJsonFileAtomic(workerPath(worker.botName, worker.id), worker)
+}
+
+function listInstanceRecords(botName: string): WorkerInstance[] {
+  const dir = workersDir(botName)
+  if (!existsSync(dir)) return []
+  const workers: WorkerInstance[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    const worker = readInstance(botName, entry.name.slice(0, -'.json'.length))
+    if (worker) workers.push(worker)
+  }
+  workers.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  return workers
 }
 
 function toSummary(record: DispatchRecord): DispatchSummary {
@@ -273,6 +435,46 @@ class WorkerFailure extends Error {
   }
 }
 
+/**
+ * The manager's handle on one live run: the provider-level interrupt
+ * the runner registered (SDK interrupt, turn/interrupt, session
+ * cancel) plus the flag the settle path reads to report the run as
+ * interrupted instead of crashed. The manager always backs the
+ * interrupt with a process-tree kill.
+ */
+export class RunControl {
+  interrupted = false
+  interruptMessage: string | null = null
+  private teardowns: Array<() => void> = []
+
+  /** Register the runner's graceful interrupt; runs at once if already interrupted. */
+  onTeardown(fn: () => void): void {
+    if (this.interrupted) {
+      try {
+        fn()
+      } catch {
+        // A teardown that fails changes nothing about the interrupt.
+      }
+      return
+    }
+    this.teardowns.push(fn)
+  }
+
+  interrupt(message: string): void {
+    if (this.interrupted) return
+    this.interrupted = true
+    this.interruptMessage = message
+    const fns = this.teardowns.splice(0)
+    for (const fn of fns) {
+      try {
+        fn()
+      } catch {
+        // Keep interrupting: one bad teardown must not save the run.
+      }
+    }
+  }
+}
+
 interface RunOptions {
   agent: AgentKind
   account: string
@@ -280,6 +482,12 @@ interface RunOptions {
   permissionMode: PermissionMode
   cwd: string
   task: string
+  /** The provider session to resume, when a previous task opened one. */
+  resumeSessionId?: string
+  /** Reports the provider session handle this run opened or resumed. */
+  onSessionId?: (sessionId: string) => void
+  /** The manager's interrupt handle for this run. */
+  control: RunControl
   /** Reports the run's child process (and its end) to the manager. */
   onChild?: (child: ChildProcess | null) => void
 }
@@ -318,13 +526,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // ---------------------------------------------------------------------------
-// One-shot provider runners. Each resolves with the worker's final
-// output text and rejects with a WorkerFailure.
+// Provider runners. Each resolves with the worker's final output text
+// and rejects with a WorkerFailure. A runner that opens a provider
+// session reports its handle (onSessionId) so the worker's next task
+// can resume the same conversation.
 // ---------------------------------------------------------------------------
 
 /**
- * One worker run of Claude Code, through the Claude Agent SDK — the
- * same transport the bot sessions use, in its one-shot form (a string
+ * One task of Claude Code, through the Claude Agent SDK — the same
+ * transport the bot sessions use, in its per-task form (a string
  * prompt; the SDK closes stdin after the turn and the process exits).
  * The run's own child stays visible to the manager through
  * spawnClaudeCodeProcess: Manta spawns it detached, as the hand-rolled
@@ -332,6 +542,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * the whole process tree via onChild. No canUseTool is passed: a
  * worker in ask mode gets the same auto-deny for ask-tools the
  * print-mode runner produced without a permission prompt tool.
+ *
+ * Persistence: the session id the CLI names is captured from its
+ * messages; a follow-up task passes it back as the SDK's `resume`,
+ * after the same transcript-existence validation the bot sessions
+ * perform (a stored id whose transcript is gone would fail the turn,
+ * so the run starts fresh instead).
  */
 async function runClaudeOnce(opts: RunOptions): Promise<string> {
   const binary = resolveAgentBinary('claude-code')
@@ -349,6 +565,11 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
       classifySpawnError(err instanceof Error ? err : new Error(String(err)))
     )
   }
+  const resume =
+    opts.resumeSessionId &&
+    claudeTranscriptExists(accountDir('claude-code', opts.account), opts.resumeSessionId)
+      ? opts.resumeSessionId
+      : undefined
   const watch: ChildWatch = { child: null, timedOut: false, timer: null }
   armTimeout(watch)
   let stderrTail = ''
@@ -366,6 +587,7 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
         env: runEnv(opts),
         pathToClaudeCodeExecutable: binary,
         ...(opts.model ? { model: opts.model } : {}),
+        ...(resume ? { resume } : {}),
         ...(opts.permissionMode === 'full'
           ? { extraArgs: { 'dangerously-skip-permissions': null } }
           : { permissionMode: 'default' as const }),
@@ -385,8 +607,15 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
         }
       }
     })
+    opts.control.onTeardown(() => {
+      // The SDK's own stop, with the manager's tree kill behind it.
+      void query.interrupt().catch(() => {})
+    })
     for await (const msg of query) {
       sawMessage = true
+      if (isRecord(msg) && typeof msg['session_id'] === 'string' && msg['session_id']) {
+        opts.onSessionId?.(msg['session_id'])
+      }
       if (msg.type === 'assistant' && Array.isArray(msg.message.content)) {
         for (const block of msg.message.content) {
           if (block.type === 'text' && typeof block.text === 'string') {
@@ -428,106 +657,374 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
   })
 }
 
-function runCodexOnce(opts: RunOptions): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const binary = resolveAgentBinary('codex')
-    if (!binary) {
-      reject(new WorkerFailure('Codex (codex) was not found on this machine.', { kind: 'cli_missing' }))
-      return
+// ---------------------------------------------------------------------------
+// Codex over the app-server — the transport the bot sessions use,
+// in its per-task form. A task opens (or resumes) one thread in a
+// fresh `codex app-server` process, runs one turn to completion, and
+// reports the thread id so the worker's next task resumes the same
+// thread. Approvals the sandbox escalates are declined (workers are
+// unattended); questions are answered empty, the sessions' dismiss
+// shape.
+// ---------------------------------------------------------------------------
+
+/** thread/resume's "the provider no longer knows this thread" shape (Orca's isCodexNoRolloutError). */
+function isCodexNoRolloutError(error: unknown, threadId: string): boolean {
+  return (
+    error instanceof AcpRpcError &&
+    error.code === -32600 &&
+    error.message.endsWith(`no rollout found for thread id ${threadId}`)
+  )
+}
+
+/** thread/resume's "the thread is archived" shape (Orca's isCodexArchivedThreadError). */
+function isCodexArchivedThreadError(error: unknown, threadId: string): boolean {
+  if (!(error instanceof AcpRpcError) || error.code !== -32600) return false
+  return /\b(?:session|thread)\s+(\S+)\s+is archived\b/i.exec(error.message)?.[1] === threadId
+}
+
+/** thread/resume's transient "still held by a previous writer" shapes (Orca waits and retries these). */
+function isCodexThreadBusyError(error: unknown, threadId: string): boolean {
+  if (!(error instanceof AcpRpcError) || error.code !== -32600) return false
+  return (
+    /\bthread\s+(\S+)\s+is closing\b/i.exec(error.message)?.[1] === threadId ||
+    /\bthread\s+(\S+)\s+already has an active writer\b/i.exec(error.message)?.[1] === threadId
+  )
+}
+
+function readCodexThreadId(value: unknown): string | null {
+  if (!isRecord(value)) return null
+  const thread = value['thread']
+  if (isRecord(thread) && typeof thread['id'] === 'string' && thread['id']) {
+    return thread['id']
+  }
+  return typeof value['threadId'] === 'string' && value['threadId'] ? value['threadId'] : null
+}
+
+/** The reply for a dismissed requestUserInput: every question answered with no answer. */
+function emptyUserInputReply(params: Record<string, unknown>): Record<string, unknown> {
+  const answers: Record<string, { answers: string[] }> = {}
+  const questions = params['questions']
+  if (Array.isArray(questions)) {
+    for (const question of questions) {
+      if (isRecord(question) && typeof question['id'] === 'string') {
+        answers[question['id']] = { answers: [] }
+      }
     }
-    const args = ['exec', '--json', '--skip-git-repo-check']
-    if (opts.permissionMode === 'full') {
-      args.push('--dangerously-bypass-approvals-and-sandbox')
-    } else {
-      args.push('--sandbox', 'workspace-write')
+  }
+  return { answers }
+}
+
+/** The worker thread policy, in the bot sessions' shapes (codexThreadPolicy). */
+function codexWorkerThreadPolicy(permissionMode: PermissionMode): Record<string, unknown> {
+  if (permissionMode === 'full') {
+    return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+  }
+  return {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    approvalsReviewer: 'user'
+  }
+}
+
+async function runCodexOnce(opts: RunOptions): Promise<string> {
+  const binary = resolveAgentBinary('codex')
+  if (!binary) {
+    throw new WorkerFailure('Codex (codex) was not found on this machine.', {
+      kind: 'cli_missing'
+    })
+  }
+  const watch: ChildWatch = { child: null, timedOut: false, timer: null }
+  const child = spawn(binary, ['app-server'], {
+    cwd: opts.cwd,
+    env: runEnv(opts),
+    detached: true
+  })
+  watch.child = child
+  opts.onChild?.(child)
+  armTimeout(watch)
+  let stderrTail = ''
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
+  })
+
+  // The turn's text, assembled per item the way the bot session does:
+  // streamed deltas win; a completed agentMessage item is the fallback
+  // for an item that never streamed.
+  const itemOrder: string[] = []
+  const itemText = new Map<string, string>()
+  const deltaItems = new Set<string>()
+  const noteItemText = (itemId: string, text: string, isDelta: boolean): void => {
+    if (!itemOrder.includes(itemId)) itemOrder.push(itemId)
+    if (isDelta) {
+      deltaItems.add(itemId)
+      itemText.set(itemId, (itemText.get(itemId) ?? '') + text)
+    } else if (!deltaItems.has(itemId)) {
+      itemText.set(itemId, text)
     }
-    if (opts.model) args.push('--model', opts.model)
-    args.push('-C', opts.cwd, opts.task)
-    const watch: ChildWatch = { child: null, timedOut: false, timer: null }
-    const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
-    watch.child = child
-    opts.onChild?.(child)
-    armTimeout(watch)
-    let buffer = ''
-    let stderrTail = ''
-    let settled = false
-    let turnCompleted = false
-    let failedText: string | null = null
-    let heldError: string | null = null
-    const messages: string[] = []
-    const settle = (fn: () => void): void => {
-      if (settled) return
-      settled = true
-      if (watch.timer) clearTimeout(watch.timer)
-      opts.onChild?.(null)
-      fn()
+  }
+  let heldError: string | null = null
+  let threadId: string | null = null
+  let turnId: string | null = null
+  let turnOutcome: { status: string; message?: string } | null = null
+  let settleTurn: (() => void) | null = null
+  const turnDone = new Promise<void>((resolve) => {
+    settleTurn = resolve
+  })
+  const finishTurn = (outcome: { status: string; message?: string }): void => {
+    if (turnOutcome) return
+    turnOutcome = outcome
+    settleTurn?.()
+  }
+  // A dead child closes the peer, so a turn waiting on its completion
+  // frame settles instead of hanging until the timeout.
+  let peer: AcpPeer | null = null
+  child.on('exit', (code) => {
+    peer?.close()
+    finishTurn({ status: 'exited', message: `code ${code ?? 'unknown'}` })
+  })
+
+  peer = new AcpPeer(child, {
+    onRequest: async (method, params) => {
+      const p = isRecord(params) ? params : {}
+      switch (method) {
+        case 'item/commandExecution/requestApproval':
+        case 'item/fileChange/requestApproval':
+          // Unattended: an escalation beyond the sandbox is declined,
+          // the exec transport's sandbox behaviour in app-server form.
+          return { decision: 'decline' }
+        case 'item/tool/requestUserInput':
+          return emptyUserInputReply(p)
+        case 'mcpServer/elicitation/request':
+          // Mirrors Codex's own TUI cancel reply (the sessions' shape).
+          return {
+            action: 'cancel',
+            content: null,
+            _meta: { codex_approval_cancellation_reason: 'user' }
+          }
+        default:
+          throw new AcpRpcError(-32601, `Method not implemented by Manta workers: ${method}`)
+      }
+    },
+    onNotification: (method, params) => {
+      const p = isRecord(params) ? params : {}
+      if (
+        typeof p['threadId'] === 'string' &&
+        threadId &&
+        p['threadId'] !== threadId
+      ) {
+        return
+      }
+      switch (method) {
+        case 'thread/started': {
+          const id = readCodexThreadId(p)
+          if (id) {
+            threadId = id
+            opts.onSessionId?.(id)
+          }
+          return
+        }
+        case 'turn/started': {
+          const turn = isRecord(p['turn']) ? p['turn'] : {}
+          if (typeof turn['id'] === 'string' && !turnId) turnId = turn['id']
+          return
+        }
+        case 'item/agentMessage/delta': {
+          const itemId = typeof p['itemId'] === 'string' ? p['itemId'] : ''
+          const delta = typeof p['delta'] === 'string' ? p['delta'] : ''
+          if (itemId && delta) noteItemText(itemId, delta, true)
+          return
+        }
+        case 'item/completed': {
+          const item = isRecord(p['item']) ? p['item'] : {}
+          if (
+            item['type'] === 'agentMessage' &&
+            typeof item['id'] === 'string' &&
+            typeof item['text'] === 'string'
+          ) {
+            noteItemText(item['id'], item['text'], false)
+          }
+          return
+        }
+        case 'error': {
+          // A retrying error is progress; a terminal one is held and
+          // applied when the turn settles (the sessions' rule).
+          const err = isRecord(p['error']) ? p['error'] : {}
+          const message = typeof err['message'] === 'string' ? err['message'] : ''
+          if (message && p['willRetry'] !== true && heldError === null) {
+            heldError = message
+          }
+          return
+        }
+        case 'turn/completed': {
+          const turn = isRecord(p['turn']) ? p['turn'] : {}
+          const status = typeof turn['status'] === 'string' ? turn['status'] : ''
+          if (status === 'failed') {
+            const err = isRecord(turn['error']) ? turn['error'] : {}
+            const message =
+              (typeof err['message'] === 'string' && err['message']) ||
+              heldError ||
+              'Codex reported that the turn failed.'
+            finishTurn({ status, message })
+          } else {
+            finishTurn({ status })
+          }
+          return
+        }
+        default:
+          return
+      }
     }
-    child.stdout?.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8')
-      let index = buffer.indexOf('\n')
-      while (index >= 0) {
-        const line = buffer.slice(0, index)
-        buffer = buffer.slice(index + 1)
-        index = buffer.indexOf('\n')
-        if (!line.trim()) continue
-        let msg: Record<string, unknown>
-        try {
-          const parsed: unknown = JSON.parse(line)
-          if (!isRecord(parsed)) continue
-          msg = parsed
-        } catch {
+  })
+
+  opts.control.onTeardown(() => {
+    if (peer && threadId && turnId) {
+      void peer
+        .call('turn/interrupt', { threadId, turnId }, { timeoutMs: 3000 })
+        .catch(() => {})
+    }
+    killTree(child)
+  })
+
+  const openThread = async (): Promise<string> => {
+    const policy = codexWorkerThreadPolicy(opts.permissionMode)
+    const startFresh = async (): Promise<string> => {
+      const result = await peer!.call(
+        'thread/start',
+        {
+          cwd: opts.cwd,
+          ...policy,
+          threadSource: 'user',
+          ...(opts.model ? { model: opts.model } : {})
+        },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
+      const id = readCodexThreadId(result)
+      if (!id) throw new Error('Codex app-server did not name the thread it opened.')
+      return id
+    }
+    if (!opts.resumeSessionId) return startFresh()
+    const storedId = opts.resumeSessionId
+    let unarchived = false
+    let waits = 0
+    for (;;) {
+      try {
+        const result = await peer!.call(
+          'thread/resume',
+          { threadId: storedId, cwd: opts.cwd, ...policy, excludeTurns: true },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+        const id = readCodexThreadId(result)
+        if (id && id !== storedId) {
+          throw new Error(`Codex app-server resumed ${id} instead of ${storedId}`)
+        }
+        return storedId
+      } catch (error) {
+        if (isCodexNoRolloutError(error, storedId)) return startFresh()
+        if (!unarchived && isCodexArchivedThreadError(error, storedId)) {
+          unarchived = true
+          await peer!
+            .call('thread/unarchive', { threadId: storedId }, { timeoutMs: ACP_OPEN_TIMEOUT_MS })
+            .catch((unarchiveError: unknown) => {
+              if (
+                !(
+                  unarchiveError instanceof AcpRpcError &&
+                  /\bno archived rollout found for thread id\b/i.test(unarchiveError.message)
+                )
+              ) {
+                throw unarchiveError
+              }
+            })
           continue
         }
-        if (msg['type'] === 'item.completed' && isRecord(msg['item'])) {
-          const item = msg['item']
-          if (item['type'] === 'agent_message' && typeof item['text'] === 'string') {
-            messages.push(item['text'])
-          }
-        } else if (msg['type'] === 'turn.failed') {
-          const error = msg['error']
-          failedText =
-            isRecord(error) && typeof error['message'] === 'string'
-              ? error['message']
-              : 'Codex turn failed.'
-        } else if (msg['type'] === 'error') {
-          // A mid-turn error line is not necessarily the end (the bot
-          // session holds it the same way); turn.failed or the exit
-          // decides.
-          if (typeof msg['message'] === 'string') heldError = msg['message']
-        } else if (msg['type'] === 'turn.completed') {
-          turnCompleted = true
+        if (waits < 10 && isCodexThreadBusyError(error, storedId)) {
+          waits += 1
+          await new Promise((resolve) => setTimeout(resolve, 300))
+          continue
         }
+        throw error
       }
-    })
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
-    })
-    child.on('error', (err) => {
-      settle(() => {
-        if (watch.timedOut) reject(timeoutFailure())
-        else reject(new WorkerFailure(String(err), classifySpawnError(err)))
-      })
-    })
-    child.on('exit', (code) => {
-      settle(() => {
-        if (watch.timedOut) {
-          reject(timeoutFailure())
-        } else if (failedText !== null) {
-          reject(new WorkerFailure(failedText, classifyFailureText(failedText)))
-        } else if (turnCompleted || code === 0) {
-          resolve(messages.length > 0 ? messages[messages.length - 1]! : '')
-        } else {
-          const tail = (stderrTail || heldError || '').trim()
-          reject(
-            new WorkerFailure(
-              `Codex process exited unexpectedly (code ${code ?? 'unknown'}).`,
-              { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
-            )
-          )
+    }
+  }
+
+  try {
+    await peer.call(
+      'initialize',
+      {
+        clientInfo: { name: 'manta_desktop', title: 'Manta', version: '0.0.0' },
+        capabilities: {
+          experimentalApi: true,
+          requestAttestation: false,
+          mcpServerOpenaiFormElicitation: false,
+          extensions: { 'openai/standard-form-input': {} }
         }
-      })
+      },
+      { timeoutMs: CODEX_INITIALIZE_TIMEOUT_MS }
+    )
+    peer.notify('initialized', undefined)
+    threadId = await openThread()
+    opts.onSessionId?.(threadId)
+    const started = await peer.call('turn/start', {
+      threadId,
+      clientUserMessageId: `manta-worker-${randomUUID()}`,
+      input: [{ type: 'text', text: opts.task }]
     })
-  })
+    const turn = isRecord(started) ? started['turn'] : undefined
+    if (isRecord(turn) && typeof turn['id'] === 'string' && !turnId) {
+      turnId = turn['id']
+    }
+    await turnDone
+    if (watch.timedOut) throw timeoutFailure()
+    const outcome = turnOutcome ?? { status: 'exited', message: 'unknown' }
+    if (outcome.status === 'completed' || outcome.status === 'interrupted') {
+      if (outcome.status === 'interrupted' && !opts.control.interrupted) {
+        throw new WorkerFailure('Codex turn was interrupted.', { kind: 'unknown' })
+      }
+      return itemOrder
+        .map((itemId) => itemText.get(itemId) ?? '')
+        .filter((text) => text)
+        .join('\n\n')
+    }
+    if (outcome.status === 'failed') {
+      const message = outcome.message ?? heldError ?? 'Codex reported that the turn failed.'
+      throw new WorkerFailure(message, classifyFailureText(message))
+    }
+    // The process exited (or was killed) before the turn settled.
+    if (opts.control.interrupted) {
+      throw new WorkerFailure(
+        opts.control.interruptMessage ?? 'Worker run interrupted.',
+        { kind: 'unknown' }
+      )
+    }
+    const tail = (stderrTail || heldError || '').trim()
+    throw new WorkerFailure(
+      `Codex app-server process exited unexpectedly (${outcome.message ?? 'unknown'}).`,
+      { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
+    )
+  } catch (err) {
+    if (err instanceof WorkerFailure) throw err
+    if (watch.timedOut) throw timeoutFailure()
+    if (opts.control.interrupted) {
+      throw new WorkerFailure(
+        opts.control.interruptMessage ?? 'Worker run interrupted.',
+        { kind: 'unknown' }
+      )
+    }
+    const tail = stderrTail.trim()
+    throw new WorkerFailure(
+      err instanceof Error ? err.message : String(err),
+      {
+        ...classifyFailureText(
+          err instanceof AcpRpcError ? `${err.message}\n${err.data ? JSON.stringify(err.data) : ''}` : tail || (err instanceof Error ? err.message : '')
+        ),
+        ...(tail ? { detail: tail } : {})
+      }
+    )
+  } finally {
+    if (watch.timer) clearTimeout(watch.timer)
+    opts.onChild?.(null)
+    peer?.close()
+    if (!child.killed) killTree(child)
+  }
 }
 
 async function runAgyOnce(opts: RunOptions): Promise<string> {
@@ -549,7 +1046,12 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
   })
   let text = ''
+  // A session/load replays the session's history as updates; they are
+  // swallowed while the load is in flight (the sessions' rule) — the
+  // replay is not this task's reply.
+  let loading = false
   let peer: AcpPeer | null = null
+  let sessionId: string | null = null
   // A dead child closes the peer, so a call waiting on it settles
   // instead of hanging until the timeout (the bot session wires the
   // same on its exit path).
@@ -560,14 +1062,24 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     peer?.close()
     if (!child.killed) killTree(child)
   }
+  opts.control.onTeardown(() => {
+    if (peer && sessionId) {
+      try {
+        peer.notify('session/cancel', { sessionId })
+      } catch {
+        // The kill below is the hard stop either way.
+      }
+    }
+    killTree(child)
+  })
   try {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') {
-          // No interactive approvals for workers in v1: ask mode is
-          // answered `cancelled`. In full mode the launch flag should
-          // keep requests from arriving at all; if one does, answer
-          // with its allow-once option, the way the bot session does.
+          // No interactive approvals for workers: ask mode is answered
+          // `cancelled`. In full mode the launch flag should keep
+          // requests from arriving at all; if one does, answer with
+          // its allow-once option, the way the bot session does.
           if (opts.permissionMode === 'full' && isRecord(params)) {
             const options = params['options']
             if (Array.isArray(options)) {
@@ -587,6 +1099,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         throw new AcpRpcError(-32601, `Method not implemented by Manta workers: ${method}`)
       },
       onNotification: (method, params) => {
+        if (loading) return
         if (method !== 'session/update' || !isRecord(params)) return
         const update = params['update']
         if (!isRecord(update)) return
@@ -607,16 +1120,37 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       },
       { timeoutMs: ACP_OPEN_TIMEOUT_MS }
     )
-    const opened = await peer.call(
-      'session/new',
-      { cwd: opts.cwd, mcpServers: [] },
-      { timeoutMs: ACP_OPEN_TIMEOUT_MS }
-    )
-    const sessionId =
-      isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
-    if (!sessionId) {
-      throw new WorkerFailure('Antigravity did not return a session id.', { kind: 'unknown' })
+    if (opts.resumeSessionId) {
+      // Reopen the worker's session; an agent that no longer knows it
+      // (or cannot load) falls back to a fresh session — the sessions'
+      // tryOpenStored behaviour, without the chat notice.
+      loading = true
+      try {
+        await peer.call(
+          'session/load',
+          { sessionId: opts.resumeSessionId, cwd: opts.cwd, mcpServers: [] },
+          { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+        )
+        sessionId = opts.resumeSessionId
+      } catch {
+        sessionId = null
+      } finally {
+        loading = false
+      }
     }
+    if (!sessionId) {
+      const opened = await peer.call(
+        'session/new',
+        { cwd: opts.cwd, mcpServers: [] },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
+      sessionId =
+        isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
+      if (!sessionId) {
+        throw new WorkerFailure('Antigravity did not return a session id.', { kind: 'unknown' })
+      }
+    }
+    opts.onSessionId?.(sessionId)
     if (opts.model) {
       // A model the agent refuses must not cost the run (the bot
       // session says so in the chat; a worker has no chat of its own,
@@ -651,6 +1185,12 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   } catch (err) {
     if (err instanceof WorkerFailure) throw err
     if (watch.timedOut) throw timeoutFailure()
+    if (opts.control.interrupted) {
+      throw new WorkerFailure(
+        opts.control.interruptMessage ?? 'Worker run interrupted.',
+        { kind: 'unknown' }
+      )
+    }
     if (err instanceof AcpRpcError && err.code === -32000) {
       // Authentication failures arrive as this code with the dialect's
       // wording; the text classifier reads it.
@@ -682,16 +1222,39 @@ function runWorkerOnce(opts: RunOptions): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
-// The manager: dispatch records, execution contexts, results.
+// The manager: worker instances, task records, execution contexts,
+// results. One code path; the UI and the bot's CLI are two front
+// doors onto it.
 // ---------------------------------------------------------------------------
 
+interface LiveRun {
+  control: RunControl
+  /** Resolves when the run has fully settled (record written, hooks fired). */
+  settled: Promise<void>
+}
+
+export interface StartWorkerOptions {
+  workerName: string
+  /** A registered project path, or a registered project's name. Default: the bot's default project. */
+  project?: string
+  task: string
+  origin: DispatchOrigin
+  /** One-shot workers close when their task settles (the UI dispatch shape). */
+  oneShot?: boolean
+  /** Per-call model override (Orca's worker-start --model); the definition's model otherwise. */
+  model?: string | null
+}
+
 export class WorkerManager {
-  /** Live runs, keyed `<botName>/<id>` — a record not here is not running. */
-  private live = new Set<string>()
+  /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
+  private liveRuns = new Map<string, LiveRun>()
   /** The child process of each live run, so app quit can stop them. */
   private children = new Map<string, ChildProcess>()
 
-  constructor(private listener: DispatchListener) {}
+  constructor(
+    private listener: DispatchListener,
+    private hooks: WorkerHooks = {}
+  ) {}
 
   private key(botName: string, id: string): string {
     return `${botName}/${id}`
@@ -701,34 +1264,204 @@ export class WorkerManager {
     this.listener(record.botName, toSummary(record))
   }
 
-  /**
-   * Dispatch a task to one of a bot's workers on one of its registered
-   * projects. Validation throws synchronously (unknown worker/project,
-   * empty task); the run itself proceeds in the background and reports
-   * through the listener and the bot's journal.
-   */
-  dispatch(bot: BotDefinition, workerName: string, projectPath: string, task: string): DispatchSummary {
+  private liveCountForBot(botName: string): number {
+    let count = 0
+    for (const key of this.liveRuns.keys()) {
+      if (key.startsWith(`${botName}/`)) count += 1
+    }
+    return count
+  }
+
+  private assertCapacity(botName: string): void {
+    if (this.liveCountForBot(botName) >= MAX_LIVE_TASKS_PER_BOT) {
+      throw new Error(
+        `Too many workers are already running for this bot (up to ${MAX_LIVE_TASKS_PER_BOT} at once). Wait for one to finish.`
+      )
+    }
+  }
+
+  private resolveWorkerDef(bot: BotDefinition, workerName: string): WorkerDefinition {
     const worker = bot.workers.find((candidate) => candidate.name === workerName)
     if (!worker) throw new Error(`Unknown worker: ${workerName}`)
-    const project = bot.projects.find((candidate) => candidate.path === projectPath)
-    if (!project) throw new Error(`Project is not registered for this bot: ${projectPath}`)
+    return worker
+  }
+
+  private resolveProject(
+    bot: BotDefinition,
+    project: string | undefined
+  ): BotDefinition['projects'][number] {
+    if (bot.projects.length === 0) {
+      throw new Error(
+        'This bot has no registered projects. Ask the owner to register one in Settings first.'
+      )
+    }
+    if (project) {
+      const found =
+        bot.projects.find((candidate) => candidate.path === project) ??
+        bot.projects.find((candidate) => candidate.name === project)
+      if (!found) throw new Error(`Project is not registered for this bot: ${project}`)
+      return found
+    }
+    const fallback =
+      bot.projects.find((candidate) => candidate.path === bot.defaultProject) ?? bot.projects[0]!
+    return fallback
+  }
+
+  private validateTask(task: string): string {
     const spec = task.trim()
     if (!spec) throw new Error('A task is required.')
     if (spec.length > TASK_MAX_LENGTH) {
       throw new Error(`Task is too long (up to ${TASK_MAX_LENGTH} characters).`)
     }
-    const record: DispatchRecord = {
-      id: newDispatchId(),
+    return spec
+  }
+
+  /**
+   * Start a new persistent worker on one of a bot's worker definitions
+   * and dispatch its first task. Validation throws synchronously
+   * (unknown worker/project, empty task, capacity); the run itself
+   * proceeds in the background and reports through the listener, the
+   * bot's journal, and — for bot-dispatched tasks — the wake hook.
+   */
+  startWorker(
+    bot: BotDefinition,
+    options: StartWorkerOptions
+  ): { worker: WorkerSummary; task: DispatchSummary } {
+    const def = this.resolveWorkerDef(bot, options.workerName)
+    const project = this.resolveProject(bot, options.project)
+    const spec = this.validateTask(options.task)
+    this.assertCapacity(bot.name)
+    const now = new Date().toISOString()
+    const worker: WorkerInstance = {
+      id: newWorkerId(),
       botId: bot.id,
       botName: bot.name,
-      workerName: worker.name,
-      agent: worker.agent,
-      account: worker.account,
+      workerName: def.name,
+      agent: def.agent,
+      account: def.account,
       projectPath: project.path,
       projectName: project.name,
-      placement: worker.placement,
+      placement: def.placement,
       effectivePlacement: 'current',
       workdir: project.path,
+      origin: options.origin,
+      oneShot: options.oneShot === true,
+      status: 'running',
+      taskCount: 0,
+      createdAt: now,
+      updatedAt: now
+    }
+    writeInstance(worker)
+    const task = this.beginTask(bot, def, worker, spec, options.model)
+    return { worker: this.toWorkerSummary(worker), task }
+  }
+
+  /**
+   * Dispatch a task to one of a bot's workers on one of its registered
+   * projects — the owner's UI front door. The worker is one-shot: it
+   * closes when the task settles, the v1 card behaviour.
+   */
+  dispatch(
+    bot: BotDefinition,
+    workerName: string,
+    projectPath: string,
+    task: string
+  ): DispatchSummary {
+    const { task: summary } = this.startWorker(bot, {
+      workerName,
+      project: projectPath,
+      task,
+      origin: 'ui',
+      oneShot: true
+    })
+    return summary
+  }
+
+  /**
+   * Hand a worker its next task (Orca's `orchestration send`): the
+   * brief runs in the worker's own workdir, resuming its provider
+   * session. A closed worker reopens; a discarded one refuses. A busy
+   * worker refuses unless `interrupt` is set — then its current task
+   * is interrupted and the brief becomes its next task.
+   */
+  async sendToWorker(
+    bot: BotDefinition,
+    workerId: string,
+    brief: string,
+    options: { interrupt?: boolean } = {}
+  ): Promise<DispatchSummary> {
+    let worker = readInstance(bot.name, workerId)
+    if (!worker || worker.botId !== bot.id) {
+      throw new Error(`Unknown worker: ${workerId}`)
+    }
+    if (worker.status === 'discarded') {
+      throw new Error(
+        `Worker ${workerId} was discarded (its worktree is gone); start a new worker instead.`
+      )
+    }
+    const spec = this.validateTask(brief)
+    const liveTask = this.liveTaskOf(bot.name, worker)
+    if (liveTask) {
+      if (!options.interrupt) {
+        throw new Error(
+          `Worker ${workerId} is busy with task ${liveTask.id}; wait for it to finish, or send with --interrupt.`
+        )
+      }
+      await this.interruptLiveTask(
+        bot.name,
+        liveTask,
+        'Interrupted by a follow-up brief.'
+      )
+      // The settle rewrote the instance (task count, session handle,
+      // status): re-read it, or the follow-up would run on the stale
+      // copy — re-cutting the worktree and losing the session.
+      worker = readInstance(bot.name, workerId) ?? worker
+    }
+    this.assertCapacity(bot.name)
+    const def = this.resolveWorkerDef(bot, worker.workerName)
+    worker.status = 'running'
+    writeInstance(worker)
+    return this.beginTask(bot, def, worker, spec, undefined)
+  }
+
+  /** The task record currently executing on a worker, when one is live. */
+  private liveTaskOf(botName: string, worker: WorkerInstance): DispatchRecord | null {
+    for (const [key, run] of this.liveRuns) {
+      if (!key.startsWith(`${botName}/`)) continue
+      void run
+      const taskId = key.slice(botName.length + 1)
+      const record = readRecord(botName, taskId)
+      if (record && record.workerId === worker.id && record.status === 'running') {
+        return record
+      }
+    }
+    return null
+  }
+
+  /** Create the task record on a worker and start its run in the background. */
+  private beginTask(
+    bot: BotDefinition,
+    def: WorkerDefinition,
+    worker: WorkerInstance,
+    spec: string,
+    modelOverride: string | null | undefined
+  ): DispatchSummary {
+    const record: DispatchRecord = {
+      id: newDispatchId(),
+      workerId: worker.id,
+      origin: worker.origin,
+      botId: bot.id,
+      botName: bot.name,
+      workerName: def.name,
+      agent: def.agent,
+      account: def.account,
+      projectPath: worker.projectPath,
+      projectName: worker.projectName,
+      placement: def.placement,
+      effectivePlacement: worker.effectivePlacement,
+      workdir: worker.workdir,
+      ...(worker.branch ? { branch: worker.branch } : {}),
+      ...(worker.repoRoot ? { repoRoot: worker.repoRoot } : {}),
       task: spec,
       status: 'running',
       createdAt: new Date().toISOString()
@@ -738,51 +1471,87 @@ export class WorkerManager {
       role: 'worker',
       text: spec,
       dispatchId: record.id,
+      workerId: worker.id,
       workerStatus: 'running',
       at: record.createdAt
     })
-    this.live.add(this.key(bot.name, record.id))
     this.emit(record)
-    void this.run(bot, worker, record)
+    const control = new RunControl()
+    let markSettled: () => void = () => {}
+    const settled = new Promise<void>((resolve) => {
+      markSettled = resolve
+    })
+    this.liveRuns.set(this.key(bot.name, record.id), { control, settled })
+    void this.runTask(bot, def, worker, record, modelOverride, control).finally(() => {
+      this.liveRuns.delete(this.key(bot.name, record.id))
+      markSettled()
+    })
     return toSummary(record)
   }
 
-  /** Prepare the execution context, run the worker, settle the record. */
-  private async run(bot: BotDefinition, worker: WorkerDefinition, record: DispatchRecord): Promise<void> {
+  /** Prepare the execution context (first task only), run the task, settle the records. */
+  private async runTask(
+    bot: BotDefinition,
+    def: WorkerDefinition,
+    worker: WorkerInstance,
+    record: DispatchRecord,
+    modelOverride: string | null | undefined,
+    control: RunControl
+  ): Promise<void> {
     try {
-      const root = await gitRepoRoot(record.projectPath)
-      if (root) {
-        // Repository work always cuts a fresh worktree (DESIGN.md §7).
-        // `current` cannot take effect for a repository; it resolves to
-        // new-top-level, and the record keeps both the requested and
-        // the effective placement.
-        const child = worker.placement === 'new-child'
-        const base = child
-          ? join(botDir(bot.name), 'worktrees')
-          : join(mantaHome(), 'worktrees', bot.id)
-        mkdirSync(base, { recursive: true })
-        const workdir = join(base, record.id)
-        const branch = `manta/${bot.name}/${record.id}`
-        await git(root, ['worktree', 'add', '-b', branch, workdir, 'HEAD'])
-        record.workdir = workdir
-        record.branch = branch
-        record.repoRoot = root
-        record.effectivePlacement = 'worktree'
-        writeRecord(record)
-        this.emit(record)
+      if (worker.taskCount === 0) {
+        const root = await gitRepoRoot(record.projectPath)
+        if (root) {
+          // Repository work always cuts a fresh worktree (DESIGN.md §7).
+          // `current` cannot take effect for a repository; it resolves to
+          // new-top-level, and the record keeps both the requested and
+          // the effective placement.
+          const child = def.placement === 'new-child'
+          const base = child
+            ? join(botDir(bot.name), 'worktrees')
+            : join(mantaHome(), 'worktrees', bot.id)
+          mkdirSync(base, { recursive: true })
+          const workdir = join(base, worker.id)
+          const branch = `manta/${bot.name}/${worker.id}`
+          await git(root, ['worktree', 'add', '-b', branch, workdir, 'HEAD'])
+          worker.workdir = workdir
+          worker.branch = branch
+          worker.repoRoot = root
+          worker.effectivePlacement = 'worktree'
+          record.workdir = workdir
+          record.branch = branch
+          record.repoRoot = root
+          record.effectivePlacement = 'worktree'
+          writeInstance(worker)
+          writeRecord(record)
+          this.emit(record)
+        }
       }
       const text = await runWorkerOnce({
-        agent: worker.agent,
-        account: worker.account,
-        model: worker.model,
-        permissionMode: worker.permissionMode,
+        agent: def.agent,
+        account: def.account,
+        model: modelOverride !== undefined ? modelOverride : def.model,
+        permissionMode: def.permissionMode,
         cwd: record.workdir,
         task: record.task,
+        resumeSessionId: worker.sessionId,
+        onSessionId: (sessionId) => {
+          record.sessionId = sessionId
+        },
+        control,
         onChild: (child) => {
           if (child) this.children.set(this.key(bot.name, record.id), child)
           else this.children.delete(this.key(bot.name, record.id))
         }
       })
+      if (control.interrupted) {
+        // The run returned text after its interrupt landed (a graceful
+        // provider stop): the interrupt still owns the outcome.
+        throw new WorkerFailure(
+          control.interruptMessage ?? 'Worker run interrupted.',
+          { kind: 'unknown' }
+        )
+      }
       record.status = 'done'
       record.finishedAt = new Date().toISOString()
       const result = text.trim()
@@ -801,13 +1570,17 @@ export class WorkerManager {
             ? result
             : `結果が長いためファイルに保存されました: ${record.resultFile}`,
         dispatchId: record.id,
+        workerId: worker.id,
         workerStatus: 'done',
         at: record.finishedAt
       })
     } catch (err) {
       record.status = 'failed'
       record.finishedAt = new Date().toISOString()
-      if (err instanceof WorkerFailure) {
+      if (control.interrupted) {
+        record.errorMessage = control.interruptMessage ?? 'Worker run interrupted.'
+        record.failure = { kind: 'unknown' }
+      } else if (err instanceof WorkerFailure) {
         record.errorMessage = err.message
         record.failure = err.failure
       } else {
@@ -819,11 +1592,207 @@ export class WorkerManager {
         role: 'worker',
         text: record.errorMessage,
         dispatchId: record.id,
+        workerId: worker.id,
         workerStatus: 'failed',
         at: record.finishedAt
       })
     } finally {
-      this.live.delete(this.key(bot.name, record.id))
+      // The worker takes the run's outcome: its session handle is the
+      // one this task opened or resumed, and its status settles to
+      // addressable (idle), closed (one-shot), or stays discarded.
+      if (record.sessionId) worker.sessionId = record.sessionId
+      worker.taskCount += 1
+      if (worker.status !== 'discarded') {
+        worker.status = worker.oneShot ? 'closed' : 'idle'
+      }
+      writeInstance(worker)
+      const summary = toSummary(record)
+      this.emit(record)
+      if (worker.origin === 'bot') {
+        try {
+          this.hooks.onBotTaskSettled?.(bot, { ...worker }, summary)
+        } catch {
+          // A failing wake must not break the settle path; the journal
+          // and the records already carry the outcome.
+        }
+      }
+    }
+  }
+
+  /**
+   * Interrupt a live task and wait for it to settle. The provider
+   * gets its graceful interrupt first; the process tree kill behind
+   * it guarantees the settle.
+   */
+  private async interruptLiveTask(
+    botName: string,
+    record: DispatchRecord,
+    message: string
+  ): Promise<void> {
+    const key = this.key(botName, record.id)
+    const live = this.liveRuns.get(key)
+    if (!live) return
+    live.control.interrupt(message)
+    const child = this.children.get(key)
+    if (child) killTree(child)
+    await live.settled
+  }
+
+  /** Stop a worker: interrupt its live task, if any, and close it. */
+  async stopWorker(botName: string, workerId: string): Promise<WorkerSummary> {
+    let worker = readInstance(botName, workerId)
+    if (!worker) throw new Error(`Unknown worker: ${workerId}`)
+    if (worker.status === 'discarded') {
+      throw new Error(`Worker ${workerId} was already discarded.`)
+    }
+    const liveTask = this.liveTaskOf(botName, worker)
+    if (liveTask) {
+      await this.interruptLiveTask(botName, liveTask, 'Stopped.')
+      // Re-read past the settle's own instance write (see sendToWorker).
+      worker = readInstance(botName, workerId) ?? worker
+    }
+    worker.status = 'closed'
+    writeInstance(worker)
+    return this.toWorkerSummary(worker)
+  }
+
+  /**
+   * Discard a worker (teardown): remove its worktree and delete its
+   * branch; the worker can never take another task. The records stay —
+   * the history of what ran is the bot's either way. Never merges
+   * anything. `interruptLive` (the CLI's teardown) stops a running
+   * task first; the UI's discard refuses instead, as it always has.
+   */
+  async discardWorker(
+    botName: string,
+    workerId: string,
+    options: { interruptLive?: boolean } = {}
+  ): Promise<WorkerSummary> {
+    let worker = readInstance(botName, workerId)
+    if (!worker) throw new Error(`Unknown worker: ${workerId}`)
+    if (worker.status === 'discarded') return this.toWorkerSummary(worker)
+    const liveTask = this.liveTaskOf(botName, worker)
+    if (liveTask) {
+      if (!options.interruptLive) {
+        throw new Error('The worker is still running; wait for it to finish before discarding.')
+      }
+      await this.interruptLiveTask(botName, liveTask, 'Discarded while running.')
+      // Re-read past the settle's own instance write (see sendToWorker).
+      worker = readInstance(botName, workerId) ?? worker
+    }
+    if (worker.effectivePlacement === 'worktree' && worker.repoRoot) {
+      try {
+        await git(worker.repoRoot, ['worktree', 'remove', '--force', worker.workdir])
+      } catch {
+        // Already gone (removed by hand, or the repo moved): the branch
+        // cleanup below still applies, and the discard still records.
+      }
+      if (worker.branch) {
+        try {
+          await git(worker.repoRoot, ['branch', '-D', worker.branch])
+        } catch {
+          // A branch that is already gone needs nothing.
+        }
+      }
+    }
+    worker.status = 'discarded'
+    writeInstance(worker)
+    // The task cards fold on their records: mark them discarded too,
+    // the way the single-dispatch discard always did.
+    for (const record of this.taskRecordsOf(botName, worker.id)) {
+      if (!record.discarded) {
+        record.discarded = true
+        writeRecord(record)
+        this.emit(record)
+      }
+    }
+    return this.toWorkerSummary(worker)
+  }
+
+  /** All task records that ran on one worker, oldest first. */
+  private taskRecordsOf(botName: string, workerId: string): DispatchRecord[] {
+    const dir = dispatchesDir(botName)
+    if (!existsSync(dir)) return []
+    const records: DispatchRecord[] = []
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
+      if (record && record.workerId === workerId) records.push(record)
+    }
+    records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return records
+  }
+
+  private toWorkerSummary(worker: WorkerInstance): WorkerSummary {
+    const tasks = this.taskRecordsOf(worker.botName, worker.id)
+    const last = tasks[tasks.length - 1]
+    return { ...worker, ...(last ? { lastTask: toSummary(last) } : {}) }
+  }
+
+  /**
+   * All of a bot's persistent workers, oldest first. Stale `running`
+   * state (the app restarted mid-task) is settled the way the task
+   * records are: the worker reads idle/closed, never running forever.
+   */
+  listWorkers(botName: string): WorkerSummary[] {
+    this.settleStaleTasks(botName)
+    const owner = getBot(botName)
+    const summaries: WorkerSummary[] = []
+    for (const worker of listInstanceRecords(botName)) {
+      if (worker.botId && owner && worker.botId !== owner.id) continue
+      if (worker.status === 'running' && !this.liveTaskOf(botName, worker)) {
+        worker.status = worker.oneShot ? 'closed' : 'idle'
+        writeInstance(worker)
+      }
+      summaries.push(this.toWorkerSummary(worker))
+    }
+    return summaries
+  }
+
+  /** Read one worker back with its whole task history (worker-read). */
+  readWorker(botName: string, workerId: string): WorkerReadResult {
+    this.settleStaleTasks(botName)
+    const worker = readInstance(botName, workerId)
+    if (!worker) throw new Error(`Unknown worker: ${workerId}`)
+    if (worker.status === 'running' && !this.liveTaskOf(botName, worker)) {
+      worker.status = worker.oneShot ? 'closed' : 'idle'
+      writeInstance(worker)
+    }
+    const tasks = this.taskRecordsOf(botName, workerId).map(toSummary)
+    const last = tasks[tasks.length - 1]
+    return {
+      worker: { ...worker, ...(last ? { lastTask: last } : {}) },
+      tasks
+    }
+  }
+
+  /**
+   * Settle task records still marked `running` that this process is
+   * not running: an app restart interrupted them, so they fail once,
+   * in place, instead of showing a worker running forever.
+   */
+  private settleStaleTasks(botName: string): void {
+    const dir = dispatchesDir(botName)
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
+      if (!record) continue
+      if (record.status !== 'running') continue
+      if (this.liveRuns.has(this.key(botName, record.id))) continue
+      record.status = 'failed'
+      record.finishedAt = new Date().toISOString()
+      record.errorMessage = 'アプリの再起動で中断されました。'
+      record.failure = { kind: 'unknown' }
+      writeRecord(record)
+      journalWorkerLine(botName, {
+        role: 'worker',
+        text: record.errorMessage,
+        dispatchId: record.id,
+        ...(record.workerId ? { workerId: record.workerId } : {}),
+        workerStatus: 'failed',
+        at: record.finishedAt
+      })
       this.emit(record)
     }
   }
@@ -850,7 +1819,7 @@ export class WorkerManager {
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     for (const record of records) {
-      if (record.status === 'running' && !this.live.has(this.key(botName, record.id))) {
+      if (record.status === 'running' && !this.liveRuns.has(this.key(botName, record.id))) {
         record.status = 'failed'
         record.finishedAt = new Date().toISOString()
         record.errorMessage = 'アプリの再起動で中断されました。'
@@ -860,6 +1829,7 @@ export class WorkerManager {
           role: 'worker',
           text: record.errorMessage,
           dispatchId: record.id,
+          ...(record.workerId ? { workerId: record.workerId } : {}),
           workerStatus: 'failed',
           at: record.finishedAt
         })
@@ -873,16 +1843,23 @@ export class WorkerManager {
    * Discard a dispatch's worktree: remove it and delete its branch.
    * The record stays (marked discarded) — the history of what ran is
    * the bot's either way. Never merges anything. A dispatch that ran
-   * in place has no worktree to discard and is refused.
+   * in place has no worktree to discard and is refused. Worker-backed
+   * dispatches discard their whole worker (the worktree is the
+   * worker's, shared by its tasks).
    */
   async discard(botName: string, id: string): Promise<DispatchSummary> {
     const record = readRecord(botName, id)
     if (!record) throw new Error(`Unknown dispatch: ${id}`)
+    if (record.workerId) {
+      await this.discardWorker(botName, record.workerId)
+      const updated = readRecord(botName, id)
+      return toSummary(updated ?? record)
+    }
     if (record.effectivePlacement !== 'worktree' || !record.repoRoot) {
       throw new Error('This dispatch ran in the project folder itself; there is no worktree to discard.')
     }
     if (record.discarded) return toSummary(record)
-    if (this.live.has(this.key(botName, id))) {
+    if (this.liveRuns.has(this.key(botName, id))) {
       throw new Error('The worker is still running; wait for it to finish before discarding.')
     }
     try {
@@ -906,8 +1883,11 @@ export class WorkerManager {
 
   /** Kill live runs' process trees at app quit; records settle on next launch. */
   disposeAll(): void {
+    for (const run of this.liveRuns.values()) {
+      run.control.interrupt('App is quitting.')
+    }
     for (const child of this.children.values()) killTree(child)
     this.children.clear()
-    this.live.clear()
+    this.liveRuns.clear()
   }
 }

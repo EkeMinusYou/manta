@@ -63,6 +63,13 @@ export interface JournalMessage {
   dispatchId?: string
   workerStatus?: string
   /**
+   * Worker entries only: the persistent worker the dispatch belongs
+   * to (workers.ts's worker layer). The chat folds lines by dispatch
+   * as before; this names the worker a follow-up would address.
+   * Optional and additive — older readers simply ignore it.
+   */
+  workerId?: string
+  /**
    * User entries that came from a schedule firing (schedules.ts) only:
    * the schedule's id and display name, so restored history can tag the
    * bubble the way the live chat did. Optional and additive — older
@@ -70,6 +77,15 @@ export interface JournalMessage {
    */
   scheduleId?: string
   scheduleName?: string
+  /**
+   * User entries that are a worker-completion wake (workers.ts) only:
+   * the persistent worker whose task settled and that worker's
+   * definition name, so restored history can tag the bubble the way
+   * the live chat did. Optional and additive — older readers simply
+   * ignore them.
+   */
+  workerWakeId?: string
+  workerWakeName?: string
   /**
    * Tool entries (role 'tool') only: the tool's display name, and whether
    * the call failed. One journal line is written per completed tool call,
@@ -204,6 +220,15 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   }
   if (typeof parsed.scheduleName === 'string' && parsed.scheduleName) {
     message.scheduleName = parsed.scheduleName
+  }
+  if (typeof parsed.workerId === 'string' && parsed.workerId) {
+    message.workerId = parsed.workerId
+  }
+  if (typeof parsed.workerWakeId === 'string' && parsed.workerWakeId) {
+    message.workerWakeId = parsed.workerWakeId
+  }
+  if (typeof parsed.workerWakeName === 'string' && parsed.workerWakeName) {
+    message.workerWakeName = parsed.workerWakeName
   }
   return message
 }
@@ -352,6 +377,8 @@ export interface PersistedQueuedMessage {
   text: string
   /** The schedule that fired this message, when it came from one. */
   schedule?: { id: string; name: string }
+  /** The worker whose completion woke the bot with this message, when it is one. */
+  worker?: { id: string; name: string }
 }
 
 export type SendQueueEvent =
@@ -374,6 +401,10 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     if (event.message.schedule) {
       row['scheduleId'] = event.message.schedule.id
       row['scheduleName'] = event.message.schedule.name
+    }
+    if (event.message.worker) {
+      row['workerId'] = event.message.worker.id
+      row['workerName'] = event.message.worker.name
     }
   } else if (event.kind === 'handed-over' || event.kind === 'removed') {
     row['id'] = event.id
@@ -419,6 +450,12 @@ export function loadSendQueue(botName: string): {
           typeof parsed['scheduleName'] === 'string'
         ) {
           message.schedule = { id: parsed['scheduleId'], name: parsed['scheduleName'] }
+        }
+        if (
+          typeof parsed['workerId'] === 'string' &&
+          typeof parsed['workerName'] === 'string'
+        ) {
+          message.worker = { id: parsed['workerId'], name: parsed['workerName'] }
         }
         result.items.push(message)
         break

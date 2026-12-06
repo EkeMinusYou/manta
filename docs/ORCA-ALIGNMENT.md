@@ -94,8 +94,9 @@ Settle those before rebuilding.
    instead of guessed; stop is `turn/interrupt`. The invented
    120-second wall-clock turn timeout is removed. Remaining: the
    real-machine round trip (the status stays 部分 until then, per
-   the AGENTS.md rule), and the one-shot worker runner in workers.ts
-   still uses `codex exec` — that is item 10's surface, not this one.
+   the AGENTS.md rule). (The worker runner's `codex exec` surface
+   named here was item 10's, and item 10 has since replaced it with
+   the app-server — see below.)
 2. ~~**Claude login status: add the macOS Keychain branch** Orca reads
    first (`Claude Code-credentials-<sha256(dir)[:8]>`), and delete
    Keychain items when an account is deleted. (M/S, after probes)~~
@@ -219,9 +220,41 @@ Settle those before rebuilding.
    real-machine round trip with Claude Code 2.1.335 and a logged-in
    Claude bot — the status stays 部分 until then. (The Codex half
    of "validate before resume" landed with rebuild item 1.)
-10. **Agent-callable worker dispatch** (`manta worker-start` in Orca's
+10. ~~**Agent-callable worker dispatch** (`manta worker-start` in Orca's
     shape) with persistent, addressable workers and a Task layer.
-    (L) Cap concurrent dispatches per bot meanwhile. (S)
+    (L) Cap concurrent dispatches per bot meanwhile. (S)~~
+    **Done 2026-12-06** (stage 2 workers; BENCHMARK §4, stage-2
+    implementation memo). A WorkerInstance layer now sits over the
+    dispatch (Task) records: `<botDir>/workers/<wk-id>.json` holds
+    identity, the definition snapshot, the execution context cut once
+    (workdir/branch/repoRoot), status, and the latest provider
+    session handle; UI dispatch is a one-shot worker (the v1 card
+    behaviour), CLI workers persist and take follow-up briefs in the
+    same worktree with provider-session resume (Claude SDK `resume`
+    validated by `claudeTranscriptExists`, Codex app-server
+    `thread/resume` — the worker Codex runner left `exec` behind
+    here, closing item 1's tail — agy ACP `session/load`). The
+    agent-callable surface is `cli/manta.mjs` (stdlib only, shipped
+    as extraResources) behind a generated `./manta` launcher in each
+    bot home, RPCing the app over a Unix socket in MANTA_HOME
+    (`src/main/orchestration-server.ts`) — Orca's CLI→runtime shape
+    kept local per the no-relay invariant; one WorkerManager serves
+    both front doors. Bot-dispatched completions wake the bot via
+    SessionManager.send with a worker tag (journal
+    `workerWakeId`/`workerWakeName`, schedule-tag shape; Orca's
+    worker_done mail translated to the no-mail model, DESIGN.md
+    §7). The per-bot concurrency cap (4 live tasks) landed with it.
+    Driver 67/67 end-to-end (the CLI as a real subprocess against
+    fake SDK / fake codex app-server / fake agy ACP), regressions
+    green (stage1a 19/14/16, stage1b 19/7/32, stage2sdk 54,
+    ui-check capture). One expectation in driver-stage1b-uuid moved
+    with the model (the worktree leaf is the worker id now; the
+    bot-UUID keying it verifies is unchanged). The driver also
+    caught a real bug — interrupt-then-send ran on a stale instance
+    copy and re-cut the worktree; fixed by re-reading the instance
+    after an interrupt settle. Remaining: the real-machine round
+    trip (a real bot dispatching real workers on the Mac) — the
+    status stays 部分 until then.
 11. **Scheduler**: grace catch-up for missed runs (Orca's is local,
     not Cloud), cron/RRULE + `weekdays` + stored timezone, run-now.
     Scheduled runs firing into the bot's main conversation (Orca

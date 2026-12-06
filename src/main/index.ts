@@ -11,8 +11,10 @@ import { getAccountIdentity, getLoginStatus } from './auth'
 import {
   createBot,
   deleteBot,
+  ensureCliLauncher,
   listBots,
   renameBot,
+  setCliRuntime,
   updateBotAccount,
   updateBotModel,
   updateBotPaused,
@@ -38,7 +40,12 @@ import {
   type ApprovalDecision,
   type QuestionAnswers
 } from './sessions'
-import { WorkerManager, type DispatchSummary } from './workers'
+import { OrchestrationServer } from './orchestration-server'
+import {
+  WorkerManager,
+  type DispatchSummary,
+  type WorkerInstance
+} from './workers'
 
 // The scheduler observes session events to settle its fired runs; it
 // is created after the session manager, so the listener goes through
@@ -67,11 +74,59 @@ const logins = new LoginManager((target, event) => {
   }
 })
 
-const workers = new WorkerManager((botName, dispatch) => {
-  for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('worker:event', { botName, dispatch })
+const workers = new WorkerManager(
+  (botName, dispatch) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send('worker:event', { botName, dispatch })
+    }
+  },
+  {
+    // A task the bot itself dispatched settled: wake the bot with the
+    // outcome (Orca's worker_done mail, translated to Manta's
+    // no-mail model — DESIGN.md §7). The notice names the worker and
+    // the task, carries the result's head, and points at the CLI for
+    // the full record and any follow-up. Owner-dispatched (UI) tasks
+    // never wake: their cards already report in the chat.
+    onBotTaskSettled: (bot, worker, task) => {
+      sessions.send(bot, workerWakeText(worker, task), {
+        worker: { id: worker.id, name: worker.workerName }
+      })
+    }
   }
-})
+)
+
+/** The completion notice delivered to a bot when its worker's task settles. */
+function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
+  const lines = [
+    `[Manta: worker "${worker.workerName}" (${worker.id}) settled task ${task.id} — ${task.status}.]`
+  ]
+  if (task.status === 'done') {
+    const result = task.result ?? ''
+    if (result) {
+      lines.push(
+        `Result:\n${result.length <= 2000 ? result : result.slice(0, 2000) + '\n… (truncated)'}`
+      )
+    } else if (!task.resultFile) {
+      lines.push('The task produced no result text.')
+    }
+  } else {
+    lines.push(`Error: ${task.errorMessage ?? 'unknown error'}`)
+  }
+  if (task.resultFile) {
+    lines.push(`The full result is in ${task.resultFile}.`)
+  }
+  lines.push(
+    `Read the full record with ./manta orchestration worker-read --worker ${worker.id}, ` +
+      `or follow up with ./manta orchestration send --to worker:${worker.id} --body "<brief>". ` +
+      'Nothing was merged automatically.'
+  )
+  return lines.join('\n')
+}
+
+// The bot-facing CLI's local endpoint (orchestration-server.ts): the
+// same WorkerManager behind a Unix socket in MANTA_HOME, so a bot's
+// `./manta` launcher reaches exactly the machinery the UI uses.
+const orchestration = new OrchestrationServer(workers)
 
 function findBot(botName: string) {
   const bot = listBots().find((candidate) => candidate.name === botName)
@@ -329,6 +384,25 @@ void app.whenReady().then(() => {
 
   scheduler?.start()
 
+  // The bot-facing CLI: point the generated `./manta` launchers at
+  // this build's CLI script (the packaged resources copy, or the dev
+  // tree's), refresh every existing bot's launcher, and start serving
+  // the orchestration socket. A start failure (another instance is
+  // already serving) degrades the CLI surface only — the app itself
+  // keeps running.
+  setCliRuntime({
+    execPath: process.execPath,
+    scriptPath: app.isPackaged
+      ? join(process.resourcesPath, 'cli', 'manta.mjs')
+      : join(app.getAppPath(), 'cli', 'manta.mjs')
+  })
+  for (const bot of listBots()) {
+    ensureCliLauncher(bot)
+  }
+  void orchestration.start().catch((error: unknown) => {
+    console.error('orchestration server failed to start:', error)
+  })
+
   createWindow()
 
   app.on('activate', () => {
@@ -341,6 +415,7 @@ app.on('before-quit', () => {
   sessions.disposeAll()
   logins.disposeAll()
   workers.disposeAll()
+  orchestration.dispose()
 })
 
 app.on('window-all-closed', () => {

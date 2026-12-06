@@ -218,20 +218,32 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 
 | 項目 | Orca Bot の基準 | 状態 |
 | --- | --- | --- |
-| ワーカー派遣 | Bot がプロジェクト作業をワーカーに委任できる | 部分（v1 はオーナーがチャットから派遣。エージェント自身が呼べる派遣は次段） |
+| ワーカー派遣 | Bot がプロジェクト作業をワーカーに委任できる | 部分（UI 派遣に加え、Bot 自身が CLI から派遣可能に。実機未確認） |
+| 永続ワーカー | 派遣したワーカーが ID でアドレスでき、続きのブリーフを同じ文脈で受けられる | 部分（VM 検証済み。実機未確認） |
+| 同時実行の上限 | 並行して動くワーカー数に上限がある | 部分（Bot ごとに同時 4 件。VM 検証済み） |
 | ワークツリー分離 | リポジトリ作業はワークツリーで分かれる | 部分（VM 検証済み。実機・実リポジトリでの確認は未） |
 | ワーカーの状態 | 稼働中・完了が分かる | 部分（カード＋イベントで表示。実機未確認） |
-| 結果の回収 | ワーカーの成果が Bot の会話に戻る | 部分（カードとジャーナルに戻る。実機未確認） |
+| 結果の回収 | ワーカーの成果が Bot の会話に戻る | 部分（カードとジャーナルに加え、Bot 派遣分は完了通知が会話に戻る。実機未確認） |
 | 別アカウントのワーカー | ワーカーは Bot 本体と別のアカウントで動ける | 部分（アカウント env で分離。VM で実測、実機未確認） |
 
 実装メモ（2026-12-06、ワーカー v1）：
 
 - 派遣の仕組み（なぜ UI 駆動か）： Orca では Bot のエージェント自身が CLI（`ORCA orchestration worker-start --worktree new-child --repo <project> --agent <agent> --spec '…'`）を叩いてワーカーを起動し、結果はオーケストレーションのメールで Bot に戻る（skill-guides/orca-cli/references/bots.md が根拠）。Manta にはまだエージェントから呼べる面（CLI やツール）が無いため、v1 はオーナーが Bot のチャットから派遣する形にした（ワーカーとプロジェクトを選び、タスクを書く）。派遣・状態・結果は同じチャットのカードに戻る。エージェントが呼べる `manta worker-start` CLI は次段の作業として明記する。ここを偽装（エージェントが呼んだことにする等）はしない。
 - ワーカー定義は Bot ごと（DESIGN.md §7）： 名前・エージェント種別・アカウント参照・任意モデル・権限モード・配置を持ち、設定画面から追加・削除できる。プロジェクト登録も Bot ごとで、登録時に git かフォルダかを判定し（派遣時にも再判定する）、既定プロジェクトを持てる。§1 の設定変更でプロジェクト／ワーカーが編集可能になった。
-- 配置（placement）は定義側に持つ： `current` / `new-child` / `new-top-level`（既定は new-top-level）。git リポジトリでは常に新しいワークツリーを切る（new-top-level は `<MANTA_HOME>/worktrees/<bot>/<dispatch-id>`、new-child は `<botDir>/worktrees/<dispatch-id>`、ブランチは `manta/<bot>/<dispatch-id>`）。`current` をリポジトリに指定した場合は new-top-level に解決し、要求値と実効値の両方を記録に残す。フォルダではその場で実行する。ユーザーのフォルダに `git init` はしない。
+- 配置（placement）は定義側に持つ： `current` / `new-child` / `new-top-level`（既定は new-top-level）。git リポジトリでは常に新しいワークツリーを切る（new-top-level は `<MANTA_HOME>/worktrees/<bot>/<dispatch-id>`、new-child は `<botDir>/worktrees/<dispatch-id>`、ブランチは `manta/<bot>/<dispatch-id>`）。`current` をリポジトリに指定した場合は new-top-level に解決し、要求値と実効値の両方を記録に残す。フォルダではその場で実行する。ユーザーのフォルダに `git init` はしない。（第2段で基底は bot UUID、葉はワーカー ID に変わった。下記の第2段メモ参照）
 - 実行はワンショット： 会話セッションのクラスは Bot ホーム・人格・セッション継続に結びついているため流用せず、`src/main/workers.ts` に各プロバイダーのワイヤ形状に沿った一回限りのランナーを置く（Claude は Agent SDK のワンショット query、Codex は `exec --json`、Antigravity は ACP を `src/main/acp.ts` の AcpPeer で）。アカウント env・失敗分類（failures.ts）は共通部品を再利用する。対話的な承認は v1 では持たない： ワーカー定義の権限モードが ask のとき、Claude は canUseTool を渡さない default モード（承認が要る道具は自動で拒否）、Codex は `--sandbox workspace-write`、Antigravity は request_permission に cancelled を返す。full のときは各プロバイダーのバイパス指定になる。既定は ask。
 - 記録と結果： 派遣ごとに `<botDir>/dispatches/<id>.json`（原子的書き込み）と、結果が 4000 字を超えた場合の `<id>.result.md` を残す。チャットのカードはインライン結果（表示上限 20000 字）を出し、ジャーナルには派遣時（タスク）と完了時（結果またはファイルへのポインタ）の worker 行を残す。ワークツリーは完了後も残し、カードの「破棄」で `git worktree remove --force`＋ブランチ削除を行う。自動マージはしない。一時停止中の Bot へもオーナーは派遣できる（Bot の自律動作ではないため）。実行は 30 分でタイムアウト（プロセスツリーごと終了し、失敗として分類）。アプリ再起動をまたいだ running 記録は、一覧取得時に一度だけ「再起動で中断」として失敗に倒す。
 - 状態を「部分」とする理由： VM 側では実在の一時 git リポジトリと fake プロバイダー相手にドライバで確認済み（57/57）： ワークツリーの場所と新規ブランチ、ワーカーの編集がワークツリーだけに落ちて元のツリーが無傷なこと、ワーカー側アカウントの env（CLAUDE_CONFIG_DIR / CODEX_HOME / HOME が Bot のアカウントと別）、ジャーナルの worker 行、破棄でワークツリーとブランチが消えること、フォルダ派遣がその場で動くこと、失敗が分類されて返ること、2 件の同時派遣が並行して完了すること、new-child の配置先、再起動またぎの記録の後始末。実レンダラーでも ui-check のスクリーンショット（完了カード、派遣フォーム、設定のプロジェクト／ワーカー節）で確認済み。実機の実 CLI・実リポジトリでの往復は未確認。
+
+実装メモ（2026-12-06、ワーカー第2段：エージェント呼び出し＋永続ワーカー。ORCA-ALIGNMENT 再構築項目10）：
+
+- 層の追加： 派遣記録（Task）の上にワーカー実体（WorkerInstance）を置いた。`<botDir>/workers/<wk-id>.json` がアイデンティティ・定義のスナップショット・実行コンテキスト（workdir / branch / repoRoot。最初のタスクで一度だけ切る）・状態（running | idle | closed | discarded）・最新のプロバイダーセッションハンドル・タスク数を持つ。派遣記録は Task 記録として残り、`workerId` / `origin`（ui | bot）/ `sessionId` を加算した（旧記録は欠落として読む）。UI 派遣はワンショットのワーカー（完了で closed。従来のカードの振る舞いそのまま）。永続ワーカーへの `send` は同じ worktree で続きのブリーフを渡し、プロバイダーセッションを再開する（Orca の `orchestration send` が closed なワーカーを再開する形と同じ。再開できるのは closed までで、discarded は拒否）。破棄はワーカー単位（worktree＋ブランチ撤去し、そのワーカーの全 Task 記録に discarded を伝播。UI のカード破棄も workerId 経由で同じ経路に合流）。自動マージはしない。同時実行は Bot ごとに 4 件まで（Orca の目安、C §4.12）。
+- エージェントが呼べる面： `cli/manta.mjs`（Node 標準ライブラリのみ・ビルド不要）をアプリに同梱し（electron-builder の extraResources）、Bot ホームに生成する `./manta` ランチャー（MANTA_HOME と Bot の UUID を焼き込み、`ELECTRON_RUN_AS_NODE=1` でアプリ本体が実行。起動時に全 Bot 分を再生成）から呼ぶ。実体は `<MANTA_HOME>/manta.sock`（Unix ソケット）への NDJSON RPC（`src/main/orchestration-server.ts`）で、Orca の CLI→ランタイム RPC と同じ形を no-relay の範囲（同一マシン内のみ・ネットワークリスナーなし・呼び出し元 Bot の id で解決するので Bot は自分としてしか振る舞えない）に置いた。コマンドは `orchestration worker-start / send / worker-list / worker-read / worker-stop / worker-discard` で、レシートには Orca 式に `next` ヒントを出す。Bot はセッション前文の「Delegating work」節とホームの AGENTS.md ポインタでこの面を知る。UI と CLI は同じ WorkerManager の二つの入口で、ワーカー定義・アカウント分離・worktree 規則は同一に効く。
+- プロバイダー継続： Claude は Agent SDK の `resume`（`claudeTranscriptExists` で検証できたときだけ。落ちたら新規セッション）、Codex は app-server の `thread/resume`（ワーカーの Codex ランナーをこの段で `exec` から app-server に置き換えた。再構築項目1の残件の解消。無人運転の意味論は不変： 承認は decline、requestUserInput は空回答、elicitation は cancel）、agy は ACP `session/load`（再生は飲み込み、失敗時は `session/new` にフォールバック）。割り込みは RunControl 経由でプロバイダーごとの graceful interrupt（SDK interrupt / turn/interrupt / session/cancel）＋ツリー kill の二段構えに揃えた。
+- 結果の戻し方： Bot が派遣した Task の完了は `SessionManager.send` 経由で Bot の会話に通知として戻る（Orca の worker_done メールの Manta 訳。DESIGN.md §7）。ユーザー行にはワーカー名のタグ（ジャーナル `workerWakeId` / `workerWakeName`。スケジュールのタグと同形で、復元履歴とライブ表示の両方に出る）が付き、記憶の出典も `worker "<名前>"` になる。UI 派遣分は従来どおりカードのみで Bot を起こさない。
+- 逸脱の記録： (1) worker-start が指すのは Bot ごとのワーカー定義であり、Orca の呼び出しごとの `--agent` / `--account` 指定ではない（C §4.11 で記録済みの定義方式の帰結）。(2) 完了通知はオーケストレーションのメールではなく会話へのタグ付きメッセージ（no-mail モデル。DESIGN.md §7）。(3) CLI の Bot 解決はランチャーの焼き込み id が主で、cwd からの Bot ホーム検出と `--bot` を補助に持つ（Orca の worktree 解決の Manta 訳）。
+- ドライバで見つけた実バグ： `send --interrupt` 経路で、割り込み前に読んだ古いインスタンス複製のまま follow-up を開始し、worktree を二重に切って失敗していた（settle 側が書いた taskCount / sessionId を stale 複製が踏む）。割り込みの settle 後にインスタンスを再読するよう修正（sendToWorker / stopWorker / discardWorker の3箇所）。stage1b-uuid ドライバの worktree パス期待値も、葉が派遣 ID からワーカー ID に変わったため追随した（bot UUID でキーする検証意図は不変）。
+- 検証： strict tsc＋ビルド通過。driver-stage2workers.js 67/67： fake SDK・fake codex（app-server）・fake agy（ACP）相手に CLI を実サブプロセスで駆動し、起動→follow-up で同一セッション再開（3プロバイダーとも）→ worker-read → discard で worktree / ブランチ消滅、UI 派遣の回帰、worktree 分離、フェイクが記録した env によるアカウント分離（CODEX_HOME / CLAUDE_CONFIG_DIR / HOME）、同時上限の拒否、busy 拒否と --interrupt、stop→send での再開、ジャーナルの workerId、キューの wake タグ永続化、stale 状態の settle を確認。回帰： stage1a 19/14/16、stage1b 19/7/32、stage2sdk 54、ui-check 全ショット再取得。実機（実 CLI・実アカウント・実リポジトリで Bot 自身が派遣する往復）が未確認のため、状態は「部分」のまま。
 
 ## 5. スケジュール実行
 

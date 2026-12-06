@@ -89,6 +89,8 @@ type ChatItem =
       tone?: 'error'
       /** User lines fired by a schedule: the schedule's display name. */
       scheduleName?: string
+      /** User lines that are a worker-completion wake: the worker definition's name. */
+      workerWakeName?: string
     }
   | {
       kind: 'tool'
@@ -1359,6 +1361,7 @@ export default function App(): React.JSX.Element {
                   role: entry.role,
                   text: entry.text,
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
+                  ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
                   ...(entry.failureKind
                     ? {
                         failure: {
@@ -1448,7 +1451,8 @@ export default function App(): React.JSX.Element {
               kind: 'message',
               role: 'user',
               text: event.text,
-              ...(event.scheduleName ? { scheduleName: event.scheduleName } : {})
+              ...(event.scheduleName ? { scheduleName: event.scheduleName } : {}),
+              ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {})
             },
             { kind: 'message', role: 'assistant', text: '' }
           ]
@@ -3002,6 +3006,12 @@ export default function App(): React.JSX.Element {
                             <div className="message-schedule mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
                               <Clock className="size-3" />
                               スケジュール「{item.scheduleName}」
+                            </div>
+                          )}
+                          {item.workerWakeName && (
+                            <div className="message-worker-wake mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
+                              <Bot className="size-3" />
+                              ワーカー「{item.workerWakeName}」
                             </div>
                           )}
                           <div className="break-words whitespace-pre-wrap">{item.text}</div>
