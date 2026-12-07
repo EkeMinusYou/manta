@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n'
 /*
  * The bot picture picker (batch G, G6): Orca's BotPicturePicker
  * reduced to Manta's shapes — the bundled mascots in a grid, an
@@ -33,7 +34,7 @@ export function BotPicturePicker(props: {
             <button
               key={id}
               type="button"
-              aria-label={`マスコット ${id}`}
+              aria-label={t('マスコット {id}', { id: id })}
               aria-pressed={selected}
               onClick={() => props.onPick(`mascot:${id}`)}
               className={cn(
@@ -69,8 +70,7 @@ export function BotPicturePicker(props: {
             ) : (
               <ImagePlus />
             )}
-            画像を選ぶ…
-          </Button>
+            {t('画像を選ぶ…')}</Button>
         )}
         {parsed?.kind === 'upload' && props.uploadSrc && (
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -79,8 +79,7 @@ export function BotPicturePicker(props: {
               alt=""
               className="size-5 rounded-[4px] object-cover"
             />
-            アップロードした画像を使用中
-          </span>
+            {t('アップロードした画像を使用中')}</span>
         )}
         <Button
           size="xs"
@@ -88,13 +87,11 @@ export function BotPicturePicker(props: {
           onClick={() => props.onPick(null)}
           disabled={props.value === null}
         >
-          頭文字にする
-        </Button>
+          {t('頭文字にする')}</Button>
       </div>
       {!props.onUpload && (
         <p className="text-xs leading-relaxed text-muted-foreground">
-          画像のアップロードは、作成後に Bot の設定から行えます。
-        </p>
+          {t('画像のアップロードは、作成後に Bot の設定から行えます。')}</p>
       )}
     </div>
   )

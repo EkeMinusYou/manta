@@ -91,6 +91,9 @@ import type {
   PromptCacheSettings,
   ProxySettings
 } from '../main/settings'
+import type { LanguageSetting, Locale } from '../shared/locales'
+
+export type { LanguageSetting, Locale } from '../shared/locales'
 import type { BotScheduleListing } from '../main/schedules'
 import type { WorkerCleanupActivity } from '../main/workers'
 import type {
@@ -328,6 +331,12 @@ export interface MantaApi {
   setHostAppearance: (
     patch: Partial<HostAppearanceSettings>
   ) => Promise<HostAppearanceSettings>
+  /** Batch S (i18n): the stored language setting + resolved locale. */
+  getLanguage: () => Promise<{ language: LanguageSetting; locale: Locale }>
+  setLanguage: (
+    language: LanguageSetting
+  ) => Promise<{ language: LanguageSetting; locale: Locale }>
+  onLocaleChanged: (callback: (locale: Locale) => void) => () => void
   getProxySettings: () => Promise<ProxySettings>
   setProxySettings: (patch: Partial<ProxySettings>) => Promise<ProxySettings>
   getPromptCacheSettings: () => Promise<PromptCacheSettings>
@@ -689,6 +698,21 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:getHostAppearance') as Promise<HostAppearanceSettings>,
   setHostAppearance: (patch) =>
     ipcRenderer.invoke('app:setHostAppearance', patch) as Promise<HostAppearanceSettings>,
+  getLanguage: () =>
+    ipcRenderer.invoke('app:getLanguage') as Promise<{
+      language: LanguageSetting
+      locale: Locale
+    }>,
+  setLanguage: (language) =>
+    ipcRenderer.invoke('app:setLanguage', language) as Promise<{
+      language: LanguageSetting
+      locale: Locale
+    }>,
+  onLocaleChanged: (callback) => {
+    const handler = (_event: IpcRendererEvent, locale: Locale): void => callback(locale)
+    ipcRenderer.on('app:locale-changed', handler)
+    return () => ipcRenderer.removeListener('app:locale-changed', handler)
+  },
   getProxySettings: () =>
     ipcRenderer.invoke('app:getProxySettings') as Promise<ProxySettings>,
   setProxySettings: (patch) =>

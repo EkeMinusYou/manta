@@ -1,6 +1,8 @@
 // SELF-TEST FIXTURE for tools/qa/surface-rules.mjs — NOT app code.
 //
-// Every rule (R1–R6) has exactly one seeded violation in this file.
+// Every rule (R1–R8) has at least one seeded violation in this file
+// (R7's seed lives in known-bad-main.ts, R8's catalog seed is written
+// by the self-test itself).
 // `node tools/qa/surface-rules.mjs --self-test` scans this file (inside a
 // synthetic tree) and asserts each rule fires. The real scan excludes
 // tools/qa/ entirely, so none of these lines can leak into the real
@@ -33,6 +35,8 @@ export function KnownBad(): React.JSX.Element {
       <aside className="bot-panel flex w-80 shrink-0 flex-col" style={{ width: sidebarWidth }}>
         パネル
       </aside>
+      {/* R8 seed: a catalog key that exists in neither language */}
+      <span>{translate('このキーはカタログにない')}</span>
     </div>
   )
 }

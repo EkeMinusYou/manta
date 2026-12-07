@@ -603,3 +603,20 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - BUG 3： ターン停止通知・セッションを開けない失敗・CLI 不在/異常終了・ログイン開始不可・ワーカーのタイムアウト・ACP リクエストタイムアウト等のユーザー向け文を日本語化。所有者が見た英語のタイムアウト文そのものは scaffold 内に存在しなかった（出荷済みビルド側の旧経路とみられる）ため、現行の全経路を R7 ルールで覆った。プロトコル文字列とエージェント向け文は allowlist に理由付きで記録。
 - アイドル判定はスケジューラの tick から `judgeIdleSessions(bot, now)` を呼ぶ形（起動直後は判定しない）。busy/キュー/駐留プロンプト/継続待ちは常に除外し、コンパクト済みの放置期間は再コンパクトしない。グループスレッドは停止のみでコンパクトしない（ラウンドは部屋のもの）。
 - 検証： driver-batchR.js 65/65（設定ラウンドトリップ群、SOUL 往復、全体オートメーションのデータ、偽 app-server での BUG1 強制検証・BUG2 ジャーナル検証・フィクスチャ時計でのコンパクト→停止、override/引数/環境変数の配管）。capture-batchR 9/9（60-host-agent-defaults / 61-global-automations / 62-soul-editor / 63-find-bar を追加し目視確認、BUG2 の再生統合を DOM で検証）。状態は全て「部分」： 実機での実セッションに対するアイドル停止/コンパクト、実アカウントでのモデル既定解決、検索の体感は未確認。
+
+## 19. 多言語UI（日本語＋英語、2026-12-07、バッチS）
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| 言語設定 | ホスト設定 `language`（'system' \| ja \| en）。既定は 'system' ＝ OS ロケール（日本語なら ja、それ以外は en）。外観ページのピッカーで切替でき、再起動なしにレンダラへ即時反映され、main の出力文も発行時点の設定に従う | 部分（バッチS） |
+| カタログ | ユーザー向け文言は全て単一カタログ `src/shared/locale-data.ts`（996キー）を経由する。キーは日本語原文文字列（同一日本語に2つの英訳が要る場合のみ `文言|文脈` キー）。ja/en 両辞書に全キーが存在し、{プレースホルダ} の集合も一致する | 部分（バッチS） |
+| カバレッジ | レンダラ・main・preload のユーザー向けリテラルでカタログ外に残るのは、エージェント向け文（再起動継続プロンプト、オーケストレーションのツール結果/エラー）のみで、QA allowlist に理由付きで記録される。ボット/エージェント生成コンテンツと固有名詞は対象外 | 部分（バッチS） |
+| QA | R1 を「カタログ外の文言」へ再定義、R7 を両言語の main 文言へ拡張、新規 R8（カタログ完全性：使用キーの両言語存在＋ja/en キー集合一致）。self-test は R1–R8 全ルールの発火を証明する | 部分（バッチS） |
+
+実装メモ（2026-12-07、バッチS）：
+- **Orca からの逸脱（記録）**： Orca は i18next + react-i18next の本格的な i18n 基盤を持ち、`settings.uiLanguage`（'system' ＋ 11ロケール、ja.json 約27k行）＋プラグイン言語パックで多言語化している。Manta は依存なしの最小実装（日本語原文キー方式の2ロケール辞書）を採った。理由： (1) 対象は ja/en の2言語のみで、フレームワークの plural/名前空間/遅延ロードは不要。(2) scaffold は package.json を持たず、依存追加は出荷工程の判断に属する。(3) キーを日本語原文にすることで、移行漏れが「英語UIに日本語が漏れる」形で即座に可視化され、既存ドライバの日本語リテラル検査がそのままキー検査として生きる。設定の形（'system' を含む3値）は Orca の uiLanguage に合わせた。
+- 解決の配管： main は `src/main/i18n.ts` の `t()` が呼び出しごとに設定を読み直す（発行時点の言語で出す）。レンダラは `app:getLanguage`/`app:setLanguage` IPC ＋ `app:locale-changed` ブロードキャストでライブ切替。OS ロケールの取得は Electron `app.getLocale()`（失敗時は null → en）。
+- 移行の実測： 使用キー 961種（driver-batchS のカバレッジ検査、単一引用符形。R8 は二重引用符形も含めて検査）。AST 残渣スキャンで残ったのは App.tsx 内の translate() 変数値フラグメント13件（全て修正）、main のエージェント向け7件（allowlist 行き）のみ。
+- バッチSで見つけて直した実バグ2件： (1) サイド会話の自動命名判定が日本語の既定タイトル正規表現 `/^サイド会話 \d+$/` 決め打ちで、英語UIでは既定タイトルが "Side chat N" になり自動命名が永遠に発火しなかった → 両言語のカタログ値からパターンを組む `isDefaultSideChatTitle` に置換。(2) ラベルフラグメント（`質問:` 等4件）が JSX テキスト時代の後続スペースを失い "質問：本番へ…" と詰めて表示していた → カタログ値側にスペースを復元（capture-batchH が検出）。
+- ドライバ側の追随（主張は削除せず配線替え）： 日本語文言を pin していたドライバ群は、フィクスチャ home に `"language": "ja"` を pin して日本語カタログ文への主張を維持（stage1a-journal / stage1b-acp / stage2login / stage2sdk / stage4 / batchE / batchJ / batchL / batchM / batchN / batchR、capture-first-run も同様に seed）。ソース検査型の主張は catalog 経由の形に書き換え（driver-batchQ の aria-label・SettingsGroup title・チップフォールバック、driver-batchR の BUG3、compare-orca のサイドバー検索 extractor）。
+- 検証： driver-batchS.js 26/26（カタログ parity・placeholder parity・使用キー全存在・resolveLocale・設定ラウンドトリップ・main 出力の ja/en 切替スポット）。capture-batchS 9/9（英語で起動→設定ナビ英語→ピッカーで日本語へライブ切替→永続化、shots 70/71）。全ドライバ27本・全 capture（run.sh、first-run、batchF/H/I/R、batchS）緑。`node tools/qa/run-all.mjs` は small-fix 0・needs-batch 0・real-machine-only 1（journey e、従来どおり）・explained 21。厳密 tsc（node+web）＋ electron-vite ビルド通過。状態は全て「部分」： 実機での英語UI通し確認、実ロケール（日本語 OS）での 'system' 既定解決、通知の実表示は未確認。

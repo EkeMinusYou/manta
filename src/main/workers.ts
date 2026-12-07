@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
@@ -624,11 +625,11 @@ function corruptDispatchSummary(botName: string, id: string): DispatchSummary {
     placement: 'current',
     effectivePlacement: 'current',
     workdir: '',
-    task: '（読み取れないタスク記録）',
+    task: t('（読み取れないタスク記録）'),
     status: 'failed',
     createdAt: at,
     finishedAt: at,
-    errorMessage: 'タスク記録のファイルが読み取れませんでした（破損しています）。',
+    errorMessage: t('タスク記録のファイルが読み取れませんでした（破損しています）。'),
     failure: { kind: 'unknown' }
   })
 }
@@ -674,7 +675,7 @@ function corruptWorkerSummary(botName: string, id: string): WorkerSummary {
     id,
     botId: owner?.id ?? '',
     botName,
-    workerName: '（読み取れないワーカー記録）',
+    workerName: t('（読み取れないワーカー記録）'),
     agent: owner?.agent ?? 'claude-code',
     account: '',
     projectPath: '',
@@ -935,7 +936,7 @@ function armTimeout(watch: ChildWatch): void {
 
 function timeoutFailure(): WorkerFailure {
   return new WorkerFailure(
-    `ワーカーが ${WORKER_TIMEOUT_MS / 60000} 分でタイムアウトし、停止しました。`,
+    t('ワーカーが {value} 分でタイムアウトし、停止しました。', { value: WORKER_TIMEOUT_MS / 60000 }),
     { kind: 'unknown' }
   )
 }
@@ -1397,7 +1398,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   let peer: AcpPeer | null = null
   child.on('exit', (code) => {
     peer?.close()
-    finishTurn({ status: 'exited', message: `コード ${code ?? '不明'}` })
+    finishTurn({ status: 'exited', message: t('コード {value}', { value: code ?? t('不明') }) })
   })
 
   peer = new AcpPeer(child, {
@@ -2993,7 +2994,7 @@ export class WorkerManager {
         text:
           result.length <= RESULT_INLINE_CAP
             ? result
-            : `結果が長いためファイルに保存されました: ${record.resultFile}`,
+            : t('結果が長いためファイルに保存されました: {resultFile}', { resultFile: record.resultFile ?? '' }),
         dispatchId: record.id,
         workerId: worker.id,
         workerStatus: 'done',
@@ -3105,24 +3106,24 @@ export class WorkerManager {
       }
     }
     if (this.hasPendingPromptForTask(bot.name, record.id)) {
-      keep('承認や質問の回答待ちがあるため、作業ツリーを残しました。')
+      keep(t('承認や質問の回答待ちがあるため、作業ツリーを残しました。'))
       return
     }
     let status: string
     try {
       status = await git(worker.workdir, ['status', '--porcelain'])
     } catch {
-      keep('作業ツリーの状態を確認できなかったため残しました。')
+      keep(t('作業ツリーの状態を確認できなかったため残しました。'))
       return
     }
     if (status.trim().length > 0) {
-      keep('未コミットの変更が残っているため、作業ツリーを残しました。')
+      keep(t('未コミットの変更が残っているため、作業ツリーを残しました。'))
       return
     }
     try {
       await git(worker.repoRoot, ['worktree', 'remove', worker.workdir])
     } catch {
-      keep('作業ツリーを削除できなかったため残しました。')
+      keep(t('作業ツリーを削除できなかったため残しました。'))
       return
     }
     worker.worktreeCleanedAt = new Date().toISOString()
@@ -3301,7 +3302,7 @@ export class WorkerManager {
     record.status = 'failed'
     record.finishedAt = new Date().toISOString()
     record.errorMessage =
-      'アプリの再起動で中断されました。再起動後に同じワーカーで継続されました。'
+      t('アプリの再起動で中断されました。再起動後に同じワーカーで継続されました。')
     record.failure = { kind: 'unknown' }
     record.continuedByTaskId = continuation.id
     writeRecord(record)
@@ -3564,7 +3565,7 @@ export class WorkerManager {
       if (this.liveRuns.has(this.key(botName, record.id))) continue
       record.status = 'failed'
       record.finishedAt = new Date().toISOString()
-      record.errorMessage = 'アプリの再起動で中断されました。'
+      record.errorMessage = t('アプリの再起動で中断されました。')
       record.failure = { kind: 'unknown' }
       writeRecord(record)
       journalWorkerLine(botName, {
@@ -3612,7 +3613,7 @@ export class WorkerManager {
       if (record.status === 'running' && !this.liveRuns.has(this.key(botName, record.id))) {
         record.status = 'failed'
         record.finishedAt = new Date().toISOString()
-        record.errorMessage = 'アプリの再起動で中断されました。'
+        record.errorMessage = t('アプリの再起動で中断されました。')
         record.failure = { kind: 'unknown' }
         writeRecord(record)
         journalWorkerLine(botName, {

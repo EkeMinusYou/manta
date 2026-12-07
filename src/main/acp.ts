@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
+import { t } from './i18n'
 
 /**
  * A minimal JSON-RPC peer over a child process's stdio, speaking
@@ -69,7 +70,7 @@ export class AcpRequestTimeoutError extends Error {
   readonly method: string
   readonly timeoutMs: number
   constructor(args: { method: string; timeoutMs: number }) {
-    super(`ACP リクエストがタイムアウトしました：${args.method}（${args.timeoutMs}ms）`)
+    super(t('ACP リクエストがタイムアウトしました：{method}（{timeoutMs}ms）', { method: args.method, timeoutMs: args.timeoutMs }))
     this.name = 'AcpRequestTimeoutError'
     this.method = args.method
     this.timeoutMs = args.timeoutMs

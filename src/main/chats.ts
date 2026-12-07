@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { isValidThreadId } from './journal'
+import { t } from './i18n'
 
 /**
  * A bot's conversation tree (batch K, G10 — Orca's chat tree:
@@ -125,7 +126,7 @@ export function createBotChat(botName: string, title?: string): BotChatRecord {
   const trimmed = (title ?? '').trim().slice(0, 80)
   const chat: BotChatRecord = {
     id: `chat-${randomUUID().slice(0, 8)}`,
-    title: trimmed || `サイド会話 ${chats.length + 1}`,
+    title: trimmed || t('サイド会話 {count}', { count: chats.length + 1 }),
     createdAt: now,
     updatedAt: now
   }

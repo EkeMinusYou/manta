@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n'
 /*
  * A new bot's first screen (batch G, G5): Orca's BotFirstScreen —
  * who the bot is, then its setup as a checklist read from the
@@ -74,31 +75,31 @@ export function BotFirstScreen(props: {
     label: string
     detail?: string
   }> = [
-    { id: 'create', state: 'done', label: 'Bot を作成' },
+    { id: 'create', state: 'done', label: t('Bot を作成') },
     {
       id: 'install',
       state: installState,
-      label: `${props.agentLabel} を用意する`,
+      label: t('{agentLabel} を用意する', { agentLabel: props.agentLabel }),
       detail:
         installed === false
-          ? `${props.agentLabel} の CLI がこの Mac に見つかりません。`
+          ? t('{agentLabel} の CLI がこの Mac に見つかりません。', { agentLabel: props.agentLabel })
           : undefined
     },
     {
       id: 'login',
       state: loginState,
-      label: 'ログイン',
+      label: t('ログイン'),
       detail:
         installed && !loggedIn
-          ? `アカウント「${bot.account}」はまだログインしていません。`
+          ? t('アカウント「{account}」はまだログインしていません。', { account: bot.account })
           : undefined
     },
     {
       id: 'reply',
       state: replyState,
-      label: '最初のメッセージ',
+      label: t('最初のメッセージ'),
       detail: failed
-        ? (props.failure?.message.split('\n')[0] ?? 'ターンが失敗しました')
+        ? (props.failure?.message.split('\n')[0] ?? t('ターンが失敗しました'))
         : undefined
     }
   ]
@@ -115,8 +116,7 @@ export function BotFirstScreen(props: {
         {bot.name}
       </span>
       <span className="pt-1 text-sm text-chat-foreground-faint">
-        新しい Bot · {props.agentLabel} を使います
-      </span>
+        {t('新しい Bot · {agentLabel} を使います', { agentLabel: props.agentLabel })}</span>
       {bot.purpose && (
         <span className="max-w-md pt-1 text-center text-[13px] text-chat-foreground-faint">
           {bot.purpose}
@@ -151,8 +151,7 @@ export function BotFirstScreen(props: {
         {installed === false && (
           <div className="mt-1 border-t border-border pt-2 pb-1">
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {props.agentLabel} の CLI をインストールします:
-            </p>
+              {props.agentLabel} {t('の CLI をインストールします:')}</p>
             <code className="mt-1 block rounded-md bg-muted px-2 py-1 font-mono text-xs break-all text-foreground">
               {props.availability?.installCommand}
             </code>
@@ -170,10 +169,9 @@ export function BotFirstScreen(props: {
                 {props.installing ? (
                   <>
                     <Loader2 className="animate-spin" />
-                    インストール中…
-                  </>
+                    {t('インストール中…')}</>
                 ) : (
-                  'インストール'
+                  t('インストール')
                 )}
               </Button>
             </div>
@@ -182,26 +180,23 @@ export function BotFirstScreen(props: {
         {installed && !loggedIn && (
           <div className="mt-1 flex items-center gap-2 border-t border-border pt-2">
             <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-              ログインすると Bot が使えるようになります。
-            </span>
+              {t('ログインすると Bot が使えるようになります。')}</span>
             <Button
               size="xs"
               disabled={props.loginActive}
               onClick={props.onLogin}
             >
-              {props.loginActive ? 'ログイン中…' : 'ログインする'}
+              {props.loginActive ? t('ログイン中…') : t('ログインする')}
             </Button>
           </div>
         )}
         {failed && installed && loggedIn && (
           <div className="mt-1 flex items-center gap-2 border-t border-border pt-2">
             <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-              セットアップを完了できませんでした
-            </span>
+              {t('セットアップを完了できませんでした')}</span>
             <Button size="xs" variant="outline" onClick={props.onRetry}>
               <RotateCcw />
-              もう一度試す
-            </Button>
+              {t('もう一度試す')}</Button>
           </div>
         )}
       </div>

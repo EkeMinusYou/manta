@@ -1,5 +1,6 @@
 import type { BotDefinition, BotNotifications } from './bots'
 import { getNotificationSettings } from './settings'
+import { t } from './i18n'
 
 /**
  * Desktop notifications, ported from Orca's bot notification model
@@ -76,11 +77,11 @@ export function notificationSound(): string | null {
 export function noticeCopy(bot: BotDefinition, news: BotNews): { title: string; body: string } {
   switch (news.kind) {
     case 'blocked':
-      return { title: bot.name, body: '承認または回答が必要です' }
+      return { title: bot.name, body: t('承認または回答が必要です') }
     case 'completed':
-      return { title: bot.name, body: 'タスクが完了しました' }
+      return { title: bot.name, body: t('タスクが完了しました') }
     case 'failed':
-      return { title: bot.name, body: '完了できませんでした' }
+      return { title: bot.name, body: t('完了できませんでした') }
   }
 }
 
@@ -244,7 +245,7 @@ export class BotNotificationService {
     this.ports.show('manta:test', {
       botName: '',
       title: 'Manta',
-      body: 'テスト通知です。通知はこのように届きます。',
+      body: t('テスト通知です。通知はこのように届きます。'),
       sound: notificationSound()
     })
   }

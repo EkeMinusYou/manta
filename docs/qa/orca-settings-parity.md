@@ -52,7 +52,7 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Left sidebar tint opacity (`leftSidebarTintOpacity`) | §2 Appearance | Absent | reflected |
 | App icon (`appIcon`) | §2 Appearance | Differs-by-design (batch R): Manta ships a single placeholder icon; there is no icon set for a picker to choose from. | differs-by-design |
 | App font family (`appFontFamily`) | §2 Appearance | Only the chat font is settable （外観 page); app-wide font is fixed | reflected |
-| UI language (`uiLanguage`) | §2 Appearance | Manta UI is Japanese-only by build | differs-by-design |
+| UI language (`uiLanguage`) | §2 Appearance | Batch S: host setting `language` ('system' \| ja \| en, default 'system' = OS locale) on the 外観 page; the full UI resolves through the shared ja/en catalog and switches live | reflected |
 | Window material (`windowMaterial`) | §2 Appearance | Absent | reflected |
 | Window background blur (`windowBackgroundBlur`) | §2 Appearance | Absent | reflected |
 | Reduce visual effects (`reduceVisualEffects`) | §2 Appearance | Absent | reflected |

@@ -21,12 +21,6 @@
   },
   {
    "file": "src/renderer/src/App.tsx",
-   "match": "title=\"Bot\"",
-   "reason": "\"Bot\" is the product's concept word, used inside Japanese copy throughout the app (「Bot を作成」「Bot の設定」). Consistent loanword, not an English leftover. (The same group's missing description was a separate R3 hole, fixed in batch Q; the match string no longer anchors on the tag's first line because the tag became multi-line when the description was added.)",
-   "rule": "R1"
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
    "match": "placeholder=\"/Users/you/src/project\"",
    "reason": "Example filesystem path in the project-path field. Paths are identifiers, not copy.",
    "rule": "R1"
@@ -78,6 +72,54 @@
    "file": "src/main/orchestration-server.ts",
    "match": "Import summary posted in your chat",
    "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
+  },
+  {
+   "rule": "R1",
+   "file": "src/renderer/src/lib/i18n.ts",
+   "match": "dict['サイド会話 {count}']",
+   "reason": "The catalog KEY itself, used as a dictionary lookup in isDefaultSideChatTitle to build the default-title pattern for both languages. A key reference, not rendered copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/orchestration-server.ts",
+   "match": "Coordinator approve is off",
+   "reason": "Error text returned to the orchestrating agent when it tries to answer a worker prompt with coordinator-approve disabled (the agent is the reader; its protocol language is English). Never rendered in the UI."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/workers.ts",
+   "match": "Workers may nest at most",
+   "reason": "Error text returned to the orchestrating agent when a worker start would exceed the nesting depth (the agent is the reader; its protocol language is English). Never rendered in the UI."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/workers.ts",
+   "match": "[アプリの再起動で中断されたタスクの継続]",
+   "reason": "Restart-continuation brief sent TO the agent whose task was interrupted (batch L D7). The reader is the agent resuming its own work, and the brief stays in the language the run was conducted in; it is prompt text, not UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/workers.ts",
+   "match": "前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります",
+   "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/workers.ts",
+   "match": "まず現在の状態を確認し、残りの作業を続けてください",
+   "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/schedules.ts",
+   "match": "[アプリの再起動で中断された実行の継続]",
+   "reason": "Restart-continuation prompt sent TO the agent for an interrupted scheduled run (batch L D7). Prompt text for the resuming agent, not UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/schedules.ts",
+   "match": "前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください",
+   "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
   }
  ]
 }

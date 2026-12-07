@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -102,12 +103,15 @@ function readClaudeUsageFile(): Record<string, ClaudeUsageRecord> {
   }
 }
 
-const CLAUDE_WINDOW_LABELS: Record<string, string> = {
-  five_hour: '5時間',
-  seven_day: '週間',
-  seven_day_opus: '週間（Opus）',
-  seven_day_sonnet: '週間（Sonnet）',
-  overage: '超過分'
+/** Batch S (i18n): lazy — window labels are UI copy. */
+function claudeWindowLabels(): Record<string, string> {
+  return {
+    five_hour: t('5時間'),
+    seven_day: t('週間'),
+    seven_day_opus: t('週間（Opus）'),
+    seven_day_sonnet: t('週間（Sonnet）'),
+    overage: t('超過分')
+  }
 }
 
 /**
@@ -166,7 +170,7 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
     readAt: record.at,
     source: 'session',
     windows: Object.entries(record.windows).map(([type, window]) => ({
-      label: CLAUDE_WINDOW_LABELS[type] ?? type,
+      label: claudeWindowLabels()[type] ?? type,
       usedPercent: window.usedPercent,
       resetsAt: window.resetsAt,
       status: window.status
@@ -181,12 +185,12 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
 
 function codexWindowLabel(windowDurationMins: unknown, fallback: string): string {
   if (typeof windowDurationMins !== 'number') return fallback
-  if (windowDurationMins === 300) return '5時間'
-  if (windowDurationMins === 1440) return '日次'
-  if (windowDurationMins === 10080) return '週間'
-  if (windowDurationMins % 1440 === 0) return `${windowDurationMins / 1440}日`
-  if (windowDurationMins % 60 === 0) return `${windowDurationMins / 60}時間`
-  return `${windowDurationMins}分`
+  if (windowDurationMins === 300) return t('5時間')
+  if (windowDurationMins === 1440) return t('日次')
+  if (windowDurationMins === 10080) return t('週間')
+  if (windowDurationMins % 1440 === 0) return t('{value}日', { value: windowDurationMins / 1440 })
+  if (windowDurationMins % 60 === 0) return t('{value}時間', { value: windowDurationMins / 60 })
+  return t('{windowDurationMins}分', { windowDurationMins: windowDurationMins })
 }
 
 function codexWindow(raw: unknown, fallback: string): UsageWindow | null {
@@ -244,8 +248,8 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
     })) as Record<string, unknown> | null
     const rateLimits = (result?.['rateLimits'] ?? {}) as Record<string, unknown>
     const windows = [
-      codexWindow(rateLimits['primary'], '主ウィンドウ'),
-      codexWindow(rateLimits['secondary'], '副ウィンドウ')
+      codexWindow(rateLimits['primary'], t('主ウィンドウ')),
+      codexWindow(rateLimits['secondary'], t('副ウィンドウ'))
     ].filter((window): window is UsageWindow => window !== null)
     const credits = result?.['rateLimitResetCredits'] as Record<string, unknown> | undefined
     const available = credits?.['availableCount']

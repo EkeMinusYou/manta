@@ -4,100 +4,149 @@
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 1543,
+      "line": 1547,
       "snippet": "placeholder=\"http://proxy.example:8080\"",
-      "message": "English copy leftover (attribute placeholder)"
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 1561,
+      "line": 1564,
       "snippet": "placeholder=\"localhost, 127.0.0.1\"",
-      "message": "English copy leftover (attribute placeholder)"
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 6734,
+      "line": 6640,
       "snippet": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
-      "message": "English copy leftover (attribute placeholder)"
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11403,
+      "line": 11309,
       "snippet": "placeholder=\"font-family\"",
-      "message": "English copy leftover (attribute placeholder)"
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11738,
+      "line": 11659,
       "snippet": "github.com/EkeMinusYou/manta",
-      "message": "English copy leftover (JSX text)"
+      "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11746,
+      "line": 11667,
       "snippet": "THIRD-PARTY-NOTICES.md",
-      "message": "English copy leftover (JSX text)"
+      "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11855,
-      "snippet": "<SettingsGroup\n                      title=\"Bot\"",
-      "message": "English copy leftover (nav/section label)"
-    },
-    {
-      "rule": "R1",
-      "file": "src/renderer/src/App.tsx",
-      "line": 12040,
+      "line": 11950,
       "snippet": "placeholder=\"/Users/you/src/project\"",
-      "message": "English copy leftover (attribute placeholder)"
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 13830,
+      "line": 13695,
       "snippet": "title=\"Enter\"",
-      "message": "English copy leftover (attribute title)"
+      "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 13947,
+      "line": 13807,
       "snippet": "title=\"Enter\"",
-      "message": "English copy leftover (attribute title)"
+      "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/lib/i18n.ts",
+      "line": 49,
+      "snippet": "const template = dict['サイド会話 {count}']",
+      "message": "User-facing copy outside the string catalog (Japanese literal is not a catalog key) — route it through translate('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/acp.ts",
-      "line": 563,
+      "line": 564,
       "snippet": "message: 'ACP frame too large'",
-      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/acp.ts",
-      "line": 608,
+      "line": 609,
       "snippet": "message: 'ACP incoming request capacity exceeded'",
-      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "line": 313,
+      "snippet": "'Coordinator approve is off. Your owner can turn it on in Settings → オーケストレーション; until then worker prompts are theirs to",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/orchestration-server.ts",
       "line": 585,
       "snippet": "message: 'Plan posted in your chat. Wait for your owner\\u2019s answer before setting anything up.'",
-      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/orchestration-server.ts",
       "line": 592,
       "snippet": "message: 'Import summary posted in your chat.'",
-      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/schedules.ts",
+      "line": 1156,
+      "snippet": "'[アプリの再起動で中断された実行の継続]\\n' +",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/schedules.ts",
+      "line": 1157,
+      "snippet": "'前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください。\\n\\n元の指示:\\n' +",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "line": 2568,
+      "snippet": "`Workers may nest at most ${maxDepth} deep (Settings → オーケストレーション); this start would be depth ${depth}. Do the work your",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "line": 3293,
+      "snippet": "'[アプリの再起動で中断されたタスクの継続]\\n' +",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "line": 3294,
+      "snippet": "'前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります。' +",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "line": 3295,
+      "snippet": "'まず現在の状態を確認し、残りの作業を続けてください。\\n\\n元のタスク:\\n' +",
+      "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     }
   ]
 }

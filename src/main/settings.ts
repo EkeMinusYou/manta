@@ -7,6 +7,11 @@ import {
   type ComputerAwakeMode
 } from './keep-awake'
 import { isPermissionChoice, type PermissionChoice } from './permission-modes'
+import {
+  LANGUAGE_SETTING_DEFAULT,
+  normalizeLanguageSetting,
+  type LanguageSetting
+} from '../shared/locales'
 
 /**
  * Host-level settings that are not any one bot's: a single JSON file
@@ -25,6 +30,15 @@ import { isPermissionChoice, type PermissionChoice } from './permission-modes'
  * deviation, BENCHMARK §1).
  */
 export interface HostSettings {
+  /**
+   * The UI language (batch S; the setting's shape is Orca's
+   * `uiLanguage` — Manta ships Japanese + English by owner decision,
+   * BENCHMARK §19). 'system'
+   * follows the OS locale (Japanese OS → Japanese, anything else →
+   * English); 'ja' / 'en' pin one language. Lives here, not in
+   * appearance, because it also drives main-process copy.
+   */
+  language: LanguageSetting
   chatPermissionChoice: PermissionChoice
   chatAppearance: ChatAppearance
   orchestration: OrchestrationSettings
@@ -570,6 +584,7 @@ export function normalizeChatAppearance(raw: unknown): ChatAppearance {
 }
 
 const DEFAULT_SETTINGS: HostSettings = {
+  language: LANGUAGE_SETTING_DEFAULT,
   chatPermissionChoice: 'ask',
   chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
   orchestration: { ...DEFAULT_ORCHESTRATION },
@@ -616,6 +631,7 @@ export function loadHostSettings(): HostSettings {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<HostSettings>
     return {
+      language: normalizeLanguageSetting(parsed.language),
       chatPermissionChoice: isPermissionChoice(parsed.chatPermissionChoice)
         ? parsed.chatPermissionChoice
         : DEFAULT_SETTINGS.chatPermissionChoice,
@@ -650,6 +666,19 @@ export function loadHostSettings(): HostSettings {
   } catch {
     return { ...DEFAULT_SETTINGS }
   }
+}
+
+/** The stored language setting (batch S). */
+export function getLanguage(): LanguageSetting {
+  return loadHostSettings().language
+}
+
+/** Set the stored language setting; returns the stored settings. */
+export function setLanguage(language: LanguageSetting): HostSettings {
+  const settings = loadHostSettings()
+  settings.language = normalizeLanguageSetting(language)
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings
 }
 
 /** The chat permission choice a bot set to 'own' inherits. */

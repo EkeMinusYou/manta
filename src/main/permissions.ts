@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
@@ -151,5 +152,5 @@ export function findMatchingRule(
 
 /** One-line human description of a rule's scope, for the UI. */
 export function ruleLabel(rule: PermissionRule): string {
-  return rule.ruleContent ? `${rule.toolName}: ${rule.ruleContent}` : `${rule.toolName}（全体）`
+  return rule.ruleContent ? `${rule.toolName}: ${rule.ruleContent}` : t('{toolName}（全体）', { toolName: rule.toolName })
 }

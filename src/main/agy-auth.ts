@@ -11,6 +11,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { accountDir, getAccount, updateAccountRecord } from './accounts'
+import { t } from './i18n'
 
 /**
  * Antigravity sign-in alternatives (batch L, docs finding F9). Orca
@@ -192,7 +193,7 @@ const googleKeyValidator: KeyValidator = async (apiKey) => {
   }
   await response.body?.cancel().catch(() => undefined)
   if (response.status === 400 || response.status === 401 || response.status === 403) {
-    throw new Error('Google がこの Gemini API キーを拒否しました。確認してもう一度貼り付けてください。')
+    throw new Error(t('Google がこの Gemini API キーを拒否しました。確認してもう一度貼り付けてください。'))
   }
 }
 
@@ -210,10 +211,10 @@ export function setAgyApiKeyValidator(next: KeyValidator | null): void {
  */
 export async function saveAgyApiKey(accountName: string, apiKey: string): Promise<void> {
   const trimmed = apiKey.trim()
-  if (!trimmed) throw new Error('Gemini API キーを入力してください。')
+  if (!trimmed) throw new Error(t('Gemini API キーを入力してください。'))
   if (!sealer.isAvailable()) {
     throw new Error(
-      'このホストでは保存するキーを暗号化できません。代わりに GEMINI_API_KEY 環境変数を使ってください。'
+      t('このホストでは保存するキーを暗号化できません。代わりに GEMINI_API_KEY 環境変数を使ってください。')
     )
   }
   await keyValidator(trimmed)

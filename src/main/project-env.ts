@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { readKeychainPassword } from './keychain'
 
 /**
@@ -110,21 +111,21 @@ export function isReservedEnvName(name: string): boolean {
 export function assertProjectEnvShape(source: ProjectEnvSource): void {
   for (const name of Object.keys(source.env ?? {})) {
     if (!ENV_NAME_RE.test(name)) {
-      throw new Error(`環境変数名が不正です: ${name}`)
+      throw new Error(t('環境変数名が不正です: {name}', { name: name }))
     }
     if (isReservedEnvName(name)) {
-      throw new Error(`環境変数 ${name} は予約されているためプロジェクトでは設定できません。`)
+      throw new Error(t('環境変数 {name} は予約されているためプロジェクトでは設定できません。', { name: name }))
     }
   }
   for (const secret of source.secrets ?? []) {
     if (!ENV_NAME_RE.test(secret.name)) {
-      throw new Error(`環境変数名が不正です: ${secret.name}`)
+      throw new Error(t('環境変数名が不正です: {name}', { name: secret.name }))
     }
     if (isReservedEnvName(secret.name)) {
-      throw new Error(`環境変数 ${secret.name} は予約されているためプロジェクトでは設定できません。`)
+      throw new Error(t('環境変数 {name} は予約されているためプロジェクトでは設定できません。', { name: secret.name }))
     }
     if (!secret.keychainService.trim()) {
-      throw new Error(`シークレット ${secret.name} のキーチェーンサービス名が必要です。`)
+      throw new Error(t('シークレット {name} のキーチェーンサービス名が必要です。', { name: secret.name }))
     }
   }
 }
@@ -163,13 +164,11 @@ export async function resolveProjectEnv(
     if (value === null || value === '') {
       if (secret.required) {
         throw new Error(
-          `プロジェクトの必須シークレット ${secret.name} をキーチェーンから読めませんでした` +
-            (failure ? `（${failure}）` : '（項目がありません）') +
-            '。実行を中止しました。'
+          t('プロジェクトの必須シークレット {name} をキーチェーンから読めませんでした{value}。実行を中止しました。', { name: secret.name, value: failure ? t('（{failure}）', { failure }) : t('（項目がありません）') })
         )
       }
       notes.push(
-        `シークレット ${secret.name} はキーチェーンに無かったため渡しませんでした。`
+        t('シークレット {name} はキーチェーンに無かったため渡しませんでした。', { name: secret.name })
       )
       continue
     }

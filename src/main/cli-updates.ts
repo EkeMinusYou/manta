@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { resolveAgentBinary, spawnPath } from './agents'
@@ -285,13 +286,13 @@ export function runCliUpdate(kind: AgentKind): Promise<CliUpdateRunResult> {
         ok: false,
         version: before,
         output: plan.command
-          ? `このインストールはパッケージマネージャが管理しています: ${plan.command}`
-          : '更新方法が分かりませんでした。'
+          ? t('このインストールはパッケージマネージャが管理しています: {command}', { command: plan.command })
+          : t('更新方法が分かりませんでした。')
       }
     }
     const binary = resolveAgentBinary(kind)
     if (!binary) {
-      return { kind, ok: false, version: null, output: 'CLI が見つかりません。' }
+      return { kind, ok: false, version: null, output: t('CLI が見つかりません。') }
     }
     const output = await new Promise<string>((resolve) => {
       const child = spawn(binary, plan.args!, {

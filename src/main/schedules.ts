@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
@@ -993,8 +994,7 @@ export function loadScheduleRuns(botName: string, limit: number = RUNS_READ_CAP)
       firedAt: '',
       status: 'corrupt',
       detail:
-        `実行履歴の一部が読み取れませんでした（読み取れない行が ${scan.corruptCount} 行あります）。` +
-        '履歴をこれ以上壊さないため、このファイルへの記録を停止しています。'
+        t('実行履歴の一部が読み取れませんでした（読み取れない行が {corruptCount} 行あります）。履歴をこれ以上壊さないため、このファイルへの記録を停止しています。', { corruptCount: scan.corruptCount })
     })
   }
   return records
@@ -1144,8 +1144,8 @@ export class Scheduler {
             finishedAt: now.toISOString(),
             status: 'failed',
             detail: willContinue
-              ? 'アプリの再起動で中断されました。再起動後に継続実行されました。'
-              : 'アプリの再起動で中断されました。',
+              ? t('アプリの再起動で中断されました。再起動後に継続実行されました。')
+              : t('アプリの再起動で中断されました。'),
             ...(schedule.lastThreadId ? { threadId: schedule.lastThreadId } : {})
           })
           if (willContinue) {
@@ -1291,12 +1291,12 @@ export class Scheduler {
   runNow(botName: string, scheduleId: string): ScheduleSummary[] {
     const bot = this.getBotFn(botName)
     if (!bot) throw new Error(`Unknown bot: ${botName}`)
-    if (bot.paused) throw new Error('この Bot は一時停止中です。再開すると実行できます。')
+    if (bot.paused) throw new Error(t('この Bot は一時停止中です。再開すると実行できます。'))
     const schedules = listSchedules(botName)
     const schedule = schedules.find((s) => s.id === scheduleId)
     if (!schedule) throw new Error(`Unknown schedule: ${scheduleId}`)
     if (schedule.lastRunStatus === 'running') {
-      throw new Error('このスケジュールは既に実行中です。')
+      throw new Error(t('このスケジュールは既に実行中です。'))
     }
     const now = this.nowFn()
     this.fire(bot, schedule, schedules, now, now, true)
@@ -1327,7 +1327,7 @@ export class Scheduler {
       firedAt: schedule.lastRunAt ?? this.nowFn().toISOString(),
       finishedAt: this.nowFn().toISOString(),
       status: 'cancelled',
-      detail: '所有者が取り消しました。',
+      detail: t('所有者が取り消しました。'),
       ...(threadId ? { threadId } : {})
     })
     schedule.lastRunStatus = 'cancelled'
@@ -1399,7 +1399,7 @@ export class Scheduler {
       firedAt: run.slotAt,
       finishedAt: this.nowFn().toISOString(),
       status: outcome,
-      ...(outcome === 'cancelled' ? { detail: '所有者が取り消しました。' } : {}),
+      ...(outcome === 'cancelled' ? { detail: t('所有者が取り消しました。') } : {}),
       threadId: run.threadId,
       ...(run.restartContinuation ? { restartContinuation: true } : {})
     })

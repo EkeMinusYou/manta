@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import {
   appendFileSync,
   existsSync,
@@ -407,8 +408,8 @@ export class GroupManager {
         role: 'system',
         text:
           fresh.replyMode.kind === 'mentions'
-            ? 'メンションされた Bot がいないため、返答はありません。'
-            : '応答できる Bot がいません。',
+            ? t('メンションされた Bot がいないため、返答はありません。')
+            : t('応答できる Bot がいません。'),
         at: new Date().toISOString()
       })
       this.runNext(fresh)
@@ -425,7 +426,7 @@ export class GroupManager {
         this.append(fresh, {
           role: 'system',
           botName: bot.name,
-          text: `${bot.name} は一時停止中のため応答しませんでした。`,
+          text: t('{name} は一時停止中のため応答しませんでした。', { name: bot.name }),
           at: new Date().toISOString()
         })
         step(index + 1)
@@ -449,7 +450,7 @@ export class GroupManager {
           this.append(fresh, {
             role: 'system',
             botName: bot.name,
-            text: `${bot.name} は応答できませんでした。`,
+            text: t('{name} は応答できませんでした。', { name: bot.name }),
             at: new Date().toISOString()
           })
         } else if (reply.text.trim()) {

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
 import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
@@ -246,11 +247,11 @@ export class LoginManager {
             message:
               method.method === 'gemini-api-key'
                 ? status.loggedIn
-                  ? 'Gemini API キーでサインインしています。'
-                  : 'Gemini API キーが保存されていません。下の欄に貼り付けて保存してください。'
+                  ? t('Gemini API キーでサインインしています。')
+                  : t('Gemini API キーが保存されていません。下の欄に貼り付けて保存してください。')
                 : status.loggedIn
-                  ? 'Google Agent Platform（この Mac の ADC）でサインインしています。'
-                  : 'この Mac に ADC（application_default_credentials.json）が見つかりません。gcloud auth application-default login で用意してください。'
+                  ? t('Google Agent Platform（この Mac の ADC）でサインインしています。')
+                  : t('この Mac に ADC（application_default_credentials.json）が見つかりません。gcloud auth application-default login で用意してください。')
           })
         })
         return
@@ -263,7 +264,7 @@ export class LoginManager {
           type: 'done',
           ok: false,
           status,
-          message: `${AGENT_LABEL[target.provider]} がこの Mac に見つからないため、ログインを開始できません。`
+          message: t('{value} がこの Mac に見つからないため、ログインを開始できません。', { value: AGENT_LABEL[target.provider] })
         })
       })
       return
@@ -338,8 +339,8 @@ export class LoginManager {
             ok: true,
             status,
             message: duplicate
-              ? `ログインできました。ただし、同じログインがアカウント「${duplicate}」にも登録されています。`
-              : 'ログインできました。'
+              ? t('ログインできました。ただし、同じログインがアカウント「{duplicate}」にも登録されています。', { duplicate: duplicate })
+              : t('ログインできました。')
           })
           return
         }
@@ -349,21 +350,21 @@ export class LoginManager {
           ok: false,
           status,
           message: unchanged
-            ? 'ログイン情報が前回から変わっていなかったため、ログインは完了していません。'
+            ? t('ログイン情報が前回から変わっていなかったため、ログインは完了していません。')
             : wasCancelled
-              ? 'ログインをキャンセルしました。'
+              ? t('ログインをキャンセルしました。')
               : timedOut
-                ? 'ログインが時間内に終わりませんでした。もう一度お試しください。'
+                ? t('ログインが時間内に終わりませんでした。もう一度お試しください。')
                 : failureMessage
         })
       })()
     }
-    proc.on('error', (error) => finish(`ログインを開始できませんでした: ${error.message}`))
+    proc.on('error', (error) => finish(t('ログインを開始できませんでした: {message}', { message: error.message })))
     proc.on('close', (code) =>
       finish(
         code === 0
-          ? 'ログインは完了しませんでした。もう一度お試しください。'
-          : 'ログインが途中で終わりました。もう一度お試しください。'
+          ? t('ログインは完了しませんでした。もう一度お試しください。')
+          : t('ログインが途中で終わりました。もう一度お試しください。')
       )
     )
   }

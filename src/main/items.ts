@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
+import { t } from './i18n'
 
 /**
  * Bot items: the persistent work-item board (Orca's bot items, ported).
@@ -403,17 +404,17 @@ export function botItemSnoozePickerPresets(now: number): BotItemSnoozePreset[] {
   return presets.filter((preset) => preset.at > now && preset.at <= now + BOT_ITEM_SNOOZE_MAX_MS)
 }
 
-/** A preset's Japanese menu name. */
+/** A preset's menu name, in the current UI language (batch S). */
 export function botItemSnoozePresetName(preset: BotItemSnoozePreset): string {
   switch (preset.id) {
     case 'later':
-      return preset.inHours ? `${preset.inHours}時間後` : '今日の後で'
+      return preset.inHours ? t('{hours}時間後', { hours: preset.inHours }) : t('今日の後で')
     case 'tomorrow':
-      return '明日'
+      return t('明日')
     case 'monday':
-      return '月曜日'
+      return t('月曜日')
     case 'week':
-      return '1週間後'
+      return t('1週間後')
   }
 }
 

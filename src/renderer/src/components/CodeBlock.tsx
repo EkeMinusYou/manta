@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n'
 import { useEffect, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { highlightCode, normalizeLanguage } from '../lib/syntax-highlight'
@@ -50,8 +51,8 @@ export function CodeBlock(props: {
         </span>
         <button
           type="button"
-          aria-label="コードをコピー"
-          title="コードをコピー"
+          aria-label={t('コードをコピー')}
+          title={t('コードをコピー')}
           onClick={copy}
           className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
         >

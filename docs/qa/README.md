@@ -26,7 +26,9 @@ One command runs all three layers and writes a dated hole list,
 
 1. **Static surface rules** — `tools/qa/surface-rules.mjs` scans the
    renderer source:
-   - R1 English copy leftovers (attributes, JSX text, label arguments)
+   - R1 user-facing copy outside the batch S string catalog
+     (hardcoded literals in attributes, JSX text, label arguments, and
+     any Japanese-bearing renderer literal that is not a catalog key)
      outside `tools/qa/allowlist.json`;
    - R2 bare/ambiguous nav labels and section titles (the 「について」
      denylist class);
@@ -35,7 +37,13 @@ One command runs all three layers and writes a dated hole list,
    - R5 raw ids rendered in JSX text (label lookups that fall back to a
      raw `modelChoice`/`effortChoice`, `${….model}` interpolations);
    - R6 primary layout surfaces (sidebar, bot panel) hard-coded to a
-     fixed width with no resize/persistence mechanism.
+     fixed width with no resize/persistence mechanism;
+   - R7 main-process copy outside the catalog (`message:`/`notice:`/
+     `text:` literals in either language, and any Japanese-bearing
+     main literal that is not a `t('…')` key);
+   - R8 catalog integrity: every `t('…')`/`translate('…')` key used in
+     src exists in both languages of `src/shared/locale-data.ts`, and
+     the ja/en key sets are identical.
    
    Every finding is either a hole in the dated list or an allowlist
    entry **with a written reason** in `tools/qa/allowlist.json` —

@@ -7,8 +7,12 @@
 // leftovers, raw ids rendered in chips). This checker scans the renderer
 // source for that class, with line-based heuristics:
 //
-//   R1 english-copy        user-visible English copy (attributes, JSX
-//                          text, label arguments) outside the allowlist
+//   R1 copy-outside-catalog user-visible copy hardcoded as a literal
+//                          instead of resolving through the batch S
+//                          string catalog (translate('…')): literals in
+//                          attributes, JSX text, nav/section labels, and
+//                          any Japanese-bearing literal in the renderer
+//                          that is not a catalog call's key
 //   R2 bare-label          settings nav labels / section titles that are
 //                          bare or ambiguous (denylist: the 「について」
 //                          class)
@@ -22,6 +26,10 @@
 //   R6 fixed-layout-width  primary layout surfaces (sidebar, bot panel)
 //                          hard-coded to a fixed width with no resize
 //                          handle / persisted width in the tree
+//   R7 main-copy-outside-catalog (in checkMainCopy below)
+//   R8 catalog-integrity   every t('…')/translate('…') key used in src
+//                          exists in BOTH catalogs, and the ja/en key
+//                          sets of src/shared/locale-data.ts are equal
 //
 // Usage:
 //   node tools/qa/surface-rules.mjs [--root <dir>] [--json <path>]
@@ -73,37 +81,95 @@ function walk(dir, out = []) {
 
 const lineOf = (content, index) => content.slice(0, index).split('\n').length
 
-// --- R1: English copy -------------------------------------------------------
-// (a) user-visible attributes, (b) JSX text nodes, (c) label arguments of
-// nav items and section components (even a single English word counts
-// there — a nav label is pure copy).
+// --- R1: copy outside the string catalog ------------------------------------
+// Batch S moved every user-facing string into the shared catalog, keyed
+// by its Japanese source string and resolved through translate('…').
+// The hole class is now a BYPASS: copy written as a raw literal. Three
+// shapes are scanned: (a) user-visible attributes carrying a literal,
+// (b) JSX text nodes, (c) raw label arguments of nav items and section
+// components, and (d) any line whose Japanese survives once the
+// translate('…')/t('…') call spans are removed (a Japanese literal that
+// is not a catalog key). English copy is caught by (a)/(b)/(c) as
+// before; Japanese copy — invisible to the old English-only rule — is
+// caught by all four.
+// Only the KEY literal is stripped, not the whole call: the vars object
+// of a multi-line call spans lines and carries nested braces, and a
+// double-quoted key form exists too (long JSX copy the migration
+// wrapped in translate("…")). What remains Japanese after stripping is
+// a literal that never became a key.
+const CATALOG_KEY = /\b(?:translate|t)\(\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/g
+function stripCatalogCalls(line) {
+  return line.replace(CATALOG_KEY, '')
+}
+// Lines inside a /* … */ block are comments, not copy. Returns the set
+// of line indexes (0-based) that sit inside a block comment; a line
+// that opens or closes a block mid-line is approximated as code.
+function blockCommentLines(lines) {
+  const inside = new Set()
+  let open = false
+  lines.forEach((line, i) => {
+    if (open) {
+      inside.add(i)
+      if (line.includes('*/')) open = false
+      return
+    }
+    const at = line.indexOf('/*')
+    if (at >= 0 && !line.slice(at).includes('*/')) open = true
+  })
+  return inside
+}
+function japaneseOutsideComment(line) {
+  // Index of the first Japanese character that is not inside a //
+  // comment (the codebase's Japanese comments are not copy).
+  const commentAt = line.indexOf('//')
+  const m = /[぀-ヿ一-鿿]/.exec(line)
+  if (!m) return -1
+  if (commentAt >= 0 && m.index > commentAt) return -1
+  return m.index
+}
+
 function checkEnglishCopy(file, content, lines, findings) {
   const push = (line, snippet, why) =>
-    findings.push({ rule: 'R1', file, line, snippet: snippet.trim().slice(0, 120), message: `English copy leftover (${why})` })
+    findings.push({ rule: 'R1', file, line, snippet: snippet.trim().slice(0, 120), message: `User-facing copy outside the string catalog (${why}) — route it through translate('…')` })
 
   for (const m of content.matchAll(/(placeholder|title|aria-label|alt)\s*=\s*"([^"]*)"/g)) {
     const value = m[2]
-    if (!value || hasJapanese(value)) continue
+    if (!value) continue
+    if (hasJapanese(value)) {
+      push(lineOf(content, m.index), m[0], `attribute ${m[1]}`)
+      continue
+    }
     const words = englishWords(value)
     if (words.length >= 2 || (words.length === 1 && words[0].length >= 4 && words[0] !== words[0].toUpperCase())) {
       push(lineOf(content, m.index), m[0], `attribute ${m[1]}`)
     }
   }
+  // (d) Japanese literals that are not catalog keys, any renderer file.
+  const commented = blockCommentLines(lines)
+  lines.forEach((lineText, i) => {
+    const trimmed = lineText.trim()
+    if (commented.has(i) || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return
+    if (japaneseOutsideComment(stripCatalogCalls(lineText)) >= 0) {
+      push(i + 1, lineText, 'Japanese literal is not a catalog key')
+    }
+  })
   // JSX text and label arguments only make sense in .tsx files; in .ts
   // files the same regexes match generics and ternaries, not copy.
   if (file.endsWith('.tsx')) {
     for (const m of content.matchAll(/>\s*([^<>{}\n]+?)\s*</g)) {
       const text = m[1].trim()
-      if (!text || hasJapanese(text)) continue
+      if (!text) continue
       // Code fragments (ternaries, comparisons, calls) are not copy.
       if (/[(){}?:;&|=]/.test(text) || text.includes('===') || text.includes('=>')) continue
       const line = lineOf(content, m.index)
       const sourceLine = (lines[line - 1] ?? '').trim()
       if (sourceLine.startsWith('//') || sourceLine.startsWith('*')) continue
-      if (englishWords(text).length >= 2 && text.length >= 4) {
+      if (hasJapanese(text) || (englishWords(text).length >= 2 && text.length >= 4)) {
         push(line, text, 'JSX text')
       }
     }
+    // Raw (non-catalog) label arguments only: the translate('…') form
+    // is the catalog route and is checked by R8 instead.
     const labelPatterns = [
       /settingsNavItem\(\s*'[^']*'\s*,[\s\S]{0,120}?,\s*'([^']*)'\s*\)/g,
       /<(?:SettingsSection|SettingsGroup|PanelSection)\b[^>]*?\btitle="([^"]*)"/g
@@ -111,8 +177,8 @@ function checkEnglishCopy(file, content, lines, findings) {
     for (const re of labelPatterns) {
       for (const m of content.matchAll(re)) {
         const label = m[1]
-        if (!label || hasJapanese(label)) continue
-        if (englishWords(label).length >= 1) {
+        if (!label) continue
+        if (hasJapanese(label) || englishWords(label).length >= 1) {
           push(lineOf(content, m.index), m[0], 'nav/section label')
         }
       }
@@ -123,13 +189,15 @@ function checkEnglishCopy(file, content, lines, findings) {
 // --- R2: bare / ambiguous labels -------------------------------------------
 const BARE_DENYLIST = new Set(['について', '設定', '詳細', '情報', 'その他', 'ホーム', 'タイトル', 'こちら'])
 function checkBareLabels(file, content, findings) {
+  // Labels arrive raw ('…') or catalog-routed (translate('…')); the
+  // denylist applies to the resolved label either way.
   const labelPatterns = [
-    /settingsNavItem\(\s*'[^']*'\s*,[\s\S]{0,120}?,\s*'([^']*)'\s*\)/g,
-    /<SettingsSection\b[^>]*?\btitle="([^"]*)"/g
+    /settingsNavItem\(\s*'[^']*'\s*,[\s\S]{0,120}?,\s*(?:translate\(\s*)?'([^']*)'/g,
+    /<SettingsSection\b[^>]*?\btitle=(?:"([^"]*)"|\{translate\(\s*'([^']*)'\s*\))/g
   ]
   for (const re of labelPatterns) {
     for (const m of content.matchAll(re)) {
-      const label = m[1]
+      const label = m[1] ?? m[2] ?? ''
       if (BARE_DENYLIST.has(label) || label.length <= 1) {
         findings.push({
           rule: 'R2', file, line: lineOf(content, m.index),
@@ -273,19 +341,23 @@ function checkLayoutWidths(files, findings) {
   }
 }
 
-// --- R7: English copy in main-process user-facing strings -------------------
-// (batch R, BUG 3) The renderer scan cannot see the strings main emits
-// as session-event messages and notices — the class that shipped an
-// English turn-stopped notice and English session-open failures to a
-// Japanese UI. The scan covers `message:` / `notice:` / `text:` string
-// literals in src/main: three or more English words and no Japanese is
-// a finding. Protocol strings (JSON-RPC error objects) and agent-facing
-// orchestration copy are allowlisted with their reasons.
+// --- R7: main-process copy outside the string catalog -----------------------
+// (batch R, BUG 3; redefined batch S) The renderer scan cannot see the
+// strings main emits as session-event messages and notices — the class
+// that shipped an English turn-stopped notice and English session-open
+// failures to a Japanese UI. Since batch S those strings resolve
+// through the catalog via t('…'); the hole class is now a bypass in
+// EITHER language. The scan covers (a) `message:` / `notice:` / `text:`
+// string literals in src/main carrying Japanese or sentence-like
+// English (three or more words), and (b) any line whose Japanese
+// survives once t('…') call spans are removed. Protocol strings
+// (JSON-RPC error objects) and agent-facing orchestration copy are
+// allowlisted with their reasons.
 function checkMainCopy(file, content, findings) {
   const push = (line, snippet) =>
     findings.push({
       rule: 'R7', file, line, snippet: snippet.trim().slice(0, 120),
-      message: 'English copy in a main-process user-facing string (message/notice/text literal)'
+      message: 'Main-process user-facing copy outside the string catalog — route it through t(\'…\')'
     })
   const patterns = [
     /(?:message|notice|text):\s*'([^'\n]*)'/g,
@@ -294,10 +366,85 @@ function checkMainCopy(file, content, findings) {
   for (const re of patterns) {
     for (const m of content.matchAll(re)) {
       const value = m[1]
-      if (!value || hasJapanese(value)) continue
-      if (englishWords(value).length >= 3) push(lineOf(content, m.index), m[0])
+      if (!value) continue
+      if (hasJapanese(value) || englishWords(value).length >= 3) push(lineOf(content, m.index), m[0])
     }
   }
+  const lines = content.split('\n')
+  const commented = blockCommentLines(lines)
+  lines.forEach((lineText, i) => {
+    const trimmed = lineText.trim()
+    if (commented.has(i) || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return
+    if (japaneseOutsideComment(stripCatalogCalls(lineText)) >= 0) {
+      push(i + 1, lineText)
+    }
+  })
+}
+
+// --- R8: catalog integrity --------------------------------------------------
+// Every key the code asks for must exist in BOTH languages — a missing
+// key silently falls back to the Japanese source string, which in an
+// English UI is exactly the leak batch S exists to prevent — and the
+// ja/en key sets must be identical. The catalog file is generated
+// (one "key": "value" entry per line), so keys are extracted line-wise
+// and JSON-unescaped; used keys come from t('…')/translate('…') call
+// sites across src (the same extraction driver-batchS verifies).
+function catalogKeys(catalogText, blockStart, blockEnd) {
+  const lines = catalogText.split('\n').slice(blockStart, blockEnd)
+  const keys = new Set()
+  for (const line of lines) {
+    const m = /^\s*"((?:[^"\\]|\\.)*)"\s*:/.exec(line)
+    if (m) {
+      try { keys.add(JSON.parse(`"${m[1]}"`)) } catch { /* not an entry line */ }
+    }
+  }
+  return keys
+}
+
+export function scanCatalog(srcRoot) {
+  const findings = []
+  const catalogPath = join(srcRoot, 'shared', 'locale-data.ts')
+  if (!existsSync(catalogPath)) {
+    findings.push({
+      rule: 'R8', file: relative(scaffoldRoot, catalogPath), line: 1,
+      snippet: '(catalog file missing)',
+      message: 'String catalog src/shared/locale-data.ts not found'
+    })
+    return findings
+  }
+  const catalogText = readFileSync(catalogPath, 'utf8')
+  const catalogLines = catalogText.split('\n')
+  const jaAt = catalogLines.findIndex((l) => /^export const ja\b/.test(l))
+  const enAt = catalogLines.findIndex((l) => /^export const en\b/.test(l))
+  const jaKeys = catalogKeys(catalogText, jaAt, enAt)
+  const enKeys = catalogKeys(catalogText, enAt, catalogLines.length)
+  const rel = relative(scaffoldRoot, catalogPath)
+  const onlyJa = [...jaKeys].filter((k) => !enKeys.has(k))
+  const onlyEn = [...enKeys].filter((k) => !jaKeys.has(k))
+  if (onlyJa.length || onlyEn.length) {
+    findings.push({
+      rule: 'R8', file: rel, line: (enAt >= 0 ? enAt : jaAt) + 1,
+      snippet: `ja ${jaKeys.size} keys / en ${enKeys.size} keys; ja-only: ${onlyJa.slice(0, 3).join(' · ') || '—'}; en-only: ${onlyEn.slice(0, 3).join(' · ') || '—'}`,
+      message: 'Catalog key sets differ between ja and en — every key must exist in both languages'
+    })
+  }
+  const usedRe = /\b(?:t|translate)\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")/g
+  for (const p of walk(srcRoot)) {
+    if (p === catalogPath) continue
+    const content = readFileSync(p, 'utf8')
+    for (const m of content.matchAll(usedRe)) {
+      const key = (m[1] ?? m[2]).replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\n/g, '\n')
+      if (!jaKeys.has(key) || !enKeys.has(key)) {
+        findings.push({
+          rule: 'R8', file: relative(scaffoldRoot, p), line: lineOf(content, m.index),
+          snippet: m[0].trim().slice(0, 120),
+          message: `Catalog key used in code is missing from ${!jaKeys.has(key) ? 'ja' : 'en'}: 「${key.slice(0, 60)}」`
+        })
+      }
+    }
+  }
+  findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+  return findings
 }
 
 export function scanMainTree(rootDir) {
@@ -345,14 +492,31 @@ function selfTest() {
     join(tmp, 'src', 'main', 'known-bad-main.ts'),
     readFileSync(join(here, 'fixtures', 'known-bad-main.ts'), 'utf8')
   )
+  // R8 seed: a minimal catalog whose ja side carries a key the en side
+  // lacks, while known-bad.tsx asks for a key neither side has.
+  mkdirSync(join(tmp, 'src', 'shared'), { recursive: true })
+  writeFileSync(
+    join(tmp, 'src', 'shared', 'locale-data.ts'),
+    [
+      'export const ja: Record<string, string> = {',
+      '  "保存": "保存",',
+      '  "テスト節": "テスト節"',
+      '}',
+      'export const en: Record<string, string> = {',
+      '  "保存": "Save"',
+      '}',
+      ''
+    ].join('\n')
+  )
   const findings = [
     ...scanTree(join(tmp, 'src', 'renderer', 'src')),
-    ...scanMainTree(join(tmp, 'src', 'main'))
+    ...scanMainTree(join(tmp, 'src', 'main')),
+    ...scanCatalog(join(tmp, 'src'))
   ]
   rmSync(tmp, { recursive: true, force: true })
   const byRule = {}
   for (const f of findings) byRule[f.rule] = (byRule[f.rule] ?? 0) + 1
-  const expected = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7']
+  const expected = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8']
   const missing = expected.filter((r) => !byRule[r])
   console.log('[self-test] findings per rule:', JSON.stringify(byRule))
   for (const f of findings) console.log(`  ${f.rule} ${f.file}:${f.line} — ${f.message}`)
@@ -372,7 +536,11 @@ function main() {
   const rootIdx = args.indexOf('--root')
   const scanRoot = rootIdx >= 0 ? resolve(args[rootIdx + 1]) : join(scaffoldRoot, 'src', 'renderer', 'src')
   const jsonIdx = args.indexOf('--json')
-  const findings = [...scanTree(scanRoot), ...scanMainTree(join(scaffoldRoot, 'src', 'main'))]
+  const findings = [
+    ...scanTree(scanRoot),
+    ...scanMainTree(join(scaffoldRoot, 'src', 'main')),
+    ...scanCatalog(join(scaffoldRoot, 'src'))
+  ]
   const allowlist = loadAllowlist()
   const explained = []
   const unexplained = []

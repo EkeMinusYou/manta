@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -1004,7 +1005,10 @@ export function parseQuestions(input: Record<string, unknown>): QuestionPrompt[]
 }
 
 /** Shown in a tool row whose call a stored always-allow rule let through. */
-const AUTO_ALLOWED_NOTE = 'Manta: 保存済みルールで自動許可しました。'
+/** Batch S (i18n): lazy — evaluated per use so a language switch applies. */
+function autoAllowedNote(): string {
+  return t('Manta: 保存済みルールで自動許可しました。')
+}
 
 /**
  * The deny message for a dismissed question (Orca's wording): the agent
@@ -1117,7 +1121,9 @@ const RESUME_RESTARTED_NOTICE =
 const BOT_CREATED_KICKOFF = 'Manta: you were just created. Start your first-run setup.'
 
 /** The system line journaled and shown where the kickoff prompt would be. */
-const KICKOFF_JOURNAL_LINE = 'Manta: 初回セットアップを開始します。'
+function kickoffJournalLine(): string {
+  return t('Manta: 初回セットアップを開始します。')
+}
 
 /**
  * The import kickoff (batch I, D3 — Orca's botImportKickoff): for a
@@ -1135,13 +1141,17 @@ function botImportKickoffText(bot: BotDefinition): string {
 }
 
 /** The system line journaled where an import kickoff prompt would be. */
-const IMPORT_KICKOFF_JOURNAL_LINE = 'Manta: インポートを開始します。'
+function importKickoffJournalLine(): string {
+  return t('Manta: インポートを開始します。')
+}
 
 /** How many times the kickoff is ever sent: the first send, plus one retry. */
 const KICKOFF_MAX_SENDS = 2
 
 /** Shown in the chat (and journaled) when the owner stops a turn. */
-const TURN_STOPPED_NOTICE = 'ターンを停止しました。'
+function turnStoppedNotice(): string {
+  return t('ターンを停止しました。')
+}
 
 /**
  * How long a Claude turn gets to honor an interrupt request before the
@@ -1359,8 +1369,7 @@ class ClaudeSession implements BotSession {
     this.emit({
       type: 'notice',
       message:
-        `モデル「${model}」はこのアカウントでは使えないため、既定のモデルで実行します。` +
-        'モデルはコンポーザーか Bot の設定で選び直せます。'
+        t('モデル「{model}」はこのアカウントでは使えないため、既定のモデルで実行します。モデルはコンポーザーか Bot の設定で選び直せます。', { model: model })
     })
   }
 
@@ -1469,7 +1478,7 @@ class ClaudeSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Claude Code（claude）がこの Mac に見つかりません。',
+        message: t('Claude Code（claude）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -1533,7 +1542,7 @@ class ClaudeSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: `Claude Agent SDK の読み込みに失敗しました：${err instanceof Error ? err.message : String(err)}`,
+        message: t('Claude Agent SDK の読み込みに失敗しました：{value}', { value: err instanceof Error ? err.message : String(err) }),
         failure: classifySpawnError(err instanceof Error ? err : new Error(String(err)))
       })
       this.emit({ type: 'turn_end' })
@@ -1689,7 +1698,7 @@ class ClaudeSession implements BotSession {
       const tail = this.stderrTail.trim()
       this.emit({
         type: 'error',
-        message: 'Claude Code のプロセスが予期せず終了しました。',
+        message: t('Claude Code のプロセスが予期せず終了しました。'),
         failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
       })
     }
@@ -1730,7 +1739,7 @@ class ClaudeSession implements BotSession {
         } else if (msg.subtype === 'compact_boundary') {
           // A `/compact` (the owner's, or the CLI's own) replaced the
           // history with a summary: the chat marks the seam.
-          this.emit({ type: 'notice', message: '会話をコンパクトしました。' })
+          this.emit({ type: 'notice', message: t('会話をコンパクトしました。') })
         } else if (msg.subtype === 'api_retry') {
           this.emitActivity({ kind: 'retrying' })
         }
@@ -2008,7 +2017,7 @@ class ClaudeSession implements BotSession {
         // A call a stored rule let through without asking says so in its
         // row, so the absence of a prompt is never a mystery.
         if (this.autoAllowedTools.delete(id)) {
-          detail = detail ? `${AUTO_ALLOWED_NOTE}\n${detail}` : AUTO_ALLOWED_NOTE
+          detail = detail ? `${autoAllowedNote()}\n${detail}` : autoAllowedNote()
         }
         this.emit({
           type: 'tool',
@@ -2397,7 +2406,7 @@ class ClaudeSession implements BotSession {
     this.turnActive = false
     this.pendingText = null
     this.pendingTools.clear()
-    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'notice', message: turnStoppedNotice() })
     this.emit({ type: 'turn_end' })
   }
 
@@ -2823,8 +2832,7 @@ class CodexSession implements BotSession {
     if (this.droppedModels.has(model)) return
     this.droppedModels.add(model)
     this.pendingModelNotice =
-      `モデル「${model}」はこのアカウントでは使えないため、既定のモデルで実行します。` +
-      'モデルはコンポーザーか Bot の設定で選び直せます。'
+      t('モデル「{model}」はこのアカウントでは使えないため、既定のモデルで実行します。モデルはコンポーザーか Bot の設定で選び直せます。', { model: model })
   }
 
   /**
@@ -3012,7 +3020,7 @@ class CodexSession implements BotSession {
     if (!binary) {
       this.emit({
         type: 'error',
-        message: 'Codex（codex）がこの Mac に見つかりません。',
+        message: t('Codex（codex）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -3084,7 +3092,7 @@ class CodexSession implements BotSession {
           const tail = this.stderrTail.trim()
           this.emit({
             type: 'error',
-            message: `Codex app-server のプロセスが予期せず終了しました（コード ${code ?? '不明'}）。`,
+            message: t('Codex app-server のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
             failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
           })
         }
@@ -3243,7 +3251,7 @@ class CodexSession implements BotSession {
       )
       const id = readCodexThreadId(result)
       if (id && id !== threadId) {
-        throw new Error(`Codex app-server が想定と違うスレッドを再開しました（${id}）`)
+        throw new Error(t('Codex app-server が想定と違うスレッドを再開しました（{id}）', { id: id }))
       }
     }
     let unarchived = false
@@ -3350,7 +3358,7 @@ class CodexSession implements BotSession {
       this.turnSettled = true
       this.turnActive = false
       const { message, failure } = this.classifyCodexError(
-        this.handshakeError ?? new Error('Codex セッションを開けませんでした。')
+        this.handshakeError ?? new Error(t('Codex セッションを開けませんでした。'))
       )
       this.emit({ type: 'error', message, failure })
       this.emit({ type: 'turn_end' })
@@ -3384,7 +3392,7 @@ class CodexSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Codex セッションを開けませんでした。',
+        message: t('Codex セッションを開けませんでした。'),
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
@@ -3562,7 +3570,7 @@ class CodexSession implements BotSession {
       case 'thread/compacted':
         // A `/compact` (the owner's, or the server's own) replaced
         // the thread's history with a summary: mark the seam.
-        this.emit({ type: 'notice', message: '会話をコンパクトしました。' })
+        this.emit({ type: 'notice', message: t('会話をコンパクトしました。') })
         return
       case 'error': {
         // A retrying error is progress (the app-server's form of the
@@ -3626,7 +3634,7 @@ class CodexSession implements BotSession {
         'Codex reported that the turn failed.'
       this.emit({ type: 'error', message, failure: classifyFailureText(message) })
     } else if (status === 'interrupted') {
-      this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+      this.emit({ type: 'notice', message: turnStoppedNotice() })
     }
     this.turnFailure = null
     this.pendingText = null
@@ -3682,8 +3690,8 @@ class CodexSession implements BotSession {
       // A stored rule let this call through: its row carries the note,
       // the same announcement the other providers make.
       event.detail = event.detail
-        ? `${AUTO_ALLOWED_NOTE}\n${event.detail}`
-        : AUTO_ALLOWED_NOTE
+        ? `${autoAllowedNote()}\n${event.detail}`
+        : autoAllowedNote()
     }
     this.emit(event)
   }
@@ -4247,7 +4255,7 @@ class CodexSession implements BotSession {
     this.turnSettled = true
     this.pendingText = null
     this.turnFailure = null
-    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'notice', message: turnStoppedNotice() })
     this.emit({ type: 'turn_end' })
   }
 
@@ -5261,7 +5269,7 @@ class AgySession implements BotSession {
     if (!binary) {
       this.emit({
         type: 'error',
-        message: 'Antigravity CLI（agy）がこの Mac に見つかりません。',
+        message: t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -5340,7 +5348,7 @@ class AgySession implements BotSession {
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
-          message: `Antigravity CLI のプロセスが予期せず終了しました（コード ${code ?? '不明'}）。`,
+          message: t('Antigravity CLI のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
           failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
         })
       }
@@ -5479,7 +5487,7 @@ class AgySession implements BotSession {
             if (this.disposed || this.child !== child) return false
             this.emit({
               type: 'notice',
-              message: `指定されたモデル（${openModel}）を適用できませんでした。デフォルトのモデルで続けます。`
+              message: t('指定されたモデル（{openModel}）を適用できませんでした。デフォルトのモデルで続けます。', { openModel: openModel })
             })
           }
           if (this.disposed || this.child !== child) return false
@@ -5668,7 +5676,7 @@ class AgySession implements BotSession {
       this.turnSettled = true
       this.turnActive = false
       const { message, failure } = this.classifyAcpError(
-        this.handshakeError ?? new Error('Antigravity セッションを開けませんでした。')
+        this.handshakeError ?? new Error(t('Antigravity セッションを開けませんでした。'))
       )
       this.emit({ type: 'error', message, failure })
       this.emit({ type: 'turn_end' })
@@ -5702,7 +5710,7 @@ class AgySession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Antigravity セッションを開けませんでした。',
+        message: t('Antigravity セッションを開けませんでした。'),
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
@@ -5747,7 +5755,7 @@ class AgySession implements BotSession {
     if (stopReason === 'refusal') {
       this.emit({
         type: 'error',
-        message: 'Antigravity がこのメッセージへの回答を拒否しました。',
+        message: t('Antigravity がこのメッセージへの回答を拒否しました。'),
         failure: { kind: 'unknown' }
       })
       if (this.sessionLost) this.dropSession()
@@ -5923,7 +5931,7 @@ class AgySession implements BotSession {
     this.textThisTurn = true
     let detail = acpOutputText(update['rawOutput']) || acpContentText(update['content'])
     if (this.autoAllowedTools.delete(id)) {
-      detail = detail ? `${AUTO_ALLOWED_NOTE}\n${detail}` : AUTO_ALLOWED_NOTE
+      detail = detail ? `${autoAllowedNote()}\n${detail}` : autoAllowedNote()
     }
     this.emit({
       type: 'tool',
@@ -6328,7 +6336,7 @@ class AgySession implements BotSession {
     this.turnSettled = true
     this.pendingText = null
     this.pendingTools.clear()
-    this.emit({ type: 'notice', message: TURN_STOPPED_NOTICE })
+    this.emit({ type: 'notice', message: turnStoppedNotice() })
     this.emit({ type: 'turn_end' })
   }
 
@@ -6879,8 +6887,7 @@ export class SessionManager {
         this.listener(botName, {
           type: 'error',
           message:
-            '会話履歴のファイルに読み取れない行があるため、記録を停止しています。' +
-            '履歴を守るための措置で、会話そのものは続けられます。'
+            t('会話履歴のファイルに読み取れない行があるため、記録を停止しています。履歴を守るための措置で、会話そのものは続けられます。')
         })
       }
     }
@@ -7018,19 +7025,18 @@ export class SessionManager {
         this.approvalFeedback.delete(`${bot.name}|${event.requestId}`)
         const label =
           event.decision === 'allow'
-            ? '許可'
+            ? t('許可')
             : event.decision === 'allow_always'
-              ? '常に許可'
+              ? t('常に許可')
               : event.decision === 'deny'
-                ? '拒否'
-                : '閉じられた'
+                ? t('拒否')
+                : t('閉じられた')
         this.journalAppend(
           bot.name,
           {
             role: 'system',
             text:
-              `承認リクエスト： ${prompt ? `${prompt.toolName} — ${prompt.summary}` : event.requestId} → ${label}` +
-              (feedback ? `\nフィードバック： ${feedback}` : ''),
+              t('承認リクエスト： {requestId} → {label}{value}', { requestId: prompt ? `${prompt.toolName} — ${prompt.summary}` : event.requestId, label: label, value: feedback ? t('\nフィードバック： {feedback}', { feedback }) : '' }),
             ...(prompt ? { approvalTool: prompt.toolName } : {}),
             approvalDecision: event.decision,
             at: new Date().toISOString()
@@ -7053,9 +7059,7 @@ export class SessionManager {
           bot.name,
           {
             role: 'system',
-            text: `質問： ${questions && questions.length > 0 ? questions.join(' / ') : '（内容不明）'} → ${
-              event.outcome === 'answered' ? '回答済み' : '回答されませんでした'
-            }`,
+            text: t('質問： {value} → {value2}', { value: questions && questions.length > 0 ? questions.join(' / ') : t('（内容不明）'), value2: event.outcome === 'answered' ? t('回答済み') : t('回答されませんでした') }),
             questionOutcome: event.outcome,
             at: new Date().toISOString()
           },
@@ -7127,7 +7131,7 @@ export class SessionManager {
       // the backstop for a send that raced the pause.
       this.listener(bot.name, {
         type: 'notice',
-        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。'
+        message: t('この Bot は一時停止中です。再開するとメッセージを送れます。')
       })
       return
     }
@@ -7541,7 +7545,7 @@ export class SessionManager {
     if (bot.paused) {
       this.listener(bot.name, {
         type: 'notice',
-        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。',
+        message: t('この Bot は一時停止中です。再開するとメッセージを送れます。'),
         chatId
       })
       return
@@ -7889,7 +7893,7 @@ export class SessionManager {
     if (bot.paused) {
       this.listener(bot.name, {
         type: 'notice',
-        message: 'この Bot は一時停止中です。再開するとメッセージを送れます。'
+        message: t('この Bot は一時停止中です。再開するとメッセージを送れます。')
       })
       return
     }
@@ -8012,7 +8016,7 @@ export class SessionManager {
       this.listener(bot.name, {
         type: 'notice',
         message:
-          'キューにスケジュール実行やワーカーからのメッセージが含まれているため、まとめて送信できません。それぞれ個別のターンとして送られます。'
+          t('キューにスケジュール実行やワーカーからのメッセージが含まれているため、まとめて送信できません。それぞれ個別のターンとして送られます。')
       })
       return
     }
@@ -8050,7 +8054,7 @@ export class SessionManager {
     if (state?.busy) {
       this.listener(bot.name, {
         type: 'notice',
-        message: '実行中はクリアできません。停止してからもう一度どうぞ。'
+        message: t('実行中はクリアできません。停止してからもう一度どうぞ。')
       })
       return false
     }
@@ -8062,7 +8066,7 @@ export class SessionManager {
     this.listener(bot.name, {
       type: 'notice',
       message:
-        '会話をクリアしました。これまでの履歴は Bot のフォルダにアーカイブとして残っています。'
+        t('会話をクリアしました。これまでの履歴は Bot のフォルダにアーカイブとして残っています。')
     })
     return true
   }
@@ -8079,7 +8083,7 @@ export class SessionManager {
     if (!session?.forkConversation) {
       this.listener(bot.name, {
         type: 'notice',
-        message: 'このエージェントでは会話の分岐は使えません。'
+        message: t('このエージェントでは会話の分岐は使えません。')
       })
       return false
     }
@@ -8087,18 +8091,18 @@ export class SessionManager {
     if (!ok) {
       this.listener(bot.name, {
         type: 'notice',
-        message: '会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。'
+        message: t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
       })
       return false
     }
     this.journalAppend(bot.name, {
       role: 'system',
-      text: '会話を分岐しました。ここからは分岐先の会話です。',
+      text: t('会話を分岐しました。ここからは分岐先の会話です。'),
       at: new Date().toISOString()
     })
     this.listener(bot.name, {
       type: 'notice',
-      message: '会話を分岐しました。ここからは分岐先の会話です。'
+      message: t('会話を分岐しました。ここからは分岐先の会話です。')
     })
     return true
   }
@@ -8129,7 +8133,7 @@ export class SessionManager {
     }
     this.listener(bot.name, {
       type: 'notice',
-      message: 'このエージェントではコンパクトは使えません。'
+      message: t('このエージェントではコンパクトは使えません。')
     })
     return false
   }
@@ -8355,12 +8359,12 @@ export class SessionManager {
     const when = new Date(fireAtMs).toLocaleString()
     this.journalAppend(bot.name, {
       role: 'system',
-      text: `使用量制限のため停止しました。リセット時刻（${when}）に、このアカウントのまま自動で再開します。`,
+      text: t('使用量制限のため停止しました。リセット時刻（{when}）に、このアカウントのまま自動で再開します。', { when: when }),
       at: new Date().toISOString()
     })
     this.listener(bot.name, {
       type: 'notice',
-      message: `使用量制限のため停止しました。リセット時刻（${when}）に自動で再開します。`
+      message: t('使用量制限のため停止しました。リセット時刻（{when}）に自動で再開します。', { when: when })
     })
   }
 
@@ -8406,7 +8410,7 @@ export class SessionManager {
       appendQueueEvent(botName, { kind: 'continue-cancelled', id: intent.id })
       this.journalAppend(botName, {
         role: 'system',
-        text: '一時停止中のため、使用量制限後の自動再開は取り消されました。',
+        text: t('一時停止中のため、使用量制限後の自動再開は取り消されました。'),
         at: new Date().toISOString()
       })
       return
@@ -8444,7 +8448,7 @@ export class SessionManager {
     if (announce) {
       this.journalAppend(botName, {
         role: 'system',
-        text: '新しいメッセージが送られたため、使用量制限後の自動再開は取り消されました。',
+        text: t('新しいメッセージが送られたため、使用量制限後の自動再開は取り消されました。'),
         at: new Date().toISOString()
       })
     }
@@ -8629,7 +8633,7 @@ export class SessionManager {
     const updated = markKickoffSent(bot.name)
     state.bot = updated
     const importing = Boolean(updated.importedFrom) && !botImportIsDone(updated)
-    const journalLine = importing ? IMPORT_KICKOFF_JOURNAL_LINE : KICKOFF_JOURNAL_LINE
+    const journalLine = importing ? importKickoffJournalLine() : kickoffJournalLine()
     this.journalAppend(bot.name, {
       role: 'system',
       text: journalLine,

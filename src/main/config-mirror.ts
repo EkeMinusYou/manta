@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import {
   cpSync,
   existsSync,
@@ -145,12 +146,12 @@ function sourceLooksBroken(entry: MirrorEntry, raw: Buffer): string | null {
       JSON.parse(raw.toString('utf8'))
       return null
     } catch {
-      return 'JSON として読めません'
+      return t('JSON として読めません')
     }
   }
   if (entry.format === 'toml') {
     const text = raw.toString('utf8')
-    if (text.includes('\u0000')) return 'テキストとして読めません'
+    if (text.includes('\u0000')) return t('テキストとして読めません')
   }
   return null
 }
@@ -180,7 +181,7 @@ export function syncAccountConfig(
       // last successfully synced settings until the source is
       // healthy again").
       if (previous?.mirrored.includes(entry.name) && existsSync(target)) {
-        warning ??= `元の設定ファイル（${source}）が見つからないため、前回同期した設定を使い続けています。`
+        warning ??= t('元の設定ファイル（{source}）が見つからないため、前回同期した設定を使い続けています。', { source: source })
       }
       continue
     }
@@ -204,7 +205,7 @@ export function syncAccountConfig(
       // Broken source: the previous mirror (if any) stays untouched
       // and the account warns until the source is healthy again.
       const detail = error instanceof Error ? error.message : String(error)
-      warning ??= `元の設定（${source}）を同期できませんでした（${detail}）。前回同期した設定を使い続けています。`
+      warning ??= t('元の設定（{source}）を同期できませんでした（{detail}）。前回同期した設定を使い続けています。', { source: source, detail: detail })
       if (previous?.mirrored.includes(entry.name)) mirrored.push(entry.name)
       if (entry.required && !existsSync(target)) {
         // Nothing mirrored and nothing to fall back on: still just

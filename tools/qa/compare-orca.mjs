@@ -109,7 +109,9 @@ function mantaPanelTabs() {
   return tabs.length ? { value: `bot-dedicated right panel with tabs: ${tabs.join(' / ')}`, evidence: 'src/renderer/src/App.tsx panel tab array' } : null
 }
 function mantaSidebarSearch() {
-  const m = /placeholder="(Bot を検索)"/.exec(mantaApp)
+  // Batch S: the placeholder resolves through the catalog now, so the
+  // extractor matches the translate('…') form of the same string.
+  const m = /placeholder=\{translate\('(Bot を検索)'\)\}/.exec(mantaApp)
   return m ? { value: `yes — sidebar search (placeholder 「${m[1]}」)`, evidence: 'src/renderer/src/App.tsx' } : { value: 'no sidebar search input found', evidence: 'src/renderer/src/App.tsx' }
 }
 

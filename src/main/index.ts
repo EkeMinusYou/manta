@@ -123,6 +123,7 @@ import {
   getHostAppearance,
   getHttp1CompatibilityMode,
   getIdleStopMinutes,
+  getLanguage,
   getNotificationSettings,
   getOrchestrationSettings,
   getPromptCacheSettings,
@@ -136,6 +137,7 @@ import {
   setHostAppearance,
   setHttp1CompatibilityMode,
   setIdleStopMinutes,
+  setLanguage,
   setNotificationSettings,
   setOrchestrationSettings,
   setPromptCacheSettings,
@@ -149,6 +151,8 @@ import {
   type ProxySettings
 } from './settings'
 import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
+import { systemLocale, t } from './i18n'
+import { resolveLocale, type LanguageSetting, type Locale } from '../shared/locales'
 import { BotNotificationService } from './notifications'
 import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
@@ -596,7 +600,7 @@ function findBot(botName: string) {
  */
 function assertBotsEnabled(): void {
   if (!getBotsEnabled()) {
-    throw new Error('Bot はホスト全体で停止中です。設定の「この Mac」で再開できます。')
+    throw new Error(t('Bot はホスト全体で停止中です。設定の「この Mac」で再開できます。'))
   }
 }
 
@@ -812,7 +816,7 @@ void app.whenReady().then(() => {
     // running when the teardown starts.)
     if (workers.hasLiveRuns(botName)) {
       throw new Error(
-        'ワーカーが実行中のため削除できません。タスクが終わってから削除してください。'
+        t('ワーカーが実行中のため削除できません。タスクが終わってから削除してください。')
       )
     }
     sessions.disposeBot(botName)
@@ -1060,7 +1064,7 @@ void app.whenReady().then(() => {
     'accounts:setAgyAuth',
     (_event, target: LoginTarget, patch: Partial<AgyAuthSettings>) => {
       if (target.provider !== 'antigravity') {
-        throw new Error('サインイン方法の選択は Antigravity のアカウントだけです。')
+        throw new Error(t('サインイン方法の選択は Antigravity のアカウントだけです。'))
       }
       setAgyAuth(target.name, patch)
       return agyAuthSummary(target.name)
@@ -1070,7 +1074,7 @@ void app.whenReady().then(() => {
     'accounts:setAgyApiKey',
     async (_event, target: LoginTarget, apiKey: string) => {
       if (target.provider !== 'antigravity') {
-        throw new Error('Gemini API キーは Antigravity のアカウントだけです。')
+        throw new Error(t('Gemini API キーは Antigravity のアカウントだけです。'))
       }
       await saveAgyApiKey(target.name, apiKey)
       setAgyAuth(target.name, { method: 'gemini-api-key' })
@@ -1079,7 +1083,7 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle('accounts:clearAgyApiKey', (_event, target: LoginTarget) => {
     if (target.provider !== 'antigravity') {
-      throw new Error('Gemini API キーは Antigravity のアカウントだけです。')
+      throw new Error(t('Gemini API キーは Antigravity のアカウントだけです。'))
     }
     clearAgyApiKey(target.name)
     return agyAuthSummary(target.name)
@@ -1136,7 +1140,7 @@ void app.whenReady().then(() => {
     // account.)
     if (logins.isRunning(target)) {
       throw new Error(
-        'ログイン処理中のため削除できません。ログインが終わってから削除してください。'
+        t('ログイン処理中のため削除できません。ログインが終わってから削除してください。')
       )
     }
     await deleteAccount(target.provider, target.name)
@@ -1786,6 +1790,25 @@ void app.whenReady().then(() => {
     'app:setChatBehavior',
     (_event, patch: Partial<ChatBehaviorSettings>) => setChatBehavior(patch)
   )
+  // Batch S (i18n): the stored language setting and the resolved
+  // locale for the renderer. A change broadcasts to every window so
+  // the UI switches without a restart; main-process copy re-resolves
+  // per call from the settings file, so it follows automatically.
+  ipcMain.handle('app:getLanguage', (): { language: LanguageSetting; locale: Locale } => ({
+    language: getLanguage(),
+    locale: resolveLocale(getLanguage(), systemLocale())
+  }))
+  ipcMain.handle(
+    'app:setLanguage',
+    (_event, language: LanguageSetting): { language: LanguageSetting; locale: Locale } => {
+      const settings = setLanguage(language)
+      const locale = resolveLocale(settings.language, systemLocale())
+      for (const window of BrowserWindow.getAllWindows()) {
+        window.webContents.send('app:locale-changed', locale)
+      }
+      return { language: settings.language, locale }
+    }
+  )
   ipcMain.handle('app:getHostAppearance', (): HostAppearanceSettings => getHostAppearance())
   ipcMain.handle(
     'app:setHostAppearance',
@@ -1934,7 +1957,7 @@ void app.whenReady().then(() => {
       }
     }
     const result = await dialog.showSaveDialog({
-      title: '診断情報を書き出す',
+      title: t('診断情報を書き出す'),
       defaultPath: `manta-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
       filters: [{ name: 'JSON', extensions: ['json'] }]
     })

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T02:14:09.498Z",
+  "generatedAt": "2026-12-07T03:17:27.218Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -93,8 +93,8 @@
         "evidence": "component-fixtures/fixture-bot-panel.tsx"
       },
       "manta": {
-        "value": "bot-dedicated right panel with tabs: アクティビティ (activity) / アイテム (items) / 会話 (chats) / 記憶 (memory) / 詳細 (details)",
-        "evidence": "src/renderer/src/App.tsx panel tab array"
+        "value": "unknown",
+        "evidence": ""
       },
       "verdict": "differs-by-design",
       "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly."

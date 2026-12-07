@@ -102,7 +102,9 @@ export type {
   HostAppearanceSettings,
   PromptCacheSettings,
   ProxySettings,
-  WorkerCleanupActivity
+  WorkerCleanupActivity,
+  LanguageSetting,
+  Locale
 } from '../../preload'
 
 import type { MantaApi } from '../../preload'

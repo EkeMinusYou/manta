@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { FAILURE_KINDS, type FailureKind } from './failures'
+import { t } from './i18n'
 
 /**
  * Per-bot conversation persistence. Everything lives inside the bot's own
@@ -431,8 +432,7 @@ export function loadJournal(botName: string, scope?: ConversationScope): Journal
   const marker: JournalMessage = {
     role: 'system',
     text:
-      `会話履歴の一部が読み取れませんでした（読み取れない行が ${scan.corruptCount} 行あります）。` +
-      '履歴をこれ以上壊さないため、このファイルへの記録を停止しています。',
+      t('会話履歴の一部が読み取れませんでした（読み取れない行が {corruptCount} 行あります）。履歴をこれ以上壊さないため、このファイルへの記録を停止しています。', { corruptCount: scan.corruptCount }),
     at: ''
   }
   const messages = [...scan.messages]
