@@ -99,6 +99,11 @@ import {
   type CreateGroupInput,
   type GroupJournalLine
 } from './groups'
+import { getLinkPreview } from './link-preview'
+import type { LinkPreviewResult } from '../shared/link-preview'
+import { UpdateService } from './app-updater'
+import { loadElectronUpdater } from './electron-updater-loader'
+import type { UpdateSnapshot } from '../shared/update-status'
 import {
   addHostMcpServer,
   listHostMcpServers,
@@ -249,6 +254,7 @@ import {
 // the listener only broadcasts. The scheduler is still created after
 // the session manager it fires through.
 let scheduler: Scheduler | null = null
+let updates: UpdateService | null = null
 
 function broadcast(channel: string, payload: unknown): void {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -2230,6 +2236,47 @@ void app.whenReady().then(() => {
     }
   )
 
+  // App updates (batch AI, D3): the service is created lazily here
+  // because the updater module loads asynchronously. Checks run
+  // on the service's own cadence; install is owner-consented only.
+  ipcMain.handle('updates:getStatus', (): UpdateSnapshot =>
+    updates?.snapshot() ?? { supported: false, status: { state: 'idle' } }
+  )
+  ipcMain.handle('updates:check', async (): Promise<UpdateSnapshot> => {
+    await updates?.check(true)
+    return updates?.snapshot() ?? { supported: false, status: { state: 'idle' } }
+  })
+  ipcMain.handle('updates:install', (): void => {
+    updates?.install()
+  })
+  void loadElectronUpdater().then((mod) => {
+    updates = new UpdateService({
+      updater: mod?.autoUpdater ?? null,
+      packaged: app.isPackaged,
+      onStatus: (snapshot) => broadcast('updates:status', snapshot)
+    })
+    broadcast('updates:status', updates.snapshot())
+    updates.start()
+  })
+
+  // Link previews (batch AI, D1; Orca's linkPreview:get): the
+  // renderer asks only when a link is hovered or focused; the
+  // fetch itself is guarded and cached in link-preview.ts and
+  // never throws — an unusable URL or page is `unavailable`.
+  ipcMain.handle(
+    'linkPreview:get',
+    async (_event, rawArgs?: unknown): Promise<LinkPreviewResult> => {
+      const url =
+        rawArgs &&
+        typeof rawArgs === 'object' &&
+        'url' in rawArgs &&
+        typeof (rawArgs as { url: unknown }).url === 'string'
+          ? (rawArgs as { url: string }).url
+          : null
+      return url ? getLinkPreview({ url }) : { kind: 'unavailable' }
+    }
+  )
+
   ipcMain.handle('mcp:list', (): HostMcpServer[] => listHostMcpServers())
   ipcMain.handle('mcp:add', (_event, raw: unknown): HostMcpServer[] => {
     const server = normalizeMcpServer(raw)
@@ -2376,6 +2423,7 @@ void app.whenReady().then(() => {
 })
 
 app.on('before-quit', () => {
+  updates?.stop()
   scheduler?.stop()
   sessions.disposeAll()
   logins.disposeAll()

@@ -9,6 +9,16 @@
 appId: com.ekeminusyou.manta
 productName: Manta
 copyright: Copyright © 2026 EkeMinusYou
+# Automatic updates (batch AI, D3): the feed is this repo's GitHub
+# Releases. electron-builder embeds app-update.yml from this block
+# and emits latest-mac.yml next to the artifacts; the in-app
+# updater (electron-updater) reads both. Publishing a release =
+# uploading the signed+notarized zip and dmg plus latest-mac.yml
+# to a GitHub release whose tag matches the package version.
+publish:
+  provider: github
+  owner: EkeMinusYou
+  repo: manta
 directories:
   output: dist
   buildResources: build
@@ -32,6 +42,9 @@ mac:
   target:
     - dir
     - dmg
+    # "zip" is the Squirrel.Mac update payload: electron-updater
+    # installs updates from the zip, never from the dmg (batch AI, D3).
+    - zip
   identity: "Yusuke Mineo (8KMDCBT7AD)"
   hardenedRuntime: true
   entitlements: build/entitlements.mac.plist

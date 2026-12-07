@@ -39,6 +39,8 @@ import type { PermissionChoice } from '../main/permission-modes'
 import type { ChatAppearance } from '../main/settings'
 import type { FailureInfo, FailureKind } from '../main/failures'
 import type { JournalMessage } from '../main/journal'
+import type { LinkPreviewResult } from '../shared/link-preview'
+import type { UpdateSnapshot } from '../shared/update-status'
 import type { LoginEvent, LoginTarget } from '../main/login'
 import type {
   ScheduleInput,
@@ -627,6 +629,11 @@ export interface MantaApi {
   getGroupHistory: (groupId: string) => Promise<GroupJournalLine[]>
   sendGroupMessage: (groupId: string, text: string, sourcePaths?: string[]) => Promise<void>
   onGroupEvent: (callback: (payload: GroupEventPayload) => void) => () => void
+  getLinkPreview: (url: string) => Promise<LinkPreviewResult>
+  getUpdateStatus: () => Promise<UpdateSnapshot>
+  checkForAppUpdate: () => Promise<UpdateSnapshot>
+  installAppUpdate: () => Promise<void>
+  onUpdateStatus: (callback: (snapshot: UpdateSnapshot) => void) => () => void
   listHostMcpServers: () => Promise<HostMcpServer[]>
   addHostMcpServer: (server: McpServerConfig) => Promise<HostMcpServer[]>
   updateHostMcpServer: (
@@ -1085,6 +1092,17 @@ const api: MantaApi = {
     ipcRenderer.invoke('groups:history', groupId) as Promise<GroupJournalLine[]>,
   sendGroupMessage: (groupId, text, sourcePaths) =>
     ipcRenderer.invoke('groups:send', groupId, text, sourcePaths) as Promise<void>,
+  getLinkPreview: (url) =>
+    ipcRenderer.invoke('linkPreview:get', { url }) as Promise<LinkPreviewResult>,
+  getUpdateStatus: () => ipcRenderer.invoke('updates:getStatus') as Promise<UpdateSnapshot>,
+  checkForAppUpdate: () => ipcRenderer.invoke('updates:check') as Promise<UpdateSnapshot>,
+  installAppUpdate: () => ipcRenderer.invoke('updates:install') as Promise<void>,
+  onUpdateStatus: (callback) => {
+    const listener = (_event: IpcRendererEvent, snapshot: UpdateSnapshot): void =>
+      callback(snapshot)
+    ipcRenderer.on('updates:status', listener)
+    return () => ipcRenderer.removeListener('updates:status', listener)
+  },
   onGroupEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: GroupEventPayload): void =>
       callback(payload)

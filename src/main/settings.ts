@@ -329,6 +329,13 @@ export interface ChatBehaviorSettings {
   composerMarkdown: boolean
   /** Render images inline in chat messages (off shows them as links). */
   inlineVisuals: boolean
+  /**
+   * Hovering a link in a chat message shows a preview card of the
+   * page (batch AI, D1; Orca's `nativeChatLinkPreviews`, on by
+   * default). The fetch runs in the main process, on hover only,
+   * through the link-preview address guard.
+   */
+  linkPreviews: boolean
   /** How much of the live turn status shows: full, compact (line only), or hidden. */
   turnActivityDisplay: 'full' | 'compact' | 'hidden'
   /**
@@ -351,6 +358,7 @@ export const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
   composerSpellcheck: false,
   composerMarkdown: true,
   inlineVisuals: true,
+  linkPreviews: true,
   turnActivityDisplay: 'full',
   confirmCloseRunningConversation: true,
   confirmDeleteAutomation: true,
@@ -375,6 +383,7 @@ export function normalizeChatBehavior(raw: unknown): ChatBehaviorSettings {
     composerSpellcheck: record['composerSpellcheck'] === true,
     composerMarkdown: record['composerMarkdown'] !== false,
     inlineVisuals: record['inlineVisuals'] !== false,
+    linkPreviews: record['linkPreviews'] !== false,
     turnActivityDisplay:
       activity === 'compact' || activity === 'hidden' ? activity : 'full',
     confirmCloseRunningConversation:

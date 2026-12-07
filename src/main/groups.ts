@@ -1,5 +1,10 @@
 import { t } from './i18n'
 import {
+  botGroupAudience,
+  botGroupReplyMentions,
+  GroupMentionError
+} from '../shared/group-mentions'
+import {
   appendFileSync,
   existsSync,
   mkdirSync,
@@ -35,9 +40,14 @@ import { sliceAtCodeUnitLimit } from './text-slice'
  * - A round delivers sequentially in member order, and each later
  *   member's prompt carries the replies already given in the round,
  *   so the room is shared context, not parallel monologues.
- * - Reply picking follows the group's mode; an @name mention in the
- *   owner's message narrows the round to the mentioned members in
- *   every mode (Orca's mention wake).
+ * - Reply picking follows the group's mode; mentions are read by
+ *   the one parser (shared/group-mentions.ts, batch AI — Orca's
+ *   bot-group-mentions port): a mention in the owner's message
+ *   narrows the round to the mentioned members in every mode, an
+ *   ambiguous or leading-unknown mention refuses the send, and a
+ *   member's reply naming another member hands the round to it.
+ *   The audience is computed at send time (Orca reserves its turns
+ *   at send) and travels with the queued round.
  */
 
 export type GroupReplyMode =
@@ -314,10 +324,32 @@ export interface GroupHooks {
  * sequential round. One round at a time per group; a send during a
  * round queues behind it, in order.
  */
+/** Orca's correction copy for a refused group send (bot-failure-copy). */
+function mentionRefusalCopy(kind: GroupMentionError['kind']): string {
+  switch (kind) {
+    case 'ambiguous':
+      return t('送信する前に、あいまいなボットのメンションを修正してください。')
+    case 'unavailable':
+      return t('送信する前に、利用できないかあいまいなボットのメンションを修正してください。')
+    case 'replierNotMember':
+      return t('応答できる Bot がいません。')
+  }
+}
+
+/** The room's current members as bot definitions, in reply order. */
+function memberBots(group: BotGroupRecord): BotDefinition[] {
+  return group.memberBotIds
+    .map((botId) => getBotById(botId))
+    .filter((bot): bot is BotDefinition => bot !== null)
+}
+
 export class GroupManager {
   private rounds = new Map<
     string,
-    { queue: { text: string; sourcePaths?: string[] }[]; running: boolean }
+    {
+      queue: { text: string; audienceIds: string[]; sourcePaths?: string[] }[]
+      running: boolean
+    }
   >()
 
   constructor(private hooks: GroupHooks) {}
@@ -361,6 +393,23 @@ export class GroupManager {
     if (!group) throw new Error(`Unknown group: ${groupId}`)
     const trimmed = text.trim()
     if (!trimmed) throw new Error('A message is required.')
+    // The audience is read before the line is journaled (Orca's
+    // send computes it first and a refused mention stores nothing):
+    // an ambiguous mention, or an unknown name in the leading
+    // address list, refuses the send with Orca's correction copy.
+    let audienceIds: string[]
+    try {
+      audienceIds = botGroupAudience(
+        trimmed,
+        { memberIds: group.memberBotIds, replyMode: group.replyMode },
+        memberBots(group).map((bot) => ({ id: bot.id, name: bot.name }))
+      )
+    } catch (error) {
+      if (error instanceof GroupMentionError) {
+        throw new Error(mentionRefusalCopy(error.kind))
+      }
+      throw error
+    }
     const names = sourcePaths && sourcePaths.length > 0 ? attachmentSourceNames(sourcePaths) : []
     this.append(group, {
       role: 'user',
@@ -373,7 +422,11 @@ export class GroupManager {
       state = { queue: [], running: false }
       this.rounds.set(groupId, state)
     }
-    state.queue.push({ text: trimmed, ...(sourcePaths ? { sourcePaths } : {}) })
+    state.queue.push({
+      text: trimmed,
+      audienceIds,
+      ...(sourcePaths ? { sourcePaths } : {})
+    })
     if (!state.running) this.runNext(group)
   }
 
@@ -401,24 +454,6 @@ export class GroupManager {
     })
   }
 
-  /** The members who answer this message, in reply order. */
-  private responders(group: BotGroupRecord, text: string): BotDefinition[] {
-    const members = group.memberBotIds
-      .map((botId) => getBotById(botId))
-      .filter((bot): bot is BotDefinition => bot !== null)
-    const mentioned = members.filter((bot) => text.includes(`@${bot.name}`))
-    if (mentioned.length > 0) return mentioned
-    const mode = group.replyMode
-    switch (mode.kind) {
-      case 'mentions':
-        return []
-      case 'bot':
-        return members.filter((bot) => bot.id === mode.botId)
-      default:
-        return members
-    }
-  }
-
   private runNext(group: BotGroupRecord): void {
     const state = this.rounds.get(group.id)
     if (!state) return
@@ -430,7 +465,18 @@ export class GroupManager {
     const text = next.text
     state.running = true
     const fresh = getGroup(group.id) ?? group
-    const targets = this.responders(fresh, text)
+    const members = memberBots(fresh)
+    const memberShapes = members.map((bot) => ({ id: bot.id, name: bot.name }))
+    const roomShape = { memberIds: fresh.memberBotIds, replyMode: fresh.replyMode }
+    // The round's speakers, in audience order (mention order when
+    // the message addressed anyone, reply order otherwise). A
+    // member's reply can extend the list (handoffs, below); the
+    // set keeps one turn per member per round — Manta's round
+    // mechanic, unchanged.
+    const targets = next.audienceIds
+      .map((botId) => members.find((bot) => bot.id === botId))
+      .filter((bot): bot is BotDefinition => bot !== undefined)
+    const spokenOrQueued = new Set(targets.map((bot) => bot.id))
     if (targets.length === 0) {
       this.append(fresh, {
         role: 'system',
@@ -500,6 +546,24 @@ export class GroupManager {
             text: reply.text.trim(),
             at: new Date().toISOString()
           })
+          // Handoffs (Orca's bot-group-mention-handoffs): a reply
+          // naming another member wakes it under the same post.
+          // A member already speaking in this round is not woken
+          // twice. The woken member's prompt carries the naming
+          // reply through the round's shared replies list, as
+          // Orca's woken context carries it.
+          for (const handoff of botGroupReplyMentions(
+            reply.text,
+            roomShape,
+            memberShapes,
+            bot.id
+          )) {
+            if (spokenOrQueued.has(handoff.id)) continue
+            const member = members.find((candidate) => candidate.id === handoff.id)
+            if (!member) continue
+            spokenOrQueued.add(handoff.id)
+            targets.push(member)
+          }
         }
         step(index + 1)
       })

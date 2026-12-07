@@ -78,6 +78,7 @@ import { CodeBlock } from '@renderer/components/CodeBlock'
 import { BotAvatar, parseBotAvatar } from '@renderer/components/bot-avatar'
 import { BotFirstScreen } from '@renderer/components/BotFirstScreen'
 import { BotPicturePicker } from '@renderer/components/BotPicturePicker'
+import { LinkifiedText, LinkPeek } from '@renderer/components/LinkPeek'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -86,6 +87,11 @@ import {
   ContextMenuTrigger
 } from '@renderer/components/ui/context-menu'
 import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
+import {
+  botGroupDraftAudience,
+  botGroupMentionSegments
+} from '@shared/group-mentions'
+import type { UpdateSnapshot } from '@shared/update-status'
 import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
@@ -1371,6 +1377,145 @@ function ProjectEnvEditor(props: {
  * surfaces both under its host settings; the update run goes through
  * each CLI's own update verb in main.
  */
+const DISMISSED_UPDATE_KEY = 'manta.updates.dismissedVersion'
+
+/**
+ * The app-update surface (batch AI, D3 — Orca's UpdateCard shape at
+ * Manta's scale): a dismissible card, bottom-left, that appears
+ * when a new version is available or downloaded. Dismissal is per
+ * version (Orca's dismissedUpdateVersion). Installing is the
+ * owner's click only — the card never restarts the app by itself.
+ */
+function AppUpdateCard(): React.JSX.Element | null {
+  const [snapshot, setSnapshot] = useState<UpdateSnapshot | null>(null)
+  const [dismissed, setDismissed] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(DISMISSED_UPDATE_KEY)
+    } catch {
+      return null
+    }
+  })
+  useEffect(() => {
+    void window.manta
+      .getUpdateStatus()
+      .then(setSnapshot)
+      .catch(() => undefined)
+    return window.manta.onUpdateStatus(setSnapshot)
+  }, [])
+  const status = snapshot?.status
+  if (!snapshot?.supported || !status) {
+    return null
+  }
+  if (status.state !== 'available' && status.state !== 'downloading' && status.state !== 'downloaded') {
+    return null
+  }
+  if (dismissed === status.version) {
+    return null
+  }
+  const dismiss = (): void => {
+    setDismissed(status.version)
+    try {
+      window.localStorage.setItem(DISMISSED_UPDATE_KEY, status.version)
+    } catch {
+      // Dismissal is a nicety; a storage failure just shows the card again.
+    }
+  }
+  return (
+    <div className="update-card fixed bottom-14 left-3 z-50 w-80 rounded-xl border border-floating-border bg-floating-surface p-3.5 shadow-[0_16px_36px_rgba(0,0,0,0.24)] backdrop-blur-2xl">
+      <div className="flex items-start gap-2">
+        <Download className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-medium text-foreground">
+            {status.state === 'downloaded'
+              ? translate('Manta {version} の準備ができました。再起動してインストールします。', {
+                  version: status.version
+                })
+              : status.state === 'downloading'
+                ? translate('Manta {version} をダウンロード中… {percent}%', {
+                    version: status.version,
+                    percent: status.percent
+                  })
+                : translate('Manta {version} が利用可能です', { version: status.version })}
+          </p>
+          <div className="mt-2 flex items-center gap-2">
+            {status.state === 'downloaded' && (
+              <Button
+                size="xs"
+                onClick={() => void window.manta.installAppUpdate()}
+              >
+                {translate('再起動してインストール')}</Button>
+            )}
+            <Button size="xs" variant="ghost" onClick={dismiss}>
+              {translate('あとで')}</Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The Settings → Manta について updates group (batch AI, D3):
+ * current version, live status, a manual check, and the install
+ * action once a download is waiting. Mirrors the card's state —
+ * both read the same main-owned snapshot.
+ */
+function AppUpdateSettingsGroup(): React.JSX.Element {
+  const [snapshot, setSnapshot] = useState<UpdateSnapshot | null>(null)
+  useEffect(() => {
+    void window.manta
+      .getUpdateStatus()
+      .then(setSnapshot)
+      .catch(() => undefined)
+    return window.manta.onUpdateStatus(setSnapshot)
+  }, [])
+  const status = snapshot?.status
+  const statusText = !snapshot?.supported
+    ? translate('このビルドではアップデートは有効ではありません')
+    : !status || status.state === 'idle'
+      ? translate('最新の状態です')
+      : status.state === 'checking'
+        ? translate('確認中…')
+        : status.state === 'available'
+          ? translate('Manta {version} が利用可能です', { version: status.version })
+          : status.state === 'downloading'
+            ? translate('Manta {version} をダウンロード中… {percent}%', {
+                version: status.version,
+                percent: status.percent
+              })
+            : status.state === 'downloaded'
+              ? translate('Manta {version} の準備ができました。再起動してインストールします。', {
+                  version: status.version
+                })
+              : status.state === 'not-available'
+                ? translate('最新の状態です')
+                : translate('アップデートを確認できませんでした')
+  return (
+    <SettingsGroup
+      title={translate('アップデート')}
+      description={translate('新しいバージョンは自動で確認され、ダウンロードされます。インストールは再起動が必要で、あなたの操作でのみ行われます。')}
+    >
+      <SettingsRow label={translate('現在のバージョン')} description={statusText}>
+        <span className="flex items-center gap-2">
+          <span className="text-[13px] text-muted-foreground">{window.manta.version}</span>
+          {status?.state === 'downloaded' ? (
+            <Button size="xs" onClick={() => void window.manta.installAppUpdate()}>
+              {translate('再起動してインストール')}</Button>
+          ) : (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={!snapshot?.supported || status?.state === 'checking'}
+              onClick={() => void window.manta.checkForAppUpdate().then(setSnapshot)}
+            >
+              {translate('アップデートを確認')}</Button>
+          )}
+        </span>
+      </SettingsRow>
+    </SettingsGroup>
+  )
+}
+
 function HostIntegrationPage(): React.JSX.Element {
   const [integration, setIntegration] = useState<HostIntegration | null>(null)
   const [updates, setUpdates] = useState<CliUpdateStatus[] | null>(null)
@@ -1805,6 +1950,7 @@ const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
   composerSpellcheck: false,
   composerMarkdown: true,
   inlineVisuals: true,
+  linkPreviews: true,
   turnActivityDisplay: 'full',
   confirmCloseRunningConversation: true,
   confirmDeleteAutomation: true,
@@ -2024,9 +2170,11 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
         remarkPlugins={[remarkGfm]}
         components={{
           a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer">
-              {children}
-            </a>
+            <LinkPeek href={href} enabled={behavior.linkPreviews}>
+              <a href={href} target="_blank" rel="noreferrer">
+                {children}
+              </a>
+            </LinkPeek>
           ),
           img: ({ src, alt }) =>
             behavior.inlineVisuals ? (
@@ -2062,6 +2210,16 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
       </ReactMarkdown>
     </div>
   )
+}
+
+/**
+ * The owner's own message text (batch AI, D1): bare URLs become
+ * links carrying the hover peek, as assistant Markdown links do
+ * through MarkdownMessage's `a` renderer.
+ */
+function UserMessageText(props: { text: string }): React.JSX.Element {
+  const behavior = useContext(ChatBehaviorContext)
+  return <LinkifiedText text={props.text} enabled={behavior.linkPreviews} />
 }
 
 /** A clock time (HH:mm) for a message's hover timestamp. */
@@ -5700,7 +5858,9 @@ function SideChatTranscript(props: {
               )}
             >
               <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                <div className="break-words whitespace-pre-wrap">{item.text}</div>
+                <div className="break-words whitespace-pre-wrap">
+                  <UserMessageText text={item.text} />
+                </div>
                 {item.attachments && item.attachments.length > 0 && (
                   <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
                     {item.attachments.map((name) => (
@@ -6568,7 +6728,7 @@ function WorkerView(props: {
                       {sender === 'owner' ? (
                         <div className="flex justify-end">
                           <div className="max-w-[85%] rounded-2xl bg-secondary px-3.5 py-2 font-sans text-sm whitespace-pre-wrap text-secondary-foreground">
-                            {task.task}
+                            <UserMessageText text={task.task} />
                           </div>
                         </div>
                       ) : (
@@ -6807,9 +6967,25 @@ function GroupView(props: {
   }, [props.lines, props.approvals, props.questions])
   const memberName = (botId?: string): string =>
     props.bots.find((bot) => bot.id === botId)?.name ?? 'Bot'
+  // The room's members and the mention shapes the parser reads
+  // (batch AI): draft, send and display all read mentions through
+  // the one parser in shared/group-mentions.ts — the same reading
+  // the main send path runs.
+  const memberBots = props.group.memberBotIds
+    .map((id) => props.bots.find((bot) => bot.id === id))
+    .filter((bot): bot is BotSummary => bot !== undefined)
+  const memberShapes = memberBots.map((bot) => ({ id: bot.id, name: bot.name }))
+  const roomShape = {
+    memberIds: props.group.memberBotIds,
+    replyMode: props.group.replyMode
+  }
   const send = (): void => {
     const text = draft.trim()
     if (!text) return
+    // A draft whose mentions the parser refuses (ambiguous, or an
+    // unknown name in the leading address list) never sends; the
+    // composer shows the correction hint instead (Orca's shape).
+    if (botGroupDraftAudience(text, roomShape, memberShapes) === 'invalid') return
     const paths = pendingFiles.map((file) => file.path)
     setDraft('')
     setPendingFiles([])
@@ -6838,25 +7014,21 @@ function GroupView(props: {
     }
   })
   const mode = props.group.replyMode
-  // Who would answer the current draft — the same computation the
-  // send path runs (groups.ts responders: a @name mention in the
-  // text narrows first, then the reply mode). Model and effort
-  // belong to one bot, so the chips show only while exactly one
-  // member would answer (Orca's group composer rule), and they edit
-  // that member's conversation in this room — never a room-wide
-  // setting.
-  const memberBots = props.group.memberBotIds
-    .map((id) => props.bots.find((bot) => bot.id === id))
-    .filter((bot): bot is BotSummary => bot !== undefined)
-  const mentioned = memberBots.filter((bot) => draft.includes(`@${bot.name}`))
+  // Who would answer the current draft — the same parser reading
+  // the send path runs (batch AI: mentions narrow first, then the
+  // reply mode; an invalid reading blocks the send). Model and
+  // effort belong to one bot, so the chips show only while exactly
+  // one member would answer (Orca's group composer rule), and they
+  // edit that member's conversation in this room — never a
+  // room-wide setting.
+  const draftAudience = botGroupDraftAudience(draft, roomShape, memberShapes)
+  const mentionInvalid = draftAudience === 'invalid'
   const audience =
-    mentioned.length > 0
-      ? mentioned
-      : mode.kind === 'bot'
-        ? memberBots.filter((bot) => bot.id === mode.botId)
-        : mode.kind === 'mentions'
-          ? []
-          : memberBots
+    draftAudience === 'invalid'
+      ? []
+      : draftAudience.ids
+          .map((id) => memberBots.find((bot) => bot.id === id))
+          .filter((bot): bot is BotSummary => bot !== undefined)
   const recipient = audience.length === 1 ? audience[0]! : null
   const recipientCatalog = recipient
     ? (props.catalogs[recipient.name] ?? null)
@@ -6924,7 +7096,28 @@ function GroupView(props: {
                   )}
                 >
                   <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                    <div className="break-words whitespace-pre-wrap">{line.text}</div>
+                    <div className="break-words whitespace-pre-wrap">
+                      {botGroupMentionSegments(
+                        line.text,
+                        memberBots.map((bot) => bot.name)
+                      ).map((segment, segmentIndex) =>
+                        segment.mention ? (
+                          <span
+                            key={segmentIndex}
+                            className="rounded bg-foreground/10 px-0.5 font-medium"
+                          >
+                            {segment.text}
+                          </span>
+                        ) : (
+                          <span key={segmentIndex}>
+                            <LinkifiedText
+                              text={segment.text}
+                              enabled={behavior.linkPreviews}
+                            />
+                          </span>
+                        )
+                      )}
+                    </div>
                     {line.attachments && line.attachments.length > 0 && (
                       <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
                         {line.attachments.map((name) => (
@@ -7033,12 +7226,18 @@ function GroupView(props: {
               size="icon-sm"
               aria-label={translate('送信')}
               title={translate('送信')}
-              disabled={!draft.trim() || props.group.busy}
+              disabled={!draft.trim() || props.group.busy || mentionInvalid}
               onClick={send}
             >
               <ArrowUp />
             </Button>
           </div>
+          {mentionInvalid && (
+            <div className="flex items-center gap-1.5 px-0.5">
+              <span className="truncate text-2xs text-destructive">
+                {translate('メンションを修正')}</span>
+            </div>
+          )}
           {recipient && recipientCatalog && (
             <div className="flex items-center gap-1.5 px-0.5">
               <ModelEffortChips
@@ -8096,6 +8295,16 @@ function ChatBehaviorPage(props: {
             checked={behavior.inlineVisuals}
             onCheckedChange={(checked) => props.onChange({ inlineVisuals: checked })}
             aria-label={translate('画像をインライン表示')}
+          />
+        </SettingsRow>
+        <SettingsRow
+          label={translate('リンクプレビュー')}
+          description={translate('Web リンクにホバーするとプレビューカードが表示されます。カードを作るために Manta がページを取得するので、サイト側からそのリクエストが見えます。')}
+        >
+          <Switch
+            checked={behavior.linkPreviews}
+            onCheckedChange={(checked) => props.onChange({ linkPreviews: checked })}
+            aria-label={translate('リンクプレビュー')}
           />
         </SettingsRow>
         <SettingsRow label={translate('新着マーカー')} description={translate('Bot を離れている間に届いたメッセージの先頭に区切りを表示します')}>
@@ -14686,6 +14895,7 @@ export default function App(): React.JSX.Element {
                       </span>
                     </SettingsRow>
                   </SettingsGroup>
+                  <AppUpdateSettingsGroup />
                   <SettingsGroup
                     title={translate('診断とプライバシー')}
                     description={translate('不具合の切り分けに使う診断情報の書き出しと、Manta が集める情報についてです。')}
@@ -15187,7 +15397,9 @@ export default function App(): React.JSX.Element {
                     text,
                     sourcePaths.length > 0 ? sourcePaths : undefined
                   )
-                  .catch(() => {})
+                  .catch((err) =>
+                    toast.error(err instanceof Error ? err.message : String(err))
+                  )
               }}
               onApproval={(botName, requestId, decision) => {
                 void handleScopedApproval(botName, requestId, decision)
@@ -17291,6 +17503,7 @@ export default function App(): React.JSX.Element {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <AppUpdateCard />
       <Toaster position="bottom-right" />
     </div>
     </ChatBehaviorContext.Provider>
