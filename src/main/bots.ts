@@ -264,9 +264,10 @@ export interface BotDefinition {
   /**
    * Days an untouched bot item may sit before it reads as stale
    * (batch R; Orca's per-bot `itemsStale`): absent reads as Orca's
-   * 5-day default (items.ts BOT_ITEM_DEFAULT_STALE_DAYS).
+   * 5-day default (items.ts BOT_ITEM_DEFAULT_STALE_DAYS); 'never'
+   * is Orca's other value (batch AH, AE #12) — items never go stale.
    */
-  itemsStaleDays?: number
+  itemsStaleDays?: number | 'never'
   /**
    * The owner's mute for this bot: while true, no desktop notification
    * is raised for it regardless of the toggles above (Orca's bot
@@ -800,7 +801,9 @@ function readBotFolder(folder: string): BotDefinition | null {
     }
     if (parsed.itemsStaleDays !== undefined) {
       const days = parsed.itemsStaleDays
-      if (typeof days !== 'number' || !Number.isFinite(days) || days < 1) {
+      if (days === 'never') {
+        // Orca's 'never' (batch AH): kept as written.
+      } else if (typeof days !== 'number' || !Number.isFinite(days) || days < 1) {
         delete parsed.itemsStaleDays
       } else {
         parsed.itemsStaleDays = Math.min(90, Math.floor(days))
@@ -1865,9 +1868,12 @@ export function botIdleCompaction(bot: BotDefinition): boolean {
   return bot.idleCompaction !== false
 }
 
-/** The stale window for this bot's items, in days (absent = 5). */
-export function botItemsStaleDays(bot: BotDefinition): number {
-  return bot.itemsStaleDays ?? 5
+/**
+ * The stale window for this bot's items, in days (absent = 5);
+ * null for the 'never' setting (Orca's botItemStaleDays).
+ */
+export function botItemsStaleDays(bot: BotDefinition): number | null {
+  return bot.itemsStaleDays === 'never' ? null : (bot.itemsStaleDays ?? 5)
 }
 
 /** Set the bot's idle-stop override (null returns it to the host default). */
@@ -1900,11 +1906,12 @@ export function updateBotAvatarColor(name: string, color: string | null): BotDef
   return bot
 }
 
-/** Set the bot's items stale window, in days (1–90). */
-export function updateBotItemsStaleDays(name: string, days: number): BotDefinition {
+/** Set the bot's items stale window, in days (1–90) or 'never'. */
+export function updateBotItemsStaleDays(name: string, days: number | 'never'): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  bot.itemsStaleDays = Math.min(90, Math.max(1, Math.floor(days)))
+  bot.itemsStaleDays =
+    days === 'never' ? 'never' : Math.min(90, Math.max(1, Math.floor(days)))
   writeBot(bot)
   return bot
 }

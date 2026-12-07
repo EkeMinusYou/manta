@@ -212,6 +212,20 @@ export type SessionEvent =
       failure?: FailureInfo
     }
   | { type: 'notice'; message: string }
+  | {
+      /**
+       * A scheduled run's result delivered into the main chat
+       * (batch AH, AE #9): the journal already holds the row; this
+       * event lets the open chat draw it now, with its automation
+       * attribution. `failed` marks the failure line (a system row)
+       * rather than the run's own text (an assistant row).
+       */
+      type: 'schedule_result'
+      scheduleId: string
+      scheduleName: string
+      text: string
+      failed?: boolean
+    }
   | { type: 'exit' }
   | {
       /**
@@ -563,7 +577,7 @@ function botItemsSection(bot: BotDefinition): string {
     '- `./manta orchestration item-show --item <number>` — one item in full, with its history.',
     '- `./manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them with it.',
     '- `./manta orchestration item-set --item <number> --status working|waiting|planned` — move an item. Waiting needs `--note "<what it waits on>"`.',
-    '- `./manta orchestration item-set --item <number> --status needs_you --ask "<your question>"` — park an item on your owner with one clear question. Their answer arrives here as a message and moves the item back to in progress.',
+    '- `./manta orchestration item-set --item <number> --status needs_you --ask "<your question>"` — park an item on your owner with a question. Give a decision quick replies with `--option "<label>"` after its --ask (a label may carry a detail: `"<label> | <detail>"`), mark one `--recommended <n>` (counting from 1), and add `--multi` when several picks are welcome. Repeat --ask for up to five decisions; each --option/--recommended/--multi belongs to the --ask before it. A `--comment "<text>"` on the same set becomes the words around the decisions. Their answer arrives here as a message and moves the item back to in progress.',
     '- `./manta orchestration item-comment --item <number> --text "<text>"` — leave a note on an item (progress, a finding, a blocker).',
     '- `./manta orchestration item-link --item <number> <ref>` — attach a link: a dispatch id (`dispatch:<id>`), a PR (its GitHub URL, or `pr:owner/repo#123`), a URL, or a file path.',
     '- `./manta orchestration item-done --item <number> [--note "<how it ended>"]` — close an item as done. An item with a worker still running refuses to close; `--force --reason "<why>"` overrides.',
@@ -638,7 +652,7 @@ function botAutomationsSection(bot: BotDefinition): string {
     'Run `./manta` from your home folder:',
     '',
     '- `./manta orchestration automation-list` — your automations, with their ids and next runs.',
-    '- `./manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused.',
+    '- `./manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused. A run happens in its own thread; when it finishes, its result is delivered into your main chat (your owner sees it there) unless the automation is created with `--results-to none`.',
     '- `./manta orchestration automation-edit --id <id> [--name "<name>"] [--prompt "<text>"] [trigger flags] [--enable|--disable]` — change one. Giving any trigger flag replaces the trigger.',
     '- `./manta orchestration automation-delete --id <id>` — remove one.',
     '- `./manta orchestration automation-run --id <id>` — run one now, without disturbing its schedule.',
@@ -7471,7 +7485,7 @@ export class SessionManager {
     bot: BotDefinition,
     schedule: { id: string; name: string },
     prompt: string,
-    onSettled: (outcome: ScheduledRunOutcome) => void,
+    onSettled: (outcome: ScheduledRunOutcome, resultText?: string) => void,
     /**
      * The automation's own launch choices (S5): a per-schedule model
      * (the run's session choice; absent/null keeps the bot's model)
@@ -7486,20 +7500,31 @@ export class SessionManager {
     const memoryBefore = readBotMemoryText(bot.name)
     let failed = false
     let settled = false
+    // The run's text is accumulated here, in the emit wrapper,
+    // before journalEvent runs: journalEvent's turn-end flush
+    // consumes the shared turn-text buffer (the group-turn wrapper
+    // captures for the same reason), so reading that buffer at
+    // settle time would always find it empty.
+    let runText = ''
     const settle = (outcome: ScheduledRunOutcome): void => {
       if (settled) return
       settled = true
       this.threadSessions.delete(convKey)
       this.threadCancels.delete(convKey)
+      // The run's final text, handed to the scheduler: a
+      // results-to-chat automation delivers it into the main
+      // conversation (batch AH, AE #9).
+      const resultText = runText.trim()
       this.turnText.delete(convKey)
       guardBotMemory(bot, memoryBefore, `schedule "${schedule.name}"`)
       try {
-        onSettled(outcome)
+        onSettled(outcome, resultText)
       } finally {
         session.dispose()
       }
     }
     const emit: Emit = (event) => {
+      if (event.type === 'text') runText += event.text
       this.journalEvent(bot, event, convKey, scope)
       switch (event.type) {
         case 'approval_request':
@@ -7550,6 +7575,137 @@ export class SessionManager {
         scheduleName: schedule.name,
         at: new Date().toISOString()
       },
+      scope
+    )
+    session.send(prompt)
+    return threadId
+  }
+
+  /**
+   * Deliver a scheduled run's result into the bot's main
+   * conversation (batch AH, AE #9; Orca's `--results-to chat`): a
+   * journal row in the main scope plus the live event — no provider
+   * turn is started, so the result posts without the bot taking a
+   * new turn over it (Orca's default). A finished run posts its own
+   * final text as an assistant row; a failed run posts an attributed
+   * system line (its detail lives in the run's thread and history).
+   * Delivery never breaks the settle path that calls it.
+   */
+  deliverScheduleResult(
+    bot: BotDefinition,
+    schedule: { id: string; name: string },
+    outcome: 'done' | 'failed',
+    resultText: string
+  ): void {
+    try {
+      const at = new Date().toISOString()
+      if (outcome === 'done') {
+        if (!resultText) return
+        this.journalAppend(bot.name, {
+          role: 'assistant',
+          text: resultText,
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
+          scheduleResult: true,
+          at
+        })
+        this.listener(bot.name, {
+          type: 'schedule_result',
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
+          text: resultText
+        })
+      } else {
+        const text = t('自動化「{name}」の実行が失敗しました。詳細は実行履歴とその実行スレッドにあります。', { name: schedule.name })
+        this.journalAppend(bot.name, {
+          role: 'system',
+          text,
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
+          scheduleResult: true,
+          at
+        })
+        this.listener(bot.name, {
+          type: 'schedule_result',
+          scheduleId: schedule.id,
+          scheduleName: schedule.name,
+          text,
+          failed: true
+        })
+      }
+    } catch (error) {
+      console.warn(`[sessions] schedule result delivery failed for ${bot.name}`, error)
+    }
+  }
+
+  /**
+   * Run one memory tidy-up turn (batch AH, AE #11) in its own
+   * thread, runScheduled's shape: the prompt is the host's tidy-up
+   * brief with the memory and chats fenced in, the reply is a draft
+   * the HOST checks and writes (memory-upkeep.ts) — the turn itself
+   * changes no files the guard does not see (its MEMORY.md snapshot
+   * is guarded with the tidy-up source). `onSettled` fires exactly
+   * once with the turn's reply text, or '' when the turn failed or
+   * its session died: a failed tidy-up applies nothing.
+   */
+  runMemoryTidy(
+    bot: BotDefinition,
+    prompt: string,
+    onSettled: (text: string) => void
+  ): string {
+    const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)
+    const threadId = `tidy-${stamp}-${randomUUID().slice(0, 8)}`
+    const scope: ConversationScope = { threadId }
+    const convKey = this.threadKey(bot.name, threadId)
+    const memoryBefore = readBotMemoryText(bot.name)
+    let failed = false
+    let settled = false
+    let reply = ''
+    const settle = (text: string): void => {
+      if (settled) return
+      settled = true
+      this.threadSessions.delete(convKey)
+      this.threadCancels.delete(convKey)
+      this.turnText.delete(convKey)
+      guardBotMemory(bot, memoryBefore, 'tidy-up')
+      try {
+        onSettled(text)
+      } finally {
+        session.dispose()
+      }
+    }
+    const emit: Emit = (event) => {
+      // The reply is accumulated here, before journalEvent's
+      // turn-end flush consumes the shared turn-text buffer.
+      if (event.type === 'text') reply += event.text
+      this.journalEvent(bot, event, convKey, scope)
+      switch (event.type) {
+        case 'approval_request':
+        case 'question_request':
+        case 'approval_resolved':
+        case 'question_resolved':
+          this.listener(bot.name, event)
+          break
+        case 'error':
+          failed = true
+          break
+        case 'exit':
+          settle('')
+          break
+        case 'turn_end':
+          settle(failed ? '' : reply.trim())
+          break
+        default:
+          break
+      }
+    }
+    const session = this.createSession(bot, emit, scope)
+    session.applyPermissionChoice?.(bot.permissionMode)
+    this.threadSessions.set(convKey, session)
+    this.threadCancels.set(convKey, () => settle(''))
+    this.journalAppend(
+      bot.name,
+      { role: 'user', text: prompt, at: new Date().toISOString() },
       scope
     )
     session.send(prompt)

@@ -595,6 +595,231 @@ export interface BotMemoryTidyResult {
   moved: BotMemoryLine[]
 }
 
+/** One topic block of an agent tidy-up draft (batch AH, AE #11). */
+export interface BotMemoryTidyUpDraft {
+  /** The whole proposed MEMORY.md text. */
+  index: string
+  /** Lines to add to each memory/<topic>.md file, by topic name. */
+  topics: Map<string, string[]>
+  /** Old MEMORY.md lines the draft says a newer line replaced. */
+  replaced: string[]
+}
+
+export interface BotMemoryAgentTidyResult {
+  /** The history row recording the run, when a change landed. */
+  rowId: string | null
+  /** New facts the run added, topic pointer lines aside. */
+  learned: number
+  /** Old facts a newer line replaced. */
+  replaced: number
+  /** Lines filed into each topic. */
+  filed: { topic: string; count: number }[]
+}
+
+export type BotMemoryAgentTidyOutcome =
+  | BotMemoryAgentTidyResult
+  | { refused: string }
+
+const TIDY_UP_TOPIC_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
+const TIDY_UP_MAX_FILED = 20
+const TIDY_UP_MAX_NEW_FACTS = 6
+const TIDY_UP_TARGET_FACTS = 60
+
+/**
+ * Parse an agent tidy-up reply in Orca's block format
+ * (bot-memory-tidy-up-draft.ts): a whole new MEMORY.md between
+ * BEGIN/END MEMORY.md, one BEGIN/END memory/<topic>.md block per
+ * topic file, and a BEGIN/END REPLACED block naming the old lines a
+ * newer one replaced. A later block of the same name wins. Returns
+ * null when the reply carries no MEMORY.md block.
+ */
+export function parseTidyUpDraft(reply: string): BotMemoryTidyUpDraft | null {
+  const blocks = new Map<string, string[]>()
+  let open: { name: string; lines: string[] } | null = null
+  for (const line of reply.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (open && trimmed === `END ${open.name}`) {
+      blocks.set(open.name, open.lines)
+      open = null
+    } else if (open) {
+      open.lines.push(line)
+    } else if (trimmed.startsWith('BEGIN ')) {
+      open = { name: trimmed.slice('BEGIN '.length).trim(), lines: [] }
+    }
+  }
+  const index = blocks.get('MEMORY.md')
+  if (!index) return null
+  const nonBlank = (lines: readonly string[]): string[] =>
+    lines.map((line) => line.trimEnd()).filter((line) => line.trim() !== '')
+  const topics = new Map<string, string[]>()
+  for (const [name, lines] of blocks) {
+    const topic = /^memory\/(.+)\.md$/.exec(name)?.[1]
+    if (topic !== undefined) topics.set(topic, nonBlank(lines))
+  }
+  return {
+    index: `${index.join('\n').trimEnd()}\n`,
+    topics,
+    replaced: nonBlank(blocks.get('REPLACED') ?? [])
+  }
+}
+
+function appendBotMemoryFileLines(botName: string, name: string, lines: string[]): number {
+  if (lines.length === 0) return 0
+  const dir = join(botDir(botName), 'memory')
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, `${name}.md`)
+  const existing = existsSync(path) ? readFileSync(path, 'utf8') : null
+  const have = new Set((existing ?? '').split(/\r?\n/).map((line) => line.trim()))
+  const adding = lines.filter(
+    (line, at) =>
+      !have.has(line.trim()) && !(at === 0 && existing !== null && line.startsWith('# '))
+  )
+  if (adding.length === 0) return 0
+  const heading = adding[0]?.startsWith('# ')
+    ? ''
+    : `# ${name === 'archive' ? 'Archive' : name}\n`
+  const start = existing === null ? heading : `${existing.trimEnd()}\n`
+  writeFileSync(path, `${start}${adding.join('\n')}\n`)
+  return adding.filter((line) => !line.startsWith('# ')).length
+}
+
+/**
+ * Apply one checked agent tidy-up draft (batch AH, AE #11; Orca's
+ * checkTidyUpDraft adapted to Manta's line model in bot-memory.ts).
+ * The draft is judged against `before`, the MEMORY.md the run read:
+ * filed lines must be copies of current facts, undated facts are
+ * never removed, removals and additions stay inside Orca's caps,
+ * and every replaced line must name a current fact. The landing is
+ * ONE mutateBotMemory diff recorded as ONE upkeep history row;
+ * filed lines land in their topic files and every other removed
+ * line lands in the archive, marked replaced or moved.
+ */
+export function applyTidyUpDraft(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  before: string,
+  draft: BotMemoryTidyUpDraft,
+  now: Date
+): BotMemoryAgentTidyOutcome {
+  for (const name of draft.topics.keys()) {
+    if (name === 'archive' || !TIDY_UP_TOPIC_NAME.test(name)) {
+      return { refused: `Invalid tidy-up topic: ${name}` }
+    }
+  }
+  const { lines: beforeLines } = splitLines(before)
+  const beforeFacts = lineFacts(beforeLines)
+  const lineOf = new Map<string, string>()
+  beforeLines.forEach((line, index) => {
+    const fact = beforeFacts[index]
+    if (fact) lineOf.set(factKey(fact.text), line.trimEnd())
+  })
+  const topics = new Map<string, string[]>()
+  for (const [name, lines] of draft.topics) {
+    const copied: string[] = []
+    for (const [at, line] of lines.entries()) {
+      if (at === 0 && line.startsWith('# ')) {
+        copied.push(line)
+        continue
+      }
+      const key = rawFactKey(line)
+      const source = key === null ? undefined : lineOf.get(key)
+      if (source === undefined) {
+        return { refused: 'A filed line is not a copy of a current MEMORY.md fact.' }
+      }
+      copied.push(source)
+    }
+    topics.set(name, copied)
+  }
+  const filedLines = [...topics.values()].flat()
+  if (filedLines.length > TIDY_UP_MAX_FILED) {
+    return { refused: `Too many filed lines: at most ${TIDY_UP_MAX_FILED}.` }
+  }
+  const currentKeys = new Set(lineOf.keys())
+  const replacedKeys = new Set<string>()
+  for (const line of draft.replaced) {
+    const key = rawFactKey(line)
+    if (key === null || !currentKeys.has(key)) {
+      return { refused: 'A replaced line is not a current MEMORY.md fact.' }
+    }
+    replacedKeys.add(key)
+  }
+  const diff = botMemoryChange(before, draft.index)
+  const undated = new Set(
+    beforeFacts.flatMap((fact) => (fact && fact.date === null ? [factKey(fact.text)] : []))
+  )
+  const change: BotMemoryChange = {
+    added: diff.added,
+    removed: diff.removed.filter(({ line }) => {
+      const key = rawFactKey(line)
+      return key === null || !undated.has(key)
+    })
+  }
+  const filedKeys = new Set(
+    filedLines.flatMap((line) => {
+      const key = rawFactKey(line)
+      return key === null ? [] : [key]
+    })
+  )
+  const facts = beforeFacts.filter((fact) => fact !== null).length
+  const nonFiledRemovals = change.removed.filter(({ line }) => {
+    const key = rawFactKey(line)
+    return key === null || !filedKeys.has(key)
+  })
+  if (
+    nonFiledRemovals.length >
+    Math.max(Math.ceil(facts / 5), facts - TIDY_UP_TARGET_FACTS)
+  ) {
+    return { refused: 'The draft removes too many MEMORY.md lines.' }
+  }
+  if (change.added.length > change.removed.length + TIDY_UP_MAX_NEW_FACTS) {
+    return { refused: 'The draft adds too many new MEMORY.md lines.' }
+  }
+  const made = mutateBotMemory(bot.name, (current) => applyBotMemoryChange(current, change))
+  if (made === null) return { refused: 'MEMORY.md could not be rewritten.' }
+  if (made.added.length === 0 && made.removed.length === 0) {
+    return { rowId: null, learned: 0, replaced: 0, filed: [] }
+  }
+  const today = now.toISOString().slice(0, 10)
+  const removedKeys = new Set(
+    made.removed.flatMap(({ line }) => {
+      const key = rawFactKey(line)
+      return key === null ? [] : [key]
+    })
+  )
+  const filed: { topic: string; count: number }[] = []
+  for (const [topic, lines] of topics) {
+    const written = appendBotMemoryFileLines(bot.name, topic, lines)
+    const gone = lines.filter((line) => {
+      const key = rawFactKey(line)
+      return key !== null && removedKeys.has(key)
+    }).length
+    const count = Math.max(written, gone)
+    if (count > 0) filed.push({ topic, count })
+  }
+  const inTopics = new Set([...topics.values()].flat().map((line) => line.trimEnd()))
+  const archived = made.removed.flatMap(({ line }) => {
+    const key = rawFactKey(line)
+    if (key === null || (filedKeys.has(key) && inTopics.has(line.trimEnd()))) return []
+    if (!replacedKeys.has(key)) return [`${line.trimEnd()} · moved ${today}`]
+    const fact = factParts(line)
+    return [
+      `- ${fact?.date ? `${fact.date} ` : ''}~~${fact?.text ?? line.trim()}~~ · replaced ${today}`
+    ]
+  })
+  if (archived.length > 0) {
+    appendBotMemoryFileLines(bot.name, 'archive', archived)
+  }
+  const row = appendBotMemoryHistory(bot.id, { kind: 'upkeep' }, made)
+  return {
+    rowId: row?.id ?? null,
+    learned: made.added.filter(({ line }) => !/memory\/[a-z0-9-]+\.md/.test(line)).length,
+    replaced: made.removed.filter(({ line }) => {
+      const key = rawFactKey(line)
+      return key !== null && replacedKeys.has(key)
+    }).length,
+    filed
+  }
+}
+
 /**
  * One memory-upkeep pass over MEMORY.md (S3; Orca's tidy-up,
  * reduced to the deterministic part of its brief — see

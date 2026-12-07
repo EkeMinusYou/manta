@@ -93,6 +93,15 @@ export interface JournalMessage {
   scheduleId?: string
   scheduleName?: string
   /**
+   * Assistant/system entries that are a scheduled run's RESULT
+   * delivered into the main conversation (batch AH, AE #9;
+   * schedules.ts's results-to): scheduleId/scheduleName name the
+   * automation, and this flag keeps the fold from coalescing the
+   * delivery into a neighbouring assistant message — it is its own
+   * attributed row, in the live chat and in restored history alike.
+   */
+  scheduleResult?: boolean
+  /**
    * User entries that are a worker-completion wake (workers.ts) only:
    * the persistent worker whose task settled and that worker's
    * definition name, so restored history can tag the bubble the way
@@ -390,6 +399,9 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   }
   if (typeof parsed.scheduleName === 'string' && parsed.scheduleName) {
     message.scheduleName = parsed.scheduleName
+  }
+  if (parsed.scheduleResult === true) {
+    message.scheduleResult = true
   }
   if (typeof parsed.workerId === 'string' && parsed.workerId) {
     message.workerId = parsed.workerId

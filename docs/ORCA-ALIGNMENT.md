@@ -34,14 +34,17 @@ as a bug.
   swapping one native login. (DESIGN §2, measured.) ⚠️ Provisional:
   whether agy prefers the macOS Keychain over the file store is still an
   open real-machine check; if it does, this separation does not hold.
-- **agy login status is token-file presence only** (provisional, same
-  open check as above). (DESIGN §2, BENCHMARK §3.) Batch X note:
-  Orca's v1.4.215+ delta hardened its own judgement (commit 895890b8:
-  signedOut→unknown flips are skipped on absent/unreadable login-store
-  snapshots, and signed-in renders only on verified credentials). If
-  the open real-machine agy check shows Manta's presence-only read
-  misjudging, adopt the same unreadable→unknown semantics; until then
-  this stays provisional, not aligned.
+- **agy login status** — formerly token-file presence only
+  (provisional). Superseded by batch AB (BENCHMARK §27, 2026-12-07):
+  the real-machine check disproved the file-only read (agy stores its
+  credential in the account keychain and writes no token file), and
+  the judgement is now token file OR the "antigravity" item's
+  presence in the account keychain, with identity read from the
+  keychain secret through Orca's codec — the same two-store shape as
+  Orca's agy-credential-presence.ts. The batch X note's trigger
+  (presence-only misjudging on the real machine) is what fired; the
+  unreadable-store case degrades to the file signal rather than
+  unknown, recorded in §27. No longer provisional.
 - **PTY login apparatus — retired** (UI port build 2, 2026-12-06):
   the python3 stdlib PTY bridge justified here justified a mechanism
   that no longer exists. `agy acp --login` runs over pipes (measured

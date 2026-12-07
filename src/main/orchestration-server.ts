@@ -42,6 +42,7 @@ import {
   botItemActor,
   parseBotItemLinkRef,
   viewItem,
+  type BotItemAsk,
   type BotItemAssignee,
   type BotItemStatus,
   type ItemDispatchFact,
@@ -425,7 +426,9 @@ export class OrchestrationServer {
             ? { status: patch['status'] as BotItemStatus }
             : {}),
           ...(typeof patch['note'] === 'string' ? { note: patch['note'] } : {}),
-          ...(typeof patch['ask'] === 'string' ? { ask: patch['ask'] } : {}),
+          ...(typeof patch['ask'] === 'string' || isRecord(patch['ask'])
+            ? { ask: patch['ask'] as string | BotItemAsk }
+            : {}),
           ...(typeof patch['comment'] === 'string' ? { comment: patch['comment'] } : {}),
           ...(typeof patch['expectedVersion'] === 'number'
             ? { expectedVersion: patch['expectedVersion'] }

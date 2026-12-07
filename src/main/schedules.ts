@@ -47,6 +47,14 @@ import type { SessionManager } from './sessions'
  *   the bot's home per run. The thread's journal lives under
  *   `threads/` in the bot folder and is reachable from the settings
  *   surface through the run history.
+ * - Where the run's result goes is the definition's `resultsTo`
+ *   (batch AH, AE #9; Orca's `--results-to`): 'chat' — the default,
+ *   as in Orca — delivers the finished run's final text into the
+ *   bot's main conversation as an attributed journal row (no new
+ *   turn is started; a failed run delivers an attributed failure
+ *   line), and 'none' delivers nothing. Orca's other destinations
+ *   (thread / channel / linear) are connector surfaces, which
+ *   Manta's no-relay invariant excludes.
  *
  * Everything lives in the bot's own folder:
  *
@@ -121,6 +129,15 @@ export interface ScheduleDefinition {
    * no extra arguments.
    */
   extraArgs?: string
+  /**
+   * Where a run's result is delivered (batch AH, AE #9; Orca's
+   * `--results-to`): 'chat' posts it into the bot's main
+   * conversation, 'none' posts it nowhere. Absent reads as 'chat',
+   * Orca's default — definitions saved before the field existed
+   * gain the delivery, which is BENCHMARK §5's criterion finally
+   * made true.
+   */
+  resultsTo?: 'chat' | 'none'
   /** When the schedule last fired (or was skipped), ISO; null if never. */
   lastRunAt: string | null
   /** How that firing ended; 'running' while its turn is in flight. */
@@ -163,6 +180,11 @@ export interface ScheduleInput {
    * value on an edit, null (or empty) to clear.
    */
   extraArgs?: string | null
+  /**
+   * Where the runs' results are delivered; omit to keep the stored
+   * value on an edit (the definition's own default is 'chat').
+   */
+  resultsTo?: 'chat' | 'none'
   /**
    * Who is creating the schedule (see ScheduleOrigin). An edit keeps
    * the stored origin — origins record creation, not the last save.
@@ -330,6 +352,7 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
     ...(typeof raw['extraArgs'] === 'string' && raw['extraArgs']
       ? { extraArgs: raw['extraArgs'] }
       : {}),
+    ...(raw['resultsTo'] === 'none' ? { resultsTo: 'none' as const } : {}),
     lastRunAt: typeof raw['lastRunAt'] === 'string' ? raw['lastRunAt'] : null,
     lastRunStatus:
       typeof lastRunStatus === 'string' && RUN_STATUSES.includes(lastRunStatus)
@@ -454,6 +477,7 @@ interface ValidatedScheduleInput {
   origin?: ScheduleOrigin
   model?: string
   extraArgs?: string
+  resultsTo?: 'chat' | 'none'
 }
 
 /** The widest extra-args string a schedule may carry (a launch line, not a script). */
@@ -518,6 +542,12 @@ function validateScheduleInput(
       `Schedule extra arguments are too long: up to ${EXTRA_ARGS_MAX_LENGTH} characters`
     )
   }
+  // Results delivery inherits like the model: an omitted field
+  // keeps the stored value; the stored default is Orca's 'chat'.
+  const resultsTo = input.resultsTo === undefined ? kept?.resultsTo : input.resultsTo
+  if (resultsTo !== undefined && resultsTo !== 'chat' && resultsTo !== 'none') {
+    throw new Error(`Invalid results destination: ${String(resultsTo)}`)
+  }
   return {
     name,
     prompt,
@@ -526,7 +556,8 @@ function validateScheduleInput(
     ...(grace !== undefined ? { grace } : {}),
     ...(origin !== undefined ? { origin } : {}),
     ...(model ? { model } : {}),
-    ...(extraArgs !== undefined ? { extraArgs } : {})
+    ...(extraArgs !== undefined ? { extraArgs } : {}),
+    ...(resultsTo !== undefined ? { resultsTo } : {})
   }
 }
 
@@ -582,7 +613,7 @@ export function setBotSchedules(
   const schedules: ScheduleDefinition[] = []
   for (const input of inputs) {
     const kept = input?.id ? existing.get(input.id) : undefined
-    const { name, prompt, trigger, timezone, grace, origin, model, extraArgs } =
+    const { name, prompt, trigger, timezone, grace, origin, model, extraArgs, resultsTo } =
       validateScheduleInput(input, kept, now)
     if (kept && schedules.some((s) => s.id === kept.id)) {
       throw new Error(`Duplicate schedule id: ${kept.id}`)
@@ -603,6 +634,7 @@ export function setBotSchedules(
       ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(extraArgs !== undefined ? { extraArgs } : {}),
+      ...(resultsTo !== undefined ? { resultsTo } : {}),
       lastRunAt: kept?.lastRunAt ?? null,
       lastRunStatus: kept?.lastRunStatus ?? null,
       nextRunAt: null,
@@ -643,6 +675,7 @@ function scheduleToInput(schedule: ScheduleDefinition): ScheduleInput {
       : {}),
     ...(schedule.model !== undefined ? { model: schedule.model } : {}),
     ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {}),
+    ...(schedule.resultsTo !== undefined ? { resultsTo: schedule.resultsTo } : {}),
     ...(schedule.origin ? { origin: schedule.origin } : {})
   }
 }
@@ -1009,6 +1042,8 @@ interface PendingRun {
   threadId: string
   /** This run is a post-restart continuation (batch L). */
   restartContinuation?: boolean
+  /** Where the run's result is delivered, as fired (batch AH). */
+  resultsTo: 'chat' | 'none'
 }
 
 export interface SchedulerDeps {
@@ -1369,7 +1404,7 @@ export class Scheduler {
       bot,
       { id: schedule.id, name: schedule.name },
       opts.promptOverride ?? schedule.prompt,
-      (outcome) => this.finalizeRun(threadId, outcome),
+      (outcome, resultText) => this.finalizeRun(threadId, outcome, resultText),
       {
         ...(schedule.model !== undefined ? { model: schedule.model } : {}),
         ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
@@ -1382,6 +1417,7 @@ export class Scheduler {
       name: schedule.name,
       slotAt: slot.toISOString(),
       threadId,
+      resultsTo: schedule.resultsTo ?? 'chat',
       ...(opts.restartContinuation ? { restartContinuation: true } : {})
     })
     writeSchedules(bot.name, schedules)
@@ -1389,10 +1425,29 @@ export class Scheduler {
   }
 
   /** A fired run's turn ended: write its history record and settle the status. */
-  private finalizeRun(threadId: string, outcome: 'done' | 'failed' | 'cancelled'): void {
+  private finalizeRun(
+    threadId: string,
+    outcome: 'done' | 'failed' | 'cancelled',
+    resultText?: string
+  ): void {
     const run = this.pending.get(threadId)
     if (!run) return
     this.pending.delete(threadId)
+    // Results delivery (batch AH, AE #9): a done or failed run of a
+    // results-to-chat automation posts its result into the bot's
+    // main conversation; a cancelled run posts nothing (its owner
+    // cancelled it in the app) and 'none' posts nothing ever.
+    if (run.resultsTo === 'chat' && outcome !== 'cancelled') {
+      const bot = this.getBotFn(run.botName)
+      if (bot) {
+        this.sessions.deliverScheduleResult(
+          bot,
+          { id: run.scheduleId, name: run.name },
+          outcome,
+          resultText ?? ''
+        )
+      }
+    }
     this.recordRun(run.botName, {
       scheduleId: run.scheduleId,
       name: run.name,

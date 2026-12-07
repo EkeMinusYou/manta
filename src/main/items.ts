@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
@@ -36,9 +36,20 @@ import { ellipsizeCodeUnits } from './text-slice'
  * ports of Orca's shared/bots/bot-item-groups.ts, bot-items.ts and
  * bot-item-snooze.ts (MIT; see THIRD-PARTY-NOTICES.md), trimmed to
  * what Manta's surfaces use: no people/teammates (no sharing), no PR
- * cache (link views carry no live PR state), no quick-reply question
- * decisions (the owner answers a question as a normal comment, which
- * is Orca's other documented answer path).
+ * cache (link views carry no live PR state).
+ *
+ * A Needs you question is Orca's bot-item ask (batch AH, AE #4;
+ * shared/bots/bot-item-ask.ts and cli/bots/bot-item-ask-flags.ts):
+ * up to five decisions per item, each with quick-reply options, a
+ * recommended option and multi-select. The ask rides Manta's status
+ * event (the needs_you transition) as an object, with its rendered
+ * text beside it; the owner answers from the panel's option buttons
+ * (recorded on the answer comment as its picks) or in their own
+ * words as a plain comment — both paths clear the question and wake
+ * the assignee the same way. Asks written by builds before this one
+ * are plain strings in the log; the fold reads them as a question
+ * with no decisions (a data read, not a second write shape: new
+ * writes are always the object form).
  */
 
 export const BOT_ITEM_STATUSES = [
@@ -84,6 +95,164 @@ export const BOT_ITEM_LIMITS = {
   wait: 200,
   links: 1_000
 } as const
+
+/** Ask bounds, Orca's BOT_ITEM_ASK_LIMITS (bot-item-ask.ts). */
+export const BOT_ITEM_ASK_LIMITS = {
+  questions: 5,
+  options: 8,
+  prompt: 500,
+  label: 150,
+  detail: 500
+} as const
+
+/** One quick-reply option of an ask decision (Orca's ask option). */
+export interface BotItemAskOption {
+  label: string
+  detail?: string
+}
+
+/** One decision of an ask: a question with its quick replies. */
+export interface BotItemAskQuestion {
+  prompt: string
+  options: BotItemAskOption[]
+  /** Index into `options` of the recommended pick. */
+  recommended?: number
+  /** Pick several: every pick posts in one reply. */
+  multi?: boolean
+}
+
+/**
+ * A Needs you ask (Orca's BotItemAsk): the bot's own words around
+ * the decisions (the set's `--comment`, stored as `context`), then
+ * one or more decisions. A plain question with no options is one
+ * decision with an empty options list.
+ */
+export interface BotItemAsk {
+  context?: string
+  questions: BotItemAskQuestion[]
+}
+
+/**
+ * Validate an ask the way Orca's BotItemAskSchema does (hand-rolled;
+ * Manta's main has no zod): bounds, distinct prompts, distinct
+ * labels per decision, and a recommended index that names an
+ * option. Returns the normalized ask (trimmed), or throws
+ * BotItemError with Orca's refusal wording.
+ */
+export function validateBotItemAsk(raw: BotItemAsk): BotItemAsk {
+  const fail = (message: string): never => {
+    throw new BotItemError('invalid_argument', message)
+  }
+  if (!raw || !Array.isArray(raw.questions) || raw.questions.length === 0) {
+    fail('A decision needs its question.')
+  }
+  if (raw.questions.length > BOT_ITEM_ASK_LIMITS.questions) {
+    fail(`An ask takes up to ${BOT_ITEM_ASK_LIMITS.questions} decisions.`)
+  }
+  const context =
+    typeof raw.context === 'string' && raw.context.trim()
+      ? raw.context.trim()
+      : undefined
+  if (context !== undefined && context.length > BOT_ITEM_LIMITS.text) {
+    fail(`Context is over ${BOT_ITEM_LIMITS.text} characters.`)
+  }
+  const prompts = new Set<string>()
+  const questions = raw.questions.map((question) => {
+    const prompt = typeof question?.prompt === 'string' ? question.prompt.trim() : ''
+    if (!prompt) fail('A decision needs its question.')
+    if (prompt.length > BOT_ITEM_ASK_LIMITS.prompt) {
+      fail(`A question is over ${BOT_ITEM_ASK_LIMITS.prompt} characters.`)
+    }
+    if (prompts.has(prompt)) fail('Each decision needs its own question.')
+    prompts.add(prompt)
+    const rawOptions = Array.isArray(question.options) ? question.options : []
+    if (rawOptions.length > BOT_ITEM_ASK_LIMITS.options) {
+      fail(`A decision takes up to ${BOT_ITEM_ASK_LIMITS.options} options.`)
+    }
+    const labels = new Set<string>()
+    const options = rawOptions.map((option) => {
+      const label = typeof option?.label === 'string' ? option.label.trim() : ''
+      if (!label) fail('An option needs its label.')
+      if (label.length > BOT_ITEM_ASK_LIMITS.label) {
+        fail(`An option label is over ${BOT_ITEM_ASK_LIMITS.label} characters.`)
+      }
+      if (labels.has(label)) fail('Each option of a decision needs its own label.')
+      labels.add(label)
+      const detail =
+        typeof option?.detail === 'string' && option.detail.trim()
+          ? option.detail.trim()
+          : undefined
+      if (detail !== undefined && detail.length > BOT_ITEM_ASK_LIMITS.detail) {
+        fail(`An option detail is over ${BOT_ITEM_ASK_LIMITS.detail} characters.`)
+      }
+      return detail !== undefined ? { label, detail } : { label }
+    })
+    const recommended = question.recommended
+    if (
+      recommended !== undefined &&
+      (!Number.isInteger(recommended) || recommended < 0 || recommended >= options.length)
+    ) {
+      fail('The recommended option is not one of its options.')
+    }
+    return {
+      prompt,
+      options,
+      ...(recommended !== undefined ? { recommended } : {}),
+      ...(question.multi === true && options.length > 0 ? { multi: true } : {})
+    }
+  })
+  return { ...(context !== undefined ? { context } : {}), questions }
+}
+
+/**
+ * Read a stored ask back (the fold's read of a status event's
+ * `ask`): the object form validates; anything else — including the
+ * plain-string asks older builds wrote — reads as null, and the
+ * caller falls back to the event's text.
+ */
+export function botItemAskOf(value: unknown): BotItemAsk | null {
+  if (typeof value !== 'object' || value === null) return null
+  try {
+    return validateBotItemAsk(value as BotItemAsk)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The ask as plain text (Orca's botItemAskText): the context, then
+ * each decision and its options — what surfaces without decisions
+ * show, and the question text the fold carries.
+ */
+export function botItemAskText(ask: BotItemAsk): string {
+  const decisions = ask.questions.map((question, index) => {
+    const head = ask.questions.length > 1 ? `${index + 1}. ${question.prompt}` : question.prompt
+    const options = question.options.map((option, at) => {
+      const recommended = question.recommended === at ? ' (recommended)' : ''
+      const detail = option.detail ? `: ${option.detail}` : ''
+      return `   - ${option.label}${recommended}${detail}`
+    })
+    return [head, ...options].join('\n')
+  })
+  return [ask.context?.trim(), ...decisions].filter(Boolean).join('\n\n')
+}
+
+/**
+ * What an owner's picks post as their answer comment (Orca's
+ * botItemQuickReplyText + botItemPicksText): one question — the
+ * label alone (a multi's picks joined ', '); several questions —
+ * one `Question → label` line per question.
+ */
+export function botItemAnswerText(ask: BotItemAsk, picks: readonly (readonly number[])[]): string {
+  const lines = ask.questions.map((question, index) => {
+    const chosen = (picks[index] ?? [])
+      .map((at) => question.options[at]?.label)
+      .filter((label): label is string => typeof label === 'string')
+    const text = chosen.join(', ')
+    return ask.questions.length > 1 ? `${question.prompt} → ${text}` : text
+  })
+  return lines.join('\n')
+}
 
 export type BotItemAssignee =
   | { kind: 'bot'; botId: string; name: string | null }
@@ -155,8 +324,14 @@ export interface BotItem {
   doneMeans: string | null
   status: BotItemStatus
   madeBy: { kind: 'bot'; botId: string; name: string | null } | { kind: 'owner' } | null
-  /** Needs you: the bot's open question to the owner, when one waits. */
-  question: { eventId: string; text: string } | null
+  /**
+   * Needs you: the bot's open question to the owner, when one waits.
+   * `text` is the ask rendered as plain text (botItemAskText);
+   * `ask` carries the decisions when the question has them — absent
+   * for a plain question (and for asks older builds wrote as a
+   * bare string).
+   */
+  question: { eventId: string; text: string; ask?: BotItemAsk } | null
   closeNote: string | null
   /** Waiting: what it waits on, and when that was set. */
   wait: { text: string; at: number } | null
@@ -183,6 +358,12 @@ export interface BotItemView extends Omit<BotItem, 'links'> {
   group: BotItemGroupId
   snoozed: boolean
   stale: boolean
+  /**
+   * Someone other than the owner touched this item after the
+   * owner's seen mark (batch AH, AE #12; Orca's isBotItemUnseen) —
+   * the board sorts unseen items first in their group.
+   */
+  unseen: boolean
 }
 
 /** Who an item is assigned to, with the default applied (Orca's botItemAssignee). */
@@ -270,14 +451,17 @@ export function botItemActivityAt(
  * default window): working/waiting untouched for the window with no
  * live linked worker; planned for three windows; needs_you never.
  * `liveDispatchRefs` names the dispatch links currently live — the
- * caller resolves them from the worker records.
+ * caller resolves them from the worker records. A `staleDays` of
+ * null is the bot's 'never' setting (Orca's botItemStaleDays
+ * returning null): nothing goes stale.
  */
 export function isBotItemStale(
   item: BotItem,
   now: number,
   liveDispatchRefs: ReadonlySet<string> = new Set(),
-  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
+  staleDays: number | null = BOT_ITEM_DEFAULT_STALE_DAYS
 ): boolean {
+  if (staleDays === null) return false
   if (isBotItemSnoozed(item, now)) return false
   const idle = now - botItemActivityAt(item, now)
   switch (item.status) {
@@ -298,7 +482,7 @@ export function botItemGroupOf(
   item: BotItem,
   now: number,
   liveDispatchRefs: ReadonlySet<string> = new Set(),
-  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
+  staleDays: number | null = BOT_ITEM_DEFAULT_STALE_DAYS
 ): BotItemGroupId {
   if (item.status === 'done' || item.status === 'canceled') return 'closed'
   if (isBotItemSnoozed(item, now)) return 'snoozed'
@@ -307,17 +491,35 @@ export function botItemGroupOf(
 
 export type BotItemGroups = Record<BotItemGroupId, BotItem[]>
 
+/** An event id's numeric part (`e41` → 41); anything else reads as 0. */
+export function botItemEventNumber(eventId: string): number {
+  const numeric = Number(eventId.startsWith('e') ? eventId.slice(1) : eventId)
+  return Number.isInteger(numeric) && numeric > 0 ? numeric : 0
+}
+
 /**
- * One bot's items grouped and ordered the way Orca's tab orders them:
- * snoozed soonest-back first; the rest by latest activity, then by
- * number (the unseen-first ordering needs the owner's seen mark,
- * which Manta does not track — recorded in BENCHMARK).
+ * Whether someone other than the owner touched the item after the
+ * owner's seen mark (Orca's isBotItemUnseen; batch AH, AE #12).
+ * The mark is the event id the owner had seen up to when they last
+ * opened the board; no mark yet reads as 0 (everything is unseen).
+ */
+export function isBotItemUnseen(item: BotItem, seenEventId: number): boolean {
+  return botItemEventNumber(item.othersLastEventId) > seenEventId
+}
+
+/**
+ * One bot's items grouped and ordered the way Orca's tab orders
+ * them (bot-item-groups.ts): snoozed soonest-back first; the rest
+ * unseen first, then by latest activity, then by number (batch AH,
+ * AE #12 — the owner's seen mark lives beside the store, see
+ * readItemsSeenEventId).
  */
 export function groupBotItems(
   items: readonly BotItem[],
   now: number,
   liveDispatchRefs: ReadonlySet<string> = new Set(),
-  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
+  staleDays: number | null = BOT_ITEM_DEFAULT_STALE_DAYS,
+  seenEventId: number = 0
 ): BotItemGroups {
   const groups: BotItemGroups = {
     needs_you: [],
@@ -336,7 +538,9 @@ export function groupBotItems(
       id === 'snoozed'
         ? (a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || b.number - a.number
         : (a, b) =>
-            botItemActivityAt(b, now) - botItemActivityAt(a, now) || b.number - a.number
+            Number(isBotItemUnseen(b, seenEventId)) - Number(isBotItemUnseen(a, seenEventId)) ||
+            botItemActivityAt(b, now) - botItemActivityAt(a, now) ||
+            b.number - a.number
     )
   }
   return groups
@@ -457,6 +661,31 @@ export function parseBotItemLinkRef(raw: string): BotItemLink {
 
 export function itemsPath(botName: string): string {
   return join(botDir(botName), 'items.jsonl')
+}
+
+/**
+ * The owner's seen mark for one bot's board (batch AH, AE #12;
+ * Orca's per-bot itemsSeen mark): the newest event id the owner
+ * had seen when they last opened the board, in a small file beside
+ * the store. It is owner state, not item state — the event log
+ * itself never carries it.
+ */
+export function itemsSeenPath(botName: string): string {
+  return join(botDir(botName), 'items-seen.json')
+}
+
+/** The bot's seen mark (0 when the board was never opened). */
+export function readItemsSeenEventId(botName: string): number {
+  try {
+    const parsed = JSON.parse(readFileSync(itemsSeenPath(botName), 'utf8')) as {
+      seenEventId?: unknown
+    }
+    return typeof parsed.seenEventId === 'number' && parsed.seenEventId > 0
+      ? Math.floor(parsed.seenEventId)
+      : 0
+  } catch {
+    return 0
+  }
 }
 
 interface StoredItemEvent extends BotItemEvent {
@@ -675,8 +904,16 @@ function foldItem(
             item.closeNote = null
           }
           if (next === 'needs_you') {
-            const ask = stringOrNull(data['ask'])
-            if (ask) item.question = { eventId: event.id, text: ask }
+            // The ask: the object form (batch AH) renders its text
+            // and carries its decisions; a plain string is an ask
+            // an older build wrote — the question is its text.
+            const ask = botItemAskOf(data['ask'])
+            if (ask) {
+              item.question = { eventId: event.id, text: botItemAskText(ask), ask }
+            } else {
+              const text = stringOrNull(data['ask'])
+              if (text) item.question = { eventId: event.id, text }
+            }
           } else if (item.question) {
             // Any other status drops the standing question: it was
             // answered by the move, or the asker changed their mind.
@@ -823,7 +1060,8 @@ export function viewItem(
   item: BotItem,
   dispatches: readonly ItemDispatchFact[] = [],
   now: number = Date.now(),
-  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
+  staleDays: number | null = BOT_ITEM_DEFAULT_STALE_DAYS,
+  seenEventId: number = 0
 ): BotItemView {
   const links: BotItemLinkView[] = item.links.map((link) => {
     switch (link.kind) {
@@ -846,7 +1084,8 @@ export function viewItem(
     links,
     group: botItemGroupOf(item, now, liveRefs, staleDays),
     snoozed: isBotItemSnoozed(item, now),
-    stale: isBotItemStale(item, now, liveRefs, staleDays)
+    stale: isBotItemStale(item, now, liveRefs, staleDays),
+    unseen: isBotItemUnseen(item, seenEventId)
   }
 }
 
@@ -907,8 +1146,13 @@ export interface SetItemPatch {
   status?: BotItemStatus
   /** The Waiting reason (required when status becomes waiting) or the close note. */
   note?: string
-  /** A Needs you question for the owner (with status needs_you). */
-  ask?: string
+  /**
+   * A Needs you question for the owner (with status needs_you):
+   * a plain string (one question, no decisions — the panel's form)
+   * or the structured ask (batch AH; the bot's CLI form). A comment
+   * riding with a structured ask becomes its context.
+   */
+  ask?: string | BotItemAsk
   /** A comment recorded with the change (Orca's set --comment). */
   comment?: string
   expectedVersion?: number
@@ -962,16 +1206,46 @@ export class ItemManager {
     return readStore(bot).items
   }
 
-  /** Items dressed for display, with the store's corruption count. */
+  /**
+   * Items dressed for display, with the store's corruption count.
+   * The list is in the board's order (batch AH, AE #12): group by
+   * group in Orca's section order, unseen first inside a group —
+   * surfaces render the order they are given.
+   */
   listItemViews(bot: BotDefinition): { items: BotItemView[]; corruptCount: number } {
     const read = readStore(bot)
     const facts = this.ports.dispatches?.(bot.name) ?? []
     const now = this.now()
+    const staleDays = botItemsStaleDays(bot)
+    const seenEventId = readItemsSeenEventId(bot.name)
+    const groups = groupBotItems(
+      read.items,
+      now,
+      liveDispatchRefs(read.items, facts),
+      staleDays,
+      seenEventId
+    )
+    const ordered = BOT_ITEM_GROUP_IDS.flatMap((id) => groups[id])
     return {
-      items: read.items.map((item) =>
-        viewItem(item, facts, now, botItemsStaleDays(bot))
-      ),
+      items: ordered.map((item) => viewItem(item, facts, now, staleDays, seenEventId)),
       corruptCount: read.corruptCount
+    }
+  }
+
+  /**
+   * Mark the bot's board seen up to the store's newest event (the
+   * owner opened the board; Orca's markItemsSeen). The surface the
+   * owner is looking at keeps the unseen flags it was loaded with —
+   * the mark applies from the next load on.
+   */
+  markItemsSeen(bot: BotDefinition): void {
+    const read = readStore(bot)
+    const seen = read.nextEventId - 1
+    if (seen === readItemsSeenEventId(bot.name)) return
+    try {
+      writeFileSync(itemsSeenPath(bot.name), JSON.stringify({ seenEventId: seen }) + '\n')
+    } catch {
+      // Owner state only: a failed mark just leaves items unseen.
     }
   }
 
@@ -1005,7 +1279,13 @@ export class ItemManager {
       at: event.at
     }))
     return {
-      item: viewItem(item, facts, this.now(), botItemsStaleDays(bot)),
+      item: viewItem(
+        item,
+        facts,
+        this.now(),
+        botItemsStaleDays(bot),
+        readItemsSeenEventId(bot.name)
+      ),
       events
     }
   }
@@ -1128,7 +1408,38 @@ export class ItemManager {
       edited['doneMeans'] = checkText('Done-means', patch.doneMeans, BOT_ITEM_LIMITS.doneMeans, false)
     }
     if (Object.keys(edited).length > 0) append('edited', edited)
-    if (patch.comment !== undefined) {
+    // The ask (batch AH, AE #4): when this set parks the item on
+    // the owner with a question, a comment riding with it becomes
+    // the ask's context (Orca's botItemAskParams) and no separate
+    // commented event is written — the question is the comment.
+    // A plain-string ask keeps Manta's historical text bound; the
+    // structured form passes Orca's ask validation in full.
+    const wantsAsk =
+      patch.ask !== undefined &&
+      (patch.status === 'needs_you' ||
+        (patch.status === undefined && item.status === 'needs_you'))
+    let ask: BotItemAsk | null = null
+    if (wantsAsk) {
+      if (typeof patch.ask === 'string') {
+        const prompt = checkText('Question', patch.ask, BOT_ITEM_LIMITS.text, true)!
+        ask = {
+          ...(patch.comment !== undefined
+            ? { context: checkText('Comment', patch.comment, BOT_ITEM_LIMITS.text, true)! }
+            : {}),
+          questions: [{ prompt, options: [] }]
+        }
+      } else {
+        ask = validateBotItemAsk(
+          patch.comment !== undefined && patch.ask && patch.ask.context === undefined
+            ? {
+                ...patch.ask,
+                context: checkText('Comment', patch.comment, BOT_ITEM_LIMITS.text, true)!
+              }
+            : (patch.ask as BotItemAsk)
+        )
+      }
+    }
+    if (patch.comment !== undefined && !ask) {
       const text = checkText('Comment', patch.comment, BOT_ITEM_LIMITS.text, true)!
       append('commented', { text })
     }
@@ -1147,18 +1458,13 @@ export class ItemManager {
       if ((patch.status === 'done' || patch.status === 'canceled') && !patch.forceClose) {
         this.assertNoOpenWork(storeBot, item, false)
       }
-      const ask =
-        patch.status === 'needs_you' && patch.ask !== undefined
-          ? checkText('Question', patch.ask, BOT_ITEM_LIMITS.text, true)
-          : null
       append('status', {
         from: item.status,
         to: patch.status,
         ...(note ? { note } : {}),
         ...(ask ? { ask } : {})
       })
-    } else if (patch.ask !== undefined && item.status === 'needs_you') {
-      const ask = checkText('Question', patch.ask, BOT_ITEM_LIMITS.text, true)!
+    } else if (ask) {
       append('status', { from: item.status, to: item.status, ask })
     }
     const updated = this.getItem(storeBot, item.uid)
@@ -1223,14 +1529,21 @@ export class ItemManager {
     storeBot: BotDefinition,
     actor: BotItemActor,
     ref: string | number,
-    text: string
+    text: string,
+    options: { answer?: { decisions: { picks: number[] }[] } } = {}
   ): BotItem {
     const item = this.getItem(storeBot, ref)
     if (actor.kind === 'bot') this.assertWritable(storeBot, actor, item)
     const body = checkText('Comment', text, BOT_ITEM_LIMITS.text, true)!
     const read = readStore(storeBot)
     const at = this.now()
-    this.append(storeBot, read, item.uid, 'commented', actor, { text: body }, at)
+    this.append(storeBot, read, item.uid, 'commented', actor, {
+      text: body,
+      // A quick-reply answer records its picks on the comment
+      // (batch AH; Orca's recorded decisions), so the answer's
+      // shape survives even where only the text is shown.
+      ...(options.answer ? { decisions: options.answer.decisions } : {})
+    }, at)
     let updated = this.getItem(storeBot, item.uid)
     const answered = actor.kind === 'owner' && item.status === 'needs_you' && item.question !== null
     if (answered) {
@@ -1257,6 +1570,70 @@ export class ItemManager {
       }
     }
     return updated
+  }
+
+  /**
+   * Answer a Needs you ask by picking its options (batch AH, AE #4;
+   * the panel's quick-reply buttons): `picks` names, per question,
+   * the chosen option indices — exactly one for a single-select
+   * question, at least one for a multi. The answer posts as a
+   * comment in Orca's quick-reply text shape and takes the ordinary
+   * comment path from there: the question clears, the item returns
+   * to In progress, and the assignee bot is woken with the answer.
+   */
+  answerItem(
+    storeBot: BotDefinition,
+    ref: string | number,
+    picks: readonly (readonly number[])[]
+  ): BotItem {
+    const item = this.getItem(storeBot, ref)
+    const ask = item.status === 'needs_you' ? item.question?.ask : undefined
+    if (!ask) {
+      throw new BotItemError(
+        'invalid_argument',
+        `Item #${item.number} has no question with options to answer.`
+      )
+    }
+    if (picks.length !== ask.questions.length) {
+      throw new BotItemError(
+        'invalid_argument',
+        `The answer names ${picks.length} of the ask's ${ask.questions.length} questions.`
+      )
+    }
+    const decisions = ask.questions.map((question, index) => {
+      const chosen = [...new Set(picks[index] ?? [])]
+      if (question.options.length === 0) {
+        throw new BotItemError(
+          'invalid_argument',
+          `Question "${question.prompt}" has no options; answer it with a comment.`
+        )
+      }
+      if (chosen.length === 0) {
+        throw new BotItemError(
+          'invalid_argument',
+          `Question "${question.prompt}" needs a pick.`
+        )
+      }
+      if (!question.multi && chosen.length > 1) {
+        throw new BotItemError(
+          'invalid_argument',
+          `Question "${question.prompt}" takes one pick.`
+        )
+      }
+      for (const at of chosen) {
+        if (!Number.isInteger(at) || at < 0 || at >= question.options.length) {
+          throw new BotItemError(
+            'invalid_argument',
+            `Pick ${at} is not one of question "${question.prompt}"'s options.`
+          )
+        }
+      }
+      return { picks: chosen.sort((a, b) => a - b) }
+    })
+    const text = botItemAnswerText(ask, decisions.map((decision) => decision.picks))
+    return this.commentItem(storeBot, ownerActor(), item.uid, text, {
+      answer: { decisions }
+    })
   }
 
   /** Link a worker, PR, URL, file or schedule to an item. */

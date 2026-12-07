@@ -105,6 +105,7 @@ export type { LanguageSetting, Locale } from '../shared/locales'
 import type { BotScheduleListing } from '../main/schedules'
 import type { WorkerCleanupActivity } from '../main/workers'
 import type {
+  BotItemAsk,
   BotItemEvent,
   BotItemStatus,
   BotItemView
@@ -361,7 +362,7 @@ export interface MantaApi {
   setBotIdleStop: (botName: string, minutes: number | null) => Promise<BotSummary>
   setBotIdleCompaction: (botName: string, on: boolean) => Promise<BotSummary>
   setBotAvatarColor: (botName: string, color: string | null) => Promise<BotSummary>
-  setBotItemsStaleDays: (botName: string, days: number) => Promise<BotSummary>
+  setBotItemsStaleDays: (botName: string, days: number | 'never') => Promise<BotSummary>
   getBotSoul: (botName: string) => Promise<{ text: string; revisions: number }>
   setBotSoul: (
     botName: string,
@@ -564,6 +565,8 @@ export interface MantaApi {
     }
   ) => Promise<BotItemsSurface>
   commentItem: (botName: string, uid: string, text: string) => Promise<BotItemsSurface>
+  answerItem: (botName: string, uid: string, picks: number[][]) => Promise<BotItemsSurface>
+  markItemsSeen: (botName: string) => Promise<void>
   setItem: (
     botName: string,
     uid: string,
@@ -573,7 +576,7 @@ export interface MantaApi {
       doneMeans?: string | null
       status?: BotItemStatus
       note?: string
-      ask?: string
+      ask?: string | BotItemAsk
     }
   ) => Promise<BotItemsSurface>
   doneItem: (botName: string, uid: string, note?: string) => Promise<BotItemsSurface>
@@ -1006,6 +1009,10 @@ const api: MantaApi = {
     ipcRenderer.invoke('items:create', botName, input) as Promise<BotItemsSurface>,
   commentItem: (botName, uid, text) =>
     ipcRenderer.invoke('items:comment', botName, uid, text) as Promise<BotItemsSurface>,
+  answerItem: (botName, uid, picks) =>
+    ipcRenderer.invoke('items:answer', botName, uid, picks) as Promise<BotItemsSurface>,
+  markItemsSeen: (botName) =>
+    ipcRenderer.invoke('items:markSeen', botName) as Promise<void>,
   setItem: (botName, uid, patch) =>
     ipcRenderer.invoke('items:set', botName, uid, patch) as Promise<BotItemsSurface>,
   doneItem: (botName, uid, note) =>

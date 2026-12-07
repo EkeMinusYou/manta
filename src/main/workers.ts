@@ -138,9 +138,11 @@ function journalWorkerLine(botName: string, entry: JournalMessage): void {
  * below) — they surface in the bot's needs-you and, when the bot's
  * notification toggles allow, as a desktop notification, and the
  * worker WAITS for the answer instead of being silently denied.
- * The wait is bounded by the run itself: the run's 30-minute
- * timeout, an interrupt, or the run's end settles every pending
- * prompt as dismissed (denied / unanswered). A stored always-allow
+ * The wait is bounded by the run itself: an interrupt or the
+ * run's end settles every pending prompt as dismissed (denied /
+ * unanswered) — there is no execution time limit (batch AH, AE #7:
+ * Orca's budgets bound a worker's START, never its run; a dispatch
+ * runs until it finishes or is stopped). A stored always-allow
  * rule of the owning bot answers before any prompt, exactly as in
  * the bot's own sessions. `auto` is the boundary Orca draws: the
  * provider's own approval reviewer decides (Claude's SDK 'auto'
@@ -505,8 +507,15 @@ export function listGateRecords(botName: string): DecisionGate[] {
 const RESULT_INLINE_CAP = 4000
 /** The chat card shows at most this much of a result; the rest is in the file. */
 const RESULT_DISPLAY_CAP = 20_000
-/** A worker run is stopped after this long (see the header note). */
-const WORKER_TIMEOUT_MS = 30 * 60 * 1000
+/**
+ * Start-readiness bounds only (batch AH, AE #7): Orca's
+ * orchestration timing budgets govern how long a worker gets to
+ * START — open its session, answer initialize — never how long it
+ * may run. There is deliberately no execution timeout: a dispatch
+ * runs until it finishes, is interrupted, or the manager is
+ * disposed. (The 30-minute execution kill this file used to carry
+ * was filed as justified with no reason; AE #7 removed it.)
+ */
 /** ACP open/option calls get Orca's 30-second bound; the prompt itself does not. */
 const ACP_OPEN_TIMEOUT_MS = 30_000
 /** How long the Codex app-server gets to answer `initialize` (Orca's handshake bound). */
@@ -940,29 +949,13 @@ function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
   }
 }
 
+/**
+ * The run's child handle, shared with the manager: dispose and
+ * interrupt paths kill the whole process tree through it. No timer
+ * rides along — a run has no execution deadline (batch AH, AE #7).
+ */
 interface ChildWatch {
   child: ChildProcess | null
-  timedOut: boolean
-  timer: NodeJS.Timeout | null
-}
-
-/**
- * Arm the run's safety timeout: when it fires, the flag is set (so the
- * runner's own exit handling reports the timeout, not a crash) and the
- * process tree is killed.
- */
-function armTimeout(watch: ChildWatch): void {
-  watch.timer = setTimeout(() => {
-    watch.timedOut = true
-    if (watch.child) killTree(watch.child)
-  }, WORKER_TIMEOUT_MS)
-}
-
-function timeoutFailure(): WorkerFailure {
-  return new WorkerFailure(
-    t('ワーカーが {value} 分でタイムアウトし、停止しました。', { value: WORKER_TIMEOUT_MS / 60000 }),
-    { kind: 'unknown' }
-  )
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -982,8 +975,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * prompt; the SDK closes stdin after the turn and the process exits).
  * The run's own child stays visible to the manager through
  * spawnClaudeCodeProcess: Manta spawns it detached, as the hand-rolled
- * runner did, so the manager's timeout and dispose paths keep killing
- * the whole process tree via onChild. In ask and accept-edits
+ * runner did, so the manager's interrupt and dispose paths keep
+ * killing the whole process tree via onChild. In ask and accept-edits
  * modes a canUseTool IS passed: it is the prompt channel — a stored
  * always-allow rule of the owning bot answers first, then the
  * request parks with the owner (opts.prompts) and the worker waits
@@ -1080,8 +1073,7 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
     claudeTranscriptExists(accountDir('claude-code', opts.account), opts.resumeSessionId)
       ? opts.resumeSessionId
       : undefined
-  const watch: ChildWatch = { child: null, timedOut: false, timer: null }
-  armTimeout(watch)
+  const watch: ChildWatch = { child: null }
   let stderrTail = ''
   let sawMessage = false
   let resultSeen = false
@@ -1171,10 +1163,8 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
   } catch (err) {
     transportError = err instanceof Error ? err : new Error(String(err))
   } finally {
-    if (watch.timer) clearTimeout(watch.timer)
     opts.onChild?.(null)
   }
-  if (watch.timedOut) throw timeoutFailure()
   if (resultSeen && !resultError) return resultText || textParts.join('')
   if (resultSeen && resultError) {
     const text = resultText || textParts.join('')
@@ -1370,7 +1360,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       kind: 'cli_missing'
     })
   }
-  const watch: ChildWatch = { child: null, timedOut: false, timer: null }
+  const watch: ChildWatch = { child: null }
   // The provider's host default args (batch R) ride as global CLI
   // args ahead of the subcommand, the session launch's shape.
   const defaultTokens = agentDefaultArgs('codex')
@@ -1383,7 +1373,6 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   })
   watch.child = child
   opts.onChild?.(child)
-  armTimeout(watch)
   let stderrTail = ''
   child.stderr?.on('data', (chunk: Buffer) => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
@@ -1418,7 +1407,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     settleTurn?.()
   }
   // A dead child closes the peer, so a turn waiting on its completion
-  // frame settles instead of hanging until the timeout.
+  // frame settles instead of hanging forever.
   let peer: AcpPeer | null = null
   child.on('exit', (code) => {
     peer?.close()
@@ -1735,8 +1724,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       turnId = turn['id']
     }
     await turnDone
-    if (watch.timedOut) throw timeoutFailure()
-    const outcome = turnOutcome ?? { status: 'exited', message: 'unknown' }
+      const outcome = turnOutcome ?? { status: 'exited', message: 'unknown' }
     if (outcome.status === 'completed' || outcome.status === 'interrupted') {
       if (outcome.status === 'interrupted' && !opts.control.interrupted) {
         throw new WorkerFailure('Codex turn was interrupted.', { kind: 'unknown' })
@@ -1764,8 +1752,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     )
   } catch (err) {
     if (err instanceof WorkerFailure) throw err
-    if (watch.timedOut) throw timeoutFailure()
-    if (opts.control.interrupted) {
+      if (opts.control.interrupted) {
       throw new WorkerFailure(
         opts.control.interruptMessage ?? 'Worker run interrupted.',
         { kind: 'unknown' }
@@ -1782,7 +1769,6 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       }
     )
   } finally {
-    if (watch.timer) clearTimeout(watch.timer)
     opts.onChild?.(null)
     peer?.close()
     if (!child.killed) killTree(child)
@@ -1812,11 +1798,10 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   if (agentDefaultArgs('antigravity')) {
     args.push(...parseExtraAgentArgs(agentDefaultArgs('antigravity')))
   }
-  const watch: ChildWatch = { child: null, timedOut: false, timer: null }
+  const watch: ChildWatch = { child: null }
   const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
   watch.child = child
   opts.onChild?.(child)
-  armTimeout(watch)
   let stderrTail = ''
   child.stderr?.on('data', (chunk: Buffer) => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
@@ -1829,8 +1814,8 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   let peer: AcpPeer | null = null
   let sessionId: string | null = null
   // A dead child closes the peer, so a call waiting on it settles
-  // instead of hanging until the timeout (the bot session wires the
-  // same on its exit path).
+  // instead of hanging forever (the bot session wires the same on
+  // its exit path).
   child.on('exit', () => {
     peer?.close()
   })
@@ -2108,8 +2093,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       sessionId,
       prompt: [{ type: 'text', text: opts.task }]
     })
-    if (watch.timedOut) throw timeoutFailure()
-    const stopReason =
+      const stopReason =
       isRecord(prompted) && typeof prompted['stopReason'] === 'string'
         ? prompted['stopReason']
         : null
@@ -2123,8 +2107,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     return text
   } catch (err) {
     if (err instanceof WorkerFailure) throw err
-    if (watch.timedOut) throw timeoutFailure()
-    if (opts.control.interrupted) {
+      if (opts.control.interrupted) {
       throw new WorkerFailure(
         opts.control.interruptMessage ?? 'Worker run interrupted.',
         { kind: 'unknown' }
@@ -2143,7 +2126,6 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       { ...classifyCrash(tail || (err instanceof Error ? err.message : '')), ...(tail ? { detail: tail } : {}) }
     )
   } finally {
-    if (watch.timer) clearTimeout(watch.timer)
     opts.onChild?.(null)
     stopChild()
   }
@@ -2982,8 +2964,8 @@ export class WorkerManager {
     })
     this.emit(record)
     const control = new RunControl()
-    // A torn-down run (timeout, interrupt, dispose) settles its
-    // parked prompts at once: the worker's wait ends with its run.
+    // A torn-down run (interrupt, dispose) settles its parked
+    // prompts at once: the worker's wait ends with its run.
     control.onTeardown(() => this.settlePromptsForTask(bot.name, record.id))
     let markSettled: () => void = () => {}
     const settled = new Promise<void>((resolve) => {

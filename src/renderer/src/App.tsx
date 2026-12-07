@@ -272,6 +272,14 @@ type ChatItem =
       tone?: 'error'
       /** User lines fired by a schedule: the schedule's display name. */
       scheduleName?: string
+      /**
+       * Lines that are a schedule run's delivered result (batch AH,
+       * journal.ts's scheduleResult): an assistant line carrying the
+       * run's final text, or a system line for a failed run. Always
+       * its own row — history folding never merges it into a
+       * neighbouring assistant bubble.
+       */
+      scheduleResult?: boolean
       /** User lines that are a worker-completion wake: the worker definition's name. */
       workerWakeName?: string
       /** User lines that are a bot-item wake: the item's number and title. */
@@ -455,7 +463,8 @@ function scheduleToInput(schedule: ScheduleSummary): ScheduleInput {
       ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
       : {}),
     ...(schedule.model !== undefined ? { model: schedule.model } : {}),
-    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
+    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {}),
+    ...(schedule.resultsTo !== undefined ? { resultsTo: schedule.resultsTo } : {})
   }
 }
 
@@ -638,15 +647,20 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
       }
     } else if (
       entry.role === 'assistant' &&
+      !entry.scheduleResult &&
       items.length > 0 &&
       items[items.length - 1].kind === 'message' &&
-      (items[items.length - 1] as { role?: string }).role === 'assistant'
+      (items[items.length - 1] as { role?: string }).role === 'assistant' &&
+      !(items[items.length - 1] as { scheduleResult?: boolean }).scheduleResult
     ) {
       // Coalesce (batch R, BUG 2): consecutive assistant records of
       // one turn — segments split by a steering boundary or an
       // interleaved flush — rebuild as the ONE message the live
       // transcript showed, never one bubble per record. The live
-      // view concatenates raw, so the rebuild does the same.
+      // view concatenates raw, so the rebuild does the same. A
+      // delivered schedule result (batch AH) is never part of a
+      // coalesce, in either direction: it is another conversation's
+      // output landing here, not this turn's text.
       const last = items[items.length - 1]
       if (last.kind === 'message') {
         items[items.length - 1] = { ...last, text: last.text + entry.text }
@@ -658,6 +672,7 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
         text: entry.text,
         ...(entry.at ? { at: entry.at } : {}),
         ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
+        ...(entry.scheduleResult ? { scheduleResult: true } : {}),
         ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
         ...(entry.itemWakeNumber !== undefined
           ? {
@@ -2313,6 +2328,7 @@ function ScheduleFormFields(props: {
   model: string
   extraArgs: string
   grace: string
+  resultsTo: 'chat' | 'none'
   modelOptions: { value: string; label: string }[]
   precheck: SchedulePrecheckResult | null
   onName: (value: string) => void
@@ -2327,6 +2343,7 @@ function ScheduleFormFields(props: {
   onModel: (value: string) => void
   onExtraArgs: (value: string) => void
   onGrace: (value: string) => void
+  onResultsTo: (value: 'chat' | 'none') => void
   onPrecheck: () => void
   onSubmit: () => void
   submitLabel: string
@@ -2464,6 +2481,19 @@ function ScheduleFormFields(props: {
         />
         <span className="text-[13px] text-muted-foreground">
           {translate('分（アプリが閉じていた間に過ぎた実行を、どれだけ遡って実行するか。空欄 = 720 分）')}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[13px] text-foreground">{translate('結果の届け先')}</span>
+        <FormSelect
+          size="sm"
+          value={props.resultsTo}
+          onValueChange={(value) => props.onResultsTo(value as 'chat' | 'none')}
+          options={[
+            { value: 'chat', label: translate('チャットに届ける') },
+            { value: 'none', label: translate('届けない') }
+          ]}
+          title={translate('実行結果をこの Bot のメインチャットに届けるか')}
+        />
       </div>
       {props.precheck && (
         <div className="text-[13px] text-muted-foreground">
@@ -2735,10 +2765,11 @@ function placementLabel(placement: WorkerPlacement): string {
 /**
  * One worker dispatch as an Orca event row in the chat (map adaptation
  * A6): a one-line summary — who ran what where, with the run state as
- * the icon's corner badge — and the details panel (task, placement,
- * result) always open under it, as Manta's cards have always shown.
- * A worktree dispatch keeps its worktree until the owner discards it
- * here.
+ * the icon's corner badge — and the details (task, placement, result)
+ * on demand under it: the row toggles them open, Orca's event-row
+ * shape (batch AH, AE #13; the always-open panel was habit, not a
+ * reason). A worktree dispatch keeps its worktree until the owner
+ * discards it here (inside the details).
  */
 function WorkerCard(props: {
   dispatch: DispatchSummary
@@ -2749,6 +2780,7 @@ function WorkerCard(props: {
   onOpenWorker?: (workerId: string) => void
 }): React.JSX.Element {
   const { dispatch } = props
+  const [expanded, setExpanded] = useState(false)
   const statusLabel =
     dispatch.status === 'running'
       ? translate('実行中')
@@ -2778,9 +2810,22 @@ function WorkerCard(props: {
         )}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="truncate">
-          {translate('ワーカー「')}{dispatch.workerName}{translate('」 ·')}{dispatch.projectName} — {statusLabel}
-        </div>
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-dispatch-toggle=""
+          onClick={() => setExpanded((value) => !value)}
+          className="flex w-full min-w-0 items-center gap-1 rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {translate('ワーカー「')}{dispatch.workerName}{translate('」 ·')}{dispatch.projectName} — {statusLabel}
+          </span>
+          {expanded ? (
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+        </button>
         {dispatch.workerId && props.onOpenWorker && (
           <button
             type="button"
@@ -2791,6 +2836,7 @@ function WorkerCard(props: {
             {translate('ワーカーとの会話を開く')}
           </button>
         )}
+        {expanded && (
         <div className="mt-0.5 mb-1 rounded-[10px] bg-foreground/[0.035] px-2 pt-1.5 pb-2">
           <div className="break-words whitespace-pre-wrap text-chat-foreground">
             {dispatch.task}
@@ -2864,6 +2910,7 @@ function WorkerCard(props: {
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   )
@@ -3378,6 +3425,120 @@ function itemEventLine(
 }
 
 /**
+ * A Needs you ask's decisions (batch AH, AE #4; Orca's bot-item
+ * quick replies): each question's options are buttons — a
+ * single-select answer to a lone question posts in one tap; a
+ * multi-select or several questions collect picks and post together
+ * with the send button. The recommended option is badged. Answering
+ * goes through main (items:answer), which records the picks on the
+ * answer comment and wakes the bot like any other answer.
+ */
+function ItemAskDecisions(props: {
+  bot: BotSummary
+  item: BotItemView
+  onSurface: (surface: BotItemsSurface) => void
+  onError: (message: string) => void
+}): React.JSX.Element {
+  const ask = props.item.question?.ask
+  const [picks, setPicks] = useState<number[][]>([])
+  const [sending, setSending] = useState(false)
+  if (!ask) return <></>
+  const single = ask.questions.length === 1 && ask.questions[0]?.multi !== true
+  const answer = async (next: number[][]): Promise<void> => {
+    setSending(true)
+    try {
+      props.onSurface(await window.manta.answerItem(props.bot.name, props.item.uid, next))
+    } catch (cause) {
+      props.onError(cause instanceof Error ? cause.message : String(cause))
+      setSending(false)
+    }
+  }
+  const choose = (qIndex: number, optionIndex: number, multi: boolean): void => {
+    if (sending) return
+    const next = ask.questions.map((_, i) => {
+      const current = picks[i] ?? []
+      if (i !== qIndex) return current
+      return multi
+        ? current.includes(optionIndex)
+          ? current.filter((at) => at !== optionIndex)
+          : [...current, optionIndex].sort((a, b) => a - b)
+        : [optionIndex]
+    })
+    setPicks(next)
+    if (single) void answer(next)
+  }
+  const complete = ask.questions.every(
+    (question, i) => question.options.length === 0 || (picks[i] ?? []).length > 0
+  )
+  const answerable = ask.questions.every((question) => question.options.length > 0)
+  return (
+    <div className="flex flex-col gap-2" data-item-ask={props.item.number}>
+      {ask.context && (
+        <p className="text-[13px] leading-5 whitespace-pre-wrap text-foreground">
+          {ask.context}
+        </p>
+      )}
+      {ask.questions.map((question, qIndex) => (
+        <div key={qIndex} className="flex flex-col gap-1">
+          <div className="text-[13px] leading-5 text-foreground">
+            {ask.questions.length > 1 ? `${qIndex + 1}. ` : ''}
+            {question.prompt}
+            {question.multi && (
+              <span className="ml-1 text-xs text-muted-foreground">
+                {translate('（複数選択可）')}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-col gap-1">
+            {question.options.map((option, optionIndex) => {
+              const chosen = (picks[qIndex] ?? []).includes(optionIndex)
+              return (
+                <button
+                  key={optionIndex}
+                  type="button"
+                  disabled={sending}
+                  data-ask-option={`${qIndex}:${optionIndex}`}
+                  aria-pressed={chosen}
+                  onClick={() => choose(qIndex, optionIndex, question.multi === true)}
+                  className={
+                    chosen
+                      ? 'rounded-md bg-primary/15 px-2 py-1.5 text-left ring-1 ring-primary/50 ring-inset'
+                      : 'rounded-md bg-background/60 px-2 py-1.5 text-left ring-1 ring-border ring-inset hover:bg-accent'
+                  }
+                >
+                  <span className="flex items-center gap-1.5 text-[13px] text-foreground">
+                    {option.label}
+                    {question.recommended === optionIndex && (
+                      <span className="rounded bg-primary/15 px-1 text-[11px] text-primary">
+                        {translate('おすすめ')}
+                      </span>
+                    )}
+                  </span>
+                  {option.detail && (
+                    <span className="block text-xs text-muted-foreground">{option.detail}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+      {!single && answerable && (
+        <div>
+          <Button
+            size="sm"
+            disabled={!complete || sending}
+            onClick={() => void answer(picks)}
+          >
+            {translate('回答を送信')}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
  * The item board in the panel's Activity tab (batch AD; Orca's
  * BotItemsSection): the bot's persistent work items in Orca's group
  * sections, with the owner's action set — comment (an answer to a
@@ -3457,6 +3618,13 @@ function ItemsBoard(props: {
     setExpandedUid(null)
     setDetail(null)
     setError(null)
+  }, [bot.name])
+
+  // Opening the board marks the bot's items seen (batch AH, AE #12;
+  // Orca's markItemsSeen): the surface on screen keeps the unseen
+  // flags it was loaded with — the mark applies from the next load.
+  useEffect(() => {
+    void window.manta.markItemsSeen(bot.name).catch(() => {})
   }, [bot.name])
 
   useEffect(() => {
@@ -3570,7 +3738,17 @@ function ItemsBoard(props: {
                     }
                   >
                     <PanelRow
-                      glyph={itemGlyph(item)}
+                      glyph={
+                        <span className="relative flex">
+                          {itemGlyph(item)}
+                          {item.unseen && (
+                            <span
+                              data-unseen=""
+                              className="absolute -top-0.5 -right-1 size-1.5 rounded-full bg-primary"
+                            />
+                          )}
+                        </span>
+                      }
                       title={`#${item.number} ${item.title}`}
                       detail={detailLine}
                       trailing={relativeAge(item.lastActivityAt)}
@@ -3598,10 +3776,25 @@ function ItemsBoard(props: {
                           </p>
                         )}
                         {item.status === 'needs_you' && item.question && (
-                          <div className="rounded-md bg-foreground/5 px-2 py-1.5 text-[13px] leading-5 text-foreground">
-                            {translate('質問:')}{item.question.text}
-                            <span className="block text-xs text-muted-foreground">
-                              {translate('下のコメントで答えると、この Bot に伝わって進行中に戻ります')}</span>
+                          <div className="rounded-md bg-foreground/5 px-2 py-1.5">
+                            {item.question.ask?.questions.some(
+                              (question) => question.options.length > 0
+                            ) ? (
+                              <ItemAskDecisions
+                                bot={bot}
+                                item={item}
+                                onSurface={props.onSurface}
+                                onError={setError}
+                              />
+                            ) : (
+                              <>
+                                <div className="text-[13px] leading-5 text-foreground">
+                                  {translate('質問:')}{item.question.text}
+                                </div>
+                                <span className="block text-xs text-muted-foreground">
+                                  {translate('下のコメントで答えると、この Bot に伝わって進行中に戻ります')}</span>
+                              </>
+                            )}
                           </div>
                         )}
                         {item.links.length > 0 && (
@@ -7518,23 +7711,43 @@ function BotSessionSettings(props: {
         label={translate('アイデアの鮮度の目安')}
         description={translate('Bot アイテムが「古い」とみなされるまでの日数です')}
       >
-        <Input
-          type="number"
-          min={1}
-          max={90}
-          className="h-7 w-20 text-[13px]"
-          value={bot.itemsStaleDays ?? 5}
-          aria-label={translate('アイデアの鮮度の目安（日）')}
-          onChange={(e) => {
-            const value = Number(e.target.value)
-            if (Number.isInteger(value) && value >= 1 && value <= 90) {
+        <div className="flex items-center gap-2">
+          <FormSelect
+            size="sm"
+            value={bot.itemsStaleDays === 'never' ? 'never' : 'days'}
+            onValueChange={(value) => {
+              const days = value === 'never' ? 'never' : 5
               void window.manta
-                .setBotItemsStaleDays(bot.name, value)
+                .setBotItemsStaleDays(bot.name, days)
                 .then(props.onUpdated)
                 .catch(() => undefined)
-            }
-          }}
-        />
+            }}
+            options={[
+              { value: 'days', label: translate('日数で指定') },
+              { value: 'never', label: translate('無期限') }
+            ]}
+            title={translate('アイデアの鮮度の目安')}
+          />
+          {bot.itemsStaleDays !== 'never' && (
+            <Input
+              type="number"
+              min={1}
+              max={90}
+              className="h-7 w-20 text-[13px]"
+              value={bot.itemsStaleDays ?? 5}
+              aria-label={translate('アイデアの鮮度の目安（日）')}
+              onChange={(e) => {
+                const value = Number(e.target.value)
+                if (Number.isInteger(value) && value >= 1 && value <= 90) {
+                  void window.manta
+                    .setBotItemsStaleDays(bot.name, value)
+                    .then(props.onUpdated)
+                    .catch(() => undefined)
+                }
+              }}
+            />
+          )}
+        </div>
       </SettingsRow>
       <Dialog open={soulOpen} onOpenChange={setSoulOpen}>
         <DialogContent className="sm:max-w-lg">
@@ -8550,6 +8763,7 @@ export default function App(): React.JSX.Element {
   const [schedExtraArgs, setSchedExtraArgs] = useState('')
   /** The schedule form's missed-run grace in minutes ('' = the 720 default). */
   const [schedGrace, setSchedGrace] = useState('')
+  const [schedResultsTo, setSchedResultsTo] = useState<'chat' | 'none'>('chat')
   const [schedEditingId, setSchedEditingId] = useState<string | null>(null)
   /** The schedule whose run history is expanded in settings, and its records. */
   const [schedHistoryFor, setSchedHistoryFor] = useState<string | null>(null)
@@ -8945,13 +9159,17 @@ export default function App(): React.JSX.Element {
                 }
               } else if (
                 entry.role === 'assistant' &&
+                !entry.scheduleResult &&
                 items.length > 0 &&
                 items[items.length - 1].kind === 'message' &&
-                (items[items.length - 1] as { role?: string }).role === 'assistant'
+                (items[items.length - 1] as { role?: string }).role === 'assistant' &&
+                !(items[items.length - 1] as { scheduleResult?: boolean }).scheduleResult
               ) {
                 // Coalesce consecutive assistant records of one turn
                 // into the single message the live view showed
                 // (batch R, BUG 2; same rule as journalToChatItems).
+                // A delivered schedule result (batch AH) never takes
+                // part, in either direction — same rule as there.
                 const last = items[items.length - 1]
                 if (last.kind === 'message') {
                   items[items.length - 1] = { ...last, text: last.text + entry.text }
@@ -8963,6 +9181,7 @@ export default function App(): React.JSX.Element {
                   text: entry.text,
                   ...(entry.at ? { at: entry.at } : {}),
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
+                  ...(entry.scheduleResult ? { scheduleResult: true } : {}),
                   ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
                   ...(entry.itemWakeNumber !== undefined
                     ? {
@@ -9483,7 +9702,8 @@ export default function App(): React.JSX.Element {
         event.type === 'turn_end' ||
         event.type === 'error' ||
         event.type === 'approval_request' ||
-        event.type === 'question_request'
+        event.type === 'question_request' ||
+        event.type === 'schedule_result'
       if (notable && botName !== selectedRef.current) {
         setUnread((prev) => ({ ...prev, [botName]: true }))
       }
@@ -9527,6 +9747,26 @@ export default function App(): React.JSX.Element {
         setTurnStartedAt((prev) =>
           prev[botName] ? prev : { ...prev, [botName]: Date.now() }
         )
+      } else if (event.type === 'schedule_result') {
+        // A schedule run's delivered result (batch AH): an assistant
+        // row with the run's final text, or a system row for a
+        // failed run — appended as its own attributed row, never
+        // merged into the live turn's streaming text.
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [
+            ...(prev[botName] ?? []),
+            {
+              kind: 'message',
+              role: event.failed ? 'system' : 'assistant',
+              text: event.text,
+              at: new Date().toISOString(),
+              scheduleName: event.scheduleName,
+              scheduleResult: true,
+              ...(event.failed ? { tone: 'error' as const } : {})
+            }
+          ]
+        }))
       } else if (event.type === 'queue') {
         setQueues((prev) => ({
           ...prev,
@@ -11687,7 +11927,10 @@ export default function App(): React.JSX.Element {
       // empty model field clears back to the bot's model, an empty
       // args field clears the extra arguments.
       model: schedModel || null,
-      extraArgs: schedExtraArgs.trim() || null
+      extraArgs: schedExtraArgs.trim() || null,
+      // Results delivery (batch AH): always explicit from the form,
+      // so an edit cannot silently keep a stale destination.
+      resultsTo: schedResultsTo
     }
   }
 
@@ -11701,6 +11944,7 @@ export default function App(): React.JSX.Element {
     setSchedModel('')
     setSchedExtraArgs('')
     setSchedGrace('')
+    setSchedResultsTo('chat')
     setSchedPrecheck(null)
     setSchedEditingId(null)
   }
@@ -11719,6 +11963,7 @@ export default function App(): React.JSX.Element {
         ? String(schedule.missedRunGraceMinutes)
         : ''
     )
+    setSchedResultsTo(schedule.resultsTo ?? 'chat')
     const trigger = schedule.trigger
     setSchedKind(trigger.kind)
     if (trigger.kind === 'interval') setSchedInterval(String(trigger.everyMinutes))
@@ -13366,6 +13611,20 @@ export default function App(): React.JSX.Element {
           <span className="text-[13px] text-muted-foreground">
             {translate('分（空欄 = 720 分）')}</span>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] text-foreground">
+            {translate('結果の届け先')}</span>
+          <FormSelect
+            size="sm"
+            value={schedResultsTo}
+            onValueChange={(value) => setSchedResultsTo(value as 'chat' | 'none')}
+            options={[
+              { value: 'chat', label: translate('チャットに届ける') },
+              { value: 'none', label: translate('届けない') }
+            ]}
+            title={translate('実行結果をこの Bot のメインチャットに届けるか')}
+          />
+        </div>
         {schedPrecheck && (
           <div className="text-[13px] text-muted-foreground">
             {schedPrecheck.ok
@@ -13399,6 +13658,7 @@ export default function App(): React.JSX.Element {
             model={schedModel}
             extraArgs={schedExtraArgs}
             grace={schedGrace}
+            resultsTo={schedResultsTo}
             modelOptions={schedModelOptions}
             precheck={schedPrecheck}
             onName={setSchedName}
@@ -13413,6 +13673,7 @@ export default function App(): React.JSX.Element {
             onModel={setSchedModel}
             onExtraArgs={setSchedExtraArgs}
             onGrace={setSchedGrace}
+            onResultsTo={setSchedResultsTo}
             onPrecheck={() => void handlePrecheckSchedule()}
             onSubmit={() => void handleSaveScheduleEdit()}
             submitLabel={translate('保存')}
@@ -13598,7 +13859,7 @@ export default function App(): React.JSX.Element {
     </SettingsGroup>
     <SettingsGroup
       title={translate('記憶の整理')}
-      description={translate('夜の間（3時以降）に MEMORY.md を自動で整理します。重複した事実をまとめ、90日より前の日付の事実を memory/archive.md へ退避します。整理は履歴に1件として残り、「元に戻す」で戻せます。')}
+      description={translate('夜の間（3時以降）に MEMORY.md を自動で整理します。重複した事実をまとめ、90日より前の日付の事実を memory/archive.md へ退避します。あわせて Bot 自身が会話を読み返し、詳細をトピックファイルへ振り分け、新しい事実に置き換わった古い事実を取り消し線付きで退避します。整理は履歴に1件として残り、「元に戻す」で戻せます。')}
     >
       <SettingsRow
         label={translate('自動で整理する')}
@@ -13606,7 +13867,11 @@ export default function App(): React.JSX.Element {
           currentUpkeep?.lastError
             ? translate('前回の整理でエラーがありました：{lastError}', { lastError: currentUpkeep.lastError })
             : currentUpkeep?.last
-              ? translate('前回の整理：{value}（統合 {merged} 件 / 退避 {moved} 件）', { value: formatDateTime(currentUpkeep.last.at), merged: currentUpkeep.last.merged, moved: currentUpkeep.last.moved })
+              ? currentUpkeep.last.learned !== undefined ||
+                currentUpkeep.last.replaced !== undefined ||
+                currentUpkeep.last.filed !== undefined
+                ? translate('前回の整理：{value}（学習 {learned} 件 / 置き換え {replaced} 件 / 振り分け {filed} 件）', { value: formatDateTime(currentUpkeep.last.at), learned: currentUpkeep.last.learned ?? 0, replaced: currentUpkeep.last.replaced ?? 0, filed: (currentUpkeep.last.filed ?? []).reduce((sum, entry) => sum + entry.count, 0) })
+                : translate('前回の整理：{value}（統合 {merged} 件 / 退避 {moved} 件）', { value: formatDateTime(currentUpkeep.last.at), merged: currentUpkeep.last.merged, moved: currentUpkeep.last.moved })
               : translate('まだ整理は走っていません')
         }
       >
@@ -15441,6 +15706,11 @@ export default function App(): React.JSX.Element {
                         key={index}
                         className="group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text"
                       >
+                        {item.scheduleResult && item.scheduleName && (
+                          <div className="message-schedule-result mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
+                            <Clock className="size-3" />
+                            {translate('スケジュール「')}{item.scheduleName}{translate('」の結果')}</div>
+                        )}
                         {item.text ? (
                           <>
                             <MarkdownMessage text={item.text} />

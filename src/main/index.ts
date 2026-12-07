@@ -76,6 +76,7 @@ import {
   updateBotTools,
   updateBotWorkers,
   type AgentKind,
+  type BotDefinition,
   type BotNotifications,
   type BotSummary,
   type CreateBotInput,
@@ -185,6 +186,7 @@ import {
 } from './bot-memory'
 import {
   maybeRunMemoryUpkeep,
+  maybeRunMemoryUpkeepAgent,
   memoryUpkeepView,
   runMemoryUpkeep,
   type MemoryUpkeepView
@@ -235,6 +237,7 @@ import {
 import {
   ItemManager,
   ownerItemActor,
+  type BotItemAsk,
   type BotItemAssignee,
   type BotItemStatus,
   type BotItemView,
@@ -317,6 +320,31 @@ const turnTracks = new Map<string, TurnTrack>()
  */
 const keepAwake = new KeepAwakeService()
 
+/**
+ * Kick one bot's memory-upkeep agent half (batch AH): the tidy-up
+ * turn runs in its own thread through the session manager, and a
+ * landed change is an owner-visible memory change, noted to any
+ * in-flight turn's guard like the deterministic pass's. Fire and
+ * forget — the module records its own failures in the upkeep state.
+ */
+function kickMemoryUpkeepAgent(bot: BotDefinition, now: Date, force = false): void {
+  void maybeRunMemoryUpkeepAgent(
+    bot,
+    now,
+    (target, prompt) =>
+      new Promise<string>((resolve) => {
+        sessions.runMemoryTidy(target, prompt, resolve)
+      }),
+    force ? { force: true } : undefined
+  )
+    .then((landed) => {
+      if (landed) sessions.noteOwnerMemoryChange(bot.name, landed.change)
+    })
+    .catch((error) => {
+      console.warn(`[memory-upkeep] agent kick failed for ${bot.name}`, error)
+    })
+}
+
 const sessions = new SessionManager((botName, event) => {
   broadcast('session:event', { botName, event })
   switch (event.type) {
@@ -384,10 +412,13 @@ scheduler = new Scheduler({
   },
   // Memory upkeep rides the scheduler's tick (S3): a run that lands
   // is an owner-visible memory change, so an in-flight turn's guard
-  // hears about it like any other host-side edit.
+  // hears about it like any other host-side edit. The agent half
+  // (batch AH) is kicked after the deterministic pass, in the
+  // background: its tidy-up turn takes minutes, never the tick.
   onUpkeepDue: (bot, now) => {
     const landed = maybeRunMemoryUpkeep(bot, now)
     if (landed) sessions.noteOwnerMemoryChange(bot.name, landed.change)
+    kickMemoryUpkeepAgent(bot, now)
   },
   onRunSettled: (botName, outcome) => {
     if (outcome === 'done') {
@@ -1553,6 +1584,17 @@ void app.whenReady().then(() => {
     }
   )
   ipcMain.handle(
+    'items:answer',
+    (_event, botName: string, uid: string, picks: number[][]) => {
+      const bot = findBot(botName)
+      items.answerItem(bot, uid, picks)
+      return items.listItemViews(bot)
+    }
+  )
+  ipcMain.handle('items:markSeen', (_event, botName: string) => {
+    items.markItemsSeen(findBot(botName))
+  })
+  ipcMain.handle(
     'items:set',
     (
       _event,
@@ -1564,7 +1606,7 @@ void app.whenReady().then(() => {
         doneMeans?: string | null
         status?: BotItemStatus
         note?: string
-        ask?: string
+        ask?: string | BotItemAsk
       }
     ) => {
       const bot = findBot(botName)
@@ -1719,6 +1761,9 @@ void app.whenReady().then(() => {
     if (bot.paused) throw new Error(`Bot "${botName}" is paused`)
     const landed = runMemoryUpkeep(bot, new Date())
     if (landed) sessions.noteOwnerMemoryChange(botName, landed.change)
+    // The agent half rides along asynchronously (batch AH): the
+    // answer keeps carrying the deterministic result, as before.
+    kickMemoryUpkeepAgent(bot, new Date(), true)
     return { upkeep: memoryUpkeepView(bot), memory: memorySurface(bot) }
   })
   // Proactive per-account usage (D6): the providers' real reads —
@@ -1944,7 +1989,7 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'bots:setItemsStaleDays',
-    (_event, botName: string, days: number): Promise<BotSummary> =>
+    (_event, botName: string, days: number | 'never'): Promise<BotSummary> =>
       botSummary(updateBotItemsStaleDays(botName, days))
   )
   // The bot's SOUL.md (batch R, A6): the file is the source of
