@@ -8,11 +8,12 @@
 // holds the selected bot's open conversations only. The main (home)
 // conversation plays the pinned home tab's role: always first,
 // never closable, never stored. What IS stored, per bot, is the
-// ordered set of opened side chats and group chats; the strip is
-// [main, ...openSet]. Which tab is active is NOT stored here — it
-// stays derived from the app's existing selection state
-// (activeGroupId, then the bot's activeChatId, then main), so the
-// tab bar can never disagree with the view it labels.
+// ordered set of opened side chats, group chats and worker
+// conversations (batch AF); the strip is [main, ...openSet]. Which
+// tab is active is NOT stored here — it stays derived from the
+// app's existing selection state (activeGroupId, then the bot's
+// activeWorkerId, then its activeChatId, then main), so the tab
+// bar can never disagree with the view it labels.
 //
 // This module is deliberately free of React and IPC so the driver
 // can exercise the semantics directly.
@@ -21,6 +22,7 @@
 export type ConversationTabRef =
   | { kind: 'chat'; id: string }
   | { kind: 'group'; id: string }
+  | { kind: 'worker'; id: string }
 
 /** A tab's identity in the strip: the main conversation, or a ref. */
 export type ConversationTabId = 'main' | ConversationTabRef
@@ -77,16 +79,23 @@ export function neighborAfterClose(
 /**
  * Drop tabs whose conversation no longer exists (a side chat was
  * deleted from the panel, a group was disbanded). Runs when the
- * chat/group lists land; main is implicit and never pruned.
+ * chat/group lists land; main is implicit and never pruned. Worker
+ * tabs (batch AF) prune against the bot's worker list when it has
+ * loaded; a null set keeps them (the list has not landed yet) — a
+ * discarded worker keeps its tab, since its conversation stays
+ * readable as a record.
  */
 export function pruneOpenTabs(
   list: readonly ConversationTabRef[],
   validChatIds: ReadonlySet<string>,
-  validGroupIds: ReadonlySet<string>
+  validGroupIds: ReadonlySet<string>,
+  validWorkerIds?: ReadonlySet<string> | null
 ): ConversationTabRef[] {
-  return list.filter((tab) =>
-    tab.kind === 'chat' ? validChatIds.has(tab.id) : validGroupIds.has(tab.id)
-  )
+  return list.filter((tab) => {
+    if (tab.kind === 'chat') return validChatIds.has(tab.id)
+    if (tab.kind === 'group') return validGroupIds.has(tab.id)
+    return validWorkerIds == null || validWorkerIds.has(tab.id)
+  })
 }
 
 /**
@@ -106,7 +115,7 @@ export function parseOpenTabsRecord(raw: unknown): Record<string, ConversationTa
     for (const row of value as unknown[]) {
       if (typeof row !== 'object' || row === null) continue
       const ref = row as Partial<ConversationTabRef>
-      if (ref.kind !== 'chat' && ref.kind !== 'group') continue
+      if (ref.kind !== 'chat' && ref.kind !== 'group' && ref.kind !== 'worker') continue
       if (typeof ref.id !== 'string' || !ref.id) continue
       const tab: ConversationTabRef = { kind: ref.kind, id: ref.id }
       const key = tabIdKey(tab)

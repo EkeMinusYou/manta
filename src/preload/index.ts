@@ -79,7 +79,9 @@ import type {
   DispatchSummary,
   WorkerApprovalPrompt,
   WorkerPrompt,
-  WorkerQuestionPrompt
+  WorkerQuestionPrompt,
+  WorkerReadResult,
+  WorkerSummary
 } from '../main/workers'
 import type { BotChatSummary } from '../main/chats'
 import type {
@@ -186,6 +188,8 @@ export type {
   WorkerPlacement,
   WorkerPrompt,
   WorkerQuestionPrompt,
+  WorkerReadResult,
+  WorkerSummary,
   AgyAuthSettings,
   AgyAuthSummary,
   CliUpdateRunResult,
@@ -527,6 +531,14 @@ export interface MantaApi {
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
+  listWorkers: (botName: string) => Promise<WorkerSummary[]>
+  readWorker: (botName: string, workerId: string) => Promise<WorkerReadResult>
+  sendWorkerMessage: (
+    botName: string,
+    workerId: string,
+    text: string
+  ) => Promise<{ queued: boolean; task?: DispatchSummary }>
+  stopWorker: (botName: string, workerId: string) => Promise<WorkerSummary>
   listWorkerPrompts: (botName: string) => Promise<WorkerPrompt[]>
   respondWorkerApproval: (
     botName: string,
@@ -957,6 +969,17 @@ const api: MantaApi = {
     ipcRenderer.invoke('workers:list', botName) as Promise<DispatchSummary[]>,
   discardDispatch: (botName, dispatchId) =>
     ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
+  listWorkers: (botName) =>
+    ipcRenderer.invoke('workers:listWorkers', botName) as Promise<WorkerSummary[]>,
+  readWorker: (botName, workerId) =>
+    ipcRenderer.invoke('workers:read', botName, workerId) as Promise<WorkerReadResult>,
+  sendWorkerMessage: (botName, workerId, text) =>
+    ipcRenderer.invoke('workers:sendMessage', botName, workerId, text) as Promise<{
+      queued: boolean
+      task?: DispatchSummary
+    }>,
+  stopWorker: (botName, workerId) =>
+    ipcRenderer.invoke('workers:stop', botName, workerId) as Promise<WorkerSummary>,
   listWorkerPrompts: (botName) =>
     ipcRenderer.invoke('workers:pendingPrompts', botName) as Promise<WorkerPrompt[]>,
   respondWorkerApproval: (botName, requestId, decision) =>

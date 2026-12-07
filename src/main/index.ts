@@ -229,7 +229,9 @@ import {
   type DecisionGate,
   type DispatchSummary,
   type WorkerInstance,
-  type WorkerPrompt
+  type WorkerPrompt,
+  type WorkerReadResult,
+  type WorkerSummary
 } from './workers'
 import {
   ItemManager,
@@ -1429,6 +1431,41 @@ void app.whenReady().then(() => {
     findBot(botName)
     return workers.listDispatches(botName)
   })
+  // The worker conversation (batch AF): the persistent workers
+  // behind the dispatches, one worker read back with its task
+  // history, and the owner's direct send — the same manager calls
+  // the bot-facing CLI drives, through the owner's door.
+  ipcMain.handle('workers:listWorkers', (_event, botName: string): WorkerSummary[] => {
+    findBot(botName)
+    return workers.listWorkers(botName)
+  })
+  ipcMain.handle(
+    'workers:read',
+    (_event, botName: string, workerId: string): WorkerReadResult => {
+      findBot(botName)
+      return workers.readWorker(botName, workerId)
+    }
+  )
+  ipcMain.handle(
+    'workers:sendMessage',
+    async (
+      _event,
+      botName: string,
+      workerId: string,
+      text: string
+    ): Promise<{ queued: boolean; task?: DispatchSummary }> => {
+      assertBotsEnabled()
+      const bot = findBot(botName)
+      return workers.sendOwnerMessage(bot, workerId, text)
+    }
+  )
+  ipcMain.handle(
+    'workers:stop',
+    async (_event, botName: string, workerId: string): Promise<WorkerSummary> => {
+      findBot(botName)
+      return workers.stopWorker(botName, workerId)
+    }
+  )
   ipcMain.handle(
     'workers:discard',
     async (_event, botName: string, dispatchId: string): Promise<DispatchSummary> => {

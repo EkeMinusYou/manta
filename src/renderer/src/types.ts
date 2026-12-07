@@ -95,6 +95,8 @@ export type {
   WorkerPlacement,
   WorkerPrompt,
   WorkerQuestionPrompt,
+  WorkerReadResult,
+  WorkerSummary,
   AgentHostSettings,
   BotScheduleListing,
   ChatBehaviorSettings,

@@ -340,7 +340,8 @@ export class OrchestrationServer {
       case 'worker.send': {
         const bot = this.botFor(params)
         return this.workers.sendToWorker(bot, stringParam(params, 'workerId'), stringParam(params, 'body'), {
-          interrupt: params['interrupt'] === true
+          interrupt: params['interrupt'] === true,
+          sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot'
         })
       }
       case 'worker.list': {

@@ -192,6 +192,8 @@ import type {
   TurnActivity,
   WorkerPlacement,
   WorkerPrompt,
+  WorkerReadResult,
+  WorkerSummary,
   AgentHostSettings,
   BotScheduleListing,
   ChatBehaviorSettings,
@@ -2731,6 +2733,8 @@ function WorkerCard(props: {
   /** The dispatch account as the owner names it (batch W): display label or slug. */
   accountLabel: string
   onDiscard: (dispatchId: string) => void
+  /** Open the worker's own conversation (batch AF; Orca's card → chat tab). */
+  onOpenWorker?: (workerId: string) => void
 }): React.JSX.Element {
   const { dispatch } = props
   const statusLabel =
@@ -2765,6 +2769,16 @@ function WorkerCard(props: {
         <div className="truncate">
           {translate('ワーカー「')}{dispatch.workerName}{translate('」 ·')}{dispatch.projectName} — {statusLabel}
         </div>
+        {dispatch.workerId && props.onOpenWorker && (
+          <button
+            type="button"
+            className="worker-open-conversation mt-0.5 inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            onClick={() => props.onOpenWorker?.(dispatch.workerId as string)}
+          >
+            <MessageSquare className="size-3" />
+            {translate('ワーカーとの会話を開く')}
+          </button>
+        )}
         <div className="mt-0.5 mb-1 rounded-[10px] bg-foreground/[0.035] px-2 pt-1.5 pb-2">
           <div className="break-words whitespace-pre-wrap text-chat-foreground">
             {dispatch.task}
@@ -4809,6 +4823,7 @@ function ConversationTabs(props: {
   tabs: ConversationTabRef[]
   chats: BotChatSummary[]
   groups: BotGroupSummary[]
+  workers: WorkerSummary[]
   activeTab: ConversationTabId
   mainBusy: boolean
   chatBusy: Record<string, boolean>
@@ -4898,6 +4913,15 @@ function ConversationTabs(props: {
             chat?.title ?? translate('サイド会話'),
             MessagesSquare,
             props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
+          )
+        }
+        if (tab.kind === 'worker') {
+          const worker = props.workers.find((row) => row.id === tab.id)
+          return renderTab(
+            tab,
+            worker?.workerName ?? translate('ワーカー'),
+            Workflow,
+            worker?.status === 'running'
           )
         }
         const group = props.groups.find((row) => row.id === tab.id)
@@ -5794,6 +5818,369 @@ function SideChatView(props: {
             </div>
           )}
         </div>
+      </div>
+    </div>
+  )
+}
+
+/** Who asked for a worker task, for the transcript's attribution. */
+function workerTaskSender(task: DispatchSummary): 'owner' | 'bot' | 'worker' {
+  if (task.sentBy) return task.sentBy
+  if (task.origin === 'ui') return 'owner'
+  if (task.parentTaskId) return 'worker'
+  return 'bot'
+}
+
+/**
+ * A worker's own conversation (batch AF; Orca's worker chat tab,
+ * opened by openOrchestrationWorker): the worker's task record as a
+ * transcript — briefs attributed to who sent them (the owner, the
+ * bot, a parent worker), results in the bot chats' rendering family
+ * — with a composer that talks to the worker directly. The owner's
+ * words are plain owner turns in the worker's record (batch AC's
+ * origin discipline in reverse: never host-injected). A discarded
+ * worker is read-only with the reason stated; a released worker's
+ * send starts a fresh session in the same workdir, and the composer
+ * says so before the owner types.
+ */
+function WorkerView(props: {
+  bot: BotSummary
+  /** The worker summary from the bot's list (null until it lands). */
+  worker: WorkerSummary | null
+  /** The conversation read (worker + its tasks); null while loading. */
+  read: WorkerReadResult | null
+  /** The read failed: the worker's record is unavailable. */
+  readError: boolean
+  /** The worker's account as the owner names it (batch W). */
+  accountLabel: string
+  /** This worker's parked prompts (approvals and questions). */
+  prompts: WorkerPrompt[]
+  /** A worker id's display name, for parent-worker attribution. */
+  workerNameOf: (workerId: string) => string | undefined
+  onBack: () => void
+  /** Send an owner message; resolves 'queued' when it waits for the
+   * running task, 'sent' when a task started, or an error string. */
+  onSend: (text: string) => Promise<'sent' | 'queued' | string>
+  onStop: () => void
+  onApproval: (requestId: string, decision: ApprovalDecision) => void
+  onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
+  onDismissQuestion: (requestId: string) => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [sendError, setSendError] = useState<string | null>(null)
+  const [queuedNote, setQueuedNote] = useState(false)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const read = props.read
+  const worker = read?.worker ?? props.worker
+  const discarded = worker?.status === 'discarded'
+  const released = !!worker?.releasedAt
+  const running = worker?.status === 'running'
+  const question = props.prompts.find((prompt) => prompt.kind === 'question')
+  const questionPending: PendingQuestion | null =
+    question && question.kind === 'question'
+      ? { requestId: question.requestId, questions: question.questions }
+      : null
+
+  // Follow the transcript's end as tasks land (the view is a record
+  // first; the owner scrolls up to re-read and new turns are quiet
+  // about it only when they were already near the end).
+  const taskCount = read?.tasks.length ?? 0
+  const nearBottomRef = useRef(true)
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el && nearBottomRef.current) el.scrollTop = el.scrollHeight
+  }, [taskCount, read?.worker.queuedBriefs?.length])
+
+  const send = async (): Promise<void> => {
+    const text = draft.trim()
+    if (!text || sending) return
+    setSending(true)
+    setSendError(null)
+    try {
+      const result = await props.onSend(text)
+      if (result === 'sent' || result === 'queued') {
+        setDraft('')
+        setQueuedNote(result === 'queued')
+      } else {
+        setSendError(result)
+      }
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const statusChip = worker
+    ? worker.status === 'running'
+      ? { label: translate('実行中'), dot: 'bg-agent-working animate-pulse' }
+      : worker.status === 'idle'
+        ? { label: translate('待機中'), dot: 'bg-status-success' }
+        : worker.status === 'discarded'
+          ? { label: translate('破棄済み'), dot: 'bg-chat-foreground-faint' }
+          : { label: translate('終了'), dot: 'bg-chat-foreground-faint' }
+    : null
+
+  return (
+    <div className="worker-view flex min-w-0 flex-1 flex-col">
+      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={translate('ホームに戻る')}
+          title={translate('ホームに戻る')}
+          className="text-muted-foreground"
+          onClick={props.onBack}
+        >
+          <ArrowLeft />
+        </Button>
+        <Workflow className="size-4 shrink-0 text-chat-foreground-faint" />
+        <span className="min-w-0 truncate text-sm font-medium text-foreground">
+          {worker?.workerName ?? translate('ワーカー')}
+        </span>
+        {statusChip && (
+          <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className={cn('size-1.5 rounded-full', statusChip.dot)} />
+            {statusChip.label}
+          </span>
+        )}
+        <span className="flex-1" />
+        {running && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={translate('停止')}
+            title={translate('停止')}
+            onClick={props.onStop}
+          >
+            <Square />
+          </Button>
+        )}
+      </div>
+      {worker && (
+        <div className="shrink-0 truncate px-3 pt-2 pl-12 text-xs text-chat-foreground-faint">
+          {worker.projectName} · {agentLabel(worker.agent)} {translate('· アカウント')}
+          {props.accountLabel} {translate('· 作業場所')} {worker.workdir}
+          {worker.branch ? translate(' · ブランチ {branch}', { branch: worker.branch }) : ''}
+        </div>
+      )}
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          className="scrollbar-sleek h-full overflow-y-auto"
+          onScroll={(event) => {
+            const el = event.currentTarget
+            nearBottomRef.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 240
+          }}
+        >
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+            {props.readError ? (
+              <div className="worker-unavailable flex flex-col items-center gap-1 py-16 text-center">
+                <p className="text-sm text-chat-foreground">
+                  {translate('このワーカーの記録は読み込めませんでした。')}</p>
+                <p className="text-[13px] text-chat-foreground-faint">
+                  {translate('ワーカーの記録ファイルが見つからないか、壊れています。')}</p>
+              </div>
+            ) : !read ? (
+              <div className="py-16 text-center text-sm text-chat-foreground-faint">
+                {translate('ワーカーの記録を読み込んでいます…')}</div>
+            ) : (
+              <>
+                {read.tasks.length === 0 && (
+                  <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
+                    <p className="text-sm text-chat-foreground">
+                      {translate('このワーカーにはまだタスクがありません。')}</p>
+                  </div>
+                )}
+                {read.tasks.map((task) => {
+                  const sender = workerTaskSender(task)
+                  return (
+                    <div key={task.id} className="flex flex-col gap-2">
+                      {sender === 'owner' ? (
+                        <div className="flex justify-end">
+                          <div className="max-w-[85%] rounded-2xl bg-secondary px-3.5 py-2 font-sans text-sm whitespace-pre-wrap text-secondary-foreground">
+                            {task.task}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="font-sans text-sm leading-relaxed">
+                          <div className="mb-1 flex items-center gap-1.5 text-xs text-chat-foreground-faint">
+                            {sender === 'bot' ? (
+                              <>
+                                <Bot className="size-3.5" />
+                                {props.bot.name}
+                              </>
+                            ) : (
+                              <>
+                                <Workflow className="size-3.5" />
+                                {(task.parentWorkerId &&
+                                  props.workerNameOf(task.parentWorkerId)) ||
+                                  translate('ワーカー')}
+                              </>
+                            )}
+                          </div>
+                          <div className="break-words whitespace-pre-wrap text-chat-foreground">
+                            {task.task}
+                          </div>
+                        </div>
+                      )}
+                      {task.status === 'done' && task.resultText && (
+                        <div className="font-sans text-sm leading-relaxed text-chat-foreground">
+                          <MarkdownMessage text={task.resultText} />
+                          {task.resultTruncated && task.resultFile && (
+                            <div className="mt-1 text-xs text-chat-foreground-faint">
+                              {translate('結果が長いため省略されました。全文：')}{task.resultFile}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {task.status === 'done' && !task.resultText && (
+                        <div className="text-xs text-chat-foreground-faint">
+                          {translate('（出力はありませんでした）')}</div>
+                      )}
+                      {task.status === 'failed' && (
+                        <div className="font-sans text-sm text-destructive">
+                          {task.errorMessage ?? translate('ワーカーが失敗しました。')}
+                        </div>
+                      )}
+                      {task.status === 'running' && (
+                        <div className="flex items-center gap-1.5 font-sans text-sm text-chat-foreground-faint">
+                          <Loader2 className="size-3.5 animate-spin" />
+                          {translate('実行中')}</div>
+                      )}
+                    </div>
+                  )
+                })}
+                {(read.worker.queuedBriefs ?? []).map((brief, index) => (
+                  <div key={`queued-${index}`} className="flex flex-col items-end gap-1">
+                    <div className="max-w-[85%] rounded-2xl bg-secondary px-3.5 py-2 font-sans text-sm whitespace-pre-wrap text-secondary-foreground opacity-70">
+                      {brief.text}
+                    </div>
+                    <span className="flex items-center gap-1 text-xs text-chat-foreground-faint">
+                      <Clock className="size-3" />
+                      {translate('送信待ち')}</span>
+                  </div>
+                ))}
+                {props.prompts
+                  .filter((prompt) => prompt.kind === 'approval')
+                  .map((prompt) =>
+                    prompt.kind === 'approval' ? (
+                      <SecuritySurface key={prompt.requestId}>
+                        <div className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]">
+                          <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
+                            <div className="flex items-start gap-1.5">
+                              <Workflow className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
+                              <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
+                                {translate('ワーカー「')}{prompt.workerName}{translate('」の承認待ち：')}{prompt.toolName}
+                              </span>
+                            </div>
+                            <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
+                              {prompt.summary}
+                            </div>
+                            <div className="flex gap-1.5 pl-5">
+                              <Button
+                                size="sm"
+                                onClick={() =>
+                                  props.onApproval(prompt.requestId, 'allow')
+                                }
+                              >
+                                {translate('許可')}</Button>
+                              {prompt.alwaysAllowLabel && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    props.onApproval(prompt.requestId, 'allow_always')
+                                  }
+                                >
+                                  {prompt.alwaysAllowLabel}
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  props.onApproval(prompt.requestId, 'deny')
+                                }
+                              >
+                                {translate('拒否')}</Button>
+                            </div>
+                          </div>
+                        </div>
+                      </SecuritySurface>
+                    ) : null
+                  )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+      {questionPending && (
+        <div className="shrink-0 px-3 pb-2">
+          <QuestionPanel
+            pending={questionPending}
+            onAnswer={(requestId, answers) =>
+              props.onAnswerQuestion(requestId, answers)
+            }
+            onDismiss={() => props.onDismissQuestion(questionPending.requestId)}
+          />
+        </div>
+      )}
+      <div className="shrink-0 px-3 pb-3">
+        {discarded ? (
+          <div className="worker-readonly-note mx-auto w-full max-w-(--chat-content-max-width) rounded-xl border border-border bg-card px-3 py-2.5 text-[13px] text-chat-foreground-faint">
+            {read?.worker.worktreeCleanedAt
+              ? translate('このワーカーは破棄され、ワークツリーも削除されました。記録は残りますが、新しいメッセージは送れません。')
+              : translate('このワーカーは破棄されました。記録は残りますが、新しいメッセージは送れません。')}
+          </div>
+        ) : (
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+            {released && (
+              <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
+                {translate('このワーカーは解放されています。送信すると、同じ作業フォルダで新しいセッションが始まります。')}</div>
+            )}
+            {running && (
+              <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
+                {translate('実行中です。送信したメッセージは、現在のタスクが終わった後にこのワーカーへ届きます。')}</div>
+            )}
+            {queuedNote && !running && (
+              <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
+                {translate('メッセージは送信待ちに並んでいます。')}</div>
+            )}
+            <textarea
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey) return
+                if (event.nativeEvent.isComposing) return
+                event.preventDefault()
+                void send()
+              }}
+              placeholder={translate('{name} へのメッセージ', {
+                name: worker?.workerName ?? translate('ワーカー')
+              })}
+              rows={2}
+              className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+            />
+            {sendError && (
+              <div className="worker-send-error px-2 text-xs text-destructive">
+                {sendError}
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
+              <span className="flex-1" />
+              <Button
+                size="icon-sm"
+                aria-label={translate('送信')}
+                title={translate('送信')}
+                disabled={!draft.trim() || sending}
+                onClick={() => void send()}
+              >
+                <ArrowUp />
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -7703,6 +8090,17 @@ export default function App(): React.JSX.Element {
   const [upkeep, setUpkeep] = useState<Record<string, MemoryUpkeepView>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
+  /** Persistent worker instances per bot (batch AF): the dock strip,
+   * the worker tabs and the worker conversation read from these. */
+  const [workersByBot, setWorkersByBot] = useState<Record<string, WorkerSummary[]>>({})
+  /** Worker conversation reads (worker + its tasks), keyed `bot\nworkerId`. */
+  const [workerReads, setWorkerReads] = useState<Record<string, WorkerReadResult>>({})
+  /** Worker reads that failed (unknown or corrupt record): the view's unavailable state. */
+  const [workerReadErrors, setWorkerReadErrors] = useState<Record<string, boolean>>({})
+  /** The worker conversation open in the main column, per bot (batch AF). */
+  const [activeWorkerId, setActiveWorkerId] = useState<Record<string, string | null>>({})
+  /** Which worker reads have been requested (live events refresh only those). */
+  const workerReadLoadedRef = useRef<Set<string>>(new Set())
   /** Bot item boards per bot, for the panel's アイテム tab. */
   const [items, setItems] = useState<Record<string, BotItemsSurface>>({})
   /** Pending and resolved bot proposals, for the Needs you rows (F10). */
@@ -8023,6 +8421,14 @@ export default function App(): React.JSX.Element {
         setDispatches((prev) => ({ ...prev, [bot.name]: list }))
       } catch {
         // Cards are a convenience display; the records are in main.
+      }
+      // The persistent workers behind the dispatches (batch AF):
+      // the dock strip and the worker tabs read from these.
+      try {
+        const list = await window.manta.listWorkers(bot.name)
+        setWorkersByBot((prev) => ({ ...prev, [bot.name]: list }))
+      } catch {
+        // Same: a convenience display; the records are in main.
       }
     }
     // The bot's item board, for the panel's Activity tab. Items
@@ -8381,6 +8787,23 @@ export default function App(): React.JSX.Element {
           [botName]: [...items, { kind: 'worker', dispatchId: dispatch.id }]
         }
       })
+      // The worker surfaces follow the same event (batch AF): the
+      // instance list (dock strip, tabs) and any open worker read.
+      void window.manta
+        .listWorkers(botName)
+        .then((list) => setWorkersByBot((prev) => ({ ...prev, [botName]: list })))
+        .catch(() => {})
+      if (dispatch.workerId) {
+        const key = `${botName}\n${dispatch.workerId}`
+        if (workerReadLoadedRef.current.has(key)) {
+          void window.manta
+            .readWorker(botName, dispatch.workerId)
+            .then((read) =>
+              setWorkerReads((prev) => ({ ...prev, [key]: read }))
+            )
+            .catch(() => {})
+        }
+      }
     })
     return off
   }, [])
@@ -9083,13 +9506,19 @@ export default function App(): React.JSX.Element {
           : new Set(
               list.filter((tab) => tab.kind === 'group').map((tab) => tab.id)
             )
-        const pruned = pruneOpenTabs(list, validChats, validGroups)
+        // Worker tabs (batch AF) prune against the bot's loaded
+        // worker list; until it lands, the tabs are kept.
+        const workerRows = workersByBot[botName]
+        const validWorkers = workerRows
+          ? new Set(workerRows.map((worker) => worker.id))
+          : null
+        const pruned = pruneOpenTabs(list, validChats, validGroups, validWorkers)
         if (pruned.length !== list.length) changed = true
         next[botName] = pruned
       }
       return changed ? next : prev
     })
-  }, [chats, groups])
+  }, [chats, groups, workersByBot])
 
   /**
    * Conversation tabs (batch T): a tab turns unread when its turn
@@ -9108,6 +9537,13 @@ export default function App(): React.JSX.Element {
           chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
       }
     }
+    for (const bot of bots) {
+      // A worker tab (batch AF) is "busy" while its instance runs.
+      for (const worker of workersByBot[bot.name] ?? []) {
+        current[tabUnreadKey(bot.name, { kind: 'worker', id: worker.id })] =
+          worker.status === 'running'
+      }
+    }
     for (const group of groups) {
       for (const [botName, list] of Object.entries(openTabs)) {
         if (list.some((tab) => tab.kind === 'group' && tab.id === group.id)) {
@@ -9121,9 +9557,11 @@ export default function App(): React.JSX.Element {
           selected,
           activeGroupId
             ? { kind: 'group', id: activeGroupId }
-            : (activeChatId[selected] ?? null)
-              ? { kind: 'chat', id: activeChatId[selected] as string }
-              : 'main'
+            : (activeWorkerId[selected] ?? null)
+              ? { kind: 'worker', id: activeWorkerId[selected] as string }
+              : (activeChatId[selected] ?? null)
+                ? { kind: 'chat', id: activeChatId[selected] as string }
+                : 'main'
         )
       : null
     const finished: string[] = []
@@ -9140,7 +9578,7 @@ export default function App(): React.JSX.Element {
         return next
       })
     }
-  }, [bots, chats, groups, openTabs, busy, chatBusy, selected, activeChatId, activeGroupId])
+  }, [bots, chats, groups, openTabs, busy, chatBusy, selected, activeChatId, activeGroupId, workersByBot, activeWorkerId])
 
   /** Load a group's shared journal the first time it is opened. */
   const groupLoadedRef = useRef<Set<string>>(new Set())
@@ -9164,6 +9602,11 @@ export default function App(): React.JSX.Element {
   const openChat = useCallback(
     (botName: string, chatId: string | null): void => {
       setActiveGroupId(null)
+      // A worker conversation (batch AF) overlays the same column;
+      // opening a chat (or home) closes it, exactly like a group.
+      setActiveWorkerId((prev) =>
+        prev[botName] ? { ...prev, [botName]: null } : prev
+      )
       setActiveChatId((prev) => ({ ...prev, [botName]: chatId }))
       // Batch T: opening a conversation opens its tab (the main
       // conversation's tab is implicit) and marks the tab read.
@@ -9192,6 +9635,39 @@ export default function App(): React.JSX.Element {
         )
         .catch(() => {
           chatLoadedRef.current.delete(key)
+        })
+    },
+    []
+  )
+
+  /**
+   * Open a worker's conversation (batch AF; Orca's
+   * openOrchestrationWorker): the worker view overlays the bot's
+   * column like a group room, its tab joins the bot's open set, and
+   * its read loads on first open (worker events refresh it after).
+   * Opening home/another conversation closes it via openChat.
+   */
+  const openWorker = useCallback(
+    (botName: string, workerId: string | null): void => {
+      setActiveGroupId(null)
+      setActiveWorkerId((prev) => ({ ...prev, [botName]: workerId }))
+      if (!workerId) return
+      setOpenTabs((prev) => ({
+        ...prev,
+        [botName]: addOpenTab(prev[botName] ?? [], { kind: 'worker', id: workerId })
+      }))
+      setTabUnread((prev) => {
+        const key = tabUnreadKey(botName, { kind: 'worker', id: workerId })
+        return prev[key] ? { ...prev, [key]: false } : prev
+      })
+      const key = `${botName}\n${workerId}`
+      if (workerReadLoadedRef.current.has(key)) return
+      workerReadLoadedRef.current.add(key)
+      void window.manta
+        .readWorker(botName, workerId)
+        .then((read) => setWorkerReads((prev) => ({ ...prev, [key]: read })))
+        .catch(() => {
+          setWorkerReadErrors((prev) => ({ ...prev, [key]: true }))
         })
     },
     []
@@ -9228,11 +9704,13 @@ export default function App(): React.JSX.Element {
         openChat(botName, null)
       } else if (tab.kind === 'chat') {
         openChat(botName, tab.id)
+      } else if (tab.kind === 'worker') {
+        openWorker(botName, tab.id)
       } else {
         openGroup(tab.id)
       }
     },
-    [openChat, openGroup]
+    [openChat, openGroup, openWorker]
   )
 
   /**
@@ -9255,8 +9733,9 @@ export default function App(): React.JSX.Element {
       })
       if (neighbor !== null) activateTab(botName, neighbor)
       else if (isActive && ref.kind === 'group') setActiveGroupId(null)
+      else if (isActive && ref.kind === 'worker') openWorker(botName, null)
     },
-    [activateTab]
+    [activateTab, openWorker]
   )
 
   const handleCreateChat = async (botName: string): Promise<string | null> => {
@@ -9333,6 +9812,17 @@ export default function App(): React.JSX.Element {
       ? ((chats[current.name] ?? []).find((chat) => chat.id === currentChatId) ??
         null)
       : null
+  /** The worker conversation open for the current bot (batch AF):
+   * the summary from the loaded list, when it has landed. */
+  const currentWorkerId = current ? (activeWorkerId[current.name] ?? null) : null
+  const currentWorker =
+    current && currentWorkerId
+      ? ((workersByBot[current.name] ?? []).find(
+          (worker) => worker.id === currentWorkerId
+        ) ?? null)
+      : null
+  const currentWorkerKey =
+    current && currentWorkerId ? `${current.name}\n${currentWorkerId}` : ''
   const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
   /**
    * Conversation tabs (batch T): the strip's active tab is derived
@@ -9343,9 +9833,11 @@ export default function App(): React.JSX.Element {
    */
   const activeTab: ConversationTabId = activeGroup
     ? { kind: 'group', id: activeGroup.id }
-    : currentChat
-      ? { kind: 'chat', id: currentChat.id }
-      : 'main'
+    : currentWorkerId
+      ? { kind: 'worker', id: currentWorkerId }
+      : currentChat
+        ? { kind: 'chat', id: currentChat.id }
+        : 'main'
   const currentOpenTabs: ConversationTabRef[] = (() => {
     if (!current) return []
     const list = openTabs[current.name] ?? []
@@ -9354,6 +9846,12 @@ export default function App(): React.JSX.Element {
       !list.some((tab) => tab.kind === 'group' && tab.id === activeGroup.id)
     ) {
       return [...list, { kind: 'group', id: activeGroup.id }]
+    }
+    if (
+      currentWorkerId &&
+      !list.some((tab) => tab.kind === 'worker' && tab.id === currentWorkerId)
+    ) {
+      return [...list, { kind: 'worker', id: currentWorkerId }]
     }
     return list
   })()
@@ -11558,6 +12056,18 @@ export default function App(): React.JSX.Element {
 
   /** A panel worker row's jump: scroll its card in the transcript into view. */
   const handleOpenDispatch = (dispatchId: string): void => {
+    // A dispatch with a persistent worker opens the worker's own
+    // conversation (batch AF; Orca's primary entry). Legacy one-shot
+    // dispatches have no worker to talk to — the card is the record,
+    // so the row keeps the scroll-to-card behavior.
+    const botName = selectedRef.current
+    const dispatch = botName
+      ? (dispatches[botName] ?? []).find((entry) => entry.id === dispatchId)
+      : undefined
+    if (botName && dispatch?.workerId) {
+      openWorker(botName, dispatch.workerId)
+      return
+    }
     followRef.current = true
     setShowJump(false)
     requestAnimationFrame(() => {
@@ -11588,6 +12098,17 @@ export default function App(): React.JSX.Element {
           questions: currentWorkerQuestion.questions
         }
       : null
+  /**
+   * The worker dock's rows (batch AF; Orca's Worker Dock at the
+   * transcript's end): the current bot's workers with live status at
+   * the composer's edge. Discarded workers leave the strip — their
+   * records stay reachable from their dispatch cards.
+   */
+  const currentDockWorkers = current
+    ? (workersByBot[current.name] ?? []).filter(
+        (worker) => worker.status !== 'discarded'
+      )
+    : []
   /** The current conversation's permission choice (composer override, else the record). */
   const currentPermissionChoice: PermissionChoice = current
     ? (composerChoices[current.name] ?? current.permissionMode)
@@ -13851,6 +14372,7 @@ export default function App(): React.JSX.Element {
             tabs={currentOpenTabs}
             chats={chats[current.name] ?? []}
             groups={groups}
+            workers={workersByBot[current.name] ?? []}
             activeTab={activeTab}
             mainBusy={busy[current.name] ?? false}
             chatBusy={chatBusy}
@@ -13939,6 +14461,78 @@ export default function App(): React.JSX.Element {
                     setActiveGroupId(null)
                   })
                   .catch(() => {})
+              }}
+            />
+          </div>
+        ) : current && currentWorkerId ? (
+          <div
+            className="chat-appearance flex min-w-0 flex-1 flex-col"
+            style={chatAppearanceStyle}
+          >
+            <WorkerView
+              bot={current}
+              worker={currentWorker}
+              read={workerReads[currentWorkerKey] ?? null}
+              readError={workerReadErrors[currentWorkerKey] ?? false}
+              accountLabel={(() => {
+                const summary =
+                  currentWorker ?? workerReads[currentWorkerKey]?.worker ?? null
+                return summary ? accountLabel(summary.agent, summary.account) : ''
+              })()}
+              prompts={(workerPrompts[current.name] ?? []).filter(
+                (prompt) => prompt.workerId === currentWorkerId
+              )}
+              workerNameOf={(workerId) =>
+                (workersByBot[current.name] ?? []).find(
+                  (worker) => worker.id === workerId
+                )?.workerName
+              }
+              onBack={() => openWorker(current.name, null)}
+              onSend={async (text) => {
+                try {
+                  const result = await window.manta.sendWorkerMessage(
+                    current.name,
+                    currentWorkerId,
+                    text
+                  )
+                  // A queued brief emits no task event (nothing
+                  // started), so refresh the read and the worker
+                  // list here; a started task refreshes again via
+                  // its own events.
+                  const key = currentWorkerKey
+                  void window.manta
+                    .readWorker(current.name, currentWorkerId)
+                    .then((read) =>
+                      setWorkerReads((prev) => ({ ...prev, [key]: read }))
+                    )
+                    .catch(() => {})
+                  void window.manta
+                    .listWorkers(current.name)
+                    .then((list) =>
+                      setWorkersByBot((prev) => ({
+                        ...prev,
+                        [current.name]: list
+                      }))
+                    )
+                    .catch(() => {})
+                  return result.queued ? 'queued' : 'sent'
+                } catch (err) {
+                  return err instanceof Error ? err.message : String(err)
+                }
+              }}
+              onStop={() => {
+                void window.manta
+                  .stopWorker(current.name, currentWorkerId)
+                  .catch(() => {})
+              }}
+              onApproval={(requestId, decision) => {
+                void handleWorkerApproval(current.name, requestId, decision)
+              }}
+              onAnswerQuestion={(requestId, answers) => {
+                void handleWorkerAnswerQuestion(current.name, requestId, answers)
+              }}
+              onDismissQuestion={(requestId) => {
+                void handleWorkerDismissQuestion(current.name, requestId)
               }}
             />
           </div>
@@ -14264,6 +14858,9 @@ export default function App(): React.JSX.Element {
                           )}
                           onDiscard={(dispatchId) =>
                             void handleDiscardDispatch(dispatchId)
+                          }
+                          onOpenWorker={(workerId) =>
+                            current && openWorker(current.name, workerId)
                           }
                         />
                       ) : (
@@ -14686,6 +15283,56 @@ export default function App(): React.JSX.Element {
             </div>
             <div className="shrink-0 pb-3">
               <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
+                {currentDockWorkers.length > 0 && (
+                  <div className="worker-dock flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
+                    {currentDockWorkers.map((worker) => (
+                      <button
+                        key={worker.id}
+                        type="button"
+                        className="worker-dock-row flex items-center gap-2 rounded-lg px-2 py-1 text-left text-[13px] hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                        title={translate('ワーカーとの会話を開く')}
+                        onClick={() =>
+                          current && openWorker(current.name, worker.id)
+                        }
+                      >
+                        {worker.status === 'running' ? (
+                          <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                        ) : (
+                          <Workflow className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {translate('ワーカー「')}{worker.workerName}{translate('」')}</span>
+                        <span className="min-w-0 flex-1 truncate text-foreground">
+                          {worker.projectName}
+                        </span>
+                        {(worker.queuedBriefs ?? []).length > 0 && (
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {translate('送信待ち {count} 件', {
+                              count: (worker.queuedBriefs ?? []).length
+                            })}</span>
+                        )}
+                        <span
+                          className={cn(
+                            'shrink-0 text-xs',
+                            worker.lastTask?.status === 'failed'
+                              ? 'text-destructive'
+                              : 'text-muted-foreground'
+                          )}
+                        >
+                          {worker.status === 'running'
+                            ? translate('実行中')
+                            : worker.lastTask?.status === 'failed'
+                              ? translate('失敗')
+                              : worker.lastTask?.status === 'done'
+                                ? translate('完了')
+                                : worker.status === 'closed'
+                                  ? translate('終了')
+                                  : translate('待機中')}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {runningDispatches.length > 0 && (
                   <div className="background-strip flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
                     {runningDispatches.map((dispatch) => (

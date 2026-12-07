@@ -157,6 +157,16 @@ export type DispatchStatus = 'running' | 'done' | 'failed'
 export type DispatchOrigin = 'ui' | 'bot'
 
 /**
+ * Who actually wrote one task's brief (batch AF): the owner, the bot,
+ * or a parent worker. The record's `origin` names the WORKER's front
+ * door (fixed at its start); `sentBy` names each task's author, which
+ * is what the worker conversation view attributes briefs by. Absent
+ * on pre-batch-AF records — readers derive it from `origin` there
+ * ('ui' → owner, 'bot' → bot), the only signal those records kept.
+ */
+export type TaskSender = 'owner' | 'bot' | 'worker'
+
+/**
  * A persistent worker's lifecycle: `running` while a task executes,
  * `idle` when settled and addressable for a follow-up, `closed` when
  * a one-shot worker settled or the worker was stopped (a follow-up
@@ -171,6 +181,8 @@ export interface DispatchRecord {
   workerId?: string
   /** Who dispatched this task (absent on pre-worker-layer records: the UI). */
   origin?: DispatchOrigin
+  /** Who wrote this task's brief (batch AF; see TaskSender). */
+  sentBy?: TaskSender
   /** The dispatching bot's stable UUID: the identity that survives a rename. */
   botId: string
   botName: string
@@ -305,6 +317,16 @@ export interface WorkerInstance {
    */
   worktreeCleanedAt?: string
   status: WorkerStatus
+  /**
+   * Owner briefs queued while a task was running (batch AF): the
+   * worker conversation's send steers a busy worker by queueing —
+   * the per-task runners take one prompt, so the brief becomes the
+   * worker's next task the moment the current one settles (the
+   * drain in beginTask's completion path). Durable on the instance
+   * so a restart cannot lose an owner's words; a one-shot worker
+   * with briefs queued does not close ahead of them.
+   */
+  queuedBriefs?: { text: string; at: string }[]
   /** The latest provider session handle; the next task resumes it. */
   sessionId?: string
   /** How many tasks this worker has taken. */
@@ -426,7 +448,7 @@ export interface DecisionGate {
   /** The gate's resolution was delivered into a brief (consumed). */
   consumedAt?: string
   /** A first task held by this gate (worker-start --gate), begun at resolution. */
-  pendingTask?: { spec: string; model?: string | null }
+  pendingTask?: { spec: string; model?: string | null; sentBy?: TaskSender }
 }
 
 export function gatesDir(botName: string): string {
@@ -2198,6 +2220,12 @@ export interface StartWorkerOptions {
   project?: string
   task: string
   origin: DispatchOrigin
+  /**
+   * Who wrote the first task's brief (batch AF). Absent derives from
+   * the door: 'ui' → owner; the CLI → a worker when `parent` is set,
+   * the bot otherwise.
+   */
+  sentBy?: TaskSender
   /** One-shot workers close when their task settles (the UI dispatch shape). */
   oneShot?: boolean
   /** Per-call model override (Orca's worker-start --model); the definition's model otherwise. */
@@ -2396,7 +2424,7 @@ export class WorkerManager {
       workerId: string
       question: string
       options?: string[]
-      pendingTask?: { spec: string; model?: string | null }
+      pendingTask?: { spec: string; model?: string | null; sentBy?: TaskSender }
     }
   ): DecisionGate {
     const worker = readInstance(bot.name, options.workerId)
@@ -2474,10 +2502,15 @@ export class WorkerManager {
         gate.consumedAt = new Date().toISOString()
         writeGate(gate)
         this.beginTask(bot, def, worker, gate.pendingTask.spec, gate.pendingTask.model, {
-          gateResolution: gate
+          gateResolution: gate,
+          sentBy: gate.pendingTask.sentBy ?? 'bot'
         })
       }
     }
+    // Owner briefs the gate was holding back (batch AF) can start
+    // now — unless the gate's own held task just took the worker.
+    const drainBot = getBot(botName)
+    if (drainBot) this.drainQueuedBriefs(drainBot, gate.workerId)
     return gate
   }
 
@@ -2611,16 +2644,18 @@ export class WorkerManager {
       updatedAt: now
     }
     writeInstance(worker)
+    const sentBy: TaskSender =
+      options.sentBy ?? (options.origin === 'ui' ? 'owner' : options.parent ? 'worker' : 'bot')
     if (options.gate) {
       const gate = this.createGate(bot, {
         workerId: worker.id,
         question: options.gate.question,
         options: options.gate.options,
-        pendingTask: { spec, model: options.model ?? null }
+        pendingTask: { spec, model: options.model ?? null, sentBy }
       })
       return { worker: this.toWorkerSummary(worker), gate }
     }
-    const task = this.beginTask(bot, def, worker, spec, options.model)
+    const task = this.beginTask(bot, def, worker, spec, options.model, { sentBy })
     return { worker: this.toWorkerSummary(worker), task }
   }
 
@@ -2691,7 +2726,9 @@ export class WorkerManager {
     }
     writeInstance(worker)
     const task = this.beginTask(bot, def, worker, spec, options.model, {
-      retryOf: source.id
+      retryOf: source.id,
+      sentBy:
+        options.sentBy ?? (options.origin === 'ui' ? 'owner' : options.parent ? 'worker' : 'bot')
     })
     return { worker: this.toWorkerSummary(worker), task }
   }
@@ -2729,7 +2766,7 @@ export class WorkerManager {
     bot: BotDefinition,
     workerId: string,
     brief: string,
-    options: { interrupt?: boolean } = {}
+    options: { interrupt?: boolean; sentBy?: TaskSender } = {}
   ): Promise<DispatchSummary> {
     let worker = readInstance(bot.name, workerId)
     if (!worker || worker.botId !== bot.id) {
@@ -2762,7 +2799,89 @@ export class WorkerManager {
     const def = this.resolveWorkerDef(bot, worker.workerName)
     worker.status = 'running'
     writeInstance(worker)
-    return this.beginTask(bot, def, worker, spec, undefined)
+    return this.beginTask(bot, def, worker, spec, undefined, {
+      sentBy: options.sentBy ?? 'bot'
+    })
+  }
+
+  /**
+   * The owner's direct message to a worker (batch AF — the worker
+   * conversation's send): the words are the owner's own, recorded
+   * `sentBy: 'owner'` and delivered as a plain follow-up task. A
+   * worker with a task running cannot take the brief mid-run (the
+   * per-task runners read one prompt), so the brief queues durably
+   * on the instance and drains into the next task at the current
+   * one's settle — the session-layer queue Orca's worker chat and
+   * Manta's own bot chats both keep. A discarded worker refuses:
+   * its worktree is gone and there is nothing to talk to.
+   */
+  async sendOwnerMessage(
+    bot: BotDefinition,
+    workerId: string,
+    text: string
+  ): Promise<{ queued: boolean; task?: DispatchSummary }> {
+    const worker = readInstance(bot.name, workerId)
+    if (!worker || worker.botId !== bot.id) {
+      throw new Error(`Unknown worker: ${workerId}`)
+    }
+    if (worker.status === 'discarded') {
+      throw new Error(
+        `Worker ${workerId} was discarded (its worktree is gone); it cannot take new messages.`
+      )
+    }
+    const spec = this.validateTask(text)
+    if (this.liveTaskOf(bot.name, worker)) {
+      worker.queuedBriefs = [
+        ...(worker.queuedBriefs ?? []),
+        { text: spec, at: new Date().toISOString() }
+      ]
+      writeInstance(worker)
+      return { queued: true }
+    }
+    const task = await this.sendToWorker(bot, workerId, spec, { sentBy: 'owner' })
+    return { queued: false, task }
+  }
+
+  /**
+   * Start the head of a worker's queued owner briefs (batch AF), when
+   * the worker is free to take it: called when a task's run fully
+   * settles, when a gate resolves, and at launch for briefs a restart
+   * stranded. A pending gate holds the queue (its resolution path
+   * drains again); a full house re-queues the brief at the head.
+   */
+  drainQueuedBriefs(bot: BotDefinition, workerId: string): void {
+    const worker = readInstance(bot.name, workerId)
+    if (!worker || !(worker.queuedBriefs?.length)) return
+    if (worker.status === 'discarded') {
+      // Teardown already settled everything this worker had; the
+      // queued words have nowhere to go and do not outlive it.
+      worker.queuedBriefs = []
+      writeInstance(worker)
+      return
+    }
+    if (this.liveTaskOf(bot.name, worker)) return
+    if (this.pendingGateFor(bot.name, worker.id)) return
+    if (this.liveCountForBot(bot.name) >= MAX_LIVE_TASKS_PER_BOT) return
+    const [next, ...rest] = worker.queuedBriefs
+    worker.queuedBriefs = rest
+    worker.status = 'running'
+    writeInstance(worker)
+    try {
+      const def = this.resolveWorkerDef(bot, worker.workerName)
+      this.beginTask(bot, def, worker, next.text, undefined, { sentBy: 'owner' })
+    } catch {
+      // The brief could not start (its definition is gone, say): put
+      // it back at the head — the next settle or launch retries it,
+      // and the view keeps showing it as queued rather than lost.
+      const fresh = readInstance(bot.name, workerId)
+      if (fresh && fresh.status !== 'discarded') {
+        fresh.queuedBriefs = [next, ...(fresh.queuedBriefs ?? [])]
+        if (fresh.status === 'running' && !this.liveTaskOf(bot.name, fresh)) {
+          fresh.status = fresh.oneShot && !fresh.keepOpen ? 'closed' : 'idle'
+        }
+        writeInstance(fresh)
+      }
+    }
   }
 
   /** The task record currently executing on a worker, when one is live. */
@@ -2792,6 +2911,8 @@ export class WorkerManager {
       /** A post-restart continuation (batch L): the brief override carries the interruption note. */
       restartContinuation?: boolean
       briefOverride?: string
+      /** Who wrote this task's brief (batch AF); absent leaves the record unmarked. */
+      sentBy?: TaskSender
     } = {}
   ): DispatchSummary {
     // Decision gates (batch K): a pending gate on this worker blocks
@@ -2845,6 +2966,7 @@ export class WorkerManager {
       ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
+      ...(lineage.sentBy ? { sentBy: lineage.sentBy } : {}),
       task: spec,
       status: 'running',
       createdAt: new Date().toISOString()
@@ -2877,6 +2999,9 @@ export class WorkerManager {
       () => {
         this.liveRuns.delete(this.key(bot.name, record.id))
         markSettled()
+        // Owner briefs queued behind this task (batch AF) start now
+        // that the run is fully settled and its slot is free.
+        this.drainQueuedBriefs(bot, worker.id)
       }
     )
     return toSummary(record)
@@ -3044,6 +3169,15 @@ export class WorkerManager {
         // (batch K): a kept-open one-shot stays addressable (idle).
         worker.status = worker.oneShot && !worker.keepOpen ? 'closed' : 'idle'
       }
+      // Owner briefs queued DURING this run (batch AF) were written
+      // to the instance file by sendOwnerMessage while this closure
+      // held its older copy — writing the stale copy back would
+      // silently drop the owner's words, so the queue is re-read
+      // from disk and carried over before this write lands.
+      const freshInstance = readInstance(bot.name, worker.id)
+      if (freshInstance?.queuedBriefs?.length) {
+        worker.queuedBriefs = freshInstance.queuedBriefs
+      }
       writeInstance(worker)
       const summary = toSummary(record)
       this.emit(record)
@@ -3115,6 +3249,10 @@ export class WorkerManager {
         writeRecord(record)
         this.emit(record)
       }
+    }
+    if (worker.queuedBriefs?.length) {
+      keep(t('所有者からの送信待ちのメッセージがあるため、作業ツリーを残しました。'))
+      return
     }
     if (this.hasPendingPromptForTask(bot.name, record.id)) {
       keep(t('承認や質問の回答待ちがあるため、作業ツリーを残しました。'))
@@ -3264,17 +3402,30 @@ export class WorkerManager {
   resumeInterruptedWork(bots: BotDefinition[]): void {
     for (const bot of bots) {
       const dir = dispatchesDir(bot.name)
-      if (!existsSync(dir)) continue
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-        const record = readRecord(bot.name, entry.name.slice(0, -'.json'.length))
-        if (!record || record.status !== 'running') continue
-        if (this.liveRuns.has(this.key(bot.name, record.id))) continue
-        try {
-          this.resumeOneInterrupted(bot, record)
-        } catch {
-          // A failed resume leaves the record for the ordinary
-          // stale settle — interrupted, visible, never vanished.
+      if (existsSync(dir)) {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+          const record = readRecord(bot.name, entry.name.slice(0, -'.json'.length))
+          if (!record || record.status !== 'running') continue
+          if (this.liveRuns.has(this.key(bot.name, record.id))) continue
+          try {
+            this.resumeOneInterrupted(bot, record)
+          } catch {
+            // A failed resume leaves the record for the ordinary
+            // stale settle — interrupted, visible, never vanished.
+          }
+        }
+      }
+      // Owner briefs a restart stranded mid-queue (batch AF): their
+      // task settled (or was settled stale) while the app was down,
+      // so the drain that would have started them never ran.
+      for (const worker of listInstanceRecords(bot.name)) {
+        if (worker.queuedBriefs?.length) {
+          try {
+            this.drainQueuedBriefs(bot, worker.id)
+          } catch {
+            // One worker's drain must not stop the launch pass.
+          }
         }
       }
     }
@@ -3307,7 +3458,8 @@ export class WorkerManager {
       record.task
     const continuation = this.beginTask(bot, def, worker, record.task, undefined, {
       restartContinuation: true,
-      briefOverride: brief
+      briefOverride: brief,
+      ...(record.sentBy ? { sentBy: record.sentBy } : {})
     })
     // The original settles now, naming its continuation.
     record.status = 'failed'
@@ -3588,6 +3740,20 @@ export class WorkerManager {
         at: record.finishedAt
       })
       this.emit(record)
+    }
+    // A stale settle can free a worker whose owner briefs were
+    // queued behind the lost run (batch AF): start the head brief.
+    const bot = getBot(botName)
+    if (bot) {
+      for (const worker of listInstanceRecords(botName)) {
+        if (worker.queuedBriefs?.length) {
+          try {
+            this.drainQueuedBriefs(bot, worker.id)
+          } catch {
+            // One worker's drain must not break the listing.
+          }
+        }
+      }
     }
   }
 
