@@ -10,6 +10,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { agyAuthEnvironment, type AgyAuthSettings } from './agy-auth'
+import { ensureAgyKeychain } from './agy-keychain'
 import type { AccountIdentity, LoginStatus } from './auth'
 import type { AgentKind } from './bots'
 import type { ConfigSyncState } from './config-mirror'
@@ -264,6 +265,15 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
   }
   mkdirSync(dir, { recursive: true })
   writeJsonFileAtomic(join(dir, 'account.json'), account)
+  if (input.provider === 'antigravity') {
+    // Prepare the account's own login keychain from the start
+    // (agy-keychain.ts, batch Z): agy's first sign-in must find it
+    // already there, never meet the system "Keychain Not Found"
+    // dialog. Best-effort here — creation itself must not fail over
+    // it; every agy launch prepares again, and that is where a
+    // failure is surfaced to the owner.
+    void ensureAgyKeychain(input.name).catch(() => undefined)
+  }
   return account
 }
 
@@ -371,6 +381,9 @@ export async function deleteAccount(provider: AgentKind, name: string): Promise<
     // never blocks the removal.
     await deleteClaudeKeychainCredentials(dir)
   }
+  // An Antigravity account's keychain needs no such step: it lives
+  // inside the account folder (agy-keychain.ts, batch Z) and is
+  // removed with it below.
   rmSync(dir, { recursive: true, force: true })
 }
 

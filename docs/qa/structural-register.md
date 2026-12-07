@@ -133,7 +133,7 @@ drifts out of shape.
 | slash commands | reflected | /plan /clear /compact /fork /help /side /btw (batches F/K) |
 | model / effort chips | reflected | Scoped per conversation (batches M/N) |
 | queue / steer affordances | reflected | Queued-message list with steer and edit (batch F) |
-| cross-bot @-mention | not-adopted | Orca can @ a bot into any chat; Manta's multi-bot surface is the group chat (batch K) — flagged for the owner in the batch X result |
+| cross-bot @-mention | not-adopted | Orca can @ a bot into any chat; Manta's multi-bot surface is the group chat (batch K). Owner decision 2026-12-07: groups are sufficient — main-chat @-mention is NOT adopted. Closed. |
 
 ## titlebar
 

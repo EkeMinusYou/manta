@@ -19,6 +19,7 @@ import {
   type ClaudeAgentSdkModule
 } from './claude-sdk'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
+import { ensureAgyKeychain } from './agy-keychain'
 import {
   botDir,
   getBot,
@@ -1771,6 +1772,18 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     throw new WorkerFailure('Antigravity CLI (agy) was not found on this machine.', {
       kind: 'cli_missing'
     })
+  }
+  // The account's own login keychain must be prepared before agy
+  // starts (agy-keychain.ts, batch Z) — the same gate as the bot
+  // session's launch: an unprepared account home would surface the
+  // system "Keychain Not Found" dialog mid-run.
+  try {
+    await ensureAgyKeychain(opts.account)
+  } catch {
+    throw new WorkerFailure(
+      t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。'),
+      { kind: 'unknown' }
+    )
   }
   const args = ['acp']
   if (opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')

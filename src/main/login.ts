@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
 import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
 import { getAgyAuth } from './agy-auth'
+import { ensureAgyKeychain } from './agy-keychain'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   findDuplicateAccount,
@@ -210,7 +211,11 @@ class UrlScanner {
  * sign-in is `agy acp --login`, which — probed on the real machine
  * 2026-12-06 — runs over pipes, printing the Google sign-in URL and
  * accepting the pasted code on stdin. Bare `agy` (the TUI) still
- * needs a TTY, but it is never used for login.
+ * needs a TTY, but it is never used for login. An Antigravity start
+ * additionally waits for the account's own login keychain to be
+ * prepared (agy-keychain.ts, batch Z) before anything spawns: agy's
+ * credential lives in the macOS Keychain, and the account folder it
+ * resolves under has to hold one first.
  *
  * Manta never sees or stores the credentials themselves: the CLI writes
  * them, Manta only watches for their arrival via getLoginStatus, and
@@ -219,17 +224,25 @@ class UrlScanner {
 export class LoginManager {
   private processes = new Map<string, ChildProcess>()
   private cancelled = new Set<string>()
+  /**
+   * Antigravity targets whose keychain preparation is still running
+   * (batch Z): the login process spawns only once the account's own
+   * keychain exists and is unlocked, so a start during preparation is
+   * a duplicate, and a cancel during it is honored when it lands.
+   */
+  private preparing = new Set<string>()
+  private disposed = false
 
   constructor(private emit: (target: LoginTarget, event: LoginEvent) => void) {}
 
   isRunning(target: LoginTarget): boolean {
     const key = loginKey(target)
-    return this.processes.has(key)
+    return this.processes.has(key) || this.preparing.has(key)
   }
 
   start(target: LoginTarget): void {
     const key = loginKey(target)
-    if (this.processes.has(key)) return
+    if (this.processes.has(key) || this.preparing.has(key)) return
     // An agy account on an alternative sign-in method (batch L, F9)
     // has no browser flow to run: the API key is pasted in the panel
     // (saved sealed), and Agent Platform reads this Mac's ADC file.
@@ -269,6 +282,52 @@ export class LoginManager {
       })
       return
     }
+    // Antigravity only: the account's own login keychain must exist
+    // and be unlocked before agy starts (agy-keychain.ts, batch Z).
+    // Without it, agy's first credential save meets the system
+    // "Keychain Not Found" dialog — the flow must fail here, in the
+    // owner's language, instead of spawning into that.
+    if (target.provider === 'antigravity') {
+      this.preparing.add(key)
+      void ensureAgyKeychain(target.name).then(
+        () => {
+          this.preparing.delete(key)
+          if (this.disposed) return
+          if (this.cancelled.delete(key)) {
+            void getLoginStatus(target.provider, target.name).then((status) => {
+              this.emit(target, {
+                type: 'done',
+                ok: false,
+                status,
+                message: t('ログインをキャンセルしました。')
+              })
+            })
+            return
+          }
+          this.spawnLogin(target, binary)
+        },
+        () => {
+          this.preparing.delete(key)
+          this.cancelled.delete(key)
+          if (this.disposed) return
+          void getLoginStatus(target.provider, target.name).then((status) => {
+            this.emit(target, {
+              type: 'done',
+              ok: false,
+              status,
+              message: t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。')
+            })
+          })
+        }
+      )
+      return
+    }
+    this.spawnLogin(target, binary)
+  }
+
+  /** Spawn the login process and wire its judgement (see the class comment). */
+  private spawnLogin(target: LoginTarget, binary: string): void {
+    const key = loginKey(target)
     this.cancelled.delete(key)
     // The credential snapshot is taken before the process starts
     // (Orca snapshots before spawn): the completion judgement at the
@@ -382,8 +441,12 @@ export class LoginManager {
   cancel(target: LoginTarget): void {
     const key = loginKey(target)
     const proc = this.processes.get(key)
-    if (!proc) return
+    // A cancel during keychain preparation (batch Z) has no process
+    // to kill yet: the flag alone is the instruction, and the
+    // preparation's continuation honors it instead of spawning.
+    if (!proc && !this.preparing.has(key)) return
     this.cancelled.add(key)
+    if (!proc) return
     proc.kill('SIGTERM')
     setTimeout(() => {
       if (this.processes.get(key) === proc) proc.kill('SIGKILL')
@@ -391,6 +454,8 @@ export class LoginManager {
   }
 
   disposeAll(): void {
+    this.disposed = true
+    for (const key of this.preparing) this.cancelled.add(key)
     for (const [key, proc] of this.processes) {
       this.cancelled.add(key)
       proc.kill('SIGTERM')

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
+import { ensureAgyKeychainSync } from './agy-keychain'
 import {
   agentEnv,
   botDir,
@@ -5271,6 +5272,23 @@ class AgySession implements BotSession {
         type: 'error',
         message: t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
+      })
+      this.emit({ type: 'turn_end' })
+      return null
+    }
+    // The account's own login keychain must be prepared before agy
+    // starts (agy-keychain.ts, batch Z): agy's credential lives in
+    // the macOS Keychain under this account's HOME, and an unprepared
+    // home surfaces the system "Keychain Not Found" dialog instead
+    // of a sign-in. A preparation failure ends the turn here, in the
+    // owner's language — agy never spawns into it.
+    try {
+      ensureAgyKeychainSync(this.bot.account)
+    } catch {
+      this.emit({
+        type: 'error',
+        message: t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。'),
+        failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
       return null
