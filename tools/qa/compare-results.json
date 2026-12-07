@@ -1,0 +1,159 @@
+{
+  "generatedAt": "2026-12-07T01:13:57.499Z",
+  "facts": [
+    {
+      "surface": "sidebar",
+      "fact": "Sidebar width is user-resizable and persisted",
+      "orca": {
+        "value": "width held in the UI store with a setSidebarWidth action (drag-resizable, persisted in store)",
+        "evidence": "store/slices/ui/ui-slice-agent-actions.ts"
+      },
+      "manta": {
+        "value": "SidebarResizeHandle + persisted sidebarWidth (batch M)",
+        "evidence": "src/renderer/src/App.tsx"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "sidebar",
+      "fact": "Bot list can be searched",
+      "orca": {
+        "value": "yes — a dedicated BotSidebarSearch component",
+        "evidence": "components/bots/BotSidebarSearch.tsx"
+      },
+      "manta": {
+        "value": "yes — sidebar search (placeholder 「Bot を検索」)",
+        "evidence": "src/renderer/src/App.tsx"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "sidebar",
+      "fact": "What the sidebar lists",
+      "orca": {
+        "value": "workspace/bot navigation with a bot chats tree (BotSidebarChats, BotSidebarOlderChats)",
+        "evidence": "components/bots/"
+      },
+      "manta": {
+        "value": "flat bot list + グループ section; conversations live in the bot panel 会話 tab",
+        "evidence": "src/renderer/src/App.tsx"
+      },
+      "verdict": "differs-by-design",
+      "note": "Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch."
+    },
+    {
+      "surface": "chat",
+      "fact": "Model picker in the composer",
+      "orca": {
+        "value": "yes — structured chats offer a picker fed by per-provider catalogs",
+        "evidence": "src/shared/agent-session/options/catalog-providers/"
+      },
+      "manta": {
+        "value": "yes — model chip fed by live resolution (batch M)",
+        "evidence": "src/renderer/src/App.tsx .model-chip"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "chat",
+      "fact": "Effort (reasoning depth) picker",
+      "orca": {
+        "value": "yes — reasoning effort is part of the agent-session options",
+        "evidence": "src/shared/agent-session/options/codex-message-compiler.ts"
+      },
+      "manta": {
+        "value": "yes — effort chip next to the model chip (batch M)",
+        "evidence": "src/renderer/src/App.tsx .effort-chip"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "chat",
+      "fact": "Permission mode is changeable per conversation",
+      "orca": {
+        "value": "yes — four modes with per-conversation stickiness",
+        "evidence": "Orca docs / bot panel (gap audit S1)"
+      },
+      "manta": {
+        "value": "yes — permission chip with four modes (batch E)",
+        "evidence": "src/renderer/src/App.tsx .permission-chip"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "panel",
+      "fact": "Bot panel tabs / shape",
+      "orca": {
+        "value": "the bot panel rides the shared right sidebar; the fixture frames its real tabs over Activity / Chats (tab ids: bot-cos, bot-activity, bot-chats)",
+        "evidence": "component-fixtures/fixture-bot-panel.tsx"
+      },
+      "manta": {
+        "value": "bot-dedicated right panel with tabs: アクティビティ (activity) / アイテム (items) / 会話 (chats) / 記憶 (memory) / 詳細 (details)",
+        "evidence": "src/renderer/src/App.tsx panel tab array"
+      },
+      "verdict": "differs-by-design",
+      "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly."
+    },
+    {
+      "surface": "panel",
+      "fact": "Panel width is user-resizable",
+      "orca": {
+        "value": "the right sidebar shell takes its width from layout state (see component)",
+        "evidence": "components/right-sidebar/RightSidebar.tsx"
+      },
+      "manta": {
+        "value": "yes — PanelResizeHandle + persisted panelWidth (batch Q)",
+        "evidence": "src/renderer/src/App.tsx .bot-panel"
+      },
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "surface": "settings",
+      "fact": "Accounts are a settings entity",
+      "orca": {
+        "value": "no account entity in bot types — bots ride detected host CLI logins",
+        "evidence": "bot types source"
+      },
+      "manta": {
+        "value": "yes — first-class accounts page; bots reference an account (physical separation)",
+        "evidence": "src/renderer/src/App.tsx settings nav アカウント"
+      },
+      "verdict": "differs-by-design",
+      "note": "The physical-separation invariant is Manta’s reason to exist; Orca deliberately has no account entity."
+    },
+    {
+      "surface": "settings",
+      "fact": "Where bot settings live",
+      "orca": {
+        "value": "bot settings open from the bot panel/sidebar (bot-settings-open.ts)",
+        "evidence": "components/bots/bot-settings-open.ts"
+      },
+      "manta": {
+        "value": "a full settings shell (sidebar nav: 全般 + per-bot pages)",
+        "evidence": "src/renderer/src/App.tsx .settings-view-shell"
+      },
+      "verdict": "differs-by-design",
+      "note": "Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped."
+    },
+    {
+      "surface": "create",
+      "fact": "Creation dialog fields",
+      "orca": {
+        "value": "name field + agent/host launch picker, composed from sub-pickers; i18n keys in the dialog: title, name, validation.addName; no named-account entity (bots ride host CLI logins)",
+        "evidence": "components/bots/NewBotDialog.tsx"
+      },
+      "manta": {
+        "value": "name, purpose, agent, permission, model, account (新規ログイン or existing); effort added by batch N",
+        "evidence": "src/renderer/src/App.tsx NewBotDialog"
+      },
+      "verdict": "differs-by-design",
+      "note": "The account choice is the physical-separation invariant surfacing in the flow; the streamlined add-flow (batch: add-flow fix) keeps it to one select."
+    }
+  ]
+}

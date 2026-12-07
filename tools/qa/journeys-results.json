@@ -1,0 +1,223 @@
+{
+  "generatedAt": "2026-12-07T01:13:57.242Z",
+  "harnessError": null,
+  "journeys": [
+    {
+      "id": "a",
+      "title": "Create a bot and reach a sendable chat",
+      "steps": [
+        {
+          "journey": "a",
+          "step": "open the new-bot dialog",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "a",
+          "step": "type a bot name",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "a",
+          "step": "submit creation",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "a",
+          "step": "open the new bot",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "a",
+          "step": "composer is sendable after typing",
+          "ok": true,
+          "notes": []
+        }
+      ]
+    },
+    {
+      "id": "b",
+      "title": "Change model + effort from the composer chips",
+      "steps": [
+        {
+          "journey": "b",
+          "step": "select bot claude-main",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "b",
+          "step": "open the model chip menu",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "b",
+          "step": "pick a different model",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "b",
+          "step": "open the effort chip menu",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "b",
+          "step": "pick an effort level",
+          "ok": true,
+          "notes": []
+        }
+      ]
+    },
+    {
+      "id": "c",
+      "title": "Edit a memory fact",
+      "steps": [
+        {
+          "journey": "c",
+          "step": "select bot claude-main",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "c",
+          "step": "open the bot panel",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "c",
+          "step": "switch to the memory tab",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "c",
+          "step": "open the fact editor",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "c",
+          "step": "save an edited fact",
+          "ok": true,
+          "notes": []
+        }
+      ]
+    },
+    {
+      "id": "d",
+      "title": "Create a schedule",
+      "steps": [
+        {
+          "journey": "d",
+          "step": "select bot claude-main",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "open settings",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "the inline add form is on the page",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "fill and save the schedule",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "back to chat",
+          "ok": true,
+          "notes": []
+        }
+      ]
+    },
+    {
+      "id": "f",
+      "title": "Find where to re-login for a signed-out bot",
+      "steps": [
+        {
+          "journey": "f",
+          "step": "select bot codex-sub",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "f",
+          "step": "a login path is visible or one click away",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "f",
+          "step": "open the login panel",
+          "ok": true,
+          "notes": []
+        }
+      ]
+    },
+    {
+      "id": "e",
+      "title": "Dispatch a worker",
+      "steps": [
+        {
+          "journey": "e",
+          "step": "select bot claude-main",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "e",
+          "step": "open the dispatch panel",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "e",
+          "step": "form fields are labeled in Japanese",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "e",
+          "step": "fill the dispatch task",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "e",
+          "step": "submit the dispatch and get visible feedback",
+          "ok": false,
+          "notes": [
+            "no-visible-change: expected state never appeared: a worker card, an error line, or a running turn appears after submitting",
+            "after-screenshot timed out (renderer busy)"
+          ]
+        }
+      ]
+    }
+  ],
+  "holes": [
+    {
+      "source": "journey",
+      "journey": "e",
+      "step": "submit the dispatch and get visible feedback",
+      "kind": "no-visible-change",
+      "detail": "expected state never appeared: a worker card, an error line, or a running turn appears after submitting",
+      "capture": "j-e2-dispatched"
+    }
+  ]
+}

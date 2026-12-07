@@ -1,0 +1,54 @@
+{
+  "unexplained": [],
+  "explained": [
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 9370,
+      "snippet": "placeholder=\"font-family\"",
+      "message": "English copy leftover (attribute placeholder)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 9559,
+      "snippet": "github.com/EkeMinusYou/manta",
+      "message": "English copy leftover (JSX text)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 9567,
+      "snippet": "THIRD-PARTY-NOTICES.md",
+      "message": "English copy leftover (JSX text)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 9596,
+      "snippet": "<SettingsGroup\n                      title=\"Bot\"",
+      "message": "English copy leftover (nav/section label)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 9775,
+      "snippet": "placeholder=\"/Users/you/src/project\"",
+      "message": "English copy leftover (attribute placeholder)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 11498,
+      "snippet": "title=\"Enter\"",
+      "message": "English copy leftover (attribute title)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 11615,
+      "snippet": "title=\"Enter\"",
+      "message": "English copy leftover (attribute title)"
+    }
+  ]
+}
