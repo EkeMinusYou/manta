@@ -17,7 +17,7 @@ import {
   loadClaudeAgentSdk,
   type ClaudeAgentSdkModule
 } from './claude-sdk'
-import { resolveAgentBinary, spawnPath } from './agents'
+import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import {
   botDir,
   getBot,
@@ -54,6 +54,8 @@ import {
   buildAcpFormContent,
   capToolDetail,
   claudeDenyMessage,
+  extraArgsRecord,
+  parseExtraAgentArgs,
   codexDecisionReply,
   codexMcpApprovalReply,
   codexMcpToolApprovalOffered,
@@ -71,7 +73,7 @@ import {
 import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
 import { resolveProjectEnv } from './project-env'
-import { getOrchestrationSettings } from './settings'
+import { agentDefaultArgs, getOrchestrationSettings } from './settings'
 
 /**
  * Journal a worker line, honouring the journal's integrity contract:
@@ -318,6 +320,16 @@ export interface WorkerSummary extends WorkerInstance {
 export interface WorkerReadResult {
   worker: WorkerSummary
   tasks: DispatchSummary[]
+}
+
+/** One row of the cleanup activity list (batch R; workers.ts cleanupActivity). */
+export interface WorkerCleanupActivity {
+  botName: string
+  workerName: string
+  outcome: 'cleaned' | 'kept' | 'released'
+  at: string
+  /** Why the worktree remains, for a 'kept' row (the record's own words). */
+  reason?: string
 }
 
 type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
@@ -880,7 +892,12 @@ interface RunOptions {
 
 function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    // The provider base (agents.ts agentBaseEnv: shell inheritance
+    // or the minimal set, the provider's default env — batch R,
+    // Orca's `agentDefaultEnv` — and the proxy) under the account
+    // pinning and the project env, exactly the session precedence
+    // with the project layer on top.
+    ...agentBaseEnv(opts.agent),
     ...accountEnv(opts.agent, opts.account),
     // The project's environment rides last among the inherited sets
     // (batch L, F8) — but the reserved-name guard in project-env.ts
@@ -918,7 +935,7 @@ function armTimeout(watch: ChildWatch): void {
 
 function timeoutFailure(): WorkerFailure {
   return new WorkerFailure(
-    `Worker timed out after ${WORKER_TIMEOUT_MS / 60000} minutes and was stopped.`,
+    `ワーカーが ${WORKER_TIMEOUT_MS / 60000} 分でタイムアウトし、停止しました。`,
     { kind: 'unknown' }
   )
 }
@@ -1056,8 +1073,26 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
         pathToClaudeCodeExecutable: binary,
         ...(opts.model ? { model: opts.model } : {}),
         ...(resume ? { resume } : {}),
+        // The provider's host default args (batch R; Orca's
+        // `agentDefaultArgs`) ride in the SDK's record form, under
+        // the mode's own extra args (the skip-permissions flag wins
+        // its key, as in the session launch).
+        ...(agentDefaultArgs('claude-code')
+          ? {
+              extraArgs: {
+                ...extraArgsRecord(
+                  parseExtraAgentArgs(agentDefaultArgs('claude-code'))
+                ),
+                ...(opts.permissionMode === 'full-access'
+                  ? { 'dangerously-skip-permissions': null }
+                  : {})
+              }
+            }
+          : opts.permissionMode === 'full-access'
+            ? { extraArgs: { 'dangerously-skip-permissions': null } }
+            : {}),
         ...(opts.permissionMode === 'full-access'
-          ? { extraArgs: { 'dangerously-skip-permissions': null } }
+          ? {}
           : opts.permissionMode === 'accept-edits'
             ? { permissionMode: 'acceptEdits' as const }
             : opts.permissionMode === 'auto'
@@ -1311,7 +1346,12 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     })
   }
   const watch: ChildWatch = { child: null, timedOut: false, timer: null }
-  const child = spawn(binary, ['app-server'], {
+  // The provider's host default args (batch R) ride as global CLI
+  // args ahead of the subcommand, the session launch's shape.
+  const defaultTokens = agentDefaultArgs('codex')
+    ? parseExtraAgentArgs(agentDefaultArgs('codex'))
+    : []
+  const child = spawn(binary, [...defaultTokens, 'app-server'], {
     cwd: opts.cwd,
     env: runEnv(opts),
     detached: true
@@ -1357,7 +1397,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   let peer: AcpPeer | null = null
   child.on('exit', (code) => {
     peer?.close()
-    finishTurn({ status: 'exited', message: `code ${code ?? 'unknown'}` })
+    finishTurn({ status: 'exited', message: `コード ${code ?? '不明'}` })
   })
 
   peer = new AcpPeer(child, {
@@ -1733,6 +1773,11 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   }
   const args = ['acp']
   if (opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')
+  // The provider's host default args (batch R) append to the launch
+  // line, the session launch's shape.
+  if (agentDefaultArgs('antigravity')) {
+    args.push(...parseExtraAgentArgs(agentDefaultArgs('antigravity')))
+  }
   const watch: ChildWatch = { child: null, timedOut: false, timer: null }
   const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
   watch.child = child
@@ -2856,7 +2901,15 @@ export class WorkerManager {
           // restart resume re-enters here): an existing tree is the
           // worker's, not a collision.
           if (!existsSync(workdir)) {
-            await git(root, ['worktree', 'add', '-b', branch, workdir, 'HEAD'])
+            // The project's base ref (batch R; Orca's §18
+            // `worktreeBaseRef`) names where the tree is cut from;
+            // absent, the project's current HEAD — the default the
+            // host always used.
+            const projectForBase = bot.projects.find(
+              (entry) => entry.path === record.projectPath
+            )
+            const baseRef = projectForBase?.worktreeBaseRef ?? 'HEAD'
+            await git(root, ['worktree', 'add', '-b', branch, workdir, baseRef])
           }
           worker.workdir = workdir
           worker.branch = branch
@@ -3103,6 +3156,76 @@ export class WorkerManager {
         }
       }
     }
+  }
+
+  /**
+   * Automatic worker release (batch R; Orca's
+   * `orchestrationWorkerAutoReleaseEnabled`): while the host toggle
+   * is on, the cleanup pass also releases workers that are sitting
+   * idle with every task settled — the manual worker-release, done
+   * by the sweep. Kept-open workers are the owner's explicit hold
+   * and are never auto-released; a worker with a live task is not
+   * idle by definition. Runs inside the same pass as the worktree
+   * sweep (launch + the owner's manual cleanup run).
+   */
+  async autoReleaseIdleWorkers(bots: BotDefinition[]): Promise<void> {
+    if (!getOrchestrationSettings().workerAutoReleaseEnabled) return
+    for (const bot of bots) {
+      for (const worker of listInstanceRecords(bot.name)) {
+        if (worker.status !== 'idle' || worker.keepOpen) continue
+        if (this.liveTaskOf(bot.name, worker)) continue
+        try {
+          await this.releaseWorker(bot.name, worker.id)
+        } catch {
+          // One worker's release never blocks the others.
+        }
+      }
+    }
+  }
+
+  /**
+   * The cleanup activity list (batch R; Orca's §17 manual/activity
+   * rows): what the sweeps did, newest first — worktrees cleaned,
+   * worktrees kept (with the recorded reason), and workers released.
+   * Derived from the records themselves, so it shows the boot sweep
+   * and manual runs alike; nothing extra is persisted for it.
+   */
+  cleanupActivity(bots: BotDefinition[]): WorkerCleanupActivity[] {
+    const entries: WorkerCleanupActivity[] = []
+    for (const bot of bots) {
+      for (const worker of listInstanceRecords(bot.name)) {
+        if (worker.worktreeCleanedAt) {
+          entries.push({
+            botName: bot.name,
+            workerName: worker.workerName,
+            outcome: 'cleaned',
+            at: worker.worktreeCleanedAt
+          })
+        }
+        if (worker.releasedAt) {
+          entries.push({
+            botName: bot.name,
+            workerName: worker.workerName,
+            outcome: 'released',
+            at: worker.releasedAt
+          })
+        }
+        const tasks = this.taskRecordsOf(bot.name, worker.id)
+        const last = tasks[tasks.length - 1]
+        if (last?.worktreeKeptReason && !worker.worktreeCleanedAt) {
+          entries.push({
+            botName: bot.name,
+            workerName: worker.workerName,
+            outcome: 'kept',
+            at: last.finishedAt ?? last.createdAt,
+            reason: last.worktreeKeptReason
+          })
+        }
+      }
+    }
+    return entries
+      .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+      .slice(0, 50)
   }
 
   /**

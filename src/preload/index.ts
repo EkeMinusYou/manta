@@ -1,4 +1,7 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'electron'
+
+/** The window's current zoom level, stepped by the zoom bridge methods. */
+let zoomLevel = 0
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { AgentAvailability } from '../main/agents'
 import type { AccountIdentity, LoginStatus } from '../main/auth'
@@ -79,7 +82,17 @@ import type {
   GroupJournalLine
 } from '../main/groups'
 import type { HostMcpServer, McpServerConfig } from '../main/mcp'
-import type { OrchestrationSettings } from '../main/settings'
+import type {
+  AgentHostSettings,
+  ChatBehaviorSettings,
+  GlobalNotificationSettings,
+  HostAppearanceSettings,
+  OrchestrationSettings,
+  PromptCacheSettings,
+  ProxySettings
+} from '../main/settings'
+import type { BotScheduleListing } from '../main/schedules'
+import type { WorkerCleanupActivity } from '../main/workers'
 import type {
   BotItemEvent,
   BotItemStatus,
@@ -127,6 +140,14 @@ export type {
   HostMcpServer,
   McpServerConfig,
   OrchestrationSettings,
+  AgentHostSettings,
+  BotScheduleListing,
+  ChatBehaviorSettings,
+  GlobalNotificationSettings,
+  HostAppearanceSettings,
+  PromptCacheSettings,
+  ProxySettings,
+  WorkerCleanupActivity,
   SkillSurfaceRow,
   PermissionChoice,
   PermissionMode,
@@ -284,6 +305,57 @@ export interface MantaApi {
   setSidebarWidth: (width: number) => Promise<number>
   getPanelWidth: () => Promise<number>
   setPanelWidth: (width: number) => Promise<number>
+  // Batch R (settings parity): host agent rows and global settings.
+  getAgentSettings: (
+    kind: AgentKind
+  ) => Promise<{ settings: AgentHostSettings; resolvedPath: string | null }>
+  setAgentSettings: (
+    kind: AgentKind,
+    patch: Partial<AgentHostSettings>
+  ) => Promise<{ settings: AgentHostSettings; resolvedPath: string | null }>
+  getDefaultAgent: () => Promise<AgentKind | null>
+  setDefaultAgent: (kind: AgentKind | null) => Promise<unknown>
+  getBotsEnabled: () => Promise<boolean>
+  setBotsEnabled: (enabled: boolean) => Promise<boolean>
+  getNotificationSettings: () => Promise<GlobalNotificationSettings>
+  setNotificationSettings: (
+    patch: Partial<GlobalNotificationSettings>
+  ) => Promise<GlobalNotificationSettings>
+  sendTestNotification: () => Promise<void>
+  getChatBehavior: () => Promise<ChatBehaviorSettings>
+  setChatBehavior: (patch: Partial<ChatBehaviorSettings>) => Promise<ChatBehaviorSettings>
+  getHostAppearance: () => Promise<HostAppearanceSettings>
+  setHostAppearance: (
+    patch: Partial<HostAppearanceSettings>
+  ) => Promise<HostAppearanceSettings>
+  getProxySettings: () => Promise<ProxySettings>
+  setProxySettings: (patch: Partial<ProxySettings>) => Promise<ProxySettings>
+  getPromptCacheSettings: () => Promise<PromptCacheSettings>
+  setPromptCacheSettings: (
+    patch: Partial<PromptCacheSettings>
+  ) => Promise<PromptCacheSettings>
+  getHttp1Compatibility: () => Promise<boolean>
+  setHttp1Compatibility: (enabled: boolean) => Promise<unknown>
+  getIdleStopMinutes: () => Promise<number>
+  setIdleStopMinutes: (minutes: number) => Promise<unknown>
+  reorderAccounts: (provider: AgentKind, names: string[]) => Promise<string[]>
+  setBotIdleStop: (botName: string, minutes: number | null) => Promise<BotSummary>
+  setBotIdleCompaction: (botName: string, on: boolean) => Promise<BotSummary>
+  setBotAvatarColor: (botName: string, color: string | null) => Promise<BotSummary>
+  setBotItemsStaleDays: (botName: string, days: number) => Promise<BotSummary>
+  getBotSoul: (botName: string) => Promise<{ text: string; revisions: number }>
+  setBotSoul: (
+    botName: string,
+    text: string
+  ) => Promise<{ text: string; revisions: number }>
+  listAllSchedules: () => Promise<BotScheduleListing[]>
+  cleanupWorkersNow: () => Promise<WorkerCleanupActivity[]>
+  listCleanupActivity: () => Promise<WorkerCleanupActivity[]>
+  getSessionActivity: (
+    botName: string
+  ) => Promise<{ lastActivityAt: number | null }>
+  exportDiagnostics: () => Promise<string | null>
+  openDevTools: () => Promise<void>
   setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
   setBotPermissionMode: (botName: string, choice: PermissionChoice) => Promise<BotSummary>
   setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<void>
@@ -562,6 +634,11 @@ export interface MantaApi {
   onItemsEvent: (callback: (payload: ItemsEventPayload) => void) => () => void
   onProposalsEvent: (callback: () => void) => () => void
   onFocusBot: (callback: (payload: FocusBotPayload) => void) => () => void
+  onCloseRequested: (callback: () => void) => () => void
+  confirmClose: () => Promise<void>
+  zoomIn: () => Promise<number>
+  zoomOut: () => Promise<number>
+  zoomReset: () => Promise<number>
 }
 
 const api: MantaApi = {
@@ -582,6 +659,85 @@ const api: MantaApi = {
   getPanelWidth: () => ipcRenderer.invoke('app:getPanelWidth') as Promise<number>,
   setPanelWidth: (width) =>
     ipcRenderer.invoke('app:setPanelWidth', width) as Promise<number>,
+  getAgentSettings: (kind) =>
+    ipcRenderer.invoke('app:getAgentSettings', kind) as Promise<{
+      settings: AgentHostSettings
+      resolvedPath: string | null
+    }>,
+  setAgentSettings: (kind, patch) =>
+    ipcRenderer.invoke('app:setAgentSettings', kind, patch) as Promise<{
+      settings: AgentHostSettings
+      resolvedPath: string | null
+    }>,
+  getDefaultAgent: () =>
+    ipcRenderer.invoke('app:getDefaultAgent') as Promise<AgentKind | null>,
+  setDefaultAgent: (kind) => ipcRenderer.invoke('app:setDefaultAgent', kind),
+  getBotsEnabled: () => ipcRenderer.invoke('app:getBotsEnabled') as Promise<boolean>,
+  setBotsEnabled: (enabled) =>
+    ipcRenderer.invoke('app:setBotsEnabled', enabled) as Promise<boolean>,
+  getNotificationSettings: () =>
+    ipcRenderer.invoke('app:getNotificationSettings') as Promise<GlobalNotificationSettings>,
+  setNotificationSettings: (patch) =>
+    ipcRenderer.invoke('app:setNotificationSettings', patch) as Promise<GlobalNotificationSettings>,
+  sendTestNotification: () =>
+    ipcRenderer.invoke('notifications:test') as Promise<void>,
+  getChatBehavior: () =>
+    ipcRenderer.invoke('app:getChatBehavior') as Promise<ChatBehaviorSettings>,
+  setChatBehavior: (patch) =>
+    ipcRenderer.invoke('app:setChatBehavior', patch) as Promise<ChatBehaviorSettings>,
+  getHostAppearance: () =>
+    ipcRenderer.invoke('app:getHostAppearance') as Promise<HostAppearanceSettings>,
+  setHostAppearance: (patch) =>
+    ipcRenderer.invoke('app:setHostAppearance', patch) as Promise<HostAppearanceSettings>,
+  getProxySettings: () =>
+    ipcRenderer.invoke('app:getProxySettings') as Promise<ProxySettings>,
+  setProxySettings: (patch) =>
+    ipcRenderer.invoke('app:setProxySettings', patch) as Promise<ProxySettings>,
+  getPromptCacheSettings: () =>
+    ipcRenderer.invoke('app:getPromptCacheSettings') as Promise<PromptCacheSettings>,
+  setPromptCacheSettings: (patch) =>
+    ipcRenderer.invoke('app:setPromptCacheSettings', patch) as Promise<PromptCacheSettings>,
+  getHttp1Compatibility: () =>
+    ipcRenderer.invoke('app:getHttp1Compatibility') as Promise<boolean>,
+  setHttp1Compatibility: (enabled) =>
+    ipcRenderer.invoke('app:setHttp1Compatibility', enabled),
+  getIdleStopMinutes: () =>
+    ipcRenderer.invoke('app:getIdleStopMinutes') as Promise<number>,
+  setIdleStopMinutes: (minutes) =>
+    ipcRenderer.invoke('app:setIdleStopMinutes', minutes),
+  reorderAccounts: (provider, names) =>
+    ipcRenderer.invoke('accounts:reorder', provider, names) as Promise<string[]>,
+  setBotIdleStop: (botName, minutes) =>
+    ipcRenderer.invoke('bots:setIdleStop', botName, minutes) as Promise<BotSummary>,
+  setBotIdleCompaction: (botName, on) =>
+    ipcRenderer.invoke('bots:setIdleCompaction', botName, on) as Promise<BotSummary>,
+  setBotAvatarColor: (botName, color) =>
+    ipcRenderer.invoke('bots:setAvatarColor', botName, color) as Promise<BotSummary>,
+  setBotItemsStaleDays: (botName, days) =>
+    ipcRenderer.invoke('bots:setItemsStaleDays', botName, days) as Promise<BotSummary>,
+  getBotSoul: (botName) =>
+    ipcRenderer.invoke('bots:getSoul', botName) as Promise<{
+      text: string
+      revisions: number
+    }>,
+  setBotSoul: (botName, text) =>
+    ipcRenderer.invoke('bots:setSoul', botName, text) as Promise<{
+      text: string
+      revisions: number
+    }>,
+  listAllSchedules: () =>
+    ipcRenderer.invoke('schedules:listAll') as Promise<BotScheduleListing[]>,
+  cleanupWorkersNow: () =>
+    ipcRenderer.invoke('workers:cleanupNow') as Promise<WorkerCleanupActivity[]>,
+  listCleanupActivity: () =>
+    ipcRenderer.invoke('workers:cleanupActivity') as Promise<WorkerCleanupActivity[]>,
+  getSessionActivity: (botName) =>
+    ipcRenderer.invoke('session:activity', botName) as Promise<{
+      lastActivityAt: number | null
+    }>,
+  exportDiagnostics: () =>
+    ipcRenderer.invoke('app:exportDiagnostics') as Promise<string | null>,
+  openDevTools: () => ipcRenderer.invoke('app:openDevTools') as Promise<void>,
   setBotPaused: (botName, paused) =>
     ipcRenderer.invoke('bots:setPaused', botName, paused) as Promise<BotSummary>,
   setBotPermissionMode: (botName, choice) =>
@@ -956,6 +1112,29 @@ const api: MantaApi = {
       callback(payload)
     ipcRenderer.on('app:focusBot', handler)
     return () => ipcRenderer.removeListener('app:focusBot', handler)
+  },
+  onCloseRequested: (callback) => {
+    const handler = (): void => callback()
+    ipcRenderer.on('app:closeRequested', handler)
+    return () => ipcRenderer.removeListener('app:closeRequested', handler)
+  },
+  confirmClose: () => ipcRenderer.invoke('app:confirmClose') as Promise<void>,
+  // Window zoom (batch R keybindings): webFrame lives in the
+  // preload, so the levels are kept here — step, and reset to 0.
+  zoomIn: () => {
+    zoomLevel = Math.min(3, zoomLevel + 0.5)
+    webFrame.setZoomLevel(zoomLevel)
+    return Promise.resolve(zoomLevel)
+  },
+  zoomOut: () => {
+    zoomLevel = Math.max(-3, zoomLevel - 0.5)
+    webFrame.setZoomLevel(zoomLevel)
+    return Promise.resolve(zoomLevel)
+  },
+  zoomReset: () => {
+    zoomLevel = 0
+    webFrame.setZoomLevel(0)
+    return Promise.resolve(0)
   }
 }
 

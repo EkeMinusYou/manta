@@ -342,6 +342,28 @@ function normalizeSchedule(raw: unknown): ScheduleDefinition | null {
   }
 }
 
+/** One bot's schedules, dressed for the cross-bot automations pane. */
+export interface BotScheduleListing {
+  botName: string
+  schedule: ScheduleDefinition
+}
+
+/**
+ * Every bot's schedules in one list (batch R; the global
+ * Automations pane): the pane reads through this and writes through
+ * the same per-bot functions it always used — the store stays
+ * per-bot, only the view is global.
+ */
+export function listAllSchedules(botNames: readonly string[]): BotScheduleListing[] {
+  const listings: BotScheduleListing[] = []
+  for (const botName of botNames) {
+    for (const schedule of listSchedules(botName)) {
+      listings.push({ botName, schedule })
+    }
+  }
+  return listings
+}
+
 /** Read a bot's schedules; a missing or malformed file reads as none. */
 export function listSchedules(botName: string): ScheduleDefinition[] {
   const path = schedulesPath(botName)
@@ -1010,6 +1032,21 @@ export interface SchedulerDeps {
    * so upkeep needs no second engine.
    */
   onUpkeepDue?: (bot: BotDefinition, now: Date) => void
+  /**
+   * Idle-session judgement (batch R): called for every bot on every
+   * tick — the session manager disposes / compacts sessions idle
+   * past their limits. Like upkeep, the scheduler only lends the
+   * timer; the policy lives with the sessions.
+   */
+  onIdleDue?: (bot: BotDefinition, now: Date) => void
+  /**
+   * The host's Bots master switch (batch R; Orca's `botsEnabled`):
+   * while it reads false, the tick does nothing at all — no firing,
+   * no upkeep, no idle judgement — and the boot settle is skipped
+   * (state waits for a boot with the switch on). New sends are
+   * gated at the host's IPC layer, not here.
+   */
+  botsEnabled?: () => boolean
   /** Injectable clock, so tests drive time instead of waiting it out. */
   now?: () => Date
   tickMs?: number
@@ -1027,6 +1064,8 @@ export class Scheduler {
   private onEvent?: (botName: string, schedules: ScheduleSummary[]) => void
   private onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
   private onUpkeepDue?: (bot: BotDefinition, now: Date) => void
+  private onIdleDue?: (bot: BotDefinition, now: Date) => void
+  private botsEnabledFn?: () => boolean
   private nowFn: () => Date
   private tickMs: number
   private timer: ReturnType<typeof setInterval> | null = null
@@ -1045,6 +1084,8 @@ export class Scheduler {
     this.onEvent = deps.onEvent
     this.onRunSettled = deps.onRunSettled
     this.onUpkeepDue = deps.onUpkeepDue
+    this.onIdleDue = deps.onIdleDue
+    this.botsEnabledFn = deps.botsEnabled
     this.nowFn = deps.now ?? (() => new Date())
     this.tickMs = deps.tickMs ?? TICK_MS
   }
@@ -1072,6 +1113,7 @@ export class Scheduler {
    * record is written and the schedule advances.
    */
   private settleOnBoot(): void {
+    if (this.botsEnabledFn && !this.botsEnabledFn()) return
     const now = this.nowFn()
     for (const bot of this.listBotsFn()) {
       // A night's upkeep missed while the app was closed catches up
@@ -1130,9 +1172,11 @@ export class Scheduler {
 
   /** One scheduler pass over every bot's schedules. */
   tick(): void {
+    if (this.botsEnabledFn && !this.botsEnabledFn()) return
     const now = this.nowFn()
     for (const bot of this.listBotsFn()) {
       this.judgeUpkeep(bot, now)
+      this.judgeIdle(bot, now)
       const schedules = listSchedules(bot.name)
       if (schedules.length === 0) continue
       let changed = false
@@ -1154,6 +1198,16 @@ export class Scheduler {
       this.onUpkeepDue(bot, now)
     } catch (error) {
       console.warn(`[schedules] memory upkeep pass failed for ${bot.name}`, error)
+    }
+  }
+
+  /** Hand one bot to the idle-session judgement, failure-isolated. */
+  private judgeIdle(bot: BotDefinition, now: Date): void {
+    if (!this.onIdleDue) return
+    try {
+      this.onIdleDue(bot, now)
+    } catch (error) {
+      console.warn(`[schedules] idle session pass failed for ${bot.name}`, error)
     }
   }
 

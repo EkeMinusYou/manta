@@ -108,6 +108,7 @@ export function BotFirstScreen(props: {
       <BotAvatar
         name={bot.name}
         avatar={bot.avatar}
+        color={bot.avatarColor}
         className={cn('size-20 rounded-2xl text-3xl', !failed && 'animate-pulse')}
       />
       <span className="pt-4 text-xl font-semibold text-chat-foreground-strong">

@@ -1,4 +1,5 @@
 import type { BotDefinition, BotNotifications } from './bots'
+import { getNotificationSettings } from './settings'
 
 /**
  * Desktop notifications, ported from Orca's bot notification model
@@ -56,6 +57,21 @@ export function shouldNotifyBot(bot: BotDefinition | null, news: BotNews): boole
   return bot.notifications[notificationToggleForNews(news)] === true
 }
 
+/**
+ * The sound a notification carries (batch R; Orca's §11 sound
+ * rows), resolved from the global settings: a custom sound file
+ * wins; 'none' is silence; 'default' (and anything unset) is null —
+ * the OS default. A system sound NAME passes through for Electron
+ * to resolve.
+ */
+export function notificationSound(): string | null {
+  const settings = getNotificationSettings()
+  if (settings.customSoundPath) return settings.customSoundPath
+  if (settings.soundId === 'none') return 'none'
+  if (settings.soundId === 'default') return null
+  return settings.soundId
+}
+
 /** The notice text for a piece of news (Orca's owner-notice copy, Manta's wording). */
 export function noticeCopy(bot: BotDefinition, news: BotNews): { title: string; body: string } {
   switch (news.kind) {
@@ -69,12 +85,22 @@ export function noticeCopy(bot: BotDefinition, news: BotNews): { title: string; 
 }
 
 export interface NotificationPorts {
-  /** Show (or replace) the native notification under `key` for a bot. */
-  show: (key: string, notice: { botName: string; title: string; body: string }) => void
+  /**
+   * Show (or replace) the native notification under `key` for a bot.
+   * `sound` is notificationSound()'s resolution: null = the OS
+   * default, 'none' = silent, anything else a sound name or a
+   * custom file's path.
+   */
+  show: (
+    key: string,
+    notice: { botName: string; title: string; body: string; sound: string | null }
+  ) => void
   /** Set the dock badge to a count of bots needing the owner (0 clears it). */
   setBadge: (count: number) => void
   /** Read a bot's current record (null when it no longer exists). */
   botByName: (name: string) => BotDefinition | null
+  /** Whether the app's window is focused (the suppress-when-focused gate). */
+  isFocused?: () => boolean
 }
 
 /**
@@ -187,14 +213,46 @@ export class BotNotificationService {
   }
 
   private notify(botName: string, news: BotNews): void {
+    // The global gates (batch R; Orca's §11 pane): the master
+    // switch silences delivery host-wide, and suppress-when-focused
+    // holds delivery while the owner is looking at the app. The
+    // badge never passes through here — attention state is not
+    // delivery.
+    const global = getNotificationSettings()
+    if (!global.master) return
+    if (global.suppressWhenFocused && this.ports.isFocused?.()) return
     const bot = this.ports.botByName(botName)
     if (!shouldNotifyBot(bot, news)) return
     const copy = noticeCopy(bot!, news)
-    this.ports.show(`${botName}:${news.kind}`, { botName, title: copy.title, body: copy.body })
+    this.ports.show(`${botName}:${news.kind}`, {
+      botName,
+      title: copy.title,
+      body: copy.body,
+      sound: notificationSound()
+    })
+  }
+
+  /**
+   * The owner's test notification (batch R; Orca's §11 "send test
+   * notification"): an explicit action, so it bypasses the per-bot
+   * toggles and the focus gate — but the master switch still owns
+   * delivery, and the chosen sound applies so the owner hears what
+   * they picked.
+   */
+  sendTestNotification(): void {
+    if (!getNotificationSettings().master) return
+    this.ports.show('manta:test', {
+      botName: '',
+      title: 'Manta',
+      body: 'テスト通知です。通知はこのように届きます。',
+      sound: notificationSound()
+    })
   }
 
   private syncBadge(): void {
-    const count = this.attentionCount()
+    // The Dock badge has its own toggle (batch R): off reads as a
+    // permanent zero to the port, whatever the attention state says.
+    const count = getNotificationSettings().dockBadge ? this.attentionCount() : 0
     if (count === this.badgeCount) return
     this.badgeCount = count
     this.ports.setBadge(count)

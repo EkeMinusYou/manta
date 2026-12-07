@@ -263,7 +263,7 @@ export class LoginManager {
           type: 'done',
           ok: false,
           status,
-          message: `${AGENT_LABEL[target.provider]} was not found on this machine, so the login cannot start.`
+          message: `${AGENT_LABEL[target.provider]} がこの Mac に見つからないため、ログインを開始できません。`
         })
       })
       return

@@ -2,10 +2,12 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveAgentBinary, spawnPath } from './agents'
+import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import {
   agentEnv,
   botDir,
+  botIdleCompaction,
+  botIdleStopMinutes,
   clearFirstRun,
   markKickoffSent,
   writeBotHomePointers,
@@ -73,10 +75,17 @@ import {
   type PermissionChoice,
   type PermissionMode
 } from './permission-modes'
-import { getChatPermissionChoice } from './settings'
+import {
+  agentDefaultArgs,
+  getChatPermissionChoice,
+  getIdleStopMinutes,
+  getPromptCacheSettings
+} from './settings'
 import { peekResolvedModels } from './model-resolution'
 import {
+  catalogModels,
   CLAUDE_EFFORT_VALUES,
+  defaultModelOf,
   effortLabel,
   isUnknownModelError,
   modelKnownInList,
@@ -91,7 +100,7 @@ import {
   toClaudeSdkMcpServers,
   toCodexThreadConfig
 } from './mcp'
-import { getBotChat, touchBotChat, updateBotChatChoices } from './chats'
+import { getBotChat, listBotChats, touchBotChat, updateBotChatChoices } from './chats'
 import { groupThreadId, type BotGroupRecord } from './groups'
 
 export type { PermissionChoice, PermissionMode }
@@ -432,7 +441,10 @@ type Listener = (
 ) => void
 
 function baseEnv(bot: BotDefinition): NodeJS.ProcessEnv {
-  return { ...process.env, ...agentEnv(bot), PATH: spawnPath() }
+  // The provider base (agents.ts agentBaseEnv: shell inheritance or
+  // the minimal set, the provider's default env, the proxy) under
+  // the account pinning, which always keeps the last word.
+  return { ...agentBaseEnv(bot.agent), ...agentEnv(bot), PATH: spawnPath() }
 }
 
 /**
@@ -1129,7 +1141,7 @@ const IMPORT_KICKOFF_JOURNAL_LINE = 'Manta: インポートを開始します。
 const KICKOFF_MAX_SENDS = 2
 
 /** Shown in the chat (and journaled) when the owner stops a turn. */
-const TURN_STOPPED_NOTICE = 'The turn was stopped.'
+const TURN_STOPPED_NOTICE = 'ターンを停止しました。'
 
 /**
  * How long a Claude turn gets to honor an interrupt request before the
@@ -1457,7 +1469,7 @@ class ClaudeSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Claude Code (claude) was not found on this machine.',
+        message: 'Claude Code（claude）がこの Mac に見つかりません。',
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -1521,7 +1533,7 @@ class ClaudeSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: `Claude Agent SDK failed to load: ${err instanceof Error ? err.message : String(err)}`,
+        message: `Claude Agent SDK の読み込みに失敗しました：${err instanceof Error ? err.message : String(err)}`,
         failure: classifySpawnError(err instanceof Error ? err : new Error(String(err)))
       })
       this.emit({ type: 'turn_end' })
@@ -1677,7 +1689,7 @@ class ClaudeSession implements BotSession {
       const tail = this.stderrTail.trim()
       this.emit({
         type: 'error',
-        message: 'Claude Code process exited unexpectedly.',
+        message: 'Claude Code のプロセスが予期せず終了しました。',
         failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
       })
     }
@@ -2706,6 +2718,8 @@ class CodexSession implements BotSession {
   /** Models the live server reported via `model/list` (picker refinement). */
   private liveModels: ModelOption[] | null = null
   private modelsRequested = false
+  /** The in-flight `model/list` probe, awaited by the turn start (batch R, BUG 1). */
+  private modelsProbe: Promise<void> | null = null
   /** The last activity emitted this turn, so repeats are not re-sent. */
   private lastActivityKey = ''
   /** Counter for host-side request ids (approvals and questions). */
@@ -2811,6 +2825,21 @@ class CodexSession implements BotSession {
     this.pendingModelNotice =
       `モデル「${model}」はこのアカウントでは使えないため、既定のモデルで実行します。` +
       'モデルはコンポーザーか Bot の設定で選び直せます。'
+  }
+
+  /**
+   * The account's default model id (batch R, BUG 1): the row the
+   * server's `model/list` marks as default, else the first row of
+   * the known live list, else the static catalog's default row. The
+   * app-server REQUIRES collaborationMode.settings.model on every
+   * turn/start (a settings object without it is refused with
+   * "missing field `model`"), so a turn with no chosen model still
+   * needs this concrete id; null means no list is known at all.
+   */
+  private defaultModelId(): string | null {
+    const known = this.knownModels()
+    if (known && known.length > 0) return defaultModelOf(known)?.id ?? null
+    return defaultModelOf(catalogModels(this.bot.agent))?.id ?? null
   }
 
   /**
@@ -2983,7 +3012,7 @@ class CodexSession implements BotSession {
     if (!binary) {
       this.emit({
         type: 'error',
-        message: 'Codex (codex) was not found on this machine.',
+        message: 'Codex（codex）がこの Mac に見つかりません。',
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -3055,7 +3084,7 @@ class CodexSession implements BotSession {
           const tail = this.stderrTail.trim()
           this.emit({
             type: 'error',
-            message: `Codex app-server process exited unexpectedly (code ${code ?? 'unknown'}).`,
+            message: `Codex app-server のプロセスが予期せず終了しました（コード ${code ?? '不明'}）。`,
             failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
           })
         }
@@ -3214,7 +3243,7 @@ class CodexSession implements BotSession {
       )
       const id = readCodexThreadId(result)
       if (id && id !== threadId) {
-        throw new Error(`Codex app-server resumed ${id} instead of ${threadId}`)
+        throw new Error(`Codex app-server が想定と違うスレッドを再開しました（${id}）`)
       }
     }
     let unarchived = false
@@ -3321,7 +3350,7 @@ class CodexSession implements BotSession {
       this.turnSettled = true
       this.turnActive = false
       const { message, failure } = this.classifyCodexError(
-        this.handshakeError ?? new Error('Codex session could not be opened.')
+        this.handshakeError ?? new Error('Codex セッションを開けませんでした。')
       )
       this.emit({ type: 'error', message, failure })
       this.emit({ type: 'turn_end' })
@@ -3355,7 +3384,7 @@ class CodexSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Codex session could not be opened.',
+        message: 'Codex セッションを開けませんでした。',
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
@@ -3365,9 +3394,12 @@ class CodexSession implements BotSession {
       // Ask the live server what models this account can use, once
       // per process: the composer picker's refinement over the
       // static catalog. Best-effort — a server without the verb
-      // leaves the catalog in place.
+      // leaves the catalog in place. The promise is kept: the turn
+      // start below awaits it, because the collaboration settings
+      // need a concrete model even when the conversation chose none
+      // (batch R, BUG 1).
       this.modelsRequested = true
-      void peer
+      this.modelsProbe = peer
         .call('model/list', {})
         .then((result) => {
           const data = isRecord(result) && Array.isArray(result['data']) ? result['data'] : []
@@ -3379,6 +3411,13 @@ class CodexSession implements BotSession {
           if (models.length > 0) this.liveModels = models
         })
         .catch(() => undefined)
+    }
+    if (!this.liveModels && this.modelsProbe) {
+      // Resolve the account's model list before the first turn that
+      // needs a default model (plan mode included): a model-less
+      // collaborationMode is a hard server error, so the probe is
+      // worth this one wait. Later turns reuse the known list.
+      await this.modelsProbe
     }
     // A model dropped by an earlier validation (or by the thread
     // open) announces itself on the turn that first runs without it.
@@ -3402,24 +3441,38 @@ class CodexSession implements BotSession {
         this.pendingModelNotice = null
         this.emit({ type: 'notice', message: notice })
       }
-      const startTurn = (withModel: string | null, withEffort: string | null) =>
-        peer.call('turn/start', {
+      const startTurn = (withModel: string | null, withEffort: string | null) => {
+        // The app-server requires settings.model whenever a
+        // collaborationMode is sent (batch R, BUG 1 — probe-verified
+        // against the real server: settings without model returns
+        // "missing field `model`" and the turn never starts). The
+        // effective model is the conversation's choice, else the
+        // account default from the live list. Only when no model can
+        // be determined at all is the collaborationMode omitted
+        // rather than sent model-less.
+        const effectiveModel = withModel ?? this.defaultModelId()
+        return peer.call('turn/start', {
           threadId,
           clientUserMessageId: `manta-${randomUUID()}`,
           input: codexTurnInput(text, attachments),
-          ...(withModel ? { model: withModel } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
           // Orca sends the collaboration mode on every turn: 'plan'
           // while plan mode is on for this conversation, 'default'
           // otherwise, with the turn's model and effort in its settings.
-          collaborationMode: {
-            mode: this.planOn ? 'plan' : 'default',
-            settings: {
-              ...(withModel ? { model: withModel } : {}),
-              reasoning_effort: withEffort,
-              developer_instructions: null
-            }
-          }
+          ...(effectiveModel
+            ? {
+                collaborationMode: {
+                  mode: this.planOn ? 'plan' : 'default',
+                  settings: {
+                    model: effectiveModel,
+                    reasoning_effort: withEffort,
+                    developer_instructions: null
+                  }
+                }
+              }
+            : {})
         })
+      }
       let result: unknown
       try {
         result = await startTurn(model, effort)
@@ -5208,7 +5261,7 @@ class AgySession implements BotSession {
     if (!binary) {
       this.emit({
         type: 'error',
-        message: 'Antigravity CLI (agy) was not found on this machine.',
+        message: 'Antigravity CLI（agy）がこの Mac に見つかりません。',
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -5287,7 +5340,7 @@ class AgySession implements BotSession {
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
-          message: `Antigravity CLI process exited unexpectedly (code ${code ?? 'unknown'}).`,
+          message: `Antigravity CLI のプロセスが予期せず終了しました（コード ${code ?? '不明'}）。`,
           failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
         })
       }
@@ -5615,7 +5668,7 @@ class AgySession implements BotSession {
       this.turnSettled = true
       this.turnActive = false
       const { message, failure } = this.classifyAcpError(
-        this.handshakeError ?? new Error('Antigravity session could not be opened.')
+        this.handshakeError ?? new Error('Antigravity セッションを開けませんでした。')
       )
       this.emit({ type: 'error', message, failure })
       this.emit({ type: 'turn_end' })
@@ -5649,7 +5702,7 @@ class AgySession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: 'Antigravity session could not be opened.',
+        message: 'Antigravity セッションを開けませんでした。',
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
@@ -5694,7 +5747,7 @@ class AgySession implements BotSession {
     if (stopReason === 'refusal') {
       this.emit({
         type: 'error',
-        message: 'Antigravity declined to answer this message (refusal).',
+        message: 'Antigravity がこのメッセージへの回答を拒否しました。',
         failure: { kind: 'unknown' }
       })
       if (this.sessionLost) this.dropSession()
@@ -6867,6 +6920,16 @@ export class SessionManager {
     convKey: string = bot.name,
     scope?: ConversationScope
   ): void {
+    // Activity stamps for the idle judgements (batch R): a turn's
+    // end is the conversation's last-work moment. An idle-compaction
+    // turn's end is NOT activity — the idle period it belongs to
+    // keeps its original stamp, so the compaction never re-arms
+    // itself or pushes the idle stop out.
+    if (event.type === 'turn_end' || event.type === 'exit') {
+      if (!this.idleCompactInFlight.delete(convKey)) {
+        this.noteSessionActivity(convKey)
+      }
+    }
     const flushAssistant = (): void => {
       const text = (this.turnText.get(convKey) ?? '').trim()
       this.turnText.delete(convKey)
@@ -6893,12 +6956,15 @@ export class SessionManager {
     }
     switch (event.type) {
       case 'text':
-        // Claude streams deltas that concatenate; Codex emits one event
-        // per completed message, so separate those with a blank line.
-        this.turnText.set(
-          convKey,
-          (this.turnText.get(convKey) ?? '') + event.text + (bot.agent === 'codex' ? '\n\n' : '')
-        )
+        // Accumulate exactly the way the live transcript does: raw
+        // concatenation into the turn's one bubble. An earlier shape
+        // appended a blank line after every Codex text event — but
+        // Codex also streams per-delta events, so the journal entry
+        // came back fragmented a delta at a time with paragraph gaps
+        // the live view never showed (batch R, BUG 2). Segment
+        // boundaries are the flush points (tool calls, turn end),
+        // never the events themselves.
+        this.turnText.set(convKey, (this.turnText.get(convKey) ?? '') + event.text)
         break
       case 'tool':
         // One journal line per completed tool call, written where it
@@ -7053,6 +7119,7 @@ export class SessionManager {
    * queue and everything flows in order.
    */
   send(bot: BotDefinition, text: string, options?: SendOptions): void {
+    this.noteSessionActivity(bot.name)
     if (bot.paused) {
       // A paused bot does not answer (BENCHMARK §1): the send is refused
       // with a live notice — nothing is journaled, queued, or delivered.
@@ -7126,11 +7193,25 @@ export class SessionManager {
     scope?: ConversationScope,
     launch?: SessionLaunchExtras
   ): BotSession {
+    // The provider's host default args (batch R; Orca's
+    // `agentDefaultArgs`) ride UNDER the launch extras: the merged
+    // string is defaults-then-extras, so in the token forms the
+    // per-automation tokens come later (and in Claude's record form
+    // they overwrite the same flag) — the more specific setting wins.
+    const defaults = agentDefaultArgs(bot.agent)
+    const merged: SessionLaunchExtras | undefined =
+      defaults || launch?.extraArgs
+        ? {
+            extraArgs: [defaults, launch?.extraArgs]
+              .filter((part): part is string => Boolean(part?.trim()))
+              .join(' ')
+          }
+        : undefined
     return bot.agent === 'claude-code'
-      ? new ClaudeSession(bot, emit, scope, launch)
+      ? new ClaudeSession(bot, emit, scope, merged)
       : bot.agent === 'codex'
-        ? new CodexSession(bot, emit, scope, launch)
-        : new AgySession(bot, emit, scope, launch)
+        ? new CodexSession(bot, emit, scope, merged)
+        : new AgySession(bot, emit, scope, merged)
   }
 
   private getSession(bot: BotDefinition): BotSession {
@@ -7348,6 +7429,25 @@ export class SessionManager {
     return this.chatStates.get(this.threadKey(botName, chatId))?.busy ?? false
   }
 
+  /**
+   * Whether any conversation on any bot has work in flight (batch
+   * R): a turn running or queued anywhere — main, side chats, group
+   * threads — or a usage-limit continuation armed. The host's
+   * quit-confirmation gate reads it.
+   */
+  anyWorkRunning(): boolean {
+    for (const state of this.runStates.values()) {
+      if (state.busy || state.queue.length > 0) return true
+    }
+    for (const state of this.chatStates.values()) {
+      if (state.busy || state.queue.length > 0) return true
+    }
+    for (const state of this.groupTurns.values()) {
+      if (state.running || state.queue.length > 0) return true
+    }
+    return this.pendingContinues.size > 0
+  }
+
   private chatStateFor(key: string): ChatRunState {
     let state = this.chatStates.get(key)
     if (!state) {
@@ -7448,6 +7548,7 @@ export class SessionManager {
     }
     const staged = validateAttachments(bot.name, attachments)
     const state = this.chatStateFor(this.threadKey(bot.name, chatId))
+    this.noteSessionActivity(this.threadKey(bot.name, chatId))
     state.queue.push({ text, ...(staged ? { attachments: staged } : {}) })
     touchBotChat(bot.name, chatId)
     this.dispatchChatNext(bot, chatId)
@@ -7589,6 +7690,7 @@ export class SessionManager {
     onSettled: (reply: { text: string; failed: boolean }) => void
   ): void {
     const key = this.threadKey(bot.name, groupThreadId(group.id))
+    this.noteSessionActivity(key)
     let state = this.groupTurns.get(key)
     if (!state) {
       state = { running: false, queue: [], failed: false }
@@ -8030,6 +8132,169 @@ export class SessionManager {
       message: 'このエージェントではコンパクトは使えません。'
     })
     return false
+  }
+
+  // -----------------------------------------------------------------
+  // Idle stop and idle compaction (batch R; Orca's §4
+  // `nativeChatIdleStopMinutes` / `nativeChatIdleCompaction`).
+  //
+  // Activity is stamped where work enters or finishes: the send
+  // family, session creation, and turn_end/exit events funnelled
+  // through journalEvent. The scheduler's tick lends the timer (the
+  // memory-upkeep shape): judgeIdle runs per bot and disposes or
+  // compacts sessions that have sat idle past their limits.
+  //
+  // Both judgements are conservative by construction:
+  // - never mid-turn (busy or queued work skips the session);
+  // - never on a session holding a parked approval/question — the
+  //   owner's pending answer is the session's reason to exist;
+  // - never on a bot with a pending usage-limit auto-continue;
+  // - scheduled-run threads are not judged at all (they settle
+  //   themselves), and group threads are stopped but never
+  //   compacted (their turns are rounds the room owns).
+  // Disposal is the graceful kind the account-switch path uses: the
+  // provider session's state persists, and the next message resumes
+  // it through the ordinary launch path.
+  // -----------------------------------------------------------------
+
+  /** Last work stamp per conversation key (main = bot name). */
+  private lastActivityAt = new Map<string, number>()
+  /** Conversation keys whose current idle period was already compacted, by activity stamp. */
+  private idleCompactedFor = new Map<string, number>()
+  /** Keys with an idle-compaction turn in flight (its events are not activity). */
+  private idleCompactInFlight = new Set<string>()
+
+  /** Stamp a conversation's activity; a new stamp re-arms idle compaction. */
+  noteSessionActivity(convKey: string, at: number = Date.now()): void {
+    if (this.idleCompactInFlight.has(convKey)) return
+    this.lastActivityAt.set(convKey, at)
+    if (this.idleCompactedFor.get(convKey) !== at) {
+      this.idleCompactedFor.delete(convKey)
+    }
+  }
+
+  /** A conversation's last activity stamp (null when never active here). */
+  sessionLastActivityAt(convKey: string): number | null {
+    return this.lastActivityAt.get(convKey) ?? null
+  }
+
+  /** Whether any approval/question prompt is parked on a conversation. */
+  private hasParkedPrompt(convKey: string): boolean {
+    const prefix = `${convKey}|`
+    for (const key of this.approvalPrompts.keys()) {
+      if (key.startsWith(prefix)) return true
+    }
+    for (const key of this.questionPrompts.keys()) {
+      if (key.startsWith(prefix)) return true
+    }
+    return false
+  }
+
+  /**
+   * Judge one bot's live sessions for idle stop / idle compaction
+   * at `now` (ms). Called from the scheduler tick; safe to call any
+   * time. The limits resolve here: the bot's own idle-stop override
+   * or the host default, the bot's compaction toggle, and the
+   * prompt-cache lifetime as the compaction idle threshold (Orca
+   * compacts a long-idle chat around its cache expiry: judged at
+   * TTL − 60s, floored at 30s, so the compaction rides the warm
+   * cache instead of paying a cold read on the next turn).
+   */
+  judgeIdleSessions(bot: BotDefinition, now: number): void {
+    const stopMinutes = botIdleStopMinutes(bot, getIdleStopMinutes())
+    const compactionOn = botIdleCompaction(bot)
+    const compactIdleMs = Math.max(30_000, getPromptCacheSettings().ttlMs - 60_000)
+    const judge = (
+      convKey: string,
+      live: boolean,
+      busy: boolean,
+      dispose: () => void,
+      compact: (() => void) | null
+    ): void => {
+      if (!live) return
+      // A compaction flag on a session that is not busy is stale —
+      // its turn ended (or died) without an observed turn_end; clear
+      // it so activity stamps flow again.
+      if (!busy) this.idleCompactInFlight.delete(convKey)
+      if (busy) return
+      const last = this.lastActivityAt.get(convKey)
+      if (last === undefined) return
+      if (this.hasParkedPrompt(convKey)) return
+      const idleMs = now - last
+      // Compaction first: it is the lighter touch, and a session it
+      // shrinks may still be stopped later in its idle life.
+      if (
+        compact &&
+        compactionOn &&
+        idleMs >= compactIdleMs &&
+        this.idleCompactedFor.get(convKey) !== last
+      ) {
+        this.idleCompactedFor.set(convKey, last)
+        this.idleCompactInFlight.add(convKey)
+        try {
+          compact()
+        } finally {
+          // Claude's compact is a turn of its own: its turn_end
+          // clears the in-flight flag (noteSessionActivity stays
+          // suppressed until then). The direct-call transports
+          // resolve synchronously enough that the flag can drop
+          // here — their compact emits no turn of its own.
+          if (bot.agent !== 'claude-code') this.idleCompactInFlight.delete(convKey)
+        }
+      }
+      if (stopMinutes > 0 && idleMs >= stopMinutes * 60_000) {
+        dispose()
+        this.lastActivityAt.delete(convKey)
+        this.idleCompactedFor.delete(convKey)
+        this.idleCompactInFlight.delete(convKey)
+      }
+    }
+    // Main conversation.
+    {
+      const state = this.runStates.get(bot.name)
+      judge(
+        bot.name,
+        this.sessions.has(bot.name),
+        (state?.busy ?? false) || (state?.queue.length ?? 0) > 0 || this.pendingContinues.has(bot.name),
+        () => this.dropSession(bot.name),
+        bot.agent === 'claude-code' || this.sessions.get(bot.name)?.compactConversation
+          ? () => {
+              void this.compactConversation(bot)
+            }
+          : null
+      )
+    }
+    // Side chats.
+    for (const chat of listBotChats(bot.name)) {
+      const key = this.threadKey(bot.name, chat.id)
+      const state = this.chatStates.get(key)
+      judge(
+        key,
+        this.chatSessions.has(key),
+        (state?.busy ?? false) || (state?.queue.length ?? 0) > 0,
+        () => this.disposeChat(bot.name, chat.id),
+        bot.agent === 'claude-code'
+          ? () => {
+              this.sendChat(bot, chat.id, '/compact')
+            }
+          : null
+      )
+    }
+    // Group threads: stopped, never compacted (rounds are the room's).
+    for (const key of [...this.groupSessions.keys()]) {
+      if (!key.startsWith(`${bot.name} `)) continue
+      const threadId = key.slice(bot.name.length + 1)
+      if (!threadId.startsWith('grp-')) continue
+      const groupId = threadId.slice('grp-'.length)
+      const state = this.groupTurns.get(key)
+      judge(
+        key,
+        true,
+        (state?.running ?? false) || (state?.queue.length ?? 0) > 0,
+        () => this.disposeGroupThread(bot.name, groupId),
+        null
+      )
+    }
   }
 
   /**

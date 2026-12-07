@@ -4,51 +4,100 @@
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 9370,
+      "line": 1543,
+      "snippet": "placeholder=\"http://proxy.example:8080\"",
+      "message": "English copy leftover (attribute placeholder)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 1561,
+      "snippet": "placeholder=\"localhost, 127.0.0.1\"",
+      "message": "English copy leftover (attribute placeholder)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 6734,
+      "snippet": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
+      "message": "English copy leftover (attribute placeholder)"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 11403,
       "snippet": "placeholder=\"font-family\"",
       "message": "English copy leftover (attribute placeholder)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 9559,
+      "line": 11738,
       "snippet": "github.com/EkeMinusYou/manta",
       "message": "English copy leftover (JSX text)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 9567,
+      "line": 11746,
       "snippet": "THIRD-PARTY-NOTICES.md",
       "message": "English copy leftover (JSX text)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 9596,
+      "line": 11855,
       "snippet": "<SettingsGroup\n                      title=\"Bot\"",
       "message": "English copy leftover (nav/section label)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 9775,
+      "line": 12040,
       "snippet": "placeholder=\"/Users/you/src/project\"",
       "message": "English copy leftover (attribute placeholder)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11498,
+      "line": 13830,
       "snippet": "title=\"Enter\"",
       "message": "English copy leftover (attribute title)"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11615,
+      "line": 13947,
       "snippet": "title=\"Enter\"",
       "message": "English copy leftover (attribute title)"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/acp.ts",
+      "line": 563,
+      "snippet": "message: 'ACP frame too large'",
+      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/acp.ts",
+      "line": 608,
+      "snippet": "message: 'ACP incoming request capacity exceeded'",
+      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "line": 585,
+      "snippet": "message: 'Plan posted in your chat. Wait for your owner\\u2019s answer before setting anything up.'",
+      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "line": 592,
+      "snippet": "message: 'Import summary posted in your chat.'",
+      "message": "English copy in a main-process user-facing string (message/notice/text literal)"
     }
   ]
 }

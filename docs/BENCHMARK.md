@@ -580,3 +580,26 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - ラベル解決： 詳細タブは Bot の composer カタログ（バッチM/N の解決）から `modelDisplayLabel` でラベルを引き、ワーカー行はワーカー自身の agent+account のカタログ（`bots:modelCatalog`）を引く `workerModelLabel` で表示する。チップのフォールバックは「既定のモデル」/「エフォート既定」に統一した。
 - チェッカー側の変更は2点のみ、いずれも「測り方」の実態化であり緩和ではない： (1) compare-orca のパネル幅ファクトは固定文字列の主張だったため、木を読んで判定する形に変えた（R6 の静的ルール自体は不変で、self-test は今も違反を検出する）。(2) allowlist の「Bot」エントリの照合文字列をタグ1行目から `title="Bot"` に付け替えた — 同一の発見・同一の理由のまま、説明追加で複数行になったタグに追随させただけである。
 - 検証： driver-batchQ.js 37/37（パネル幅の永続化とクランプ、sidebarWidth との共存、配管のソース検査、6グループの説明、4箇所のラベルフォールバック）。capture は 58-panel-wide / 59-settings-group-description を追加し目視確認。回帰は全ドライバ（stage1a/1b、stage2 群、stage3ui、stage4、addflow、バッチE〜N）＋全 capture 群（run.sh、first-run、batchF 14、batchH 14、batchI 17）緑。`node tools/qa/run-all.mjs` の再実行で穴リストは small-fix 0・needs-batch 0・real-machine-only 1（journey e の dispatch フィードバック、従来どおり実機のみ）になった。厳密 tsc（node+web）と electron-vite ビルド通過。package.json の変更は `qa:surface` スクリプトの追加のみ（scaffold はソースのみで package.json を持たないため、VM 側の写しである ui-check/app/package.json に入れた — 出荷時に Mac 側リポジトリの package.json にも同じ行が要る）。状態は全て「部分」： 実機でのドラッグ感触・実アカウントでのラベル解決は未確認。
+
+## 18. 設定パリティの実装（2026-12-07、バッチR）＋実機バグ3件
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| アイドル停止 | 操作のないセッションは上限（Bot 個別 > ホスト既定30分）で優雅に破棄され、状態は保存され再開できる。実行中のターンは止めない | 部分（バッチR） |
+| アイドル時コンパクト | プロンプトキャッシュ期限（TTL−60秒）を過ぎた放置会話は自動でコンパクトされる（Bot 個別トグル）。Claude は /compact、Codex は thread/compact/start、agy は広告時のみ | 部分（バッチR） |
+| エージェント既定（ホスト） | プロバイダごとの CLI 上書き・既定引数・既定環境変数・無効化が、全ての起動経路（セッション/ワーカー/プローブ/ログイン）に効く。優先順位は 引数： ホスト既定 < 起動側の追加引数、環境変数： ホスト既定 < プロジェクト環境変数 | 部分（バッチR） |
+| SOUL.md 編集 | Bot 設定から SOUL.md を広い編集ダイアログで見て編集でき、保存ごとに履歴（前の本文）が残る。ディスク上のファイルが正 | 部分（バッチR） |
+| 全体オートメーション画面 | 全 Bot の自動実行を横断表示し、出自マーク付きで一時停止/即時実行/削除が既存の per-bot 機構に届く | 部分（バッチR） |
+| 会話内検索 | Cmd+F でメイン/サイド/グループの会話を検索し、一致を移動できる | 部分（バッチR） |
+| 設定パリティ残件 | `docs/qa/orca-settings-parity.md` の missing-trivial 71件は全て reflected か理由付き differs-by-design。missing-bot-relevant は所有者判断の5件（look-around ×4、自動更新）のみ | 部分（バッチR） |
+| BUG 1: Codex の model 欠落 | モデル未選択でも turn/start は必ず具体的な settings.model（アカウント既定）を持つ。実サーバ規則を強制する偽 app-server で検証 | 部分（バッチR） |
+| BUG 2: 履歴の断片化 | ジャーナルはライブ表示と同一の連結で蓄積し、再生は同一ターンの連続 assistant 記録を1メッセージに統合する | 部分（バッチR） |
+| BUG 3: 英語の失敗文 | main プロセスのユーザー向け失敗文は日本語。QA ルール R7 が message/notice/text リテラルを継続検査する | 部分（バッチR） |
+
+実装メモ（2026-12-07、バッチR）：
+- パリティ台帳の結果： reflected 136 · missing-bot-relevant 5（所有者判断のみ） · differs-by-design 425 · missing-trivial 0（566行）。differs への振り替え13件は各行の注記セルに1行の理由を記録した（アプリ内アイコン選択、リンクプレビュー、コンポーザー詳細、プロンプト候補、Antigravity 会話命名、タブタイトル、Gemini CLI OAuth、着せ替え、通知音量、MCP 共有プロセス、MCP のエージェント側移動、プライバシーポリシーリンク、更新遅延日数）。
+- BUG 1 の機序： 実 Codex app-server 0.174.0 は collaborationMode.settings に model が無い turn/start を `missing field 'model'` で拒否する（親セッションが実機プローブで確認）。Manta はモデル未選択時に settings.model を省いていたため、新規 Bot の初回ターンが必ず失敗していた。修正： 実効モデル = 会話の選択 ?? アカウント既定（model/list の isDefault 行 → ライブリスト先頭 → カタログ既定）。リスト未判明ならターン開始前にプローブを await し、どうしても決まらない場合のみ collaborationMode 自体を省く。未知モデルの落下・再試行は従来どおりで、再試行も既定モデルを運ぶ。
+- BUG 2 の機序： ジャーナルの蓄積が Codex の text イベントごとに空行を挟んでいたため、デルタ単位で断片化した記録が再生時にそのまま段落になった。蓄積をライブ表示と同じ素の連結に直し、再生側（メイン履歴ローダと journalToChatItems）でも同一ターンの連続 assistant 記録を統合する二重化をした。
+- BUG 3： ターン停止通知・セッションを開けない失敗・CLI 不在/異常終了・ログイン開始不可・ワーカーのタイムアウト・ACP リクエストタイムアウト等のユーザー向け文を日本語化。所有者が見た英語のタイムアウト文そのものは scaffold 内に存在しなかった（出荷済みビルド側の旧経路とみられる）ため、現行の全経路を R7 ルールで覆った。プロトコル文字列とエージェント向け文は allowlist に理由付きで記録。
+- アイドル判定はスケジューラの tick から `judgeIdleSessions(bot, now)` を呼ぶ形（起動直後は判定しない）。busy/キュー/駐留プロンプト/継続待ちは常に除外し、コンパクト済みの放置期間は再コンパクトしない。グループスレッドは停止のみでコンパクトしない（ラウンドは部屋のもの）。
+- 検証： driver-batchR.js 65/65（設定ラウンドトリップ群、SOUL 往復、全体オートメーションのデータ、偽 app-server での BUG1 強制検証・BUG2 ジャーナル検証・フィクスチャ時計でのコンパクト→停止、override/引数/環境変数の配管）。capture-batchR 9/9（60-host-agent-defaults / 61-global-automations / 62-soul-editor / 63-find-bar を追加し目視確認、BUG2 の再生統合を DOM で検証）。状態は全て「部分」： 実機での実セッションに対するアイドル停止/コンパクト、実アカウントでのモデル既定解決、検索の体感は未確認。

@@ -1,1 +1,83 @@
-{"comment":"Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.","entries":[{"file":"src/renderer/src/App.tsx","match":"placeholder=\"font-family\"","reason":"CSS property-name example in the appearance font field — a technical literal the user types verbatim, not UI copy.","rule":"R1"},{"file":"src/renderer/src/App.tsx","match":"github.com/EkeMinusYou/manta","reason":"The repository URL displayed on the About page. A URL is an identifier, not copy.","rule":"R1"},{"file":"src/renderer/src/App.tsx","match":"THIRD-PARTY-NOTICES.md","reason":"A file name shown on the About page (proper noun / file format class), not copy.","rule":"R1"},{"file":"src/renderer/src/App.tsx","match":"title=\"Bot\"","reason":"\"Bot\" is the product's concept word, used inside Japanese copy throughout the app (「Bot を作成」「Bot の設定」). Consistent loanword, not an English leftover. (The same group's missing description was a separate R3 hole, fixed in batch Q; the match string no longer anchors on the tag's first line because the tag became multi-line when the description was added.)","rule":"R1"},{"file":"src/renderer/src/App.tsx","match":"placeholder=\"/Users/you/src/project\"","reason":"Example filesystem path in the project-path field. Paths are identifiers, not copy.","rule":"R1"},{"file":"src/renderer/src/App.tsx","match":"title=\"Enter\"","reason":"Keyboard key name on the approval/question key hint (Orca's ButtonKeyHint pattern). Key names are conventionally shown in English; the button's action label itself is Japanese (許可).","rule":"R1"}]}
+{
+ "comment": "Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.",
+ "entries": [
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"font-family\"",
+   "reason": "CSS property-name example in the appearance font field — a technical literal the user types verbatim, not UI copy.",
+   "rule": "R1"
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "github.com/EkeMinusYou/manta",
+   "reason": "The repository URL displayed on the About page. A URL is an identifier, not copy.",
+   "rule": "R1"
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "THIRD-PARTY-NOTICES.md",
+   "reason": "A file name shown on the About page (proper noun / file format class), not copy.",
+   "rule": "R1"
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "title=\"Bot\"",
+   "reason": "\"Bot\" is the product's concept word, used inside Japanese copy throughout the app (「Bot を作成」「Bot の設定」). Consistent loanword, not an English leftover. (The same group's missing description was a separate R3 hole, fixed in batch Q; the match string no longer anchors on the tag's first line because the tag became multi-line when the description was added.)",
+   "rule": "R1"
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"/Users/you/src/project\"",
+   "reason": "Example filesystem path in the project-path field. Paths are identifiers, not copy.",
+   "rule": "R1"
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "title=\"Enter\"",
+   "reason": "Keyboard key name on the approval/question key hint (Orca's ButtonKeyHint pattern). Key names are conventionally shown in English; the button's action label itself is Japanese (許可).",
+   "rule": "R1"
+  },
+  {
+   "rule": "R1",
+   "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"http://proxy.example:8080\"",
+   "reason": "Example proxy URL in the proxy field — a format example the user replaces, not UI copy."
+  },
+  {
+   "rule": "R1",
+   "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"localhost, 127.0.0.1\"",
+   "reason": "Example host list in the proxy-bypass field — identifiers, not copy."
+  },
+  {
+   "rule": "R1",
+   "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
+   "reason": "Example filesystem path in the custom-sound field. Paths are identifiers, not copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/acp.ts",
+   "match": "ACP frame too large",
+   "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/acp.ts",
+   "match": "ACP incoming request capacity exceeded",
+   "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/orchestration-server.ts",
+   "match": "Plan posted in your chat",
+   "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
+  },
+  {
+   "rule": "R7",
+   "file": "src/main/orchestration-server.ts",
+   "match": "Import summary posted in your chat",
+   "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
+  }
+ ]
+}

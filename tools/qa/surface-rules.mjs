@@ -273,6 +273,44 @@ function checkLayoutWidths(files, findings) {
   }
 }
 
+// --- R7: English copy in main-process user-facing strings -------------------
+// (batch R, BUG 3) The renderer scan cannot see the strings main emits
+// as session-event messages and notices — the class that shipped an
+// English turn-stopped notice and English session-open failures to a
+// Japanese UI. The scan covers `message:` / `notice:` / `text:` string
+// literals in src/main: three or more English words and no Japanese is
+// a finding. Protocol strings (JSON-RPC error objects) and agent-facing
+// orchestration copy are allowlisted with their reasons.
+function checkMainCopy(file, content, findings) {
+  const push = (line, snippet) =>
+    findings.push({
+      rule: 'R7', file, line, snippet: snippet.trim().slice(0, 120),
+      message: 'English copy in a main-process user-facing string (message/notice/text literal)'
+    })
+  const patterns = [
+    /(?:message|notice|text):\s*'([^'\n]*)'/g,
+    /(?:message|notice|text):\s*`([^`\n]*)`/g
+  ]
+  for (const re of patterns) {
+    for (const m of content.matchAll(re)) {
+      const value = m[1]
+      if (!value || hasJapanese(value)) continue
+      if (englishWords(value).length >= 3) push(lineOf(content, m.index), m[0])
+    }
+  }
+}
+
+export function scanMainTree(rootDir) {
+  const files = walk(rootDir).map((p) => ({
+    path: relative(scaffoldRoot, p),
+    content: readFileSync(p, 'utf8')
+  }))
+  const findings = []
+  for (const f of files) checkMainCopy(f.path, f.content, findings)
+  findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+  return findings
+}
+
 export function scanTree(rootDir) {
   const files = walk(rootDir).map((p) => ({
     path: relative(scaffoldRoot, p),
@@ -302,11 +340,19 @@ function selfTest() {
     join(tmp, 'src', 'renderer', 'src', 'known-bad.tsx'),
     readFileSync(join(here, 'fixtures', 'known-bad.tsx'), 'utf8')
   )
-  const findings = scanTree(join(tmp, 'src', 'renderer', 'src'))
+  mkdirSync(join(tmp, 'src', 'main'), { recursive: true })
+  writeFileSync(
+    join(tmp, 'src', 'main', 'known-bad-main.ts'),
+    readFileSync(join(here, 'fixtures', 'known-bad-main.ts'), 'utf8')
+  )
+  const findings = [
+    ...scanTree(join(tmp, 'src', 'renderer', 'src')),
+    ...scanMainTree(join(tmp, 'src', 'main'))
+  ]
   rmSync(tmp, { recursive: true, force: true })
   const byRule = {}
   for (const f of findings) byRule[f.rule] = (byRule[f.rule] ?? 0) + 1
-  const expected = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6']
+  const expected = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7']
   const missing = expected.filter((r) => !byRule[r])
   console.log('[self-test] findings per rule:', JSON.stringify(byRule))
   for (const f of findings) console.log(`  ${f.rule} ${f.file}:${f.line} — ${f.message}`)
@@ -326,7 +372,7 @@ function main() {
   const rootIdx = args.indexOf('--root')
   const scanRoot = rootIdx >= 0 ? resolve(args[rootIdx + 1]) : join(scaffoldRoot, 'src', 'renderer', 'src')
   const jsonIdx = args.indexOf('--json')
-  const findings = scanTree(scanRoot)
+  const findings = [...scanTree(scanRoot), ...scanMainTree(join(scaffoldRoot, 'src', 'main'))]
   const allowlist = loadAllowlist()
   const explained = []
   const unexplained = []

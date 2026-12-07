@@ -69,7 +69,7 @@ export class AcpRequestTimeoutError extends Error {
   readonly method: string
   readonly timeoutMs: number
   constructor(args: { method: string; timeoutMs: number }) {
-    super(`ACP request timed out: ${args.method} (${args.timeoutMs}ms)`)
+    super(`ACP リクエストがタイムアウトしました：${args.method}（${args.timeoutMs}ms）`)
     this.name = 'AcpRequestTimeoutError'
     this.method = args.method
     this.timeoutMs = args.timeoutMs

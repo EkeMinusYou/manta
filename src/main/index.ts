@@ -1,5 +1,14 @@
-import { app, BrowserWindow, Notification, dialog, ipcMain, screen, shell } from 'electron'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import {
+  app,
+  BrowserWindow,
+  Notification,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  screen,
+  shell
+} from 'electron'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import {
   createAccount,
@@ -9,7 +18,7 @@ import {
   type AccountSummary,
   type CreateAccountInput
 } from './accounts'
-import { agentAvailability, installAgent } from './agents'
+import { agentAvailability, installAgent, resolveAgentBinary } from './agents'
 import { getAccountIdentity, getLoginStatus } from './auth'
 import {
   readConfigSyncState,
@@ -43,8 +52,15 @@ import {
   saveBotAvatarUpload,
   setBotOrder,
   setCliRuntime,
+  readBotSoul,
+  readBotSoulHistory,
   updateBotAccount,
   updateBotAvatar,
+  updateBotAvatarColor,
+  updateBotIdleCompaction,
+  updateBotIdleStop,
+  updateBotItemsStaleDays,
+  writeBotSoul,
   updateBotDisabledSkills,
   updateBotHostMcpServers,
   updateBotMemoryUpkeep,
@@ -98,23 +114,52 @@ import {
   type SkillSurfaceRow
 } from './skills'
 import {
+  getAgentHostSettings,
+  getBotsEnabled,
+  getChatBehavior,
   getCliUpdateChecks,
   getComputerAwakeMode,
+  getDefaultAgent,
+  getHostAppearance,
+  getHttp1CompatibilityMode,
+  getIdleStopMinutes,
+  getNotificationSettings,
   getOrchestrationSettings,
+  getPromptCacheSettings,
+  getProxySettings,
+  setAgentHostSettings,
+  setBotsEnabled,
+  setChatBehavior,
   setCliUpdateChecks,
   setComputerAwakeMode,
+  setDefaultAgent,
+  setHostAppearance,
+  setHttp1CompatibilityMode,
+  setIdleStopMinutes,
+  setNotificationSettings,
   setOrchestrationSettings,
-  type OrchestrationSettings
+  setPromptCacheSettings,
+  setProxySettings,
+  type AgentHostSettings,
+  type ChatBehaviorSettings,
+  type GlobalNotificationSettings,
+  type HostAppearanceSettings,
+  type OrchestrationSettings,
+  type PromptCacheSettings,
+  type ProxySettings
 } from './settings'
 import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { BotNotificationService } from './notifications'
 import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
 import {
+  getAccountOrder,
   getChatAppearance,
   getChatPermissionChoice,
   getPanelWidth,
   getSidebarWidth,
+  orderAccounts,
+  setAccountOrder,
   setChatAppearance,
   setChatPermissionChoice,
   setPanelWidth,
@@ -145,10 +190,12 @@ import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
   Scheduler,
+  listAllSchedules,
   listSchedules,
   loadScheduleRuns,
   precheckSchedule,
   setBotSchedules,
+  type BotScheduleListing,
   type ScheduleInput,
   type SchedulePrecheckResult,
   type ScheduleRunRecord,
@@ -211,7 +258,15 @@ const notifications = new BotNotificationService({
     if (!Notification.isSupported()) return
     const item = new Notification({
       title: notice.title,
-      body: notice.body
+      body: notice.body,
+      // The global sound choice (batch R): 'none' is silence; a name
+      // or a custom file rides Electron's sound option; null is the
+      // OS default (option omitted).
+      ...(notice.sound === 'none'
+        ? { silent: true }
+        : notice.sound
+          ? { sound: notice.sound }
+          : {})
     })
     item.on('click', () => {
       const window = BrowserWindow.getAllWindows()[0]
@@ -229,7 +284,9 @@ const notifications = new BotNotificationService({
     if (process.platform !== 'darwin' || !app.dock) return
     app.dock.setBadge(count <= 0 ? '' : count > 99 ? '99+' : String(count))
   },
-  botByName: (name) => listBots().find((bot) => bot.name === name) ?? null
+  botByName: (name) => listBots().find((bot) => bot.name === name) ?? null,
+  // Suppress-when-focused (batch R): any focused app window counts.
+  isFocused: () => BrowserWindow.getAllWindows().some((window) => window.isFocused())
 })
 
 /**
@@ -331,7 +388,15 @@ scheduler = new Scheduler({
     } else if (outcome === 'failed') {
       notifications.workSettled(botName, { kind: 'failed' })
     }
-  }
+  },
+  // Idle stop / idle compaction (batch R): the session manager
+  // judges its own sessions against the per-bot + host limits.
+  onIdleDue: (bot, now) => {
+    sessions.judgeIdleSessions(bot, now.getTime())
+  },
+  // The Bots master switch (batch R): the scheduler stands down
+  // entirely while it is off.
+  botsEnabled: () => getBotsEnabled()
 })
 
 const logins = new LoginManager((target, event) => {
@@ -523,6 +588,18 @@ function findBot(botName: string) {
   return bot
 }
 
+/**
+ * The Bots master switch's IPC gate (batch R): while the fleet is
+ * parked host-wide, entry points that would START bot work refuse
+ * with the reason, the same shape a paused bot's refusal takes.
+ * Reads (history, settings, lists) are never gated.
+ */
+function assertBotsEnabled(): void {
+  if (!getBotsEnabled()) {
+    throw new Error('Bot はホスト全体で停止中です。設定の「この Mac」で再開できます。')
+  }
+}
+
 function botTarget(botName: string): LoginTarget {
   const bot = findBot(botName)
   return { provider: bot.agent, name: bot.account }
@@ -591,8 +668,43 @@ function loadWindowState(): WindowState | null {
   }
 }
 
+/**
+ * Apply the appearance settings that live on the native side
+ * (batch R; Orca's §2 theme / window-material rows): the theme
+ * source Electron follows, and — when the owner turns the window
+ * background blur on — the vibrancy material the window is built
+ * with. The title follows showTitlebarAppName through
+ * applyWindowTitle below.
+ */
+function applyNativeAppearance(window?: BrowserWindow): void {
+  const appearance = getHostAppearance()
+  nativeTheme.themeSource =
+    appearance.theme === 'light' || appearance.theme === 'dark'
+      ? appearance.theme
+      : 'system'
+  if (window) {
+    window.setVibrancy(
+      appearance.windowBackgroundBlur && appearance.windowMaterial !== 'off'
+        ? appearance.windowMaterial
+        : null
+    )
+  }
+}
+
+/** The window title: the app name, or the selected bot's name (batch R). */
+function applyWindowTitle(window: BrowserWindow, selectedBotName?: string | null): void {
+  const appearance = getHostAppearance()
+  window.setTitle(
+    appearance.showTitlebarAppName || !selectedBotName ? 'Manta' : selectedBotName
+  )
+}
+
+/** Set once the owner confirms closing over running work (batch R). */
+let closeConfirmed = false
+
 function createWindow(): void {
   const saved = loadWindowState()
+  applyNativeAppearance()
   const mainWindow = new BrowserWindow({
     ...(saved
       ? { x: saved.x, y: saved.y, width: saved.width, height: saved.height }
@@ -604,6 +716,8 @@ function createWindow(): void {
       sandbox: false
     }
   })
+  applyNativeAppearance(mainWindow)
+  applyWindowTitle(mainWindow)
   if (saved?.isMaximized) mainWindow.maximize()
 
   // Persist the window's bounds for the next launch: on close, and
@@ -626,6 +740,19 @@ function createWindow(): void {
   mainWindow.on('resize', scheduleSave)
   mainWindow.on('move', scheduleSave)
   mainWindow.on('close', saveWindowState)
+  // Quit confirmation (batch R; Orca's §1
+  // confirmCloseRunningConversation): closing the window while any
+  // conversation has work in flight asks first — the renderer shows
+  // the confirmation and answers through app:confirmClose, which
+  // re-enters here with the guard lifted. The toggle off, or no work
+  // running, closes as always.
+  mainWindow.on('close', (event) => {
+    if (closeConfirmed) return
+    if (!getChatBehavior().confirmCloseRunningConversation) return
+    if (!sessions.anyWorkRunning()) return
+    event.preventDefault()
+    mainWindow.webContents.send('app:closeRequested')
+  })
 
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
@@ -641,6 +768,13 @@ function createWindow(): void {
   } else {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+}
+
+// HTTP/1.1 compatibility mode (batch R; Orca's §21): the switch is
+// read once at launch, before the app is ready — a change takes
+// effect on the next start, as the settings row says.
+if (getHttp1CompatibilityMode()) {
+  app.commandLine.appendSwitch('disable-http2')
 }
 
 void app.whenReady().then(() => {
@@ -869,7 +1003,9 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle('accounts:list', (): Promise<AccountSummary[]> =>
     Promise.all(
-      listAccounts().map(async (account) => ({
+      // The owner's stored per-provider order (batch R) dresses the
+      // name order the store reads.
+      orderAccounts(listAccounts()).map(async (account) => ({
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
         identity: getAccountIdentity(account.provider, account.name),
@@ -1017,6 +1153,7 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'session:send',
     (_event, botName: string, text: string, attachments?: SessionAttachment[]) => {
+      assertBotsEnabled()
       const staged = validateAttachments(botName, attachments)
       sessions.send(findBot(botName), text, staged ? { attachments: staged } : undefined)
     }
@@ -1242,6 +1379,7 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'workers:dispatch',
     (_event, botName: string, workerName: string, projectPath: string, task: string): DispatchSummary => {
+      assertBotsEnabled()
       const bot = findBot(botName)
       return workers.dispatch(bot, workerName, projectPath, task)
     }
@@ -1578,6 +1716,7 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'schedules:runNow',
     (_event, botName: string, scheduleId: string): ScheduleSummary[] => {
+      assertBotsEnabled()
       findBot(botName)
       if (!scheduler) throw new Error('Scheduler is not running')
       return scheduler.runNow(botName, scheduleId)
@@ -1602,6 +1741,218 @@ void app.whenReady().then(() => {
       return scheduler.cancelRun(botName, scheduleId)
     }
   )
+  // ---------------------------------------------------------------
+  // Batch R (settings parity): the host agent rows, the global
+  // settings panes' stores, the per-bot rows, the cross-bot
+  // Automations pane, worker cleanup, and diagnostics.
+  // ---------------------------------------------------------------
+  // Per-agent host rows （この Mac): override / default args /
+  // default env / disabled, with the path the override resolves to
+  // so a dead override is visible where it is set.
+  ipcMain.handle('app:getAgentSettings', (_event, kind: AgentKind) => ({
+    settings: getAgentHostSettings(kind),
+    resolvedPath: resolveAgentBinary(kind)
+  }))
+  ipcMain.handle(
+    'app:setAgentSettings',
+    (_event, kind: AgentKind, patch: Partial<AgentHostSettings>) => {
+      const settings = setAgentHostSettings(kind, patch)
+      return { settings, resolvedPath: resolveAgentBinary(kind) }
+    }
+  )
+  ipcMain.handle('app:getDefaultAgent', (): AgentKind | null => getDefaultAgent())
+  ipcMain.handle('app:setDefaultAgent', (_event, kind: AgentKind | null) =>
+    setDefaultAgent(kind)
+  )
+  ipcMain.handle('app:getBotsEnabled', (): boolean => getBotsEnabled())
+  ipcMain.handle('app:setBotsEnabled', (_event, enabled: boolean): boolean => {
+    setBotsEnabled(enabled)
+    return getBotsEnabled()
+  })
+  ipcMain.handle(
+    'app:getNotificationSettings',
+    (): GlobalNotificationSettings => getNotificationSettings()
+  )
+  ipcMain.handle(
+    'app:setNotificationSettings',
+    (_event, patch: Partial<GlobalNotificationSettings>) =>
+      setNotificationSettings(patch)
+  )
+  ipcMain.handle('notifications:test', (): void => {
+    notifications.sendTestNotification()
+  })
+  ipcMain.handle('app:getChatBehavior', (): ChatBehaviorSettings => getChatBehavior())
+  ipcMain.handle(
+    'app:setChatBehavior',
+    (_event, patch: Partial<ChatBehaviorSettings>) => setChatBehavior(patch)
+  )
+  ipcMain.handle('app:getHostAppearance', (): HostAppearanceSettings => getHostAppearance())
+  ipcMain.handle(
+    'app:setHostAppearance',
+    (_event, patch: Partial<HostAppearanceSettings>): HostAppearanceSettings => {
+      const appearance = setHostAppearance(patch)
+      // The native half applies at once: theme source, vibrancy,
+      // and the window title on every open window.
+      for (const window of BrowserWindow.getAllWindows()) {
+        applyNativeAppearance(window)
+        applyWindowTitle(window)
+      }
+      return appearance
+    }
+  )
+  ipcMain.handle('app:getProxySettings', (): ProxySettings => getProxySettings())
+  ipcMain.handle(
+    'app:setProxySettings',
+    (_event, patch: Partial<ProxySettings>) => setProxySettings(patch)
+  )
+  ipcMain.handle(
+    'app:getPromptCacheSettings',
+    (): PromptCacheSettings => getPromptCacheSettings()
+  )
+  ipcMain.handle(
+    'app:setPromptCacheSettings',
+    (_event, patch: Partial<PromptCacheSettings>) => setPromptCacheSettings(patch)
+  )
+  ipcMain.handle('app:getHttp1Compatibility', (): boolean => getHttp1CompatibilityMode())
+  ipcMain.handle('app:setHttp1Compatibility', (_event, enabled: boolean) =>
+    setHttp1CompatibilityMode(enabled)
+  )
+  ipcMain.handle('app:getIdleStopMinutes', (): number => getIdleStopMinutes())
+  ipcMain.handle('app:setIdleStopMinutes', (_event, minutes: number) =>
+    setIdleStopMinutes(minutes)
+  )
+  ipcMain.handle(
+    'accounts:reorder',
+    (_event, provider: AgentKind, names: string[]): string[] => {
+      setAccountOrder(provider, names)
+      return getAccountOrder(provider)
+    }
+  )
+  // Per-bot rows (batch R): idle stop / idle compaction, the mascot
+  // tile color, the items stale window — each answers with the bot's
+  // fresh summary, like the other per-bot setters.
+  ipcMain.handle(
+    'bots:setIdleStop',
+    (_event, botName: string, minutes: number | null): Promise<BotSummary> =>
+      botSummary(updateBotIdleStop(botName, minutes))
+  )
+  ipcMain.handle(
+    'bots:setIdleCompaction',
+    (_event, botName: string, on: boolean): Promise<BotSummary> =>
+      botSummary(updateBotIdleCompaction(botName, on))
+  )
+  ipcMain.handle(
+    'bots:setAvatarColor',
+    (_event, botName: string, color: string | null): Promise<BotSummary> =>
+      botSummary(updateBotAvatarColor(botName, color))
+  )
+  ipcMain.handle(
+    'bots:setItemsStaleDays',
+    (_event, botName: string, days: number): Promise<BotSummary> =>
+      botSummary(updateBotItemsStaleDays(botName, days))
+  )
+  // The bot's SOUL.md (batch R, A6): the file is the source of
+  // truth; the answer carries the text and how many recorded
+  // revisions sit behind it.
+  ipcMain.handle('bots:getSoul', (_event, botName: string) => {
+    findBot(botName)
+    return {
+      text: readBotSoul(botName),
+      revisions: readBotSoulHistory(botName).length
+    }
+  })
+  ipcMain.handle('bots:setSoul', (_event, botName: string, text: string) => {
+    findBot(botName)
+    writeBotSoul(botName, text)
+    return {
+      text: readBotSoul(botName),
+      revisions: readBotSoulHistory(botName).length
+    }
+  })
+  // The global Automations pane (batch R, A7): every bot's
+  // schedules in one list; edits and runs go through the per-bot
+  // handlers above, so the pane invents no second machinery.
+  ipcMain.handle('schedules:listAll', (): BotScheduleListing[] =>
+    listAllSchedules(listBots().map((bot) => bot.name))
+  )
+  // Worker cleanup (batch R): the manual run of the same sweep the
+  // launch performs (plus auto-release), and the activity it and
+  // the automatic sweeps leave in the records.
+  ipcMain.handle('workers:cleanupNow', async () => {
+    const bots = listBots()
+    await workers.sweepFinishedWorktrees(bots)
+    await workers.autoReleaseIdleWorkers(bots)
+    return workers.cleanupActivity(bots)
+  })
+  ipcMain.handle('workers:cleanupActivity', () => workers.cleanupActivity(listBots()))
+  // The main conversation's last-activity stamp, for the prompt-
+  // cache countdown in the chat header (batch R).
+  ipcMain.handle('session:activity', (_event, botName: string) => ({
+    lastActivityAt: sessions.sessionLastActivityAt(botName)
+  }))
+  // Diagnostics bundle (batch R; Orca's §19 export): structure and
+  // counts only — the bot-import redaction discipline. No message
+  // text, no env values (env rows export as key names), no
+  // credentials, no journal content.
+  ipcMain.handle('app:exportDiagnostics', async (): Promise<string | null> => {
+    const bots = listBots()
+    const agentRows = (['claude-code', 'codex', 'antigravity'] as AgentKind[]).map(
+      (kind) => {
+        const row = getAgentHostSettings(kind)
+        return {
+          provider: kind,
+          disabled: row.disabled,
+          commandOverride: row.commandOverride,
+          resolvedPath: resolveAgentBinary(kind),
+          defaultArgsSet: row.defaultArgs.trim().length > 0,
+          defaultEnvKeys: Object.keys(row.defaultEnv).sort()
+        }
+      }
+    )
+    const bundle = {
+      app: { name: 'Manta', version: app.getVersion(), platform: process.platform },
+      exportedAt: new Date().toISOString(),
+      agents: agentRows,
+      accounts: listAccounts().map((account) => ({
+        provider: account.provider,
+        name: account.name
+      })),
+      bots: bots.map((bot) => ({
+        name: bot.name,
+        agent: bot.agent,
+        account: bot.account,
+        model: bot.model,
+        paused: bot.paused,
+        projects: bot.projects.length,
+        workers: bot.workers.length,
+        schedules: listSchedules(bot.name).length
+      })),
+      settings: {
+        botsEnabled: getBotsEnabled(),
+        idleStopMinutes: getIdleStopMinutes(),
+        orchestration: getOrchestrationSettings()
+      }
+    }
+    const result = await dialog.showSaveDialog({
+      title: '診断情報を書き出す',
+      defaultPath: `manta-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    })
+    if (result.canceled || !result.filePath) return null
+    writeFileSync(result.filePath, `${JSON.stringify(bundle, null, 2)}\n`)
+    return result.filePath
+  })
+  // DevTools on demand (batch R; Orca's §21 row): the settings
+  // surface's button opens the inspector for its own window.
+  ipcMain.handle('app:openDevTools', (event): void => {
+    event.sender.openDevTools({ mode: 'detach' })
+  })
+  // The renderer's answer to a gated window close (batch R): the
+  // guard lifts and the close goes through.
+  ipcMain.handle('app:confirmClose', (): void => {
+    closeConfirmed = true
+    for (const window of BrowserWindow.getAllWindows()) window.close()
+  })
   // Bot proposals (proposals.ts, F10): the owner's two decisions.
   // Create runs the ordinary creation path and answers with the new
   // bot's summary, so the renderer can select it and start the
@@ -1682,6 +2033,7 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'chats:send',
     (_event, botName: string, chatId: string, text: string, attachments?: SessionAttachment[]) => {
+      assertBotsEnabled()
       sessions.sendChat(findBot(botName), chatId, text, attachments)
     }
   )
@@ -1720,6 +2072,7 @@ void app.whenReady().then(() => {
     return loadGroupJournal(groupId)
   })
   ipcMain.handle('groups:send', (_event, groupId: string, text: string) => {
+    assertBotsEnabled()
     groups.send(groupId, text)
   })
 
@@ -1825,7 +2178,9 @@ void app.whenReady().then(() => {
   // listing settles stale records the ordinary way — and finished
   // one-shot worktrees get their auto-clean decision.
   workers.resumeInterruptedWork(listBots())
-  void workers.sweepFinishedWorktrees(listBots())
+  void workers
+    .sweepFinishedWorktrees(listBots())
+    .then(() => workers.autoReleaseIdleWorkers(listBots()))
 
   // The item board's attention seed: bots with items waiting in
   // Needs you join the dock badge from the start (silently — the

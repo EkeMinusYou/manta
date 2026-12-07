@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { botDir, getBotById, type BotDefinition } from './bots'
+import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
 
 /**
@@ -238,7 +238,7 @@ export const BOT_ITEM_GROUPS_FOLDED_BY_DEFAULT: ReadonlySet<BotItemGroupId> = ne
   'closed'
 ])
 
-/** Orca's default stale window; its per-bot setting is not ported. */
+/** Orca's default stale window; a bot's own setting overrides it (batch R). */
 export const BOT_ITEM_DEFAULT_STALE_DAYS = 5
 /** Planned items wait this many times longer before they are stale. */
 export const BOT_ITEM_PLANNED_STALE_FACTOR = 3
@@ -273,7 +273,8 @@ export function botItemActivityAt(
 export function isBotItemStale(
   item: BotItem,
   now: number,
-  liveDispatchRefs: ReadonlySet<string> = new Set()
+  liveDispatchRefs: ReadonlySet<string> = new Set(),
+  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
 ): boolean {
   if (isBotItemSnoozed(item, now)) return false
   const idle = now - botItemActivityAt(item, now)
@@ -281,11 +282,11 @@ export function isBotItemStale(
     case 'working':
     case 'waiting':
       return (
-        idle >= BOT_ITEM_DEFAULT_STALE_DAYS * DAY_MS &&
+        idle >= staleDays * DAY_MS &&
         !item.links.some((link) => link.kind === 'dispatch' && liveDispatchRefs.has(link.ref))
       )
     case 'planned':
-      return idle >= BOT_ITEM_DEFAULT_STALE_DAYS * BOT_ITEM_PLANNED_STALE_FACTOR * DAY_MS
+      return idle >= staleDays * BOT_ITEM_PLANNED_STALE_FACTOR * DAY_MS
     default:
       return false
   }
@@ -294,11 +295,12 @@ export function isBotItemStale(
 export function botItemGroupOf(
   item: BotItem,
   now: number,
-  liveDispatchRefs: ReadonlySet<string> = new Set()
+  liveDispatchRefs: ReadonlySet<string> = new Set(),
+  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
 ): BotItemGroupId {
   if (item.status === 'done' || item.status === 'canceled') return 'closed'
   if (isBotItemSnoozed(item, now)) return 'snoozed'
-  return isBotItemStale(item, now, liveDispatchRefs) ? 'stale' : item.status
+  return isBotItemStale(item, now, liveDispatchRefs, staleDays) ? 'stale' : item.status
 }
 
 export type BotItemGroups = Record<BotItemGroupId, BotItem[]>
@@ -312,7 +314,8 @@ export type BotItemGroups = Record<BotItemGroupId, BotItem[]>
 export function groupBotItems(
   items: readonly BotItem[],
   now: number,
-  liveDispatchRefs: ReadonlySet<string> = new Set()
+  liveDispatchRefs: ReadonlySet<string> = new Set(),
+  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
 ): BotItemGroups {
   const groups: BotItemGroups = {
     needs_you: [],
@@ -324,7 +327,7 @@ export function groupBotItems(
     closed: []
   }
   for (const item of items) {
-    groups[botItemGroupOf(item, now, liveDispatchRefs)].push(item)
+    groups[botItemGroupOf(item, now, liveDispatchRefs, staleDays)].push(item)
   }
   for (const [id, rows] of Object.entries(groups)) {
     rows.sort(
@@ -817,7 +820,8 @@ function dispatchStateOf(
 export function viewItem(
   item: BotItem,
   dispatches: readonly ItemDispatchFact[] = [],
-  now: number = Date.now()
+  now: number = Date.now(),
+  staleDays: number = BOT_ITEM_DEFAULT_STALE_DAYS
 ): BotItemView {
   const links: BotItemLinkView[] = item.links.map((link) => {
     switch (link.kind) {
@@ -838,9 +842,9 @@ export function viewItem(
   return {
     ...item,
     links,
-    group: botItemGroupOf(item, now, liveRefs),
+    group: botItemGroupOf(item, now, liveRefs, staleDays),
     snoozed: isBotItemSnoozed(item, now),
-    stale: isBotItemStale(item, now, liveRefs)
+    stale: isBotItemStale(item, now, liveRefs, staleDays)
   }
 }
 
@@ -962,7 +966,9 @@ export class ItemManager {
     const facts = this.ports.dispatches?.(bot.name) ?? []
     const now = this.now()
     return {
-      items: read.items.map((item) => viewItem(item, facts, now)),
+      items: read.items.map((item) =>
+        viewItem(item, facts, now, botItemsStaleDays(bot))
+      ),
       corruptCount: read.corruptCount
     }
   }
@@ -996,7 +1002,10 @@ export class ItemManager {
       data: event.data,
       at: event.at
     }))
-    return { item: viewItem(item, facts, this.now()), events }
+    return {
+      item: viewItem(item, facts, this.now(), botItemsStaleDays(bot)),
+      events
+    }
   }
 
   /** The bot's Needs you count, for the badge/attention sync. */

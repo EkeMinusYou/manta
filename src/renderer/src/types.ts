@@ -94,7 +94,15 @@ export type {
   WorkerEventPayload,
   WorkerPlacement,
   WorkerPrompt,
-  WorkerQuestionPrompt
+  WorkerQuestionPrompt,
+  AgentHostSettings,
+  BotScheduleListing,
+  ChatBehaviorSettings,
+  GlobalNotificationSettings,
+  HostAppearanceSettings,
+  PromptCacheSettings,
+  ProxySettings,
+  WorkerCleanupActivity
 } from '../../preload'
 
 import type { MantaApi } from '../../preload'

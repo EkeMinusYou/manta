@@ -112,6 +112,8 @@ export function BotAvatar(props: {
   avatar: string | null
   uploadSrc?: string | null
   className?: string
+  /** The bot's mascot tile color (batch R); uploads keep their own pixels. */
+  color?: string | null
 }): React.JSX.Element {
   const parsed = parseBotAvatar(props.avatar)
   const src =
@@ -120,12 +122,15 @@ export function BotAvatar(props: {
       : parsed?.kind === 'upload'
         ? (props.uploadSrc ?? null)
         : null
+  const tileColor =
+    props.color && parsed?.kind !== 'upload' ? props.color : undefined
   return (
     <span
       aria-hidden
+      style={tileColor ? { backgroundColor: tileColor } : undefined}
       className={cn(
         'flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted text-[13px] font-medium text-foreground/70',
-        src && 'bg-transparent',
+        src && !tileColor && 'bg-transparent',
         props.className
       )}
     >

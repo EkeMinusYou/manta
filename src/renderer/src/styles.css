@@ -1485,3 +1485,12 @@
 .settings-view-shell [data-settings-group-description] {
   font-size: var(--text-settings-detail);
 }
+
+/* Reduce visual effects (batch R): the host appearance toggle's
+   class on the document root — animations and transitions stop. */
+.reduce-effects *,
+.reduce-effects *::before,
+.reduce-effects *::after {
+  animation: none !important;
+  transition: none !important;
+}

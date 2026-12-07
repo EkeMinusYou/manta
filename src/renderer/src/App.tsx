@@ -1,4 +1,13 @@
-import { Fragment, isValidElement, useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Fragment,
+  createContext,
+  isValidElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState
+} from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -16,6 +25,7 @@ import {
   Check,
   ChevronDown,
   ChevronLeft,
+  ChevronUp,
   ChevronRight,
   Circle,
   CircleAlert,
@@ -169,7 +179,15 @@ import type {
   SkillSurfaceRow,
   TurnActivity,
   WorkerPlacement,
-  WorkerPrompt
+  WorkerPrompt,
+  AgentHostSettings,
+  BotScheduleListing,
+  ChatBehaviorSettings,
+  GlobalNotificationSettings,
+  HostAppearanceSettings,
+  PromptCacheSettings,
+  ProxySettings,
+  WorkerCleanupActivity
 } from './types'
 
 /**
@@ -366,6 +384,23 @@ function scheduleOriginLabel(schedule: ScheduleSummary): string | null {
   return null
 }
 
+/** A stored schedule back into the input shape the save path takes. */
+function scheduleToInput(schedule: ScheduleSummary): ScheduleInput {
+  return {
+    id: schedule.id,
+    name: schedule.name,
+    prompt: schedule.prompt,
+    trigger: schedule.trigger,
+    enabled: schedule.enabled,
+    ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
+    ...(schedule.missedRunGraceMinutes !== undefined
+      ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
+      : {}),
+    ...(schedule.model !== undefined ? { model: schedule.model } : {}),
+    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
+  }
+}
+
 const BOT_IMPORT_APP_LABELS: Record<BotImportSource['app'], string> = {
   openclaw: 'OpenClaw',
   hermes: 'Hermes',
@@ -545,6 +580,21 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
         items.push({ kind: 'worker', dispatchId: entry.dispatchId })
       } else {
         items.push({ kind: 'message', role: 'system', text: entry.text })
+      }
+    } else if (
+      entry.role === 'assistant' &&
+      items.length > 0 &&
+      items[items.length - 1].kind === 'message' &&
+      (items[items.length - 1] as { role?: string }).role === 'assistant'
+    ) {
+      // Coalesce (batch R, BUG 2): consecutive assistant records of
+      // one turn — segments split by a steering boundary or an
+      // interleaved flush — rebuild as the ONE message the live
+      // transcript showed, never one bubble per record. The live
+      // view concatenates raw, so the rebuild does the same.
+      const last = items[items.length - 1]
+      if (last.kind === 'message') {
+        items[items.length - 1] = { ...last, text: last.text + entry.text }
       }
     } else {
       items.push({
@@ -1366,7 +1416,175 @@ function HostIntegrationPage(): React.JSX.Element {
           </p>
         )}
       </SettingsGroup>
+      <SettingsGroup
+        title="エージェントの既定"
+        description="プロバイダごとの CLI の上書き、既定の引数と環境変数、無効化です。セッション・ワーカー・モデル確認・ログインのすべての起動に適用されます。"
+      >
+        <AgentHostSettingsBlock kind="claude-code" />
+        <AgentHostSettingsBlock kind="codex" />
+        <AgentHostSettingsBlock kind="antigravity" />
+      </SettingsGroup>
+      <BotsMasterGroup />
+      <ProxySettingsGroup />
     </SettingsSection>
+  )
+}
+
+/**
+ * The Bots master rows on the host page (batch R): the whole-app
+ * switch that stands every bot down, the default agent for new
+ * bots, and the host default for the idle stop (each bot can
+ * override it in its own settings).
+ */
+function BotsMasterGroup(): React.JSX.Element {
+  const [botsEnabled, setBotsEnabledState] = useState<boolean | null>(null)
+  const [defaultAgent, setDefaultAgentState] = useState<string>('claude-code')
+  const [idleDefault, setIdleDefaultState] = useState<number | null>(null)
+  useEffect(() => {
+    void window.manta.getBotsEnabled().then(setBotsEnabledState).catch(() => undefined)
+    void window.manta
+      .getDefaultAgent()
+      .then((value) => setDefaultAgentState(value ?? 'claude-code'))
+      .catch(() => undefined)
+    void window.manta.getIdleStopMinutes().then(setIdleDefaultState).catch(() => undefined)
+  }, [])
+  return (
+    <SettingsGroup
+      title="Bot 全体"
+      description="すべての Bot に効く開閉と既定値です。"
+    >
+      <SettingsRow
+        label="Bot を有効にする"
+        description="オフにすると、すべての Bot の会話・ワーカー・スケジュールが止まります（データは残ります）"
+      >
+        <Switch
+          checked={botsEnabled ?? true}
+          onCheckedChange={(checked) => {
+            setBotsEnabledState(checked)
+            void window.manta.setBotsEnabled(checked).then(setBotsEnabledState)
+          }}
+          aria-label="Bot を有効にする"
+        />
+      </SettingsRow>
+      <SettingsRow
+        label="新規 Bot の既定のエージェント"
+        description="Bot の追加画面で最初に選ばれるエージェントです"
+      >
+        <FormSelect
+          className="w-44"
+          value={defaultAgent}
+          onValueChange={(value) => {
+            setDefaultAgentState(value)
+            void window.manta.setDefaultAgent(value as AgentKind)
+          }}
+          options={AGENT_KINDS.map((kind) => ({
+            value: kind,
+            label: agentLabel(kind)
+          }))}
+        />
+      </SettingsRow>
+      <SettingsRow
+        label="アイドル時の自動停止（既定）"
+        description="操作のないセッションを自動で止めるまでの時間です。Bot ごとに上書きできます。実行中のターンは止めません"
+      >
+        <FormSelect
+          className="w-44"
+          value={String(idleDefault ?? 30)}
+          onValueChange={(value) => {
+            const minutes = Number(value)
+            setIdleDefaultState(minutes)
+            void window.manta.setIdleStopMinutes(minutes)
+          }}
+          options={[
+            { value: '0', label: 'しない' },
+            { value: '15', label: '15分' },
+            { value: '30', label: '30分' },
+            { value: '60', label: '1時間' },
+            { value: '120', label: '2時間' },
+            { value: '240', label: '4時間' }
+          ]}
+        />
+      </SettingsRow>
+    </SettingsGroup>
+  )
+}
+
+/**
+ * The connection rows on the host page (batch R; Orca's §21):
+ * the HTTP proxy the agent processes inherit, and the HTTP/1.1
+ * compatibility mode for networks whose HTTP/2 path misbehaves.
+ */
+function ProxySettingsGroup(): React.JSX.Element {
+  const [proxy, setProxyState] = useState<ProxySettings | null>(null)
+  const [url, setUrl] = useState('')
+  const [bypass, setBypass] = useState('')
+  const [http1, setHttp1] = useState(false)
+  useEffect(() => {
+    void window.manta
+      .getProxySettings()
+      .then((value) => {
+        setProxyState(value)
+        setUrl(value.url)
+        setBypass(value.bypass)
+      })
+      .catch(() => undefined)
+    void window.manta.getHttp1Compatibility().then(setHttp1).catch(() => undefined)
+  }, [])
+  return (
+    <SettingsGroup
+      title="接続"
+      description="エージェントのプロセスが使うネットワーク設定です。"
+    >
+      <SettingsRow label="HTTP プロキシ" description="http_proxy / https_proxy として渡されます（空欄 = なし）">
+        <Input
+          className="w-64"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          placeholder="http://proxy.example:8080"
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          disabled={proxy === null || url.trim() === proxy.url}
+          onClick={() =>
+            void window.manta.setProxySettings({ url: url.trim() }).then(setProxyState)
+          }
+        >
+          保存
+        </Button>
+      </SettingsRow>
+      <SettingsRow label="プロキシを使わないホスト" description="no_proxy として渡されます（カンマ区切り）">
+        <Input
+          className="w-64"
+          value={bypass}
+          onChange={(e) => setBypass(e.target.value)}
+          placeholder="localhost, 127.0.0.1"
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          disabled={proxy === null || bypass.trim() === proxy.bypass}
+          onClick={() =>
+            void window.manta.setProxySettings({ bypass: bypass.trim() }).then(setProxyState)
+          }
+        >
+          保存
+        </Button>
+      </SettingsRow>
+      <SettingsRow
+        label="HTTP/1.1 互換モード"
+        description="HTTP/2 を無効にします。変更はアプリの再起動後に効きます"
+      >
+        <Switch
+          checked={http1}
+          onCheckedChange={(checked) => {
+            setHttp1(checked)
+            void window.manta.setHttp1Compatibility(checked)
+          }}
+          aria-label="HTTP/1.1 互換モード"
+        />
+      </SettingsRow>
+    </SettingsGroup>
   )
 }
 
@@ -1492,7 +1710,234 @@ function LoginPanel(props: {
  * agent's output cannot inject markup into the window; links open
  * externally like the login panel's.
  */
+/**
+ * The chat behaviour settings, shared with every transcript surface
+ * through context (batch R): the fallback below mirrors main's
+ * defaults for the moment before the stored settings load; App
+ * provides the loaded value.
+ */
+const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
+  inheritShellEnvironment: true,
+  shellEnvAllowlist: [],
+  scrollToLatestOnSend: true,
+  markNewMessages: true,
+  autoNameChats: true,
+  composerSpellcheck: false,
+  composerMarkdown: true,
+  inlineVisuals: true,
+  turnActivityDisplay: 'full',
+  confirmCloseRunningConversation: true,
+  confirmDeleteAutomation: true,
+  confirmDeleteChat: true
+}
+
+const ChatBehaviorContext = createContext<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
+
+/**
+ * Find in chat (batch R; Orca's §24 page search): Cmd+F opens a bar
+ * over the conversation; matches are counted over the rows' text,
+ * Enter / Shift+Enter (or the bar's buttons) walk them with
+ * wrap-around, and the current row is ringed and scrolled into view.
+ * Matching is row-level — a transcript row is the unit the owner
+ * reads — and the same hook serves the main, side and group
+ * transcripts. `enabled` keeps one bar per frontmost surface: only
+ * the surface the owner is looking at answers Cmd+F.
+ */
+interface FindInChat {
+  open: boolean
+  setOpen: (open: boolean) => void
+  query: string
+  setQuery: (query: string) => void
+  matchCount: number
+  /** 0-based position within the matches, -1 while there are none. */
+  current: number
+  /** The row index of the current match, or null. */
+  currentRow: number | null
+  next: () => void
+  prev: () => void
+}
+
+function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [index, setIndex] = useState(0)
+  const needle = query.trim().toLowerCase()
+  const matches: number[] = []
+  if (needle) {
+    texts.forEach((text, row) => {
+      if (text.toLowerCase().includes(needle)) matches.push(row)
+    })
+  }
+  const current = matches.length === 0 ? -1 : Math.min(index, matches.length - 1)
+  const currentRow = current === -1 ? null : matches[current]
+  useEffect(() => {
+    if (!enabled) return
+    const onKey = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        setOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [enabled])
+  useEffect(() => {
+    if (!open || currentRow === null) return
+    const row = document.querySelector('[data-find-current="true"]')
+    row?.scrollIntoView({ block: 'center' })
+  }, [open, currentRow, query])
+  const step = (delta: number): void => {
+    if (matches.length === 0) return
+    setIndex(((current + delta) % matches.length + matches.length) % matches.length)
+  }
+  return {
+    open,
+    setOpen,
+    query,
+    setQuery: (value) => {
+      setQuery(value)
+      setIndex(0)
+    },
+    matchCount: matches.length,
+    current,
+    currentRow,
+    next: () => step(1),
+    prev: () => step(-1)
+  }
+}
+
+/** The find bar itself, pinned over a transcript's top-right. */
+function FindBar(props: { find: FindInChat }): React.JSX.Element {
+  const { find } = props
+  return (
+    <div className="find-bar absolute top-2 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md">
+      <Search className="size-3.5 text-muted-foreground" />
+      <input
+        autoFocus
+        value={find.query}
+        onChange={(event) => find.setQuery(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            if (event.shiftKey) find.prev()
+            else find.next()
+          }
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            find.setOpen(false)
+          }
+        }}
+        placeholder="会話内を検索"
+        aria-label="会話内を検索"
+        className="w-44 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
+      />
+      <span className="min-w-10 text-center text-xs text-muted-foreground">
+        {find.query.trim()
+          ? find.matchCount === 0
+            ? '0 件'
+            : `${find.current + 1} / ${find.matchCount}`
+          : ''}
+      </span>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        onClick={find.prev}
+        disabled={find.matchCount === 0}
+        aria-label="前の一致"
+      >
+        <ArrowUp />
+      </Button>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        onClick={find.next}
+        disabled={find.matchCount === 0}
+        aria-label="次の一致"
+      >
+        <ArrowDown />
+      </Button>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        onClick={() => find.setOpen(false)}
+        aria-label="検索を閉じる"
+      >
+        <X />
+      </Button>
+    </div>
+  )
+}
+
+/** The ring a find-current row carries (shared by the three transcripts). */
+function findRowClass(current: boolean): string | undefined {
+  return current ? 'rounded-lg ring-2 ring-primary/60' : undefined
+}
+
+/**
+ * The composer's Markdown input rules (batch R; Orca's §4
+ * `composerMarkdown`): Cmd+B / Cmd+I wrap the selection in ** / *,
+ * and Enter inside a list line continues the list (an empty list
+ * line ends it). Returns true when the key was consumed — the
+ * caller then skips its own Enter handling (the send). Callers gate
+ * on the setting and on IME composition, as their handlers do.
+ */
+function applyComposerMarkdownKey(
+  event: React.KeyboardEvent<HTMLTextAreaElement>,
+  value: string,
+  setValue: (next: string) => void
+): boolean {
+  const el = event.currentTarget
+  const start = el.selectionStart ?? value.length
+  const end = el.selectionEnd ?? start
+  if ((event.metaKey || event.ctrlKey) && (event.key === 'b' || event.key === 'i')) {
+    event.preventDefault()
+    const marker = event.key === 'b' ? '**' : '*'
+    setValue(
+      value.slice(0, start) + marker + value.slice(start, end) + marker + value.slice(end)
+    )
+    requestAnimationFrame(() => {
+      el.focus()
+      el.setSelectionRange(start + marker.length, end + marker.length)
+    })
+    return true
+  }
+  if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    const lineStart = value.lastIndexOf('\n', start - 1) + 1
+    const line = value.slice(lineStart, start)
+    const listMatch = /^(\s*)([-*]|\d+\.)(\s+)(.*)$/.exec(line)
+    if (listMatch) {
+      event.preventDefault()
+      const [, indent, bullet, , rest] = listMatch
+      if (!rest.trim()) {
+        // An empty list line ends the list: the marker goes away.
+        setValue(value.slice(0, lineStart) + value.slice(start))
+        requestAnimationFrame(() => {
+          el.focus()
+          el.setSelectionRange(lineStart, lineStart)
+        })
+        return true
+      }
+      const nextBullet = /^\d+\.$/.test(bullet)
+        ? `${Number.parseInt(bullet, 10) + 1}.`
+        : bullet
+      const insert = `\n${indent}${nextBullet} `
+      setValue(value.slice(0, start) + insert + value.slice(end))
+      requestAnimationFrame(() => {
+        el.focus()
+        const caret = start + insert.length
+        el.setSelectionRange(caret, caret)
+      })
+      return true
+    }
+  }
+  return false
+}
+
 function MarkdownMessage(props: { text: string }): React.JSX.Element {
+  // Inline visuals (batch R; Orca's §4 row): while off, an image in
+  // a message renders as its alt text with the destination named,
+  // instead of loading inline.
+  const behavior = useContext(ChatBehaviorContext)
   return (
     <div className="markdown">
       <ReactMarkdown
@@ -1503,6 +1948,14 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
               {children}
             </a>
           ),
+          img: ({ src, alt }) =>
+            behavior.inlineVisuals ? (
+              <img src={src} alt={alt ?? ''} />
+            ) : (
+              <a href={src} target="_blank" rel="noreferrer">
+                {alt ? `画像: ${alt}` : '画像'}
+              </a>
+            ),
           // Fenced blocks render as CodeBlock (highlighting + copy,
           // batch F): the <pre> carries a single <code> child whose
           // class names the language.
@@ -1796,6 +2249,7 @@ function ScheduleFormFields(props: {
   timezone: string
   model: string
   extraArgs: string
+  grace: string
   modelOptions: { value: string; label: string }[]
   precheck: SchedulePrecheckResult | null
   onName: (value: string) => void
@@ -1809,6 +2263,7 @@ function ScheduleFormFields(props: {
   onTimezone: (value: string) => void
   onModel: (value: string) => void
   onExtraArgs: (value: string) => void
+  onGrace: (value: string) => void
   onPrecheck: () => void
   onSubmit: () => void
   submitLabel: string
@@ -1934,6 +2389,20 @@ function ScheduleFormFields(props: {
           placeholder="追加のエージェント引数（任意）"
           aria-label="追加のエージェント引数"
         />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[13px] text-foreground">取りこぼしの猶予</span>
+        <Input
+          className="w-24"
+          value={props.grace}
+          onChange={(e) => props.onGrace(e.target.value)}
+          placeholder="720"
+          inputMode="numeric"
+          aria-label="取りこぼしの猶予（分）"
+        />
+        <span className="text-[13px] text-muted-foreground">
+          分（アプリが閉じていた間に過ぎた実行を、どれだけ遡って実行するか。空欄 = 720 分）
+        </span>
       </div>
       {props.precheck && (
         <div className="text-[13px] text-muted-foreground">
@@ -2463,7 +2932,7 @@ function BotRow(props: {
     >
       <span className="flex min-w-0 flex-1 items-center gap-2 pt-1.25 pb-1.25 pl-1.25">
         <span className="relative shrink-0">
-          <BotAvatar name={bot.name} avatar={bot.avatar} uploadSrc={props.avatarSrc} />
+          <BotAvatar name={bot.name} avatar={bot.avatar} uploadSrc={props.avatarSrc} color={bot.avatarColor} />
           {props.attention && (
             <span className="absolute -right-[3px] -bottom-[3px] flex size-3.5 items-center justify-center rounded-full bg-worktree-sidebar">
               {props.attention === 'approval' && (
@@ -2956,6 +3425,48 @@ function ItemsTab(props: {
   const items = surface?.items ?? []
   const expanded = items.find((item) => item.uid === expandedUid) ?? null
 
+  /**
+   * Keyboard navigation (batch R; Orca's §24 items keys): j / k and
+   * the arrow keys walk the item list, Enter opens the focused item,
+   * Escape returns to the list. Never while typing in a field.
+   */
+  const [focusedUid, setFocusedUid] = useState<string | null>(null)
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target?.isContentEditable ?? false)
+      ) {
+        return
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const list = surface?.items ?? []
+      if (list.length === 0) return
+      const currentIndex = list.findIndex(
+        (item) => item.uid === (focusedUid ?? expandedUid)
+      )
+      if (event.key === 'ArrowDown' || event.key === 'j') {
+        event.preventDefault()
+        const next = list[Math.min(currentIndex + 1, list.length - 1)] ?? list[0]
+        if (next) setFocusedUid(next.uid)
+      } else if (event.key === 'ArrowUp' || event.key === 'k') {
+        event.preventDefault()
+        const prev = list[Math.max(currentIndex - 1, 0)] ?? list[list.length - 1]
+        if (prev) setFocusedUid(prev.uid)
+      } else if (event.key === 'Enter' && focusedUid) {
+        event.preventDefault()
+        setExpandedUid(focusedUid === expandedUid ? null : focusedUid)
+      } else if (event.key === 'Escape') {
+        if (expandedUid) setExpandedUid(null)
+        else setFocusedUid(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [surface, focusedUid, expandedUid])
+
   useEffect(() => {
     setExpandedUid(null)
     setDetail(null)
@@ -3153,13 +3664,21 @@ function ItemsTab(props: {
                       ? item.wait.text
                       : `担当: ${itemAssigneeLabel(item, bot, props.allBots)}`
                 return (
-                  <div key={item.uid} className="flex flex-col">
+                  <div
+                    key={item.uid}
+                    className={
+                      focusedUid === item.uid
+                        ? 'flex flex-col rounded-sm ring-2 ring-primary/60'
+                        : 'flex flex-col'
+                    }
+                  >
                     <PanelRow
                       glyph={itemGlyph(item)}
                       title={`#${item.number} ${item.title}`}
                       detail={detailLine}
                       trailing={relativeAge(item.lastActivityAt)}
                       onClick={() => {
+                        setFocusedUid(item.uid)
                         setExpandedUid(isExpanded ? null : item.uid)
                         setPendingAction(null)
                         setCommentDraft('')
@@ -3609,6 +4128,7 @@ function BotPanel(props: {
                   name={bot.name}
                   avatar={bot.avatar}
                   uploadSrc={props.avatarSrc}
+                  color={bot.avatarColor}
                   className="size-9 rounded-[9px] text-base"
                 />
                 {props.attention === 'approval' || props.attention === 'question' ? (
@@ -4378,6 +4898,9 @@ function AccountCard(props: {
   onLogin: (account: AccountSummary) => void
   onDelete: (account: AccountSummary) => void
   onRefreshConfig?: (account: AccountSummary) => void
+  /** Provider-order moves (batch R); absent at the list's edges. */
+  onMoveUp?: () => void
+  onMoveDown?: () => void
 }): React.JSX.Element {
   const { account } = props
   const attention = !account.loginStatus.loggedIn
@@ -4435,6 +4958,28 @@ function AccountCard(props: {
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {props.onMoveUp && (
+          <button
+            type="button"
+            className="flex size-[26px] items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            title="上へ"
+            aria-label="アカウントを上へ"
+            onClick={() => props.onMoveUp?.()}
+          >
+            <ChevronUp className="size-3.5" />
+          </button>
+        )}
+        {props.onMoveDown && (
+          <button
+            type="button"
+            className="flex size-[26px] items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            title="下へ"
+            aria-label="アカウントを下へ"
+            onClick={() => props.onMoveDown?.()}
+          >
+            <ChevronDown className="size-3.5" />
+          </button>
+        )}
         <Button
           size="xs"
           variant="secondary"
@@ -4523,17 +5068,22 @@ function SideChatTranscript(props: {
   items: ChatItem[]
   busy: boolean
   onToggleTool: (id: string) => void
+  /** The find-in-chat current row (batch R), or null when no match is current. */
+  findCurrentRow?: number | null
 }): React.JSX.Element {
   return (
     <>
       {props.items.map((item, index) => {
+        const findCurrent = props.findCurrentRow === index
         if (item.kind === 'tool') {
           return (
-            <ToolRow
+            <div
               key={item.id}
-              item={item}
-              onToggle={() => props.onToggleTool(item.id)}
-            />
+              data-find-current={findCurrent || undefined}
+              className={findRowClass(findCurrent)}
+            >
+              <ToolRow item={item} onToggle={() => props.onToggleTool(item.id)} />
+            </div>
           )
         }
         if (item.kind === 'worker') {
@@ -4543,7 +5093,11 @@ function SideChatTranscript(props: {
           return (
             <div
               key={index}
-              className="mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint"
+              data-find-current={findCurrent || undefined}
+              className={cn(
+                'mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint',
+                findRowClass(findCurrent)
+              )}
             >
               ワーカーを派遣しました（カードはホーム会話とパネルに表示されます）
             </div>
@@ -4551,7 +5105,14 @@ function SideChatTranscript(props: {
         }
         if (item.role === 'user') {
           return (
-            <div key={index} className="group flex w-full flex-col items-end">
+            <div
+              key={index}
+              data-find-current={findCurrent || undefined}
+              className={cn(
+                'group flex w-full flex-col items-end',
+                findRowClass(findCurrent)
+              )}
+            >
               <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
                 <div className="break-words whitespace-pre-wrap">{item.text}</div>
               </div>
@@ -4563,7 +5124,11 @@ function SideChatTranscript(props: {
           return (
             <div
               key={index}
-              className="group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text"
+              data-find-current={findCurrent || undefined}
+              className={cn(
+                'group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text',
+                findRowClass(findCurrent)
+              )}
             >
               {item.text ? (
                 <>
@@ -4576,7 +5141,15 @@ function SideChatTranscript(props: {
             </div>
           )
         }
-        return <SystemRow key={index} item={item} failureGuidance={null} />
+        return (
+          <div
+            key={index}
+            data-find-current={findCurrent || undefined}
+            className={findRowClass(findCurrent)}
+          >
+            <SystemRow item={item} failureGuidance={null} />
+          </div>
+        )
       })}
     </>
   )
@@ -4774,6 +5347,15 @@ function SideChatView(props: {
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const behavior = useContext(ChatBehaviorContext)
+  // Find in this side chat (batch R): this surface is frontmost
+  // while it is mounted, so its bar answers Cmd+F.
+  const find = useFindInChat(
+    props.items.map((item) =>
+      item.kind === 'tool' ? `${item.tool} ${item.summary}` : item.kind === 'worker' ? '' : item.text
+    ),
+    true
+  )
   useEffect(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
@@ -4782,6 +5364,15 @@ function SideChatView(props: {
     const text = draft.trim()
     if (!text) return
     setDraft('')
+    // Auto-name (batch R): a still-default-titled chat with no
+    // owner message yet takes its name from the first message.
+    if (
+      behavior.autoNameChats &&
+      /^サイド会話 \d+$/.test(props.chat.title) &&
+      !props.items.some((item) => item.kind === 'message' && item.role === 'user')
+    ) {
+      props.onRename(text.slice(0, 40))
+    }
     props.onSend(text)
   }
   return (
@@ -4842,6 +5433,7 @@ function SideChatView(props: {
         </Button>
       </div>
       <div className="relative min-h-0 flex-1">
+        {find.open && <FindBar find={find} />}
         <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
             {props.items.length === 0 && (
@@ -4855,6 +5447,7 @@ function SideChatView(props: {
               items={props.items}
               busy={props.busy}
               onToggleTool={props.onToggleTool}
+              findCurrentRow={find.currentRow}
             />
             {props.approvals.map((approval) => (
               <ApprovalCardLite
@@ -4880,9 +5473,17 @@ function SideChatView(props: {
           <div className="flex items-end gap-1.5">
             <Textarea
               value={draft}
+              spellCheck={behavior.composerSpellcheck}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.nativeEvent.isComposing) return
+                if (
+                  behavior.composerMarkdown &&
+                  applyComposerMarkdownKey(e, draft, setDraft)
+                ) {
+                  return
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   send()
                 }
@@ -4963,6 +5564,12 @@ function GroupView(props: {
 }): React.JSX.Element {
   const [draft, setDraft] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const behavior = useContext(ChatBehaviorContext)
+  // Find in this room (batch R): frontmost while mounted.
+  const find = useFindInChat(
+    props.lines.map((line) => line.text),
+    true
+  )
   useEffect(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
@@ -5041,6 +5648,7 @@ function GroupView(props: {
         </Button>
       </div>
       <div className="relative min-h-0 flex-1">
+        {find.open && <FindBar find={find} />}
         <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
             {props.lines.length === 0 && (
@@ -5052,13 +5660,27 @@ function GroupView(props: {
             )}
             {props.lines.map((line, index) =>
               line.role === 'user' ? (
-                <div key={index} className="group flex w-full flex-col items-end">
+                <div
+                  key={index}
+                  data-find-current={find.currentRow === index || undefined}
+                  className={cn(
+                    'group flex w-full flex-col items-end',
+                    findRowClass(find.currentRow === index)
+                  )}
+                >
                   <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
                     <div className="break-words whitespace-pre-wrap">{line.text}</div>
                   </div>
                 </div>
               ) : line.role === 'assistant' ? (
-                <div key={index} className="flex max-w-full flex-col gap-1">
+                <div
+                  key={index}
+                  data-find-current={find.currentRow === index || undefined}
+                  className={cn(
+                    'flex max-w-full flex-col gap-1',
+                    findRowClass(find.currentRow === index)
+                  )}
+                >
                   <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
                     <Bot className="size-3" />
                     {line.botName ?? memberName(line.botId)}
@@ -5070,7 +5692,11 @@ function GroupView(props: {
               ) : (
                 <div
                   key={index}
-                  className="mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint"
+                  data-find-current={find.currentRow === index || undefined}
+                  className={cn(
+                    'mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint',
+                    findRowClass(find.currentRow === index)
+                  )}
                 >
                   {line.text}
                 </div>
@@ -5110,9 +5736,17 @@ function GroupView(props: {
           <div className="flex items-end gap-1.5">
             <Textarea
               value={draft}
+              spellCheck={behavior.composerSpellcheck}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.nativeEvent.isComposing) return
+                if (
+                  behavior.composerMarkdown &&
+                  applyComposerMarkdownKey(e, draft, setDraft)
+                ) {
+                  return
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   send()
                 }
@@ -5523,7 +6157,1038 @@ function OrchestrationPage(props: {
           />
         </SettingsRow>
       </SettingsGroup>
+      <SettingsGroup
+        title="片付け"
+        description="終わったワーカーのワークツリーを片付け、空いたワーカーを解放します。起動時の自動実行と同じ処理です。"
+      >
+        <SettingsRow
+          label="空いたワーカーを自動で解放"
+          description="タスクがすべて終わって待機しているワーカーを、片付けのタイミングで自動的に解放します。「開いたままにする」ワーカーは対象外です。"
+        >
+          <Switch
+            checked={settings.workerAutoReleaseEnabled}
+            onCheckedChange={(checked) =>
+              props.onChange({ ...settings, workerAutoReleaseEnabled: checked })
+            }
+            aria-label="空いたワーカーを自動で解放"
+          />
+        </SettingsRow>
+        <WorkerCleanupPanel />
+      </SettingsGroup>
     </SettingsSection>
+  )
+}
+
+/**
+ * The worker cleanup surface (batch R; Orca's §17 rows): run the
+ * sweep now, and read what the sweeps (automatic and manual) have
+ * done — worktrees cleaned, worktrees kept with their reason,
+ * workers released. The activity is derived from the worker records
+ * in main; this panel only reads and triggers.
+ */
+function WorkerCleanupPanel(): React.JSX.Element {
+  const [activity, setActivity] = useState<WorkerCleanupActivity[] | null>(null)
+  const [running, setRunning] = useState(false)
+  const load = useCallback(async (): Promise<void> => {
+    const rows = await window.manta.listCleanupActivity()
+    setActivity(rows)
+  }, [])
+  useEffect(() => {
+    void load().catch(() => undefined)
+  }, [load])
+  const runNow = async (): Promise<void> => {
+    setRunning(true)
+    try {
+      const rows = await window.manta.cleanupWorkersNow()
+      setActivity(rows)
+    } finally {
+      setRunning(false)
+    }
+  }
+  const outcomeLabel = (row: WorkerCleanupActivity): string =>
+    row.outcome === 'cleaned'
+      ? 'ワークツリーを削除'
+      : row.outcome === 'released'
+        ? 'ワーカーを解放'
+        : `ワークツリーを保持${row.reason ? `（${row.reason}）` : ''}`
+  return (
+    <div className="flex flex-col gap-1.5 px-3 py-1">
+      <div className="flex items-center gap-1.5">
+        <Button size="xs" variant="secondary" disabled={running} onClick={() => void runNow()}>
+          {running ? '片付け中…' : '今すぐ片付ける'}
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          終わったワーカーのワークツリーを片付けます（未コミットの変更があるものは残ります）。
+        </span>
+      </div>
+      {activity !== null && activity.length === 0 && (
+        <p className="text-xs text-muted-foreground">片付けの記録はまだありません。</p>
+      )}
+      {(activity ?? []).map((row, index) => (
+        <div key={index} className="flex items-baseline gap-2 text-[13px]">
+          <span className="shrink-0 text-muted-foreground">
+            {formatDateTime(row.at)}
+          </span>
+          <span className="min-w-0 truncate">
+            {row.botName} / {row.workerName}：{outcomeLabel(row)}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * The diagnostics bundle row (batch R; Orca's §19): export a
+ * redacted JSON snapshot — structure and counts only, no message
+ * text, no credential values, environment exported as key names —
+ * and show where it landed.
+ */
+function DiagnosticsExportRow(): React.JSX.Element {
+  const [path, setPath] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  return (
+    <SettingsRow
+      label="診断バンドル"
+      description={
+        path
+          ? `書き出しました：${path}`
+          : '設定と件数のスナップショットを JSON で書き出します（会話の本文や認証情報は含みません）'
+      }
+    >
+      <Button
+        size="xs"
+        variant="secondary"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true)
+          void window.manta
+            .exportDiagnostics()
+            .then((written) => setPath(written))
+            .catch(() => undefined)
+            .finally(() => setBusy(false))
+        }}
+      >
+        {busy ? '書き出し中…' : '診断バンドルを書き出す'}
+      </Button>
+    </SettingsRow>
+  )
+}
+
+/**
+ * One project's display editor (batch R; Orca's §18 project rows):
+ * the display name, an icon glyph, a color, and the worktree base
+ * ref new worker worktrees branch from. Saves through the same
+ * setBotProjects path as the env editor.
+ */
+function ProjectDisplayEditor(props: {
+  project: ProjectRef
+  onSave: (patch: {
+    name?: string
+    icon?: string
+    color?: string
+    worktreeBaseRef?: string
+  }) => void
+}): React.JSX.Element {
+  const { project } = props
+  const [name, setName] = useState(project.name)
+  const [icon, setIcon] = useState(project.icon ?? '')
+  const [color, setColor] = useState(project.color ?? '#7c6cf0')
+  const [baseRef, setBaseRef] = useState(project.worktreeBaseRef ?? '')
+  useEffect(() => {
+    setName(project.name)
+    setIcon(project.icon ?? '')
+    setColor(project.color ?? '#7c6cf0')
+    setBaseRef(project.worktreeBaseRef ?? '')
+  }, [project])
+  const dirty =
+    name.trim() !== project.name ||
+    icon !== (project.icon ?? '') ||
+    (project.color ? color !== project.color : false) ||
+    baseRef.trim() !== (project.worktreeBaseRef ?? '')
+  return (
+    <div className="flex flex-col gap-1.5 px-3 py-1">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Input
+          className="h-7 w-44 text-[13px]"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="表示名"
+          aria-label="プロジェクトの表示名"
+        />
+        <FormSelect
+          className="w-32"
+          value={icon}
+          onValueChange={setIcon}
+          options={[
+            { value: '', label: 'アイコンなし' },
+            { value: 'folder', label: 'フォルダ' },
+            { value: 'code', label: 'コード' },
+            { value: 'box', label: 'ボックス' },
+            { value: 'star', label: 'スター' },
+            { value: 'flask', label: 'フラスコ' }
+          ]}
+        />
+        <input
+          type="color"
+          className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
+          value={color}
+          onChange={(e) => setColor(e.target.value)}
+          aria-label="プロジェクトの色"
+        />
+        <Input
+          className="h-7 w-40 text-[13px]"
+          value={baseRef}
+          onChange={(e) => setBaseRef(e.target.value)}
+          placeholder="ワークツリーの基点（例: main）"
+          aria-label="ワークツリーの基点"
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          disabled={!dirty || !name.trim()}
+          onClick={() =>
+            props.onSave({
+              name: name.trim(),
+              icon,
+              color,
+              worktreeBaseRef: baseRef.trim()
+            })
+          }
+        >
+          表示を保存
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        基点は Git プロジェクトで新しいワークツリーを作るときの分岐元です（空欄 = HEAD）。
+      </p>
+    </div>
+  )
+}
+
+/**
+ * The per-bot session settings (batch R): the idle stop override,
+ * the idle compaction switch, the SOUL.md editor, and the items
+ * stale threshold. SOUL.md follows the memory editor's shape — a
+ * roomy dialog, the file on disk stays the source of truth, and
+ * main records every save as a revision (the count shows here).
+ */
+function BotSessionSettings(props: {
+  bot: BotSummary
+  onUpdated: (bot: BotSummary) => void
+}): React.JSX.Element {
+  const { bot } = props
+  const [soulOpen, setSoulOpen] = useState(false)
+  const [soulText, setSoulText] = useState('')
+  const [soulDraft, setSoulDraft] = useState('')
+  const [soulRevisions, setSoulRevisions] = useState(0)
+  const openSoul = async (): Promise<void> => {
+    const soul = await window.manta.getBotSoul(bot.name)
+    setSoulText(soul.text)
+    setSoulDraft(soul.text)
+    setSoulRevisions(soul.revisions)
+    setSoulOpen(true)
+  }
+  const saveSoul = async (): Promise<void> => {
+    const soul = await window.manta.setBotSoul(bot.name, soulDraft)
+    setSoulText(soul.text)
+    setSoulRevisions(soul.revisions)
+    setSoulOpen(false)
+  }
+  return (
+    <SettingsGroup
+      title="セッション"
+      description="操作のないセッションの扱いと、この Bot の SOUL.md、アイデアの鮮度の目安です。実行中のターンは止めません。"
+    >
+      <SettingsRow
+        label="アイドル時の自動停止"
+        description="操作のないセッションを自動で止めるまでの時間です。状態は保存され、次のメッセージで再開できます"
+      >
+        <FormSelect
+          className="w-44"
+          value={bot.idleStopMinutes === undefined || bot.idleStopMinutes === null ? 'host' : String(bot.idleStopMinutes)}
+          onValueChange={(value) => {
+            void window.manta
+              .setBotIdleStop(bot.name, value === 'host' ? null : Number(value))
+              .then(props.onUpdated)
+              .catch(() => undefined)
+          }}
+          options={[
+            { value: 'host', label: 'ホストの既定' },
+            { value: '0', label: 'しない' },
+            { value: '15', label: '15分' },
+            { value: '30', label: '30分' },
+            { value: '60', label: '1時間' },
+            { value: '120', label: '2時間' },
+            { value: '240', label: '4時間' }
+          ]}
+        />
+      </SettingsRow>
+      <SettingsRow
+        label="アイドル時にコンパクト"
+        description="プロンプトキャッシュが切れる前に、長く放置された会話を自動でコンパクトします（Claude と、対応するトランスポートのときだけ）"
+      >
+        <Switch
+          checked={bot.idleCompaction ?? true}
+          onCheckedChange={(checked) => {
+            void window.manta
+              .setBotIdleCompaction(bot.name, checked)
+              .then(props.onUpdated)
+              .catch(() => undefined)
+          }}
+          aria-label="アイドル時にコンパクト"
+        />
+      </SettingsRow>
+      <SettingsRow
+        label="SOUL.md"
+        description="この Bot の人格・口調を決めるファイルです。ディスク上のファイルが正で、保存のたびに履歴が残ります"
+      >
+        <Button size="xs" variant="secondary" onClick={() => void openSoul()}>
+          SOUL.md を編集
+        </Button>
+      </SettingsRow>
+      <SettingsRow
+        label="アイデアの鮮度の目安"
+        description="Bot アイテムが「古い」とみなされるまでの日数です"
+      >
+        <Input
+          type="number"
+          min={1}
+          max={90}
+          className="h-7 w-20 text-[13px]"
+          value={bot.itemsStaleDays ?? 5}
+          aria-label="アイデアの鮮度の目安（日）"
+          onChange={(e) => {
+            const value = Number(e.target.value)
+            if (Number.isInteger(value) && value >= 1 && value <= 90) {
+              void window.manta
+                .setBotItemsStaleDays(bot.name, value)
+                .then(props.onUpdated)
+                .catch(() => undefined)
+            }
+          }}
+        />
+      </SettingsRow>
+      <Dialog open={soulOpen} onOpenChange={setSoulOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>SOUL.md を編集</DialogTitle>
+            <DialogDescription>
+              {bot.name} の SOUL.md です。保存すると Bot フォルダのファイルが書き換わり、前の内容は履歴に残ります（これまでの保存 {soulRevisions} 件）。
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            autoFocus
+            rows={12}
+            value={soulDraft}
+            onChange={(e) => setSoulDraft(e.target.value)}
+            aria-label="SOUL.md を編集"
+            className="text-[13px] leading-6"
+          />
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setSoulOpen(false)}>
+              キャンセル
+            </Button>
+            <Button
+              size="sm"
+              disabled={soulDraft === soulText}
+              onClick={() => void saveSoul()}
+            >
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </SettingsGroup>
+  )
+}
+
+/**
+ * One provider's host rows (batch R; Orca's §7 agent rows): the CLI
+ * command override with the path it resolves to, the default CLI
+ * arguments, the default environment, and the provider's disabled
+ * flag. Each field saves on its own button, the settings page's
+ * shape for free-text values.
+ */
+function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
+  const [loaded, setLoaded] = useState<{
+    settings: AgentHostSettings
+    resolvedPath: string | null
+  } | null>(null)
+  const [override, setOverride] = useState('')
+  const [args, setArgs] = useState('')
+  const [envText, setEnvText] = useState('')
+  const [envError, setEnvError] = useState<string | null>(null)
+  useEffect(() => {
+    void window.manta
+      .getAgentSettings(props.kind)
+      .then((value) => {
+        setLoaded(value)
+        setOverride(value.settings.commandOverride ?? '')
+        setArgs(value.settings.defaultArgs)
+        setEnvText(
+          Object.entries(value.settings.defaultEnv)
+            .map(([key, val]) => `${key}=${val}`)
+            .join('\n')
+        )
+      })
+      .catch(() => undefined)
+  }, [props.kind])
+  const save = async (patch: Partial<AgentHostSettings>): Promise<void> => {
+    const next = await window.manta.setAgentSettings(props.kind, patch)
+    setLoaded(next)
+  }
+  const saveEnv = async (): Promise<void> => {
+    const env: Record<string, string> = {}
+    for (const line of envText.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const eq = trimmed.indexOf('=')
+      const key = eq === -1 ? '' : trimmed.slice(0, eq).trim()
+      if (eq === -1 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        setEnvError(`環境変数の行が読み取れません：${trimmed}`)
+        return
+      }
+      env[key] = trimmed.slice(eq + 1)
+    }
+    setEnvError(null)
+    await save({ defaultEnv: env })
+  }
+  if (!loaded) {
+    return (
+      <SettingsRow label={agentLabel(props.kind)} description="読み込み中…">
+        <span />
+      </SettingsRow>
+    )
+  }
+  const { settings, resolvedPath } = loaded
+  return (
+    <>
+      <SettingsRow
+        label={agentLabel(props.kind)}
+        description={
+          settings.disabled
+            ? '無効です。新規 Bot の候補に出ません。'
+            : (resolvedPath ?? 'この Mac では見つかりません')
+        }
+      >
+        <Switch
+          checked={!settings.disabled}
+          onCheckedChange={(checked) => void save({ disabled: !checked })}
+          aria-label={`${agentLabel(props.kind)} を有効にする`}
+        />
+      </SettingsRow>
+      <div className="flex flex-col gap-1.5 px-3 py-1">
+        <div className="flex items-center gap-1.5">
+          <Input
+            className="h-7 flex-1 text-[13px]"
+            value={override}
+            onChange={(e) => setOverride(e.target.value)}
+            placeholder="コマンドの上書き（パス、またはコマンド名。空欄 = 自動検出）"
+            aria-label={`${agentLabel(props.kind)} のコマンド上書き`}
+          />
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={(override.trim() || null) === settings.commandOverride}
+            onClick={() => void save({ commandOverride: override.trim() || null })}
+          >
+            保存
+          </Button>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Input
+            className="h-7 flex-1 text-[13px]"
+            value={args}
+            onChange={(e) => setArgs(e.target.value)}
+            placeholder="既定の CLI 引数（セッションとワーカーの起動に付きます）"
+            aria-label={`${agentLabel(props.kind)} の既定の引数`}
+          />
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={args === settings.defaultArgs}
+            onClick={() => void save({ defaultArgs: args })}
+          >
+            保存
+          </Button>
+        </div>
+        <Textarea
+          value={envText}
+          onChange={(e) => setEnvText(e.target.value)}
+          placeholder={'既定の環境変数（1行に1つ、KEY=VALUE）'}
+          aria-label={`${agentLabel(props.kind)} の既定の環境変数`}
+          className="min-h-14 text-[13px]"
+        />
+        <div className="flex items-center gap-1.5">
+          <Button size="xs" variant="secondary" onClick={() => void saveEnv()}>
+            環境変数を保存
+          </Button>
+          {envError && <span className="text-xs text-destructive">{envError}</span>}
+          <span className="text-xs text-muted-foreground">
+            プロジェクトの環境変数がこれより優先されます。秘密情報はここではなくプロジェクトの秘密（キーチェーン）に置いてください。
+          </span>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/**
+ * The global notifications pane (batch R; Orca's §11): the master
+ * switch, focus suppression, the sound, the Dock badge, a test
+ * notification, and the per-bot mute list (the muted-sources half
+ * of Orca's pane — the same record flag the sidebar row menu sets).
+ */
+function NotificationsPage(props: {
+  bots: BotSummary[]
+  onToggleMuted: (botName: string, muted: boolean) => void
+}): React.JSX.Element {
+  const [settings, setSettings] = useState<GlobalNotificationSettings | null>(null)
+  const [customSound, setCustomSound] = useState('')
+  useEffect(() => {
+    void window.manta
+      .getNotificationSettings()
+      .then((value) => {
+        setSettings(value)
+        setCustomSound(value.customSoundPath ?? '')
+      })
+      .catch(() => undefined)
+  }, [])
+  const patch = async (next: Partial<GlobalNotificationSettings>): Promise<void> => {
+    setSettings(await window.manta.setNotificationSettings(next))
+  }
+  return (
+    <SettingsSection
+      title="通知"
+      description="Bot からの通知の届き方です。Bot ごとの通知の種類は各 Bot の設定で、ここは全体の開閉と音、バッジを決めます。"
+    >
+      <SettingsGroup title="全体" description="すべての Bot の通知に効く開閉です。">
+        <SettingsRow label="通知" description="オフにすると、どの Bot の通知も届きません">
+          <Switch
+            checked={settings?.master ?? true}
+            onCheckedChange={(checked) => void patch({ master: checked })}
+            aria-label="通知"
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="アプリが前面の間は通知しない"
+          description="Manta を見ている間は、通知を出さずにアプリ内の表示に任せます"
+        >
+          <Switch
+            checked={settings?.suppressWhenFocused ?? false}
+            onCheckedChange={(checked) => void patch({ suppressWhenFocused: checked })}
+            aria-label="アプリが前面の間は通知しない"
+          />
+        </SettingsRow>
+        <SettingsRow label="Dock バッジ" description="対応待ちの Bot の数を Dock に出します">
+          <Switch
+            checked={settings?.dockBadge ?? true}
+            onCheckedChange={(checked) => void patch({ dockBadge: checked })}
+            aria-label="Dock バッジ"
+          />
+        </SettingsRow>
+        <SettingsRow label="テスト通知" description="今の設定で1件送って、届き方を確認します">
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => void window.manta.sendTestNotification()}
+          >
+            テスト通知を送る
+          </Button>
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup title="音" description="通知の音です。カスタムの音ファイルを指定すると、名前の選択より優先されます。">
+        <SettingsRow label="通知音">
+          <FormSelect
+            className="w-44"
+            value={settings?.soundId ?? 'default'}
+            onValueChange={(value) => void patch({ soundId: value })}
+            options={[
+              { value: 'default', label: '既定' },
+              { value: 'none', label: 'なし' },
+              ...[
+                'Basso',
+                'Blow',
+                'Bottle',
+                'Frog',
+                'Funk',
+                'Glass',
+                'Hero',
+                'Morse',
+                'Ping',
+                'Pop',
+                'Purr',
+                'Sosumi',
+                'Submarine',
+                'Tink'
+              ].map((name) => ({ value: name, label: name }))
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow label="カスタムの音ファイル" description="音ファイルへのパス（任意）">
+          <Input
+            className="w-64"
+            value={customSound}
+            onChange={(e) => setCustomSound(e.target.value)}
+            placeholder="/Users/you/Sounds/notice.aiff"
+          />
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={(customSound.trim() || null) === (settings?.customSoundPath ?? null)}
+            onClick={() => void patch({ customSoundPath: customSound.trim() || null })}
+          >
+            保存
+          </Button>
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup
+        title="Bot ごとのミュート"
+        description="ミュートした Bot は、種類ごとの設定にかかわらず通知しません。サイドバーの行メニューと同じ設定です。"
+      >
+        {props.bots.map((bot) => (
+          <SettingsRow
+            key={bot.name}
+            label={bot.name}
+            description={bot.notificationsMuted ? 'ミュート中' : '通知します'}
+          >
+            <Switch
+              checked={!bot.notificationsMuted}
+              onCheckedChange={(checked) => props.onToggleMuted(bot.name, !checked)}
+              aria-label={`${bot.name} の通知`}
+            />
+          </SettingsRow>
+        ))}
+        {props.bots.length === 0 && (
+          <SettingsRow label="Bot" description="まだありません">
+            <span />
+          </SettingsRow>
+        )}
+      </SettingsGroup>
+    </SettingsSection>
+  )
+}
+
+/**
+ * The chat behaviour pane (batch R; Orca's Settings > Chat): the
+ * composer and transcript toggles, the shell-environment rows the
+ * session launches read, the Claude prompt-cache timer, and the
+ * confirmation toggles.
+ */
+function ChatBehaviorPage(props: {
+  behavior: ChatBehaviorSettings
+  onChange: (patch: Partial<ChatBehaviorSettings>) => void
+  promptCache: PromptCacheSettings | null
+  onPromptCacheChange: (patch: Partial<PromptCacheSettings>) => void
+}): React.JSX.Element {
+  const { behavior } = props
+  const [allowlistText, setAllowlistText] = useState<string | null>(null)
+  const allowlist = allowlistText ?? behavior.shellEnvAllowlist.join('\n')
+  return (
+    <SettingsSection
+      title="チャット"
+      description="入力欄と会話の表示、セッションの環境、確認ダイアログの振る舞いです。すべての Bot の会話に適用されます。"
+    >
+      <SettingsGroup title="入力" description="メッセージ入力欄の補助と、サイド会話の名前の付け方です。">
+        <SettingsRow label="スペルチェック" description="入力欄でスペルチェックを有効にします">
+          <Switch
+            checked={behavior.composerSpellcheck}
+            onCheckedChange={(checked) => props.onChange({ composerSpellcheck: checked })}
+            aria-label="スペルチェック"
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="Markdown 入力ルール"
+          description="Cmd+B / Cmd+I で太字・斜体、リストの行で Enter を押すと次の項目が続きます"
+        >
+          <Switch
+            checked={behavior.composerMarkdown}
+            onCheckedChange={(checked) => props.onChange({ composerMarkdown: checked })}
+            aria-label="Markdown 入力ルール"
+          />
+        </SettingsRow>
+        <SettingsRow
+          label="会話の自動命名"
+          description="サイド会話の最初のメッセージから、タイトルを自動で付けます（既定のタイトルのままのときだけ）"
+        >
+          <Switch
+            checked={behavior.autoNameChats}
+            onCheckedChange={(checked) => props.onChange({ autoNameChats: checked })}
+            aria-label="会話の自動命名"
+          />
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup title="表示" description="会話の読み方に関わる表示の切り替えです。">
+        <SettingsRow label="画像をインライン表示" description="オフにすると、メッセージ内の画像はリンクとして表示されます">
+          <Switch
+            checked={behavior.inlineVisuals}
+            onCheckedChange={(checked) => props.onChange({ inlineVisuals: checked })}
+            aria-label="画像をインライン表示"
+          />
+        </SettingsRow>
+        <SettingsRow label="新着マーカー" description="Bot を離れている間に届いたメッセージの先頭に区切りを表示します">
+          <Switch
+            checked={behavior.markNewMessages}
+            onCheckedChange={(checked) => props.onChange({ markNewMessages: checked })}
+            aria-label="新着マーカー"
+          />
+        </SettingsRow>
+        <SettingsRow label="送信時に最新へスクロール" description="自分のメッセージを送ったら、会話の末尾へスクロールします">
+          <Switch
+            checked={behavior.scrollToLatestOnSend}
+            onCheckedChange={(checked) => props.onChange({ scrollToLatestOnSend: checked })}
+            aria-label="送信時に最新へスクロール"
+          />
+        </SettingsRow>
+        <SettingsRow label="ターンの活動表示" description="ツール実行の行をどれだけ見せるかです">
+          <FormSelect
+            className="w-44"
+            value={behavior.turnActivityDisplay}
+            onValueChange={(value) =>
+              props.onChange({
+                turnActivityDisplay: value as ChatBehaviorSettings['turnActivityDisplay']
+              })
+            }
+            options={[
+              { value: 'full', label: 'すべて' },
+              { value: 'compact', label: '簡易（1行にまとめる）' },
+              { value: 'hidden', label: '隠す' }
+            ]}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup
+        title="セッションの環境"
+        description="エージェントのプロセスが受け取る環境変数です。プロジェクトの環境変数とアカウントの固定値は、ここより優先されます。"
+      >
+        <SettingsRow
+          label="シェル環境を引き継ぐ"
+          description="オフにすると、最小限の変数と下の許可リストだけで起動します"
+        >
+          <Switch
+            checked={behavior.inheritShellEnvironment}
+            onCheckedChange={(checked) =>
+              props.onChange({ inheritShellEnvironment: checked })
+            }
+            aria-label="シェル環境を引き継ぐ"
+          />
+        </SettingsRow>
+        <div className="flex flex-col gap-1.5 px-3 py-1">
+          <Textarea
+            value={allowlist}
+            onChange={(e) => setAllowlistText(e.target.value)}
+            placeholder={'引き継がない場合に通す変数名（1行に1つ）'}
+            aria-label="環境変数の許可リスト"
+            className="min-h-14 text-[13px]"
+          />
+          <div>
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={allowlistText === null}
+              onClick={() => {
+                props.onChange({
+                  shellEnvAllowlist: allowlist
+                    .split('\n')
+                    .map((name) => name.trim())
+                    .filter(Boolean)
+                })
+                setAllowlistText(null)
+              }}
+            >
+              許可リストを保存
+            </Button>
+          </div>
+        </div>
+      </SettingsGroup>
+      <SettingsGroup
+        title="プロンプトキャッシュ"
+        description="Claude の会話で、前のターンのプロンプトキャッシュが切れるまでの目安をヘッダーに出します。アイドル時のコンパクトも、この期限を目安に判断します。"
+      >
+        <SettingsRow label="残り時間を表示" description="Claude Bot のヘッダーにカウントダウンを出します">
+          <Switch
+            checked={props.promptCache?.timerEnabled ?? false}
+            onCheckedChange={(checked) => props.onPromptCacheChange({ timerEnabled: checked })}
+            aria-label="プロンプトキャッシュの残り時間を表示"
+          />
+        </SettingsRow>
+        <SettingsRow label="キャッシュの期限" description="プロバイダのプランに合わせます">
+          <FormSelect
+            className="w-44"
+            value={String(props.promptCache?.ttlMs ?? 300000)}
+            onValueChange={(value) =>
+              props.onPromptCacheChange({ ttlMs: Number(value) as 300000 | 3600000 })
+            }
+            options={[
+              { value: '300000', label: '5分' },
+              { value: '3600000', label: '1時間' }
+            ]}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+      <SettingsGroup title="確認" description="取り返しのつかない操作の前に確認します。">
+        <SettingsRow label="実行中の会話があるとき、終了前に確認" description="ウィンドウを閉じようとしたとき、実行中のターンがあれば確認します">
+          <Switch
+            checked={behavior.confirmCloseRunningConversation}
+            onCheckedChange={(checked) =>
+              props.onChange({ confirmCloseRunningConversation: checked })
+            }
+            aria-label="実行中の会話があるとき、終了前に確認"
+          />
+        </SettingsRow>
+        <SettingsRow label="自動化の削除前に確認">
+          <Switch
+            checked={behavior.confirmDeleteAutomation}
+            onCheckedChange={(checked) =>
+              props.onChange({ confirmDeleteAutomation: checked })
+            }
+            aria-label="自動化の削除前に確認"
+          />
+        </SettingsRow>
+        <SettingsRow label="会話の削除前に確認" description="サイド会話の削除で確認します">
+          <Switch
+            checked={behavior.confirmDeleteChat}
+            onCheckedChange={(checked) => props.onChange({ confirmDeleteChat: checked })}
+            aria-label="会話の削除前に確認"
+          />
+        </SettingsRow>
+      </SettingsGroup>
+    </SettingsSection>
+  )
+}
+
+/**
+ * The global Automations pane (batch R; Orca's Automations
+ * surface): every bot's automations in one list, with their origin
+ * marks. Pause, run-now and delete reach the same per-bot machinery
+ * the bot settings use (setSchedules / runScheduleNow); edit jumps
+ * to the owning bot's settings page, where the full form lives.
+ */
+function AutomationsPage(props: {
+  bots: BotSummary[]
+  onOpenBot: (botName: string) => void
+}): React.JSX.Element {
+  const behavior = useContext(ChatBehaviorContext)
+  const [listings, setListings] = useState<BotScheduleListing[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState<{
+    botName: string
+    schedule: ScheduleSummary
+  } | null>(null)
+  const load = useCallback(async (): Promise<void> => {
+    setListings(await window.manta.listAllSchedules())
+  }, [])
+  useEffect(() => {
+    void load().catch(() => undefined)
+  }, [load])
+  const mutate = async (
+    botName: string,
+    change: (schedules: ScheduleSummary[]) => ScheduleInput[]
+  ): Promise<void> => {
+    setError(null)
+    try {
+      const current = await window.manta.listSchedules(botName)
+      await window.manta.setSchedules(botName, change(current))
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const toggleEnabled = (botName: string, schedule: ScheduleSummary): void => {
+    void mutate(botName, (schedules) =>
+      schedules.map((row) =>
+        row.id === schedule.id
+          ? { ...scheduleToInput(row), enabled: !row.enabled }
+          : scheduleToInput(row)
+      )
+    )
+  }
+  const remove = (botName: string, schedule: ScheduleSummary): void => {
+    if (behavior.confirmDeleteAutomation) {
+      setConfirmDelete({ botName, schedule })
+      return
+    }
+    void mutate(botName, (schedules) =>
+      schedules.filter((row) => row.id !== schedule.id).map(scheduleToInput)
+    )
+  }
+  const runNow = async (botName: string, schedule: ScheduleSummary): Promise<void> => {
+    setError(null)
+    try {
+      await window.manta.runScheduleNow(botName, schedule.id)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const byBot = props.bots
+    .map((bot) => ({
+      bot,
+      rows: (listings ?? []).filter((listing) => listing.botName === bot.name)
+    }))
+    .filter((group) => group.rows.length > 0)
+  return (
+    <SettingsSection
+      title="自動化"
+      description="すべての Bot の自動実行をまとめて見る場所です。編集は各 Bot の設定ページのスケジュールで行います。"
+    >
+      {error && <p className="text-[13px] text-destructive">{error}</p>}
+      {listings === null && (
+        <p className="text-[13px] text-muted-foreground">読み込み中…</p>
+      )}
+      {listings !== null && byBot.length === 0 && (
+        <p className="text-[13px] text-muted-foreground">
+          自動実行はまだありません。各 Bot の設定ページで追加できます。
+        </p>
+      )}
+      {byBot.map((group) => (
+        <SettingsGroup
+          key={group.bot.name}
+          title={group.bot.name}
+          description={`${agentLabel(group.bot.agent)} · アカウント ${group.bot.account}`}
+        >
+          {group.rows.map(({ schedule }) => (
+            <SettingsRow
+              key={schedule.id}
+              label={schedule.name}
+              description={[
+                scheduleTriggerLabel(schedule.trigger),
+                scheduleStatusLabel(schedule),
+                scheduleOriginLabel(schedule)
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            >
+              <Switch
+                checked={schedule.enabled}
+                onCheckedChange={() => toggleEnabled(group.bot.name, schedule)}
+                aria-label={`${schedule.name} を有効にする`}
+              />
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => void runNow(group.bot.name, schedule)}
+              >
+                今すぐ実行
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => props.onOpenBot(group.bot.name)}
+              >
+                編集
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => remove(group.bot.name, schedule)}
+              >
+                削除
+              </Button>
+            </SettingsRow>
+          ))}
+        </SettingsGroup>
+      ))}
+      <Dialog
+        open={confirmDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDelete(null)
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>
+              「{confirmDelete?.schedule.name}」を削除しますか？
+            </DialogTitle>
+            <DialogDescription>
+              {confirmDelete?.botName} の自動実行を削除します。実行履歴は残ります。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                if (!confirmDelete) return
+                const { botName, schedule } = confirmDelete
+                setConfirmDelete(null)
+                void mutate(botName, (schedules) =>
+                  schedules
+                    .filter((row) => row.id !== schedule.id)
+                    .map(scheduleToInput)
+                )
+              }}
+            >
+              削除する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </SettingsSection>
+  )
+}
+
+/**
+ * The prompt-cache countdown (batch R; Orca's §7
+ * `claudePromptCacheTimer`): while the timer is on, a Claude bot's
+ * header shows how long the prompt cache from its last turn stays
+ * warm — the window in which the next message is cheap, and the
+ * horizon the idle compaction judges against. Reads the session
+ * manager's activity stamp through the bridge; renders nothing when
+ * there is no live stamp or the cache has already expired.
+ */
+function PromptCacheCountdown(props: {
+  botName: string
+  ttlMs: number
+}): React.JSX.Element | null {
+  const [lastActivityAt, setLastActivityAt] = useState<number | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    let live = true
+    let ticks = 0
+    const read = (): void => {
+      void window.manta
+        .getSessionActivity(props.botName)
+        .then((value) => {
+          if (live) setLastActivityAt(value.lastActivityAt)
+        })
+        .catch(() => undefined)
+    }
+    read()
+    const timer = setInterval(() => {
+      setNow(Date.now())
+      ticks += 1
+      if (ticks % 15 === 0) read()
+    }, 1000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [props.botName])
+  if (lastActivityAt === null) return null
+  const remaining = props.ttlMs - (now - lastActivityAt)
+  if (remaining <= 0) return null
+  const seconds = Math.ceil(remaining / 1000)
+  const label =
+    seconds >= 60
+      ? `${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`
+      : `${seconds}秒`
+  return (
+    <span
+      className="prompt-cache-countdown hidden shrink-0 items-center gap-1 text-xs text-muted-foreground md:flex"
+      title="プロンプトキャッシュが有効な残り時間"
+    >
+      <Clock className="size-3" />
+      キャッシュ 残り {label}
+    </span>
   )
 }
 
@@ -5548,6 +7213,36 @@ export default function App(): React.JSX.Element {
     }
   })
   const [permissionMode, setPermissionMode] = useState<PermissionChoice>('own')
+  /** Providers the host settings disable (batch R): out of the creation picker. */
+  const [disabledAgents, setDisabledAgents] = useState<AgentKind[]>([])
+  useEffect(() => {
+    void Promise.all(
+      AGENT_KINDS.map((kind) =>
+        window.manta.getAgentSettings(kind).then((value) => ({ kind, value }))
+      )
+    )
+      .then((rows) => {
+        setDisabledAgents(
+          rows.filter((row) => row.value.settings.disabled).map((row) => row.kind)
+        )
+      })
+      .catch(() => undefined)
+    // The host's default agent wins over the last-used choice for a
+    // fresh dialog (batch R); no host default keeps the last choice.
+    void window.manta
+      .getDefaultAgent()
+      .then((value) => {
+        if (value) setAgent(value)
+      })
+      .catch(() => undefined)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => {
+    if (disabledAgents.length > 0 && disabledAgents.includes(agent)) {
+      const firstEnabled = AGENT_KINDS.find((kind) => !disabledAgents.includes(kind))
+      if (firstEnabled) setAgent(firstEnabled)
+    }
+  }, [disabledAgents, agent])
   const [purpose, setPurpose] = useState('')
   /** The creation dialog's model choice (G14); '' is the agent default. */
   const [createModel, setCreateModel] = useState('')
@@ -5719,6 +7414,8 @@ export default function App(): React.JSX.Element {
   const [schedTimezone, setSchedTimezone] = useState('')
   const [schedModel, setSchedModel] = useState('')
   const [schedExtraArgs, setSchedExtraArgs] = useState('')
+  /** The schedule form's missed-run grace in minutes ('' = the 720 default). */
+  const [schedGrace, setSchedGrace] = useState('')
   const [schedEditingId, setSchedEditingId] = useState<string | null>(null)
   /** The schedule whose run history is expanded in settings, and its records. */
   const [schedHistoryFor, setSchedHistoryFor] = useState<string | null>(null)
@@ -5794,6 +7491,8 @@ export default function App(): React.JSX.Element {
       return []
     }
   })
+  /** The left sidebar hidden by the Cmd+B keybinding (batch R). */
+  const [sidebarHidden, setSidebarHidden] = useState(false)
   /**
    * The left sidebar's width in px (batch M): Orca's chrome layout
    * drags its sidebar and persists the width; Manta persists it in
@@ -5849,6 +7548,53 @@ export default function App(): React.JSX.Element {
   const [installError, setInstallError] = useState<string | null>(null)
   /** The host chat appearance (batch G, F7), from settings.json via main. */
   const [appearance, setAppearance] = useState<ChatAppearance | null>(null)
+  /** The app-wide appearance rows (batch R): theme, sidebar, window material. */
+  const [hostAppearance, setHostAppearance] = useState<HostAppearanceSettings | null>(
+    null
+  )
+  /** The chat behaviour toggles (batch R), shared through context. */
+  const [chatBehavior, setChatBehaviorState] =
+    useState<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
+  /** The Bots master switch's current value (batch R). */
+  const [botsEnabled, setBotsEnabledState] = useState(true)
+  /** The prompt-cache countdown settings (batch R). */
+  const [promptCache, setPromptCacheState] = useState<PromptCacheSettings | null>(null)
+  /** Whether the quit-over-running-work confirmation is showing (batch R). */
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false)
+  /** A side chat whose deletion awaits confirmation (batch R). */
+  const [chatDeleteTarget, setChatDeleteTarget] = useState<{
+    botName: string
+    chatId: string
+    title: string
+  } | null>(null)
+
+  /** Delete a side chat (the record and its journal go with it). */
+  const doDeleteChat = (botName: string, chatId: string): void => {
+    void window.manta
+      .deleteChat(botName, chatId)
+      .then((list) => {
+        setChats((prev) => ({ ...prev, [botName]: list }))
+        if ((activeChatId[botName] ?? null) === chatId) openChat(botName, null)
+      })
+      .catch(() => {})
+  }
+
+  /** Ask first when the confirmation toggle is on (batch R). */
+  const requestDeleteChat = (botName: string, chatId: string, title: string): void => {
+    if (chatBehavior.confirmDeleteChat) {
+      setChatDeleteTarget({ botName, chatId, title })
+    } else {
+      doDeleteChat(botName, chatId)
+    }
+  }
+  /** The settings shell's nav filter text (batch R settings search). */
+  const [settingsQuery, setSettingsQuery] = useState('')
+  /** The last-read message index per bot, for the 新着 divider (batch R). */
+  const lastReadRef = useRef<Record<string, number>>({})
+  /** Each bot's transcript length as last rendered (batch R). */
+  const transcriptLengthRef = useRef<Record<string, number>>({})
+  /** The previously selected bot, for the divider's switch bookkeeping. */
+  const prevSelectedRef = useRef<string | null>(null)
   /** The appearance page's custom font-family text. */
   const [appearanceFontCustom, setAppearanceFontCustom] = useState('')
   /** The sidebar's in-place search text; null while search is closed (G7). */
@@ -6049,6 +7795,19 @@ export default function App(): React.JSX.Element {
                 } else {
                   items.push({ kind: 'message', role: 'system', text: entry.text })
                 }
+              } else if (
+                entry.role === 'assistant' &&
+                items.length > 0 &&
+                items[items.length - 1].kind === 'message' &&
+                (items[items.length - 1] as { role?: string }).role === 'assistant'
+              ) {
+                // Coalesce consecutive assistant records of one turn
+                // into the single message the live view showed
+                // (batch R, BUG 2; same rule as journalToChatItems).
+                const last = items[items.length - 1]
+                if (last.kind === 'message') {
+                  items[items.length - 1] = { ...last, text: last.text + entry.text }
+                }
               } else {
                 items.push({
                   kind: 'message',
@@ -6104,6 +7863,22 @@ export default function App(): React.JSX.Element {
     }
   }, [selected])
 
+  /**
+   * The 新着 divider's bookkeeping (batch R): leaving a bot records
+   * its transcript length as seen; arriving at a bot the owner has
+   * never opened this session starts fully read.
+   */
+  useEffect(() => {
+    const prev = prevSelectedRef.current
+    if (prev && prev !== selected) {
+      lastReadRef.current[prev] = transcriptLengthRef.current[prev] ?? 0
+    }
+    if (selected && lastReadRef.current[selected] === undefined) {
+      lastReadRef.current[selected] = transcriptLengthRef.current[selected] ?? 0
+    }
+    prevSelectedRef.current = selected
+  }, [selected])
+
   /** The host chat appearance, loaded once (F7). */
   useEffect(() => {
     void window.manta
@@ -6116,6 +7891,78 @@ export default function App(): React.JSX.Element {
         // Appearance is a preference surface; defaults apply without it.
       })
   }, [])
+
+  /** The batch-R host settings, loaded once and kept in App state. */
+  useEffect(() => {
+    void window.manta
+      .getHostAppearance()
+      .then(setHostAppearance)
+      .catch(() => undefined)
+    void window.manta
+      .getChatBehavior()
+      .then(setChatBehaviorState)
+      .catch(() => undefined)
+    void window.manta
+      .getBotsEnabled()
+      .then(setBotsEnabledState)
+      .catch(() => undefined)
+    void window.manta
+      .getPromptCacheSettings()
+      .then(setPromptCacheState)
+      .catch(() => undefined)
+  }, [])
+
+  /**
+   * The renderer half of the app-wide appearance (batch R): the
+   * theme pins or follows the OS (main mirrors it into
+   * nativeTheme), the app font family lands on the document, and
+   * reduced visual effects is a class the stylesheet honors.
+   */
+  useEffect(() => {
+    if (!hostAppearance) return
+    const scheme = window.matchMedia('(prefers-color-scheme: dark)')
+    const applyTheme = (): void => {
+      document.documentElement.classList.toggle(
+        'dark',
+        hostAppearance.theme === 'dark' ||
+          (hostAppearance.theme === 'system' && scheme.matches)
+      )
+    }
+    applyTheme()
+    scheme.addEventListener('change', applyTheme)
+    document.body.style.fontFamily = hostAppearance.appFontFamily ?? ''
+    document.documentElement.classList.toggle(
+      'reduce-effects',
+      hostAppearance.reduceVisualEffects
+    )
+    return () => scheme.removeEventListener('change', applyTheme)
+  }, [hostAppearance])
+
+  /** The main process's quit gate (batch R): work is running; ask. */
+  useEffect(() => {
+    return window.manta.onCloseRequested(() => setCloseConfirmOpen(true))
+  }, [])
+
+  const handleHostAppearanceChange = async (
+    patch: Partial<HostAppearanceSettings>
+  ): Promise<void> => {
+    const next = await window.manta.setHostAppearance(patch)
+    setHostAppearance(next)
+  }
+
+  const handleChatBehaviorChange = async (
+    patch: Partial<ChatBehaviorSettings>
+  ): Promise<void> => {
+    const next = await window.manta.setChatBehavior(patch)
+    setChatBehaviorState(next)
+  }
+
+  const handlePromptCacheChange = async (
+    patch: Partial<PromptCacheSettings>
+  ): Promise<void> => {
+    const next = await window.manta.setPromptCacheSettings(patch)
+    setPromptCacheState(next)
+  }
 
   /**
    * Agent CLI availability, checked for every kind a bot uses (the
@@ -8083,11 +9930,17 @@ export default function App(): React.JSX.Element {
     name: string
     env?: Record<string, string>
     secrets?: ProjectSecretDeclaration[]
+    icon?: string
+    color?: string
+    worktreeBaseRef?: string
   } => ({
     path: project.path,
     name: project.name,
     ...(project.env ? { env: project.env } : {}),
-    ...(project.secrets ? { secrets: project.secrets } : {})
+    ...(project.secrets ? { secrets: project.secrets } : {}),
+    ...(project.icon ? { icon: project.icon } : {}),
+    ...(project.color ? { color: project.color } : {}),
+    ...(project.worktreeBaseRef ? { worktreeBaseRef: project.worktreeBaseRef } : {})
   })
 
   const handleAddProject = async (): Promise<void> => {
@@ -8137,6 +9990,37 @@ export default function App(): React.JSX.Element {
   }
 
   /** Save one project's env/secret declarations (batch L, F8). */
+  /** Save one project's display fields (batch R): name, icon, color, worktree base ref. */
+  const handleSaveProjectDisplay = async (
+    path: string,
+    patch: { name?: string; icon?: string; color?: string; worktreeBaseRef?: string }
+  ): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotProjects(
+        current.name,
+        current.projects.map((project) =>
+          project.path === path
+            ? {
+                ...projectSaveShape(project),
+                ...(patch.name !== undefined ? { name: patch.name } : {}),
+                ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+                ...(patch.color !== undefined ? { color: patch.color } : {}),
+                ...(patch.worktreeBaseRef !== undefined
+                  ? { worktreeBaseRef: patch.worktreeBaseRef }
+                  : {})
+              }
+            : projectSaveShape(project)
+        ),
+        current.defaultProject
+      )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
   const handleSaveProjectEnv = async (
     path: string,
     env: Record<string, string>,
@@ -8150,8 +10034,7 @@ export default function App(): React.JSX.Element {
         current.projects.map((project) =>
           project.path === path
             ? {
-                path: project.path,
-                name: project.name,
+                ...projectSaveShape(project),
                 ...(Object.keys(env).length > 0 ? { env } : {}),
                 ...(secrets.length > 0 ? { secrets } : {})
               }
@@ -8214,20 +10097,6 @@ export default function App(): React.JSX.Element {
     setSchedules((prev) => ({ ...prev, [botName]: saved }))
   }
 
-  const scheduleToInput = (schedule: ScheduleSummary): ScheduleInput => ({
-    id: schedule.id,
-    name: schedule.name,
-    prompt: schedule.prompt,
-    trigger: schedule.trigger,
-    enabled: schedule.enabled,
-    ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
-    ...(schedule.missedRunGraceMinutes !== undefined
-      ? { missedRunGraceMinutes: schedule.missedRunGraceMinutes }
-      : {}),
-    ...(schedule.model !== undefined ? { model: schedule.model } : {}),
-    ...(schedule.extraArgs !== undefined ? { extraArgs: schedule.extraArgs } : {})
-  })
-
   /** The schedule-add form's fields as a ScheduleInput (null: a local problem was reported). */
   const buildScheduleFormInput = (): ScheduleInput | null => {
     let trigger: ScheduleTrigger
@@ -8262,11 +10131,23 @@ export default function App(): React.JSX.Element {
       schedKind === 'weekdays' ||
       schedKind === 'weekly' ||
       schedKind === 'custom'
+    // The missed-run grace (batch R): empty keeps the default; a
+    // value must be a non-negative integer of minutes.
+    let grace: number | undefined
+    if (schedGrace.trim()) {
+      const parsed = Number(schedGrace)
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        setSettingsError('取りこぼしの猶予は0以上の整数（分）で指定してください。')
+        return null
+      }
+      grace = parsed
+    }
     return {
       name: schedName.trim(),
       prompt: schedPrompt,
       trigger,
       enabled: true,
+      ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
       ...(zoned && schedTimezone.trim() ? { timezone: schedTimezone.trim() } : {}),
       // The automation's own model and extra agent args (S5): an
       // empty model field clears back to the bot's model, an empty
@@ -8285,6 +10166,7 @@ export default function App(): React.JSX.Element {
     setSchedTimezone('')
     setSchedModel('')
     setSchedExtraArgs('')
+    setSchedGrace('')
     setSchedPrecheck(null)
     setSchedEditingId(null)
   }
@@ -8298,6 +10180,11 @@ export default function App(): React.JSX.Element {
     setSchedTimezone(schedule.timezone ?? '')
     setSchedModel(schedule.model ?? '')
     setSchedExtraArgs(schedule.extraArgs ?? '')
+    setSchedGrace(
+      schedule.missedRunGraceMinutes !== undefined
+        ? String(schedule.missedRunGraceMinutes)
+        : ''
+    )
     const trigger = schedule.trigger
     setSchedKind(trigger.kind)
     if (trigger.kind === 'interval') setSchedInterval(String(trigger.everyMinutes))
@@ -8586,6 +10473,11 @@ export default function App(): React.JSX.Element {
     recallRef.current = null
     setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
     setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+    // Sending marks the conversation read (the 新着 divider retires)
+    // and, while the scroll-to-latest toggle is on, re-attaches the
+    // transcript follow so the owner's own message lands in view.
+    lastReadRef.current[botName] = Number.POSITIVE_INFINITY
+    if (chatBehavior.scrollToLatestOnSend) followRef.current = true
     // No optimistic bubble: the main process answers with a user_message
     // event when the message is actually dispatched, or a queue event
     // when it waits behind the running turn.
@@ -9076,7 +10968,13 @@ export default function App(): React.JSX.Element {
     icon: React.ReactNode,
     label: string,
     onNavigate?: () => void
-  ): React.JSX.Element => (
+  ): React.JSX.Element => {
+    // The settings search (batch R): a row outside the query hides.
+    const query = settingsQuery.trim()
+    if (query && !label.toLowerCase().includes(query.toLowerCase())) {
+      return <span key={page} className="hidden" />
+    }
+    return (
     <button
       key={page}
       type="button"
@@ -9094,7 +10992,55 @@ export default function App(): React.JSX.Element {
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
     </button>
-  )
+    )
+  }
+
+  /**
+   * The fixed keybindings (batch R; Orca's §24 set): Cmd+, opens
+   * Settings, Cmd+B toggles the left sidebar, `a` toggles the right
+   * Bot panel, and Cmd+= / Cmd+- / Cmd+0 step the window zoom. The
+   * bare `a` never fires while the owner is typing.
+   */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null
+      const typing =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target?.isContentEditable ?? false)
+      if ((event.metaKey || event.ctrlKey) && event.key === ',') {
+        event.preventDefault()
+        setView('settings')
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
+        event.preventDefault()
+        setSidebarHidden((hidden) => !hidden)
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && (event.key === '=' || event.key === '+')) {
+        event.preventDefault()
+        void window.manta.zoomIn()
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === '-') {
+        event.preventDefault()
+        void window.manta.zoomOut()
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === '0') {
+        event.preventDefault()
+        void window.manta.zoomReset()
+        return
+      }
+      if (!typing && !event.metaKey && !event.ctrlKey && event.key === 'a' && current) {
+        setPanelOpen(current.name, panelClosed.includes(current.name))
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.name, panelClosed])
 
   /**
    * The transcript with tool runs folded (batch F): consecutive tool
@@ -9104,9 +11050,22 @@ export default function App(): React.JSX.Element {
   type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
   const transcriptItems: TranscriptItem[] = []
   {
+    // The turn activity display (batch R): 'full' folds runs of 3+
+    // as always; 'compact' folds every run into its one summary
+    // line; 'hidden' leaves tool rows out of the transcript.
+    const foldAt =
+      chatBehavior.turnActivityDisplay === 'compact'
+        ? 1
+        : chatBehavior.turnActivityDisplay === 'hidden'
+          ? Number.POSITIVE_INFINITY
+          : 3
     let run: ToolItem[] = []
     const flushRun = (): void => {
-      if (run.length >= 3) {
+      if (chatBehavior.turnActivityDisplay === 'hidden') {
+        run = []
+        return
+      }
+      if (run.length >= foldAt) {
         transcriptItems.push({ kind: 'toolrun', items: run })
       } else {
         for (const toolItem of run) transcriptItems.push(toolItem)
@@ -9124,12 +11083,52 @@ export default function App(): React.JSX.Element {
     flushRun()
   }
 
+  /**
+   * Find in the main conversation (batch R): matches run over the
+   * folded transcript's text, in row order; the hook is enabled only
+   * while the main transcript is the frontmost surface (a side chat
+   * or a group room answers Cmd+F with its own bar instead).
+   */
+  const mainFind = useFindInChat(
+    transcriptItems.map((item) =>
+      item.kind === 'toolrun'
+        ? item.items.map((tool) => `${tool.tool} ${tool.summary}`).join('\n')
+        : item.kind === 'tool'
+          ? `${item.tool} ${item.summary}`
+          : item.kind === 'worker'
+            ? (dispatchById.get(item.dispatchId)?.task ?? '')
+            : item.text
+    ),
+    view === 'chat' && !activeGroup && !currentChat
+  )
+
+  /**
+   * The 新着 divider (batch R): the first transcript row past the
+   * point the owner last saw this bot. The seen point is recorded
+   * in transcript rows when the owner leaves the bot (the switch
+   * effect below) and cleared while they read (sending marks the
+   * conversation read). Session-local by design.
+   */
+  if (current) {
+    transcriptLengthRef.current[current.name] = transcriptItems.length
+  }
+  const newDividerIndex = ((): number => {
+    if (!chatBehavior.markNewMessages || !current) return -1
+    const seen = lastReadRef.current[current.name]
+    if (seen === undefined || seen <= 0 || seen >= transcriptItems.length) return -1
+    return seen
+  })()
+
   return (
+    <ChatBehaviorContext.Provider value={chatBehavior}>
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {view === 'settings' ? (
         <div className="settings-view-shell flex min-h-0 flex-1 overflow-hidden bg-background">
           <aside
-            className="relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar"
+            className={cn(
+              'relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar',
+              sidebarHidden && 'hidden'
+            )}
             style={{ width: sidebarWidth }}
           >
             <div className="box-border flex h-12 shrink-0 items-center px-3">
@@ -9142,6 +11141,15 @@ export default function App(): React.JSX.Element {
                 チャットに戻る
               </button>
             </div>
+            <div className="shrink-0 px-3 pb-2">
+              <Input
+                value={settingsQuery}
+                onChange={(e) => setSettingsQuery(e.target.value)}
+                placeholder="設定を検索"
+                aria-label="設定を検索"
+                className="h-8 text-[13px]"
+              />
+            </div>
             <nav className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4">
               <div className="space-y-5">
                 <div className="space-y-2">
@@ -9151,6 +11159,9 @@ export default function App(): React.JSX.Element {
                   <div className="space-y-0.5">
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, 'アカウント')}
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, '外観')}
+                    {settingsNavItem('chat', <MessageSquare className="size-4 shrink-0" />, 'チャット')}
+                    {settingsNavItem('notifications', <Bell className="size-4 shrink-0" />, '通知')}
+                    {settingsNavItem('automations', <CalendarClock className="size-4 shrink-0" />, '自動化')}
                     {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, 'MCP サーバー')}
                     {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, 'ワーカー連携')}
                     {settingsNavItem('host', <Gauge className="size-4 shrink-0" />, 'この Mac')}
@@ -9169,6 +11180,7 @@ export default function App(): React.JSX.Element {
                           name={bot.name}
                           avatar={bot.avatar}
                           uploadSrc={avatarSrcFor(bot)}
+                          color={bot.avatarColor}
                           className="size-4 rounded-[4px] text-3xs"
                         />,
                         bot.name,
@@ -9211,12 +11223,25 @@ export default function App(): React.JSX.Element {
                           </p>
                         </div>
                         <div className="space-y-2">
-                          {providerAccounts.map((account) => {
+                          {providerAccounts.map((account, accountIndex) => {
                             const target: LoginTarget = {
                               provider: account.provider,
                               name: account.name
                             }
                             const run = loginRuns[loginKeyOf(target)]
+                            const moveAccount = (delta: number): void => {
+                              const names = providerAccounts.map((a) => a.name)
+                              const swap = accountIndex + delta
+                              if (swap < 0 || swap >= names.length) return
+                              ;[names[accountIndex], names[swap]] = [
+                                names[swap],
+                                names[accountIndex]
+                              ]
+                              void window.manta
+                                .reorderAccounts(provider, names)
+                                .then(() => refresh())
+                                .catch(() => undefined)
+                            }
                             return (
                               <div key={account.name}>
                                 <AccountCard
@@ -9226,6 +11251,14 @@ export default function App(): React.JSX.Element {
                                   onDelete={setAccountDeleteTarget}
                                   onRefreshConfig={(a) =>
                                     void handleRefreshAccountConfig(a)
+                                  }
+                                  onMoveUp={
+                                    accountIndex > 0 ? () => moveAccount(-1) : undefined
+                                  }
+                                  onMoveDown={
+                                    accountIndex < providerAccounts.length - 1
+                                      ? () => moveAccount(1)
+                                      : undefined
                                   }
                                 />
                                 {run && (
@@ -9489,6 +11522,126 @@ export default function App(): React.JSX.Element {
                   ) : (
                     <p className="text-xs text-muted-foreground">読み込み中…</p>
                   )}
+                  <SettingsGroup
+                    title="アプリ"
+                    description="アプリ全体のテーマとウィンドウの見た目です。チャットの本文の見た目は上のグループで調整します。"
+                  >
+                    <SettingsRow label="テーマ" description="アプリ全体の明暗です">
+                      <FormSelect
+                        className="w-44"
+                        value={hostAppearance?.theme ?? 'system'}
+                        onValueChange={(value) =>
+                          void handleHostAppearanceChange({
+                            theme: value as HostAppearanceSettings['theme']
+                          })
+                        }
+                        options={[
+                          { value: 'system', label: 'システムに合わせる' },
+                          { value: 'light', label: 'ライト' },
+                          { value: 'dark', label: 'ダーク' }
+                        ]}
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="サイドバーの見た目" description="左サイドバーの背景の扱いです">
+                      <FormSelect
+                        className="w-44"
+                        value={hostAppearance?.sidebarAppearance ?? 'default'}
+                        onValueChange={(value) =>
+                          void handleHostAppearanceChange({
+                            sidebarAppearance:
+                              value as HostAppearanceSettings['sidebarAppearance']
+                          })
+                        }
+                        options={[
+                          { value: 'default', label: '既定' },
+                          { value: 'tinted', label: '色付き' },
+                          { value: 'translucent', label: '半透明' }
+                        ]}
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="サイドバーの色" description="「色付き」のときの色です">
+                      <input
+                        type="color"
+                        className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
+                        value={hostAppearance?.sidebarTintColor ?? '#7c6cf0'}
+                        onChange={(e) =>
+                          void handleHostAppearanceChange({ sidebarTintColor: e.target.value })
+                        }
+                        aria-label="サイドバーの色"
+                      />
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        className="h-7 w-20 text-[13px]"
+                        value={hostAppearance?.sidebarTintOpacity ?? 40}
+                        aria-label="サイドバーの色の濃さ"
+                        onChange={(e) => {
+                          const value = Number(e.target.value)
+                          if (Number.isInteger(value) && value >= 0 && value <= 100) {
+                            void handleHostAppearanceChange({ sidebarTintOpacity: value })
+                          }
+                        }}
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="アプリのフォント" description="UI 全体のフォントファミリー（空欄 = 既定）">
+                      <Input
+                        className="w-64"
+                        value={hostAppearance?.appFontFamily ?? ''}
+                        onChange={(e) =>
+                          void handleHostAppearanceChange({
+                            appFontFamily: e.target.value || null
+                          })
+                        }
+                        placeholder="既定"
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="ウィンドウのマテリアル" description="macOS のビブランシー素材です。下の「背景をぼかす」と合わせて効きます">
+                      <FormSelect
+                        className="w-44"
+                        value={hostAppearance?.windowMaterial ?? 'under-window'}
+                        onValueChange={(value) =>
+                          void handleHostAppearanceChange({
+                            windowMaterial: value as HostAppearanceSettings['windowMaterial']
+                          })
+                        }
+                        options={[
+                          { value: 'off', label: 'なし' },
+                          { value: 'under-window', label: 'ウィンドウ下' },
+                          { value: 'sidebar', label: 'サイドバー' },
+                          { value: 'menu', label: 'メニュー' },
+                          { value: 'popover', label: 'ポップオーバー' }
+                        ]}
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="ウィンドウの背景をぼかす" description="マテリアルをウィンドウに適用します">
+                      <Switch
+                        checked={hostAppearance?.windowBackgroundBlur ?? false}
+                        onCheckedChange={(checked) =>
+                          void handleHostAppearanceChange({ windowBackgroundBlur: checked })
+                        }
+                        aria-label="ウィンドウの背景をぼかす"
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="視覚効果を減らす" description="アニメーションとトランジションを止めます">
+                      <Switch
+                        checked={hostAppearance?.reduceVisualEffects ?? false}
+                        onCheckedChange={(checked) =>
+                          void handleHostAppearanceChange({ reduceVisualEffects: checked })
+                        }
+                        aria-label="視覚効果を減らす"
+                      />
+                    </SettingsRow>
+                    <SettingsRow label="タイトルバーにアプリ名" description="オフにすると、選択中の Bot の名前がタイトルになります">
+                      <Switch
+                        checked={hostAppearance?.showTitlebarAppName ?? true}
+                        onCheckedChange={(checked) =>
+                          void handleHostAppearanceChange({ showTitlebarAppName: checked })
+                        }
+                        aria-label="タイトルバーにアプリ名"
+                      />
+                    </SettingsRow>
+                  </SettingsGroup>
                 </SettingsSection>
               )}
               {settingsPage === 'mcp' && (
@@ -9523,6 +11676,32 @@ export default function App(): React.JSX.Element {
                       .setOrchestrationSettings(next)
                       .then(setOrchestration)
                       .catch(() => {})
+                  }}
+                />
+              )}
+              {settingsPage === 'chat' && (
+                <ChatBehaviorPage
+                  behavior={chatBehavior}
+                  onChange={(patch) => void handleChatBehaviorChange(patch)}
+                  promptCache={promptCache}
+                  onPromptCacheChange={(patch) => void handlePromptCacheChange(patch)}
+                />
+              )}
+              {settingsPage === 'notifications' && (
+                <NotificationsPage
+                  bots={bots}
+                  onToggleMuted={(botName, muted) => {
+                    const bot = bots.find((entry) => entry.name === botName)
+                    if (bot && bot.notificationsMuted !== muted) void handleToggleMuted(bot)
+                  }}
+                />
+              )}
+              {settingsPage === 'automations' && (
+                <AutomationsPage
+                  bots={bots}
+                  onOpenBot={(botName) => {
+                    setSelected(botName)
+                    setSettingsPage(`bot:${botName}`)
                   }}
                 />
               )}
@@ -9569,6 +11748,32 @@ export default function App(): React.JSX.Element {
                       </span>
                     </SettingsRow>
                   </SettingsGroup>
+                  <SettingsGroup
+                    title="診断とプライバシー"
+                    description="不具合の切り分けに使う診断情報の書き出しと、Manta が集める情報についてです。"
+                  >
+                    <DiagnosticsExportRow />
+                    <SettingsRow
+                      label="開発者ツール"
+                      description="このウィンドウの DevTools を開きます"
+                    >
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => void window.manta.openDevTools()}
+                      >
+                        DevTools を開く
+                      </Button>
+                    </SettingsRow>
+                    <SettingsRow
+                      label="プライバシー"
+                      description="Manta はテレメトリを集めません。利用状況や会話の内容が外部に送られることはなく、診断バンドルもあなたの手元にだけ書き出されます"
+                    >
+                      <span className="text-[13px] text-muted-foreground">
+                        テレメトリなし
+                      </span>
+                    </SettingsRow>
+                  </SettingsGroup>
                 </SettingsSection>
               )}
               {settingsPage.startsWith('bot:') && current && (
@@ -9592,7 +11797,61 @@ export default function App(): React.JSX.Element {
                           uploading={avatarUploading}
                         />
                       </div>
+                      <SettingsRow
+                        label="マスコットの色"
+                        description="顔がマスコットまたは頭文字のとき、タイルの背景色になります（画像の顔には効きません）"
+                      >
+                        <input
+                          type="color"
+                          className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
+                          value={current.avatarColor ?? '#7c6cf0'}
+                          onChange={(e) => {
+                            void window.manta
+                              .setBotAvatarColor(current.name, e.target.value)
+                              .then((updated) =>
+                                setBots((prev) =>
+                                  prev.map((entry) =>
+                                    entry.name === updated.name ? updated : entry
+                                  )
+                                )
+                              )
+                              .catch(() => undefined)
+                          }}
+                          aria-label="マスコットの色"
+                        />
+                        {current.avatarColor && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-muted-foreground"
+                            onClick={() => {
+                              void window.manta
+                                .setBotAvatarColor(current.name, null)
+                                .then((updated) =>
+                                  setBots((prev) =>
+                                    prev.map((entry) =>
+                                      entry.name === updated.name ? updated : entry
+                                    )
+                                  )
+                                )
+                                .catch(() => undefined)
+                            }}
+                          >
+                            色を消す
+                          </Button>
+                        )}
+                      </SettingsRow>
                     </SettingsGroup>
+                    <BotSessionSettings
+                      bot={current}
+                      onUpdated={(updated) =>
+                        setBots((prev) =>
+                          prev.map((entry) =>
+                            entry.name === updated.name ? updated : entry
+                          )
+                        )
+                      }
+                    />
                     <SettingsGroup
                       title="Bot"
                       description="この Bot の名前、モデル、エフォート、アカウント、一時停止などの基本設定です。"
@@ -9759,6 +12018,12 @@ export default function App(): React.JSX.Element {
                               削除
                             </Button>
                           </SettingsRow>
+                          <ProjectDisplayEditor
+                            project={project}
+                            onSave={(patch) =>
+                              void handleSaveProjectDisplay(project.path, patch)
+                            }
+                          />
                           <ProjectEnvEditor
                             project={project}
                             onSave={(env, secrets) =>
@@ -10145,6 +12410,22 @@ export default function App(): React.JSX.Element {
                             aria-label="追加のエージェント引数"
                           />
                         </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[13px] text-foreground">
+                            取りこぼしの猶予
+                          </span>
+                          <Input
+                            className="w-24"
+                            value={schedGrace}
+                            onChange={(e) => setSchedGrace(e.target.value)}
+                            placeholder="720"
+                            inputMode="numeric"
+                            aria-label="取りこぼしの猶予（分）"
+                          />
+                          <span className="text-[13px] text-muted-foreground">
+                            分（空欄 = 720 分）
+                          </span>
+                        </div>
                         {schedPrecheck && (
                           <div className="text-[13px] text-muted-foreground">
                             {schedPrecheck.ok
@@ -10178,6 +12459,7 @@ export default function App(): React.JSX.Element {
                             timezone={schedTimezone}
                             model={schedModel}
                             extraArgs={schedExtraArgs}
+                            grace={schedGrace}
                             modelOptions={schedModelOptions}
                             precheck={schedPrecheck}
                             onName={setSchedName}
@@ -10191,6 +12473,7 @@ export default function App(): React.JSX.Element {
                             onTimezone={setSchedTimezone}
                             onModel={setSchedModel}
                             onExtraArgs={setSchedExtraArgs}
+                            onGrace={setSchedGrace}
                             onPrecheck={() => void handlePrecheckSchedule()}
                             onSubmit={() => void handleSaveScheduleEdit()}
                             submitLabel="保存"
@@ -10570,8 +12853,25 @@ export default function App(): React.JSX.Element {
       ) : (
         <>
       <aside
-        className="sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar"
-        style={{ width: sidebarWidth }}
+        className={cn(
+          'sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar',
+          sidebarHidden && 'hidden'
+        )}
+        style={{
+          width: sidebarWidth,
+          ...(hostAppearance?.sidebarAppearance === 'tinted' &&
+          hostAppearance.sidebarTintColor
+            ? {
+                backgroundColor: `${hostAppearance.sidebarTintColor}${Math.round(
+                  (hostAppearance.sidebarTintOpacity / 100) * 255
+                )
+                  .toString(16)
+                  .padStart(2, '0')}`
+              }
+            : hostAppearance?.sidebarAppearance === 'translucent'
+              ? { backgroundColor: 'transparent' }
+              : {})
+        }}
       >
         <div className="flex h-11 shrink-0 items-center px-3">
           <span className="text-[13px] font-semibold text-foreground">Manta</span>
@@ -10893,6 +13193,7 @@ export default function App(): React.JSX.Element {
                   name={bot.name}
                   avatar={bot.avatar}
                   uploadSrc={avatarSrcFor(bot)}
+                  color={bot.avatarColor}
                   className="size-10 rounded-lg"
                 />
                 <div className="flex min-w-0 flex-col">
@@ -11041,13 +13342,7 @@ export default function App(): React.JSX.Element {
                   .catch(() => {})
               }}
               onDelete={() => {
-                void window.manta
-                  .deleteChat(current.name, currentChat.id)
-                  .then((list) => {
-                    setChats((prev) => ({ ...prev, [current.name]: list }))
-                    openChat(current.name, null)
-                  })
-                  .catch(() => {})
+                requestDeleteChat(current.name, currentChat.id, currentChat.title)
               }}
               onApproval={(requestId, decision) => {
                 void handleScopedApproval(current.name, requestId, decision)
@@ -11096,6 +13391,7 @@ export default function App(): React.JSX.Element {
                     name={current.name}
                     avatar={current.avatar}
                     uploadSrc={avatarSrcFor(current)}
+                    color={current.avatarColor}
                     className="size-7 rounded-full"
                   />
                   {(botAttention(current) || failures[current.name]) && (
@@ -11117,6 +13413,12 @@ export default function App(): React.JSX.Element {
                   {botActivity(current)}
                 </span>
               </button>
+              {promptCache?.timerEnabled && current.agent === 'claude-code' && (
+                <PromptCacheCountdown
+                  botName={current.name}
+                  ttlMs={promptCache.ttlMs}
+                />
+              )}
               <span className="flex-1" />
               {/* The account menu: the bot's account, its identity and
                   sign-in state, account switching, and the login actions.
@@ -11231,6 +13533,7 @@ export default function App(): React.JSX.Element {
               </Button>
             </div>
             <div className="relative min-h-0 flex-1">
+              {mainFind.open && <FindBar find={mainFind} />}
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
@@ -11271,8 +13574,9 @@ export default function App(): React.JSX.Element {
                       </div>
                     )
                   )}
-                  {transcriptItems.map((item, index) =>
-                    item.kind === 'toolrun' ? (
+                  {transcriptItems.map((item, index) => {
+                    const row =
+                      item.kind === 'toolrun' ? (
                       <ToolRun
                         key={`run-${item.items[0]?.id ?? index}`}
                         items={item.items}
@@ -11397,7 +13701,35 @@ export default function App(): React.JSX.Element {
                         }
                       />
                     )
-                  )}
+                    const isFindCurrent = mainFind.currentRow === index
+                    return (
+                      <Fragment
+                        key={
+                          item.kind === 'tool'
+                            ? item.id
+                            : item.kind === 'worker'
+                              ? `worker-${item.dispatchId}`
+                              : item.kind === 'toolrun'
+                                ? `run-${item.items[0]?.id ?? index}`
+                                : index
+                        }
+                      >
+                        {index === newDividerIndex && (
+                          <div className="new-messages-divider flex items-center gap-2 text-[11px] font-medium text-primary">
+                            <span className="h-px flex-1 bg-primary/40" />
+                            ここから新しいメッセージ
+                            <span className="h-px flex-1 bg-primary/40" />
+                          </div>
+                        )}
+                        <div
+                          data-find-current={isFindCurrent || undefined}
+                          className={findRowClass(isFindCurrent)}
+                        >
+                          {row}
+                        </div>
+                      </Fragment>
+                    )
+                  })}
                   {currentApprovals.map((approval, approvalIndex) => (
                     <SecuritySurface key={approval.requestId}>
                       <div
@@ -12036,6 +14368,7 @@ export default function App(): React.JSX.Element {
                     )}
                     <textarea
                       value={draft}
+                      spellCheck={chatBehavior.composerSpellcheck}
                       onChange={(e) => {
                         const value = e.target.value
                         // Editing a recalled prompt ends the recall
@@ -12081,6 +14414,12 @@ export default function App(): React.JSX.Element {
                             setSlashDismissed(draft)
                             return
                           }
+                        }
+                        if (
+                          chatBehavior.composerMarkdown &&
+                          applyComposerMarkdownKey(e, draft, setDraft)
+                        ) {
+                          return
                         }
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault()
@@ -12342,15 +14681,8 @@ export default function App(): React.JSX.Element {
                 .catch(() => {})
             }}
             onDeleteChat={(chatId) => {
-              void window.manta
-                .deleteChat(current.name, chatId)
-                .then((list) => {
-                  setChats((prev) => ({ ...prev, [current.name]: list }))
-                  if ((activeChatId[current.name] ?? null) === chatId) {
-                    openChat(current.name, null)
-                  }
-                })
-                .catch(() => {})
+              const chat = (chats[current.name] ?? []).find((row) => row.id === chatId)
+              requestDeleteChat(current.name, chatId, chat?.title ?? 'サイド会話')
             }}
             gates={gates[current.name] ?? []}
             onResolveGate={(gateId, resolution) => {
@@ -12411,6 +14743,7 @@ export default function App(): React.JSX.Element {
                     name={bot.name}
                     avatar={bot.avatar}
                     uploadSrc={avatarSrcFor(bot)}
+                    color={bot.avatarColor}
                     className="size-5 rounded-md text-2xs"
                   />
                   {bot.name}
@@ -12640,7 +14973,9 @@ export default function App(): React.JSX.Element {
                     setPermissionMode('own')
                   }
                 }}
-                options={AGENT_KINDS.map((kind) => ({
+                options={AGENT_KINDS.filter(
+                  (kind) => !disabledAgents.includes(kind)
+                ).map((kind) => ({
                   value: kind,
                   label: agentLabel(kind)
                 }))}
@@ -12849,7 +15184,69 @@ export default function App(): React.JSX.Element {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <Dialog open={closeConfirmOpen} onOpenChange={setCloseConfirmOpen}>
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>実行中の会話があります</DialogTitle>
+            <DialogDescription>
+              Bot の会話がまだ実行中です。このまま終了すると、実行中のターンは中断されます。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                setCloseConfirmOpen(false)
+                void window.manta.confirmClose()
+              }}
+            >
+              終了する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={chatDeleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setChatDeleteTarget(null)
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>「{chatDeleteTarget?.title}」を削除しますか？</DialogTitle>
+            <DialogDescription>
+              サイド会話とその履歴が削除されます。元には戻せません。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                キャンセル
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                if (!chatDeleteTarget) return
+                const { botName, chatId } = chatDeleteTarget
+                setChatDeleteTarget(null)
+                doDeleteChat(botName, chatId)
+              }}
+            >
+              削除する
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Toaster position="bottom-right" />
     </div>
+    </ChatBehaviorContext.Provider>
   )
 }

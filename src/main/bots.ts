@@ -95,6 +95,24 @@ export interface ProjectRef {
    * the declaration is stored here — never a value.
    */
   secrets?: import('./project-env').ProjectSecretDeclaration[]
+  /**
+   * The project's icon key (batch R; Orca's §18 `repoIcon`): one of
+   * the renderer's preset glyph keys, or absent for the default
+   * folder glyph. A presentation fact only.
+   */
+  icon?: string
+  /**
+   * The project's badge color (batch R; Orca's §18 `badgeColor`): a
+   * CSS color for the project row's tile, or absent for the default.
+   */
+  color?: string
+  /**
+   * The base ref worker worktrees are cut from (batch R; Orca's §18
+   * `worktreeBaseRef`): a branch/tag/commit the project's workers
+   * start from, or absent for the project's current HEAD — the
+   * host-managed default the worktree creation always used.
+   */
+  worktreeBaseRef?: string
 }
 
 /**
@@ -212,6 +230,42 @@ export interface BotDefinition {
    * default. See botMemoryUpkeep() and memory-upkeep.ts.
    */
   memoryUpkeep?: { on: boolean; every: 'night' | 'week' }
+  /**
+   * This bot's idle-stop override (batch R; Orca's
+   * `nativeChatIdleStopMinutes`, which Orca keeps host-wide):
+   * minutes a session of this bot may sit idle before the host
+   * disposes it. Absent/null = the host default (settings.ts);
+   * 0 = never stop this bot's sessions; a positive number is this
+   * bot's own limit. Disposal is graceful — the session's state
+   * persists and the next message resumes it — and never lands
+   * mid-turn or on a session holding a parked prompt or a queue.
+   */
+  idleStopMinutes?: number | null
+  /**
+   * Idle compaction of this bot's Claude sessions (batch R; Orca's
+   * `nativeChatIdleCompaction`, default on): while on, a Claude
+   * session idle past its prompt-cache lifetime is compacted once
+   * per idle period through the provider's own /compact, so the
+   * next turn resumes from a small context. Absent reads as on.
+   * Codex compacts through the same manager verb when its session
+   * advertises it; Antigravity only when its session advertises a
+   * compact command — the manager's compactConversation already
+   * encodes those transports' answers.
+   */
+  idleCompaction?: boolean
+  /**
+   * The mascot tile's color (batch R; Orca's per-bot `avatarColor`):
+   * a CSS color laid behind the bot's mascot glyph, or null/absent
+   * for the mascot's own palette. Applies to the mascot face only;
+   * an uploaded picture covers the tile by itself.
+   */
+  avatarColor?: string | null
+  /**
+   * Days an untouched bot item may sit before it reads as stale
+   * (batch R; Orca's per-bot `itemsStale`): absent reads as Orca's
+   * 5-day default (items.ts BOT_ITEM_DEFAULT_STALE_DAYS).
+   */
+  itemsStaleDays?: number
   /**
    * The owner's mute for this bot: while true, no desktop notification
    * is raised for it regardless of the toggles above (Orca's bot
@@ -655,6 +709,29 @@ function readBotFolder(folder: string): BotDefinition | null {
           ? { on: upkeep.on !== false, every: upkeep.every === 'week' ? 'week' : 'night' }
           : { on: true, every: 'night' }
     }
+    // The batch-R per-bot rows: a malformed value reads as its
+    // default (absent), never as a lost record.
+    if (parsed.idleStopMinutes !== undefined && parsed.idleStopMinutes !== null) {
+      const minutes = parsed.idleStopMinutes
+      parsed.idleStopMinutes =
+        typeof minutes === 'number' && Number.isFinite(minutes) && minutes >= 0
+          ? Math.min(1440, Math.floor(minutes))
+          : null
+    }
+    if (parsed.idleCompaction !== undefined && parsed.idleCompaction !== true) {
+      parsed.idleCompaction = false
+    }
+    if (typeof parsed.avatarColor !== 'string' || !parsed.avatarColor) {
+      parsed.avatarColor = null
+    }
+    if (parsed.itemsStaleDays !== undefined) {
+      const days = parsed.itemsStaleDays
+      if (typeof days !== 'number' || !Number.isFinite(days) || days < 1) {
+        delete parsed.itemsStaleDays
+      } else {
+        parsed.itemsStaleDays = Math.min(90, Math.floor(days))
+      }
+    }
     if (!Array.isArray(parsed.projects)) parsed.projects = []
     if (!Array.isArray(parsed.workers)) parsed.workers = []
     if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
@@ -1033,12 +1110,20 @@ function normalizeProjects(raw: unknown): ProjectRef[] {
     const name = entry['name']
     const env = normalizeProjectEnv(entry['env'])
     const secrets = normalizeProjectSecrets(entry['secrets'])
+    const icon = entry['icon']
+    const color = entry['color']
+    const baseRef = entry['worktreeBaseRef']
     projects.push({
       path,
       name: typeof name === 'string' && name.trim() ? name : basename(path),
       kind: entry['kind'] === 'git' ? 'git' : 'folder',
       ...(env ? { env } : {}),
-      ...(secrets ? { secrets } : {})
+      ...(secrets ? { secrets } : {}),
+      ...(typeof icon === 'string' && icon ? { icon } : {}),
+      ...(typeof color === 'string' && color ? { color } : {}),
+      ...(typeof baseRef === 'string' && baseRef.trim()
+        ? { worktreeBaseRef: baseRef.trim() }
+        : {})
     })
   }
   return projects
@@ -1675,4 +1760,138 @@ export function clearFirstRun(name: string): BotDefinition {
     writeBot(bot)
   }
   return bot
+}
+
+// ---------------------------------------------------------------------------
+// Batch R per-bot rows (settings parity): idle stop / idle compaction,
+// the mascot tile color, the items stale window, and the SOUL.md editor.
+// ---------------------------------------------------------------------------
+
+/**
+ * The idle-stop limit that applies to one bot, in minutes: the bot's
+ * own override when it names one (0 = never), else the host default
+ * the caller passes in (settings.ts owns that value; bots.ts stays
+ * free of the settings import so the resolution happens at the call
+ * site — sessions' idle sweep).
+ */
+export function botIdleStopMinutes(bot: BotDefinition, hostDefault: number): number {
+  if (bot.idleStopMinutes === undefined || bot.idleStopMinutes === null) {
+    return hostDefault
+  }
+  return bot.idleStopMinutes
+}
+
+/** Whether idle compaction runs for this bot (absent = on, Orca's default). */
+export function botIdleCompaction(bot: BotDefinition): boolean {
+  return bot.idleCompaction !== false
+}
+
+/** The stale window for this bot's items, in days (absent = 5). */
+export function botItemsStaleDays(bot: BotDefinition): number {
+  return bot.itemsStaleDays ?? 5
+}
+
+/** Set the bot's idle-stop override (null returns it to the host default). */
+export function updateBotIdleStop(name: string, minutes: number | null): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.idleStopMinutes =
+    minutes === null
+      ? null
+      : Math.min(1440, Math.max(0, Math.floor(minutes)))
+  writeBot(bot)
+  return bot
+}
+
+/** Set the bot's idle-compaction toggle. */
+export function updateBotIdleCompaction(name: string, on: boolean): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.idleCompaction = on === true
+  writeBot(bot)
+  return bot
+}
+
+/** Set the bot's mascot tile color (null clears it to the mascot's own palette). */
+export function updateBotAvatarColor(name: string, color: string | null): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.avatarColor = color && color.trim() ? color.trim() : null
+  writeBot(bot)
+  return bot
+}
+
+/** Set the bot's items stale window, in days (1–90). */
+export function updateBotItemsStaleDays(name: string, days: number): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.itemsStaleDays = Math.min(90, Math.max(1, Math.floor(days)))
+  writeBot(bot)
+  return bot
+}
+
+/** The bot's SOUL.md path (the file on disk is the source of truth). */
+export function botSoulPath(name: string): string {
+  return join(botDir(name), 'SOUL.md')
+}
+
+/** The bot's current SOUL.md text ('' when the file does not exist). */
+export function readBotSoul(name: string): string {
+  const path = botSoulPath(name)
+  if (!existsSync(path)) return ''
+  return readFileSync(path, 'utf8')
+}
+
+/** One recorded SOUL.md revision: when it was replaced, and what it held before. */
+export interface BotSoulRevision {
+  at: string
+  /** The SOUL.md text this revision replaced (the version to undo to). */
+  previous: string
+}
+
+const SOUL_HISTORY_LIMIT = 20
+
+function soulHistoryPath(name: string): string {
+  return join(botDir(name), 'soul-history.json')
+}
+
+/** The recorded SOUL.md revisions, newest first. */
+export function readBotSoulHistory(name: string): BotSoulRevision[] {
+  const path = soulHistoryPath(name)
+  if (!existsSync(path)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (row): row is BotSoulRevision =>
+        typeof row === 'object' &&
+        row !== null &&
+        typeof (row as BotSoulRevision).at === 'string' &&
+        typeof (row as BotSoulRevision).previous === 'string'
+    )
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Replace the bot's SOUL.md from the settings editor (batch R, A6):
+ * the previous text is recorded as a revision first (bounded to the
+ * newest SOUL_HISTORY_LIMIT), then the file is written atomically —
+ * the file stays the source of truth, the history is the owner's
+ * undo trail. Returns the new text.
+ */
+export function writeBotSoul(name: string, text: string): string {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const previous = readBotSoul(name)
+  if (previous !== text) {
+    const history = [
+      { at: new Date().toISOString(), previous },
+      ...readBotSoulHistory(name)
+    ].slice(0, SOUL_HISTORY_LIMIT)
+    writeJsonFileAtomic(soulHistoryPath(name), history)
+    writeFileSync(botSoulPath(name), text)
+  }
+  return text
 }
