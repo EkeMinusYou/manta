@@ -32,7 +32,7 @@ mac:
   target:
     - dir
     - dmg
-  identity: "Developer ID Application: Yusuke Mineo (8KMDCBT7AD)"
+  identity: "Yusuke Mineo (8KMDCBT7AD)"
   hardenedRuntime: true
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
