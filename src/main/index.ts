@@ -2043,7 +2043,10 @@ void app.whenReady().then(() => {
       bot,
       `[Manta: your owner asked for an import update from ${app}. Its files are in ${bot.importedFrom.path}. ` +
         'Re-read the old bot through `./manta bot import-read`, post an updated plan with `./manta bot import-plan` ' +
-        '(set "again": true and put what is already here in the "already" group), and wait for your owner\u2019s answer before changing anything.]'
+        '(set "again": true and put what is already here in the "already" group), and wait for your owner\u2019s answer before changing anything.]',
+      // A host instruction, not a message the owner typed: the chat
+      // shows it as a system notice (batch AC).
+      { hostTurn: 'import-update' }
     )
   })
 

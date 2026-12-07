@@ -265,6 +265,12 @@ type ChatItem =
       itemWakeTitle?: string
       /** User lines that are the host's auto-continue after a usage limit reset. */
       autoContinue?: boolean
+      /**
+       * User lines the host itself injected (batch AC; journal.ts's
+       * hostTurn): rendered as a system notice, never as an owner
+       * bubble, in every transcript surface.
+       */
+      hostTurn?: string
       /** When the line was recorded (ISO), for the hover timestamp. */
       at?: string
       /** User lines: names of the files that rode along (batch F). */
@@ -646,6 +652,7 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
             }
           : {}),
         ...(entry.autoContinue ? { autoContinue: true } : {}),
+        ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
         ...(entry.steered ? { steered: true } : {}),
         ...(entry.attachments ? { attachments: entry.attachments } : {}),
         ...(entry.failureKind
@@ -2838,6 +2845,25 @@ function WorkerCard(props: {
  * failed turn's row lifted into the bordered notice box that carries
  * the failure guidance.
  */
+/**
+ * The text a host-injected turn shows as its system notice (batch
+ * AC). The compact kinds announce Manta's own action — the wire
+ * text '/compact' would read as a command the owner typed, and the
+ * compaction's own seam line (会話をコンパクトしました。) follows as
+ * the result. Every other kind shows the turn's text itself: it is
+ * the content, and its "[Manta: …]" framing names the sender.
+ */
+function hostTurnNoticeText(item: { hostTurn?: string; text: string }): string {
+  switch (item.hostTurn) {
+    case 'compact':
+      return translate('Manta: 会話をコンパクトします。')
+    case 'compact-idle':
+      return translate('Manta: しばらく使われていない会話をコンパクトします。')
+    default:
+      return item.text
+  }
+}
+
 function SystemRow(props: {
   item: Extract<ChatItem, { kind: 'message' }>
   failureGuidance: React.ReactNode
@@ -5410,6 +5436,26 @@ function SideChatTranscript(props: {
               )}
             >
               {translate('ワーカーを派遣しました（カードはホーム会話とパネルに表示されます）')}</div>
+          )
+        }
+        if (item.hostTurn) {
+          return (
+            <div
+              key={index}
+              data-find-current={findCurrent || undefined}
+              data-host-turn={item.hostTurn}
+              className={findRowClass(findCurrent)}
+            >
+              <SystemRow
+                item={{
+                  kind: 'message',
+                  role: 'system',
+                  text: hostTurnNoticeText(item),
+                  ...(item.at ? { at: item.at } : {})
+                }}
+                failureGuidance={null}
+              />
+            </div>
           )
         }
         if (item.role === 'user') {
@@ -8360,6 +8406,7 @@ export default function App(): React.JSX.Element {
                       }
                     : {}),
                   ...(entry.autoContinue ? { autoContinue: true } : {}),
+                  ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
                   ...(entry.steered ? { steered: true } : {}),
                   ...(entry.attachments ? { attachments: entry.attachments } : {}),
                   ...(entry.failureKind
@@ -8669,6 +8716,7 @@ export default function App(): React.JSX.Element {
                 role: 'user',
                 text: event.text,
                 at: new Date().toISOString(),
+                ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
                 ...(event.attachments ? { attachments: event.attachments } : {})
               },
               { kind: 'message', role: 'assistant', text: '' }
@@ -8886,6 +8934,7 @@ export default function App(): React.JSX.Element {
                   }
                 : {}),
               ...(event.autoContinue ? { autoContinue: true } : {}),
+              ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
               ...(event.steered ? { steered: true } : {}),
               ...(event.attachments ? { attachments: event.attachments } : {})
             },
@@ -11421,7 +11470,7 @@ export default function App(): React.JSX.Element {
     const prompts: string[] = []
     for (const item of messages[botName] ?? []) {
       if (item.kind !== 'message' || item.role !== 'user') continue
-      if (item.scheduleName || item.workerWakeName || item.itemWakeNumber !== undefined || item.autoContinue) continue
+      if (item.scheduleName || item.workerWakeName || item.itemWakeNumber !== undefined || item.autoContinue || item.hostTurn) continue
       if (prompts[prompts.length - 1] !== item.text) prompts.push(item.text)
     }
     return prompts
@@ -14458,6 +14507,18 @@ export default function App(): React.JSX.Element {
                         >
                           {translate('ワーカーの記録を読み込んでいます…')}</div>
                       )
+                    ) : item.hostTurn ? (
+                      <div key={index} data-host-turn={item.hostTurn}>
+                        <SystemRow
+                          item={{
+                            kind: 'message',
+                            role: 'system',
+                            text: hostTurnNoticeText(item),
+                            ...(item.at ? { at: item.at } : {})
+                          }}
+                          failureGuidance={null}
+                        />
+                      </div>
                     ) : item.role === 'user' ? (
                       <div key={index} className="group flex w-full flex-col items-end">
                         <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">

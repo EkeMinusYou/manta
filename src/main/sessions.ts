@@ -222,6 +222,12 @@ export type SessionEvent =
        */
       autoContinue?: boolean
       /**
+       * Present when the turn was injected by the host itself, not
+       * typed by the owner (batch AC; see journal.ts's hostTurn):
+       * the renderer draws a system notice, never an owner bubble.
+       */
+      hostTurn?: string
+      /**
        * Present when the message came from a schedule firing
        * (schedules.ts): the chat tags the bubble with the schedule's
        * name, and the journal line carries the same fields.
@@ -6411,6 +6417,8 @@ interface QueuedMessage {
   item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
+  /** This turn was injected by the host itself (batch AC), when it is one. */
+  hostTurn?: string
   /** Files staged into the bot home that ride along (batch F). */
   attachments?: SessionAttachment[]
   /** This message is to be marked as steered when delivered (batch F). */
@@ -6450,7 +6458,7 @@ export type ScheduledRunOutcome = 'done' | 'failed' | 'cancelled'
  */
 interface ChatRunState {
   busy: boolean
-  queue: { text: string; attachments?: SessionAttachment[] }[]
+  queue: { text: string; attachments?: SessionAttachment[]; hostTurn?: string }[]
   memoryBefore?: string | null
 }
 
@@ -6489,6 +6497,12 @@ export interface SendOptions {
   item?: { uid: string; number: number; title: string }
   /** This send is the host's auto-continue after a usage limit reset. */
   autoContinue?: boolean
+  /**
+   * This send is a turn the host itself injects (batch AC; see
+   * journal.ts's hostTurn for the values): journaled and shown as a
+   * system notice, never as something the owner typed.
+   */
+  hostTurn?: string
   /** Files staged into the bot home that ride along (batch F). */
   attachments?: SessionAttachment[]
 }
@@ -6856,6 +6870,7 @@ export class SessionManager {
           ...(item.worker ? { worker: item.worker } : {}),
           ...(item.item ? { item: item.item } : {}),
           ...(item.autoContinue ? { autoContinue: true } : {}),
+          ...(item.hostTurn ? { hostTurn: item.hostTurn } : {}),
           ...(item.attachments ? { attachments: item.attachments } : {}),
           ...(item.steered ? { steered: true } : {})
         })),
@@ -7156,11 +7171,17 @@ export class SessionManager {
       })
       return
     }
-    if (!options?.schedule && !options?.worker && !options?.item && !options?.autoContinue) {
+    if (
+      !options?.schedule &&
+      !options?.worker &&
+      !options?.item &&
+      !options?.autoContinue &&
+      !options?.hostTurn
+    ) {
       // The owner's own message takes the conversation over: a
       // pending auto-continue for the previously stopped work is
       // cancelled (host sends — worker wakes, the continuation
-      // itself — never cancel it).
+      // itself, an injected host turn — never cancel it).
       this.cancelPendingContinue(bot.name, true)
     }
     if (bot.firstRun) {
@@ -7185,6 +7206,7 @@ export class SessionManager {
       ...(options?.worker ? { worker: options.worker } : {}),
       ...(options?.item ? { item: options.item } : {}),
       ...(options?.autoContinue ? { autoContinue: true } : {}),
+      ...(options?.hostTurn ? { hostTurn: options.hostTurn } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {})
     }
     if (state.busy) {
@@ -7534,6 +7556,7 @@ export class SessionManager {
       {
         role: 'user',
         text: next.text,
+        ...(next.hostTurn ? { hostTurn: next.hostTurn } : {}),
         ...(next.attachments
           ? { attachments: next.attachments.map((attachment) => attachment.name) }
           : {}),
@@ -7544,6 +7567,7 @@ export class SessionManager {
     this.listener(bot.name, {
       type: 'user_message',
       text: next.text,
+      ...(next.hostTurn ? { hostTurn: next.hostTurn } : {}),
       ...(next.attachments
         ? { attachments: next.attachments.map((attachment) => attachment.name) }
         : {}),
@@ -7561,7 +7585,8 @@ export class SessionManager {
     bot: BotDefinition,
     chatId: string,
     text: string,
-    attachments?: SessionAttachment[]
+    attachments?: SessionAttachment[],
+    options?: { hostTurn?: string }
   ): void {
     if (bot.paused) {
       this.listener(bot.name, {
@@ -7574,7 +7599,11 @@ export class SessionManager {
     const staged = validateAttachments(bot.name, attachments)
     const state = this.chatStateFor(this.threadKey(bot.name, chatId))
     this.noteSessionActivity(this.threadKey(bot.name, chatId))
-    state.queue.push({ text, ...(staged ? { attachments: staged } : {}) })
+    state.queue.push({
+      text,
+      ...(staged ? { attachments: staged } : {}),
+      ...(options?.hostTurn ? { hostTurn: options.hostTurn } : {})
+    })
     touchBotChat(bot.name, chatId)
     this.dispatchChatNext(bot, chatId)
   }
@@ -7696,7 +7725,16 @@ export class SessionManager {
     state.current = next
     this.journalAppend(
       bot.name,
-      { role: 'user', text: next.prompt, at: new Date().toISOString() },
+      {
+        role: 'user',
+        text: next.prompt,
+        // The prompt is the host's construction (the room's framing
+        // around the owner's line and the other members' replies),
+        // never something this bot's owner typed into this thread:
+        // the record says so (batch AC).
+        hostTurn: 'group',
+        at: new Date().toISOString()
+      },
       { threadId: groupThreadId(group.id) }
     )
     this.getGroupSession(bot, group).send(next.prompt, next.attachments)
@@ -7795,7 +7833,9 @@ export class SessionManager {
         ? `worker "${item.worker.name}"`
         : item.item
           ? `item "#${item.item.number}"`
-          : null
+          : item.hostTurn
+            ? `host "${item.hostTurn}"`
+            : null
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
@@ -7813,6 +7853,7 @@ export class SessionManager {
           }
         : {}),
       ...(item.autoContinue ? { autoContinue: true } : {}),
+      ...(item.hostTurn ? { hostTurn: item.hostTurn } : {}),
       ...(item.steered ? { steered: true } : {}),
       ...(item.attachments
         ? { attachments: item.attachments.map((attachment) => attachment.name) }
@@ -7836,6 +7877,7 @@ export class SessionManager {
           }
         : {}),
       ...(item.autoContinue ? { autoContinue: true } : {}),
+      ...(item.hostTurn ? { hostTurn: item.hostTurn } : {}),
       ...(item.steered ? { steered: true } : {}),
       ...(item.attachments
         ? { attachments: item.attachments.map((attachment) => attachment.name) }
@@ -7911,7 +7953,12 @@ export class SessionManager {
    * alternate send while busy). With no turn running it is simply
    * the next message, delivered at once through the normal path.
    */
-  steer(bot: BotDefinition, text: string, attachments?: SessionAttachment[]): void {
+  steer(
+    bot: BotDefinition,
+    text: string,
+    attachments?: SessionAttachment[],
+    hostTurn?: string
+  ): void {
     if (bot.paused) {
       this.listener(bot.name, {
         type: 'notice',
@@ -7926,6 +7973,7 @@ export class SessionManager {
       id: randomUUID(),
       text,
       steered: true,
+      ...(hostTurn ? { hostTurn } : {}),
       ...(staged ? { attachments: staged } : {})
     }
     if (!state.busy) {
@@ -7942,6 +7990,7 @@ export class SessionManager {
         role: 'user',
         text,
         steered: true,
+        ...(hostTurn ? { hostTurn } : {}),
         ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {}),
         at: new Date().toISOString()
       })
@@ -7949,6 +7998,7 @@ export class SessionManager {
         type: 'user_message',
         text,
         steered: true,
+        ...(hostTurn ? { hostTurn } : {}),
         ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {})
       })
       return
@@ -7980,7 +8030,7 @@ export class SessionManager {
     if (!item) return
     appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
     this.emitQueue(bot.name)
-    this.steer(bot, item.text, item.attachments)
+    this.steer(bot, item.text, item.attachments, item.hostTurn)
   }
 
   /** Edit a waiting queue message's text in place (journaled). */
@@ -8028,13 +8078,18 @@ export class SessionManager {
    * Send the whole queue as ONE combined message (Orca's Send-all):
    * the waiting owner messages merge into a single turn, in order.
    * Only a queue of plain owner messages combines — a schedule
-   * firing, a worker wake or an auto-continue keeps its own origin
-   * and its own turn, so a mixed queue refuses with a notice.
+   * firing, a worker wake, an auto-continue or an injected host turn
+   * keeps its own origin and its own turn, so a mixed queue refuses
+   * with a notice.
    */
   sendAllQueued(bot: BotDefinition): void {
     const state = this.runStates.get(bot.name)
     if (!state || state.queue.length === 0) return
-    if (state.queue.some((item) => item.schedule || item.worker || item.autoContinue)) {
+    if (
+      state.queue.some(
+        (item) => item.schedule || item.worker || item.autoContinue || item.hostTurn
+      )
+    ) {
       this.listener(bot.name, {
         type: 'notice',
         message:
@@ -8135,10 +8190,22 @@ export class SessionManager {
    * queues politely behind a running turn, the way Orca's compact
    * does); Codex compacts its thread in place; Antigravity only
    * when its session advertises a compact command.
+   *
+   * However it is triggered — the owner's `/compact` host command
+   * or the idle judge below — the turn is the HOST's, not a message
+   * the owner typed: the send carries the hostTurn marker (batch
+   * AC), so the journal record and the chat both show a system
+   * notice in its place, the way Orca's journal marks its own idle
+   * compactions (`command.idle`). Codex's in-place compaction
+   * sends no turn at all; its seam notice is the whole record.
    */
-  async compactConversation(bot: BotDefinition): Promise<boolean> {
+  async compactConversation(
+    bot: BotDefinition,
+    origin: 'owner' | 'idle' = 'owner'
+  ): Promise<boolean> {
+    const hostTurn = origin === 'idle' ? 'compact-idle' : 'compact'
     if (bot.agent === 'claude-code') {
-      this.send(bot, '/compact')
+      this.send(bot, '/compact', { hostTurn })
       return true
     }
     const session = this.sessions.get(bot.name)
@@ -8150,7 +8217,7 @@ export class SessionManager {
       bot.agent === 'antigravity' &&
       (session?.dynamicCommands?.() ?? []).some((command) => command.name === 'compact')
     ) {
-      this.send(bot, '/compact')
+      this.send(bot, '/compact', { hostTurn })
       return true
     }
     this.listener(bot.name, {
@@ -8285,7 +8352,7 @@ export class SessionManager {
         () => this.dropSession(bot.name),
         bot.agent === 'claude-code' || this.sessions.get(bot.name)?.compactConversation
           ? () => {
-              void this.compactConversation(bot)
+              void this.compactConversation(bot, 'idle')
             }
           : null
       )
@@ -8301,7 +8368,9 @@ export class SessionManager {
         () => this.disposeChat(bot.name, chat.id),
         bot.agent === 'claude-code'
           ? () => {
-              this.sendChat(bot, chat.id, '/compact')
+              this.sendChat(bot, chat.id, '/compact', undefined, {
+                hostTurn: 'compact-idle'
+              })
             }
           : null
       )

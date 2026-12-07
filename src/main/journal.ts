@@ -156,6 +156,21 @@ export interface JournalMessage {
    */
   autoContinue?: boolean
   /**
+   * User entries only: this turn was injected by the host itself, not
+   * typed by the owner (batch AC) — the value names the injection:
+   * 'compact' (the owner's /compact host command), 'compact-idle'
+   * (the idle-compaction judge), 'import-update' (the owner's
+   * import-update request, delivered as a host instruction) or
+   * 'group' (a group room's host-constructed member prompt). The
+   * wire shape stays a user turn — the agent API requires one — but
+   * the chat renders these as a system notice, never as an owner
+   * bubble (Orca's journal marks the same distinction with its
+   * `command` / `from` fields). Optional and additive — older
+   * records, written before the marker existed, keep rendering as
+   * they always did.
+   */
+  hostTurn?: string
+  /**
    * User entries only: the names of files staged into the bot home
    * that rode along with this message (batch F composer attachments).
    * Names only — the files themselves live under the bot's
@@ -322,6 +337,9 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
     message.questionOutcome = parsed.questionOutcome
   }
   if (typeof parsed.autoContinue === 'boolean') message.autoContinue = parsed.autoContinue
+  if (typeof parsed.hostTurn === 'string' && parsed.hostTurn) {
+    message.hostTurn = parsed.hostTurn
+  }
   if (Array.isArray(parsed.attachments)) {
     const names = parsed.attachments.filter(
       (entry): entry is string => typeof entry === 'string' && entry.length > 0
@@ -537,6 +555,8 @@ export interface PersistedQueuedMessage {
   item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
   autoContinue?: boolean
+  /** This message is a host-injected turn (batch AC), when it is one. */
+  hostTurn?: string
   /**
    * Files staged into the bot home that ride along with this message
    * (batch F composer attachments). Paths are absolute and always
@@ -595,6 +615,7 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
       row['itemTitle'] = event.message.item.title
     }
     if (event.message.autoContinue) row['autoContinue'] = true
+    if (event.message.hostTurn) row['hostTurn'] = event.message.hostTurn
     if (event.message.steered) row['steered'] = true
     if (event.message.attachments && event.message.attachments.length > 0) {
       row['attachments'] = event.message.attachments
@@ -676,6 +697,9 @@ export function loadSendQueue(botName: string): {
           }
         }
         if (parsed['autoContinue'] === true) message.autoContinue = true
+        if (typeof parsed['hostTurn'] === 'string' && parsed['hostTurn']) {
+          message.hostTurn = parsed['hostTurn']
+        }
         if (parsed['steered'] === true) message.steered = true
         if (Array.isArray(parsed['attachments'])) {
           const attachments = parsed['attachments'].filter(
