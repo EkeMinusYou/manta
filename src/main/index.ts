@@ -617,7 +617,7 @@ async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> 
     ...bot,
     homePath: botDir(bot.name),
     loginStatus: await getLoginStatus(bot.agent, bot.account),
-    identity: getAccountIdentity(bot.agent, bot.account)
+    identity: await getAccountIdentity(bot.agent, bot.account)
   }
 }
 
@@ -1014,7 +1014,7 @@ void app.whenReady().then(() => {
       orderAccounts(listAccounts()).map(async (account) => ({
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name),
+        identity: await getAccountIdentity(account.provider, account.name),
         configSync: readConfigSyncState(account.provider, account.name),
         agyAuthSummary:
           account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
@@ -1031,7 +1031,7 @@ void app.whenReady().then(() => {
       return {
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name),
+        identity: await getAccountIdentity(account.provider, account.name),
         configSync: readConfigSyncState(account.provider, account.name),
         agyAuthSummary:
           account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
@@ -1061,7 +1061,7 @@ void app.whenReady().then(() => {
       return {
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name),
+        identity: await getAccountIdentity(account.provider, account.name),
         configSync: readConfigSyncState(account.provider, account.name),
         agyAuthSummary:
           account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
@@ -1082,7 +1082,7 @@ void app.whenReady().then(() => {
       return {
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),
-        identity: getAccountIdentity(account.provider, account.name),
+        identity: await getAccountIdentity(account.provider, account.name),
         configSync: state,
         agyAuthSummary:
           account.provider === 'antigravity' ? agyAuthSummary(account.name) : null

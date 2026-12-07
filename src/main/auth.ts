@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { accountDir, listAccounts } from './accounts'
 import { agyMethodIdentityEmail, agyMethodLoggedIn } from './agy-auth'
+import { agyKeychainHoldsAgyItem, readAgyKeychainCredential } from './agy-keychain'
 import type { AgentKind } from './bots'
 import { probeClaudeKeychain } from './keychain'
 
@@ -54,9 +55,12 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false }
  *   access token from the refresh token on use.
  * - Codex: `<account>/auth.json`, either `OPENAI_API_KEY` (API-key auth)
  *   or `tokens.access_token` (ChatGPT OAuth).
- * - Antigravity: `<account>/.gemini/antigravity-cli/antigravity-oauth-token`
- *   exists (the account folder is agy's HOME). Provisional — see
- *   agyStatus below.
+ * - Antigravity: agy keeps its credential in one of two stores of
+ *   the account home (its HOME): the macOS keychain Manta prepares
+ *   for the account (the current ACP sign-in flow — batch AB), or
+ *   the file store `<account>/.gemini/antigravity-cli/
+ *   antigravity-oauth-token` (the older paste-code flow). Either
+ *   store holding the credential IS "signed in" — see agyStatus.
  *
  * Judging is asynchronous because the Keychain probe is a subprocess
  * (Orca's reads are async for the same reason); the file-only providers
@@ -164,30 +168,39 @@ function codexStatus(accountDir: string): LoginStatus {
 }
 
 /**
- * Antigravity (agy) login state — PROVISIONAL marker, pending the
- * real-machine check listed in BENCHMARK §3.
+ * Antigravity (agy) login state (batch AB — the provisional
+ * file-only judgement replaced by the settled two-store one).
  *
- * agy keeps its OAuth token in a file store at
- * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token`; the mere
- * existence of that file is the "signed in" test for the file store
- * (Orca's credential-presence check reads it the same way, and the
- * account folder is the process HOME here — see accounts.ts). The
- * token's value is never read.
+ * agy has two credential stores, and a sign-in lands in exactly one
+ * of them:
+ * - the account keychain (batches Z/AA): the current sign-in flow
+ *   (`agy acp --login`) stores its credential ONLY there, as the
+ *   go-keyring item in `<account>/Library/Keychains/
+ *   login.keychain-db`. Proven on the real machine 2026-12-07
+ *   21:12: agy's own log records the completed authentication, the
+ *   keychain holds the item — and no token file is ever written.
+ *   The file-only judgement this replaces read that healthy login
+ *   as signed out forever, so every owner retry "failed" while
+ *   actually succeeding invisibly.
+ * - the file store: the older paste-code flow wrote
+ *   `<account>/.gemini/antigravity-cli/antigravity-oauth-token`
+ *   (2026-12-07 17:18, the since-deleted "private" account).
  *
- * Two known gaps until the real machine settles them:
- * - On macOS agy can prefer the login Keychain over the file store
- *   (Orca checks the Keychain separately). A Keychain-stored login
- *   would read as signed out here — a false negative, never a false
- *   positive.
- * - `jetski_state.pbtxt` and friends under .gemini/antigravity-cli/
- *   exist after any agy run, signed in or not, so they prove nothing
- *   and are deliberately not used.
- * Presence is the whole test, as with the other providers: LoginStatus
- * carries no expiry for anyone (see the semantics note at the top).
+ * Signed in = either store holds the credential (Orca's
+ * agy-credential-presence.ts judges the same pair of stores). The
+ * keychain half is the batch AA byte scan (agyKeychainHoldsAgyItem):
+ * a pure file read — no `security` call, no dialog, no failure mode
+ * that could take the status surface down; a missing or locked
+ * keychain simply contributes its file-signal answer. Presence is
+ * the whole test, as with the other providers: no expiry is read
+ * out of either store (health is arbitrated by real failures).
+ * `jetski_state.pbtxt` and friends under .gemini/antigravity-cli/
+ * exist after any agy run, signed in or not, so they prove nothing
+ * and are deliberately not used.
  */
-function agyStatus(accountDirPath: string): LoginStatus {
+function agyStatus(accountDirPath: string, accountName: string): LoginStatus {
   const tokenPath = join(accountDirPath, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
-  return { loggedIn: existsSync(tokenPath) }
+  return { loggedIn: existsSync(tokenPath) || agyKeychainHoldsAgyItem(accountName) }
 }
 
 export async function getLoginStatus(
@@ -206,7 +219,7 @@ export async function getLoginStatus(
       // file: a sealed key's existence, an ADC file's existence.
       const method = agyMethodLoggedIn(accountName)
       if (method !== null) return { loggedIn: method }
-      return agyStatus(dir)
+      return agyStatus(dir, accountName)
     }
   }
 }
@@ -226,17 +239,24 @@ export async function getLoginStatus(
  *   to the `https://api.openai.com/profile` claim's email (Orca's
  *   readCodexAuthIdentity reads the same claims). API-key accounts have
  *   no id_token and therefore no identity.
- * - Antigravity: the token file is a JSON credential (Orca's
- *   native-credential-codec.ts parses the same file): an `id_token`
- *   — at the top level or inside the `token` object — whose payload
- *   is a Google identity token. The email is read under Orca's rule
- *   (issuer is Google, a subject is present, and the email counts
- *   only when `email_verified` is true); when a refresh has dropped
- *   the id_token, agy's own stored `id_token_email` is the fallback.
- *   A file that does not parse as that shape (an opaque blob, a
- *   keychain-only login) yields no identity. The read is of the file
- *   store only — the same provisional scope as agyStatus above: a
- *   login agy keeps in the macOS Keychain instead is not read here.
+ * - Antigravity: the credential itself, in whichever store holds
+ *   it (batch AB): the token file is a JSON credential (Orca's
+ *   native-credential-codec.ts parses the same shape): an
+ *   `id_token` — at the top level or inside the `token` object —
+ *   whose payload is a Google identity token. The email is read
+ *   under Orca's rule (issuer is Google, a subject is present, and
+ *   the email counts only when `email_verified` is true); when a
+ *   refresh has dropped the id_token, the credential's own stored
+ *   `id_token_email` is the fallback. The keychain store carries
+ *   the same credential contents (go-keyring-wrapped — see
+ *   readAgyKeychainCredential in agy-keychain.ts), so the same
+ *   parse applies to it. A credential that does not parse as that
+ *   shape (an opaque blob), or a keychain store that cannot be
+ *   read, yields no identity: the account then shows as signed in
+ *   without an email — never as signed out. agy's own state files
+ *   (cache/, conversation summaries) hold no identity and are not
+ *   read; Orca's only other identity source is a network userinfo
+ *   call at vault-save time, which a display read does not copy.
  */
 export interface AccountIdentity {
   email: string
@@ -336,22 +356,38 @@ function readAgyCredentialIdentity(dir: string): { email?: string; subject?: str
   return raw === null ? null : agyCredentialIdentity(raw)
 }
 
-function agyIdentity(dir: string, accountName: string): AccountIdentity | null {
+/**
+ * The identity inside the keychain store's credential, or null
+ * when that store holds nothing readable (no item, an unreadable
+ * keychain, an unparseable credential). The contents are the same
+ * JSON shape as the file store's, so the same projection applies.
+ */
+async function readAgyKeychainIdentity(
+  accountName: string
+): Promise<{ email?: string; subject?: string } | null> {
+  const contents = await readAgyKeychainCredential(accountName)
+  return typeof contents === 'string' ? agyCredentialIdentity(contents) : null
+}
+
+async function agyIdentity(dir: string, accountName: string): Promise<AccountIdentity | null> {
   // A method account (batch L, F9) names itself from its own store:
   // an Agent Platform service account's client_email; an API key
-  // names nobody. Undefined means the Google flow — the token read.
+  // names nobody. Undefined means the Google flow — the credential
+  // reads below, file store first, keychain store behind it.
   const methodEmail = agyMethodIdentityEmail(accountName)
   if (methodEmail !== undefined) {
     return methodEmail ? { email: methodEmail } : null
   }
-  const identity = readAgyCredentialIdentity(dir)
-  return identity?.email ? { email: identity.email } : null
+  const fileIdentity = readAgyCredentialIdentity(dir)
+  if (fileIdentity?.email) return { email: fileIdentity.email }
+  const keychainIdentity = await readAgyKeychainIdentity(accountName)
+  return keychainIdentity?.email ? { email: keychainIdentity.email } : null
 }
 
-export function getAccountIdentity(
+export async function getAccountIdentity(
   provider: AgentKind,
   accountName: string
-): AccountIdentity | null {
+): Promise<AccountIdentity | null> {
   const dir = accountDir(provider, accountName)
   switch (provider) {
     case 'claude-code':
@@ -377,7 +413,10 @@ export function getAccountIdentity(
  *
  * The stores mirror each provider's login-status read: Claude's
  * Keychain item first on macOS, then `.credentials.json`; Codex's
- * `auth.json`; Antigravity's token file.
+ * `auth.json`; Antigravity's token file, else its keychain
+ * credential (batch AB — a keychain-flow sign-in changes no file,
+ * so a file-only snapshot would judge every such login
+ * "unchanged").
  */
 export type CredentialSnapshot = Buffer | null | undefined
 
@@ -404,10 +443,15 @@ export async function readCredentialSnapshot(
     }
     case 'codex':
       return readBytesOrNull(join(dir, 'auth.json'))
-    case 'antigravity':
-      return readBytesOrNull(
+    case 'antigravity': {
+      const file = readBytesOrNull(
         join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
       )
+      if (file !== null) return file
+      const contents = await readAgyKeychainCredential(accountName)
+      if (contents === undefined) return undefined
+      return contents === null ? null : Buffer.from(contents, 'utf8')
+    }
   }
 }
 
@@ -441,11 +485,12 @@ export function loginAuthChanged(
  *   account id — `tokens.account_id`, else the
  *   `https://api.openai.com/auth` claim's `chatgpt_account_id`, else
  *   the payload's own `chatgpt_account_id`.
- * - Antigravity: the token file's Google identity (the same parse as
- *   the display identity above): the email plus the id_token's
- *   subject as the provider account id. A credential with neither
- *   (an opaque blob, a keychain-only login) yields no facts, so no
- *   duplicate judgement is possible for it.
+ * - Antigravity: the credential's Google identity (the same parse
+ *   as the display identity above, from whichever store holds the
+ *   credential — batch AB): the email plus the id_token's subject
+ *   as the provider account id. A credential with neither (an
+ *   opaque blob, an unreadable keychain store) yields no facts, so
+ *   no duplicate judgement is possible for it.
  */
 export interface IdentityFacts {
   email?: string
@@ -502,8 +547,12 @@ function codexIdentityFacts(dir: string): IdentityFacts | null {
   }
 }
 
-function agyIdentityFacts(dir: string): IdentityFacts | null {
-  const identity = readAgyCredentialIdentity(dir)
+async function agyIdentityFacts(
+  dir: string,
+  accountName: string
+): Promise<IdentityFacts | null> {
+  const identity =
+    readAgyCredentialIdentity(dir) ?? (await readAgyKeychainIdentity(accountName))
   if (!identity) return null
   return {
     ...(identity.email !== undefined ? { email: identity.email } : {}),
@@ -511,10 +560,10 @@ function agyIdentityFacts(dir: string): IdentityFacts | null {
   }
 }
 
-export function readIdentityFacts(
+export async function readIdentityFacts(
   provider: AgentKind,
   accountName: string
-): IdentityFacts | null {
+): Promise<IdentityFacts | null> {
   const dir = accountDir(provider, accountName)
   switch (provider) {
     case 'claude-code':
@@ -522,7 +571,7 @@ export function readIdentityFacts(
     case 'codex':
       return codexIdentityFacts(dir)
     case 'antigravity':
-      return agyIdentityFacts(dir)
+      return agyIdentityFacts(dir, accountName)
   }
 }
 
@@ -573,12 +622,15 @@ export function identityFactsMatch(
  * leaves both records alone — see BENCHMARK §3). Null when there is
  * no proven duplicate, including when no facts can be read at all.
  */
-export function findDuplicateAccount(provider: AgentKind, accountName: string): string | null {
-  const mine = readIdentityFacts(provider, accountName)
+export async function findDuplicateAccount(
+  provider: AgentKind,
+  accountName: string
+): Promise<string | null> {
+  const mine = await readIdentityFacts(provider, accountName)
   if (!mine) return null
   for (const other of listAccounts(provider)) {
     if (other.name === accountName) continue
-    if (identityFactsMatch(provider, mine, readIdentityFacts(provider, other.name))) {
+    if (identityFactsMatch(provider, mine, await readIdentityFacts(provider, other.name))) {
       return other.name
     }
   }

@@ -377,14 +377,24 @@ function createTolerated(keychainPath: string): boolean {
   return existsSync(keychainPath)
 }
 
-/** The readiness probe: Manta's own item readable from the account keychain. */
+/**
+ * The readiness probe: Manta's own item readable from the account
+ * keychain. The item's account attribute is the fixed probe name,
+ * never the account's name (batch AB): the sign-in byte scan
+ * (agyKeychainHoldsAgyItem) reads agy's item by its metadata bytes,
+ * and an account name written into this item could collide with
+ * that scan — an account literally named "antigravity" would put
+ * the scan's needle into its own keychain file. A probe item from
+ * an older Manta (account attribute = the account name) simply
+ * misses the read below and is joined by a fixed-attribute one.
+ */
 function probeArgs(ctx: PrepContext): string[] {
   return [
     'find-generic-password',
     '-s',
     PROBE_SERVICE,
     '-a',
-    ctx.accountName,
+    PROBE_SERVICE,
     '-w',
     ctx.keychainPath
   ]
@@ -396,7 +406,7 @@ function probeAddArgs(ctx: PrepContext, value: string): string[] {
     '-s',
     PROBE_SERVICE,
     '-a',
-    ctx.accountName,
+    PROBE_SERVICE,
     '-w',
     value,
     '-U',
@@ -420,12 +430,124 @@ function probeAddArgs(ctx: PrepContext, value: string): string[] {
  * "present" (any occurrence counts), which is the safe direction:
  * presence forbids deletion.
  */
-function keychainHoldsAgyItem(ctx: PrepContext): boolean {
+function keychainFileHoldsAgyItem(keychainPath: string): boolean {
   try {
-    return readFileSync(ctx.keychainPath).includes(Buffer.from(AGY_SERVICE, 'utf8'))
+    return readFileSync(keychainPath).includes(Buffer.from(AGY_SERVICE, 'utf8'))
   } catch {
     return false
   }
+}
+
+function keychainHoldsAgyItem(ctx: PrepContext): boolean {
+  return keychainFileHoldsAgyItem(ctx.keychainPath)
+}
+
+/**
+ * Whether the account keychain holds agy's credential item — the
+ * sign-in signal of the keychain flow (batch AB). The current agy
+ * sign-in (ACP --login) stores its credential ONLY in this
+ * keychain; the token file auth.ts originally judged by belongs to
+ * the older paste-code flow and is never written anymore
+ * (real-machine proof 2026-12-07 21:12: agy's log records the
+ * completed authentication and the keychain holds the item, while
+ * .gemini/antigravity-cli/ has no token file). The probe is the
+ * batch AA byte scan: a pure file read of the account's own
+ * keychain — no `security` invocation, so it can never raise the
+ * system dialog, works whether the keychain is locked or not
+ * (metadata is cleartext), and answers false when the keychain is
+ * absent. It never throws.
+ * One recorded residue: a keychain prepared by batch AA carries a
+ * probe item whose account attribute is the account's name, so for
+ * an account named with "antigravity" in it that probe alone puts
+ * the needle in the file until the pair is recreated; batch AB's
+ * probe items use a fixed attribute (see probeArgs), so keychains
+ * prepared from here on are unambiguous.
+ */
+export function agyKeychainHoldsAgyItem(accountName: string): boolean {
+  if (!appliesHere()) return false
+  return keychainFileHoldsAgyItem(agyKeychainPath(accountName))
+}
+
+/** errSecItemNotFound, as the `security` CLI's exit code. */
+const ITEM_NOT_FOUND = 44
+
+/**
+ * Decode a keychain secret value to the credential contents it
+ * carries (Orca's decodeAntigravityKeychainValue,
+ * src/main/antigravity/native-credential-codec.ts in the Orca
+ * clone — Orca is MIT, see THIRD-PARTY-NOTICES.md): agy is a Go
+ * program storing through go-keyring, whose macOS values may be
+ * wrapped as `go-keyring-base64:<base64>` or
+ * `go-keyring-encoded:<hex>`; an unwrapped value is the contents
+ * itself. Returns null when a wrapped value does not decode.
+ */
+export function decodeAgyKeychainValue(value: string): string | null {
+  const trimmed = value.trim()
+  try {
+    if (trimmed.startsWith('go-keyring-base64:')) {
+      const encoded = trimmed.slice('go-keyring-base64:'.length)
+      if (!encoded) return null
+      const bytes = Buffer.from(encoded, 'base64')
+      if (bytes.toString('base64') !== encoded) return null
+      return bytes.toString('utf8')
+    }
+    if (trimmed.startsWith('go-keyring-encoded:')) {
+      const encoded = trimmed.slice('go-keyring-encoded:'.length)
+      if (!/^(?:[\da-f]{2})+$/i.test(encoded)) return null
+      return Buffer.from(encoded, 'hex').toString('utf8')
+    }
+  } catch {
+    return null
+  }
+  return trimmed
+}
+
+/**
+ * The credential contents agy stored in the account keychain, or:
+ * - null: no keychain credential (no keychain, or no item in it);
+ * - undefined: the store could not be read (preparation failed, or
+ *   the secret read failed), so no judgement is possible from it.
+ *
+ * The read is deliberately conservative, because it runs on
+ * display paths (the account identity): the byte scan answers the
+ * common no-item case without spawning anything; when an item is
+ * present, the AA preparation runs first — it leaves the keychain
+ * unlocked and probe-verified — and only then is the secret read,
+ * so the read itself never meets a locked keychain and never
+ * raises the system dialog. A preparation failure answers
+ * undefined instead of attempting a raw read that could prompt.
+ * The item's target is Orca's native one (native-macos-
+ * credentials.ts): service 'gemini', account 'antigravity' — the
+ * names go-keyring writes for agy. The secret value itself is
+ * returned to the caller (auth.ts) for its identity projection
+ * only; it is never logged here (the runner's arguments are not
+ * logged either — the prep log records steps, and this read is not
+ * a preparation step).
+ */
+export async function readAgyKeychainCredential(
+  accountName: string
+): Promise<string | null | undefined> {
+  if (!appliesHere()) return null
+  const keychainPath = agyKeychainPath(accountName)
+  if (!existsSync(keychainPath)) return null
+  if (!keychainFileHoldsAgyItem(keychainPath)) return null
+  try {
+    await ensureAgyKeychain(accountName)
+  } catch {
+    return undefined
+  }
+  const home = accountDir('antigravity', accountName)
+  const env = accountKeychainEnv(home)
+  assertAccountKeychainEnv(home, env)
+  const result = await runner(
+    ['find-generic-password', '-s', 'gemini', '-a', AGY_SERVICE, '-w', keychainPath],
+    env
+  )
+  if (result.code === ITEM_NOT_FOUND) return null
+  if (result.code !== 0) return undefined
+  // A malformed wrapped value is a store that cannot be read as a
+  // credential — undefined, not the empty-handed null.
+  return decodeAgyKeychainValue(result.stdout) ?? undefined
 }
 
 /** Record the self-heal guard's verdict in the prep log. */

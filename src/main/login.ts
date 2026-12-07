@@ -397,7 +397,7 @@ export class LoginManager {
         const completed = status.loggedIn && (!provable || changed)
         if (completed) {
           markAccountAuthenticated(target.provider, target.name)
-          const duplicate = findDuplicateAccount(target.provider, target.name)
+          const duplicate = await findDuplicateAccount(target.provider, target.name)
           this.emit(target, {
             type: 'done',
             ok: true,
