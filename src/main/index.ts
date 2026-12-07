@@ -82,7 +82,6 @@ import {
   type WorkerDefinitionInput
 } from './bots'
 import {
-  createBotChat,
   deleteBotChat,
   listBotChats,
   renameBotChat,
@@ -2108,8 +2107,12 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'chats:create',
     (_event, botName: string, title?: string): BotChatSummary[] => {
-      findBot(botName)
-      createBotChat(botName, title)
+      // A new side chat starts as a fork of the home conversation
+      // (batch AG, AE #5) — SessionManager.createSideChat owns the
+      // fork (journal copy + provider seed, or the honest refusal
+      // for an agent without one).
+      const bot = findBot(botName)
+      sessions.createSideChat(bot, title)
       return chatSummaries(botName)
     }
   )

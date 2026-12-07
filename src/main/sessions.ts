@@ -50,6 +50,7 @@ import {
   appendJournal,
   appendQueueEvent,
   archiveConversation,
+  copyJournalToThread,
   JournalIntegrityError,
   loadJournal,
   loadPendingContinue,
@@ -103,7 +104,13 @@ import {
   toClaudeSdkMcpServers,
   toCodexThreadConfig
 } from './mcp'
-import { getBotChat, listBotChats, touchBotChat, updateBotChatChoices } from './chats'
+import {
+  createBotChat,
+  getBotChat,
+  listBotChats,
+  touchBotChat,
+  updateBotChatChoices
+} from './chats'
 import { groupThreadId, type BotGroupRecord } from './groups'
 
 export type { PermissionChoice, PermissionMode }
@@ -1256,6 +1263,15 @@ class ClaudeSession implements BotSession {
   private planOn = false
   /** A fork was requested: the next launch resumes with forkSession. */
   private forkPending = false
+  /**
+   * A side chat's fork seed (batch AG, AE #5): the home
+   * conversation's session this chat branches from, read from the
+   * stored provider state on first load. While it stands, the
+   * chat has no session of its own — the first launch resumes the
+   * seed WITH forkSession, and the branch id the init reports is
+   * learned as the chat's own (which clears the seed).
+   */
+  private forkSourceId: string | null = null
   /** The last activity emitted this turn, so repeats are not re-sent. */
   private lastActivityKey = ''
   /**
@@ -1513,7 +1529,9 @@ class ClaudeSession implements BotSession {
    */
   private async startQuery(binary: string): Promise<boolean> {
     if (!this.sessionIdLoaded) {
-      this.sessionId = loadProviderSession(this.bot.name, this.scope).claudeSessionId ?? null
+      const stored = loadProviderSession(this.bot.name, this.scope)
+      this.sessionId = stored.claudeSessionId ?? null
+      this.forkSourceId = stored.forkFromClaudeSessionId ?? null
       this.sessionIdLoaded = true
     }
     // Resume only a session whose transcript exists under THIS
@@ -1524,6 +1542,9 @@ class ClaudeSession implements BotSession {
     // journal in the bot folder is the record either way; this only
     // restores the agent's own context.
     let resumeId: string | null = null
+    // The launch resumes a fork seed (batch AG): this conversation
+    // branches from the seed instead of continuing its own session.
+    let forkResume = false
     if (this.sessionId) {
       const configDir = agentEnv(this.bot)['CLAUDE_CONFIG_DIR']
       if (!configDir || claudeTranscriptExists(configDir, this.sessionId)) {
@@ -1531,6 +1552,23 @@ class ClaudeSession implements BotSession {
       } else {
         this.sessionId = null
         saveProviderSession(this.bot.name, { claudeSessionId: undefined }, this.scope)
+        this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
+      }
+    } else if (this.forkSourceId) {
+      const configDir = agentEnv(this.bot)['CLAUDE_CONFIG_DIR']
+      if (!configDir || claudeTranscriptExists(configDir, this.forkSourceId)) {
+        resumeId = this.forkSourceId
+        forkResume = true
+      } else {
+        // The fork's source is gone the same way a forgotten stored
+        // id is: drop the seed and start fresh — the chat's journal
+        // still carries the forked transcript.
+        this.forkSourceId = null
+        saveProviderSession(
+          this.bot.name,
+          { forkFromClaudeSessionId: undefined },
+          this.scope
+        )
         this.emit({ type: 'notice', message: RESUME_RESTARTED_NOTICE })
       }
     }
@@ -1577,7 +1615,7 @@ class ClaudeSession implements BotSession {
         : {}),
       ...(mode === 'full-access' ? { 'dangerously-skip-permissions': null } : {})
     }
-    const fork = this.forkPending
+    const fork = this.forkPending || forkResume
     this.forkPending = false
     const instructions = botInstructions(this.bot)
     // The conversation's MCP servers (batch K, mcp.ts): the bot's own
@@ -1915,6 +1953,17 @@ class ClaudeSession implements BotSession {
     this.sessionId = id
     this.sessionIdLoaded = true
     saveProviderSession(this.bot.name, { claudeSessionId: id }, this.scope)
+    // A learned id that is not the fork seed is the branch the seed
+    // produced (batch AG): the seed has done its work and goes away,
+    // so no later launch can branch from it a second time.
+    if (this.forkSourceId !== null && id !== this.forkSourceId) {
+      this.forkSourceId = null
+      saveProviderSession(
+        this.bot.name,
+        { forkFromClaudeSessionId: undefined },
+        this.scope
+      )
+    }
   }
 
   /**
@@ -1943,6 +1992,16 @@ class ClaudeSession implements BotSession {
     this.resumeRetried = true
     this.sessionId = null
     saveProviderSession(this.bot.name, { claudeSessionId: undefined }, this.scope)
+    // The resumed conversation may have been a fork seed (batch
+    // AG): it is forgotten either way, so the seed goes too.
+    if (this.forkSourceId !== null) {
+      this.forkSourceId = null
+      saveProviderSession(
+        this.bot.name,
+        { forkFromClaudeSessionId: undefined },
+        this.scope
+      )
+    }
     // Settle any prompts the dead query left hanging; their cards are
     // dismissed, as on a process exit.
     for (const [requestId, pending] of this.pendingApprovals) {
@@ -2680,6 +2739,15 @@ class CodexSession implements BotSession {
   /** The app-server thread id, learned from thread/start|resume and persisted per bot. */
   private threadId: string | null = null
   private threadIdLoaded = false
+  /**
+   * A side chat's fork seed (batch AG, AE #5): the home
+   * conversation's thread this chat branches from, read from the
+   * stored provider state on first load. While it stands, the chat
+   * has no thread of its own — the first connect forks from the
+   * seed (`thread/fork`) and the branch id is learned as the
+   * chat's own (which clears the seed).
+   */
+  private forkSourceId: string | null = null
   /** The stored thread turned out to be gone during the open; the turn gets the notice. */
   private lostStoredThread = false
   /** Why the handshake/open failed, for the send waiting on it to report. */
@@ -3166,7 +3234,9 @@ class CodexSession implements BotSession {
         }
 
         if (!this.threadIdLoaded) {
-          this.threadId = loadProviderSession(this.bot.name, this.scope).codexThreadId ?? null
+          const stored = loadProviderSession(this.bot.name, this.scope)
+          this.threadId = stored.codexThreadId ?? null
+          this.forkSourceId = stored.forkFromCodexThreadId ?? null
           this.threadIdLoaded = true
         }
         if (this.threadId) {
@@ -3179,6 +3249,35 @@ class CodexSession implements BotSession {
             // forget it and open fresh; the turn is told via the notice.
             this.threadId = null
             saveProviderSession(this.bot.name, { codexThreadId: undefined }, this.scope)
+            this.lostStoredThread = true
+          }
+        }
+        if (!this.threadId && this.forkSourceId) {
+          // A side chat's first connect (batch AG): branch from the
+          // fork seed instead of opening a fresh thread. A refused
+          // fork means the provider has forgotten the source —
+          // the seed is dropped, the turn gets the same notice a
+          // forgotten stored thread gets, and the open falls
+          // through to a fresh thread below (the chat's journal
+          // still carries the forked transcript).
+          try {
+            const forked = await peer.call(
+              'thread/fork',
+              { threadId: this.forkSourceId },
+              { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+            )
+            const id = readCodexThreadId(forked)
+            if (!id) throw new Error('Codex app-server did not name the forked thread.')
+            if (this.disposed || this.child !== child) return false
+            this.learnThreadId(id)
+          } catch {
+            if (this.disposed || this.child !== child) return false
+            this.forkSourceId = null
+            saveProviderSession(
+              this.bot.name,
+              { forkFromCodexThreadId: undefined },
+              this.scope
+            )
             this.lostStoredThread = true
           }
         }
@@ -3305,6 +3404,16 @@ class CodexSession implements BotSession {
     this.threadId = id
     this.threadIdLoaded = true
     saveProviderSession(this.bot.name, { codexThreadId: id }, this.scope)
+    // A learned id that is not the fork seed is the branch the seed
+    // produced (batch AG): the seed has done its work and goes away.
+    if (this.forkSourceId !== null && id !== this.forkSourceId) {
+      this.forkSourceId = null
+      saveProviderSession(
+        this.bot.name,
+        { forkFromCodexThreadId: undefined },
+        this.scope
+      )
+    }
   }
 
   /** Classify an app-server-side failure (handshake, open, or turn/start) into the chat's error shape. */
@@ -8149,11 +8258,71 @@ export class SessionManager {
   }
 
   /**
+   * A new side chat (batch AG, AE #5): the chat starts as a FORK of
+   * the bot's home conversation, Orca's shape — never empty. The
+   * fork has two halves, taken at creation time:
+   * - The transcript: the home journal is copied into the chat's
+   *   thread journal byte for byte, and a divider line marks where
+   *   the branch happened.
+   * - The provider context: the home conversation's stored provider
+   *   session is written into the chat's provider state as a FORK
+   *   SEED (journal.ts's forkFrom fields — never as the chat's own
+   *   id). The chat session's first launch branches from the seed
+   *   (Claude resume + forkSession; Codex thread/fork) and learns
+   *   the branch as its own, so the two conversations then continue
+   *   independently; a provider that has forgotten the seed falls
+   *   back to a fresh session with the usual notice, the copied
+   *   journal intact.
+   * The parent is always the home conversation (Orca's side-chat
+   * origin is a branch off home), whichever surface asked.
+   * Antigravity has no fork (as /fork): the refusal notice lands in
+   * the home chat and NO chat is created. Returns the created chat,
+   * or null on that refusal.
+   */
+  createSideChat(
+    bot: BotDefinition,
+    title?: string
+  ): import('./chats').BotChatRecord | null {
+    if (bot.agent === 'antigravity') {
+      this.listener(bot.name, {
+        type: 'notice',
+        message: t('このエージェントでは会話の分岐は使えません。')
+      })
+      return null
+    }
+    const chat = createBotChat(bot.name, title)
+    const scope: ConversationScope = { threadId: chat.id }
+    copyJournalToThread(bot.name, chat.id)
+    this.journalAppend(
+      bot.name,
+      {
+        role: 'system',
+        text: t('ホーム会話から分岐した会話です。'),
+        at: new Date().toISOString()
+      },
+      scope
+    )
+    const home = loadProviderSession(bot.name)
+    if (bot.agent === 'claude-code' && home.claudeSessionId) {
+      saveProviderSession(
+        bot.name,
+        { forkFromClaudeSessionId: home.claudeSessionId },
+        scope
+      )
+    } else if (bot.agent === 'codex' && home.codexThreadId) {
+      saveProviderSession(
+        bot.name,
+        { forkFromCodexThreadId: home.codexThreadId },
+        scope
+      )
+    }
+    return chat
+  }
+
+  /**
    * `/fork`: branch the provider session and continue this
    * conversation on the branch. The transcript keeps flowing in the
-   * same pane (Manta has one conversation per bot — the chat-tree
-   * half of Orca's fork is G10, still open), with a divider line
-   * where the branch happened.
+   * same pane, with a divider line where the branch happened.
    */
   async forkConversation(bot: BotDefinition): Promise<boolean> {
     const session = this.sessions.get(bot.name)

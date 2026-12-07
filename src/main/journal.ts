@@ -226,6 +226,28 @@ export function journalPath(botName: string, scope?: ConversationScope): string 
   return join(botDir(botName), 'conversation.jsonl')
 }
 
+/**
+ * Copy the main conversation's journal into a thread's journal
+ * (batch AG, AE #5): a new side chat starts as a fork of the home
+ * conversation, and the fork's visible transcript is this raw copy
+ * — the lines move byte for byte, so the branch reads exactly as
+ * the parent did at creation time. The target is a fresh thread
+ * journal (it must not exist yet); the copy never overwrites.
+ * Returns false when the main journal does not exist (a bot that
+ * has not conversed yet — the fork of nothing is an empty chat).
+ * The integrity verdict cache needs no tending: the target path
+ * has never been scanned, and the source is unchanged.
+ */
+export function copyJournalToThread(botName: string, threadId: string): boolean {
+  const source = journalPath(botName)
+  if (!existsSync(source)) return false
+  const target = journalPath(botName, { threadId })
+  if (existsSync(target)) return false
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, readFileSync(source))
+  return true
+}
+
 /** Thrown by appendJournal when the journal on disk is unreadable (see header). */
 export class JournalIntegrityError extends Error {
   constructor(botName: string) {
@@ -468,6 +490,20 @@ export interface ProviderSessionState {
    * know is simply forgotten on the next session open).
    */
   agyConversationId?: string
+  /**
+   * A side chat's fork seed (batch AG, AE #5): the HOME
+   * conversation's provider session this chat branches from. The
+   * seed lives in its own field — never in the plain id fields —
+   * so a chat session can never resume the parent's session
+   * directly; its first launch forks from the seed (Claude:
+   * resume + forkSession; Codex: thread/fork) and the learned
+   * branch id replaces the seed. A seed whose source the provider
+   * has forgotten is cleared the same way a forgotten stored id
+   * is, and the chat starts fresh (its journal still carries the
+   * forked transcript).
+   */
+  forkFromClaudeSessionId?: string
+  forkFromCodexThreadId?: string
 }
 
 export function sessionStatePath(botName: string, scope?: ConversationScope): string {
@@ -497,6 +533,18 @@ export function loadProviderSession(
     }
     if (typeof parsed['agyConversationId'] === 'string' && parsed['agyConversationId']) {
       state.agyConversationId = parsed['agyConversationId']
+    }
+    if (
+      typeof parsed['forkFromClaudeSessionId'] === 'string' &&
+      parsed['forkFromClaudeSessionId']
+    ) {
+      state.forkFromClaudeSessionId = parsed['forkFromClaudeSessionId']
+    }
+    if (
+      typeof parsed['forkFromCodexThreadId'] === 'string' &&
+      parsed['forkFromCodexThreadId']
+    ) {
+      state.forkFromCodexThreadId = parsed['forkFromCodexThreadId']
     }
     return state
   } catch {
@@ -835,6 +883,16 @@ export function saveProviderSession(
   if ('agyConversationId' in patch) {
     if (patch.agyConversationId) next.agyConversationId = patch.agyConversationId
     else delete next.agyConversationId
+  }
+  if ('forkFromClaudeSessionId' in patch) {
+    if (patch.forkFromClaudeSessionId) {
+      next.forkFromClaudeSessionId = patch.forkFromClaudeSessionId
+    } else delete next.forkFromClaudeSessionId
+  }
+  if ('forkFromCodexThreadId' in patch) {
+    if (patch.forkFromCodexThreadId) {
+      next.forkFromCodexThreadId = patch.forkFromCodexThreadId
+    } else delete next.forkFromCodexThreadId
   }
   const path = sessionStatePath(botName, scope)
   mkdirSync(dirname(path), { recursive: true })

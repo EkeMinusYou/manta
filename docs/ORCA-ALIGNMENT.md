@@ -646,7 +646,10 @@ largest open item, and it is the owner's smoke path, not code:
   are still open. Recorded deviations/adaptations: (1) a side
   chat starts a fresh session instead of forking the parent
   conversation's context (Orca forks; Manta's session substrate
-  cannot fork a live session); (2) a bot's own MCP/skills
+  cannot fork a live session) — RESOLVED by batch AG (AE #5):
+  the premise had expired (the substrate already forked for
+  /fork), and a side chat now starts as a fork of the home
+  conversation like Orca's; (2) a bot's own MCP/skills
   changes drop its live conversation sessions immediately
   (refreshSessions), where Orca's chat picks changes up on its
   next turn — revocation here is deliberately the stronger

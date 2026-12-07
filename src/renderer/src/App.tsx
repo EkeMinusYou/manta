@@ -125,15 +125,27 @@ import { cn } from '@renderer/lib/class-names'
 import { isDefaultSideChatTitle, setLocale, t as translate, useLocale } from '@renderer/lib/i18n'
 import {
   addOpenTab,
+  cycleConversationTab,
+  moveOpenTab,
   neighborAfterClose,
   parseOpenTabsRecord,
   pruneOpenTabs,
   removeOpenTab,
+  sameTabRef,
   tabIdKey,
   tabUnreadKey,
   type ConversationTabId,
   type ConversationTabRef
 } from '@renderer/lib/conversation-tabs'
+import {
+  botDraftKey,
+  groupDraftKey,
+  parseComposerDrafts
+} from '@renderer/lib/composer-drafts'
+import {
+  latestPromptSuggestion,
+  sentPromptsFromItems
+} from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
   AccountUsage,
@@ -1863,7 +1875,7 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
 function FindBar(props: { find: FindInChat }): React.JSX.Element {
   const { find } = props
   return (
-    <div className="find-bar absolute top-2 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md">
+    <div className="find-bar absolute top-12 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md">
       <Search className="size-3.5 text-muted-foreground" />
       <input
         autoFocus
@@ -4818,6 +4830,221 @@ function UsageStrip(props: {
  * metrics (BENCHMARK §20). Closing a tab never deletes the
  * conversation; the + button opens a fresh side chat.
  */
+/**
+ * The sidebar chats tree (batch AG, AE #2): Orca's BotSidebarChats
+ * under a bot's sidebar entry — the bot's conversations (home,
+ * side chats, its workers, its group rooms) navigable from the
+ * sidebar, with settled side chats a day old folded under one
+ * "show older" row (Orca's BotSidebarOlderChats) and the worker
+ * list capped the way Orca's chat tree caps it (all running shown
+ * up to 5, then the newest 2 finished, paging by 8).
+ *
+ * Manta's mapping: conversation lists load per SELECTED bot (the
+ * panel's data shape since batch K), so the tree renders under the
+ * selected bot's row only, and its fold control is the tree's own
+ * header row rather than a chevron on the bot row. The ADE
+ * workspace tree stays out — that part of the recorded reason
+ * stands; this is the chats-tree use the AE audit found
+ * unclassified inside it.
+ */
+function BotSidebarTree(props: {
+  bot: BotSummary
+  chats: BotChatSummary[]
+  workers: WorkerSummary[]
+  groups: BotGroupSummary[]
+  activeTab: ConversationTabId
+  activeGroupId: string | null
+  mainBusy: boolean
+  chatBusy: Record<string, boolean>
+  unread: Record<string, boolean>
+  closed: boolean
+  onToggleClosed: () => void
+  olderShown: boolean
+  onToggleOlder: () => void
+  /** Extra worker rows past Orca's caps, paged in by the show-more row. */
+  workerExtra: number
+  onShowMoreWorkers: () => void
+  onActivate: (tab: ConversationTabId) => void
+  onOpenGroup: (groupId: string) => void
+}): React.JSX.Element {
+  const { bot } = props
+  const now = Date.now()
+  const dayMs = 24 * 60 * 60 * 1000
+  const sortedChats = [...props.chats].sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  )
+  const isActiveChat = (chat: BotChatSummary): boolean =>
+    props.activeTab !== 'main' &&
+    props.activeTab.kind === 'chat' &&
+    props.activeTab.id === chat.id
+  // The older fold: a chat folds when it is settled (not busy, not
+  // the open one) AND its last activity is a day old.
+  const recentChats = sortedChats.filter(
+    (chat) =>
+      isActiveChat(chat) ||
+      props.chatBusy[`${bot.name}\n${chat.id}`] ||
+      chat.busy ||
+      now - Date.parse(chat.updatedAt) < dayMs
+  )
+  const olderChats = sortedChats.filter(
+    (chat) => !recentChats.includes(chat)
+  )
+  // Orca's chat-tree caps: at most 5 running and the newest 2
+  // finished show before the show-more row; each press of it pages
+  // both windows open by 8.
+  const byRecency = (a: WorkerSummary, b: WorkerSummary): number =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  const runningWorkers = props.workers
+    .filter((worker) => worker.status === 'running')
+    .sort(byRecency)
+  const finishedWorkers = props.workers
+    .filter((worker) => worker.status !== 'running')
+    .sort(byRecency)
+  const shownWorkers = [
+    ...runningWorkers.slice(0, 5 + props.workerExtra),
+    ...finishedWorkers.slice(0, 2 + props.workerExtra)
+  ]
+  const hiddenWorkerCount = props.workers.length - shownWorkers.length
+  const memberGroups = props.groups.filter((group) =>
+    group.memberBotIds.includes(bot.id)
+  )
+  const rowClass = (active: boolean): string =>
+    cn(
+      'flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px]',
+      active
+        ? 'bg-sidebar-accent font-medium text-foreground'
+        : 'text-muted-foreground hover:text-foreground'
+    )
+  const dot = (tab: ConversationTabId, running: boolean): React.JSX.Element | null => {
+    const unseen = props.unread[tabUnreadKey(bot.name, tab)] ?? false
+    if (running) {
+      return (
+        <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+      )
+    }
+    if (unseen) return <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+    return null
+  }
+  return (
+    <div className="bot-chat-tree pb-1">
+      <button
+        type="button"
+        aria-expanded={!props.closed}
+        onClick={props.onToggleClosed}
+        className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
+      >
+        {props.closed ? (
+          <ChevronRight className="size-3.5 shrink-0" />
+        ) : (
+          <ChevronDown className="size-3.5 shrink-0" />
+        )}
+        {translate('会話ツリー')}
+      </button>
+      {!props.closed && (
+        <>
+          <button
+            type="button"
+            className={rowClass(props.activeTab === 'main' && !props.activeGroupId)}
+            onClick={() => props.onActivate('main')}
+          >
+            <MessageSquare className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{translate('ホーム会話')}</span>
+            {dot('main', props.mainBusy)}
+          </button>
+          {recentChats.map((chat) => (
+            <button
+              key={chat.id}
+              type="button"
+              className={rowClass(isActiveChat(chat))}
+              onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
+            >
+              <MessagesSquare className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+              {dot(
+                { kind: 'chat', id: chat.id },
+                props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
+              )}
+            </button>
+          ))}
+          {olderChats.length > 0 && (
+            <button
+              type="button"
+              aria-expanded={props.olderShown}
+              onClick={props.onToggleOlder}
+              className="flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px] text-muted-foreground hover:text-foreground"
+            >
+              {props.olderShown
+                ? translate('古い会話を隠す')
+                : translate('古い会話を表示 ({count})', {
+                    count: String(olderChats.length)
+                  })}
+            </button>
+          )}
+          {props.olderShown &&
+            olderChats.map((chat) => (
+              <button
+                key={chat.id}
+                type="button"
+                className={rowClass(isActiveChat(chat))}
+                onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
+              >
+                <MessagesSquare className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+                <span className="shrink-0 text-[11px] text-muted-foreground/70">
+                  {relativeAge(Date.parse(chat.updatedAt))}
+                </span>
+              </button>
+            ))}
+          {shownWorkers.map((worker) => (
+            <button
+              key={worker.id}
+              type="button"
+              className={rowClass(
+                props.activeTab !== 'main' &&
+                  props.activeTab.kind === 'worker' &&
+                  props.activeTab.id === worker.id
+              )}
+              onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
+            >
+              <Workflow className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{worker.workerName}</span>
+              {dot(
+                { kind: 'worker', id: worker.id },
+                worker.status === 'running'
+              )}
+            </button>
+          ))}
+          {hiddenWorkerCount > 0 && (
+            <button
+              type="button"
+              onClick={props.onShowMoreWorkers}
+              className="flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px] text-muted-foreground hover:text-foreground"
+            >
+              {translate('ワーカーをさらに表示 ({count})', {
+                count: String(hiddenWorkerCount)
+              })}
+            </button>
+          )}
+          {memberGroups.map((group) => (
+            <button
+              key={group.id}
+              type="button"
+              className={rowClass(props.activeGroupId === group.id)}
+              onClick={() => props.onOpenGroup(group.id)}
+            >
+              <Users className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{group.name}</span>
+              {group.busy && (
+                <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+              )}
+            </button>
+          ))}
+        </>
+      )}
+    </div>
+  )
+}
+
 function ConversationTabs(props: {
   bot: BotSummary
   tabs: ConversationTabRef[]
@@ -4830,10 +5057,16 @@ function ConversationTabs(props: {
   unread: Record<string, boolean>
   onActivate: (tab: ConversationTabId) => void
   onClose: (ref: ConversationTabRef) => void
+  /** Drag reorder (batch AG, AE #10): move a tab to an open-set index. */
+  onReorder: (ref: ConversationTabRef, toIndex: number) => void
   onNew: () => void
 }): React.JSX.Element {
   const { bot } = props
   const activeKey = tabIdKey(props.activeTab)
+  // The tab being dragged, and the tab currently targeted as its
+  // drop slot (batch AG) — the sidebar bot rows' HTML5 drag shape.
+  const [dragRef, setDragRef] = useState<ConversationTabRef | null>(null)
+  const [dropKey, setDropKey] = useState<string | null>(null)
   const renderTab = (
     tab: ConversationTabId,
     label: string,
@@ -4844,12 +5077,52 @@ function ConversationTabs(props: {
     const isActive = key === activeKey
     const unread = (props.unread[tabUnreadKey(bot.name, tab)] ?? false) && !isActive
     const closable = tab !== 'main'
+    // The open-set index a drop on this tab means (batch AG): main
+    // is the pinned slot before the set, so dropping on it is
+    // index 0; dropping on a tab is that tab's own index.
+    const dropIndex =
+      tab === 'main'
+        ? 0
+        : props.tabs.findIndex((row) => tabIdKey(row) === key)
     return (
       <div
         key={key}
         role="tab"
         aria-selected={isActive}
         tabIndex={0}
+        draggable={closable}
+        onDragStart={(event) => {
+          if (tab === 'main') return
+          setDragRef(tab)
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData('text/plain', key)
+        }}
+        onDragEnd={() => {
+          setDragRef(null)
+          setDropKey(null)
+        }}
+        onDragOver={(event) => {
+          if (!dragRef || tabIdKey(dragRef) === key) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'move'
+          setDropKey(key)
+        }}
+        onDragLeave={() => {
+          setDropKey((current) => (current === key ? null : current))
+        }}
+        onDrop={(event) => {
+          event.preventDefault()
+          if (dragRef) props.onReorder(dragRef, dropIndex)
+          setDragRef(null)
+          setDropKey(null)
+        }}
+        onAuxClick={(event) => {
+          // Middle-click closes (batch AG), as in Orca's strip.
+          if (event.button === 1 && tab !== 'main') {
+            event.preventDefault()
+            props.onClose(tab)
+          }
+        }}
         onClick={() => props.onActivate(tab)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -4861,7 +5134,9 @@ function ConversationTabs(props: {
           'group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md pr-1.5 pl-2 text-[13px] whitespace-nowrap select-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
           isActive
             ? 'bg-accent font-medium text-foreground'
-            : 'text-muted-foreground hover:text-foreground'
+            : 'text-muted-foreground hover:text-foreground',
+          dropKey === key && dragRef && '[box-shadow:inset_2px_0_0_var(--color-ring)]',
+          dragRef && tab !== 'main' && sameTabRef(dragRef, tab) && 'opacity-50'
         )}
       >
         <Icon className="size-4 shrink-0" />
@@ -5593,6 +5868,44 @@ function droppedFilePaths(files: File[]): string[] {
  * choices persist on the chat's record; drafts and queue remain
  * per-surface renderer state).
  */
+/**
+ * The prompt suggestion's ghost (batch AG, AE #15): while a
+ * composer is empty and its conversation has a sent-prompt
+ * history, the newest prompt shows as faint ghost text in the
+ * input, with Orca's Tab badge at its end. Accepting (Tab,
+ * ArrowRight, or the badge) fills the draft — it never sends. The
+ * overlay mirrors the textarea's text metrics (the caller passes
+ * them); the textarea itself shows no placeholder while the ghost
+ * is up.
+ */
+function PromptSuggestionGhost(props: {
+  suggestion: string
+  metricsClassName: string
+  onAccept: () => void
+}): React.JSX.Element {
+  return (
+    <div
+      className={cn(
+        'pointer-events-none absolute inset-0 overflow-hidden',
+        props.metricsClassName
+      )}
+    >
+      <span className="whitespace-pre-wrap break-words text-chat-foreground-faint">
+        {props.suggestion}
+      </span>{' '}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={translate('提案を受け入れる')}
+        onClick={props.onAccept}
+        className="pointer-events-auto inline-flex -translate-y-px items-center rounded border border-border bg-background px-1 py-px align-middle text-[10px] font-medium text-muted-foreground hover:text-foreground"
+      >
+        Tab
+      </button>
+    </div>
+  )
+}
+
 function SideChatView(props: {
   bot: BotSummary
   chat: BotChatSummary
@@ -5601,6 +5914,9 @@ function SideChatView(props: {
   approvals: PendingApproval[]
   questions: PendingQuestion[]
   catalog: ComposerCatalog | null
+  /** This chat's own composer draft (batch AG: per conversation). */
+  draft: string
+  onDraftChange: (value: string) => void
   onModel: (model: string) => void
   onEffort: (effort: string) => void
   onBack: () => void
@@ -5613,7 +5929,10 @@ function SideChatView(props: {
   onDismissQuestion: (requestId: string) => void
   onToggleTool: (id: string) => void
 }): React.JSX.Element {
-  const [draft, setDraft] = useState('')
+  const draft = props.draft
+  const setDraft = props.onDraftChange
+  // The prompt suggestion (batch AG): this chat's newest sent prompt.
+  const suggestion = draft === '' ? latestPromptSuggestion(props.items) : null
   const [pendingAttachments, setPendingAttachments] = useState<SessionAttachment[]>([])
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
@@ -5638,11 +5957,30 @@ function SideChatView(props: {
     setDraft('')
     setPendingAttachments([])
     // Auto-name (batch R): a still-default-titled chat with no
-    // owner message yet takes its name from the first message.
+    // owner message of its own yet takes its name from the first
+    // message. Since batch AG a new chat starts as a fork of the
+    // home conversation, so "of its own" counts only the lines
+    // after the branch divider — the inherited transcript is the
+    // parent's history, not this chat's. (The divider is found by
+    // its catalog text, written by the main process in the same
+    // host locale the renderer reads; a language switch between
+    // the fork and the first message simply skips the rename.)
+    let dividerIndex = -1
+    props.items.forEach((item, index) => {
+      if (
+        item.kind === 'message' &&
+        item.role === 'system' &&
+        item.text === translate('ホーム会話から分岐した会話です。')
+      ) {
+        dividerIndex = index
+      }
+    })
+    const ownItems =
+      dividerIndex >= 0 ? props.items.slice(dividerIndex + 1) : props.items
     if (
       behavior.autoNameChats &&
       isDefaultSideChatTitle(props.chat.title) &&
-      !props.items.some((item) => item.kind === 'message' && item.role === 'user')
+      !ownItems.some((item) => item.kind === 'message' && item.role === 'user')
     ) {
       props.onRename(text.slice(0, 40))
     }
@@ -5664,11 +6002,15 @@ function SideChatView(props: {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col" {...drop.dropProps}>
       {drop.dragActive && <DropAttachOverlay />}
-      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
+      {/* The header is Orca's overlaid title bar (batch AG, AE
+          #16): a transparent strip over the transcript, the chat's
+          title a centered pill; the controls at the edges stay
+          clickable through pointer-events. */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-1.5 px-3">
         <Button
           variant="ghost"
           size="sm"
-          className="shrink-0 text-muted-foreground"
+          className="pointer-events-auto shrink-0 text-muted-foreground"
           onClick={props.onBack}
         >
           <ArrowLeft className="size-4" />
@@ -5676,7 +6018,7 @@ function SideChatView(props: {
         {editingTitle ? (
           <Input
             autoFocus
-            className="h-7 max-w-64 text-[13px]"
+            className="pointer-events-auto absolute top-1/2 left-1/2 h-7 max-w-64 -translate-x-1/2 -translate-y-1/2 text-[13px]"
             value={titleDraft}
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={() => {
@@ -5696,7 +6038,7 @@ function SideChatView(props: {
         ) : (
           <button
             type="button"
-            className="min-w-0 truncate text-sm font-medium text-foreground"
+            className="pointer-events-auto absolute top-1/2 left-1/2 block h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 truncate rounded-full bg-popover px-3 text-[13px] font-medium text-popover-foreground shadow-md ring-1 ring-border/50"
             title={translate('タイトルを編集')}
             onClick={() => {
               setTitleDraft(props.chat.title)
@@ -5712,7 +6054,7 @@ function SideChatView(props: {
           size="icon-sm"
           aria-label={translate('サイド会話を削除')}
           title={translate('サイド会話を削除')}
-          className="text-muted-foreground"
+          className="pointer-events-auto text-muted-foreground"
           onClick={props.onDelete}
         >
           <Trash2 />
@@ -5721,7 +6063,7 @@ function SideChatView(props: {
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
         <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
             {props.items.length === 0 && (
               <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
                 <p className="text-sm text-chat-foreground">
@@ -5762,28 +6104,52 @@ function SideChatView(props: {
             }
           />
           <div className="flex items-end gap-1.5">
-            <Textarea
-              value={draft}
-              spellCheck={behavior.composerSpellcheck}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return
-                if (
-                  behavior.composerMarkdown &&
-                  applyComposerMarkdownKey(e, draft, setDraft)
-                ) {
-                  return
+            <div className="relative min-w-0 flex-1">
+              <Textarea
+                value={draft}
+                spellCheck={behavior.composerSpellcheck}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return
+                  // The suggestion's accept keys (batch AG): Tab or
+                  // ArrowRight on an empty composer fills the draft
+                  // with the ghost text; it never sends.
+                  if (
+                    suggestion &&
+                    (e.key === 'Tab' || e.key === 'ArrowRight')
+                  ) {
+                    e.preventDefault()
+                    setDraft(suggestion)
+                    return
+                  }
+                  if (
+                    behavior.composerMarkdown &&
+                    applyComposerMarkdownKey(e, draft, setDraft)
+                  ) {
+                    return
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    send()
+                  }
+                }}
+                placeholder={
+                  suggestion
+                    ? ''
+                    : translate('{title} に送信', { title: props.chat.title })
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  send()
-                }
-              }}
-              placeholder={translate('{title} に送信', { title: props.chat.title })}
-              aria-label={translate('サイド会話へのメッセージ')}
-              className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-              rows={1}
-            />
+                aria-label={translate('サイド会話へのメッセージ')}
+                className="max-h-40 min-h-9 w-full resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+                rows={1}
+              />
+              {suggestion && (
+                <PromptSuggestionGhost
+                  suggestion={suggestion}
+                  metricsClassName="px-3 py-2 text-base md:text-sm"
+                  onAccept={() => setDraft(suggestion)}
+                />
+              )}
+            </div>
             {props.busy ? (
               <Button
                 size="icon-sm"
@@ -5857,6 +6223,9 @@ function WorkerView(props: {
   prompts: WorkerPrompt[]
   /** A worker id's display name, for parent-worker attribution. */
   workerNameOf: (workerId: string) => string | undefined
+  /** This worker conversation's own draft (batch AG: per conversation). */
+  draft: string
+  onDraftChange: (value: string) => void
   onBack: () => void
   /** Send an owner message; resolves 'queued' when it waits for the
    * running task, 'sent' when a task started, or an error string. */
@@ -5866,7 +6235,8 @@ function WorkerView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
 }): React.JSX.Element {
-  const [draft, setDraft] = useState('')
+  const draft = props.draft
+  const setDraft = props.onDraftChange
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [queuedNote, setQueuedNote] = useState(false)
@@ -5921,28 +6291,33 @@ function WorkerView(props: {
     : null
 
   return (
-    <div className="worker-view flex min-w-0 flex-1 flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
+    <div className="worker-view relative flex min-w-0 flex-1 flex-col">
+      {/* The header is Orca's overlaid title bar (batch AG, AE
+          #16): a transparent strip over the transcript, the
+          worker's identity a centered pill. */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-2 px-3">
         <Button
           variant="ghost"
           size="icon-sm"
           aria-label={translate('ホームに戻る')}
           title={translate('ホームに戻る')}
-          className="text-muted-foreground"
+          className="pointer-events-auto text-muted-foreground"
           onClick={props.onBack}
         >
           <ArrowLeft />
         </Button>
-        <Workflow className="size-4 shrink-0 text-chat-foreground-faint" />
-        <span className="min-w-0 truncate text-sm font-medium text-foreground">
-          {worker?.workerName ?? translate('ワーカー')}
-        </span>
-        {statusChip && (
-          <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-            <span className={cn('size-1.5 rounded-full', statusChip.dot)} />
-            {statusChip.label}
+        <span className="pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 truncate rounded-full bg-popover px-3 shadow-md ring-1 ring-border/50">
+          <Workflow className="size-4 shrink-0 text-chat-foreground-faint" />
+          <span className="min-w-0 truncate text-[13px] font-medium text-popover-foreground">
+            {worker?.workerName ?? translate('ワーカー')}
           </span>
-        )}
+          {statusChip && (
+            <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <span className={cn('size-1.5 rounded-full', statusChip.dot)} />
+              {statusChip.label}
+            </span>
+          )}
+        </span>
         <span className="flex-1" />
         {running && (
           <Button
@@ -5950,6 +6325,7 @@ function WorkerView(props: {
             size="icon-sm"
             aria-label={translate('停止')}
             title={translate('停止')}
+            className="pointer-events-auto"
             onClick={props.onStop}
           >
             <Square />
@@ -5957,7 +6333,7 @@ function WorkerView(props: {
         )}
       </div>
       {worker && (
-        <div className="shrink-0 truncate px-3 pt-2 pl-12 text-xs text-chat-foreground-faint">
+        <div className="mt-11 shrink-0 truncate px-3 pt-2 pl-12 text-xs text-chat-foreground-faint">
           {worker.projectName} · {agentLabel(worker.agent)} {translate('· アカウント')}
           {props.accountLabel} {translate('· 作業場所')} {worker.workdir}
           {worker.branch ? translate(' · ブランチ {branch}', { branch: worker.branch }) : ''}
@@ -6199,6 +6575,9 @@ function GroupView(props: {
   approvals: (PendingApproval & { botName: string })[]
   questions: (PendingQuestion & { botName: string })[]
   catalogs: Record<string, ComposerCatalog | null>
+  /** This room's own composer draft (batch AG: per conversation). */
+  draft: string
+  onDraftChange: (value: string) => void
   onMemberModel: (botName: string, model: string) => void
   onMemberEffort: (botName: string, effort: string) => void
   onSend: (text: string, sourcePaths: string[]) => void
@@ -6216,7 +6595,8 @@ function GroupView(props: {
   onReplyMode: (mode: CreateGroupInput['replyMode']) => void
   onDelete: () => void
 }): React.JSX.Element {
-  const [draft, setDraft] = useState('')
+  const draft = props.draft
+  const setDraft = props.onDraftChange
   // Pending group attachments (batch Y): SOURCE paths + display
   // names, not staged rows — the room owns no folder, and each
   // responder's staged copy is made from the source at delivery.
@@ -8032,6 +8412,42 @@ export default function App(): React.JSX.Element {
   }, [openTabs ])
   /** Tabs with unseen finished activity, keyed by tabUnreadKey. */
   const [tabUnread, setTabUnread] = useState<Record<string, boolean>>({})
+  /**
+   * The sidebar chats tree's fold state (batch AG, AE #2): bots
+   * whose tree the owner folded shut, persisted by bot name (an
+   * absent bot is open — the tree is the default shape). Session
+   * state beside it: which bots show their older chats, and how
+   * many workers each bot's tree shows.
+   */
+  const [chatTreeClosed, setChatTreeClosed] = useState<Record<string, boolean>>(
+    () => {
+      try {
+        const parsed: unknown = JSON.parse(
+          window.localStorage.getItem('manta.sidebar.chatTreeClosed') ?? '{}'
+        )
+        if (typeof parsed !== 'object' || parsed === null) return {}
+        return Object.fromEntries(
+          Object.entries(parsed as Record<string, unknown>).filter(
+            (entry): entry is [string, boolean] => entry[1] === true
+          )
+        )
+      } catch {
+        return {}
+      }
+    }
+  )
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'manta.sidebar.chatTreeClosed',
+        JSON.stringify(chatTreeClosed)
+      )
+    } catch {
+      // A full or unavailable store: folds live for the run only.
+    }
+  }, [chatTreeClosed])
+  const [olderChatsShown, setOlderChatsShown] = useState<Record<string, boolean>>({})
+  const [treeWorkerCounts, setTreeWorkerCounts] = useState<Record<string, number>>({})
   const [chatMessages, setChatMessages] = useState<Record<string, ChatItem[]>>({})
   const [chatBusy, setChatBusy] = useState<Record<string, boolean>>({})
   const [chatApprovals, setChatApprovals] = useState<
@@ -8152,22 +8568,19 @@ export default function App(): React.JSX.Element {
   const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
   const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
   /**
-   * Composer drafts, per bot (batch F, F1): a draft belongs to the
-   * bot it was written for — switching bots swaps the text instead of
-   * carrying it into another bot's composer — and drafts persist
-   * across restarts in localStorage (Orca scopes a draft to its
-   * conversation the same way; the store differs, the rule is its).
+   * Composer drafts, per CONVERSATION (batch F scoped them per bot;
+   * batch AG, AE #6, scopes them the way Orca does — to the
+   * conversation surface itself): the main conversation, each side
+   * chat, each worker conversation and each group room owns its
+   * draft, keyed by lib/composer-drafts, and drafts persist across
+   * restarts in localStorage. The pre-AG per-bot store migrates
+   * destructively on load (a bare bot-name key was the main
+   * composer's draft — the only composer there was).
    */
   const [drafts, setDrafts] = useState<Record<string, string>>(() => {
     try {
-      const parsed: unknown = JSON.parse(
-        window.localStorage.getItem('manta.composer.drafts') ?? '{}'
-      )
-      if (typeof parsed !== 'object' || parsed === null) return {}
-      return Object.fromEntries(
-        Object.entries(parsed as Record<string, unknown>).filter(
-          (entry): entry is [string, string] => typeof entry[1] === 'string'
-        )
+      return parseComposerDrafts(
+        JSON.parse(window.localStorage.getItem('manta.composer.drafts') ?? '{}')
       )
     } catch {
       return {}
@@ -9740,9 +10153,15 @@ export default function App(): React.JSX.Element {
 
   const handleCreateChat = async (botName: string): Promise<string | null> => {
     try {
+      // The created chat is the one that was not there before —
+      // never "the last row": a refused creation (an agent with no
+      // fork, batch AG) returns the unchanged list, and mistaking
+      // an existing chat for the new one would open the wrong
+      // conversation.
+      const before = new Set((chats[botName] ?? []).map((chat) => chat.id))
       const list = await window.manta.createChat(botName)
       setChats((prev) => ({ ...prev, [botName]: list }))
-      const created = list[list.length - 1]
+      const created = list.find((chat) => !before.has(chat.id))
       return created?.id ?? null
     } catch {
       return null
@@ -9794,13 +10213,26 @@ export default function App(): React.JSX.Element {
 
   selectedRef.current = selected
   const current = bots.find((bot) => bot.name === selected) ?? null
-  /** The selected bot's composer draft (per-bot, see the drafts state). */
-  const draft = current ? (drafts[current.name] ?? '') : ''
+  /** The selected bot's MAIN-conversation draft (per conversation
+   * since batch AG — the main composer edits the main key only). */
+  const draft = current ? (drafts[botDraftKey(current.name, 'main')] ?? '') : ''
   const setDraft = (value: string): void => {
     if (!selected) return
-    setDrafts((prev) => ({ ...prev, [selected]: value }))
+    setDrafts((prev) => ({ ...prev, [botDraftKey(selected, 'main')]: value }))
+  }
+  /** A conversation's draft by key, and its setter (the side /
+   * worker / group composers are controlled from here, batch AG). */
+  const draftFor = (key: string): string => drafts[key] ?? ''
+  const setDraftFor = (key: string, value: string): void => {
+    setDrafts((prev) => ({ ...prev, [key]: value }))
   }
   const currentMessages = current ? (messages[current.name] ?? []) : []
+  // The prompt suggestion (batch AG, AE #15): the newest prompt
+  // sent in the main conversation, ghosted in its empty composer.
+  const promptSuggestion =
+    current && draft === '' && !current.paused
+      ? latestPromptSuggestion(currentMessages)
+      : null
   /** Batch K surfaces open in the main column: a group room, or one
    * of the current bot's side chats; neither means the home chat. */
   const activeGroup = activeGroupId
@@ -9838,6 +10270,10 @@ export default function App(): React.JSX.Element {
       : currentChat
         ? { kind: 'chat', id: currentChat.id }
         : 'main'
+  // The keybindings effect cycles tabs from this ref (batch AG):
+  // the effect's own dependencies stay the batch R set.
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const currentOpenTabs: ConversationTabRef[] = (() => {
     if (!current) return []
     const list = openTabs[current.name] ?? []
@@ -11515,9 +11951,10 @@ export default function App(): React.JSX.Element {
         // Batch K (G10): a side conversation on the conversation
         // tree — its own journal and session beside the home chat.
         // The view switches to it; any text after the command is
-        // its first message. (Difference from Orca: its side chat
-        // forks this chat's context; Manta's starts fresh — the
-        // session substrate cannot fork a live session.)
+        // its first message. Since batch AG the new chat starts as
+        // a fork of the home conversation, Orca's shape (the main
+        // process owns the fork; an agent with no fork refuses and
+        // no chat opens).
         const firstText = args.trim()
         void (async () => {
           const chatId = await handleCreateChat(botName)
@@ -11711,15 +12148,11 @@ export default function App(): React.JSX.Element {
     recalled: string
   } | null>(null)
 
-  const sentPromptsFor = (botName: string): string[] => {
-    const prompts: string[] = []
-    for (const item of messages[botName] ?? []) {
-      if (item.kind !== 'message' || item.role !== 'user') continue
-      if (item.scheduleName || item.workerWakeName || item.itemWakeNumber !== undefined || item.autoContinue || item.hostTurn) continue
-      if (prompts[prompts.length - 1] !== item.text) prompts.push(item.text)
-    }
-    return prompts
-  }
+  // The derivation lives in lib/prompt-suggestion (batch AG) so
+  // the recall and the composer's prompt suggestion read the same
+  // history the same way.
+  const sentPromptsFor = (botName: string): string[] =>
+    sentPromptsFromItems(messages[botName] ?? [])
 
   /** Step the recall; returns true when the key was consumed. */
   const stepRecall = (direction: 'back' | 'forward'): boolean => {
@@ -12160,6 +12593,30 @@ export default function App(): React.JSX.Element {
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
         (target?.isContentEditable ?? false)
+      if (
+        event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        event.key === 'Tab' &&
+        view === 'chat'
+      ) {
+        // Conversation-tab cycling (batch AG, AE #10): Ctrl+Tab /
+        // Ctrl+Shift+Tab walk the selected bot's strip in strip
+        // order, wrapping at the ends — composer focus included,
+        // so the key is claimed before anything else sees it.
+        const botName = selectedRef.current
+        if (!botName) return
+        event.preventDefault()
+        activateTab(
+          botName,
+          cycleConversationTab(
+            openTabsRef.current[botName] ?? [],
+            activeTabRef.current,
+            event.shiftKey ? -1 : 1
+          )
+        )
+        return
+      }
       if ((event.metaKey || event.ctrlKey) && event.key === ',') {
         event.preventDefault()
         setView('settings')
@@ -12192,7 +12649,7 @@ export default function App(): React.JSX.Element {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.name, panelClosed])
+  }, [current?.name, panelClosed, view])
 
   /**
    * The transcript with tool runs folded (batch F): consecutive tool
@@ -14083,7 +14540,8 @@ export default function App(): React.JSX.Element {
                 bot.name.toLowerCase().includes(sidebarQuery.trim().toLowerCase())
               )
           ).map((bot) => (
-            <ContextMenu key={bot.name}>
+            <Fragment key={bot.name}>
+            <ContextMenu>
               <ContextMenuTrigger asChild>
                 <BotRow
                   bot={bot}
@@ -14217,6 +14675,43 @@ export default function App(): React.JSX.Element {
                   {translate('Bot を削除')}</ContextMenuItem>
               </ContextMenuContent>
             </ContextMenu>
+            {sidebarQuery === null && bot.name === selected && current && (
+              <BotSidebarTree
+                bot={bot}
+                chats={chats[bot.name] ?? []}
+                workers={workersByBot[bot.name] ?? []}
+                groups={groups}
+                activeTab={activeTab}
+                activeGroupId={activeGroupId}
+                mainBusy={busy[bot.name] ?? false}
+                chatBusy={chatBusy}
+                unread={tabUnread}
+                closed={chatTreeClosed[bot.name] ?? false}
+                onToggleClosed={() =>
+                  setChatTreeClosed((prev) => ({
+                    ...prev,
+                    [bot.name]: !(prev[bot.name] ?? false)
+                  }))
+                }
+                olderShown={olderChatsShown[bot.name] ?? false}
+                onToggleOlder={() =>
+                  setOlderChatsShown((prev) => ({
+                    ...prev,
+                    [bot.name]: !(prev[bot.name] ?? false)
+                  }))
+                }
+                workerExtra={treeWorkerCounts[bot.name] ?? 0}
+                onShowMoreWorkers={() =>
+                  setTreeWorkerCounts((prev) => ({
+                    ...prev,
+                    [bot.name]: (prev[bot.name] ?? 0) + 8
+                  }))
+                }
+                onActivate={(tab) => activateTab(bot.name, tab)}
+                onOpenGroup={(groupId) => openGroup(groupId)}
+              />
+            )}
+            </Fragment>
           ))}
           {botsLoaded && bots.length === 0 && (
             <div className="bot-list-empty px-2 py-2 text-xs leading-relaxed text-muted-foreground">
@@ -14246,31 +14741,14 @@ export default function App(): React.JSX.Element {
           >
             <Plus className="size-4" />
             {translate('新規 Bot')}</Button>
-          {/* Batch K (G15): group chats live under the bot list. */}
+          {/* Group rooms live in each member bot's chats tree
+              (batch AG, AE #2 — Orca's sidebar shape); this section
+              keeps only creation. */}
           <div className="group-list mt-3 border-t border-border pt-2">
             <div className="flex items-center gap-1.5 px-2 pb-1">
               <span className="flex-1 text-xs font-medium text-muted-foreground">
                 {translate('グループ')}</span>
             </div>
-            {groups.map((group) => (
-              <button
-                key={group.id}
-                type="button"
-                onClick={() => openGroup(group.id)}
-                className={cn(
-                  'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',
-                  activeGroupId === group.id
-                    ? 'bg-sidebar-accent font-medium text-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                )}
-              >
-                <Users className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                {group.busy && (
-                  <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
-                )}
-              </button>
-            ))}
             <Button
               variant="ghost"
               size="sm"
@@ -14378,6 +14856,12 @@ export default function App(): React.JSX.Element {
             chatBusy={chatBusy}
             unread={tabUnread}
             onActivate={(tab) => activateTab(current.name, tab)}
+            onReorder={(ref, toIndex) => {
+              setOpenTabs((prev) => ({
+                ...prev,
+                [current.name]: moveOpenTab(prev[current.name] ?? [], ref, toIndex)
+              }))
+            }}
             onClose={(ref) =>
               closeTab(
                 current.name,
@@ -14404,6 +14888,8 @@ export default function App(): React.JSX.Element {
             <GroupView
               group={activeGroup}
               bots={bots}
+              draft={draftFor(groupDraftKey(activeGroup.id))}
+              onDraftChange={(value) => setDraftFor(groupDraftKey(activeGroup.id), value)}
               lines={groupLines[activeGroup.id] ?? []}
               approvals={groupApprovals[activeGroup.id] ?? []}
               questions={groupQuestions[activeGroup.id] ?? []}
@@ -14471,6 +14957,13 @@ export default function App(): React.JSX.Element {
           >
             <WorkerView
               bot={current}
+              draft={draftFor(botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }))}
+              onDraftChange={(value) =>
+                setDraftFor(
+                  botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }),
+                  value
+                )
+              }
               worker={currentWorker}
               read={workerReads[currentWorkerKey] ?? null}
               readError={workerReadErrors[currentWorkerKey] ?? false}
@@ -14544,6 +15037,13 @@ export default function App(): React.JSX.Element {
             <SideChatView
               bot={current}
               chat={currentChat}
+              draft={draftFor(botDraftKey(current.name, { kind: 'chat', id: currentChat.id }))}
+              onDraftChange={(value) =>
+                setDraftFor(
+                  botDraftKey(current.name, { kind: 'chat', id: currentChat.id }),
+                  value
+                )
+              }
               items={chatMessages[currentChatKey] ?? []}
               busy={chatBusy[currentChatKey] ?? false}
               approvals={chatApprovals[currentChatKey] ?? []}
@@ -14619,15 +15119,17 @@ export default function App(): React.JSX.Element {
             {...mainDrop.dropProps}
           >
             {mainDrop.dragActive && <DropAttachOverlay />}
-            <div className="chat-header flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
+            <div className="chat-header pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-1.5 px-3">
               {/* Identity chip: Orca's BotHomeBanner pill (avatar + name +
-                  status note) at the bar's left — Manta's header is a bar,
-                  not Orca's overlaid title bar, so the pill sits inline
-                  (recorded in BENCHMARK). Opening it opens the bot's
-                  panel on Activity, as Orca's pill does. */}
+                  status note), centered over the pane as an overlaid
+                  title bar (batch AG, AE #16 — the bar form this
+                  replaced was AE's recorded deviation). The strip is
+                  transparent and click-through except its controls;
+                  the transcript insets below it. Opening the pill
+                  opens the bot's panel on Activity, as Orca's does. */}
               <button
                 type="button"
-                className="bot-home-chip flex min-w-0 items-center gap-2 rounded-full py-0.5 pr-3 pl-0.5 hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-popover py-0.5 pr-3 pl-0.5 shadow-md ring-1 ring-border/50 hover:bg-popover focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                 aria-label={translate('{name} のパネルを開く', { name: current.name })}
                 onClick={() => {
                   setPanelTab('activity')
@@ -14662,10 +15164,12 @@ export default function App(): React.JSX.Element {
                 </span>
               </button>
               {promptCache?.timerEnabled && current.agent === 'claude-code' && (
-                <PromptCacheCountdown
-                  botName={current.name}
-                  ttlMs={promptCache.ttlMs}
-                />
+                <span className="pointer-events-auto">
+                  <PromptCacheCountdown
+                    botName={current.name}
+                    ttlMs={promptCache.ttlMs}
+                  />
+                </span>
               )}
               <span className="flex-1" />
               {/* The account menu: the bot's account, its identity and
@@ -14679,7 +15183,7 @@ export default function App(): React.JSX.Element {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="account-menu-trigger shrink-0 text-muted-foreground"
+                    className="account-menu-trigger pointer-events-auto shrink-0 text-muted-foreground"
                     aria-label={translate('アカウント')}
                     title={translate('アカウント')}
                   >
@@ -14761,6 +15265,7 @@ export default function App(): React.JSX.Element {
                 size="icon-sm"
                 aria-label={translate('設定')}
                 title={translate('設定')}
+                className="pointer-events-auto"
                 onClick={() => openBotSettings(current.name)}
               >
                 <Settings />
@@ -14771,7 +15276,10 @@ export default function App(): React.JSX.Element {
                 aria-label={translate('Bot パネル')}
                 title={translate('Bot パネル')}
                 aria-pressed={!panelClosed.includes(current.name)}
-                className={cn(!panelClosed.includes(current.name) && 'bg-accent')}
+                className={cn(
+                  'pointer-events-auto',
+                  !panelClosed.includes(current.name) && 'bg-accent'
+                )}
                 onClick={() =>
                   setPanelOpen(current.name, panelClosed.includes(current.name))
                 }
@@ -14792,7 +15300,7 @@ export default function App(): React.JSX.Element {
                 }}
                 className="scrollbar-sleek h-full overflow-y-auto"
               >
-                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
                   {showFirstScreen ? (
                     <BotFirstScreen
                       bot={current}
@@ -15633,9 +16141,10 @@ export default function App(): React.JSX.Element {
                       attachments={currentAttachments}
                       onRemove={handleRemoveAttachment}
                     />
-                    <textarea
-                      value={draft}
-                      spellCheck={chatBehavior.composerSpellcheck}
+                    <div className="relative">
+                      <textarea
+                        value={draft}
+                        spellCheck={chatBehavior.composerSpellcheck}
                       onChange={(e) => {
                         const value = e.target.value
                         // Editing a recalled prompt ends the recall
@@ -15657,6 +16166,18 @@ export default function App(): React.JSX.Element {
                         // and no composer shortcut fires mid-composition.
                         if (ime.ownsKeyDown(e)) return
                         if (ime.isComposing()) return
+                        // The suggestion's accept keys (batch AG):
+                        // Tab or ArrowRight on an empty composer
+                        // fills the draft with the ghost text; it
+                        // never sends.
+                        if (
+                          promptSuggestion &&
+                          (e.key === 'Tab' || e.key === 'ArrowRight')
+                        ) {
+                          e.preventDefault()
+                          setDraft(promptSuggestion)
+                          return
+                        }
                         if (slashOpen) {
                           if (e.key === 'ArrowDown') {
                             e.preventDefault()
@@ -15726,16 +16247,26 @@ export default function App(): React.JSX.Element {
                         }
                       }}
                       placeholder={
-                        current.paused
-                          ? translate('一時停止中です')
-                          : currentBusy
-                            ? translate('応答中… Enter でキュー、⌘Enter で割り込み')
-                            : translate('{name} へのメッセージ', { name: current.name })
+                        promptSuggestion
+                          ? ''
+                          : current.paused
+                            ? translate('一時停止中です')
+                            : currentBusy
+                              ? translate('応答中… Enter でキュー、⌘Enter で割り込み')
+                              : translate('{name} へのメッセージ', { name: current.name })
                       }
                       rows={2}
                       disabled={current.paused}
                       className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
-                    />
+                      />
+                      {promptSuggestion && (
+                        <PromptSuggestionGhost
+                          suggestion={promptSuggestion}
+                          metricsClassName="px-2 pt-1.5 text-sm"
+                          onAccept={() => setDraft(promptSuggestion)}
+                        />
+                      )}
+                    </div>
                     <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
                       <button
                         type="button"

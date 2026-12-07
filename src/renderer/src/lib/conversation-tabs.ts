@@ -77,6 +77,52 @@ export function neighborAfterClose(
 }
 
 /**
+ * Reorder the open set by drag (batch AG, AE #10): move `ref` to
+ * `toIndex` in the OPEN SET (the strip's index minus the pinned
+ * main tab — dropping on main therefore means index 0). The index
+ * clamps into range; a ref that is not open, or a move that changes
+ * nothing, returns the list as it stands. The persisted record
+ * carries this order, so a drag survives a restart.
+ */
+export function moveOpenTab(
+  list: readonly ConversationTabRef[],
+  ref: ConversationTabRef,
+  toIndex: number
+): ConversationTabRef[] {
+  const from = list.findIndex((tab) => sameTabRef(tab, ref))
+  if (from < 0) return [...list]
+  const target = Math.max(0, Math.min(list.length - 1, Math.trunc(toIndex)))
+  if (target === from) return [...list]
+  const next = [...list]
+  const [moved] = next.splice(from, 1)
+  next.splice(target, 0, moved)
+  return next
+}
+
+/**
+ * Keyboard cycling (batch AG, AE #10): the tab `direction` steps
+ * from `active` in the full strip ([main, ...openSet]), wrapping at
+ * both ends — Orca's Ctrl+Tab walk over the workspace's tabs,
+ * scoped to the bot's conversations. A single-tab strip cycles to
+ * itself.
+ */
+export function cycleConversationTab(
+  openSet: readonly ConversationTabRef[],
+  active: ConversationTabId,
+  direction: 1 | -1
+): ConversationTabId {
+  const strip: ConversationTabId[] = ['main', ...openSet]
+  const index =
+    active === 'main'
+      ? 0
+      : strip.findIndex(
+          (tab) => tab !== 'main' && sameTabRef(tab, active as ConversationTabRef)
+        )
+  const from = index < 0 ? 0 : index
+  return strip[(from + direction + strip.length) % strip.length]
+}
+
+/**
  * Drop tabs whose conversation no longer exists (a side chat was
  * deleted from the panel, a group was disbanded). Runs when the
  * chat/group lists land; main is implicit and never pruned. Worker
