@@ -91,9 +91,11 @@ export function accountDir(provider: AgentKind, name: string): string {
   return join(providerDir(provider), name)
 }
 
-// Same naming rules as bot names (see isValidBotName in bots.ts). The
-// length cap follows Orca's BOT_NAME_MAX_LENGTH: a name becomes a folder
-// name and is written into the bot's files, so it stays short.
+// Account names keep the slug rule of their own (batch V): an account
+// name IS a folder name under accounts/<provider>/ and an identifier
+// picked from lists — never a display string. Bot DISPLAY names went
+// free-form in batch V (isValidBotName in bots.ts); account names did
+// not. The length cap follows Orca's BOT_NAME_MAX_LENGTH.
 export const MAX_NAME_LENGTH = 64
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
 

@@ -25,6 +25,7 @@ import { accountExists } from './accounts'
 import {
   createBot,
   getBot,
+  invalidBotNameError,
   isValidBotName,
   mantaHome,
   type AgentKind,
@@ -172,9 +173,7 @@ export class ProposalManager {
   propose(fromBot: BotDefinition, input: BotProposalInput): BotProposal {
     const name = typeof input.name === 'string' ? input.name.trim() : ''
     if (!isValidBotName(name)) {
-      throw new Error(
-        `Invalid bot name: ${name} (use lowercase letters, digits, hyphens)`
-      )
+      throw invalidBotNameError(name)
     }
     if (getBot(name)) throw new Error(`A bot named "${name}" already exists`)
     if (!AGENTS.includes(input.agent)) {

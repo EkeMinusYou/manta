@@ -445,15 +445,16 @@ const BOT_IMPORT_APP_LABELS: Record<BotImportSource['app'], string> = {
   openbot: 'OpenBot'
 }
 
-/** A Manta bot-name suggestion from an imported bot's display name. */
+/**
+ * A Manta bot-name suggestion from an imported bot's display name.
+ * Display names are free-form (batch V), so the suggestion is the
+ * name itself — trimmed and capped at the name length limit
+ * (MAX_NAME_LENGTH in main/accounts.ts) — not a slugified shadow of
+ * it. The folder slug is derived in main at creation.
+ */
 function botNameSuggestion(value: string): string {
-  const slug = value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40)
-    .replace(/-+$/g, '')
-  return slug || 'imported-bot'
+  const name = value.trim().slice(0, 64)
+  return name || 'imported-bot'
 }
 
 /** An ISO timestamp in the reader's clock, with its date. */
@@ -12268,7 +12269,7 @@ export default function App(): React.JSX.Element {
                     >
                       <SettingsRow
                         label={translate('名前')}
-                        description={translate('一覧とフォルダ名に使われます')}
+                        description={translate('一覧の表示名です（フォルダ名は作成時に決まり、変わりません）')}
                       >
                         <Input
                           className="w-44"

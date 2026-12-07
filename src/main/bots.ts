@@ -43,6 +43,7 @@ import {
   isPermissionChoice,
   migrateLegacyPermissionMode
 } from './permission-modes'
+import { t } from './i18n'
 
 /**
  * Per-bot desktop-notification opt-ins, Orca's BotNotifications
@@ -610,10 +611,75 @@ export function ensureCliLauncher(bot: BotDefinition): void {
   chmodSync(path, 0o755)
 }
 
-const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
+/**
+ * Bot DISPLAY names are free-form (batch V): capitals, Japanese,
+ * spaces and punctuation are all fine. The name is a display and
+ * addressing string only — identity is the stable `id`, the folder is
+ * a derived slug (botFolderSlug below) — so the rule is only what a
+ * display name cannot be: empty once trimmed, longer than
+ * MAX_NAME_LENGTH, or carrying a path separator or a control
+ * character (either would make the name unusable in the surfaces
+ * that print it into files and prompts). The shape — trimmed,
+ * ≤64, no control characters (\p{Cc} range) — is Orca's BotNameText
+ * (bot-record-schemas.ts); the separator ban is the one addition,
+ * for the surfaces here that also address bots by name. Uniqueness is an EXACT,
+ * case-sensitive match on the stored (trimmed) name: every lookup
+ * (resolveBotFolder, getBot, the CLI's name resolution) is already
+ * an exact match, so "Test" and "test" are two different bots.
+ * Creation, rename and proposals all store the trimmed name.
+ */
+const NAME_FORBIDDEN_RE = /[/\\\u0000-\u001f\u007f-\u009f]/
 
 export function isValidBotName(name: string): boolean {
-  return name.length <= MAX_NAME_LENGTH && NAME_RE.test(name)
+  if (typeof name !== 'string') return false
+  const trimmed = name.trim()
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= MAX_NAME_LENGTH &&
+    !NAME_FORBIDDEN_RE.test(trimmed)
+  )
+}
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/
+
+/**
+ * Worker names keep the slug rule bot names used to have: a worker
+ * name is an addressing token the bot itself types into shell
+ * commands (`./manta orchestration worker-start --worker <name>`),
+ * the same class of identifier as an account name — not a display
+ * string. Definition names stay short lowercase slugs.
+ */
+export function isValidWorkerName(name: string): boolean {
+  return typeof name === 'string' && name.length <= MAX_NAME_LENGTH && SLUG_RE.test(name)
+}
+
+/**
+ * The folder slug a display name allocates at creation (batch V):
+ * lowercase, every run of characters outside [a-z0-9-] collapses to
+ * a single '-', hyphens are trimmed from both ends. A name with no
+ * slug characters at all (a purely Japanese name, say) falls back
+ * to a slug from the bot's stable id. On a name that already is a
+ * slug this is the identity, so a slug-named bot's folder is its
+ * name exactly as before; createBot's numeric-suffix loop then
+ * resolves collisions between different display names that derive
+ * the same slug, deterministically, in creation order.
+ */
+export function botFolderSlug(name: string, id: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return slug || `bot-${id.slice(0, 8)}`
+}
+
+/** The invalid-display-name refusal, shared by create / rename / propose. */
+export function invalidBotNameError(name: string): Error {
+  return new Error(
+    t('Bot 名が無効です：{name}（空でなく、{max}文字以内で、スラッシュと制御文字を含まない名前を使ってください）', {
+      name,
+      max: MAX_NAME_LENGTH
+    })
+  )
 }
 
 /** Environment overrides that pin an agent process to the bot's account folder. */
@@ -636,7 +702,15 @@ function writeBot(bot: BotDefinition): void {
  * runs again, and no credential file is ever overwritten or deleted here.
  */
 function migrateLegacyAccount(bot: BotDefinition): void {
-  const accountName = bot.name
+  // The account this migration creates is named after the bot. A
+  // legacy bot's name is a slug from the slug-only era, so it is used
+  // verbatim whenever it is already a valid account name (the real
+  // legacy fleet — byte-identical behavior); a hand-edited record
+  // whose name could never be an account name derives the folder
+  // slug instead, so the migration cannot mint an invalid account.
+  const accountName = isValidAccountName(bot.name)
+    ? bot.name
+    : botFolderSlug(bot.name, bot.id)
   if (!accountExists(bot.agent, accountName)) {
     createAccount({ provider: bot.agent, name: accountName })
   }
@@ -927,10 +1001,11 @@ export function purposeSoulSeed(name: string, purpose: string): string {
 
 export function createBot(input: CreateBotInput): BotDefinition {
   if (!isValidBotName(input.name)) {
-    throw new Error(
-      `Invalid bot name: ${input.name} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
-    )
+    throw invalidBotNameError(typeof input.name === 'string' ? input.name : '')
   }
+  // The stored name is the trimmed display name (batch V); every use
+  // below — the record, the duplicate check, the seeds — is of it.
+  const name = input.name.trim()
   // The account is an explicit choice when one is named: an existing
   // account of this bot's provider, or a new name to create on the
   // spot. When the creation flow's "new login" choice leaves it
@@ -946,27 +1021,30 @@ export function createBot(input: CreateBotInput): BotDefinition {
       'Choose an account for this bot: an existing account name, or a new name to create one'
     )
   }
-  if (getBot(input.name)) {
-    throw new Error(`Bot already exists: ${input.name}`)
+  if (getBot(name)) {
+    throw new Error(`Bot already exists: ${name}`)
   }
   if (accountName === undefined) {
     accountName = createAutoAccount(input.agent).name
-  }
-  // Orca's allocateBotHome shape: the creation name is the preferred
-  // folder, and a folder already retained by a renamed bot gets the
-  // next numeric suffix. The chosen folder never changes afterwards.
-  let folder = input.name
-  for (let suffix = 2; existsSync(botFolderPath(folder)); suffix++) {
-    folder = `${input.name}-${suffix}`
-  }
-  const dir = botFolderPath(folder)
-  if (!accountExists(input.agent, accountName)) {
-    createAccount({ provider: input.agent, name: accountName })
   }
 
   const purpose = normalizePurpose(input.purpose)
 
   const id = randomUUID()
+  // Orca's allocateBotHome shape, on the derived slug (batch V): the
+  // display name's folder slug is the preferred folder, and a folder
+  // already taken — by a renamed bot that retained it, or by another
+  // display name that derives the same slug — gets the next numeric
+  // suffix. The chosen folder never changes afterwards.
+  const slug = botFolderSlug(name, id)
+  let folder = slug
+  for (let suffix = 2; existsSync(botFolderPath(folder)); suffix++) {
+    folder = `${slug}-${suffix}`
+  }
+  const dir = botFolderPath(folder)
+  if (!accountExists(input.agent, accountName)) {
+    createAccount({ provider: input.agent, name: accountName })
+  }
   const existing = listBots()
   const sortOrder =
     existing.length > 0 ? Math.max(...existing.map((bot) => bot.sortOrder)) + 1 : 0
@@ -984,7 +1062,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
 
   const bot: BotDefinition = {
     id,
-    name: input.name,
+    name,
     avatar,
     purpose,
     sortOrder,
@@ -1025,8 +1103,8 @@ export function createBot(input: CreateBotInput): BotDefinition {
   writeFileSync(
     join(dir, 'SOUL.md'),
     purpose
-      ? purposeSoulSeed(input.name, purpose)
-      : `# ${input.name}\n\nDescribe ${input.name} here: what it is for, how it talks, and what it must never do.\n`
+      ? purposeSoulSeed(name, purpose)
+      : `# ${name}\n\nDescribe ${name} here: what it is for, how it talks, and what it must never do.\n`
   )
   writeFileSync(
     join(dir, 'MEMORY.md'),
@@ -1177,7 +1255,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
     if (!isRecordValue(entry)) continue
     const name = entry['name']
     const agent = entry['agent']
-    if (typeof name !== 'string' || !isValidBotName(name)) continue
+    if (typeof name !== 'string' || !isValidWorkerName(name)) continue
     if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'antigravity') continue
     if (workers.some((worker) => worker.name === name)) continue
     const account = entry['account']
@@ -1311,7 +1389,7 @@ export function updateBotWorkers(
   if (!bot) throw new Error(`Unknown bot: ${name}`)
   const workers: WorkerDefinition[] = []
   for (const entry of input) {
-    if (!entry || !isValidBotName(entry.name ?? '')) {
+    if (!entry || !isValidWorkerName(entry.name ?? '')) {
       throw new Error(
         `Invalid worker name: ${entry?.name ?? ''} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
       )
@@ -1703,21 +1781,22 @@ export function deleteBot(name: string): string {
  * fails, the old name is restored in place.
  */
 export function renameBot(oldName: string, newName: string): BotDefinition {
-  if (!isValidBotName(newName)) {
-    throw new Error(
-      `Invalid bot name: ${newName} (use lowercase letters, digits, hyphens; up to ${MAX_NAME_LENGTH} characters)`
-    )
+  // The stored name is the trimmed display name (batch V), the same
+  // normalization creation applies.
+  const name = typeof newName === 'string' ? newName.trim() : ''
+  if (!isValidBotName(name)) {
+    throw invalidBotNameError(name)
   }
   const bot = readBot(oldName)
   if (!bot) throw new Error(`Unknown bot: ${oldName}`)
-  if (newName === oldName) return bot
-  const existing = getBot(newName)
+  if (name === oldName) return bot
+  const existing = getBot(name)
   if (existing && existing.id !== bot.id) {
-    throw new Error(`Bot already exists: ${newName}`)
+    throw new Error(`Bot already exists: ${name}`)
   }
   const dir = botFolderPath(bot.folder)
   try {
-    bot.name = newName
+    bot.name = name
     writeBot(bot)
     // The generated home files embed the name; regenerate them the way
     // creation does (an Antigravity bot's GEMINI.md is generated too —
