@@ -493,6 +493,8 @@ function FailureGuidance(props: {
   failure: FailureInfo
   agent: AgentKind
   account: string
+  /** The account as the owner names it (batch W): display label or slug. */
+  accountLabel: string
   loginActive: boolean
   onLogin: () => void
 }): React.JSX.Element | null {
@@ -502,7 +504,7 @@ function FailureGuidance(props: {
       return (
         <div className="failure-guidance flex flex-col items-start gap-2">
           <span>
-            {translate('ログインが切れているようです。この Bot のアカウント（')}{props.account}{translate('）でログインし直してください。')}</span>
+            {translate('ログインが切れているようです。この Bot のアカウント（')}{props.accountLabel}{translate('）でログインし直してください。')}</span>
           <Button size="xs" onClick={props.onLogin} disabled={props.loginActive}>
             {props.loginActive ? translate('ログイン中…') : translate('ログインし直す')}
           </Button>
@@ -2686,6 +2688,8 @@ function placementLabel(placement: WorkerPlacement): string {
  */
 function WorkerCard(props: {
   dispatch: DispatchSummary
+  /** The dispatch account as the owner names it (batch W): display label or slug. */
+  accountLabel: string
   onDiscard: (dispatchId: string) => void
 }): React.JSX.Element {
   const { dispatch } = props
@@ -2726,7 +2730,7 @@ function WorkerCard(props: {
             {dispatch.task}
           </div>
           <div className="mt-1 text-xs break-words text-chat-foreground-faint">
-            {agentLabel(dispatch.agent)} {translate('· アカウント')}{dispatch.account} {translate('· 作業場所')}{' '}
+            {agentLabel(dispatch.agent)} {translate('· アカウント')}{props.accountLabel} {translate('· 作業場所')}{' '}
             {dispatch.workdir}
             {dispatch.branch ? translate(' · ブランチ {branch}', { branch: dispatch.branch }) : ''}
             {dispatch.effectivePlacement === 'worktree' && dispatch.placement === 'current'
@@ -2752,7 +2756,7 @@ function WorkerCard(props: {
               {dispatch.errorMessage ?? translate('ワーカーが失敗しました。')}
               {dispatch.failure?.kind === 'not_authenticated' && (
                 <div className="mt-1 text-xs text-chat-foreground-faint">
-                  {translate('ワーカーのアカウント（')}{dispatch.account}{translate("）が未ログインのようです。\n                  アカウント欄からログインしてください。")}</div>
+                  {translate('ワーカーのアカウント（')}{props.accountLabel}{translate("）が未ログインのようです。\n                  アカウント欄からログインしてください。")}</div>
               )}
             </div>
           )}
@@ -4016,6 +4020,8 @@ function BotPanel(props: {
   onCommitPanelWidth: (width: number) => void
   /** The bot's stored model resolved to a display label (batch Q). */
   modelLabel: string | null
+  /** The bot's account as the owner names it (batch W): display label or slug. */
+  accountLabel: string
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -4356,9 +4362,10 @@ function BotPanel(props: {
                   {
                     Icon: KeyRound,
                     title: translate('アカウント'),
-                    value: bot.identity?.email
-                      ? translate('{account}（{email}）', { account: bot.account, email: bot.identity.email })
-                      : bot.account
+                    // The account's display label only (batch W): the
+                    // sign-in email's homes are the account menu and
+                    // Settings → Accounts, never the bot's surfaces.
+                    value: props.accountLabel
                   },
                   {
                     Icon: ShieldCheck,
@@ -4868,6 +4875,8 @@ function UsageBlock(props: {
  */
 function UsageStrip(props: {
   bot: BotSummary
+  /** The bot's account as the owner names it (batch W): display label or slug. */
+  accountLabel: string
   onOpenUsage: () => void
 }): React.JSX.Element {
   const { bot } = props
@@ -4918,7 +4927,7 @@ function UsageStrip(props: {
     >
       <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
         <Gauge className="size-3.5" />
-        {agentLabel(bot.agent)} · {bot.account}
+        {agentLabel(bot.agent)} · {props.accountLabel}
       </span>
       {usage === null && (
         <span className="text-xs text-muted-foreground">
@@ -5117,6 +5126,8 @@ function AccountCard(props: {
   loginActive: boolean
   onLogin: (account: AccountSummary) => void
   onDelete: (account: AccountSummary) => void
+  /** Set or clear (null) the account's display label (batch W). */
+  onRename: (account: AccountSummary, label: string | null) => void
   onRefreshConfig?: (account: AccountSummary) => void
   /** Provider-order moves (batch R); absent at the list's edges. */
   onMoveUp?: () => void
@@ -5124,6 +5135,10 @@ function AccountCard(props: {
 }): React.JSX.Element {
   const { account } = props
   const attention = !account.loginStatus.loggedIn
+  // The display-label editor (batch W): the name line swaps for an
+  // input; saving an empty field clears the label back to the slug.
+  const [editingLabel, setEditingLabel] = useState(false)
+  const [labelDraft, setLabelDraft] = useState('')
   return (
     <div
       className={cn(
@@ -5133,7 +5148,57 @@ function AccountCard(props: {
     >
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm leading-5 font-medium">{account.name}</span>
+          {editingLabel ? (
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Input
+                className="h-7 w-44"
+                value={labelDraft}
+                onChange={(e) => setLabelDraft(e.target.value)}
+                placeholder={translate('表示名')}
+                aria-label={translate('表示名')}
+                autoFocus
+              />
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => {
+                  props.onRename(account, labelDraft.trim() ? labelDraft : null)
+                  setEditingLabel(false)
+                }}
+              >
+                {translate('保存')}</Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => setEditingLabel(false)}
+              >
+                {translate('キャンセル')}</Button>
+            </span>
+          ) : (
+            <>
+              <span className="truncate text-sm leading-5 font-medium">
+                {account.displayName ?? account.name}
+              </span>
+              {account.displayName && (
+                <span className="truncate text-xs leading-4 text-muted-foreground">
+                  {account.name}
+                </span>
+              )}
+              <button
+                type="button"
+                className="flex size-[26px] shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                title={translate('表示名を変更')}
+                aria-label={translate('表示名を変更')}
+                onClick={() => {
+                  setLabelDraft(account.displayName ?? '')
+                  setEditingLabel(true)
+                }}
+              >
+                <Pencil className="size-3.5" />
+              </button>
+            </>
+          )}
           <Badge variant="accountRuntimeTag">{agentLabel(account.provider)}</Badge>
           {attention && <Badge variant="accountAttentionTag">{translate('要ログイン')}</Badge>}
         </div>
@@ -9343,6 +9408,13 @@ export default function App(): React.JSX.Element {
   const currentAttachments = current ? (pendingAttachments[current.name] ?? []) : []
   const currentTurnStartedAt = current ? turnStartedAt[current.name] : undefined
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
+  /**
+   * The owner's name for an account (batch W): its display label when
+   * one is set, else the slug. Render-only — storage, env paths and
+   * every reference keep using the slug.
+   */
+  const accountLabel = (provider: AgentKind, name: string): string =>
+    accounts.find((a) => a.provider === provider && a.name === name)?.displayName ?? name
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
   /** Dispatches still running for the background-task strip (batch F). */
   const runningDispatches = currentDispatches.filter((entry) => entry.status === 'running')
@@ -9642,8 +9714,12 @@ export default function App(): React.JSX.Element {
       setSelectedImportKey(null)
       setCreateMode('create')
       setShowForm(false)
-      await refresh()
+      // Select first, refresh second (batch W) — the same transition
+      // as handleCreateProposal: refresh()'s selection keeper
+      // preserves a selection that exists in the fresh list, so the
+      // new bot is current the moment creation answers.
       setSelected(bot.name)
+      await refresh()
       if (freshLogin) {
         // The flow Orca's first screen offers, without the detour: a
         // bot made on the new-login choice opens with its sign-in
@@ -9847,6 +9923,23 @@ export default function App(): React.JSX.Element {
     setAccountError(null)
     try {
       await window.manta.deleteAccount({ provider: account.provider, name: account.name })
+      await refresh()
+    } catch (err) {
+      setAccountError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /** The account display-label rename (batch W): presentation only. */
+  const handleRenameAccount = async (
+    account: AccountSummary,
+    label: string | null
+  ): Promise<void> => {
+    setAccountError(null)
+    try {
+      await window.manta.setAccountDisplayName(
+        { provider: account.provider, name: account.name },
+        label
+      )
       await refresh()
     } catch (err) {
       setAccountError(err instanceof Error ? err.message : String(err))
@@ -11165,9 +11258,12 @@ export default function App(): React.JSX.Element {
     if (busy[bot.name]) return translate('作業中…')
     if (bot.paused) return translate('一時停止中')
     if (!bot.loginStatus.loggedIn) return translate('未ログイン')
-    // Orca's activity-line fallback is the bot's purpose; identity and
-    // agent · account are what the header/panel already say (G7).
-    return bot.purpose ?? bot.identity?.email ?? `${agentLabel(bot.agent)} · ${bot.account}`
+    // Orca's activity-line fallback is the bot's purpose (G7). What it
+    // never is: the account's email or the agent · account slug pair —
+    // the owner saw his work email beside the bot's name and asked for
+    // it gone (batch W). A purposeless idle bot reads 待機中, a real
+    // status, instead of borrowed identity.
+    return bot.purpose ?? translate('待機中')
   }
 
   /** Every bot waiting on the owner, for the Needs you section (A4(b)). */
@@ -11252,7 +11348,7 @@ export default function App(): React.JSX.Element {
       key: `proposal:${proposal.id}`,
       botName: proposal.fromBotName,
       kind: 'proposal',
-      detail: translate('新しい Bot の提案：「{name}」{value}（{value2} · {value3}）', { name: proposal.name, value: proposal.purpose ? ` — ${proposal.purpose}` : '', value2: agentLabel(proposal.agent), value3: proposal.account ? translate('アカウント {account}', { account: proposal.account }) : translate('新規ログイン') }),
+      detail: translate('新しい Bot の提案：「{name}」{value}（{value2} · {value3}）', { name: proposal.name, value: proposal.purpose ? ` — ${proposal.purpose}` : '', value2: agentLabel(proposal.agent), value3: proposal.account ? translate('アカウント {account}', { account: accountLabel(proposal.agent, proposal.account) }) : translate('新規ログイン') }),
       approval: false,
       proposalId: proposal.id
     })
@@ -11279,8 +11375,13 @@ export default function App(): React.JSX.Element {
     const proposal = proposals.find((entryProposal) => entryProposal.id === entry.proposalId)
     try {
       const bot = await window.manta.createProposalBot(entry.proposalId)
-      await refresh()
+      // Select first, refresh second (batch W): refresh() is a full
+      // reload whose per-bot loads take seconds, and its selection
+      // keeper preserves a selection that exists in the fresh list —
+      // waiting for it left the owner staring at the old bot (the
+      // capture-batchI I-3 failure).
       setSelected(bot.name)
+      await refresh()
       toast.success(translate('Bot「{name}」を作成しました', { name: bot.name }))
       if (proposal && proposal.account === null) {
         const target: LoginTarget = { provider: bot.agent, name: bot.account }
@@ -11653,6 +11754,9 @@ export default function App(): React.JSX.Element {
                                   loginActive={run?.active ?? false}
                                   onLogin={(a) => void handleAccountLogin(a)}
                                   onDelete={setAccountDeleteTarget}
+                                  onRename={(a, label) =>
+                                    void handleRenameAccount(a, label)
+                                  }
                                   onRefreshConfig={(a) =>
                                     void handleRefreshAccountConfig(a)
                                   }
@@ -12373,11 +12477,16 @@ export default function App(): React.JSX.Element {
                           options={[
                             ...currentAccounts.map((account) => ({
                               value: account.name,
-                              label: account.name
+                              label: account.displayName ?? account.name
                             })),
                             ...(currentAccounts.some((a) => a.name === current.account)
                               ? []
-                              : [{ value: current.account, label: current.account }])
+                              : [
+                                  {
+                                    value: current.account,
+                                    label: accountLabel(current.agent, current.account)
+                                  }
+                                ])
                           ]}
                         />
                       </SettingsRow>
@@ -12459,7 +12568,7 @@ export default function App(): React.JSX.Element {
                         <SettingsRow
                           key={worker.name}
                           label={worker.name}
-                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
+                          description={`${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
                         >
                           <Button
                             size="xs"
@@ -13571,7 +13680,7 @@ export default function App(): React.JSX.Element {
                     {bot.name}
                   </span>
                   <span className="truncate text-xs text-muted-foreground">
-                    {agentLabel(bot.agent)} · {bot.account}
+                    {agentLabel(bot.agent)} · {accountLabel(bot.agent, bot.account)}
                     {bot.loginStatus.loggedIn ? translate(' · ログイン済み') : translate(' · 未ログイン')}
                   </span>
                 </div>
@@ -13834,18 +13943,20 @@ export default function App(): React.JSX.Element {
                     aria-label={translate('アカウント')}
                     title={translate('アカウント')}
                   >
-                    {current.loginStatus.loggedIn ? (
-                      <ShieldCheck className="size-4 text-status-success" />
-                    ) : (
-                      <CircleAlert className="size-4 text-destructive" />
-                    )}
-                    <span className="max-w-32 truncate">{current.account}</span>
+                    {/* Name + chevron only (batch W): the shield-check
+                        that used to ride here read as decoration —
+                        the owner couldn't tell what it meant. Login
+                        state lives inside the menu (label + usage)
+                        and in Settings → Accounts. */}
+                    <span className="max-w-32 truncate">
+                      {accountLabel(current.agent, current.account)}
+                    </span>
                     <ChevronDown className="size-3.5" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="min-w-60">
                   <DropdownMenuLabel>
-                    {current.identity?.email ?? current.account}
+                    {current.identity?.email ?? accountLabel(current.agent, current.account)}
                     <span className="block text-xs font-normal text-muted-foreground">
                       {agentLabel(current.agent)} ·{' '}
                       {current.loginStatus.loggedIn ? translate('ログイン済み') : translate('未ログイン')}
@@ -13871,7 +13982,9 @@ export default function App(): React.JSX.Element {
                       ) : (
                         <span className="size-4 shrink-0" />
                       )}
-                      <span className="truncate">{account.name}</span>
+                      <span className="truncate">
+                        {accountLabel(account.provider, account.name)}
+                      </span>
                       {!account.loginStatus.loggedIn && (
                         <span className="text-muted-foreground">{translate('（未ログイン）')}</span>
                       )}
@@ -14002,6 +14115,10 @@ export default function App(): React.JSX.Element {
                         <WorkerCard
                           key={`worker-${item.dispatchId}`}
                           dispatch={dispatchById.get(item.dispatchId)!}
+                          accountLabel={accountLabel(
+                            dispatchById.get(item.dispatchId)!.agent,
+                            dispatchById.get(item.dispatchId)!.account
+                          )}
                           onDiscard={(dispatchId) =>
                             void handleDiscardDispatch(dispatchId)
                           }
@@ -14083,6 +14200,7 @@ export default function App(): React.JSX.Element {
                               failure={item.failure}
                               agent={current.agent}
                               account={current.account}
+                              accountLabel={accountLabel(current.agent, current.account)}
                               loginActive={currentLogin?.active ?? false}
                               onLogin={() => void handleLogin()}
                             />
@@ -14618,7 +14736,7 @@ export default function App(): React.JSX.Element {
                             onValueChange={setDispatchWorker}
                             options={current.workers.map((worker) => ({
                               value: worker.name,
-                              label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: worker.account })
+                              label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: accountLabel(worker.agent, worker.account) })
                             }))}
                           />
                           <FormSelect
@@ -14997,6 +15115,7 @@ export default function App(): React.JSX.Element {
             onResizePanel={setPanelWidth}
             onCommitPanelWidth={commitPanelWidth}
             modelLabel={modelDisplayLabel(currentCatalog, current.model)}
+            accountLabel={accountLabel(current.agent, current.account)}
             avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
             onTabChange={setPanelTab}
@@ -15070,6 +15189,7 @@ export default function App(): React.JSX.Element {
       {view === 'chat' && current && (
         <UsageStrip
           bot={current}
+          accountLabel={accountLabel(current.agent, current.account)}
           onOpenUsage={() => {
             setSettingsPage('accounts')
             setView('settings')
@@ -15393,7 +15513,7 @@ export default function App(): React.JSX.Element {
               options={[
                 ...agentAccounts.map((account) => ({
                   value: account.name,
-                  label: `${account.name}${account.loginStatus.loggedIn ? translate('（ログイン済み）') : translate('（未ログイン）')}`
+                  label: `${account.displayName ?? account.name}${account.loginStatus.loggedIn ? translate('（ログイン済み）') : translate('（未ログイン）')}`
                 })),
                 { value: NEW_ACCOUNT, label: translate('新規ログイン') }
               ]}

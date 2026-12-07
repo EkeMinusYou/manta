@@ -400,6 +400,10 @@ export interface MantaApi {
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
   refreshAccountConfig: (target: LoginTarget) => Promise<AccountSummary>
+  setAccountDisplayName: (
+    target: LoginTarget,
+    label: string | null
+  ) => Promise<AccountSummary>
   setAgyAuth: (
     target: LoginTarget,
     patch: Partial<AgyAuthSettings>
@@ -821,6 +825,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:loginCancel', target) as Promise<void>,
   refreshAccountConfig: (target) =>
     ipcRenderer.invoke('accounts:refreshConfig', target) as Promise<AccountSummary>,
+  setAccountDisplayName: (target, label) =>
+    ipcRenderer.invoke('accounts:setDisplayName', target, label) as Promise<AccountSummary>,
   setAgyAuth: (target, patch) =>
     ipcRenderer.invoke('accounts:setAgyAuth', target, patch) as Promise<AgyAuthSummary | null>,
   setAgyApiKey: (target, apiKey) =>

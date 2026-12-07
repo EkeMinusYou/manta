@@ -14,6 +14,8 @@ import {
   createAccount,
   deleteAccount,
   listAccounts,
+  setAccountDisplayName,
+  MAX_DISPLAY_NAME_LENGTH,
   writeJsonFileAtomic,
   type AccountSummary,
   type CreateAccountInput
@@ -1026,6 +1028,36 @@ void app.whenReady().then(() => {
       // Config inheritance starts at creation (batch L, F3): the
       // account home opens with the owner's real config mirrored in.
       syncAccountConfig(account.provider, account.name)
+      return {
+        ...account,
+        loginStatus: await getLoginStatus(account.provider, account.name),
+        identity: getAccountIdentity(account.provider, account.name),
+        configSync: readConfigSyncState(account.provider, account.name),
+        agyAuthSummary:
+          account.provider === 'antigravity' ? agyAuthSummary(account.name) : null
+      }
+    }
+  )
+  // The account display label (batch W; Orca's account rename):
+  // presentation only — the record's displayName field changes, the
+  // folder, the slug and every reference stay put. Answers with the
+  // fresh summary, like the other account setters.
+  ipcMain.handle(
+    'accounts:setDisplayName',
+    async (
+      _event,
+      target: LoginTarget,
+      label: string | null
+    ): Promise<AccountSummary> => {
+      if (typeof label === 'string' && label.trim().length > MAX_DISPLAY_NAME_LENGTH) {
+        throw new Error(
+          t('表示名は {max} 文字以内で入力してください', { max: MAX_DISPLAY_NAME_LENGTH })
+        )
+      }
+      const account = setAccountDisplayName(target.provider, target.name, label)
+      if (!account) {
+        throw new Error(`Unknown account: ${target.provider}/${target.name}`)
+      }
       return {
         ...account,
         loginStatus: await getLoginStatus(account.provider, account.name),

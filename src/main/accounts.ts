@@ -34,6 +34,16 @@ import { deleteClaudeKeychainCredentials } from './keychain'
 export interface AccountDefinition {
   provider: AgentKind
   name: string
+  /**
+   * The owner's display label for this account (batch W; Orca's
+   * managed-account display names, claude-account-selection.ts
+   * rename(accountId, displayName)). Pure presentation: the slug
+   * (`name`) stays the identifier in storage, env paths and every
+   * reference; renaming touches this field and nothing else — no
+   * folder move, no record rewrite anywhere else. Absent = surfaces
+   * show the slug.
+   */
+  displayName?: string
   createdAt: string
   /**
    * When a login flow last completed for this account (the credential
@@ -170,6 +180,54 @@ export function updateAccountRecord(
 
 export function accountExists(provider: AgentKind, name: string): boolean {
   return readAccount(provider, name) !== null
+}
+
+/** Orca's display-name cap (MANAGED_ACCOUNT_DISPLAY_NAME_MAX_LENGTH). */
+export const MAX_DISPLAY_NAME_LENGTH = 120
+
+/**
+ * Normalize an owner-typed display label (Orca's
+ * normalizeManagedAccountDisplayName): trim; blank clears the label
+ * (null); over the cap is an error. Returns the label to store.
+ */
+export function normalizeAccountDisplayName(input: string | null | undefined): string | null {
+  const trimmed = (input ?? '').trim()
+  if (!trimmed) return null
+  if (trimmed.length > MAX_DISPLAY_NAME_LENGTH) {
+    throw new Error(
+      `Account display names can be at most ${MAX_DISPLAY_NAME_LENGTH} characters.`
+    )
+  }
+  return trimmed
+}
+
+/** The name surfaces show for an account: its label when set, else its slug. */
+export function accountDisplayLabel(account: AccountDefinition): string {
+  return account.displayName ?? account.name
+}
+
+/**
+ * Set or clear an account's display label. Only the record's
+ * displayName field changes — the folder, the slug and every
+ * reference stay exactly as they were. Returns the updated record,
+ * or null when the account does not exist.
+ */
+export function setAccountDisplayName(
+  provider: AgentKind,
+  name: string,
+  input: string | null | undefined
+): AccountDefinition | null {
+  const label = normalizeAccountDisplayName(input)
+  const account = readAccount(provider, name)
+  if (!account) return null
+  const updated: AccountDefinition = { ...account }
+  if (label === null) {
+    delete updated.displayName
+  } else {
+    updated.displayName = label
+  }
+  writeJsonFileAtomic(join(accountDir(provider, name), 'account.json'), updated)
+  return updated
 }
 
 export function listAccounts(provider?: AgentKind): AccountDefinition[] {
