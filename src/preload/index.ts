@@ -51,7 +51,7 @@ import type {
   SlashCommandInfo,
   TurnActivity
 } from '../main/sessions'
-import type { ModelOption } from '../main/models'
+import type { EffortOption, ModelOption } from '../main/models'
 import type { SkillInfo, SkillSurfaceRow } from '../main/skills'
 import type { AgyAuthSettings, AgyAuthSummary } from '../main/agy-auth'
 import type { CliUpdateRunResult, CliUpdateStatus } from '../main/cli-updates'
@@ -206,6 +206,17 @@ export interface SessionEventPayload {
 export interface ComposerCatalog {
   models: ModelOption[]
   modelChoice: string | null
+  /**
+   * The chosen/stored model is not in the account's live list
+   * (batch M): it falls back to the provider default at turn start,
+   * and the pickers say so. `using` is the fallback row's label when
+   * the list names one.
+   */
+  modelFallback: { stored: string; using: string | null } | null
+  /** Effort levels offered for the effective model (empty = no effort control). */
+  efforts: EffortOption[]
+  effortChoice: string | null
+  effortAvailable: boolean
   skills: SkillInfo[]
   commands: SlashCommandInfo[]
   planAvailable: boolean
@@ -257,6 +268,9 @@ export interface MantaApi {
   deleteBot: (botName: string) => Promise<{ archivedTo: string }>
   renameBot: (botName: string, newName: string) => Promise<BotSummary>
   setBotModel: (botName: string, model: string | null) => Promise<BotSummary>
+  setBotEffort: (botName: string, effort: string | null) => Promise<BotSummary>
+  getSidebarWidth: () => Promise<number>
+  setSidebarWidth: (width: number) => Promise<number>
   setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
   setBotPermissionMode: (botName: string, choice: PermissionChoice) => Promise<BotSummary>
   setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<void>
@@ -321,6 +335,7 @@ export interface MantaApi {
   sendAllQueued: (botName: string) => Promise<void>
   releaseQueue: (botName: string) => Promise<void>
   setSessionModel: (botName: string, model: string | null) => Promise<void>
+  setSessionEffort: (botName: string, effort: string | null) => Promise<void>
   getComposerCatalog: (botName: string) => Promise<ComposerCatalog>
   pickAttachments: (botName: string) => Promise<SessionAttachment[]>
   clearConversation: (botName: string) => Promise<boolean>
@@ -366,7 +381,7 @@ export interface MantaApi {
     account: string,
     force?: boolean
   ) => Promise<AccountUsage>
-  getModelCatalog: (agent: AgentKind) => Promise<ModelOption[]>
+  getModelCatalog: (agent: AgentKind, account?: string | null) => Promise<ModelOption[]>
   setBotProjects: (
     botName: string,
     projects: Array<{
@@ -532,6 +547,11 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:rename', botName, newName) as Promise<BotSummary>,
   setBotModel: (botName, model) =>
     ipcRenderer.invoke('bots:setModel', botName, model) as Promise<BotSummary>,
+  setBotEffort: (botName, effort) =>
+    ipcRenderer.invoke('bots:setEffort', botName, effort) as Promise<BotSummary>,
+  getSidebarWidth: () => ipcRenderer.invoke('app:getSidebarWidth') as Promise<number>,
+  setSidebarWidth: (width) =>
+    ipcRenderer.invoke('app:setSidebarWidth', width) as Promise<number>,
   setBotPaused: (botName, paused) =>
     ipcRenderer.invoke('bots:setPaused', botName, paused) as Promise<BotSummary>,
   setBotPermissionMode: (botName, choice) =>
@@ -626,6 +646,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
   setSessionModel: (botName, model) =>
     ipcRenderer.invoke('session:setModel', botName, model) as Promise<void>,
+  setSessionEffort: (botName, effort) =>
+    ipcRenderer.invoke('session:setEffort', botName, effort) as Promise<void>,
   getComposerCatalog: (botName) =>
     ipcRenderer.invoke('session:composerCatalog', botName) as Promise<ComposerCatalog>,
   pickAttachments: (botName) =>
@@ -675,8 +697,10 @@ const api: MantaApi = {
     }>,
   getAccountUsage: (provider, account, force) =>
     ipcRenderer.invoke('accounts:usage', provider, account, force) as Promise<AccountUsage>,
-  getModelCatalog: (agent) =>
-    ipcRenderer.invoke('bots:modelCatalog', agent) as Promise<ModelOption[]>,
+  getModelCatalog: (agent, account) =>
+    ipcRenderer.invoke('bots:modelCatalog', agent, account ?? null) as Promise<
+      ModelOption[]
+    >,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>

@@ -74,6 +74,16 @@ import {
   type PermissionMode
 } from './permission-modes'
 import { getChatPermissionChoice } from './settings'
+import { peekResolvedModels } from './model-resolution'
+import {
+  CLAUDE_EFFORT_VALUES,
+  effortLabel,
+  isUnknownModelError,
+  modelKnownInList,
+  parseCodexModelRow,
+  type EffortOption,
+  type ModelOption
+} from './models'
 import { noteClaudeRateLimit } from './usage'
 import {
   effectiveMcpServers,
@@ -771,6 +781,23 @@ interface BotSession {
    */
   setModelChoice?: (model: string | null) => void
   /**
+   * Apply the conversation's reasoning-effort choice (batch M).
+   * Carried where the transport has an effort knob: Codex on
+   * turn/start's `reasoning_effort`, Claude as the SDK query's
+   * effort (launch option + live flag settings), agy only when its
+   * session advertises a thought-level config option. A session
+   * without the knob does not implement this — the picker then
+   * offers no effort control for it rather than pretending.
+   */
+  setEffortChoice?: (effort: string | null) => void
+  /**
+   * Effort levels this live session itself advertises (agy's ACP
+   * thought-level config option), when it has an effort surface at
+   * all. Null/absent: the session names none — for Claude/Codex the
+   * catalog/resolution rows carry the levels instead.
+   */
+  dynamicEfforts?: () => EffortOption[] | null
+  /**
    * Turn plan mode on or off for this conversation (`/plan`). Returns
    * false when the provider cannot plan in this conversation's
    * current shape — the caller surfaces that instead of pretending.
@@ -789,7 +816,7 @@ interface BotSession {
   compactConversation?: () => Promise<boolean>
   /** Models this live session reports (app-server model/list, ACP
    * session models) — refines the static catalog for the picker. */
-  dynamicModels?: () => { id: string; label: string; description?: string }[] | null
+  dynamicModels?: () => ModelOption[] | null
   /** Slash commands this live session advertises (ACP
    * available_commands_update) for the picker's agent section. */
   dynamicCommands?: () => SlashCommandInfo[] | null
@@ -1181,6 +1208,20 @@ class ClaudeSession implements BotSession {
   /** This conversation's model choice from the composer picker. */
   private modelChoice: string | null = null
   private modelChoiceSet = false
+  /** This conversation's effort choice from the composer picker (batch M). */
+  private effortChoice: string | null = null
+  private effortChoiceSet = false
+  /**
+   * Models this session has learned the account cannot use (batch M):
+   * named by a live list that lacks them, or refused by the CLI
+   * itself. A dropped model is never launched with again in this
+   * session — the query runs on the provider default instead.
+   */
+  private droppedModels = new Set<string>()
+  /** The model the live query was launched with (the fallback's target). */
+  private launchedModel: string | null = null
+  /** A failed turn was already retried once on the provider default model. */
+  private modelRetried = false
   /** Plan mode for this conversation (`/plan`): a mode overlay. */
   private planOn = false
   /** A fork was requested: the next launch resumes with forkSession. */
@@ -1271,6 +1312,68 @@ class ClaudeSession implements BotSession {
     if (this.sdkQuery) {
       void this.sdkQuery.setModel(model ?? undefined).catch(() => undefined)
     }
+  }
+
+  /**
+   * Apply the conversation's effort choice (BotSession): the SDK's
+   * flag settings carry `effortLevel` live on the running query; a
+   * query launched later starts with it as its `effort` option. A
+   * value outside the SDK's EffortLevel vocabulary is recorded but
+   * never sent (the model's own default stands).
+   */
+  setEffortChoice(effort: string | null): void {
+    this.effortChoice = effort
+    this.effortChoiceSet = true
+    const query = this.sdkQuery as (ClaudeSdkQuery & {
+      applyFlagSettings?: (settings: { effortLevel?: string | null }) => Promise<void>
+    }) | null
+    if (query?.applyFlagSettings) {
+      const level =
+        effort && CLAUDE_EFFORT_VALUES.includes(effort) ? effort : null
+      void query.applyFlagSettings({ effortLevel: level }).catch(() => undefined)
+    }
+  }
+
+  /** The conversation's chosen effort, when it is in the SDK's vocabulary. */
+  private launchEffort(): string | null {
+    const wanted = this.effortChoiceSet ? this.effortChoice : (this.bot.effort ?? null)
+    return wanted && CLAUDE_EFFORT_VALUES.includes(wanted) ? wanted : null
+  }
+
+  /** Note a model as unusable on this account, with its notice. */
+  private dropModel(model: string): void {
+    if (this.droppedModels.has(model)) return
+    this.droppedModels.add(model)
+    this.emit({
+      type: 'notice',
+      message:
+        `モデル「${model}」はこのアカウントでは使えないため、既定のモデルで実行します。` +
+        'モデルはコンポーザーか Bot の設定で選び直せます。'
+    })
+  }
+
+  /**
+   * The model the next launch carries (batch M): the conversation's
+   * choice, else the record's — unless this session has learned the
+   * account cannot use it, in which case the launch omits the model
+   * and the provider default runs. Before the first launch, a live
+   * resolution already in the cache condemns a stored model the same
+   * way (a catalog answer never does — it may merely lag).
+   */
+  private launchModel(): string | null {
+    const wanted = this.modelChoiceSet ? this.modelChoice : (this.bot.model ?? null)
+    if (!wanted || this.droppedModels.has(wanted)) return null
+    const peeked = peekResolvedModels(this.bot.agent, this.bot.account)
+    if (
+      peeked &&
+      peeked.source === 'live' &&
+      peeked.models.length > 0 &&
+      !modelKnownInList(wanted, peeked.models)
+    ) {
+      this.dropModel(wanted)
+      return null
+    }
+    return wanted
   }
 
   /**
@@ -1453,6 +1556,9 @@ class ClaudeSession implements BotSession {
     // SDK takes them as a launch option; an empty set omits the key
     // entirely, so a bot with no tools launches exactly as before.
     const mcpServers = toClaudeSdkMcpServers(effectiveMcpServers(this.bot))
+    const launchModel = this.launchModel()
+    this.launchedModel = launchModel
+    const launchEffort = this.launchEffort()
     const query = sdk.query({
       prompt: inbox.messages,
       options: {
@@ -1464,13 +1570,10 @@ class ClaudeSession implements BotSession {
         systemPrompt: instructions
           ? { type: 'preset', preset: 'claude_code', append: instructions }
           : { type: 'preset', preset: 'claude_code' },
-        ...(this.modelChoiceSet
-          ? this.modelChoice
-            ? { model: this.modelChoice }
-            : {}
-          : this.bot.model
-            ? { model: this.bot.model }
-            : {}),
+        ...(launchModel ? { model: launchModel } : {}),
+        ...(launchEffort
+          ? { effort: launchEffort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
+          : {}),
         ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
         ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
         ...(mode === 'full-access' || mode === 'own'
@@ -1709,6 +1812,7 @@ class ClaudeSession implements BotSession {
       this.turnActive = false
       this.pendingText = null
       this.resumeRetried = false
+      this.modelRetried = false
       this.emit({ type: 'turn_end' })
       return
     }
@@ -1718,6 +1822,11 @@ class ClaudeSession implements BotSession {
           ? msg.result
           : 'The agent returned an error.'
         : msg.errors.filter((line) => line.trim()).join('\n') || 'The agent returned an error.'
+    // An error result that refuses the launched model as unknown is
+    // not the turn's end (batch M): drop the model and re-send on
+    // the provider default, once — a stored model must never
+    // dead-end a turn with "model does not exist".
+    if (this.tryModelFallback(message)) return
     // An error result on a resumed query may mean the provider forgot
     // the session: retry fresh before surfacing anything.
     if (this.tryResumeFallback(message)) return
@@ -1728,6 +1837,47 @@ class ClaudeSession implements BotSession {
     }
     this.emit({ type: 'error', message, failure })
     this.emit({ type: 'turn_end' })
+  }
+
+  /**
+   * If the turn failed before any output WITH the provider refusing
+   * the model this query was launched with, the model is one this
+   * account cannot use: drop it (the notice says so), tear the query
+   * down, and re-send the pending message on a query launched with
+   * no model — the provider default. At most once per incident, and
+   * only for that provider-shaped error (batch M; the resume
+   * fallback's sibling).
+   */
+  private tryModelFallback(errorText: string): boolean {
+    if (
+      !this.launchedModel ||
+      this.modelRetried ||
+      this.textThisTurn ||
+      this.disposed ||
+      this.pendingText === null
+    ) {
+      return false
+    }
+    if (!isUnknownModelError(errorText)) return false
+    this.modelRetried = true
+    this.dropModel(this.launchedModel)
+    this.launchedModel = null
+    for (const [requestId, pending] of this.pendingApprovals) {
+      pending.settle(null)
+      this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
+    }
+    this.pendingApprovals.clear()
+    for (const [requestId, pending] of this.pendingQuestions) {
+      pending.settle(null)
+      this.emit({ type: 'question_resolved', requestId, outcome: 'dismissed' })
+    }
+    this.pendingQuestions.clear()
+    this.pendingTools.clear()
+    this.teardownQuery()
+    this.turnActive = false
+    this.injectedSteers = 0
+    this.send(this.pendingText)
+    return true
   }
 
   /** Record the provider session id (in memory and on disk) when it changes. */
@@ -2539,10 +2689,22 @@ class CodexSession implements BotSession {
   /** This conversation's model choice from the composer picker. */
   private modelChoice: string | null = null
   private modelChoiceSet = false
+  /** This conversation's effort choice from the composer picker (batch M). */
+  private effortChoice: string | null = null
+  private effortChoiceSet = false
+  /**
+   * Models this session has learned the account cannot use (batch M):
+   * named by a live list that lacks them, or refused by the server
+   * itself. A dropped model is never sent again in this session —
+   * the turn runs on the provider default instead, with one notice.
+   */
+  private droppedModels = new Set<string>()
+  /** The model-fallback notice waiting for the next turn to carry it. */
+  private pendingModelNotice: string | null = null
   /** Plan mode for this conversation (`/plan`): sent per turn. */
   private planOn = false
   /** Models the live server reported via `model/list` (picker refinement). */
-  private liveModels: { id: string; label: string; description?: string }[] | null = null
+  private liveModels: ModelOption[] | null = null
   private modelsRequested = false
   /** The last activity emitted this turn, so repeats are not re-sent. */
   private lastActivityKey = ''
@@ -2623,12 +2785,71 @@ class CodexSession implements BotSession {
     this.modelChoiceSet = true
   }
 
-  /** The model the next turn/start carries. */
-  private turnModel(): string | null {
-    return this.modelChoiceSet ? this.modelChoice : (this.bot.model ?? null)
+  /** Apply the conversation's effort choice (BotSession): per-turn on
+   * turn/start's collaboration settings, from the next turn. */
+  setEffortChoice(effort: string | null): void {
+    this.effortChoice = effort
+    this.effortChoiceSet = true
   }
 
-  dynamicModels(): { id: string; label: string; description?: string }[] | null {
+  /**
+   * The authoritative model list for this account, when one is known:
+   * this session's own `model/list` answer, or the resolution cache's
+   * live probe. A catalog answer is NOT authoritative — it may merely
+   * lag the provider, so it never condemns a stored model.
+   */
+  private knownModels(): ModelOption[] | null {
+    if (this.liveModels) return this.liveModels
+    const peeked = peekResolvedModels(this.bot.agent, this.bot.account)
+    return peeked && peeked.source === 'live' ? peeked.models : null
+  }
+
+  /** Note a model as unusable on this account, with the notice queued once. */
+  private dropModel(model: string): void {
+    if (this.droppedModels.has(model)) return
+    this.droppedModels.add(model)
+    this.pendingModelNotice =
+      `モデル「${model}」はこのアカウントでは使えないため、既定のモデルで実行します。` +
+      'モデルはコンポーザーか Bot の設定で選び直せます。'
+  }
+
+  /**
+   * The model the next turn/start carries (batch M): the
+   * conversation's choice, else the record's — validated against the
+   * authoritative list when one is known. An unknown model is
+   * dropped (notice queued) and the turn runs on the provider
+   * default: a stored model must never dead-end a turn with "model
+   * does not exist" again.
+   */
+  private turnModel(): string | null {
+    const wanted = this.modelChoiceSet ? this.modelChoice : (this.bot.model ?? null)
+    if (!wanted) return null
+    if (this.droppedModels.has(wanted)) return null
+    const known = this.knownModels()
+    if (known && known.length > 0 && !modelKnownInList(wanted, known)) {
+      this.dropModel(wanted)
+      return null
+    }
+    return wanted
+  }
+
+  /**
+   * The effort the next turn/start carries: the conversation's
+   * choice, else the record's — clamped to the model's own default
+   * when the authoritative list names the model's efforts and the
+   * choice is not among them (Orca's posture: an unsupported effort
+   * falls back to the model default instead of failing the turn).
+   */
+  private turnEffort(model: string | null): string | null {
+    const wanted = this.effortChoiceSet ? this.effortChoice : (this.bot.effort ?? null)
+    if (!wanted) return null
+    const known = this.knownModels()
+    const row = model ? known?.find((entry) => entry.id === model) : null
+    if (row?.efforts && !row.efforts.some((entry) => entry.value === wanted)) return null
+    return wanted
+  }
+
+  dynamicModels(): ModelOption[] | null {
     return this.liveModels
   }
 
@@ -2917,21 +3138,39 @@ class CodexSession implements BotSession {
           }
         }
         if (!this.threadId) {
-          const result = await peer.call(
-            'thread/start',
-            {
-              cwd: botDir(this.bot.name),
-              ...codexThreadPolicy(this.bot, this.choice),
-              // The conversation's MCP servers (batch K, mcp.ts), as
-              // flat dotted thread-config keys — Orca's Codex launch
-              // passes them the same way.
-              ...toCodexThreadConfig(effectiveMcpServers(this.bot)),
-              // Codex shows a server's form in Full Access only on a user thread.
-              threadSource: 'user',
-              ...(this.bot.model ? { model: this.bot.model } : {})
-            },
-            { timeoutMs: ACP_OPEN_TIMEOUT_MS }
-          )
+          const threadParams = {
+            cwd: botDir(this.bot.name),
+            ...codexThreadPolicy(this.bot, this.choice),
+            // The conversation's MCP servers (batch K, mcp.ts), as
+            // flat dotted thread-config keys — Orca's Codex launch
+            // passes them the same way.
+            ...toCodexThreadConfig(effectiveMcpServers(this.bot)),
+            // Codex shows a server's form in Full Access only on a user thread.
+            threadSource: 'user'
+          }
+          // The record's model rides the thread open (batch M: only
+          // while it is not already known-dead — a model the server
+          // refuses here is dropped and the open retries without it,
+          // so a stale stored model cannot brick the bot).
+          const openModel =
+            this.bot.model && !this.droppedModels.has(this.bot.model)
+              ? this.bot.model
+              : null
+          let result: unknown
+          try {
+            result = await peer.call(
+              'thread/start',
+              { ...threadParams, ...(openModel ? { model: openModel } : {}) },
+              { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+            )
+          } catch (error) {
+            const words = error instanceof Error ? error.message : String(error)
+            if (!openModel || !isUnknownModelError(words)) throw error
+            this.dropModel(openModel)
+            result = await peer.call('thread/start', threadParams, {
+              timeoutMs: ACP_OPEN_TIMEOUT_MS
+            })
+          }
           if (this.disposed || this.child !== child) return false
           const id = readCodexThreadId(result)
           if (!id) throw new Error('Codex app-server did not name the thread it opened.')
@@ -3132,43 +3371,67 @@ class CodexSession implements BotSession {
         .call('model/list', {})
         .then((result) => {
           const data = isRecord(result) && Array.isArray(result['data']) ? result['data'] : []
-          const models: { id: string; label: string; description?: string }[] = []
+          const models: ModelOption[] = []
           for (const entry of data) {
-            if (!isRecord(entry) || typeof entry['id'] !== 'string' || !entry['id']) continue
-            models.push({
-              id: entry['id'],
-              label:
-                typeof entry['displayName'] === 'string' && entry['displayName']
-                  ? entry['displayName']
-                  : entry['id'],
-              ...(typeof entry['description'] === 'string' && entry['description']
-                ? { description: entry['description'] }
-                : {})
-            })
+            const parsed = parseCodexModelRow(entry)
+            if (parsed) models.push(parsed)
           }
           if (models.length > 0) this.liveModels = models
         })
         .catch(() => undefined)
     }
+    // A model dropped by an earlier validation (or by the thread
+    // open) announces itself on the turn that first runs without it.
+    if (this.pendingModelNotice) {
+      const notice = this.pendingModelNotice
+      this.pendingModelNotice = null
+      this.emit({ type: 'notice', message: notice })
+    }
     try {
-      const model = this.turnModel()
-      const result = await peer.call('turn/start', {
-        threadId,
-        clientUserMessageId: `manta-${randomUUID()}`,
-        input: codexTurnInput(text, attachments),
-        ...(model ? { model } : {}),
-        // Orca sends the collaboration mode on every turn: 'plan'
-        // while plan mode is on for this conversation, 'default'
-        // otherwise, with the turn's model in its settings.
-        collaborationMode: {
-          mode: this.planOn ? 'plan' : 'default',
-          settings: {
-            ...(model ? { model } : {}),
-            reasoning_effort: null,
-            developer_instructions: null
+      let model = this.turnModel()
+      let effort = this.turnEffort(model)
+      const startTurn = (withModel: string | null, withEffort: string | null) =>
+        peer.call('turn/start', {
+          threadId,
+          clientUserMessageId: `manta-${randomUUID()}`,
+          input: codexTurnInput(text, attachments),
+          ...(withModel ? { model: withModel } : {}),
+          // Orca sends the collaboration mode on every turn: 'plan'
+          // while plan mode is on for this conversation, 'default'
+          // otherwise, with the turn's model and effort in its settings.
+          collaborationMode: {
+            mode: this.planOn ? 'plan' : 'default',
+            settings: {
+              ...(withModel ? { model: withModel } : {}),
+              reasoning_effort: withEffort,
+              developer_instructions: null
+            }
           }
+        })
+      let result: unknown
+      try {
+        result = await startTurn(model, effort)
+      } catch (error) {
+        // The server's own verdict outranks any list: a model it
+        // refuses as unknown is dropped and the turn retries once on
+        // the provider default (batch M — never a hard failure); an
+        // effort it refuses retries once at the model default.
+        const words = error instanceof Error ? error.message : String(error)
+        if (model && isUnknownModelError(words)) {
+          this.dropModel(model)
+          const notice = this.pendingModelNotice
+          this.pendingModelNotice = null
+          if (notice) this.emit({ type: 'notice', message: notice })
+          model = null
+          effort = this.turnEffort(null)
+          result = await startTurn(null, effort)
+        } else if (effort && /effort/i.test(words)) {
+          effort = null
+          result = await startTurn(model, null)
+        } else {
+          throw error
         }
-      })
+      }
       const turn = isRecord(result) ? result['turn'] : undefined
       if (isRecord(turn) && typeof turn['id'] === 'string' && !this.turnId) {
         this.turnId = turn['id']
@@ -4534,10 +4797,13 @@ class AgySession implements BotSession {
   /** This conversation's model choice from the composer picker. */
   private modelChoice: string | null = null
   private modelChoiceSet = false
+  /** This conversation's effort choice from the composer picker (batch M). */
+  private effortChoice: string | null = null
+  private effortChoiceSet = false
   /** Slash commands the agent advertised (available_commands_update). */
   private availableCommands: SlashCommandInfo[] | null = null
   /** Models the session reported at open (ACP session models). */
-  private liveModels: { id: string; label: string; description?: string }[] | null = null
+  private liveModels: ModelOption[] | null = null
   /** The last activity emitted this turn, so repeats are not re-sent. */
   private lastActivityKey = ''
   /** Counter for host-side request ids (approvals and questions). */
@@ -4564,6 +4830,14 @@ class AgySession implements BotSession {
     modeIds?: string[]
     /** The 'model' config option's id, when the session exposes one. */
     modelConfigId?: string
+    /**
+     * The thought-level (effort) config option's id and offered
+     * values, when the session exposes one (batch M). agy sessions
+     * that advertise none have no effort control — the picker offers
+     * none for them, honestly.
+     */
+    effortConfigId?: string
+    effortValues?: string[]
   } = {}
 
   constructor(
@@ -4638,6 +4912,19 @@ class AgySession implements BotSession {
         if (option['category'] === 'model' && typeof option['id'] === 'string') {
           surface.modelConfigId = option['id']
         }
+        if (
+          (option['category'] === 'thought_level' || option['id'] === 'effort') &&
+          typeof option['id'] === 'string'
+        ) {
+          surface.effortConfigId = option['id']
+          if (Array.isArray(option['options'])) {
+            surface.effortValues = option['options']
+              .map((entry) =>
+                isRecord(entry) && typeof entry['value'] === 'string' ? entry['value'] : ''
+              )
+              .filter(Boolean)
+          }
+        }
       }
       if (!surface.configId) {
         const byId = options.find(
@@ -4657,7 +4944,7 @@ class AgySession implements BotSession {
     // composer picker offers for this account.
     const models = result['models']
     if (isRecord(models) && Array.isArray(models['availableModels'])) {
-      const list: { id: string; label: string; description?: string }[] = []
+      const list: ModelOption[] = []
       for (const entry of models['availableModels']) {
         if (!isRecord(entry)) continue
         const id =
@@ -4810,6 +5097,52 @@ class AgySession implements BotSession {
     if (peer && this.sessionId) void this.applyModelToSession(peer)
   }
 
+  /**
+   * Apply the conversation's effort choice (BotSession): through the
+   * session's thought-level config option, when it exposes one. A
+   * session without that surface has no effort knob — the choice is
+   * recorded and simply never written (dynamicEfforts reports the
+   * surface, so the picker only offers the control when it exists).
+   */
+  setEffortChoice(effort: string | null): void {
+    this.effortChoice = effort
+    this.effortChoiceSet = true
+    const peer = this.peer
+    if (peer && this.sessionId) void this.applyEffortToSession(peer)
+  }
+
+  /** The effort levels the open session advertises, if any (batch M). */
+  dynamicEfforts(): EffortOption[] | null {
+    if (!this.modeSurface.effortConfigId) return null
+    const values = this.modeSurface.effortValues ?? []
+    if (values.length === 0) return null
+    return values.map((value) => ({ value, label: effortLabel(value) }))
+  }
+
+  private async applyEffortToSession(peer: AcpPeer): Promise<void> {
+    const sessionId = this.sessionId
+    const configId = this.modeSurface.effortConfigId
+    if (!sessionId || !configId) return
+    const wanted = this.effortChoiceSet ? this.effortChoice : (this.bot.effort ?? null)
+    if (!wanted) return
+    if (
+      this.modeSurface.effortValues &&
+      this.modeSurface.effortValues.length > 0 &&
+      !this.modeSurface.effortValues.includes(wanted)
+    ) {
+      return
+    }
+    try {
+      await peer.call(
+        'session/set_config_option',
+        { sessionId, configId, value: wanted },
+        { timeoutMs: ACP_OPEN_TIMEOUT_MS }
+      )
+    } catch {
+      // Best-effort, like the mode/model writes: no surface, no write.
+    }
+  }
+
   private async applyModelToSession(peer: AcpPeer): Promise<void> {
     const sessionId = this.sessionId
     if (!sessionId || !this.modelChoiceSet || !this.modelChoice) return
@@ -4837,7 +5170,7 @@ class AgySession implements BotSession {
     }
   }
 
-  dynamicModels(): { id: string; label: string; description?: string }[] | null {
+  dynamicModels(): ModelOption[] | null {
     return this.liveModels
   }
 
@@ -5090,6 +5423,9 @@ class AgySession implements BotSession {
         // mode to it (a no-op for 'own' and for full access, whose
         // grant is the launch flag this process already carries).
         await this.applyModeToSession(peer)
+        // And its effort, when the session advertises a thought-level
+        // surface for it (batch M).
+        await this.applyEffortToSession(peer)
         if (this.disposed || this.child !== child) return false
         this.launchedMode = this.resolvedMode()
         return true
@@ -6130,6 +6466,13 @@ export class SessionManager {
    * only; a restart returns the conversation to the record's model.
    */
   private modelChoices = new Map<string, string | null>()
+  /**
+   * Each main conversation's effort choice from the composer picker
+   * (batch M): the bot record's `effort` is the starting point, the
+   * picker's choice replaces it for that conversation — the same
+   * per-conversation stickiness as the model choice.
+   */
+  private effortChoices = new Map<string, string | null>()
   /** Each main conversation's plan-mode state (`/plan`, batch F). */
   private planModes = new Map<string, boolean>()
 
@@ -6149,6 +6492,23 @@ export class SessionManager {
   setModelChoice(bot: BotDefinition, model: string | null): void {
     this.modelChoices.set(bot.name, model)
     this.sessions.get(bot.name)?.setModelChoice?.(model)
+  }
+
+  /** A main conversation's current effort choice (null = the model's own default). */
+  effortChoiceFor(bot: BotDefinition): string | null {
+    if (this.effortChoices.has(bot.name)) return this.effortChoices.get(bot.name) ?? null
+    return bot.effort ?? null
+  }
+
+  /**
+   * Set a conversation's effort from the composer picker (null
+   * returns it to the model's own default). The live session applies
+   * it through its provider knob; a session created later starts
+   * with it.
+   */
+  setEffortChoice(bot: BotDefinition, effort: string | null): void {
+    this.effortChoices.set(bot.name, effort)
+    this.sessions.get(bot.name)?.setEffortChoice?.(effort)
   }
 
   /** A main conversation's plan-mode state. */
@@ -6191,13 +6551,15 @@ export class SessionManager {
 
   /** Live-session facts the composer catalog refines itself with. */
   liveSessionInfo(bot: BotDefinition): {
-    models: { id: string; label: string; description?: string }[] | null
+    models: ModelOption[] | null
+    efforts: EffortOption[] | null
     commands: SlashCommandInfo[] | null
     planAvailable: boolean
   } {
     const session = this.sessions.get(bot.name)
     return {
       models: session?.dynamicModels?.() ?? null,
+      efforts: session?.dynamicEfforts?.() ?? null,
       commands: session?.dynamicCommands?.() ?? null,
       planAvailable: session?.planModeAvailable
         ? session.planModeAvailable()
@@ -6668,6 +7030,9 @@ export class SessionManager {
       session.applyPermissionChoice?.(this.permissionChoiceFor(bot))
       if (this.modelChoices.has(bot.name)) {
         session.setModelChoice?.(this.modelChoices.get(bot.name) ?? null)
+      }
+      if (this.effortChoices.has(bot.name)) {
+        session.setEffortChoice?.(this.effortChoices.get(bot.name) ?? null)
       }
       if (this.planModes.get(bot.name)) session.applyPlanMode?.(true)
       this.sessions.set(bot.name, session)

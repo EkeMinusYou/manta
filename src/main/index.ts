@@ -48,6 +48,7 @@ import {
   updateBotDisabledSkills,
   updateBotHostMcpServers,
   updateBotMemoryUpkeep,
+  updateBotEffort,
   updateBotModel,
   updateBotNotifications,
   updateBotNotificationsMuted,
@@ -112,8 +113,10 @@ import type { PermissionChoice } from './permission-modes'
 import {
   getChatAppearance,
   getChatPermissionChoice,
+  getSidebarWidth,
   setChatAppearance,
   setChatPermissionChoice,
+  setSidebarWidth,
   type ChatAppearance
 } from './settings'
 import {
@@ -156,7 +159,14 @@ import {
   type SessionAttachment
 } from './sessions'
 import { stageAttachmentFile, validateAttachments } from './attachments'
-import { catalogModels } from './models'
+import {
+  catalogModels,
+  defaultModelOf,
+  modelKnownInList,
+  providerEfforts,
+  type ModelOption
+} from './models'
+import { resolveAccountModels } from './model-resolution'
 import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
@@ -678,6 +688,18 @@ void app.whenReady().then(() => {
       return botSummary(bot)
     }
   )
+  // The bot's reasoning effort (batch M): the settings effort picker
+  // writes the record; like the model, the live session is dropped —
+  // for Claude the effort is a launch option, and one posture for
+  // all three providers keeps the semantics single.
+  ipcMain.handle(
+    'bots:setEffort',
+    (_event, botName: string, effort: string | null): Promise<BotSummary> => {
+      const bot = updateBotEffort(botName, effort)
+      sessions.disposeBot(botName)
+      return botSummary(bot)
+    }
+  )
   ipcMain.handle(
     'bots:setPaused',
     (_event, botName: string, paused: boolean): Promise<BotSummary> => {
@@ -1021,12 +1043,60 @@ void app.whenReady().then(() => {
       sessions.setModelChoice(findBot(botName), model)
     }
   )
-  ipcMain.handle('session:composerCatalog', (_event, botName: string) => {
+  ipcMain.handle('session:setEffort', (_event, botName: string, effort: string | null) => {
+    sessions.setEffortChoice(findBot(botName), effort)
+  })
+  ipcMain.handle('session:composerCatalog', async (_event, botName: string) => {
     const bot = findBot(botName)
     const live = sessions.liveSessionInfo(bot)
+    // The picker's model list (batch M): the live session's own list
+    // first, then the account's live resolution (a throwaway probe,
+    // cached), then the static catalog. Only a LIVE list is
+    // authoritative for the stored-model check below — a catalog
+    // that merely lags the provider must never declare a stored
+    // model dead.
+    let models: ModelOption[]
+    let liveList = false
+    if (live.models) {
+      models = live.models
+      liveList = true
+    } else if (bot.agent === 'antigravity') {
+      // No host-side list exists; until a session starts, the picker
+      // is empty rather than invented (models.ts).
+      models = []
+    } else {
+      const resolved = await resolveAccountModels(bot.agent, bot.account)
+      models = resolved.models.length > 0 ? resolved.models : catalogModels(bot.agent)
+      liveList = resolved.source === 'live'
+    }
+    const modelChoice = sessions.modelChoiceFor(bot)
+    // The stored/chosen model validated against the authoritative
+    // list: unknown → the composer and settings say so and name what
+    // runs instead (the provider default); the turn itself falls
+    // back in the session (sessions.ts), never a hard failure.
+    const modelFallback =
+      modelChoice && liveList && models.length > 0 && !modelKnownInList(modelChoice, models)
+        ? { stored: modelChoice, using: defaultModelOf(models)?.label ?? null }
+        : null
+    // The effort picker's levels: the effective model's own row
+    // first, then the live session's advertised surface (agy's ACP
+    // thought level), then the provider's ladder. agy without a
+    // surface offers no effort control at all.
+    const effectiveRow = modelChoice
+      ? (models.find((row) => row.id === modelChoice || row.resolvedModel === modelChoice) ??
+        null)
+      : (models.find((row) => row.isDefault) ?? null)
+    const efforts =
+      effectiveRow?.efforts ??
+      live.efforts ??
+      (bot.agent === 'antigravity' ? [] : providerEfforts(bot.agent))
     return {
-      models: live.models ?? catalogModels(bot.agent),
-      modelChoice: sessions.modelChoiceFor(bot),
+      models,
+      modelChoice,
+      modelFallback,
+      efforts,
+      effortChoice: sessions.effortChoiceFor(bot),
+      effortAvailable: efforts.length > 0,
       skills: listSkills(bot),
       commands: live.commands ?? [],
       planAvailable: live.planAvailable,
@@ -1391,9 +1461,28 @@ void app.whenReady().then(() => {
     (_event, provider: AgentKind, account: string, force?: boolean) =>
       getAccountUsage(provider, account, force === true)
   )
-  // The creation dialog's model picker (G14): the same catalog the
-  // composer offers, by agent rather than by bot.
-  ipcMain.handle('bots:modelCatalog', (_event, agent: AgentKind) => catalogModels(agent))
+  // The creation dialog's model picker (G14, live since batch M):
+  // the account's own resolved list when an existing account is
+  // picked (a throwaway probe under that account's home, cached);
+  // for the dialog's "new login" choice there is no account home
+  // yet, so the static catalog stands in — the record is validated
+  // against the live list from the first composer catalog on, and a
+  // bad pick falls back at turn start instead of failing.
+  ipcMain.handle(
+    'bots:modelCatalog',
+    async (_event, agent: AgentKind, account?: string | null) => {
+      if (!account) return catalogModels(agent)
+      const resolved = await resolveAccountModels(agent, account)
+      return resolved.models.length > 0 ? resolved.models : catalogModels(agent)
+    }
+  )
+  // The left sidebar's width (batch M): persisted in the host
+  // settings next to the window state, clamped on read and write.
+  ipcMain.handle('app:getSidebarWidth', (): number => getSidebarWidth())
+  ipcMain.handle(
+    'app:setSidebarWidth',
+    (_event, width: number): number => setSidebarWidth(width)
+  )
   // Schedules (BENCHMARK §5): per-bot definitions in the bot folder,
   // edited as a whole list from the settings surface; the scheduler
   // re-reads them from disk on every pass, so edits apply at once.

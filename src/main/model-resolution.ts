@@ -1,0 +1,248 @@
+/**
+ * Live model resolution (batch M): what models an account can
+ * actually use, asked from the provider itself instead of read off
+ * the static catalog in models.ts.
+ *
+ * - Codex: a throwaway `codex app-server` child under the account's
+ *   CODEX_HOME answers `model/list` (paged, hidden rows excluded) —
+ *   the same verb the live session refines its picker with, asked
+ *   before any session exists. Orca resolves its Codex catalog the
+ *   same way (codex-structured-model-catalog.ts).
+ * - Claude: a throwaway Agent SDK query answers `supportedModels()`
+ *   — the SDK surface over the CLI's `list_models` control request
+ *   (Orca's claude-model-list-probe.ts reads the same answer off the
+ *   raw CLI). The probe query never receives a user message.
+ * - Antigravity: no host-side list exists; the ACP session's own
+ *   `models` report is the only source, so resolution reports
+ *   `source: 'session'` with no rows and callers keep the live
+ *   session's list (or an empty picker until one starts).
+ *
+ * Results are cached per provider+account for a minute: the creation
+ * dialog, the settings page and the composer all ask, and a probe
+ * spawns a real CLI process. Any probe failure falls back to the
+ * static catalog with `source: 'catalog'` — the fallback note logic
+ * in the pickers only trusts `live` lists, because a catalog that
+ * merely lags the provider must never declare a stored model dead.
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process'
+import { accountEnv } from './accounts'
+import { AcpPeer } from './acp'
+import { resolveAgentBinary, spawnPath } from './agents'
+import { mantaHome, type AgentKind } from './bots'
+import { loadClaudeAgentSdk } from './claude-sdk'
+import {
+  catalogModels,
+  parseClaudeModelInfo,
+  parseCodexModelRow,
+  type ModelOption
+} from './models'
+
+export type ModelListSource = 'live' | 'catalog' | 'session'
+
+export interface ResolvedModels {
+  models: ModelOption[]
+  source: ModelListSource
+  probedAt: number
+}
+
+const CACHE_TTL_MS = 60_000
+const PROBE_TIMEOUT_MS = 15_000
+const MODEL_PAGE_LIMIT = 100
+const MAX_MODEL_PAGES = 20
+
+const cache = new Map<string, ResolvedModels>()
+const inflight = new Map<string, Promise<ResolvedModels>>()
+
+function cacheKey(provider: AgentKind, account: string): string {
+  return `${provider}:${account}`
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function killTree(child: ChildProcess): void {
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+      return
+    } catch {
+      // fall through to a direct kill
+    }
+  }
+  child.kill('SIGKILL')
+}
+
+/** Ask a throwaway app-server for the account's Codex models. */
+async function probeCodexModels(account: string): Promise<ModelOption[] | null> {
+  const binary = resolveAgentBinary('codex')
+  if (!binary) return null
+  const child = spawn(binary, ['app-server'], {
+    cwd: mantaHome(),
+    env: { ...process.env, ...accountEnv('codex', account), PATH: spawnPath() },
+    detached: true
+  })
+  child.stderr?.on('data', () => undefined)
+  const peer = new AcpPeer(child, {
+    onRequest: () => Promise.reject(new Error('The model probe answers no requests')),
+    onNotification: () => undefined
+  })
+  try {
+    await peer.call(
+      'initialize',
+      {
+        clientInfo: { name: 'manta_desktop', title: 'Manta', version: '0.0.0' },
+        capabilities: {
+          experimentalApi: true,
+          requestAttestation: false,
+          mcpServerOpenaiFormElicitation: false,
+          extensions: { 'openai/standard-form-input': {} }
+        }
+      },
+      { timeoutMs: PROBE_TIMEOUT_MS }
+    )
+    peer.notify('initialized', undefined)
+    const models: ModelOption[] = []
+    const seen = new Set<string>()
+    let cursor: string | null = null
+    for (let page = 0; page < MAX_MODEL_PAGES; page += 1) {
+      const result: unknown = await peer.call(
+        'model/list',
+        {
+          limit: MODEL_PAGE_LIMIT,
+          includeHidden: false,
+          ...(cursor ? { cursor } : {})
+        },
+        { timeoutMs: PROBE_TIMEOUT_MS }
+      )
+      const record = isRecordValue(result) ? result : null
+      const rows = Array.isArray(record?.['data']) ? (record['data'] as unknown[]) : []
+      for (const row of rows) {
+        const parsed = parseCodexModelRow(row)
+        if (parsed && !seen.has(parsed.id)) {
+          seen.add(parsed.id)
+          models.push(parsed)
+        }
+      }
+      const next = record?.['nextCursor']
+      if (typeof next !== 'string' || !next || rows.length === 0) break
+      cursor = next
+    }
+    return models.length > 0 ? models : null
+  } catch {
+    return null
+  } finally {
+    peer.close()
+    killTree(child)
+  }
+}
+
+/** Ask a throwaway SDK query for the account's Claude models. */
+async function probeClaudeModels(account: string): Promise<ModelOption[] | null> {
+  const binary = resolveAgentBinary('claude-code')
+  if (!binary) return null
+  let sdk: Awaited<ReturnType<typeof loadClaudeAgentSdk>>
+  try {
+    sdk = await loadClaudeAgentSdk()
+  } catch {
+    return null
+  }
+  // An async iterable that never yields: the query process starts
+  // and answers control requests (supportedModels) without ever
+  // receiving a user message, so the probe costs no turn.
+  const prompt: AsyncIterable<never> = {
+    [Symbol.asyncIterator](): AsyncIterator<never> {
+      return {
+        next: () => new Promise<IteratorResult<never>>(() => undefined),
+        return: () => Promise.resolve({ done: true, value: undefined })
+      }
+    }
+  }
+  let query: ReturnType<typeof sdk.query> | null = null
+  try {
+    query = sdk.query({
+      prompt: prompt as AsyncIterable<import('@anthropic-ai/claude-agent-sdk').SDKUserMessage>,
+      options: {
+        cwd: mantaHome(),
+        env: { ...process.env, ...accountEnv('claude-code', account), PATH: spawnPath() },
+        pathToClaudeCodeExecutable: binary
+      }
+    })
+    const infos = await Promise.race([
+      query.supportedModels(),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error('supportedModels probe timed out')), PROBE_TIMEOUT_MS)
+      )
+    ])
+    const models: ModelOption[] = []
+    for (const info of infos) {
+      const parsed = parseClaudeModelInfo(info)
+      if (parsed) models.push(parsed)
+    }
+    return models.length > 0 ? models : null
+  } catch {
+    return null
+  } finally {
+    try {
+      query?.close()
+    } catch {
+      // The probe is over either way.
+    }
+  }
+}
+
+async function probe(provider: AgentKind, account: string): Promise<ResolvedModels> {
+  if (provider === 'antigravity') {
+    return { models: [], source: 'session', probedAt: Date.now() }
+  }
+  const live =
+    provider === 'codex'
+      ? await probeCodexModels(account)
+      : await probeClaudeModels(account)
+  if (live) return { models: live, source: 'live', probedAt: Date.now() }
+  return { models: catalogModels(provider), source: 'catalog', probedAt: Date.now() }
+}
+
+/**
+ * The account's models, live where the provider offers a list.
+ * Cached for a minute per provider+account; concurrent callers share
+ * one probe. `force` re-probes (the pickers' refresh paths).
+ */
+export function resolveAccountModels(
+  provider: AgentKind,
+  account: string,
+  opts?: { force?: boolean }
+): Promise<ResolvedModels> {
+  const key = cacheKey(provider, account)
+  const cached = cache.get(key)
+  if (!opts?.force && cached && Date.now() - cached.probedAt < CACHE_TTL_MS) {
+    return Promise.resolve(cached)
+  }
+  const pending = inflight.get(key)
+  if (pending && !opts?.force) return pending
+  const run = probe(provider, account)
+    .then((result) => {
+      cache.set(key, result)
+      return result
+    })
+    .finally(() => {
+      if (inflight.get(key) === run) inflight.delete(key)
+    })
+  inflight.set(key, run)
+  return run
+}
+
+/**
+ * The cached resolution, when one exists — never probes. Session
+ * pre-flights read this: a send must not block on a CLI spawn, so
+ * the unknown-model fallback only engages for lists already known.
+ */
+export function peekResolvedModels(provider: AgentKind, account: string): ResolvedModels | null {
+  return cache.get(cacheKey(provider, account)) ?? null
+}
+
+/** Drop a cached resolution (an account's login state changed). */
+export function invalidateAccountModels(provider: AgentKind, account: string): void {
+  cache.delete(cacheKey(provider, account))
+}

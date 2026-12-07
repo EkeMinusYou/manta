@@ -230,6 +230,15 @@ export interface BotDefinition {
    */
   model: string | null
   /**
+   * The reasoning effort the agent runs at, or null for the model's
+   * own default (batch M). Carried per provider: Codex on turn/start's
+   * `reasoning_effort`, Claude as the SDK query's `effort` (and live
+   * flag settings), agy only when its ACP session advertises a
+   * thought-level config option. Like the model, it is a per-bot
+   * starting choice; the composer may override it per conversation.
+   */
+  effort: string | null
+  /**
    * A paused bot does not answer: sends are refused with a notice until
    * it is resumed. A turn already running is not interrupted. The
    * scheduler and workers will key off this same flag later.
@@ -296,6 +305,12 @@ export interface CreateBotInput {
    * settings model picker writes later (updateBotModel).
    */
   model?: string | null
+  /**
+   * The reasoning effort the bot starts at (batch M). Omit or null
+   * for the model's own default — the same record field the settings
+   * effort picker writes later (updateBotEffort).
+   */
+  effort?: string | null
   /**
    * Optional one-line statement of what this bot is for. When given, it
    * seeds SOUL.md in Orca's proposalSoul shape (the purpose under the
@@ -645,6 +660,7 @@ function readBotFolder(folder: string): BotDefinition | null {
     if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
     if (typeof parsed.createdAt !== 'string') parsed.createdAt = ''
     if (typeof parsed.model !== 'string' || !parsed.model) parsed.model = null
+    if (typeof parsed.effort !== 'string' || !parsed.effort) parsed.effort = null
     if (parsed.paused !== true) parsed.paused = false
     if (parsed.firstRun !== true) parsed.firstRun = false
     if (typeof parsed.kickoffCount !== 'number' || !(parsed.kickoffCount >= 0)) {
@@ -905,6 +921,9 @@ export function createBot(input: CreateBotInput): BotDefinition {
     // The creation dialog's model choice (G14); absent/null keeps
     // the agent's own default, as Orca's creation does.
     model: validateModelId(input.model),
+    // The record's starting effort (batch M); absent/null keeps the
+    // model's own default effort.
+    effort: validateEffortId(input.effort),
     paused: false,
     // Every new bot starts in its first run (Orca's newBotRecord):
     // it gets the kickoff and the first-run preamble rules, whether
@@ -1316,6 +1335,37 @@ export function updateBotModel(name: string, model: string | null): BotDefinitio
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
   bot.model = validateModelId(model)
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Validate an effort id the way bot efforts are validated; null means
+ * the model's own default. Effort vocabularies are provider words
+ * (low / medium / high / xhigh / max / minimal / ultra), so the shape
+ * is a short lowercase token; whether a given model accepts a given
+ * level is the transport's business (an unsupported level is clamped
+ * to the model default at turn start, never a hard failure).
+ */
+export function validateEffortId(effort: string | null | undefined): string | null {
+  const trimmed = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
+  if (trimmed && !/^[a-z][a-z0-9-]{0,31}$/.test(trimmed)) {
+    throw new Error(
+      'Invalid effort level: use the level exactly as the provider names it (e.g. high), or leave it empty for the model default'
+    )
+  }
+  return trimmed || null
+}
+
+/**
+ * Set the bot's reasoning effort (null = the model's own default).
+ * Like the model, it applies from the next turn at the latest; the
+ * SessionManager decides how a conversation follows the record.
+ */
+export function updateBotEffort(name: string, effort: string | null): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.effort = validateEffortId(effort)
   writeBot(bot)
   return bot
 }

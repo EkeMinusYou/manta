@@ -41,6 +41,24 @@ export interface HostSettings {
    * Running an update is always an explicit action either way.
    */
   cliUpdateChecks: boolean
+  /**
+   * The left sidebar's width in px (batch M): Orca keeps the same
+   * fact in its persisted UI state (sidebarWidth, default 280) and
+   * the chrome layout drags it. Manta stores it here, in the host
+   * settings file the window-state persistence sits next to, clamped
+   * to the drag handle's range.
+   */
+  sidebarWidth: number
+}
+
+/** The sidebar width's factory value and drag range (batch M). */
+export const SIDEBAR_WIDTH_DEFAULT = 260
+export const SIDEBAR_WIDTH_MIN = 200
+export const SIDEBAR_WIDTH_MAX = 480
+
+/** A stored sidebar width read back clamped to the drag range. */
+export function normalizeSidebarWidth(raw: unknown): number {
+  return clampNumber(raw, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_DEFAULT)
 }
 
 /**
@@ -151,7 +169,8 @@ const DEFAULT_SETTINGS: HostSettings = {
   chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
   orchestration: { ...DEFAULT_ORCHESTRATION },
   computerAwakeMode: 'off',
-  cliUpdateChecks: true
+  cliUpdateChecks: true,
+  sidebarWidth: SIDEBAR_WIDTH_DEFAULT
 }
 
 function settingsPath(): string {
@@ -176,7 +195,8 @@ export function loadHostSettings(): HostSettings {
       cliUpdateChecks:
         typeof parsed.cliUpdateChecks === 'boolean'
           ? parsed.cliUpdateChecks
-          : DEFAULT_SETTINGS.cliUpdateChecks
+          : DEFAULT_SETTINGS.cliUpdateChecks,
+      sidebarWidth: normalizeSidebarWidth(parsed.sidebarWidth)
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -240,6 +260,21 @@ export function setCliUpdateChecks(enabled: boolean): HostSettings {
   const settings: HostSettings = { ...loadHostSettings(), cliUpdateChecks: enabled }
   writeJsonFileAtomic(settingsPath(), settings)
   return settings
+}
+
+/** The left sidebar's width in px (batch M; clamped on read and write). */
+export function getSidebarWidth(): number {
+  return loadHostSettings().sidebarWidth
+}
+
+/** Persist the sidebar width (the drag handle's drop); returns the stored width. */
+export function setSidebarWidth(width: number): number {
+  const settings: HostSettings = {
+    ...loadHostSettings(),
+    sidebarWidth: normalizeSidebarWidth(width)
+  }
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings.sidebarWidth
 }
 
 /** The host's orchestration settings (depth cap, coordinator-approve). */

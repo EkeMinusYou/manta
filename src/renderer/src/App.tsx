@@ -602,6 +602,76 @@ interface LoginRun {
 
 const NEW_ACCOUNT = '__new__'
 
+/**
+ * The left sidebar's drag range and factory width (batch M). The
+ * main process clamps the persisted value to the same range
+ * (settings.ts SIDEBAR_WIDTH_*); the numbers are duplicated here
+ * because the renderer cannot import main-process values.
+ */
+const SIDEBAR_WIDTH_DEFAULT = 260
+const SIDEBAR_WIDTH_MIN = 200
+const SIDEBAR_WIDTH_MAX = 480
+
+function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_WIDTH_DEFAULT
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)))
+}
+
+/**
+ * The drag handle on a sidebar's right edge (batch M): pointer drag
+ * resizes live, the drop commits (and persists), arrow keys nudge,
+ * a double-click returns to the factory width. Orca's chrome layout
+ * offers the same drag on its sidebar (use-app-chrome-layout).
+ */
+function SidebarResizeHandle(props: {
+  width: number
+  onResize: (width: number) => void
+  onCommit: (width: number) => void
+}): React.JSX.Element {
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="サイドバーの幅を変える"
+      title="ドラッグでサイドバーの幅を変えられます"
+      tabIndex={0}
+      className="absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize touch-none outline-none hover:bg-primary/30 focus-visible:bg-primary/40"
+      onPointerDown={(event) => {
+        event.preventDefault()
+        dragRef.current = { startX: event.clientX, startWidth: props.width }
+        const move = (moveEvent: PointerEvent): void => {
+          const drag = dragRef.current
+          if (!drag) return
+          props.onResize(
+            clampSidebarWidth(drag.startWidth + (moveEvent.clientX - drag.startX))
+          )
+        }
+        const up = (upEvent: PointerEvent): void => {
+          const drag = dragRef.current
+          dragRef.current = null
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+          if (drag) {
+            props.onCommit(
+              clampSidebarWidth(drag.startWidth + (upEvent.clientX - drag.startX))
+            )
+          }
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          event.preventDefault()
+          props.onCommit(props.width + (event.key === 'ArrowRight' ? 8 : -8))
+        }
+      }}
+      onDoubleClick={() => props.onCommit(SIDEBAR_WIDTH_DEFAULT)}
+    />
+  )
+}
+
 function agentLabel(kind: AgentKind): string {
   switch (kind) {
     case 'claude-code':
@@ -1138,7 +1208,7 @@ function HostIntegrationPage(): React.JSX.Element {
 
   return (
     <SettingsSection
-      title="ホスト"
+      title="この Mac"
       description="この Mac で Manta がどう動くかの設定です。Bot の到達可能性はこの Mac が起きているかどうかにかかっています。"
     >
       <SettingsGroup title="スリープ" description="エージェントが作業している間、Mac を起こし続けます。">
@@ -1680,7 +1750,7 @@ function ScheduleFormFields(props: {
           className="min-w-32 flex-1"
           value={props.name}
           onChange={(e) => props.onName(e.target.value)}
-          placeholder="schedule-name"
+          placeholder="スケジュールの名前"
         />
         <FormSelect
           value={props.kind}
@@ -1786,7 +1856,7 @@ function ScheduleFormFields(props: {
           className="min-w-48 flex-1"
           value={props.extraArgs}
           onChange={(e) => props.onExtraArgs(e.target.value)}
-          placeholder="追加のエージェント引数（任意）例：--effort high"
+          placeholder="追加のエージェント引数（任意）"
           aria-label="追加のエージェント引数"
         />
       </div>
@@ -3797,10 +3867,13 @@ function memoryLineText(line: string): string {
 
 /**
  * The facts list both memory surfaces share (G12; Orca's
- * BotMemoryList): a search filter over the facts, an inline editor
- * per fact (the words are the identity — saving goes through the
- * same guard/history machinery as 忘れる）, and the topic files
- * listed under the facts (the archive apart, as Orca lists it).
+ * BotMemoryList): a search filter over the facts, an editor per fact
+ * (the words are the identity — saving goes through the same
+ * guard/history machinery as 忘れる）, and the topic files listed
+ * under the facts (the archive apart, as Orca lists it). The editor
+ * is a dialog with a real multiline field (batch M): the panel's
+ * inline strip was too cramped to reword a fact in, which is the
+ * whole point of the surface.
  */
 function MemoryFactsList(props: {
   surface: BotMemorySurface | undefined
@@ -3808,7 +3881,7 @@ function MemoryFactsList(props: {
   onEdit: (fact: BotMemoryFactView, newText: string) => void
 }): React.JSX.Element {
   const [query, setQuery] = useState('')
-  const [editingLine, setEditingLine] = useState<number | null>(null)
+  const [editingFact, setEditingFact] = useState<BotMemoryFactView | null>(null)
   const [draft, setDraft] = useState('')
   const facts = props.surface?.facts ?? []
   const needle = query.trim().toLowerCase()
@@ -3834,77 +3907,77 @@ function MemoryFactsList(props: {
           key={fact.line}
           className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
         >
-          {editingLine === fact.line ? (
-            <span className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Input
-                autoFocus
-                className="h-7 min-w-0 flex-1 text-[13px]"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    if (draft.trim()) {
-                      props.onEdit(fact, draft)
-                      setEditingLine(null)
-                    }
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault()
-                    setEditingLine(null)
-                  }
-                }}
-                aria-label="事実を編集"
-              />
-              <Button
-                size="xs"
-                onClick={() => {
-                  if (draft.trim()) {
-                    props.onEdit(fact, draft)
-                    setEditingLine(null)
-                  }
-                }}
-              >
-                保存
-              </Button>
-              <Button size="xs" variant="ghost" onClick={() => setEditingLine(null)}>
-                キャンセル
-              </Button>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[13px] leading-5 text-foreground">
+              {fact.text}
             </span>
-          ) : (
-            <>
-              <span className="min-w-0 flex-1">
-                <span className="block text-[13px] leading-5 text-foreground">
-                  {fact.text}
-                </span>
-                <span className="block truncate text-xs leading-4 text-muted-foreground">
-                  {[fact.date, fact.source ? `from: ${fact.source}` : null]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
-              </span>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="shrink-0 text-muted-foreground"
-                onClick={() => {
-                  setDraft(fact.text)
-                  setEditingLine(fact.line)
-                }}
-              >
-                編集
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="shrink-0 text-muted-foreground"
-                onClick={() => props.onForget(fact)}
-              >
-                忘れる
-              </Button>
-            </>
-          )}
+            <span className="block truncate text-xs leading-4 text-muted-foreground">
+              {[fact.date, fact.source ? `from: ${fact.source}` : null]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </span>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground"
+            onClick={() => {
+              setDraft(fact.text)
+              setEditingFact(fact)
+            }}
+          >
+            編集
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground"
+            onClick={() => props.onForget(fact)}
+          >
+            忘れる
+          </Button>
         </div>
       ))}
+      <Dialog
+        open={editingFact !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingFact(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>記憶を編集</DialogTitle>
+            <DialogDescription>
+              この Bot が覚えている事実を書き直します。元の文は「記憶の履歴」に残るので、あとから元に戻せます。
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            autoFocus
+            rows={6}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            aria-label="事実を編集"
+            className="text-[13px] leading-6"
+          />
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setEditingFact(null)}>
+              キャンセル
+            </Button>
+            <Button
+              size="sm"
+              disabled={!draft.trim() || draft.trim() === editingFact?.text}
+              onClick={() => {
+                if (editingFact && draft.trim()) {
+                  props.onEdit(editingFact, draft)
+                  setEditingFact(null)
+                }
+              }}
+            >
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {facts.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
           まだありません。会話の中で Bot が覚えた事実がここに並びます
@@ -5096,8 +5169,8 @@ function OrchestrationPage(props: {
   const { settings } = props
   return (
     <SettingsSection
-      title="オーケストレーション"
-      description="ワーカーの階層と、調整役 Bot の権限に関するホスト全体の設定です。"
+      title="ワーカー連携"
+      description="ワーカーの階層と、調整役 Bot の権限に関するホスト全体の設定です（オーケストレーション設定）。"
     >
       <SettingsGroup title="ワーカー">
         <SettingsRow
@@ -5175,6 +5248,7 @@ export default function App(): React.JSX.Element {
   const [settingsPage, setSettingsPage] = useState('accounts')
   const [settingsName, setSettingsName] = useState('')
   const [settingsModel, setSettingsModel] = useState('')
+  const [settingsEffort, setSettingsEffort] = useState('')
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState(false)
   const [accountChoice, setAccountChoice] = useState<string>(NEW_ACCOUNT)
@@ -5399,6 +5473,26 @@ export default function App(): React.JSX.Element {
       return []
     }
   })
+  /**
+   * The left sidebar's width in px (batch M): Orca's chrome layout
+   * drags its sidebar and persists the width; Manta persists it in
+   * the host settings (settings.ts, next to the window state) and
+   * both sidebars (chat and settings) share it. The drag updates
+   * this state live; the drop commits through the IPC, which clamps
+   * to the same range.
+   */
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_WIDTH_DEFAULT)
+  useEffect(() => {
+    void window.manta
+      .getSidebarWidth()
+      .then((width) => setSidebarWidth(clampSidebarWidth(width)))
+      .catch(() => undefined)
+  }, [])
+  const commitSidebarWidth = (width: number): void => {
+    const clamped = clampSidebarWidth(width)
+    setSidebarWidth(clamped)
+    void window.manta.setSidebarWidth(clamped).catch(() => undefined)
+  }
   /** Whether the first bot-list load has landed (skeleton rows until then). */
   const [botsLoaded, setBotsLoaded] = useState(false)
   /**
@@ -6645,6 +6739,7 @@ export default function App(): React.JSX.Element {
     }
     setSettingsName(current?.name ?? '')
     setSettingsModel(current?.model ?? '')
+    setSettingsEffort(current?.effort ?? '')
     // Only the bot's identity reseeds the form, not its other fields.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedName])
@@ -6718,18 +6813,30 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  // The creation dialog's model catalog follows the picked agent.
+  // The creation dialog's model catalog follows the picked agent —
+  // and, since batch M, the picked account: an existing account's
+  // list is resolved live from the provider (probed under that
+  // account's home), so the dialog offers only models that account
+  // can actually run. The "new login" choice has no account yet and
+  // keeps the static catalog; a stored pick is validated against
+  // the live list from the first turn on, with a fallback — never a
+  // hard failure — if it turns out unknown.
   useEffect(() => {
     if (!showForm) return
     let live = true
     window.manta
-      .getModelCatalog(agent)
+      .getModelCatalog(agent, createAccountName)
       .then((models) => {
         if (live) {
           setCreateModelOptions([
             { value: '', label: '既定のモデル' },
             ...models.map((model) => ({ value: model.id, label: model.label }))
           ])
+          // A pick the new list does not offer is not silently kept:
+          // return to the default rather than storing a dead model.
+          setCreateModel((previous) =>
+            previous && !models.some((model) => model.id === previous) ? '' : previous
+          )
         }
       })
       .catch(() => {
@@ -6738,7 +6845,7 @@ export default function App(): React.JSX.Element {
     return () => {
       live = false
     }
-  }, [showForm, agent])
+  }, [showForm, agent, createAccountName])
 
   const handleCreate = async (): Promise<void> => {
     setError(null)
@@ -7149,6 +7256,17 @@ export default function App(): React.JSX.Element {
     setSettingsError(null)
     try {
       await window.manta.setBotModel(current.name, settingsModel.trim() || null)
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const handleSaveEffort = async (): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotEffort(current.name, settingsEffort || null)
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -8096,6 +8214,12 @@ export default function App(): React.JSX.Element {
     void loadCatalog(current.name)
   }
 
+  const handleComposerEffort = async (effort: string): Promise<void> => {
+    if (!current) return
+    await window.manta.setSessionEffort(current.name, effort || null)
+    void loadCatalog(current.name)
+  }
+
   // -----------------------------------------------------------------
   // Prompt history recall (batch F, D5): Up/Down step through this
   // bot's own sent prompts — derived from the visible conversation
@@ -8537,7 +8661,10 @@ export default function App(): React.JSX.Element {
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {view === 'settings' ? (
         <div className="settings-view-shell flex min-h-0 flex-1 overflow-hidden bg-background">
-          <aside className="flex w-[280px] shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar">
+          <aside
+            className="relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar"
+            style={{ width: sidebarWidth }}
+          >
             <div className="box-border flex h-12 shrink-0 items-center px-3">
               <button
                 type="button"
@@ -8558,9 +8685,9 @@ export default function App(): React.JSX.Element {
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, 'アカウント')}
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, '外観')}
                     {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, 'MCP サーバー')}
-                    {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, 'オーケストレーション')}
-                    {settingsNavItem('host', <Gauge className="size-4 shrink-0" />, 'ホスト')}
-                    {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'について')}
+                    {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, 'ワーカー連携')}
+                    {settingsNavItem('host', <Gauge className="size-4 shrink-0" />, 'この Mac')}
+                    {settingsNavItem('about', <Info className="size-4 shrink-0" />, 'Manta について')}
                   </div>
                 </div>
                 <div className="space-y-2">
@@ -8588,6 +8715,11 @@ export default function App(): React.JSX.Element {
                 </div>
               </div>
             </nav>
+            <SidebarResizeHandle
+              width={sidebarWidth}
+              onResize={setSidebarWidth}
+              onCommit={commitSidebarWidth}
+            />
           </aside>
           <div className="scrollbar-sleek min-w-0 flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-[784px] flex-col gap-6 px-8 pt-6 pb-24">
@@ -8660,7 +8792,7 @@ export default function App(): React.JSX.Element {
                                 className="flex-1"
                                 value={accountName}
                                 onChange={(e) => setAccountName(e.target.value)}
-                                placeholder="account-name"
+                                placeholder="アカウント名"
                                 autoFocus
                               />
                               <Button
@@ -8928,7 +9060,7 @@ export default function App(): React.JSX.Element {
               {settingsPage === 'about' && (
                 <SettingsSection
                   title="Manta について"
-                  description="Bot ごとにアカウントとエージェントを分け、頭脳は割り当てたエージェント CLI が担う常駐 Bot アプリです。"
+                  description="Manta は常駐 Bot のホストアプリです。Bot ごとにアカウントとエージェントを物理的に分け、頭脳は割り当てたエージェント CLI（Claude Code / Codex / Antigravity）が担います。Bot 自身は設定・記憶・窓口の束で、プロジェクトの作業はワーカーに委ねます。"
                 >
                   <SettingsGroup title="アプリ">
                     <SettingsRow label="バージョン">
@@ -8938,9 +9070,30 @@ export default function App(): React.JSX.Element {
                     </SettingsRow>
                     <SettingsRow
                       label="データの場所"
-                      description="~/.manta — アカウントは ~/.manta/accounts/<provider>/<name>/ に物理的に分かれています"
+                      description="Bot・会話・設定はすべてこのフォルダの中です。アカウントは ~/.manta/accounts/<provider>/<name>/ に物理的に分かれていて、「アクティブなアカウント」という概念はありません"
                     >
                       <span className="text-[13px] text-muted-foreground">~/.manta</span>
+                    </SettingsRow>
+                    <SettingsRow
+                      label="開発リポジトリ"
+                      description="ソースコードと設計ドキュメント（DESIGN.md / BENCHMARK.md）の置き場所です"
+                    >
+                      <a
+                        className="text-[13px] text-primary underline underline-offset-2"
+                        href="https://github.com/EkeMinusYou/manta"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        github.com/EkeMinusYou/manta
+                      </a>
+                    </SettingsRow>
+                    <SettingsRow
+                      label="ライセンス"
+                      description="Manta は Orca（MIT）をはじめとするオープンソースの実装を参考・一部転用しています。帰属表示はリポジトリの THIRD-PARTY-NOTICES.md にあります"
+                    >
+                      <span className="text-[13px] text-muted-foreground">
+                        THIRD-PARTY-NOTICES.md
+                      </span>
                     </SettingsRow>
                   </SettingsGroup>
                 </SettingsSection>
@@ -8976,7 +9129,7 @@ export default function App(): React.JSX.Element {
                           className="w-44"
                           value={settingsName}
                           onChange={(e) => setSettingsName(e.target.value)}
-                          placeholder="bot-name"
+                          placeholder="Bot の名前"
                         />
                         <Button
                           size="xs"
@@ -9019,6 +9172,58 @@ export default function App(): React.JSX.Element {
                         >
                           保存
                         </Button>
+                      </SettingsRow>
+                      {catalogs[current.name]?.modelFallback && (
+                        <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+                          保存されているモデル「{catalogs[current.name]?.modelFallback?.stored}
+                          」はこのアカウントでは使えません。実行時は既定のモデル
+                          {catalogs[current.name]?.modelFallback?.using
+                            ? `（${catalogs[current.name]?.modelFallback?.using}）`
+                            : ''}
+                          に自動で切り替わります。上のモデルを選び直すと解消します。
+                        </div>
+                      )}
+                      <SettingsRow
+                        label="エフォート"
+                        description="推論の深さです。次にエージェントを起動するときから適用されます（デフォルト＝モデルの標準）"
+                      >
+                        {(catalogs[current.name]?.efforts ?? []).length > 0 ||
+                        settingsEffort ? (
+                          <>
+                            <FormSelect
+                              className="w-44"
+                              value={settingsEffort}
+                              onValueChange={setSettingsEffort}
+                              options={[
+                                { value: '', label: 'デフォルト（モデルの標準）' },
+                                ...(catalogs[current.name]?.efforts ?? []).map(
+                                  (effort) => ({
+                                    value: effort.value,
+                                    label: effort.label
+                                  })
+                                ),
+                                ...(settingsEffort &&
+                                !(catalogs[current.name]?.efforts ?? []).some(
+                                  (effort) => effort.value === settingsEffort
+                                )
+                                  ? [{ value: settingsEffort, label: settingsEffort }]
+                                  : [])
+                              ]}
+                            />
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() => void handleSaveEffort()}
+                              disabled={settingsEffort === (current.effort ?? '')}
+                            >
+                              保存
+                            </Button>
+                          </>
+                        ) : (
+                          <span className="text-[13px] text-muted-foreground">
+                            このエージェントはエフォート設定を持ちません
+                          </span>
+                        )}
                       </SettingsRow>
                       <SettingsRow label="アカウント" description="この Bot が使うログイン">
                         <FormSelect
@@ -9129,7 +9334,7 @@ export default function App(): React.JSX.Element {
                             className="flex-1"
                             value={workerName}
                             onChange={(e) => setWorkerName(e.target.value)}
-                            placeholder="worker-name"
+                            placeholder="ワーカー名"
                           />
                           <FormSelect
                             value={workerAgent}
@@ -9347,7 +9552,7 @@ export default function App(): React.JSX.Element {
                             className="flex-1"
                             value={schedName}
                             onChange={(e) => setSchedName(e.target.value)}
-                            placeholder="schedule-name"
+                            placeholder="スケジュールの名前"
                           />
                           <FormSelect
                             value={schedKind}
@@ -9460,7 +9665,7 @@ export default function App(): React.JSX.Element {
                             className="min-w-48 flex-1"
                             value={schedExtraArgs}
                             onChange={(e) => setSchedExtraArgs(e.target.value)}
-                            placeholder="追加のエージェント引数（任意）例：--effort high"
+                            placeholder="追加のエージェント引数（任意）"
                             aria-label="追加のエージェント引数"
                           />
                         </div>
@@ -9885,7 +10090,10 @@ export default function App(): React.JSX.Element {
         </div>
       ) : (
         <>
-      <aside className="sidebar flex w-60 shrink-0 flex-col border-r border-border bg-worktree-sidebar">
+      <aside
+        className="sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar"
+        style={{ width: sidebarWidth }}
+      >
         <div className="flex h-11 shrink-0 items-center px-3">
           <span className="text-[13px] font-semibold text-foreground">Manta</span>
         </div>
@@ -10179,6 +10387,11 @@ export default function App(): React.JSX.Element {
             設定
           </Button>
         </div>
+        <SidebarResizeHandle
+          width={sidebarWidth}
+          onResize={setSidebarWidth}
+          onCommit={commitSidebarWidth}
+        />
       </aside>
       {hoverCard &&
         (() => {
@@ -10189,7 +10402,7 @@ export default function App(): React.JSX.Element {
             <div
               className="bot-hover-card pointer-events-none fixed z-50 w-72 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
               style={{
-                left: 248,
+                left: sidebarWidth + 8,
                 top: Math.max(
                   8,
                   Math.min(hoverCard.top, window.innerHeight - 220)
@@ -11510,13 +11723,31 @@ export default function App(): React.JSX.Element {
                             className="model-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                           >
                             <span className="truncate">
-                              {currentCatalog?.modelChoice ?? '既定のモデル'}
+                              {currentCatalog?.modelFallback
+                                ? (currentCatalog.modelFallback.using ??
+                                  '既定のモデル')
+                                : currentCatalog?.modelChoice
+                                  ? (currentCatalog.models.find(
+                                      (model) =>
+                                        model.id === currentCatalog.modelChoice
+                                    )?.label ?? currentCatalog.modelChoice)
+                                  : '既定のモデル'}
                             </span>
                             <ChevronDown className="size-3 shrink-0" />
                           </button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="start" className="w-72">
                           <DropdownMenuLabel>この会話のモデル</DropdownMenuLabel>
+                          {currentCatalog?.modelFallback && (
+                            <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
+                              「{currentCatalog.modelFallback.stored}
+                              」はこのアカウントでは使えないため、既定のモデル
+                              {currentCatalog.modelFallback.using
+                                ? `（${currentCatalog.modelFallback.using}）`
+                                : ''}
+                              で実行します
+                            </div>
+                          )}
                           <DropdownMenuRadioGroup
                             value={currentCatalog?.modelChoice ?? ''}
                             onValueChange={(value) => void handleComposerModel(value)}
@@ -11554,6 +11785,60 @@ export default function App(): React.JSX.Element {
                           </DropdownMenuRadioGroup>
                         </DropdownMenuContent>
                       </DropdownMenu>
+                      {currentCatalog?.effortAvailable && (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label="この会話のエフォート"
+                              title="この会話のエフォート（推論の深さ）"
+                              className="effort-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                            >
+                              <Brain className="size-3 shrink-0" />
+                              <span className="truncate">
+                                {currentCatalog.effortChoice
+                                  ? (currentCatalog.efforts.find(
+                                      (entry) => entry.value === currentCatalog.effortChoice
+                                    )?.label ?? currentCatalog.effortChoice)
+                                  : 'エフォート既定'}
+                              </span>
+                              <ChevronDown className="size-3 shrink-0" />
+                            </button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" className="w-72">
+                            <DropdownMenuLabel>この会話のエフォート</DropdownMenuLabel>
+                            <DropdownMenuRadioGroup
+                              value={currentCatalog.effortChoice ?? ''}
+                              onValueChange={(value) => void handleComposerEffort(value)}
+                            >
+                              <DropdownMenuRadioItem value="">
+                                <span className="flex flex-col">
+                                  <span>既定のエフォート</span>
+                                  <span className="text-xs text-muted-foreground">
+                                    Bot の設定
+                                    {current.effort
+                                      ? `（${current.effort}）`
+                                      : '（モデルの標準）'}
+                                    に従います
+                                  </span>
+                                </span>
+                              </DropdownMenuRadioItem>
+                              {currentCatalog.efforts.map((effort) => (
+                                <DropdownMenuRadioItem key={effort.value} value={effort.value}>
+                                  <span className="flex flex-col">
+                                    <span>{effort.label}</span>
+                                    {effort.description && (
+                                      <span className="text-xs text-muted-foreground">
+                                        {effort.description}
+                                      </span>
+                                    )}
+                                  </span>
+                                </DropdownMenuRadioItem>
+                              ))}
+                            </DropdownMenuRadioGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
                       <span className="flex-1" />
                       {currentBusy && (
                         <Button
