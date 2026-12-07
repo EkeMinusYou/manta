@@ -134,6 +134,7 @@ import {
   type ConversationTabId,
   type ConversationTabRef
 } from '@renderer/lib/conversation-tabs'
+import { repairFragmentedAssistantText } from '@renderer/lib/repair-fragmented-text'
 import type {
   AccountSummary,
   AccountUsage,
@@ -623,16 +624,26 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
       // one turn — segments split by a steering boundary or an
       // interleaved flush — rebuild as the ONE message the live
       // transcript showed, never one bubble per record. The live
-      // view concatenates raw, so the rebuild does the same.
+      // view concatenates raw, so the rebuild does the same. Each
+      // record's own text first passes the batch U repair: a record
+      // written before batch R carries per-delta paragraph breaks
+      // inside its text, and concatenating the raw records would
+      // keep them.
       const last = items[items.length - 1]
       if (last.kind === 'message') {
-        items[items.length - 1] = { ...last, text: last.text + entry.text }
+        items[items.length - 1] = {
+          ...last,
+          text: last.text + repairFragmentedAssistantText(entry.text)
+        }
       }
     } else {
       items.push({
         kind: 'message',
         role: entry.role,
-        text: entry.text,
+        text:
+          entry.role === 'assistant'
+            ? repairFragmentedAssistantText(entry.text)
+            : entry.text,
         ...(entry.at ? { at: entry.at } : {}),
         ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
         ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
@@ -5890,7 +5901,7 @@ function GroupView(props: {
                     {line.botName ?? memberName(line.botId)}
                   </span>
                   <div className="text-sm leading-relaxed text-chat-foreground select-text">
-                    <MarkdownMessage text={line.text} />
+                    <MarkdownMessage text={repairFragmentedAssistantText(line.text)} />
                   </div>
                 </div>
               ) : (
@@ -8015,16 +8026,23 @@ export default function App(): React.JSX.Element {
               ) {
                 // Coalesce consecutive assistant records of one turn
                 // into the single message the live view showed
-                // (batch R, BUG 2; same rule as journalToChatItems).
+                // (batch R, BUG 2; same rule as journalToChatItems),
+                // with the same batch U per-record repair.
                 const last = items[items.length - 1]
                 if (last.kind === 'message') {
-                  items[items.length - 1] = { ...last, text: last.text + entry.text }
+                  items[items.length - 1] = {
+                    ...last,
+                    text: last.text + repairFragmentedAssistantText(entry.text)
+                  }
                 }
               } else {
                 items.push({
                   kind: 'message',
                   role: entry.role,
-                  text: entry.text,
+                  text:
+                    entry.role === 'assistant'
+                      ? repairFragmentedAssistantText(entry.text)
+                      : entry.text,
                   ...(entry.at ? { at: entry.at } : {}),
                   ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
                   ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
