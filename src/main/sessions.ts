@@ -6439,6 +6439,8 @@ interface ChatRunState {
 interface GroupTurnRequest {
   group: BotGroupRecord
   prompt: string
+  /** This member's own staged copies of the owner's files (batch Y). */
+  attachments?: SessionAttachment[]
   onSettled: (reply: { text: string; failed: boolean }) => void
 }
 
@@ -7678,7 +7680,7 @@ export class SessionManager {
       { role: 'user', text: next.prompt, at: new Date().toISOString() },
       { threadId: groupThreadId(group.id) }
     )
-    this.getGroupSession(bot, group).send(next.prompt)
+    this.getGroupSession(bot, group).send(next.prompt, next.attachments)
   }
 
   /**
@@ -7691,6 +7693,7 @@ export class SessionManager {
     bot: BotDefinition,
     group: BotGroupRecord,
     prompt: string,
+    attachments: SessionAttachment[] | undefined,
     onSettled: (reply: { text: string; failed: boolean }) => void
   ): void {
     const key = this.threadKey(bot.name, groupThreadId(group.id))
@@ -7700,7 +7703,7 @@ export class SessionManager {
       state = { running: false, queue: [], failed: false }
       this.groupTurns.set(key, state)
     }
-    state.queue.push({ group, prompt, onSettled })
+    state.queue.push({ group, prompt, attachments, onSettled })
     this.dispatchGroupNext(bot, group)
   }
 

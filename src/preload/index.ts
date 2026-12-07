@@ -1,4 +1,10 @@
-import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'electron'
+import {
+  contextBridge,
+  ipcRenderer,
+  webFrame,
+  webUtils,
+  type IpcRendererEvent
+} from 'electron'
 
 /** The window's current zoom level, stepped by the zoom bridge methods. */
 let zoomLevel = 0
@@ -447,6 +453,14 @@ export interface MantaApi {
     scope?: ComposerScope
   ) => Promise<ComposerCatalog>
   pickAttachments: (botName: string) => Promise<SessionAttachment[]>
+  /**
+   * Resolve a dropped File to its local path (batch Y; Electron's
+   * webUtils — the only path a renderer File has). '' when the file
+   * has no local path (a virtual/browser file).
+   */
+  getPathForFile: (file: File) => string
+  /** Stage dropped files (already resolved to paths) for a bot. */
+  stageAttachments: (botName: string, paths: string[]) => Promise<SessionAttachment[]>
   clearConversation: (botName: string) => Promise<boolean>
   forkConversation: (botName: string) => Promise<boolean>
   compactConversation: (botName: string) => Promise<boolean>
@@ -596,7 +610,7 @@ export interface MantaApi {
   ) => Promise<BotGroupSummary[]>
   deleteGroup: (groupId: string) => Promise<BotGroupSummary[]>
   getGroupHistory: (groupId: string) => Promise<GroupJournalLine[]>
-  sendGroupMessage: (groupId: string, text: string) => Promise<void>
+  sendGroupMessage: (groupId: string, text: string, sourcePaths?: string[]) => Promise<void>
   onGroupEvent: (callback: (payload: GroupEventPayload) => void) => () => void
   listHostMcpServers: () => Promise<HostMcpServer[]>
   addHostMcpServer: (server: McpServerConfig) => Promise<HostMcpServer[]>
@@ -872,6 +886,11 @@ const api: MantaApi = {
     ) as Promise<ComposerCatalog>,
   pickAttachments: (botName) =>
     ipcRenderer.invoke('session:pickAttachments', botName) as Promise<SessionAttachment[]>,
+  getPathForFile: (file) => webUtils.getPathForFile(file),
+  stageAttachments: (botName, paths) =>
+    ipcRenderer.invoke('session:stageAttachments', botName, paths) as Promise<
+      SessionAttachment[]
+    >,
   clearConversation: (botName) =>
     ipcRenderer.invoke('session:clearConversation', botName) as Promise<boolean>,
   forkConversation: (botName) =>
@@ -1034,8 +1053,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('groups:delete', groupId) as Promise<BotGroupSummary[]>,
   getGroupHistory: (groupId) =>
     ipcRenderer.invoke('groups:history', groupId) as Promise<GroupJournalLine[]>,
-  sendGroupMessage: (groupId, text) =>
-    ipcRenderer.invoke('groups:send', groupId, text) as Promise<void>,
+  sendGroupMessage: (groupId, text, sourcePaths) =>
+    ipcRenderer.invoke('groups:send', groupId, text, sourcePaths) as Promise<void>,
   onGroupEvent: (callback) => {
     const handler = (_event: IpcRendererEvent, payload: GroupEventPayload): void =>
       callback(payload)

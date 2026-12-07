@@ -148,7 +148,7 @@ drifts out of shape.
 | --- | --- | --- |
 | sidebar bot reorder | reflected | Drag reorder in the bot list (batch G) |
 | account reorder | reflected | Up/down + drag order on the Accounts page (batch R) |
-| file drop into the composer | not-adopted | Attachments are picker-only today (batch F); the composer has no drop target — filed as a small finding in the batch X result |
+| file drop into the composer | reflected | All three composers (main / side / group) accept OS file drops over the whole conversation surface (batch Y, X-S1): the picker's staging intake for main and side; per-responder staging from source paths for groups. Non-file drags are never claimed |
 | workspace / worktree dragging | ADE-only | Orca drags workspaces and tabs between windows; Manta has neither |
 
 ## empty-state

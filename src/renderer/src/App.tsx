@@ -5394,6 +5394,19 @@ function SideChatTranscript(props: {
             >
               <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
                 <div className="break-words whitespace-pre-wrap">{item.text}</div>
+                {item.attachments && item.attachments.length > 0 && (
+                  <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
+                    {item.attachments.map((name) => (
+                      <span
+                        key={name}
+                        className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
+                      >
+                        <Paperclip className="size-3" />
+                        {name}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
               <MessageActions text={item.text} at={item.at} />
             </div>
@@ -5589,6 +5602,151 @@ function ModelEffortChips(props: {
 }
 
 /**
+ * The pending-attachment chips row, shared by the three composers
+ * (batch Y; the markup is the main composer's from batch F). Rows
+ * are anything with a name and a path: staged copies for the main
+ * and side composers, source paths for a group (whose staged copies
+ * are made per responder at delivery).
+ */
+function AttachmentChips(props: {
+  attachments: { name: string; path: string }[]
+  onRemove: (path: string) => void
+}): React.JSX.Element | null {
+  if (props.attachments.length === 0) return null
+  return (
+    <div className="attachment-chips flex flex-wrap gap-1 px-1 pb-1">
+      {props.attachments.map((attachment) => (
+        <span
+          key={attachment.path}
+          className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-foreground"
+        >
+          <FileText className="size-3 shrink-0" />
+          <span className="max-w-48 truncate">{attachment.name}</span>
+          <button
+            type="button"
+            aria-label={translate('{name} を外す', { name: attachment.name })}
+            className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+            onClick={() => props.onRemove(attachment.path)}
+          >
+            <X className="size-3" />
+          </button>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * The drop affordance shown while a file drag hovers a conversation
+ * surface (batch Y): Orca's native-chat drop overlay — a dashed
+ * card centered over the pane, pointer-transparent so the drag
+ * never interacts with it.
+ */
+function DropAttachOverlay(): React.JSX.Element {
+  return (
+    <div className="drop-overlay pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-chat-canvas/80">
+      <div className="flex flex-col items-center gap-1 rounded-xl border border-dashed border-foreground/30 bg-card px-8 py-5 text-center shadow-md">
+        <span className="mb-1 flex size-9 items-center justify-center rounded-full bg-foreground/10">
+          <Paperclip className="size-4" />
+        </span>
+        <span className="text-sm font-medium">{translate('ドロップして添付')}</span>
+        <span className="text-xs text-muted-foreground">
+          {translate('ファイルはコピーされ、メッセージに添付されます')}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Composer file drag-and-drop (batch Y) — Orca's native-chat drop
+ * contract at Manta's scale. A drag is claimed ONLY when its
+ * dataTransfer carries OS files (the `Files` type): dragover is
+ * prevented with a copy effect so the surface accepts the drop,
+ * and the drop delivers the files. Every other drag (text, links)
+ * is never intercepted — dragging text into the textarea keeps its
+ * native behavior, and an unclaimed file drop elsewhere is not
+ * this surface's business. The whole conversation surface (main,
+ * side, group) is the target, as Orca's whole pane is; the staged
+ * files join the conversation's pending attachments through the
+ * picker's own intake.
+ */
+function useFileDrop(onFiles: (files: File[]) => void): {
+  dragActive: boolean
+  dropProps: {
+    onDragEnter: (event: React.DragEvent) => void
+    onDragOver: (event: React.DragEvent) => void
+    onDragLeave: (event: React.DragEvent) => void
+    onDrop: (event: React.DragEvent) => void
+  }
+} {
+  const [dragActive, setDragActive] = useState(false)
+  const depthRef = useRef(0)
+  const callbackRef = useRef(onFiles)
+  useEffect(() => {
+    callbackRef.current = onFiles
+  }, [onFiles])
+  const reset = useCallback((): void => {
+    depthRef.current = 0
+    setDragActive(false)
+  }, [])
+  // A drag that ends outside the surface (or the window) must not
+  // leave the overlay up: document-level drop/dragend always reset.
+  useEffect(() => {
+    document.addEventListener('drop', reset)
+    document.addEventListener('dragend', reset)
+    return () => {
+      document.removeEventListener('drop', reset)
+      document.removeEventListener('dragend', reset)
+    }
+  }, [reset])
+  const isFileDrag = (event: React.DragEvent): boolean =>
+    Array.from(event.dataTransfer?.types ?? []).includes('Files')
+  return {
+    dragActive,
+    dropProps: {
+      onDragEnter: (event) => {
+        if (!isFileDrag(event)) return
+        event.preventDefault()
+        depthRef.current += 1
+        setDragActive(true)
+      },
+      onDragOver: (event) => {
+        if (!isFileDrag(event)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+      },
+      onDragLeave: (event) => {
+        if (!isFileDrag(event)) return
+        depthRef.current -= 1
+        if (depthRef.current <= 0) reset()
+      },
+      onDrop: (event) => {
+        if (!isFileDrag(event)) return
+        event.preventDefault()
+        const files = Array.from(event.dataTransfer?.files ?? [])
+        reset()
+        if (files.length > 0) callbackRef.current(files)
+      }
+    }
+  }
+}
+
+/** Resolve dropped files to local paths ('' = no local path, skipped). */
+function droppedFilePaths(files: File[]): string[] {
+  const paths: string[] = []
+  for (const file of files) {
+    try {
+      const path = window.manta.getPathForFile(file)
+      if (path) paths.push(path)
+    } catch {
+      // A virtual file may have no local path.
+    }
+  }
+  return paths
+}
+
+/**
  * One bot's side chat (batch K, G10): its own conversation — own
  * journal stream, own provider session — beside the home chat. The
  * header returns to the home conversation; the composer is the
@@ -5607,7 +5765,7 @@ function SideChatView(props: {
   onModel: (model: string) => void
   onEffort: (effort: string) => void
   onBack: () => void
-  onSend: (text: string) => void
+  onSend: (text: string, attachments: SessionAttachment[]) => void
   onStop: () => void
   onRename: (title: string) => void
   onDelete: () => void
@@ -5617,6 +5775,7 @@ function SideChatView(props: {
   onToggleTool: (id: string) => void
 }): React.JSX.Element {
   const [draft, setDraft] = useState('')
+  const [pendingAttachments, setPendingAttachments] = useState<SessionAttachment[]>([])
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -5636,7 +5795,9 @@ function SideChatView(props: {
   const send = (): void => {
     const text = draft.trim()
     if (!text) return
+    const attachments = pendingAttachments
     setDraft('')
+    setPendingAttachments([])
     // Auto-name (batch R): a still-default-titled chat with no
     // owner message yet takes its name from the first message.
     if (
@@ -5646,10 +5807,24 @@ function SideChatView(props: {
     ) {
       props.onRename(text.slice(0, 40))
     }
-    props.onSend(text)
+    props.onSend(text, attachments)
   }
+  // File drop (batch Y): the side surface is a drop target like
+  // the main one; files stage through the picker's intake into
+  // this chat's own pending attachments.
+  const drop = useFileDrop((files) => {
+    const paths = droppedFilePaths(files)
+    if (paths.length === 0) return
+    void window.manta
+      .stageAttachments(props.bot.name, paths)
+      .then((staged) =>
+        setPendingAttachments((prev) => [...prev, ...staged])
+      )
+      .catch(() => {})
+  })
   return (
-    <>
+    <div className="relative flex min-h-0 flex-1 flex-col" {...drop.dropProps}>
+      {drop.dragActive && <DropAttachOverlay />}
       <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
         <Button
           variant="ghost"
@@ -5741,6 +5916,12 @@ function SideChatView(props: {
       )}
       <div className="shrink-0 px-3 pb-3">
         <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          <AttachmentChips
+            attachments={pendingAttachments}
+            onRemove={(path) =>
+              setPendingAttachments((prev) => prev.filter((entry) => entry.path !== path))
+            }
+          />
           <div className="flex items-end gap-1.5">
             <Textarea
               value={draft}
@@ -5799,7 +5980,7 @@ function SideChatView(props: {
           )}
         </div>
       </div>
-    </>
+    </div>
   )
 }
 
@@ -5818,7 +5999,7 @@ function GroupView(props: {
   catalogs: Record<string, ComposerCatalog | null>
   onMemberModel: (botName: string, model: string) => void
   onMemberEffort: (botName: string, effort: string) => void
-  onSend: (text: string) => void
+  onSend: (text: string, sourcePaths: string[]) => void
   onApproval: (
     botName: string,
     requestId: string,
@@ -5834,6 +6015,10 @@ function GroupView(props: {
   onDelete: () => void
 }): React.JSX.Element {
   const [draft, setDraft] = useState('')
+  // Pending group attachments (batch Y): SOURCE paths + display
+  // names, not staged rows — the room owns no folder, and each
+  // responder's staged copy is made from the source at delivery.
+  const [pendingFiles, setPendingFiles] = useState<{ path: string; name: string }[]>([])
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const behavior = useContext(ChatBehaviorContext)
   // Find in this room (batch R): frontmost while mounted.
@@ -5850,9 +6035,33 @@ function GroupView(props: {
   const send = (): void => {
     const text = draft.trim()
     if (!text) return
+    const paths = pendingFiles.map((file) => file.path)
     setDraft('')
-    props.onSend(text)
+    setPendingFiles([])
+    props.onSend(text, paths)
   }
+  // File drop (batch Y): the room surface is a drop target like
+  // the other composers; dropped files join the draft as source
+  // paths (a file with no local path cannot be staged per member
+  // later, so it never becomes a chip).
+  const drop = useFileDrop((files) => {
+    const additions: { path: string; name: string }[] = []
+    for (const file of files) {
+      let path = ''
+      try {
+        path = window.manta.getPathForFile(file)
+      } catch {
+        path = ''
+      }
+      if (path) additions.push({ path, name: file.name })
+    }
+    if (additions.length > 0) {
+      setPendingFiles((prev) => [
+        ...prev.filter((entry) => !additions.some((a) => a.path === entry.path)),
+        ...additions
+      ])
+    }
+  })
   const mode = props.group.replyMode
   // Who would answer the current draft — the same computation the
   // send path runs (groups.ts responders: a @name mention in the
@@ -5878,7 +6087,8 @@ function GroupView(props: {
     ? (props.catalogs[recipient.name] ?? null)
     : null
   return (
-    <>
+    <div className="relative flex min-h-0 flex-1 flex-col" {...drop.dropProps}>
+      {drop.dragActive && <DropAttachOverlay />}
       <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
         <Users className="size-4 shrink-0 text-muted-foreground" />
         <span className="min-w-0 truncate text-sm font-medium text-foreground">
@@ -5940,6 +6150,19 @@ function GroupView(props: {
                 >
                   <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
                     <div className="break-words whitespace-pre-wrap">{line.text}</div>
+                    {line.attachments && line.attachments.length > 0 && (
+                      <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
+                        {line.attachments.map((name) => (
+                          <span
+                            key={name}
+                            className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
+                          >
+                            <Paperclip className="size-3" />
+                            {name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : line.role === 'assistant' ? (
@@ -6002,6 +6225,12 @@ function GroupView(props: {
       )}
       <div className="shrink-0 px-3 pb-3">
         <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          <AttachmentChips
+            attachments={pendingFiles}
+            onRemove={(path) =>
+              setPendingFiles((prev) => prev.filter((entry) => entry.path !== path))
+            }
+          />
           <div className="flex items-end gap-1.5">
             <Textarea
               value={draft}
@@ -6051,7 +6280,7 @@ function GroupView(props: {
           )}
         </div>
       </div>
-    </>
+    </div>
   )
 }
 
@@ -11049,21 +11278,41 @@ export default function App(): React.JSX.Element {
     await window.manta.releaseQueue(current.name)
   }
 
+  /** Append staged rows to a bot's pending attachments (one draft). */
+  const appendAttachments = (botName: string, staged: SessionAttachment[]): void => {
+    if (staged.length === 0) return
+    setPendingAttachments((prev) => ({
+      ...prev,
+      [botName]: [...(prev[botName] ?? []), ...staged]
+    }))
+  }
+
   const handlePickAttachments = async (): Promise<void> => {
     if (!current) return
     const botName = current.name
     try {
       const picked = await window.manta.pickAttachments(botName)
-      if (picked.length > 0) {
-        setPendingAttachments((prev) => ({
-          ...prev,
-          [botName]: [...(prev[botName] ?? []), ...picked]
-        }))
-      }
+      appendAttachments(botName, picked)
     } catch {
       // The picker is best-effort; nothing attaches on a failure.
     }
   }
+
+  // The main conversation's file drop (batch Y): the whole chat
+  // surface is the target, and dropped files stage through the
+  // picker's intake into the same pending-attachments draft.
+  const mainDrop = useFileDrop((files) => {
+    const botName = selectedRef.current
+    if (!botName) return
+    const paths = droppedFilePaths(files)
+    if (paths.length === 0) return
+    void window.manta
+      .stageAttachments(botName, paths)
+      .then((staged) => appendAttachments(botName, staged))
+      .catch(() => {
+        // Best-effort, like the picker: nothing attaches on a failure.
+      })
+  })
 
   const handleRemoveAttachment = (path: string): void => {
     if (!current) return
@@ -13772,9 +14021,13 @@ export default function App(): React.JSX.Element {
                   .then(() => loadGroupCatalog(activeGroup.id, botName))
                   .catch(() => {})
               }}
-              onSend={(text) => {
+              onSend={(text, sourcePaths) => {
                 void window.manta
-                  .sendGroupMessage(activeGroup.id, text)
+                  .sendGroupMessage(
+                    activeGroup.id,
+                    text,
+                    sourcePaths.length > 0 ? sourcePaths : undefined
+                  )
                   .catch(() => {})
               }}
               onApproval={(botName, requestId, decision) => {
@@ -13833,9 +14086,14 @@ export default function App(): React.JSX.Element {
                   .catch(() => {})
               }}
               onBack={() => openChat(current.name, null)}
-              onSend={(text) => {
+              onSend={(text, attachments) => {
                 void window.manta
-                  .sendChatMessage(current.name, currentChat.id, text)
+                  .sendChatMessage(
+                    current.name,
+                    currentChat.id,
+                    text,
+                    attachments.length > 0 ? attachments : undefined
+                  )
                   .catch(() => {})
               }}
               onStop={() => {
@@ -13876,9 +14134,11 @@ export default function App(): React.JSX.Element {
         ) : current ? (
           <>
           <div
-            className="chat-appearance flex min-w-0 flex-1 flex-col"
+            className="chat-appearance relative flex min-w-0 flex-1 flex-col"
             style={chatAppearanceStyle}
+            {...mainDrop.dropProps}
           >
+            {mainDrop.dragActive && <DropAttachOverlay />}
             <div className="chat-header flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
               {/* Identity chip: Orca's BotHomeBanner pill (avatar + name +
                   status note) at the bar's left — Manta's header is a bar,
@@ -14827,27 +15087,10 @@ export default function App(): React.JSX.Element {
                         ))}
                       </div>
                     )}
-                    {currentAttachments.length > 0 && (
-                      <div className="attachment-chips flex flex-wrap gap-1 px-1 pb-1">
-                        {currentAttachments.map((attachment) => (
-                          <span
-                            key={attachment.path}
-                            className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-foreground"
-                          >
-                            <FileText className="size-3 shrink-0" />
-                            <span className="max-w-48 truncate">{attachment.name}</span>
-                            <button
-                              type="button"
-                              aria-label={translate('{name} を外す', { name: attachment.name })}
-                              className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-                              onClick={() => handleRemoveAttachment(attachment.path)}
-                            >
-                              <X className="size-3" />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    <AttachmentChips
+                      attachments={currentAttachments}
+                      onRemove={handleRemoveAttachment}
+                    />
                     <textarea
                       value={draft}
                       spellCheck={chatBehavior.composerSpellcheck}

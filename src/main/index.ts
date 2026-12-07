@@ -213,7 +213,7 @@ import {
   type QuestionAnswers,
   type SessionAttachment
 } from './sessions'
-import { stageAttachmentFile, validateAttachments } from './attachments'
+import { stageAttachmentFiles, validateAttachments } from './attachments'
 import {
   catalogModels,
   defaultModelOf,
@@ -484,8 +484,8 @@ const groups = new GroupManager({
   onLine: (group, line) => {
     broadcast('group:event', { groupId: group.id, line })
   },
-  deliver: (bot, group, prompt, onSettled) => {
-    sessions.sendGroupTurn(bot, group, prompt, onSettled)
+  deliver: (bot, group, prompt, attachments, onSettled) => {
+    sessions.sendGroupTurn(bot, group, prompt, attachments, onSettled)
   }
 })
 
@@ -1337,17 +1337,22 @@ void app.whenReady().then(() => {
       ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
       : await dialog.showOpenDialog({ ...options, properties: [...options.properties] })
     if (result.canceled) return []
-    const staged: SessionAttachment[] = []
-    for (const path of result.filePaths) {
-      try {
-        staged.push(stageAttachmentFile(bot.name, path))
-      } catch {
-        // Oversized or unreadable: skipped; the picker stays honest
-        // about what actually got attached (the chips show the rest).
-      }
-    }
-    return staged
+    return stageAttachmentFiles(bot.name, result.filePaths)
   })
+  // Composer drag-and-drop (batch Y): the renderer resolves dropped
+  // files to local paths (webUtils.getPathForFile in the preload)
+  // and stages them here — the same intake loop as the picker, so a
+  // drop and a pick validate, cap and skip identically.
+  ipcMain.handle(
+    'session:stageAttachments',
+    (_event, botName: string, paths: string[]): SessionAttachment[] => {
+      const bot = findBot(botName)
+      const clean = Array.isArray(paths)
+        ? paths.filter((path): path is string => typeof path === 'string' && path.length > 0)
+        : []
+      return stageAttachmentFiles(bot.name, clean)
+    }
+  )
   ipcMain.handle('session:clearConversation', (_event, botName: string) => {
     return sessions.clearConversation(findBot(botName))
   })
@@ -2126,10 +2131,16 @@ void app.whenReady().then(() => {
     if (!getGroup(groupId)) return []
     return loadGroupJournal(groupId)
   })
-  ipcMain.handle('groups:send', (_event, groupId: string, text: string) => {
-    assertBotsEnabled()
-    groups.send(groupId, text)
-  })
+  ipcMain.handle(
+    'groups:send',
+    (_event, groupId: string, text: string, sourcePaths?: string[]) => {
+      assertBotsEnabled()
+      const clean = Array.isArray(sourcePaths)
+        ? sourcePaths.filter((path): path is string => typeof path === 'string' && path.length > 0)
+        : undefined
+      groups.send(groupId, text, clean)
+    }
+  )
 
   ipcMain.handle('mcp:list', (): HostMcpServer[] => listHostMcpServers())
   ipcMain.handle('mcp:add', (_event, raw: unknown): HostMcpServer[] => {

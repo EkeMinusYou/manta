@@ -66,6 +66,46 @@ export function stageAttachmentFile(botName: string, sourcePath: string): Sessio
 }
 
 /**
+ * Stage a batch of source paths — the one intake loop behind the
+ * file picker AND composer drag-and-drop (batch Y): a path that
+ * fails validation (not a file, oversize, unreadable) is skipped,
+ * never fatal, and the caller shows what actually attached (the
+ * chips), so both intakes refuse in exactly the same way.
+ */
+export function stageAttachmentFiles(botName: string, sourcePaths: string[]): SessionAttachment[] {
+  const staged: SessionAttachment[] = []
+  for (const sourcePath of sourcePaths) {
+    try {
+      staged.push(stageAttachmentFile(botName, sourcePath))
+    } catch {
+      // Skipped — see the picker's contract above.
+    }
+  }
+  return staged
+}
+
+/**
+ * The display names of the source paths that WOULD stage (same
+ * checks as stageAttachmentFile, without copying). Group sends
+ * journal the owner's line before the responders are known — the
+ * room's transcript names these files, and each responder's own
+ * staged copy is made from the source path at delivery time.
+ */
+export function attachmentSourceNames(sourcePaths: string[]): string[] {
+  const names: string[] = []
+  for (const sourcePath of sourcePaths) {
+    try {
+      const stat = statSync(sourcePath)
+      if (!stat.isFile() || stat.size > MAX_ATTACHMENT_BYTES) continue
+      names.push(basename(sourcePath))
+    } catch {
+      // Unreadable paths name nothing.
+    }
+  }
+  return names
+}
+
+/**
  * Keep only attachment rows whose paths really are staged files of
  * this bot. The renderer echoes back what the picker returned; this
  * is the boundary that keeps a crafted row from pointing a session

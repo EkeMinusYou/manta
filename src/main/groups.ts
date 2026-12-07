@@ -11,6 +11,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { getBotById, mantaHome, type BotDefinition } from './bots'
+import { attachmentSourceNames, stageAttachmentFiles } from './attachments'
+import type { SessionAttachment } from './sessions'
 import { sliceAtCodeUnitLimit } from './text-slice'
 
 /**
@@ -60,6 +62,13 @@ export interface GroupJournalLine {
   botId?: string
   botName?: string
   text: string
+  /**
+   * Names of the files the owner attached to a user line (batch Y).
+   * Names only: the room has no folder of its own — each responder
+   * receives its own staged copy, made from the source path at
+   * delivery time, inside its own attachments directory.
+   */
+  attachments?: string[]
   at: string
 }
 
@@ -260,6 +269,10 @@ export function loadGroupJournal(id: string): GroupJournalLine[] {
           ...(typeof parsed.botId === 'string' ? { botId: parsed.botId } : {}),
           ...(typeof parsed.botName === 'string' ? { botName: parsed.botName } : {}),
           text: parsed.text,
+          ...(Array.isArray(parsed.attachments) &&
+          parsed.attachments.every((name) => typeof name === 'string')
+            ? { attachments: parsed.attachments }
+            : {}),
           at: typeof parsed.at === 'string' ? parsed.at : ''
         })
       }
@@ -291,6 +304,7 @@ export interface GroupHooks {
     bot: BotDefinition,
     group: BotGroupRecord,
     prompt: string,
+    attachments: SessionAttachment[] | undefined,
     onSettled: (reply: { text: string; failed: boolean }) => void
   ) => void
 }
@@ -301,7 +315,10 @@ export interface GroupHooks {
  * round queues behind it, in order.
  */
 export class GroupManager {
-  private rounds = new Map<string, { queue: string[]; running: boolean }>()
+  private rounds = new Map<
+    string,
+    { queue: { text: string; sourcePaths?: string[] }[]; running: boolean }
+  >()
 
   constructor(private hooks: GroupHooks) {}
 
@@ -334,20 +351,29 @@ export class GroupManager {
   /**
    * The owner speaks in a group. The line is journaled at once; the
    * round it opens runs in the background (or queues behind the round
-   * in flight).
+   * in flight). Attachments arrive as SOURCE paths (batch Y): the
+   * journal names the files that pass the staging checks, and each
+   * responder's staged copy is made from the source at delivery —
+   * the room itself owns no folder a file could be staged into.
    */
-  send(groupId: string, text: string): void {
+  send(groupId: string, text: string, sourcePaths?: string[]): void {
     const group = getGroup(groupId)
     if (!group) throw new Error(`Unknown group: ${groupId}`)
     const trimmed = text.trim()
     if (!trimmed) throw new Error('A message is required.')
-    this.append(group, { role: 'user', text: trimmed, at: new Date().toISOString() })
+    const names = sourcePaths && sourcePaths.length > 0 ? attachmentSourceNames(sourcePaths) : []
+    this.append(group, {
+      role: 'user',
+      text: trimmed,
+      ...(names.length > 0 ? { attachments: names } : {}),
+      at: new Date().toISOString()
+    })
     let state = this.rounds.get(groupId)
     if (!state) {
       state = { queue: [], running: false }
       this.rounds.set(groupId, state)
     }
-    state.queue.push(trimmed)
+    state.queue.push({ text: trimmed, ...(sourcePaths ? { sourcePaths } : {}) })
     if (!state.running) this.runNext(group)
   }
 
@@ -396,11 +422,12 @@ export class GroupManager {
   private runNext(group: BotGroupRecord): void {
     const state = this.rounds.get(group.id)
     if (!state) return
-    const text = state.queue.shift()
-    if (text === undefined) {
+    const next = state.queue.shift()
+    if (next === undefined) {
       state.running = false
       return
     }
+    const text = next.text
     state.running = true
     const fresh = getGroup(group.id) ?? group
     const targets = this.responders(fresh, text)
@@ -446,7 +473,17 @@ export class GroupManager {
         )
       }
       promptLines.push('', 'Answer as yourself, briefly, for the whole room.')
-      this.hooks.deliver(bot, fresh, promptLines.join('\n'), (reply) => {
+      // This member's own staged copies of the owner's files (batch
+      // Y): staged now, from the source paths, into THIS bot's
+      // attachments directory — the containment rule is per bot, so
+      // a room attachment is one copy per responder, never a shared
+      // path handed across bots. A file that fails staging for this
+      // bot simply doesn't ride along for it (the picker's rule).
+      const attachments =
+        next.sourcePaths && next.sourcePaths.length > 0
+          ? stageAttachmentFiles(bot.name, next.sourcePaths)
+          : undefined
+      this.hooks.deliver(bot, fresh, promptLines.join('\n'), attachments, (reply) => {
         if (reply.failed) {
           this.append(fresh, {
             role: 'system',
