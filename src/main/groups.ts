@@ -354,6 +354,25 @@ export class GroupManager {
     this.hooks.onLine?.(group, line)
   }
 
+  /**
+   * Record a system line in a room on a member's behalf (batch N):
+   * a member session's own notices — above all the unknown-model
+   * fallback notice — belong in the room's transcript, attributed
+   * to the member, the same way a paused or failed member already
+   * lands here. The session manager forwards the notice; the host
+   * (index.ts) hands it over through this method.
+   */
+  noteSystem(groupId: string, botName: string, text: string): void {
+    const group = getGroup(groupId)
+    if (!group) return
+    this.append(group, {
+      role: 'system',
+      botName,
+      text,
+      at: new Date().toISOString()
+    })
+  }
+
   /** The members who answer this message, in reply order. */
   private responders(group: BotGroupRecord, text: string): BotDefinition[] {
     const members = group.memberBotIds

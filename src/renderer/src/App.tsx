@@ -137,6 +137,7 @@ import type {
   CreateGroupInput,
   DecisionGate,
   DispatchSummary,
+  EffortOption,
   FailureInfo,
   GroupJournalLine,
   HostMcpServer,
@@ -144,6 +145,7 @@ import type {
   LoginTarget,
   McpServerConfig,
   MemoryUpkeepView,
+  ModelOption,
   OrchestrationSettings,
   PermissionChoice,
   PermissionMode,
@@ -668,6 +670,79 @@ function SidebarResizeHandle(props: {
         }
       }}
       onDoubleClick={() => props.onCommit(SIDEBAR_WIDTH_DEFAULT)}
+    />
+  )
+}
+
+/**
+ * The right Bot panel's drag range and factory width (batch Q).
+ * The panel was ported at a fixed w-80; the QA surface loop flagged
+ * it (R6) — Orca's right sidebar drags too (its layout constants
+ * hold RIGHT_SIDEBAR_MIN/MAX_WIDTH). The main process clamps the
+ * persisted value to the same range (settings.ts PANEL_WIDTH_*);
+ * the numbers are duplicated here, as the sidebar's are.
+ */
+const PANEL_WIDTH_DEFAULT = 320
+const PANEL_WIDTH_MIN = 240
+const PANEL_WIDTH_MAX = 560
+
+function clampPanelWidth(width: number): number {
+  if (!Number.isFinite(width)) return PANEL_WIDTH_DEFAULT
+  return Math.min(PANEL_WIDTH_MAX, Math.max(PANEL_WIDTH_MIN, Math.round(width)))
+}
+
+/**
+ * The drag handle on the Bot panel's left edge (batch Q): the
+ * SidebarResizeHandle's mirror — pointer drag resizes live (the
+ * panel grows as the edge moves left), the drop commits (and
+ * persists), arrow keys move the edge, a double-click returns to
+ * the factory width.
+ */
+function PanelResizeHandle(props: {
+  width: number
+  onResize: (width: number) => void
+  onCommit: (width: number) => void
+}): React.JSX.Element {
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="パネルの幅を変える"
+      title="ドラッグでパネルの幅を変えられます"
+      tabIndex={0}
+      className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize touch-none outline-none hover:bg-primary/30 focus-visible:bg-primary/40"
+      onPointerDown={(event) => {
+        event.preventDefault()
+        dragRef.current = { startX: event.clientX, startWidth: props.width }
+        const move = (moveEvent: PointerEvent): void => {
+          const drag = dragRef.current
+          if (!drag) return
+          props.onResize(
+            clampPanelWidth(drag.startWidth + (drag.startX - moveEvent.clientX))
+          )
+        }
+        const up = (upEvent: PointerEvent): void => {
+          const drag = dragRef.current
+          dragRef.current = null
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', up)
+          if (drag) {
+            props.onCommit(
+              clampPanelWidth(drag.startWidth + (drag.startX - upEvent.clientX))
+            )
+          }
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          event.preventDefault()
+          props.onCommit(props.width + (event.key === 'ArrowLeft' ? 8 : -8))
+        }
+      }}
+      onDoubleClick={() => props.onCommit(PANEL_WIDTH_DEFAULT)}
     />
   )
 }
@@ -2517,10 +2592,10 @@ function NeedsYouSection(props: {
   const visible = folds && !expanded ? ordered.slice(0, cap) : ordered
   const hidden = ordered.length - visible.length
   return (
-    <section className="needs-you flex flex-col gap-0.5" aria-label="Needs you">
+    <section className="needs-you flex flex-col gap-0.5" aria-label="対応待ち">
       <div className="flex h-7 min-w-0 items-center gap-1 pr-2 pl-2">
         <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
-          Needs you
+          対応待ち
         </h3>
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
           {ordered.length}
@@ -3437,6 +3512,12 @@ function BotPanel(props: {
   onMemoryUndo: (rowId: string) => void
   onOpenSettings: () => void
   onTogglePaused: () => void
+  /** Batch Q: the panel's persisted width and its drag plumbing. */
+  width: number
+  onResizePanel: (width: number) => void
+  onCommitPanelWidth: (width: number) => void
+  /** The bot's stored model resolved to a display label (batch Q). */
+  modelLabel: string | null
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -3464,9 +3545,15 @@ function BotPanel(props: {
   )
   return (
     <aside
-      className="bot-panel flex w-80 shrink-0 flex-col border-l border-border bg-sidebar"
+      className="bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar"
+      style={{ width: props.width }}
       aria-label={`${bot.name} のパネル`}
     >
+      <PanelResizeHandle
+        width={props.width}
+        onResize={props.onResizePanel}
+        onCommit={props.onCommitPanelWidth}
+      />
       <div
         className="flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
@@ -3774,7 +3861,7 @@ function BotPanel(props: {
                     Icon: Bot,
                     title: 'エージェント',
                     value: bot.model
-                      ? `${agentLabel(bot.agent)} · ${bot.model}`
+                      ? `${agentLabel(bot.agent)} · ${props.modelLabel ?? '既定のモデル'}`
                       : agentLabel(bot.agent)
                   },
                   {
@@ -4496,10 +4583,172 @@ function SideChatTranscript(props: {
 }
 
 /**
+ * A stored model id's display label through the resolved catalog
+ * (batch Q): the live row's label, the fallback row's label when
+ * the stored id is unknown to the account, and 「既定のモデル」
+ * when nothing resolves it — the raw id is never rendered.
+ */
+function modelDisplayLabel(
+  catalog: ComposerCatalog | null | undefined,
+  model: string | null
+): string | null {
+  if (!model) return null
+  if (catalog?.modelFallback) return catalog.modelFallback.using ?? '既定のモデル'
+  return catalog?.models.find((row) => row.id === model)?.label ?? '既定のモデル'
+}
+
+/**
+ * The model + effort picker chips (batch F/M for the main composer;
+ * shared since batch N). One component, three composers: the main
+ * conversation, a side chat, and — for the single bot that would
+ * answer — a group room. Every surface feeds it that conversation's
+ * own catalog and writes back through that conversation's own
+ * setters, so a chip never displays one conversation's choice while
+ * steering another's session. `subject` names whose choices these
+ * are in the labels (この会話 / the member bot's name in a group),
+ * so a group chip never reads as a room-wide setting.
+ */
+function ModelEffortChips(props: {
+  catalog: ComposerCatalog | null
+  botModel: string | null
+  botEffort: string | null
+  subject: string
+  onModel: (model: string) => void
+  onEffort: (effort: string) => void
+}): React.JSX.Element {
+  const catalog = props.catalog
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            aria-label={`${props.subject}のモデル`}
+            title={`${props.subject}のモデル`}
+            className="model-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            <span className="truncate">
+              {catalog?.modelFallback
+                ? (catalog.modelFallback.using ?? '既定のモデル')
+                : catalog?.modelChoice
+                  ? (catalog.models.find(
+                      (model) => model.id === catalog.modelChoice
+                    )?.label ?? '既定のモデル')
+                  : '既定のモデル'}
+            </span>
+            <ChevronDown className="size-3 shrink-0" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-72">
+          <DropdownMenuLabel>{props.subject}のモデル</DropdownMenuLabel>
+          {catalog?.modelFallback && (
+            <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
+              「{catalog.modelFallback.stored}
+              」はこのアカウントでは使えないため、既定のモデル
+              {catalog.modelFallback.using
+                ? `（${catalog.modelFallback.using}）`
+                : ''}
+              で実行します
+            </div>
+          )}
+          <DropdownMenuRadioGroup
+            value={catalog?.modelChoice ?? ''}
+            onValueChange={(value) => props.onModel(value)}
+          >
+            <DropdownMenuRadioItem value="">
+              <span className="flex flex-col">
+                <span>既定のモデル</span>
+                <span className="text-xs text-muted-foreground">
+                  Bot の設定
+                  {props.botModel ? `（${props.botModel}）` : '（エージェント標準）'}
+                  に従います
+                </span>
+              </span>
+            </DropdownMenuRadioItem>
+            {(catalog?.models ?? []).map((model) => (
+              <DropdownMenuRadioItem key={model.id} value={model.id}>
+                <span className="flex flex-col">
+                  <span>{model.label}</span>
+                  {model.description && (
+                    <span className="text-xs text-muted-foreground">
+                      {model.description}
+                    </span>
+                  )}
+                </span>
+              </DropdownMenuRadioItem>
+            ))}
+            {catalog?.modelChoice &&
+              !catalog.models.some((model) => model.id === catalog.modelChoice) && (
+                <DropdownMenuRadioItem value={catalog.modelChoice}>
+                  {catalog.modelChoice}
+                </DropdownMenuRadioItem>
+              )}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {catalog?.effortAvailable && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={`${props.subject}のエフォート`}
+              title={`${props.subject}のエフォート（推論の深さ）`}
+              className="effort-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <Brain className="size-3 shrink-0" />
+              <span className="truncate">
+                {catalog.effortChoice
+                  ? (catalog.efforts.find(
+                      (entry) => entry.value === catalog.effortChoice
+                    )?.label ?? 'エフォート既定')
+                  : 'エフォート既定'}
+              </span>
+              <ChevronDown className="size-3 shrink-0" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-72">
+            <DropdownMenuLabel>{props.subject}のエフォート</DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={catalog.effortChoice ?? ''}
+              onValueChange={(value) => props.onEffort(value)}
+            >
+              <DropdownMenuRadioItem value="">
+                <span className="flex flex-col">
+                  <span>既定のエフォート</span>
+                  <span className="text-xs text-muted-foreground">
+                    Bot の設定
+                    {props.botEffort ? `（${props.botEffort}）` : '（モデルの標準）'}
+                    に従います
+                  </span>
+                </span>
+              </DropdownMenuRadioItem>
+              {catalog.efforts.map((effort) => (
+                <DropdownMenuRadioItem key={effort.value} value={effort.value}>
+                  <span className="flex flex-col">
+                    <span>{effort.label}</span>
+                    {effort.description && (
+                      <span className="text-xs text-muted-foreground">
+                        {effort.description}
+                      </span>
+                    )}
+                  </span>
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </>
+  )
+}
+
+/**
  * One bot's side chat (batch K, G10): its own conversation — own
  * journal stream, own provider session — beside the home chat. The
  * header returns to the home conversation; the composer is the
- * chat's own (drafts, queue and catalog belong to the home chat).
+ * chat's own, with its own model/effort catalog since batch N (the
+ * choices persist on the chat's record; drafts and queue remain
+ * per-surface renderer state).
  */
 function SideChatView(props: {
   bot: BotSummary
@@ -4508,6 +4757,9 @@ function SideChatView(props: {
   busy: boolean
   approvals: PendingApproval[]
   questions: PendingQuestion[]
+  catalog: ComposerCatalog | null
+  onModel: (model: string) => void
+  onEffort: (effort: string) => void
   onBack: () => void
   onSend: (text: string) => void
   onStop: () => void
@@ -4624,41 +4876,55 @@ function SideChatView(props: {
         </div>
       )}
       <div className="shrink-0 px-3 pb-3">
-        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) items-end gap-1.5 rounded-xl border border-border bg-card p-1.5">
-          <Textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                send()
-              }
-            }}
-            placeholder={`${props.chat.title} に送信`}
-            aria-label="サイド会話へのメッセージ"
-            className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-            rows={1}
-          />
-          {props.busy ? (
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          <div className="flex items-end gap-1.5">
+            <Textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  send()
+                }
+              }}
+              placeholder={`${props.chat.title} に送信`}
+              aria-label="サイド会話へのメッセージ"
+              className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+              rows={1}
+            />
+            {props.busy ? (
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="停止"
+                title="停止"
+                onClick={props.onStop}
+              >
+                <Square />
+              </Button>
+            ) : null}
             <Button
               size="icon-sm"
-              variant="ghost"
-              aria-label="停止"
-              title="停止"
-              onClick={props.onStop}
+              aria-label="送信"
+              title="送信"
+              disabled={!draft.trim()}
+              onClick={send}
             >
-              <Square />
+              <ArrowUp />
             </Button>
-          ) : null}
-          <Button
-            size="icon-sm"
-            aria-label="送信"
-            title="送信"
-            disabled={!draft.trim()}
-            onClick={send}
-          >
-            <ArrowUp />
-          </Button>
+          </div>
+          {props.catalog && (
+            <div className="flex items-center gap-1.5 px-0.5">
+              <ModelEffortChips
+                catalog={props.catalog}
+                botModel={props.bot.model}
+                botEffort={props.bot.effort}
+                subject="この会話"
+                onModel={props.onModel}
+                onEffort={props.onEffort}
+              />
+            </div>
+          )}
         </div>
       </div>
     </>
@@ -4677,6 +4943,9 @@ function GroupView(props: {
   lines: GroupJournalLine[]
   approvals: (PendingApproval & { botName: string })[]
   questions: (PendingQuestion & { botName: string })[]
+  catalogs: Record<string, ComposerCatalog | null>
+  onMemberModel: (botName: string, model: string) => void
+  onMemberEffort: (botName: string, effort: string) => void
   onSend: (text: string) => void
   onApproval: (
     botName: string,
@@ -4707,6 +4976,29 @@ function GroupView(props: {
     props.onSend(text)
   }
   const mode = props.group.replyMode
+  // Who would answer the current draft — the same computation the
+  // send path runs (groups.ts responders: a @name mention in the
+  // text narrows first, then the reply mode). Model and effort
+  // belong to one bot, so the chips show only while exactly one
+  // member would answer (Orca's group composer rule), and they edit
+  // that member's conversation in this room — never a room-wide
+  // setting.
+  const memberBots = props.group.memberBotIds
+    .map((id) => props.bots.find((bot) => bot.id === id))
+    .filter((bot): bot is BotSummary => bot !== undefined)
+  const mentioned = memberBots.filter((bot) => draft.includes(`@${bot.name}`))
+  const audience =
+    mentioned.length > 0
+      ? mentioned
+      : mode.kind === 'bot'
+        ? memberBots.filter((bot) => bot.id === mode.botId)
+        : mode.kind === 'mentions'
+          ? []
+          : memberBots
+  const recipient = audience.length === 1 ? audience[0]! : null
+  const recipientCatalog = recipient
+    ? (props.catalogs[recipient.name] ?? null)
+    : null
   return (
     <>
       <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
@@ -4814,30 +5106,47 @@ function GroupView(props: {
         </div>
       )}
       <div className="shrink-0 px-3 pb-3">
-        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) items-end gap-1.5 rounded-xl border border-border bg-card p-1.5">
-          <Textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                send()
-              }
-            }}
-            placeholder={`${props.group.name} に送信（@Bot名 でメンション）`}
-            aria-label="グループへのメッセージ"
-            className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-            rows={1}
-          />
-          <Button
-            size="icon-sm"
-            aria-label="送信"
-            title="送信"
-            disabled={!draft.trim() || props.group.busy}
-            onClick={send}
-          >
-            <ArrowUp />
-          </Button>
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          <div className="flex items-end gap-1.5">
+            <Textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  send()
+                }
+              }}
+              placeholder={`${props.group.name} に送信（@Bot名 でメンション）`}
+              aria-label="グループへのメッセージ"
+              className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+              rows={1}
+            />
+            <Button
+              size="icon-sm"
+              aria-label="送信"
+              title="送信"
+              disabled={!draft.trim() || props.group.busy}
+              onClick={send}
+            >
+              <ArrowUp />
+            </Button>
+          </div>
+          {recipient && recipientCatalog && (
+            <div className="flex items-center gap-1.5 px-0.5">
+              <ModelEffortChips
+                catalog={recipientCatalog}
+                botModel={recipient.model}
+                botEffort={recipient.effort}
+                subject={recipient.name}
+                onModel={(model) => props.onMemberModel(recipient.name, model)}
+                onEffort={(effort) => props.onMemberEffort(recipient.name, effort)}
+              />
+              <span className="truncate text-2xs text-muted-foreground">
+                {recipient.name} が応答します
+              </span>
+            </div>
+          )}
         </div>
       </div>
     </>
@@ -5051,7 +5360,10 @@ function HostMcpPage(props: {
       title="MCP サーバー"
       description="ホストに登録した MCP サーバーです。Bot ごとに「ホストの MCP サーバーを使う」をオンにした Bot にだけ渡されます。ここで無効にすると、どの Bot にも渡されません。"
     >
-      <SettingsGroup title="サーバー">
+      <SettingsGroup
+        title="サーバー"
+        description="登録済みのサーバー一覧です。有効・無効の切り替えと削除、新しいサーバーの追加はここで行います。"
+      >
         {props.servers.map((server) => (
           <SettingsRow
             key={server.id}
@@ -5172,7 +5484,10 @@ function OrchestrationPage(props: {
       title="ワーカー連携"
       description="ワーカーの階層と、調整役 Bot の権限に関するホスト全体の設定です（オーケストレーション設定）。"
     >
-      <SettingsGroup title="ワーカー">
+      <SettingsGroup
+        title="ワーカー"
+        description="ワーカーの階層の深さと、調整役 Bot がワーカーの承認に答えられる範囲を決めます。"
+      >
         <SettingsRow
           label="ワーカーの最大の深さ"
           description="Bot → ワーカー → ヘルパー…と委任できる段数。これを超える開始は拒否されます。"
@@ -5239,6 +5554,12 @@ export default function App(): React.JSX.Element {
   const [createModelOptions, setCreateModelOptions] = useState<
     { value: string; label: string }[]
   >([])
+  /** The dialog's resolved model rows, kept whole for their effort lists (batch N). */
+  const [createModelRows, setCreateModelRows] = useState<ModelOption[]>([])
+  /** The provider's effort ladder from the catalog call (batch N). */
+  const [createEffortLadder, setCreateEffortLadder] = useState<EffortOption[]>([])
+  /** The creation dialog's effort choice (batch N); '' is the model's own default. */
+  const [createEffort, setCreateEffort] = useState('')
   /** The bot template picked in the creation dialog, if any (G14). */
   const [appliedTemplate, setAppliedTemplate] = useState<BotTemplateSeed | null>(null)
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false)
@@ -5492,6 +5813,24 @@ export default function App(): React.JSX.Element {
     const clamped = clampSidebarWidth(width)
     setSidebarWidth(clamped)
     void window.manta.setSidebarWidth(clamped).catch(() => undefined)
+  }
+  /**
+   * The right Bot panel's width in px (batch Q): the sidebar
+   * width's twin — persisted in the host settings (settings.ts),
+   * dragged live, committed on drop through the IPC, which clamps
+   * to the same range.
+   */
+  const [panelWidth, setPanelWidth] = useState(PANEL_WIDTH_DEFAULT)
+  useEffect(() => {
+    void window.manta
+      .getPanelWidth()
+      .then((width) => setPanelWidth(clampPanelWidth(width)))
+      .catch(() => undefined)
+  }, [])
+  const commitPanelWidth = (width: number): void => {
+    const clamped = clampPanelWidth(width)
+    setPanelWidth(clamped)
+    void window.manta.setPanelWidth(clamped).catch(() => undefined)
   }
   /** Whether the first bot-list load has landed (skeleton rows until then). */
   const [botsLoaded, setBotsLoaded] = useState(false)
@@ -6410,6 +6749,54 @@ export default function App(): React.JSX.Element {
     if (selected) void loadCatalog(selected)
   }, [selected, loadCatalog])
 
+  // Scoped catalogs (batch N): a side chat's catalog and each group
+  // member's group-thread catalog, keyed like the views' own state
+  // (`bot\nchat` / `group\nbot`). They load when the surface opens;
+  // a pick reloads its own catalog so the chips show the new choice
+  // (and any fallback note) at once.
+  const [chatCatalogs, setChatCatalogs] = useState<Record<string, ComposerCatalog>>({})
+  const [groupCatalogs, setGroupCatalogs] = useState<Record<string, ComposerCatalog>>({})
+  /**
+   * Model catalogs for worker definitions (batch Q): a worker's
+   * stored model id is displayed resolved through the catalog of
+   * the worker's own agent+account (bots:modelCatalog), keyed
+   * `agent\naccount`; the settings worker rows read their labels
+   * from here and never render the raw id.
+   */
+  const [workerModelCatalogs, setWorkerModelCatalogs] = useState<
+    Record<string, ModelOption[]>
+  >({})
+
+  const loadChatCatalog = useCallback(
+    async (botName: string, chatId: string): Promise<void> => {
+      try {
+        const catalog = await window.manta.getComposerCatalog(botName, { chatId })
+        setChatCatalogs((prev) => ({
+          ...prev,
+          [`${botName}\n${chatId}`]: catalog
+        }))
+      } catch {
+        // The chat still works without a catalog (no chips shown).
+      }
+    },
+    []
+  )
+
+  const loadGroupCatalog = useCallback(
+    async (groupId: string, botName: string): Promise<void> => {
+      try {
+        const catalog = await window.manta.getComposerCatalog(botName, { groupId })
+        setGroupCatalogs((prev) => ({
+          ...prev,
+          [`${groupId}\n${botName}`]: catalog
+        }))
+      } catch {
+        // The room still works without a catalog (no chips shown).
+      }
+    },
+    []
+  )
+
   // -- Batch K: chats, groups, gates, MCP, skills, orchestration -----
 
   /** (Re)load one bot's side-chat list and its gates. */
@@ -6585,6 +6972,28 @@ export default function App(): React.JSX.Element {
         null)
       : null
   const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
+
+  // A side chat's catalog loads when the chat opens (batch N).
+  const currentChatBotName = current?.name ?? null
+  const currentChatIdForCatalog = currentChat?.id ?? null
+  useEffect(() => {
+    if (currentChatBotName && currentChatIdForCatalog) {
+      void loadChatCatalog(currentChatBotName, currentChatIdForCatalog)
+    }
+  }, [currentChatBotName, currentChatIdForCatalog, loadChatCatalog])
+
+  // A group's per-member catalogs load when the room opens (batch N).
+  const activeGroupIdForCatalog = activeGroup?.id ?? null
+  useEffect(() => {
+    if (!activeGroupIdForCatalog) return
+    const group = groups.find((entry) => entry.id === activeGroupIdForCatalog)
+    if (!group) return
+    for (const botId of group.memberBotIds) {
+      const bot = bots.find((entry) => entry.id === botId)
+      if (bot) void loadGroupCatalog(activeGroupIdForCatalog, bot.name)
+    }
+  }, [activeGroupIdForCatalog, groups, bots, loadGroupCatalog])
+
   const currentBusy = current ? (busy[current.name] ?? false) : false
   const currentAvailability = current ? (agentAvailability[current.agent] ?? null) : null
   /**
@@ -6639,6 +7048,37 @@ export default function App(): React.JSX.Element {
   const currentActivity = current ? activities[current.name] : undefined
   const currentPlan = current ? (plans[current.name] ?? []) : []
   const currentCatalog = current ? catalogs[current.name] : undefined
+  /** Load the model catalog of each distinct worker agent+account
+   * the current bot defines (batch Q), for the worker rows' labels. */
+  useEffect(() => {
+    if (!current) return
+    const wanted = new Map<string, { agent: AgentKind; account: string }>()
+    for (const worker of current.workers) {
+      if (worker.model) {
+        wanted.set(`${worker.agent}\n${worker.account}`, {
+          agent: worker.agent,
+          account: worker.account
+        })
+      }
+    }
+    for (const [key, pair] of wanted) {
+      if (workerModelCatalogs[key]) continue
+      void window.manta
+        .getModelCatalog(pair.agent, pair.account)
+        .then(({ models }) =>
+          setWorkerModelCatalogs((prev) => ({ ...prev, [key]: models }))
+        )
+        .catch(() => undefined)
+    }
+  }, [current, workerModelCatalogs])
+
+  /** A worker's stored model as a display label (batch Q): resolved
+   * against its own agent+account catalog; unresolved reads as the
+   * neutral default, never the raw id. */
+  const workerModelLabel = (worker: BotSummary['workers'][number]): string => {
+    const models = workerModelCatalogs[`${worker.agent}\n${worker.account}`] ?? []
+    return models.find((row) => row.id === worker.model)?.label ?? '既定のモデル'
+  }
   const currentAttachments = current ? (pendingAttachments[current.name] ?? []) : []
   const currentTurnStartedAt = current ? turnStartedAt[current.name] : undefined
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
@@ -6826,12 +7266,14 @@ export default function App(): React.JSX.Element {
     let live = true
     window.manta
       .getModelCatalog(agent, createAccountName)
-      .then((models) => {
+      .then(({ models, efforts }) => {
         if (live) {
           setCreateModelOptions([
             { value: '', label: '既定のモデル' },
             ...models.map((model) => ({ value: model.id, label: model.label }))
           ])
+          setCreateModelRows(models)
+          setCreateEffortLadder(efforts)
           // A pick the new list does not offer is not silently kept:
           // return to the default rather than storing a dead model.
           setCreateModel((previous) =>
@@ -6840,12 +7282,35 @@ export default function App(): React.JSX.Element {
         }
       })
       .catch(() => {
-        if (live) setCreateModelOptions([{ value: '', label: '既定のモデル' }])
+        if (live) {
+          setCreateModelOptions([{ value: '', label: '既定のモデル' }])
+          setCreateModelRows([])
+          setCreateEffortLadder([])
+        }
       })
     return () => {
       live = false
     }
   }, [showForm, agent, createAccountName])
+
+  // The dialog's effort options (batch N): the picked model's own
+  // list first, then the provider-default model's, then the
+  // provider ladder — the composer catalog's narrowing order. An
+  // effort the current options do not offer is dropped back to the
+  // default rather than stored dead (the model pick's rule).
+  const createEffortOptions: EffortOption[] =
+    createModelRows.find((row) => row.id === createModel)?.efforts ??
+    createModelRows.find((row) => row.isDefault)?.efforts ??
+    createModelRows[0]?.efforts ??
+    createEffortLadder
+  useEffect(() => {
+    if (
+      createEffort &&
+      !createEffortOptions.some((option) => option.value === createEffort)
+    ) {
+      setCreateEffort('')
+    }
+  }, [createEffort, createEffortOptions])
 
   const handleCreate = async (): Promise<void> => {
     setError(null)
@@ -6868,6 +7333,7 @@ export default function App(): React.JSX.Element {
         agent,
         permissionMode,
         ...(createModel ? { model: createModel } : {}),
+        ...(createEffort ? { effort: createEffort } : {}),
         ...(createAccountName ? { account: createAccountName } : {}),
         ...(purpose.trim() ? { purpose: purpose.trim() } : {}),
         ...(newAvatar ? { avatar: newAvatar } : {}),
@@ -6909,6 +7375,7 @@ export default function App(): React.JSX.Element {
       setName('')
       setPurpose('')
       setCreateModel('')
+      setCreateEffort('')
       setAppliedTemplate(null)
       setNewAvatar(null)
       setSelectedImportKey(null)
@@ -8845,7 +9312,10 @@ export default function App(): React.JSX.Element {
                   description="チャットの文字と読み幅です。すべての Bot の会話に適用されます。"
                 >
                   {appearance ? (
-                    <SettingsGroup title="チャット">
+                    <SettingsGroup
+                      title="チャット"
+                      description="チャット本文のフォント、文字サイズ、行間、読み幅、コントラストを調整します。"
+                    >
                       <SettingsRow
                         label="フォント"
                         description="チャット本文のフォントファミリー"
@@ -9062,7 +9532,10 @@ export default function App(): React.JSX.Element {
                   title="Manta について"
                   description="Manta は常駐 Bot のホストアプリです。Bot ごとにアカウントとエージェントを物理的に分け、頭脳は割り当てたエージェント CLI（Claude Code / Codex / Antigravity）が担います。Bot 自身は設定・記憶・窓口の束で、プロジェクトの作業はワーカーに委ねます。"
                 >
-                  <SettingsGroup title="アプリ">
+                  <SettingsGroup
+                    title="アプリ"
+                    description="Manta のバージョンと、データの場所、開発リポジトリ、ライセンスの情報です。"
+                  >
                     <SettingsRow label="バージョン">
                       <span className="text-[13px] text-muted-foreground">
                         {window.manta.version}
@@ -9120,7 +9593,10 @@ export default function App(): React.JSX.Element {
                         />
                       </div>
                     </SettingsGroup>
-                    <SettingsGroup title="Bot">
+                    <SettingsGroup
+                      title="Bot"
+                      description="この Bot の名前、モデル、エフォート、アカウント、一時停止などの基本設定です。"
+                    >
                       <SettingsRow
                         label="名前"
                         description="一覧とフォルダ名に使われます"
@@ -9316,7 +9792,7 @@ export default function App(): React.JSX.Element {
                         <SettingsRow
                           key={worker.name}
                           label={worker.name}
-                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${worker.model}` : ''}`}
+                          description={`${agentLabel(worker.agent)} · ${worker.account} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
                         >
                           <Button
                             size="xs"
@@ -10065,7 +10541,10 @@ export default function App(): React.JSX.Element {
                         </SettingsRow>
                       )}
                     </SettingsGroup>
-                    <SettingsGroup title="削除">
+                    <SettingsGroup
+                      title="削除"
+                      description="この Bot を削除します。フォルダは trash へ移動し、アカウントは削除されません。"
+                    >
                       <SettingsRow
                         label="Bot を削除"
                         description="フォルダは Manta の trash へ移動し、一覧から消えます。アカウントは削除されません"
@@ -10462,6 +10941,28 @@ export default function App(): React.JSX.Element {
               lines={groupLines[activeGroup.id] ?? []}
               approvals={groupApprovals[activeGroup.id] ?? []}
               questions={groupQuestions[activeGroup.id] ?? []}
+              catalogs={Object.fromEntries(
+                bots.map((bot) => [
+                  bot.name,
+                  groupCatalogs[`${activeGroup.id}\n${bot.name}`] ?? null
+                ])
+              )}
+              onMemberModel={(botName, model) => {
+                void window.manta
+                  .setSessionModel(botName, model || null, {
+                    groupId: activeGroup.id
+                  })
+                  .then(() => loadGroupCatalog(activeGroup.id, botName))
+                  .catch(() => {})
+              }}
+              onMemberEffort={(botName, effort) => {
+                void window.manta
+                  .setSessionEffort(botName, effort || null, {
+                    groupId: activeGroup.id
+                  })
+                  .then(() => loadGroupCatalog(activeGroup.id, botName))
+                  .catch(() => {})
+              }}
               onSend={(text) => {
                 void window.manta
                   .sendGroupMessage(activeGroup.id, text)
@@ -10505,6 +11006,23 @@ export default function App(): React.JSX.Element {
               busy={chatBusy[currentChatKey] ?? false}
               approvals={chatApprovals[currentChatKey] ?? []}
               questions={chatQuestions[currentChatKey] ?? []}
+              catalog={chatCatalogs[currentChatKey] ?? null}
+              onModel={(model) => {
+                void window.manta
+                  .setSessionModel(current.name, model || null, {
+                    chatId: currentChat.id
+                  })
+                  .then(() => loadChatCatalog(current.name, currentChat.id))
+                  .catch(() => {})
+              }}
+              onEffort={(effort) => {
+                void window.manta
+                  .setSessionEffort(current.name, effort || null, {
+                    chatId: currentChat.id
+                  })
+                  .then(() => loadChatCatalog(current.name, currentChat.id))
+                  .catch(() => {})
+              }}
               onBack={() => openChat(current.name, null)}
               onSend={(text) => {
                 void window.manta
@@ -11714,131 +12232,14 @@ export default function App(): React.JSX.Element {
                           </DropdownMenuRadioGroup>
                         </DropdownMenuContent>
                       </DropdownMenu>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label="この会話のモデル"
-                            title="この会話のモデル"
-                            className="model-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-                          >
-                            <span className="truncate">
-                              {currentCatalog?.modelFallback
-                                ? (currentCatalog.modelFallback.using ??
-                                  '既定のモデル')
-                                : currentCatalog?.modelChoice
-                                  ? (currentCatalog.models.find(
-                                      (model) =>
-                                        model.id === currentCatalog.modelChoice
-                                    )?.label ?? currentCatalog.modelChoice)
-                                  : '既定のモデル'}
-                            </span>
-                            <ChevronDown className="size-3 shrink-0" />
-                          </button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start" className="w-72">
-                          <DropdownMenuLabel>この会話のモデル</DropdownMenuLabel>
-                          {currentCatalog?.modelFallback && (
-                            <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
-                              「{currentCatalog.modelFallback.stored}
-                              」はこのアカウントでは使えないため、既定のモデル
-                              {currentCatalog.modelFallback.using
-                                ? `（${currentCatalog.modelFallback.using}）`
-                                : ''}
-                              で実行します
-                            </div>
-                          )}
-                          <DropdownMenuRadioGroup
-                            value={currentCatalog?.modelChoice ?? ''}
-                            onValueChange={(value) => void handleComposerModel(value)}
-                          >
-                            <DropdownMenuRadioItem value="">
-                              <span className="flex flex-col">
-                                <span>既定のモデル</span>
-                                <span className="text-xs text-muted-foreground">
-                                  Bot の設定
-                                  {current.model ? `（${current.model}）` : '（エージェント標準）'}
-                                  に従います
-                                </span>
-                              </span>
-                            </DropdownMenuRadioItem>
-                            {(currentCatalog?.models ?? []).map((model) => (
-                              <DropdownMenuRadioItem key={model.id} value={model.id}>
-                                <span className="flex flex-col">
-                                  <span>{model.label}</span>
-                                  {model.description && (
-                                    <span className="text-xs text-muted-foreground">
-                                      {model.description}
-                                    </span>
-                                  )}
-                                </span>
-                              </DropdownMenuRadioItem>
-                            ))}
-                            {currentCatalog?.modelChoice &&
-                              !currentCatalog.models.some(
-                                (model) => model.id === currentCatalog.modelChoice
-                              ) && (
-                                <DropdownMenuRadioItem value={currentCatalog.modelChoice}>
-                                  {currentCatalog.modelChoice}
-                                </DropdownMenuRadioItem>
-                              )}
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                      {currentCatalog?.effortAvailable && (
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <button
-                              type="button"
-                              aria-label="この会話のエフォート"
-                              title="この会話のエフォート（推論の深さ）"
-                              className="effort-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-                            >
-                              <Brain className="size-3 shrink-0" />
-                              <span className="truncate">
-                                {currentCatalog.effortChoice
-                                  ? (currentCatalog.efforts.find(
-                                      (entry) => entry.value === currentCatalog.effortChoice
-                                    )?.label ?? currentCatalog.effortChoice)
-                                  : 'エフォート既定'}
-                              </span>
-                              <ChevronDown className="size-3 shrink-0" />
-                            </button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="start" className="w-72">
-                            <DropdownMenuLabel>この会話のエフォート</DropdownMenuLabel>
-                            <DropdownMenuRadioGroup
-                              value={currentCatalog.effortChoice ?? ''}
-                              onValueChange={(value) => void handleComposerEffort(value)}
-                            >
-                              <DropdownMenuRadioItem value="">
-                                <span className="flex flex-col">
-                                  <span>既定のエフォート</span>
-                                  <span className="text-xs text-muted-foreground">
-                                    Bot の設定
-                                    {current.effort
-                                      ? `（${current.effort}）`
-                                      : '（モデルの標準）'}
-                                    に従います
-                                  </span>
-                                </span>
-                              </DropdownMenuRadioItem>
-                              {currentCatalog.efforts.map((effort) => (
-                                <DropdownMenuRadioItem key={effort.value} value={effort.value}>
-                                  <span className="flex flex-col">
-                                    <span>{effort.label}</span>
-                                    {effort.description && (
-                                      <span className="text-xs text-muted-foreground">
-                                        {effort.description}
-                                      </span>
-                                    )}
-                                  </span>
-                                </DropdownMenuRadioItem>
-                              ))}
-                            </DropdownMenuRadioGroup>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      )}
+                      <ModelEffortChips
+                        catalog={currentCatalog ?? null}
+                        botModel={current.model}
+                        botEffort={current.effort}
+                        subject="この会話"
+                        onModel={(value) => void handleComposerModel(value)}
+                        onEffort={(value) => void handleComposerEffort(value)}
+                      />
                       <span className="flex-1" />
                       {currentBusy && (
                         <Button
@@ -11891,6 +12292,10 @@ export default function App(): React.JSX.Element {
         {current && !panelClosed.includes(current.name) && (
           <BotPanel
             bot={current}
+            width={panelWidth}
+            onResizePanel={setPanelWidth}
+            onCommitPanelWidth={commitPanelWidth}
+            modelLabel={modelDisplayLabel(currentCatalog, current.model)}
             avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
             onTabChange={setPanelTab}
@@ -12266,6 +12671,26 @@ export default function App(): React.JSX.Element {
               options={createModelOptions}
             />
           </div>
+          {createEffortOptions.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">エフォート</span>
+              <FormSelect
+                className="w-full"
+                value={createEffort}
+                onValueChange={setCreateEffort}
+                options={[
+                  { value: '', label: '既定のエフォート' },
+                  ...createEffortOptions.map((option) => ({
+                    value: option.value,
+                    label: option.label
+                  }))
+                ]}
+              />
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                推論の深さです。あとから Bot の設定や会話のチップでも変えられます。
+              </p>
+            </div>
+          )}
           <div className="flex flex-col gap-1.5">
             <span className="text-[13px] font-medium text-foreground">アカウント</span>
             <FormSelect

@@ -147,6 +147,7 @@ export type {
   SessionEvent,
   SlashCommandInfo,
   TurnActivity,
+  EffortOption,
   ModelOption,
   SkillInfo,
   WorkerApprovalPrompt,
@@ -185,6 +186,16 @@ export interface BotItemDetail {
 
 export interface ItemsEventPayload {
   botName: string
+}
+
+/**
+ * Which conversation a composer surface addresses (batch N):
+ * absent is the bot's main conversation, `chatId` one of its side
+ * chats, `groupId` this bot's thread in that group.
+ */
+export interface ComposerScope {
+  chatId?: string
+  groupId?: string
 }
 
 export interface SessionEventPayload {
@@ -271,6 +282,8 @@ export interface MantaApi {
   setBotEffort: (botName: string, effort: string | null) => Promise<BotSummary>
   getSidebarWidth: () => Promise<number>
   setSidebarWidth: (width: number) => Promise<number>
+  getPanelWidth: () => Promise<number>
+  setPanelWidth: (width: number) => Promise<number>
   setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
   setBotPermissionMode: (botName: string, choice: PermissionChoice) => Promise<BotSummary>
   setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<void>
@@ -334,9 +347,20 @@ export interface MantaApi {
   reorderQueued: (botName: string, ids: string[]) => Promise<void>
   sendAllQueued: (botName: string) => Promise<void>
   releaseQueue: (botName: string) => Promise<void>
-  setSessionModel: (botName: string, model: string | null) => Promise<void>
-  setSessionEffort: (botName: string, effort: string | null) => Promise<void>
-  getComposerCatalog: (botName: string) => Promise<ComposerCatalog>
+  setSessionModel: (
+    botName: string,
+    model: string | null,
+    scope?: ComposerScope
+  ) => Promise<void>
+  setSessionEffort: (
+    botName: string,
+    effort: string | null,
+    scope?: ComposerScope
+  ) => Promise<void>
+  getComposerCatalog: (
+    botName: string,
+    scope?: ComposerScope
+  ) => Promise<ComposerCatalog>
   pickAttachments: (botName: string) => Promise<SessionAttachment[]>
   clearConversation: (botName: string) => Promise<boolean>
   forkConversation: (botName: string) => Promise<boolean>
@@ -381,7 +405,10 @@ export interface MantaApi {
     account: string,
     force?: boolean
   ) => Promise<AccountUsage>
-  getModelCatalog: (agent: AgentKind, account?: string | null) => Promise<ModelOption[]>
+  getModelCatalog: (
+    agent: AgentKind,
+    account?: string | null
+  ) => Promise<{ models: ModelOption[]; efforts: EffortOption[] }>
   setBotProjects: (
     botName: string,
     projects: Array<{
@@ -552,6 +579,9 @@ const api: MantaApi = {
   getSidebarWidth: () => ipcRenderer.invoke('app:getSidebarWidth') as Promise<number>,
   setSidebarWidth: (width) =>
     ipcRenderer.invoke('app:setSidebarWidth', width) as Promise<number>,
+  getPanelWidth: () => ipcRenderer.invoke('app:getPanelWidth') as Promise<number>,
+  setPanelWidth: (width) =>
+    ipcRenderer.invoke('app:setPanelWidth', width) as Promise<number>,
   setBotPaused: (botName, paused) =>
     ipcRenderer.invoke('bots:setPaused', botName, paused) as Promise<BotSummary>,
   setBotPermissionMode: (botName, choice) =>
@@ -644,12 +674,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:sendAllQueued', botName) as Promise<void>,
   releaseQueue: (botName) =>
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
-  setSessionModel: (botName, model) =>
-    ipcRenderer.invoke('session:setModel', botName, model) as Promise<void>,
-  setSessionEffort: (botName, effort) =>
-    ipcRenderer.invoke('session:setEffort', botName, effort) as Promise<void>,
-  getComposerCatalog: (botName) =>
-    ipcRenderer.invoke('session:composerCatalog', botName) as Promise<ComposerCatalog>,
+  setSessionModel: (botName, model, scope) =>
+    ipcRenderer.invoke('session:setModel', botName, model, scope ?? null) as Promise<void>,
+  setSessionEffort: (botName, effort, scope) =>
+    ipcRenderer.invoke('session:setEffort', botName, effort, scope ?? null) as Promise<void>,
+  getComposerCatalog: (botName, scope) =>
+    ipcRenderer.invoke(
+      'session:composerCatalog',
+      botName,
+      scope ?? null
+    ) as Promise<ComposerCatalog>,
   pickAttachments: (botName) =>
     ipcRenderer.invoke('session:pickAttachments', botName) as Promise<SessionAttachment[]>,
   clearConversation: (botName) =>
@@ -698,9 +732,10 @@ const api: MantaApi = {
   getAccountUsage: (provider, account, force) =>
     ipcRenderer.invoke('accounts:usage', provider, account, force) as Promise<AccountUsage>,
   getModelCatalog: (agent, account) =>
-    ipcRenderer.invoke('bots:modelCatalog', agent, account ?? null) as Promise<
-      ModelOption[]
-    >,
+    ipcRenderer.invoke('bots:modelCatalog', agent, account ?? null) as Promise<{
+      models: ModelOption[]
+      efforts: EffortOption[]
+    }>,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>

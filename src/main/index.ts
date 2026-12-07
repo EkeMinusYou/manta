@@ -113,9 +113,11 @@ import type { PermissionChoice } from './permission-modes'
 import {
   getChatAppearance,
   getChatPermissionChoice,
+  getPanelWidth,
   getSidebarWidth,
   setChatAppearance,
   setChatPermissionChoice,
+  setPanelWidth,
   setSidebarWidth,
   type ChatAppearance
 } from './settings'
@@ -269,6 +271,18 @@ const sessions = new SessionManager((botName, event) => {
     case 'question_resolved':
       notifications.promptClosed(botName)
       break
+    case 'notice': {
+      // A group-thread member's notice (batch N): the session
+      // manager forwards it tagged with the group id, and the room's
+      // shared journal records it as a system line attributed to
+      // the member — the group's transcript of the fallback, where
+      // the owner reads the round. (Side-chat notices need no host
+      // work: they journal in the chat's own stream and the chat
+      // view renders them from there.)
+      const groupId = (event as { groupId?: string }).groupId
+      if (groupId) groups.noteSystem(groupId, botName, event.message)
+      break
+    }
     case 'text':
     case 'tool': {
       const track = turnTracks.get(botName)
@@ -1037,18 +1051,46 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:releaseQueue', (_event, botName: string) => {
     sessions.releaseQueue(findBot(botName))
   })
+  // A composer scope (batch N): absent is the bot's main
+  // conversation; `chatId` addresses one of its side chats, and
+  // `groupId` addresses this bot's thread in that group (the group
+  // composer asks per member bot, never for the room as a whole).
+  type ComposerScopeArg = { chatId?: string; groupId?: string } | null | undefined
   ipcMain.handle(
     'session:setModel',
-    (_event, botName: string, model: string | null) => {
-      sessions.setModelChoice(findBot(botName), model)
+    (
+      _event,
+      botName: string,
+      model: string | null,
+      scope?: ComposerScopeArg
+    ) => {
+      const bot = findBot(botName)
+      if (scope?.chatId) sessions.setChatModelChoice(bot, scope.chatId, model)
+      else if (scope?.groupId) sessions.setGroupModelChoice(bot, scope.groupId, model)
+      else sessions.setModelChoice(bot, model)
     }
   )
-  ipcMain.handle('session:setEffort', (_event, botName: string, effort: string | null) => {
-    sessions.setEffortChoice(findBot(botName), effort)
-  })
-  ipcMain.handle('session:composerCatalog', async (_event, botName: string) => {
+  ipcMain.handle(
+    'session:setEffort',
+    (
+      _event,
+      botName: string,
+      effort: string | null,
+      scope?: ComposerScopeArg
+    ) => {
+      const bot = findBot(botName)
+      if (scope?.chatId) sessions.setChatEffortChoice(bot, scope.chatId, effort)
+      else if (scope?.groupId) sessions.setGroupEffortChoice(bot, scope.groupId, effort)
+      else sessions.setEffortChoice(bot, effort)
+    }
+  )
+  ipcMain.handle(
+    'session:composerCatalog',
+    async (_event, botName: string, scope?: ComposerScopeArg) => {
     const bot = findBot(botName)
-    const live = sessions.liveSessionInfo(bot)
+    const live = scope
+      ? sessions.liveSessionInfoFor(bot, scope)
+      : sessions.liveSessionInfo(bot)
     // The picker's model list (batch M): the live session's own list
     // first, then the account's live resolution (a throwaway probe,
     // cached), then the static catalog. Only a LIVE list is
@@ -1069,7 +1111,18 @@ void app.whenReady().then(() => {
       models = resolved.models.length > 0 ? resolved.models : catalogModels(bot.agent)
       liveList = resolved.source === 'live'
     }
-    const modelChoice = sessions.modelChoiceFor(bot)
+    // The conversation's own choices (batch N): a scoped catalog
+    // reads the scoped conversation's pick, never the main one's.
+    const modelChoice = scope?.chatId
+      ? sessions.chatModelChoiceFor(bot, scope.chatId)
+      : scope?.groupId
+        ? sessions.groupModelChoiceFor(bot, scope.groupId)
+        : sessions.modelChoiceFor(bot)
+    const effortChoice = scope?.chatId
+      ? sessions.chatEffortChoiceFor(bot, scope.chatId)
+      : scope?.groupId
+        ? sessions.groupEffortChoiceFor(bot, scope.groupId)
+        : sessions.effortChoiceFor(bot)
     // The stored/chosen model validated against the authoritative
     // list: unknown → the composer and settings say so and name what
     // runs instead (the provider default); the turn itself falls
@@ -1095,12 +1148,12 @@ void app.whenReady().then(() => {
       modelChoice,
       modelFallback,
       efforts,
-      effortChoice: sessions.effortChoiceFor(bot),
+      effortChoice,
       effortAvailable: efforts.length > 0,
       skills: listSkills(bot),
       commands: live.commands ?? [],
       planAvailable: live.planAvailable,
-      planOn: sessions.planModeFor(bot)
+      planOn: scope ? false : sessions.planModeFor(bot)
     }
   })
   ipcMain.handle('session:pickAttachments', async (_event, botName: string) => {
@@ -1468,12 +1521,21 @@ void app.whenReady().then(() => {
   // yet, so the static catalog stands in — the record is validated
   // against the live list from the first composer catalog on, and a
   // bad pick falls back at turn start instead of failing.
+  // The effort ladder rides along (batch N): the dialog's effort
+  // picker narrows it by the picked model's own row, exactly as the
+  // composer catalog does. Antigravity's ladder is empty — its
+  // effort surface is session-advertised only, so the dialog offers
+  // no effort pick for it rather than inventing one.
   ipcMain.handle(
     'bots:modelCatalog',
     async (_event, agent: AgentKind, account?: string | null) => {
-      if (!account) return catalogModels(agent)
+      const efforts = providerEfforts(agent)
+      if (!account) return { models: catalogModels(agent), efforts }
       const resolved = await resolveAccountModels(agent, account)
-      return resolved.models.length > 0 ? resolved.models : catalogModels(agent)
+      return {
+        models: resolved.models.length > 0 ? resolved.models : catalogModels(agent),
+        efforts
+      }
     }
   )
   // The left sidebar's width (batch M): persisted in the host
@@ -1482,6 +1544,13 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'app:setSidebarWidth',
     (_event, width: number): number => setSidebarWidth(width)
+  )
+  // The right Bot panel's width (batch Q): the same persistence
+  // shape as the sidebar's, in the same host settings file.
+  ipcMain.handle('app:getPanelWidth', (): number => getPanelWidth())
+  ipcMain.handle(
+    'app:setPanelWidth',
+    (_event, width: number): number => setPanelWidth(width)
   )
   // Schedules (BENCHMARK §5): per-bot definitions in the bot folder,
   // edited as a whole list from the settings surface; the scheduler

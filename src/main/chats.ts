@@ -35,6 +35,18 @@ export interface BotChatRecord {
   title: string
   createdAt: string
   updatedAt: string
+  /**
+   * This conversation's own model choice (batch N), present only
+   * once the owner picks one in the chat's composer: a string is the
+   * chosen model, null is an explicit return to the provider
+   * default, and an absent field means the chat follows the bot
+   * record's model like any fresh conversation. The chat record is
+   * the substrate that persists it — a side chat's choice survives
+   * restarts the way its title does.
+   */
+  model?: string | null
+  /** This conversation's own effort choice; same presence rules as `model`. */
+  effort?: string | null
 }
 
 /** A chat row dressed for the renderer, with its live state. */
@@ -72,7 +84,22 @@ export function listBotChats(botName: string): BotChatRecord[] {
         id: row.id,
         title: row.title,
         createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
-        updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : ''
+        updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
+        // The conversation's own model/effort choices ride along
+        // only when the record carries them (batch N): a non-empty
+        // string is a pick, an explicit null is the owner's return
+        // to the provider default, anything else is dropped (the
+        // field reads as never set, not as a default pick).
+        ...(typeof row.model === 'string' && row.model.trim()
+          ? { model: row.model.trim() }
+          : row.model === null
+            ? { model: null }
+            : {}),
+        ...(typeof row.effort === 'string' && row.effort.trim()
+          ? { effort: row.effort.trim().toLowerCase() }
+          : row.effort === null
+            ? { effort: null }
+            : {})
       })
     }
     return out
@@ -118,6 +145,38 @@ export function renameBotChat(
   const trimmed = title.trim().slice(0, 80)
   if (!trimmed) throw new Error('A chat title is required.')
   chat.title = trimmed
+  chat.updatedAt = new Date().toISOString()
+  writeChats(botName, chats)
+  return chat
+}
+
+/**
+ * Set a chat's own model and/or effort choice (batch N): the side
+ * chat composer's pickers write here, so the choice is the chat's
+ * durable state, not session state. A key present in the patch is
+ * set (null = the owner's explicit return to the provider default);
+ * an absent key is left alone.
+ */
+export function updateBotChatChoices(
+  botName: string,
+  chatId: string,
+  patch: { model?: string | null; effort?: string | null }
+): BotChatRecord {
+  const chats = listBotChats(botName)
+  const chat = chats.find((candidate) => candidate.id === chatId)
+  if (!chat) throw new Error(`Unknown chat: ${chatId}`)
+  if ('model' in patch) {
+    chat.model =
+      typeof patch.model === 'string' && patch.model.trim()
+        ? patch.model.trim()
+        : null
+  }
+  if ('effort' in patch) {
+    chat.effort =
+      typeof patch.effort === 'string' && patch.effort.trim()
+        ? patch.effort.trim().toLowerCase()
+        : null
+  }
   chat.updatedAt = new Date().toISOString()
   writeChats(botName, chats)
   return chat

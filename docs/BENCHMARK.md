@@ -538,3 +538,45 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - モデル解決： 新規 `src/main/model-resolution.ts`。Codex はアカウントの CODEX_HOME で使い捨て app-server を起動して `model/list` をページング取得（hidden は除外、行のパースは Orca の codex-structured-model-catalog 形状）。Claude は SDK の throwaway クエリ（ユーザーメッセージを送らない async iterable）で `supportedModels()` を読み、15秒で打ち切る。結果は provider+account で60秒キャッシュし、プローブ失敗時は静的カタログに落ちる（`source: 'catalog'`）。**検証の原則**： 保存済みモデルを「使えない」と断定できるのは `source: 'live'` の一覧だけ — カタログ由来の一覧では決してフォールバックしない。ターンの防御は二段： 開始前の事前検証（Codex はセッションの実一覧／キャッシュ、Claude はキャッシュ）と、開始後の未知モデルエラーの検出（狭い正規形： model を含み not-found 形状のものだけ — 使用量エラー等の model 言及は誤爆しない）→モデル無しで1回だけ再試行し、トランスクリプトに日本語の注記行を出す。作成ダイアログと Bot 設定のモデル選択は、既存アカウント選択時に実解決の一覧を使うようになった（新規ログイン時はアカウントが無いのでカタログのまま、初回ターンで検証される）。**悪い既定の発生源**： createBot の既定は null（エージェント標準）で正しかった。問題は作成ダイアログが静的カタログを無検証で提示し、選んだ値がそのまま保存・送信されていたこと — 発生源は「カタログの陳腐化＋無検証」であり、実解決＋検証＋フォールバックで断った。
 - ラベル一掃： 「について」→「Manta について」（ページにリポジトリと THIRD-PARTY-NOTICES.md への帰属行を追加）、「ホスト」→「この Mac」、「オーケストレーション」→「ワーカー連携」（説明文に旧称を併記）。プレースホルダの英語残り（schedule-name / account-name / bot-name / worker-name）も日本語化し、スケジュールの追加引数の例示から `--effort high` を外した（エフォートは正式な設定になったため）。composer のモデルチップはモデル ID の生表示ではなくラベル表示にし、フォールバック時は既定モデルのラベルを出す。
 - 検証： driver-batchM.js（サイドバー幅の永続化とクランプ、記憶編集の保存経路、プロバイダーごとのエフォート配管（偽 app-server／偽 SDK／thought_level 有無の ACP fixture）、実モデル解決＋未知モデルのフォールバック（偽 app-server）、About ラベルのソース検査）。回帰は全ドライバ＋capture 群緑。厳密 tsc（node+web）と electron-vite ビルド通過。package.json の変更なし。状態は全て「部分」： 実機での実アカウントに対する実プローブ（Codex の実 model/list、Claude の実 supportedModels）と実利用の往復は未確認。
+
+## 15. バッチM残件の回収：スコープ付きモデル/エフォート面（2026-12-07、バッチN）
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| サイド会話のモデル/エフォートチップ | サイド会話の composer にもモデルとエフォートのチップがあり、その会話自身のセッションを操る。選択は会話のレコードに永続化され、セッション再生成時にも効く | 部分（バッチN） |
+| グループ会話の per-bot モデル/エフォート | グループでは各 Bot が自分のモデル/エフォートで応答する。composer のチップは「1つの Bot だけが応答する」ときだけ、その Bot のものとして出す（Orca の botGroupSingleRecipient の規則） | 部分（バッチN） |
+| スコープ付き未知モデルフォールバック | サイド/グループのターンでも未知モデルは既定へフォールバックし、注記が出る。グループでは注記がルームの共有ジャーナルに帰属付き system 行として残る | 部分（バッチN） |
+| 作成ダイアログのエフォート選択 | 作成ダイアログにモデル選択の隣にエフォート選択があり、同じ実解決で供給され、選んだ値が BotDefinition.effort に永続化される | 部分（バッチN） |
+
+実装メモ（2026-12-07、バッチN）：
+- スコープの一般化： カタログ IPC（`session:composerCatalog`）と選択 IPC（`session:setModel` / `session:setEffort`）が任意のスコープ `{chatId | groupId}` を取るようになった。スコープ無しは従来どおりホーム会話。セッションクラス（Claude/Codex/agy）はバッチM時点で会話ごとの未知モデルフォールバック＋注記をインスタンス単位で持っていたため、スコープ付きセッションにもそのまま効く。計画モードはホーム会話専用のまま（スコープ付きカタログは planOn: false）。
+- サイド会話の永続化： `BotChatRecord` に任意の `model` / `effort` を追加した（文字列＝選択、null＝プロバイダー既定の明示、欠落＝Bot レコードに従う。不正値は強制変換せず落とす）。選択は `updateBotChatChoices` で chats.json に書き、セッション生成時にレコードから適用し、生存中のセッションには即時適用する。基盤（chats.json）が会話単位の保存を持っていたので永続化できた。
+- グループの選択： per-member の保存基盤が無いため、選択は SessionManager が (bot, group) をキーに保持するライブ状態とした（ホーム会話の選択が元々ライブ状態のみであることと一致）。再起動・スレッド破棄で Bot レコードの値に戻る。チップの表示規則は Orca の `use-bot-group-composer-room.tsx` の根拠文（"Model and permission controls belong to one bot, so they show only while exactly one would answer"）を移植したもの — **記録済みの差異**： 「誰が応答するか」の計算は Orca のメンションパーサではなく Manta 自身の応答者計算（groups.ts の responders： 下書きの `@名前` 部分一致メンション優先、次に返信モード）を使う。チップが約束する相手と実際の送信先がずれないことが規則の本体であり、メンション構文は Manta の既存仕様に従う。チップには「{名前} が応答します」のキャプションを付け、ルーム全体の設定に見えないようにした。
+- グループの注記： グループセッションの emit は `notice` イベントを groupId 付きで転送し、index.ts が `GroupManager.noteSystem` でルームジャーナルに帰属付き system 行として書く（セッション自身のジャーナルはスレッド側にも残る）。
+- 作成ダイアログ： `CreateBotInput` はバッチM以前から `effort` を受け付け検証していたので、不足はレンダラ側だけだった。`bots:modelCatalog` がモデル行と併せてプロバイダーのエフォート梯子も返すようになり、ダイアログは「選択中モデルの efforts → 既定行の efforts → 梯子」の順で選択肢を決める（選択肢が変わって現在の選択が外れたら既定へ戻す）。**記録**： agy は作成ダイアログにエフォート選択を出さない — セッション前の agy には梯子が存在せず（エフォート面は ACP セッションが広告して初めて現れる）、バッチMの「広告が無ければコントロールを作らない」規則をここでも守る。Codex/Claude はプローブ/カタログの梯子で供給する。
+- ついでに直した実バグ： Codex セッションは未知モデルの注記をキューに積むが、その排出は `turnModel()` の実行より前にあったため、**会話の選択**（composer/サイド/グループのピック）が検証で落とされた場合、注記が次のターンまで出なかった。バッチMのテストが通っていたのは、レコードのモデルの落下がスレッド開始時に起きて排出に間に合っていたため。排出を `turnModel()` の後にも行うよう直し、選択の落下はそのターンで注記が出る。
+- 検証： driver-batchN.js（40 checks： サイド会話の選択が chats.json に永続化され偽 app-server の turn/start に届くこと、セッション再生成でもレコードから効くこと、Claude サイド会話の起動エフォート、サイド会話の未知モデルフォールバック＋注記、グループの per-bot 選択がそのメンバーだけに届くこと、グループのフォールバック注記がルームジャーナルに帰属付きで残ること、createBot のエフォート永続化と検証、プロバイダー梯子の形状、レンダラ/ホスト接着のソース検査）。capture は 55-side-chat-chips / 56-group-recipient-chips / 57-create-dialog-effort を追加し目視確認。回帰は全ドライバ（stage1a/1b、stage2 群、stage3ui、stage4、addflow、バッチE〜M、batchM 48/48・batchL 95/95 含む）＋全 capture 群（run.sh、first-run、batchF 14、batchH 14、batchI 17）緑。厳密 tsc（node+web）と electron-vite ビルド通過。package.json の変更なし。状態は全て「部分」： 実機での実アカウントによるサイド会話・グループ・作成の往復は未確認。
+
+## 16. 穴探しの仕組み（2026-12-07、バッチP）
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| QA surface ループ | バッチごとに `node tools/qa/run-all.mjs`（静的ルール／ジャーニー／Orca 対照の3層）を回し、日付つき穴リストを出す。small-fix は次のバッチで確認なしに直す | 部分（バッチP） |
+
+実装メモ（2026-12-07、バッチP）： 仕組みの詳細と運用ルールは `docs/qa/README.md` が正。初回の穴リスト（docs/qa/holes-2026-12-07.md）は small-fix 12・needs-batch 2・real-machine-only 1 を出し、全てバッチQで回収した（§17）。
+
+## 17. 穴リストの全回収（2026-12-07、バッチQ）
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| 英語残りの解消 | パネルの Needs-you 節は日本語で読める（アイテムボードと同じ「対応待ち」） | 部分（バッチQ） |
+| 設定グループの説明 | 全ての SettingsGroup が title + 1行の説明を持つ（R3 の型） | 部分（バッチQ） |
+| モデル ID の生表示の解消 | 詳細タブ・チップ・ワーカー行は解決済みラベルで表示し、解決できない ID は「既定のモデル」等の無色の語に倒す。生 ID を決して出さない | 部分（バッチQ） |
+| 右 Bot パネルの幅調整 | 右パネルをドラッグで幅変更でき、最小/最大があり、幅は永続化される（Orca の右サイドバー） | 部分（バッチQ） |
+| qa:surface の配線 | `npm run qa:surface` で穴探しループが回る | 部分（バッチQ） |
+
+実装メモ（2026-12-07、バッチQ）：
+- パネル幅： ホスト設定 `settings.json` に `panelWidth`（既定320＝移植時の w-80、最小240、最大560）を追加し、パネル左端に PanelResizeHandle（ポインタ移動、矢印キーで端を移動、ダブルクリックで既定へ）を付けた。**範囲の根拠**： Orca の右サイドバーは RIGHT_SIDEBAR_MIN/MAX_WIDTH = 200/500（既定344）。Manta のパネル行はラベル+値の対を持つため最小を240に上げ、既定は移植時の320を維持した。パネル内は全て flex + min-w-0 + truncate で、タブバーは元々横スクロール — 最小幅でも溢れないことを capture 58（440px で永続化→再読込→実測440）で確認した。
+- ラベル解決： 詳細タブは Bot の composer カタログ（バッチM/N の解決）から `modelDisplayLabel` でラベルを引き、ワーカー行はワーカー自身の agent+account のカタログ（`bots:modelCatalog`）を引く `workerModelLabel` で表示する。チップのフォールバックは「既定のモデル」/「エフォート既定」に統一した。
+- チェッカー側の変更は2点のみ、いずれも「測り方」の実態化であり緩和ではない： (1) compare-orca のパネル幅ファクトは固定文字列の主張だったため、木を読んで判定する形に変えた（R6 の静的ルール自体は不変で、self-test は今も違反を検出する）。(2) allowlist の「Bot」エントリの照合文字列をタグ1行目から `title="Bot"` に付け替えた — 同一の発見・同一の理由のまま、説明追加で複数行になったタグに追随させただけである。
+- 検証： driver-batchQ.js 37/37（パネル幅の永続化とクランプ、sidebarWidth との共存、配管のソース検査、6グループの説明、4箇所のラベルフォールバック）。capture は 58-panel-wide / 59-settings-group-description を追加し目視確認。回帰は全ドライバ（stage1a/1b、stage2 群、stage3ui、stage4、addflow、バッチE〜N）＋全 capture 群（run.sh、first-run、batchF 14、batchH 14、batchI 17）緑。`node tools/qa/run-all.mjs` の再実行で穴リストは small-fix 0・needs-batch 0・real-machine-only 1（journey e の dispatch フィードバック、従来どおり実機のみ）になった。厳密 tsc（node+web）と electron-vite ビルド通過。package.json の変更は `qa:surface` スクリプトの追加のみ（scaffold はソースのみで package.json を持たないため、VM 側の写しである ui-check/app/package.json に入れた — 出荷時に Mac 側リポジトリの package.json にも同じ行が要る）。状態は全て「部分」： 実機でのドラッグ感触・実アカウントでのラベル解決は未確認。

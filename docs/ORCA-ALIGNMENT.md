@@ -708,6 +708,37 @@ largest open item, and it is the owner's smoke path, not code:
   bot behaviour, and the dock badge is the always-on quiet
   signal. Revisit only if the owner asks for a menu-bar
   surface.
+- **Batch M remainders — scoped model/effort surfaces (2026-12-07,
+  batch N)** — batch M's report named two remainders, deferred only
+  for size: (1) side-chat and group-chat composers had no
+  model/effort chips (the catalog IPC was main-conversation
+  scoped); (2) the creation dialog had no effort picker. Both
+  landed in batch N (BENCHMARK §15). The catalog/selection IPC now
+  takes an optional `{chatId | groupId}` scope; side-chat choices
+  persist on the chats.json record and are honored at session
+  creation; group choices are per-(bot, group) live state, and the
+  group composer's chips show only while exactly one member would
+  answer — Orca's rule from `use-bot-group-composer-room.tsx`
+  ("Model and permission controls belong to one bot, so they show
+  only while exactly one would answer"), with the audience computed
+  by Manta's own responder rule (draft `@name` mentions, then reply
+  mode) so the chips never promise a different audience than the
+  send delivers. Scoped turns get the same unknown-model fallback;
+  a group member's fallback notice is forwarded into the room's
+  shared journal as an attributed system line. The creation
+  dialog's effort picker is fed by the same live resolution
+  (selected model's efforts, else the default row's, else the
+  provider ladder) and persists into `BotDefinition.effort`; agy
+  shows no picker pre-session — its ladder exists only as an ACP
+  session advertisement (batch M's no-fake-control rule). Status
+  部分 like every batch: real-machine round trips (a real side
+  chat, group room, and creation against the owner's accounts)
+  remain open. Found-and-fixed along the way: the Codex session
+  flushed its queued unknown-model notice before `turnModel()`
+  ran, so a conversation-choice drop announced itself only on the
+  next turn (record-model drops land at the thread open and were
+  unaffected — which is why batch M's tests passed); the flush now
+  also runs after `turnModel()`.
 - **Developer ID signing / notarization** — an owner procedure
   (certificate), not code; v1 stays ad-hoc signed, matching Orca's
   non-release posture (recorded deviation).

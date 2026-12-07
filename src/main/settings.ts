@@ -49,6 +49,16 @@ export interface HostSettings {
    * to the drag handle's range.
    */
   sidebarWidth: number
+  /**
+   * The right Bot panel's width in px (batch Q): the panel was
+   * ported at a fixed w-80 (320) and the QA surface loop flagged it
+   * (R6) — Orca's right sidebar is drag-resizable too
+   * (RIGHT_SIDEBAR_MIN/MAX_WIDTH 200/500 in its layout constants).
+   * Same storage and clamping shape as sidebarWidth; the range is
+   * 240–560 because the panel's rows carry label+value pairs the
+   * sidebar's list rows do not.
+   */
+  panelWidth: number
 }
 
 /** The sidebar width's factory value and drag range (batch M). */
@@ -59,6 +69,16 @@ export const SIDEBAR_WIDTH_MAX = 480
 /** A stored sidebar width read back clamped to the drag range. */
 export function normalizeSidebarWidth(raw: unknown): number {
   return clampNumber(raw, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_DEFAULT)
+}
+
+/** The Bot panel width's factory value (the ported w-80) and drag range (batch Q). */
+export const PANEL_WIDTH_DEFAULT = 320
+export const PANEL_WIDTH_MIN = 240
+export const PANEL_WIDTH_MAX = 560
+
+/** A stored panel width read back clamped to the drag range. */
+export function normalizePanelWidth(raw: unknown): number {
+  return clampNumber(raw, PANEL_WIDTH_MIN, PANEL_WIDTH_MAX, PANEL_WIDTH_DEFAULT)
 }
 
 /**
@@ -170,7 +190,8 @@ const DEFAULT_SETTINGS: HostSettings = {
   orchestration: { ...DEFAULT_ORCHESTRATION },
   computerAwakeMode: 'off',
   cliUpdateChecks: true,
-  sidebarWidth: SIDEBAR_WIDTH_DEFAULT
+  sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
+  panelWidth: PANEL_WIDTH_DEFAULT
 }
 
 function settingsPath(): string {
@@ -196,7 +217,8 @@ export function loadHostSettings(): HostSettings {
         typeof parsed.cliUpdateChecks === 'boolean'
           ? parsed.cliUpdateChecks
           : DEFAULT_SETTINGS.cliUpdateChecks,
-      sidebarWidth: normalizeSidebarWidth(parsed.sidebarWidth)
+      sidebarWidth: normalizeSidebarWidth(parsed.sidebarWidth),
+      panelWidth: normalizePanelWidth(parsed.panelWidth)
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -275,6 +297,21 @@ export function setSidebarWidth(width: number): number {
   }
   writeJsonFileAtomic(settingsPath(), settings)
   return settings.sidebarWidth
+}
+
+/** The right Bot panel's width in px (batch Q; clamped on read and write). */
+export function getPanelWidth(): number {
+  return loadHostSettings().panelWidth
+}
+
+/** Persist the panel width (the drag handle's drop); returns the stored width. */
+export function setPanelWidth(width: number): number {
+  const settings: HostSettings = {
+    ...loadHostSettings(),
+    panelWidth: normalizePanelWidth(width)
+  }
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings.panelWidth
 }
 
 /** The host's orchestration settings (depth cap, coordinator-approve). */

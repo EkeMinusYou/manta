@@ -91,7 +91,7 @@ import {
   toClaudeSdkMcpServers,
   toCodexThreadConfig
 } from './mcp'
-import { touchBotChat } from './chats'
+import { getBotChat, touchBotChat, updateBotChatChoices } from './chats'
 import { groupThreadId, type BotGroupRecord } from './groups'
 
 export type { PermissionChoice, PermissionMode }
@@ -3390,6 +3390,18 @@ class CodexSession implements BotSession {
     try {
       let model = this.turnModel()
       let effort = this.turnEffort(model)
+      // turnModel itself may have dropped the conversation's chosen
+      // model just now (batch N): its notice was queued after the
+      // flush above ran, so flush again — a choice dropped by this
+      // turn's validation announces itself on THIS turn, not the
+      // next one. (Record-model drops land at the thread open and
+      // are announced by the earlier flush; composer/chat/group
+      // choices are only validated here.)
+      if (this.pendingModelNotice) {
+        const notice = this.pendingModelNotice
+        this.pendingModelNotice = null
+        this.emit({ type: 'notice', message: notice })
+      }
       const startTurn = (withModel: string | null, withEffort: string | null) =>
         peer.call('turn/start', {
           threadId,
@@ -6511,6 +6523,100 @@ export class SessionManager {
     this.sessions.get(bot.name)?.setEffortChoice?.(effort)
   }
 
+  // -----------------------------------------------------------------
+  // Scoped conversations' model/effort choices (batch N).
+  //
+  // Batch M wired the pickers to the main conversation only. A side
+  // chat and a group thread are conversations of their own, so each
+  // carries its own choices, with the same semantics as the main
+  // conversation's (the bot record is the starting point, the
+  // conversation's pick replaces it for that conversation) and two
+  // different stores, following what each substrate supports:
+  //
+  // - A side chat's record (chats.json) is the chat's own durable
+  //   file, so its choices persist there (updateBotChatChoices) and
+  //   survive restarts like its title does.
+  // - A group thread has no per-member record of its own — the
+  //   group record is the room's, not a member's — so its choices
+  //   are live state here, keyed by the group thread's conversation
+  //   key, exactly as the main conversation's choices are live
+  //   state. A restart returns the thread to the bot record's
+  //   model/effort, again like the main conversation.
+  // -----------------------------------------------------------------
+
+  /** A group thread's model choices from its composer, by conversation key. */
+  private groupModelChoices = new Map<string, string | null>()
+  /** A group thread's effort choices from its composer, by conversation key. */
+  private groupEffortChoices = new Map<string, string | null>()
+
+  /** A side chat's current model choice (null = provider default). */
+  chatModelChoiceFor(bot: BotDefinition, chatId: string): string | null {
+    const chat = getBotChat(bot.name, chatId)
+    if (chat && 'model' in chat) return chat.model ?? null
+    return bot.model ?? null
+  }
+
+  /** A side chat's current effort choice (null = the model's own default). */
+  chatEffortChoiceFor(bot: BotDefinition, chatId: string): string | null {
+    const chat = getBotChat(bot.name, chatId)
+    if (chat && 'effort' in chat) return chat.effort ?? null
+    return bot.effort ?? null
+  }
+
+  /**
+   * Set a side chat's model from its composer picker: persisted on
+   * the chat's record and applied to the chat's live session (a
+   * session created later starts with it, from the record).
+   */
+  setChatModelChoice(bot: BotDefinition, chatId: string, model: string | null): void {
+    updateBotChatChoices(bot.name, chatId, { model })
+    this.chatSessions
+      .get(this.threadKey(bot.name, chatId))
+      ?.setModelChoice?.(model)
+  }
+
+  /** Set a side chat's effort from its composer picker. */
+  setChatEffortChoice(bot: BotDefinition, chatId: string, effort: string | null): void {
+    updateBotChatChoices(bot.name, chatId, { effort })
+    this.chatSessions
+      .get(this.threadKey(bot.name, chatId))
+      ?.setEffortChoice?.(effort)
+  }
+
+  /** A group thread's current model choice for one member bot. */
+  groupModelChoiceFor(bot: BotDefinition, groupId: string): string | null {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    if (this.groupModelChoices.has(key)) return this.groupModelChoices.get(key) ?? null
+    return bot.model ?? null
+  }
+
+  /** A group thread's current effort choice for one member bot. */
+  groupEffortChoiceFor(bot: BotDefinition, groupId: string): string | null {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    if (this.groupEffortChoices.has(key)) return this.groupEffortChoices.get(key) ?? null
+    return bot.effort ?? null
+  }
+
+  /**
+   * Set one member's group-thread model from the group composer:
+   * the pick belongs to that bot's conversation in that room only —
+   * never to the room as a whole, and never to the bot's other
+   * conversations. The live group session applies it; a session
+   * created later starts with it.
+   */
+  setGroupModelChoice(bot: BotDefinition, groupId: string, model: string | null): void {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    this.groupModelChoices.set(key, model)
+    this.groupSessions.get(key)?.setModelChoice?.(model)
+  }
+
+  /** Set one member's group-thread effort from the group composer. */
+  setGroupEffortChoice(bot: BotDefinition, groupId: string, effort: string | null): void {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    this.groupEffortChoices.set(key, effort)
+    this.groupSessions.get(key)?.setEffortChoice?.(effort)
+  }
+
   /** A main conversation's plan-mode state. */
   planModeFor(bot: BotDefinition): boolean {
     return this.planModes.get(bot.name) ?? false
@@ -6564,6 +6670,39 @@ export class SessionManager {
       planAvailable: session?.planModeAvailable
         ? session.planModeAvailable()
         : this.planAvailableWithoutSession(bot)
+    }
+  }
+
+  /**
+   * The same live facts for a scoped conversation (batch N): a side
+   * chat (`chatId`) or one member's group thread (`groupId`). The
+   * session is read from that conversation's own map, so its model
+   * list and effort surface are the scoped session's, never the
+   * main conversation's. Plan mode is a main-composer surface —
+   * scoped composers carry no `/plan`, so it reports unavailable
+   * rather than borrowing the main conversation's state.
+   */
+  liveSessionInfoFor(
+    bot: BotDefinition,
+    scope: { chatId?: string; groupId?: string }
+  ): {
+    models: ModelOption[] | null
+    efforts: EffortOption[] | null
+    commands: SlashCommandInfo[] | null
+    planAvailable: boolean
+  } {
+    const session = scope.chatId
+      ? this.chatSessions.get(this.threadKey(bot.name, scope.chatId))
+      : scope.groupId
+        ? this.groupSessions.get(
+            this.threadKey(bot.name, groupThreadId(scope.groupId))
+          )
+        : this.sessions.get(bot.name)
+    return {
+      models: session?.dynamicModels?.() ?? null,
+      efforts: session?.dynamicEfforts?.() ?? null,
+      commands: session?.dynamicCommands?.() ?? null,
+      planAvailable: false
     }
   }
 
@@ -7244,6 +7383,13 @@ export class SessionManager {
       // record's permission choice, never the main conversation's
       // composer override — the same rule scheduled runs follow.
       session.applyPermissionChoice?.(bot.permissionMode)
+      // Its model/effort choices are its own too (batch N): the
+      // chat record carries them when the owner picked them in this
+      // chat's composer; absent fields leave the session on the
+      // bot record's values, as any fresh conversation starts.
+      const chat = getBotChat(bot.name, chatId)
+      if (chat && 'model' in chat) session.setModelChoice?.(chat.model ?? null)
+      if (chat && 'effort' in chat) session.setEffortChoice?.(chat.effort ?? null)
       this.chatSessions.set(key, session)
     }
     return session
@@ -7350,6 +7496,13 @@ export class SessionManager {
             // rest of the member's turn stays in its own journal.
             this.listener(bot.name, { ...event, groupId: group.id })
             break
+          case 'notice':
+            // A member's own notices belong to the room too (batch
+            // N): the unknown-model fallback above all — the host
+            // turns this into a system line in the group's shared
+            // journal (groups.noteSystem), attributed to the member.
+            this.listener(bot.name, { ...event, groupId: group.id })
+            break
           case 'error': {
             const state = this.groupTurns.get(key)
             if (state) state.failed = true
@@ -7367,6 +7520,15 @@ export class SessionManager {
       }
       session = this.createSession(bot, emit, scope)
       session.applyPermissionChoice?.(bot.permissionMode)
+      // The member's group-thread model/effort choices (batch N),
+      // when the group composer set them for this bot in this room:
+      // applied at creation like the main conversation's are.
+      if (this.groupModelChoices.has(key)) {
+        session.setModelChoice?.(this.groupModelChoices.get(key) ?? null)
+      }
+      if (this.groupEffortChoices.has(key)) {
+        session.setEffortChoice?.(this.groupEffortChoices.get(key) ?? null)
+      }
       this.groupSessions.set(key, session)
     }
     return session
@@ -7439,6 +7601,9 @@ export class SessionManager {
   /** Drop one bot's group-thread session for a group (group deleted). */
   disposeGroupThread(botName: string, groupId: string): void {
     const key = this.threadKey(botName, groupThreadId(groupId))
+    // The thread's composer choices die with the room (batch N).
+    this.groupModelChoices.delete(key)
+    this.groupEffortChoices.delete(key)
     const session = this.groupSessions.get(key)
     if (session) {
       session.dispose()
