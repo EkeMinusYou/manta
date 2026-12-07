@@ -5,6 +5,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychainSync } from './agy-keychain'
+import { agyKeychainFailureMessage } from './agy-keychain-message'
 import {
   agentEnv,
   botDir,
@@ -5284,10 +5285,10 @@ class AgySession implements BotSession {
     // owner's language — agy never spawns into it.
     try {
       ensureAgyKeychainSync(this.bot.account)
-    } catch {
+    } catch (error) {
       this.emit({
         type: 'error',
-        message: t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。'),
+        message: agyKeychainFailureMessage(error),
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })

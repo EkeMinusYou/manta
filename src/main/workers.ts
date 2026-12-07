@@ -20,6 +20,7 @@ import {
 } from './claude-sdk'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychain } from './agy-keychain'
+import { agyKeychainFailureMessage } from './agy-keychain-message'
 import {
   botDir,
   getBot,
@@ -1779,11 +1780,8 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   // system "Keychain Not Found" dialog mid-run.
   try {
     await ensureAgyKeychain(opts.account)
-  } catch {
-    throw new WorkerFailure(
-      t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。'),
-      { kind: 'unknown' }
-    )
+  } catch (error) {
+    throw new WorkerFailure(agyKeychainFailureMessage(error), { kind: 'unknown' })
   }
   const args = ['acp']
   if (opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')

@@ -685,6 +685,17 @@ interface LoginRun {
   target: LoginTarget
   active: boolean
   url: string | null
+  /**
+   * The finished run's outcome line (batch AA): the 'done' event's
+   * message, kept on the run so the panel renders it persistently —
+   * a gate failure (e.g. the Antigravity keychain refusal) used to
+   * land only in bot chats, leaving the panel's bland "finished"
+   * title as the click's only visible answer. Null while a run is
+   * live or before any run finished.
+   */
+  message: string | null
+  /** The finished run's success flag, for the outcome line's tone. */
+  ok: boolean | null
 }
 
 const NEW_ACCOUNT = '__new__'
@@ -922,7 +933,10 @@ function loginKeyOf(target: LoginTarget): string {
  * run the same pipe-based flow (the CLI prints its URL and reads the
  * pasted code from stdin), so one panel serves every provider — there
  * is no embedded terminal. The run's outcome lands in the chat as a
- * system line, as it always has.
+ * system line, as it always has, and — batch AA — also stays on the
+ * run itself, rendered under the title until the panel is dismissed
+ * or a new run starts: a refusal that only appears in another bot's
+ * chat reads, from Settings, as a click that did nothing.
  */
 /**
  * The Antigravity sign-in alternatives (batch L, F9): beside the
@@ -1631,7 +1645,11 @@ function LoginPanel(props: {
   }
 
   return (
-    <div className="login-panel space-y-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2">
+    <div
+      className="login-panel space-y-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2"
+      data-login-panel={loginKeyOf(target)}
+      tabIndex={-1}
+    >
       <div className="flex items-start justify-between gap-2">
         <p
           role="status"
@@ -1664,6 +1682,18 @@ function LoginPanel(props: {
             {translate('閉じる')}</Button>
         )}
       </div>
+      {!run.active && run.message && (
+        <p
+          role="alert"
+          className={
+            run.ok
+              ? 'login-panel-outcome text-xs text-muted-foreground'
+              : 'login-panel-outcome text-xs text-destructive'
+          }
+        >
+          {run.message}
+        </p>
+      )}
       {run.url && (
         <div className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-1 font-mono text-[11px] text-foreground/80">
@@ -9081,13 +9111,18 @@ export default function App(): React.JSX.Element {
       const key = loginKeyOf(account)
       if (event.type === 'url') {
         setLoginRuns((prev) => {
-          const run = prev[key] ?? { target: account, active: true, url: null }
+          const run =
+            prev[key] ?? { target: account, active: true, url: null, message: null, ok: null }
           return { ...prev, [key]: { ...run, url: event.url } }
         })
       } else if (event.type === 'done') {
         setLoginRuns((prev) => {
-          const run = prev[key] ?? { target: account, active: false, url: null }
-          return { ...prev, [key]: { ...run, active: false } }
+          const run =
+            prev[key] ?? { target: account, active: false, url: null, message: null, ok: null }
+          return {
+            ...prev,
+            [key]: { ...run, active: false, message: event.message, ok: event.ok }
+          }
         })
         // The result message goes to every bot that uses this account.
         const users = botsRef.current.filter(
@@ -10178,15 +10213,36 @@ export default function App(): React.JSX.Element {
   const beginLoginRun = (target: LoginTarget): void => {
     setLoginRuns((prev) => ({
       ...prev,
-      [loginKeyOf(target)]: { target, active: true, url: null }
+      [loginKeyOf(target)]: { target, active: true, url: null, message: null, ok: null }
     }))
+  }
+
+  /**
+   * Bring a target's sign-in panel into view and focus it (batch
+   * AA): "Sign in again" must always produce a visible response.
+   * When a run for the account is already live, the click focuses
+   * the open panel instead of silently doing nothing; when a run
+   * (re)starts under a settings card, the panel can sit below the
+   * fold, so the click scrolls it into view the same way.
+   */
+  const focusLoginPanel = (target: LoginTarget): void => {
+    requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-login-panel="${loginKeyOf(target)}"]`)
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        el.focus({ preventScroll: true })
+      }
+    })
   }
 
   const failLoginRun = (target: LoginTarget, message: string): void => {
     setLoginRuns((prev) => {
       const run = prev[loginKeyOf(target)]
       if (!run) return prev
-      return { ...prev, [loginKeyOf(target)]: { ...run, active: false } }
+      return {
+        ...prev,
+        [loginKeyOf(target)]: { ...run, active: false, message, ok: false }
+      }
     })
     const users = botsRef.current.filter(
       (bot) => bot.agent === target.provider && bot.account === target.name
@@ -10204,7 +10260,14 @@ export default function App(): React.JSX.Element {
 
   const handleLogin = async (): Promise<void> => {
     if (!current || !currentTarget) return
+    // A live run for this account: the click focuses its open panel
+    // instead of silently doing nothing (batch AA).
+    if (loginRuns[loginKeyOf(currentTarget)]?.active) {
+      focusLoginPanel(currentTarget)
+      return
+    }
     beginLoginRun(currentTarget)
+    focusLoginPanel(currentTarget)
     try {
       await window.manta.startLogin(current.name)
     } catch (err) {
@@ -10214,7 +10277,12 @@ export default function App(): React.JSX.Element {
 
   const handleAccountLogin = async (account: AccountSummary): Promise<void> => {
     const target: LoginTarget = { provider: account.provider, name: account.name }
+    if (loginRuns[loginKeyOf(target)]?.active) {
+      focusLoginPanel(target)
+      return
+    }
     beginLoginRun(target)
+    focusLoginPanel(target)
     try {
       await window.manta.startAccountLogin(target)
     } catch (err) {

@@ -4,6 +4,7 @@ import { shell } from 'electron'
 import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
 import { getAgyAuth } from './agy-auth'
 import { ensureAgyKeychain } from './agy-keychain'
+import { agyKeychainFailureMessage } from './agy-keychain-message'
 import { resolveAgentBinary, spawnPath } from './agents'
 import {
   findDuplicateAccount,
@@ -306,7 +307,7 @@ export class LoginManager {
           }
           this.spawnLogin(target, binary)
         },
-        () => {
+        (error) => {
           this.preparing.delete(key)
           this.cancelled.delete(key)
           if (this.disposed) return
@@ -315,7 +316,11 @@ export class LoginManager {
               type: 'done',
               ok: false,
               status,
-              message: t('Antigravity 用のキーチェーンを用意できませんでした。時間をおいてもう一度お試しください。')
+              // The refusal names the preparation step that failed
+              // (batch AA): the panel renders this line persistently,
+              // and "try again later" alone could not distinguish a
+              // create failure from an unlock failure.
+              message: agyKeychainFailureMessage(error)
             })
           })
         }

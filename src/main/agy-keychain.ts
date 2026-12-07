@@ -1,17 +1,21 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
+  statSync,
   writeFileSync
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { accountDir } from './accounts'
 
 /**
- * A login keychain of the account's own (batch Z).
+ * A login keychain of the account's own (batch Z), verified by a
+ * probe item rather than by password-unlock (batch AA).
  *
  * Why this exists: agy keeps its OAuth credential in the macOS
  * Keychain (the item named "antigravity"), and macOS resolves the
@@ -56,9 +60,45 @@ import { accountDir } from './accounts'
  *   store lock itself mid-work — the unlock prompts that followed
  *   would be the dialog problem returning through another door, and
  *   the password file beside the keychain means auto-lock would add
- *   prompts without adding a boundary;
- * - before every launch, `security unlock-keychain` with the stored
- *   password (a no-op when already unlocked).
+ *   prompts without adding a boundary.
+ *
+ * Readiness is a PROBE, not the unlock (batch AA). Batch Z verified
+ * preparation by unlocking with the stored password as its last
+ * step; on the owner's Mac, fresh pairs — keychain and password
+ * created together, in-app — still failed the login gate somewhere
+ * after create-keychain (2026-12-07 evening: two fresh accounts, the
+ * catalog refusal at sign-in). Control experiments from non-Aqua
+ * contexts cannot settle whether password-unlock works: creating a
+ * keychain and adding/finding an item succeeds within the creating
+ * session, while unlock-by-password afterwards fails even with the
+ * identical password in every non-app context probed. So
+ * preparation now stores a Manta-owned probe item in the keychain
+ * (`security add-generic-password -s manta-probe`) at creation, and
+ * readiness at every preparation is the probe being readable
+ * (`find-generic-password -s manta-probe -w`): a readable probe
+ * proves the keychain exists, is the usable default, and is
+ * unlocked — and unlock is skipped entirely. Only when the probe
+ * cannot be read does preparation fall back to
+ * `security unlock-keychain` with the stored password and re-probe.
+ *
+ * Self-heal (batch AA): when the unlock fails AND the keychain
+ * holds no "antigravity" item, the pair is provably useless — a
+ * keychain Manta created whose password no longer opens it and
+ * which holds no credential — so preparation deletes the keychain
+ * and the password file and recreates the pair, once, then
+ * re-verifies by probe. If the keychain DOES hold an antigravity
+ * item it is never deleted: the failure surfaces instead. This is
+ * the owner's prototype rule — destructive repair of broken local
+ * data over compatibility shims — bounded to data that is provably
+ * Manta's own and empty of credentials.
+ *
+ * Every preparation attempt is recorded in
+ * <account>/keychain-prep.log (JSON lines: timestamp, step id, exit
+ * code, first stderr line — the password and every other secret are
+ * redacted and never written; arguments are never logged). The log
+ * is the diagnostic surface for exactly the question this batch
+ * could not answer from outside the app: whether the in-app unlock
+ * works. It is capped (the newest tail is kept).
  *
  * Every `security` invocation runs with the account folder as the
  * process HOME, so it can only ever act on the account's own
@@ -66,8 +106,8 @@ import { accountDir } from './accounts'
  * the account dir, and asserted before each call; there is no code
  * path that falls back to the real HOME or the real keychain. If
  * preparation fails, the caller surfaces that (login.ts / sessions.ts
- * / workers.ts, through the catalog) instead of letting agy run into
- * the raw system dialog.
+ * / workers.ts, through the catalog, naming the failed step) instead
+ * of letting agy run into the raw system dialog.
  *
  * Deleting an account needs nothing here: the keychain and its
  * password live inside the account folder and are removed with it
@@ -77,7 +117,13 @@ import { accountDir } from './accounts'
 
 const KEYCHAIN_RELATIVE = join('Library', 'Keychains', 'login.keychain-db')
 const PASSWORD_FILE = 'keychain-password'
+const PREP_LOG_FILE = 'keychain-prep.log'
+const PREP_LOG_CAP_BYTES = 128 * 1024
 const SECURITY_TIMEOUT_MS = 10_000
+/** The keychain item Manta owns and reads back as its readiness probe. */
+const PROBE_SERVICE = 'manta-probe'
+/** The keychain item agy itself owns; its presence forbids self-heal deletion. */
+const AGY_SERVICE = 'antigravity'
 
 /** A preparation step failed. The message names the step and the tool's own words — never the password. */
 export class AgyKeychainError extends Error {
@@ -192,6 +238,11 @@ export function agyKeychainPasswordPath(accountName: string): string {
   return join(accountDir('antigravity', accountName), PASSWORD_FILE)
 }
 
+/** The per-account preparation log (batch AA): step outcomes, never secrets. */
+export function agyKeychainPrepLogPath(accountName: string): string {
+  return join(accountDir('antigravity', accountName), PREP_LOG_FILE)
+}
+
 /** The environment a `security` call for this account runs under: the host env with HOME pinned to the account folder. */
 export function accountKeychainEnv(accountHome: string): NodeJS.ProcessEnv {
   return { ...process.env, HOME: accountHome }
@@ -241,37 +292,78 @@ function readOrCreatePassword(accountName: string): string {
   throw new AgyKeychainError('password', 'could not create the keychain password file')
 }
 
-interface PrepPlan {
+function firstLine(text: string): string {
+  return text.trim().split('\n')[0]?.trim() ?? ''
+}
+
+/** Remove every occurrence of a secret from a text destined for the log or an error. */
+function redact(text: string, secret: string): string {
+  return secret ? text.split(secret).join('<redacted>') : text
+}
+
+/**
+ * One preparation context: everything a run of the plan needs,
+ * including its diagnostic log. The log records step outcomes only —
+ * step id, exit code, the first stderr line (redacted) — never an
+ * argument, so no secret can reach it; the password is still passed
+ * for redaction as a second line of defence.
+ */
+interface PrepContext {
+  accountName: string
   home: string
   keychainPath: string
-  steps: { id: string; args: string[] }[]
+  password: string
+  env: NodeJS.ProcessEnv
 }
 
-function planPreparation(accountName: string): PrepPlan {
+function makeContext(accountName: string): PrepContext {
   const home = accountDir('antigravity', accountName)
-  const keychainPath = agyKeychainPath(accountName)
   const password = readOrCreatePassword(accountName)
-  const create = !existsSync(keychainPath)
-  if (create) mkdirSync(dirname(keychainPath), { recursive: true })
-  const steps: { id: string; args: string[] }[] = []
-  if (create) {
-    steps.push({
-      id: 'create-keychain',
-      args: ['create-keychain', '-p', password, keychainPath]
-    })
-  }
-  steps.push({ id: 'default-keychain', args: ['default-keychain', '-s', keychainPath] })
-  steps.push({ id: 'set-keychain-settings', args: ['set-keychain-settings', keychainPath] })
-  steps.push({
-    id: 'unlock-keychain',
-    args: ['unlock-keychain', '-p', password, keychainPath]
-  })
-  return { home, keychainPath, steps }
+  const env = accountKeychainEnv(home)
+  assertAccountKeychainEnv(home, env)
+  return { accountName, home, keychainPath: agyKeychainPath(accountName), password, env }
 }
 
-function stepFailure(step: string, result: SecurityResult): AgyKeychainError {
+function logPrep(ctx: PrepContext, step: string, result?: SecurityResult, note?: string): void {
+  try {
+    const entry: Record<string, unknown> = {
+      ts: new Date().toISOString(),
+      account: ctx.accountName,
+      step
+    }
+    if (result) {
+      entry['code'] = result.code
+      const stderr = redact(firstLine(result.stderr), ctx.password)
+      if (stderr) entry['stderr'] = stderr
+    }
+    if (note) entry['note'] = note
+    const file = agyKeychainPrepLogPath(ctx.accountName)
+    mkdirSync(dirname(file), { recursive: true })
+    appendFileSync(file, JSON.stringify(entry) + '\n')
+    trimPrepLog(file)
+  } catch {
+    // The log is a diagnostic surface, never a reason to fail a
+    // preparation that is otherwise succeeding.
+  }
+}
+
+/** Keep the newest tail of the prep log once it passes the cap. */
+function trimPrepLog(file: string): void {
+  try {
+    const size = statSync(file).size
+    if (size <= PREP_LOG_CAP_BYTES) return
+    const text = readFileSync(file, 'utf8')
+    const tail = text.slice(-Math.floor(PREP_LOG_CAP_BYTES / 2))
+    const boundary = tail.indexOf('\n')
+    writeFileSync(file, boundary >= 0 ? tail.slice(boundary + 1) : tail)
+  } catch {
+    // Same rule as the writer: logging never breaks preparation.
+  }
+}
+
+function stepFailure(step: string, result: SecurityResult, password: string): AgyKeychainError {
   const detail =
-    result.stderr.trim().split('\n')[0]?.trim() || `security exited with ${result.code}`
+    redact(firstLine(result.stderr), password) || `security exited with ${result.code}`
   return new AgyKeychainError(step, detail)
 }
 
@@ -281,36 +373,95 @@ function stepFailure(step: string, result: SecurityResult): AgyKeychainError {
  * (the keychain now exists, made with the same single-winner stored
  * password — see readOrCreatePassword).
  */
-function stepTolerated(step: string, keychainPath: string): boolean {
-  return step === 'create-keychain' && existsSync(keychainPath)
+function createTolerated(keychainPath: string): boolean {
+  return existsSync(keychainPath)
+}
+
+/** The readiness probe: Manta's own item readable from the account keychain. */
+function probeArgs(ctx: PrepContext): string[] {
+  return [
+    'find-generic-password',
+    '-s',
+    PROBE_SERVICE,
+    '-a',
+    ctx.accountName,
+    '-w',
+    ctx.keychainPath
+  ]
+}
+
+function probeAddArgs(ctx: PrepContext, value: string): string[] {
+  return [
+    'add-generic-password',
+    '-s',
+    PROBE_SERVICE,
+    '-a',
+    ctx.accountName,
+    '-w',
+    value,
+    '-U',
+    ctx.keychainPath
+  ]
+}
+
+/**
+ * The self-heal guard: does this keychain hold agy's credential
+ * item? Asked only after an unlock failure — which means the
+ * keychain may be LOCKED, and a locked keychain makes
+ * `security find-generic-password` fail indistinguishably from
+ * "item not found" (both are plain errors), so the CLI cannot
+ * answer this question safely: answering "absent" from a locked
+ * keychain would delete a real credential. The reliable probe is
+ * the keychain file itself: item metadata (service names) is
+ * stored in cleartext in the keychain database — only the secret
+ * values are encrypted — so the service name's byte sequence is
+ * present in the file iff an item carries it. The scan reads only
+ * the account's own keychain file, and it errs on the side of
+ * "present" (any occurrence counts), which is the safe direction:
+ * presence forbids deletion.
+ */
+function keychainHoldsAgyItem(ctx: PrepContext): boolean {
+  try {
+    return readFileSync(ctx.keychainPath).includes(Buffer.from(AGY_SERVICE, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
+/** Record the self-heal guard's verdict in the prep log. */
+function logAgyProbe(ctx: PrepContext, present: boolean): void {
+  logPrep(
+    ctx,
+    'probe-antigravity',
+    { code: present ? 0 : 44, stdout: '', stderr: '' },
+    present ? 'antigravity item present in the keychain file' : 'no antigravity item in the keychain file'
+  )
+}
+
+/** Delete a provably useless pair (self-heal): the keychain and its password file. */
+function deletePair(ctx: PrepContext): void {
+  rmSync(ctx.keychainPath, { force: true })
+  rmSync(agyKeychainPasswordPath(ctx.accountName), { force: true })
 }
 
 const inFlight = new Map<string, Promise<void>>()
 
 /**
- * Prepare the account's keychain: create it when missing, make it
- * the default for the account HOME, apply the no-auto-lock settings,
- * and unlock it. Idempotent — safe before every launch; concurrent
- * calls for one account share one preparation. A no-op off macOS
- * (agy's keychain store is a macOS shape). Throws AgyKeychainError
- * on the first failing step.
+ * Prepare the account's keychain (async): create it when missing,
+ * make it the default for the account HOME, apply the no-auto-lock
+ * settings, and verify readiness by probe — storing the probe item
+ * on a fresh keychain, and falling back to password-unlock (then
+ * self-heal, once, for an empty mismatched pair) only when the
+ * probe cannot be read. Idempotent — safe before every launch;
+ * concurrent calls for one account share one preparation. A no-op
+ * off macOS (agy's keychain store is a macOS shape). Throws
+ * AgyKeychainError on the first failing step.
  */
 export function ensureAgyKeychain(accountName: string): Promise<void> {
   if (!appliesHere()) return Promise.resolve()
   const pending = inFlight.get(accountName)
   if (pending) return pending
-  const run = (async () => {
-    const plan = planPreparation(accountName)
-    const env = accountKeychainEnv(plan.home)
-    assertAccountKeychainEnv(plan.home, env)
-    for (const step of plan.steps) {
-      const result = await runner(step.args, env)
-      if (result.code !== 0) {
-        if (stepTolerated(step.id, plan.keychainPath)) continue
-        throw stepFailure(step.id, result)
-      }
-    }
-  })()
+  const run = prepareAsync(accountName, false)
   inFlight.set(accountName, run)
   void run.then(
     () => inFlight.delete(accountName),
@@ -319,21 +470,148 @@ export function ensureAgyKeychain(accountName: string): Promise<void> {
   return run
 }
 
+async function prepareAsync(accountName: string, healed: boolean): Promise<void> {
+  const ctx = makeContext(accountName)
+  logPrep(ctx, 'begin', undefined, healed ? 'retry after self-heal' : undefined)
+
+  const run = async (step: string, args: string[]): Promise<SecurityResult> => {
+    const result = await runner(args, ctx.env)
+    logPrep(ctx, step, result)
+    return result
+  }
+  const must = async (step: string, args: string[]): Promise<void> => {
+    const result = await run(step, args)
+    if (result.code !== 0) throw stepFailure(step, result, ctx.password)
+  }
+
+  if (!existsSync(ctx.keychainPath)) {
+    mkdirSync(dirname(ctx.keychainPath), { recursive: true })
+    const result = await run('create-keychain', [
+      'create-keychain',
+      '-p',
+      ctx.password,
+      ctx.keychainPath
+    ])
+    if (result.code !== 0 && !createTolerated(ctx.keychainPath)) {
+      throw stepFailure('create-keychain', result, ctx.password)
+    }
+  }
+  await must('default-keychain', ['default-keychain', '-s', ctx.keychainPath])
+  await must('set-keychain-settings', ['set-keychain-settings', ctx.keychainPath])
+
+  // Readiness by probe. A readable probe settles everything; the
+  // unlock is not attempted (see the module comment).
+  let probe = await run('probe-read', probeArgs(ctx))
+  if (probe.code !== 0) {
+    // An unlocked keychain without the probe yet (freshly created,
+    // or prepared by an older Manta) accepts the item directly.
+    const add = await run('probe-add', probeAddArgs(ctx, randomBytes(24).toString('base64url')))
+    if (add.code === 0) probe = await run('probe-read', probeArgs(ctx))
+  }
+  if (probe.code !== 0) {
+    const unlock = await run('unlock-keychain', [
+      'unlock-keychain',
+      '-p',
+      ctx.password,
+      ctx.keychainPath
+    ])
+    if (unlock.code === 0) {
+      probe = await run('probe-read', probeArgs(ctx))
+      if (probe.code !== 0) {
+        const add = await run(
+          'probe-add',
+          probeAddArgs(ctx, randomBytes(24).toString('base64url'))
+        )
+        if (add.code === 0) probe = await run('probe-read', probeArgs(ctx))
+      }
+      if (probe.code !== 0) throw stepFailure('probe-read', probe, ctx.password)
+    } else {
+      // The stored password does not open this keychain. Heal only
+      // a pair that is provably useless: no antigravity item inside
+      // (file-metadata probe — a locked keychain cannot be asked
+      // through the security CLI, see keychainHoldsAgyItem).
+      const holdsAgy = keychainHoldsAgyItem(ctx)
+      logAgyProbe(ctx, holdsAgy)
+      if (!holdsAgy && !healed) {
+        logPrep(ctx, 'self-heal', undefined, 'unlock failed and no antigravity item; recreating the pair')
+        deletePair(ctx)
+        return prepareAsync(accountName, true)
+      }
+      throw stepFailure('unlock-keychain', unlock, ctx.password)
+    }
+  }
+  logPrep(ctx, 'done')
+}
+
 /**
  * The synchronous twin of ensureAgyKeychain, for launch sites that
  * spawn in a synchronous flow (the ACP session's ensure()). Same
- * plan, same guard, same failures.
+ * plan, same probe, same self-heal, same log.
  */
 export function ensureAgyKeychainSync(accountName: string): void {
   if (!appliesHere()) return
-  const plan = planPreparation(accountName)
-  const env = accountKeychainEnv(plan.home)
-  assertAccountKeychainEnv(plan.home, env)
-  for (const step of plan.steps) {
-    const result = runnerSync(step.args, env)
-    if (result.code !== 0) {
-      if (stepTolerated(step.id, plan.keychainPath)) continue
-      throw stepFailure(step.id, result)
+  prepareSync(accountName, false)
+}
+
+function prepareSync(accountName: string, healed: boolean): void {
+  const ctx = makeContext(accountName)
+  logPrep(ctx, 'begin', undefined, healed ? 'retry after self-heal' : undefined)
+
+  const run = (step: string, args: string[]): SecurityResult => {
+    const result = runnerSync(args, ctx.env)
+    logPrep(ctx, step, result)
+    return result
+  }
+  const must = (step: string, args: string[]): void => {
+    const result = run(step, args)
+    if (result.code !== 0) throw stepFailure(step, result, ctx.password)
+  }
+
+  if (!existsSync(ctx.keychainPath)) {
+    mkdirSync(dirname(ctx.keychainPath), { recursive: true })
+    const result = run('create-keychain', [
+      'create-keychain',
+      '-p',
+      ctx.password,
+      ctx.keychainPath
+    ])
+    if (result.code !== 0 && !createTolerated(ctx.keychainPath)) {
+      throw stepFailure('create-keychain', result, ctx.password)
     }
   }
+  must('default-keychain', ['default-keychain', '-s', ctx.keychainPath])
+  must('set-keychain-settings', ['set-keychain-settings', ctx.keychainPath])
+
+  let probe = run('probe-read', probeArgs(ctx))
+  if (probe.code !== 0) {
+    const add = run('probe-add', probeAddArgs(ctx, randomBytes(24).toString('base64url')))
+    if (add.code === 0) probe = run('probe-read', probeArgs(ctx))
+  }
+  if (probe.code !== 0) {
+    const unlock = run('unlock-keychain', [
+      'unlock-keychain',
+      '-p',
+      ctx.password,
+      ctx.keychainPath
+    ])
+    if (unlock.code === 0) {
+      probe = run('probe-read', probeArgs(ctx))
+      if (probe.code !== 0) {
+        const add = run('probe-add', probeAddArgs(ctx, randomBytes(24).toString('base64url')))
+        if (add.code === 0) probe = run('probe-read', probeArgs(ctx))
+      }
+      if (probe.code !== 0) throw stepFailure('probe-read', probe, ctx.password)
+    } else {
+      const holdsAgy = keychainHoldsAgyItem(ctx)
+      logAgyProbe(ctx, holdsAgy)
+      if (!holdsAgy && !healed) {
+        logPrep(ctx, 'self-heal', undefined, 'unlock failed and no antigravity item; recreating the pair')
+        deletePair(ctx)
+        prepareSync(accountName, true)
+        return
+      }
+      throw stepFailure('unlock-keychain', unlock, ctx.password)
+    }
+  }
+  logPrep(ctx, 'done')
 }
