@@ -1,9 +1,11 @@
 # Manta packaging — electron-builder configuration.
 # Structure mirrors Orca's config/electron-builder.config.cjs at Manta's
 # scale (config file at repo root instead of a JS config with hooks).
-# v1 scope: a local build for the owner's own Mac only. Ad-hoc signing,
-# no notarization, no publish target. Developer ID signing +
-# notarization is a later step (see docs/BENCHMARK.md §6).
+# Signed with the owner's Developer ID Application certificate (already
+# in the Mac keychain) and notarized via the App Store Connect API key
+# kept OUTSIDE the repo at ~/.config/manta-signing/ on the build Mac;
+# the packaging command supplies APPLE_API_KEY / APPLE_API_KEY_ID /
+# APPLE_API_ISSUER in the environment (owner decision 2026-12-07).
 appId: com.ekeminusyou.manta
 productName: Manta
 copyright: Copyright © 2026 EkeMinusYou
@@ -30,15 +32,11 @@ mac:
   target:
     - dir
     - dmg
-  # Ad-hoc signature ("-"): Apple Silicon refuses to run bundles whose
-  # signature was invalidated by packaging, so identity: null (fully
-  # unsigned) is not viable; ad-hoc is the local-build equivalent of
-  # Orca's non-release path. First launch needs the Gatekeeper bypass
-  # (right-click → Open) because there is no Developer ID yet.
-  identity: "-"
-  # Hardened runtime stays off until the Developer ID step, where it
-  # comes back together with build/entitlements.mac.plist.
-  hardenedRuntime: false
+  identity: "Developer ID Application: Yusuke Mineo (8KMDCBT7AD)"
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
   gatekeeperAssess: false
+  notarize: true
 dmg:
   artifactName: Manta-${version}-${arch}.${ext}
