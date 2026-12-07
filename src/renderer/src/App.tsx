@@ -123,6 +123,17 @@ import {
 } from '@renderer/components/ui/dialog'
 import { cn } from '@renderer/lib/class-names'
 import { isDefaultSideChatTitle, setLocale, t as translate, useLocale } from '@renderer/lib/i18n'
+import {
+  addOpenTab,
+  neighborAfterClose,
+  parseOpenTabsRecord,
+  pruneOpenTabs,
+  removeOpenTab,
+  tabIdKey,
+  tabUnreadKey,
+  type ConversationTabId,
+  type ConversationTabRef
+} from '@renderer/lib/conversation-tabs'
 import type {
   AccountSummary,
   AccountUsage,
@@ -4835,6 +4846,271 @@ function UsageBlock(props: {
   )
 }
 
+/**
+ * The bottom usage strip (batch T): the selected bot's agent
+ * account usage, on screen at all times under the chat view.
+ *
+ * Orca precedent: its status bar (h-6, one line) carries a usage
+ * area — per-provider segments with a mini bar and a bare percent
+ * per window, the tightest window driving the warning tone (80%),
+ * a click opening the provider's details. Manta's adaptation
+ * (BENCHMARK §20): the strip shows the SELECTED bot's account only
+ * (Manta's front door is one bot conversation at a time; the
+ * all-accounts roster already lives in Settings → Accounts), at
+ * Manta's chrome scale (h-8), and a click opens that existing
+ * Accounts surface. The data is UsageBlock's — the same
+ * getAccountUsage read, refreshed when the bot (or its account)
+ * changes and at the main cache's own one-minute cadence — and the
+ * states are the read's own: loading, not-yet-read (Claude before
+ * its first announcement), unavailable (Antigravity), and error,
+ * never an invented number.
+ */
+function UsageStrip(props: {
+  bot: BotSummary
+  onOpenUsage: () => void
+}): React.JSX.Element {
+  const { bot } = props
+  const [usage, setUsage] = useState<AccountUsage | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    let live = true
+    setUsage(null)
+    const load = (): void => {
+      window.manta
+        .getAccountUsage(bot.agent, bot.account)
+        .then((next) => {
+          if (live) setUsage(next)
+        })
+        .catch(() => {
+          if (live) setUsage(null)
+        })
+    }
+    load()
+    const timer = setInterval(load, 60_000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [bot.agent, bot.account])
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  const worst = usage ? usageWorstPercent(usage) : null
+  const worstWindow = usage
+    ? (usage.windows.find(
+        (window) => window.usedPercent !== null && window.usedPercent === worst
+      ) ??
+      usage.windows.find((window) => window.status === 'rejected') ??
+      null)
+    : null
+  const countdown = worstWindow
+    ? usageCountdown(worstWindow.resetsAt, now)
+    : null
+  return (
+    <button
+      type="button"
+      className="usage-strip flex h-8 shrink-0 items-center gap-3 overflow-hidden border-t border-border bg-background px-3 text-left whitespace-nowrap focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+      aria-label={translate('使用量')}
+      title={translate('使用量の詳細を開く')}
+      onClick={props.onOpenUsage}
+    >
+      <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+        <Gauge className="size-3.5" />
+        {agentLabel(bot.agent)} · {bot.account}
+      </span>
+      {usage === null && (
+        <span className="text-xs text-muted-foreground">
+          {translate('使用量を取得中…')}</span>
+      )}
+      {usage?.source === 'unavailable' && (
+        <span className="truncate text-xs text-muted-foreground">
+          {translate('このプロバイダーには使用量の読み取りがありません')}</span>
+      )}
+      {usage?.source === 'error' && (
+        <span className="truncate text-xs text-destructive">
+          {translate('使用量を取得できませんでした')}</span>
+      )}
+      {usage?.source === 'session' && usage.windows.length === 0 && (
+        <span className="truncate text-xs text-muted-foreground">
+          {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
+      )}
+      {usage && usage.windows.length > 0 && (
+        <span className="flex min-w-0 items-center gap-3 overflow-hidden">
+          {usage.windows.map((window) => {
+            const warn =
+              (window.usedPercent !== null && window.usedPercent >= 80) ||
+              window.status === 'rejected'
+            const isWorst = worstWindow === window
+            return (
+              <span key={window.label} className="flex items-center gap-1.5 text-xs">
+                <span className="text-muted-foreground">{window.label}</span>
+                <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+                  <span
+                    className={cn(
+                      'block h-full rounded-full',
+                      warn ? 'bg-amber-500' : 'bg-primary/60'
+                    )}
+                    style={{
+                      width: `${Math.min(100, Math.max(0, window.usedPercent ?? 0))}%`
+                    }}
+                  />
+                </span>
+                <span
+                  className={cn(
+                    warn
+                      ? 'font-medium text-amber-600 dark:text-amber-400'
+                      : isWorst
+                        ? 'font-medium text-foreground'
+                        : 'text-muted-foreground'
+                  )}
+                >
+                  {window.status === 'rejected'
+                    ? translate('上限に達しています')
+                    : window.usedPercent !== null
+                      ? `${window.usedPercent}%`
+                      : (window.status ?? '')}
+                </span>
+              </span>
+            )
+          })}
+          {countdown && (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {translate('{countdown}でリセット', { countdown })}</span>
+          )}
+          {usage.resetCredits !== null && (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {translate('リセットクレジット：')}{usage.resetCredits} {translate('件')}</span>
+          )}
+        </span>
+      )}
+    </button>
+  )
+}
+
+/**
+ * The conversation tab bar (batch T): the selected bot's open
+ * conversations above the chat area — the main conversation as the
+ * pinned first tab (Orca's bot Home slot: always there, never
+ * closable), then the opened side chats and group chats in open
+ * order. The anatomy follows Manta's own Bot panel tab strip (h-7
+ * rounded tabs, the panel's busy pulse dot, the sidebar's
+ * font-weight unread semantics) rather than Orca's workspace pill
+ * metrics (BENCHMARK §20). Closing a tab never deletes the
+ * conversation; the + button opens a fresh side chat.
+ */
+function ConversationTabs(props: {
+  bot: BotSummary
+  tabs: ConversationTabRef[]
+  chats: BotChatSummary[]
+  groups: BotGroupSummary[]
+  activeTab: ConversationTabId
+  mainBusy: boolean
+  chatBusy: Record<string, boolean>
+  unread: Record<string, boolean>
+  onActivate: (tab: ConversationTabId) => void
+  onClose: (ref: ConversationTabRef) => void
+  onNew: () => void
+}): React.JSX.Element {
+  const { bot } = props
+  const activeKey = tabIdKey(props.activeTab)
+  const renderTab = (
+    tab: ConversationTabId,
+    label: string,
+    Icon: typeof MessageSquare,
+    running: boolean
+  ): React.JSX.Element => {
+    const key = tabIdKey(tab)
+    const isActive = key === activeKey
+    const unread = (props.unread[tabUnreadKey(bot.name, tab)] ?? false) && !isActive
+    const closable = tab !== 'main'
+    return (
+      <div
+        key={key}
+        role="tab"
+        aria-selected={isActive}
+        tabIndex={0}
+        onClick={() => props.onActivate(tab)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            props.onActivate(tab)
+          }
+        }}
+        className={cn(
+          'group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md pr-1.5 pl-2 text-[13px] whitespace-nowrap select-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+          isActive
+            ? 'bg-accent font-medium text-foreground'
+            : 'text-muted-foreground hover:text-foreground'
+        )}
+      >
+        <Icon className="size-4 shrink-0" />
+        <span
+          className={cn(
+            'max-w-40 truncate',
+            unread && 'font-semibold text-foreground'
+          )}
+        >
+          {label}
+        </span>
+        {running ? (
+          <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+        ) : unread ? (
+          <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+        ) : null}
+        {closable && (
+          <button
+            type="button"
+            aria-label={translate('タブを閉じる')}
+            title={translate('タブを閉じる')}
+            onClick={(event) => {
+              event.stopPropagation()
+              props.onClose(tab as ConversationTabRef)
+            }}
+            className={cn(
+              'flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
+              isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+            )}
+          >
+            <X className="size-3" />
+          </button>
+        )}
+      </div>
+    )
+  }
+  return (
+    <div
+      className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-chat-canvas px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      role="tablist"
+      aria-label={translate('会話タブ')}
+    >
+      {renderTab('main', translate('ホーム会話'), MessageSquare, props.mainBusy)}
+      {props.tabs.map((tab) => {
+        if (tab.kind === 'chat') {
+          const chat = props.chats.find((row) => row.id === tab.id)
+          return renderTab(
+            tab,
+            chat?.title ?? translate('サイド会話'),
+            MessagesSquare,
+            props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
+          )
+        }
+        const group = props.groups.find((row) => row.id === tab.id)
+        return renderTab(tab, group?.name ?? tab.id, Users, group?.busy ?? false)
+      })}
+      <button
+        type="button"
+        aria-label={translate('サイド会話を追加')}
+        title={translate('サイド会話を追加')}
+        onClick={props.onNew}
+        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        <Plus className="size-4" />
+      </button>
+    </div>
+  )
+}
+
 function AccountCard(props: {
   account: AccountSummary
   loginActive: boolean
@@ -7226,6 +7502,39 @@ export default function App(): React.JSX.Element {
    */
   const [chats, setChats] = useState<Record<string, BotChatSummary[]>>({})
   const [activeChatId, setActiveChatId] = useState<Record<string, string | null>>({})
+  /**
+   * Conversation tabs (batch T): each bot's open side/group chats,
+   * persisted in localStorage like the panel-closed set and the
+   * composer drafts. The main conversation is the strip's pinned
+   * first tab and is never stored; which tab is active stays
+   * derived from activeGroupId / activeChatId (see
+   * lib/conversation-tabs for the semantics).
+   */
+  const [openTabs, setOpenTabs] = useState<Record<string, ConversationTabRef[]>>(
+    () => {
+      try {
+        return parseOpenTabsRecord(
+          JSON.parse(window.localStorage.getItem('manta.bots.openTabs') ?? 'null')
+        )
+      } catch {
+        return {}
+      }
+    }
+  )
+  const openTabsRef = useRef(openTabs)
+  useEffect(() => {
+    openTabsRef.current = openTabs
+    try {
+      window.localStorage.setItem(
+        'manta.bots.openTabs',
+        JSON.stringify(openTabs)
+      )
+    } catch {
+      // A full or unavailable store: tabs live for the run only.
+    }
+  }, [openTabs ])
+  /** Tabs with unseen finished activity, keyed by tabUnreadKey. */
+  const [tabUnread, setTabUnread] = useState<Record<string, boolean>>({})
   const [chatMessages, setChatMessages] = useState<Record<string, ChatItem[]>>({})
   const [chatBusy, setChatBusy] = useState<Record<string, boolean>>({})
   const [chatApprovals, setChatApprovals] = useState<
@@ -8603,10 +8912,14 @@ export default function App(): React.JSX.Element {
   }, [])
 
   /** Groups: the list once, then room lines and summary refreshes live. */
+  const groupsLoadedRef = useRef(false)
   useEffect(() => {
     void window.manta
       .listGroups()
-      .then(setGroups)
+      .then((list) => {
+        groupsLoadedRef.current = true
+        setGroups(list)
+      })
       .catch(() => {
         // Groups are a surface; the chat still works without the list.
       })
@@ -8622,6 +8935,87 @@ export default function App(): React.JSX.Element {
     })
     return off
   }, [])
+
+  /**
+   * Conversation tabs (batch T): prune tabs whose conversation no
+   * longer exists (a side chat deleted in the panel, a group
+   * disbanded). A bot whose chat list has not loaded yet keeps its
+   * chat tabs; group tabs wait for the first groups load.
+   */
+  useEffect(() => {
+    setOpenTabs((prev) => {
+      let changed = false
+      const next: Record<string, ConversationTabRef[]> = {}
+      for (const [botName, list] of Object.entries(prev)) {
+        const chatRows = chats[botName]
+        const validChats = chatRows
+          ? new Set(chatRows.map((chat) => chat.id))
+          : new Set(
+              list.filter((tab) => tab.kind === 'chat').map((tab) => tab.id)
+            )
+        const validGroups = groupsLoadedRef.current
+          ? new Set(groups.map((group) => group.id))
+          : new Set(
+              list.filter((tab) => tab.kind === 'group').map((tab) => tab.id)
+            )
+        const pruned = pruneOpenTabs(list, validChats, validGroups)
+        if (pruned.length !== list.length) changed = true
+        next[botName] = pruned
+      }
+      return changed ? next : prev
+    })
+  }, [chats, groups])
+
+  /**
+   * Conversation tabs (batch T): a tab turns unread when its turn
+   * finishes while the tab is not on screen — the sidebar's unread
+   * semantics (unseen activity gets the heavy label) one level
+   * down. The selected bot's on-screen tab is the active one; every
+   * other bot's tabs are all off screen.
+   */
+  const tabBusyPrevRef = useRef<Record<string, boolean>>({})
+  useEffect(() => {
+    const current: Record<string, boolean> = {}
+    for (const bot of bots) {
+      current[tabUnreadKey(bot.name, 'main')] = busy[bot.name] ?? false
+      for (const chat of chats[bot.name] ?? []) {
+        current[tabUnreadKey(bot.name, { kind: 'chat', id: chat.id })] =
+          chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
+      }
+    }
+    for (const group of groups) {
+      for (const [botName, list] of Object.entries(openTabs)) {
+        if (list.some((tab) => tab.kind === 'group' && tab.id === group.id)) {
+          current[tabUnreadKey(botName, { kind: 'group', id: group.id })] =
+            group.busy
+        }
+      }
+    }
+    const activeKey = selected
+      ? tabUnreadKey(
+          selected,
+          activeGroupId
+            ? { kind: 'group', id: activeGroupId }
+            : (activeChatId[selected] ?? null)
+              ? { kind: 'chat', id: activeChatId[selected] as string }
+              : 'main'
+        )
+      : null
+    const finished: string[] = []
+    for (const [key, isBusy] of Object.entries(current)) {
+      if (tabBusyPrevRef.current[key] && !isBusy && key !== activeKey) {
+        finished.push(key)
+      }
+    }
+    tabBusyPrevRef.current = current
+    if (finished.length > 0) {
+      setTabUnread((prev) => {
+        const next = { ...prev }
+        for (const key of finished) next[key] = true
+        return next
+      })
+    }
+  }, [bots, chats, groups, openTabs, busy, chatBusy, selected, activeChatId, activeGroupId])
 
   /** Load a group's shared journal the first time it is opened. */
   const groupLoadedRef = useRef<Set<string>>(new Set())
@@ -8646,6 +9040,18 @@ export default function App(): React.JSX.Element {
     (botName: string, chatId: string | null): void => {
       setActiveGroupId(null)
       setActiveChatId((prev) => ({ ...prev, [botName]: chatId }))
+      // Batch T: opening a conversation opens its tab (the main
+      // conversation's tab is implicit) and marks the tab read.
+      if (chatId) {
+        setOpenTabs((prev) => ({
+          ...prev,
+          [botName]: addOpenTab(prev[botName] ?? [], { kind: 'chat', id: chatId })
+        }))
+      }
+      setTabUnread((prev) => {
+        const key = tabUnreadKey(botName, chatId ? { kind: 'chat', id: chatId } : 'main')
+        return prev[key] ? { ...prev, [key]: false } : prev
+      })
       if (!chatId) return
       const key = `${botName}\n${chatId}`
       if (chatLoadedRef.current.has(key)) return
@@ -8664,6 +9070,68 @@ export default function App(): React.JSX.Element {
         })
     },
     []
+  )
+
+  /**
+   * Open a group room (batch T): the room overlays the selected
+   * bot's conversations, so its tab joins the SELECTED bot's open
+   * set (selecting another bot closes the room, as before — the
+   * sidebar's bot rows clear activeGroupId).
+   */
+  const openGroup = useCallback(
+    (groupId: string): void => {
+      const botName = selectedRef.current
+      if (botName) {
+        setOpenTabs((prev) => ({
+          ...prev,
+          [botName]: addOpenTab(prev[botName] ?? [], { kind: 'group', id: groupId })
+        }))
+        setTabUnread((prev) => {
+          const key = tabUnreadKey(botName, { kind: 'group', id: groupId })
+          return prev[key] ? { ...prev, [key]: false } : prev
+        })
+      }
+      setActiveGroupId(groupId)
+    },
+    []
+  )
+
+  /** Activate a tab of the selected bot (batch T). */
+  const activateTab = useCallback(
+    (botName: string, tab: ConversationTabId): void => {
+      if (tab === 'main') {
+        openChat(botName, null)
+      } else if (tab.kind === 'chat') {
+        openChat(botName, tab.id)
+      } else {
+        openGroup(tab.id)
+      }
+    },
+    [openChat, openGroup]
+  )
+
+  /**
+   * Close a tab (batch T): the conversation is NOT deleted — its
+   * record, journal and session stay exactly as they are; only the
+   * strip loses the tab. Closing the active tab activates its left
+   * neighbor in strip order (main when it was the first open tab).
+   */
+  const closeTab = useCallback(
+    (botName: string, ref: ConversationTabRef, isActive: boolean): void => {
+      const list = openTabsRef.current[botName] ?? []
+      const neighbor = isActive ? neighborAfterClose(list, ref) : null
+      setOpenTabs((prev) => ({
+        ...prev,
+        [botName]: removeOpenTab(prev[botName] ?? [], ref)
+      }))
+      setTabUnread((prev) => {
+        const key = tabUnreadKey(botName, ref)
+        return prev[key] ? { ...prev, [key]: false } : prev
+      })
+      if (neighbor !== null) activateTab(botName, neighbor)
+      else if (isActive && ref.kind === 'group') setActiveGroupId(null)
+    },
+    [activateTab]
   )
 
   const handleCreateChat = async (botName: string): Promise<string | null> => {
@@ -8741,6 +9209,29 @@ export default function App(): React.JSX.Element {
         null)
       : null
   const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
+  /**
+   * Conversation tabs (batch T): the strip's active tab is derived
+   * from the same state that picks the view — a group room overlays
+   * the bot's chats, a side chat overlays the home conversation —
+   * and the displayed open set always contains the active group,
+   * even if it was opened before its tab could be recorded.
+   */
+  const activeTab: ConversationTabId = activeGroup
+    ? { kind: 'group', id: activeGroup.id }
+    : currentChat
+      ? { kind: 'chat', id: currentChat.id }
+      : 'main'
+  const currentOpenTabs: ConversationTabRef[] = (() => {
+    if (!current) return []
+    const list = openTabs[current.name] ?? []
+    if (
+      activeGroup &&
+      !list.some((tab) => tab.kind === 'group' && tab.id === activeGroup.id)
+    ) {
+      return [...list, { kind: 'group', id: activeGroup.id }]
+    }
+    return list
+  })()
 
   // A side chat's catalog loads when the chat opens (batch N).
   const currentChatBotName = current?.name ?? null
@@ -11035,7 +11526,8 @@ export default function App(): React.JSX.Element {
 
   return (
     <ChatBehaviorContext.Provider value={chatBehavior}>
-    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       {view === 'settings' ? (
         <div className="settings-view-shell flex min-h-0 flex-1 overflow-hidden bg-background">
           <aside
@@ -12998,7 +13490,7 @@ export default function App(): React.JSX.Element {
               <button
                 key={group.id}
                 type="button"
-                onClick={() => setActiveGroupId(group.id)}
+                onClick={() => openGroup(group.id)}
                 className={cn(
                   'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',
                   activeGroupId === group.id
@@ -13107,7 +13599,36 @@ export default function App(): React.JSX.Element {
             </div>
           )
         })()}
-      <main className="flex min-w-0 flex-1 bg-chat-canvas">
+      <div className="flex min-w-0 flex-1 flex-col">
+        {current && (
+          <ConversationTabs
+            bot={current}
+            tabs={currentOpenTabs}
+            chats={chats[current.name] ?? []}
+            groups={groups}
+            activeTab={activeTab}
+            mainBusy={busy[current.name] ?? false}
+            chatBusy={chatBusy}
+            unread={tabUnread}
+            onActivate={(tab) => activateTab(current.name, tab)}
+            onClose={(ref) =>
+              closeTab(
+                current.name,
+                ref,
+                activeTab !== 'main' &&
+                  activeTab.kind === ref.kind &&
+                  activeTab.id === ref.id
+              )
+            }
+            onNew={() => {
+              void (async () => {
+                const chatId = await handleCreateChat(current.name)
+                if (chatId) openChat(current.name, chatId)
+              })()
+            }}
+          />
+        )}
+      <main className="flex min-h-0 min-w-0 flex-1 bg-chat-canvas">
         {activeGroup ? (
           <div
             className="chat-appearance flex min-w-0 flex-1 flex-col"
@@ -14541,7 +15062,18 @@ export default function App(): React.JSX.Element {
           />
         )}
       </main>
+      </div>
         </>
+      )}
+      </div>
+      {view === 'chat' && current && (
+        <UsageStrip
+          bot={current}
+          onOpenUsage={() => {
+            setSettingsPage('accounts')
+            setView('settings')
+          }}
+        />
       )}
       <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
         <DialogContent className="group-dialog">
@@ -14609,7 +15141,7 @@ export default function App(): React.JSX.Element {
                     setGroups(list)
                     setGroupDialogOpen(false)
                     const created = list[list.length - 1]
-                    if (created) setActiveGroupId(created.id)
+                    if (created) openGroup(created.id)
                   } catch (error) {
                     setGroupError(
                       error instanceof Error ? error.message : String(error)

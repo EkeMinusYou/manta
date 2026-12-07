@@ -7,7 +7,7 @@ Generated 2026-12-07 (JST), batch P2 (read-only audit). Sources: `~/workspace/ma
 Classifications:
 - **reflected** — Manta has the equivalent (Manta home named).
 - **missing-bot-relevant** — Bot-relevant and absent/different in Manta; implementation work (expected Manta home named).
-- **differs-by-design** — ADE-only surface, or excluded by a recorded Manta invariant (no connectors/relay, physical account separation); one-line reason given.
+- **differs-by-design** — ADE-only surface, or excluded by a recorded Manta invariant (no connectors/relay, physical account separation); one-line reason given. Batch T rule: a row whose text mentions a structural UI element (tabs, status bar, sidebar, panel, dialog, menu, search, badge) must also carry that element's per-use breakdown — inline or as `per-use: register#<element>` pointing at docs/qa/structural-register.md — enforced by compare-orca's structural audit.
 - **missing-trivial** — Bot-relevant, absent, tiny (toggle/default/label class).
 
 Counts (produced by counting the classification column of this file after writing it; 566 rows total):
@@ -24,9 +24,9 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Nest workspaces (`nestWorkspaces`) | §1 General | Workspace concept is ADE-only | differs-by-design |
 | External worktrees visibility (`worktreeVisibilityDefaults`) | §1 General | Manta only manages its own worker worktrees | differs-by-design |
 | Open in apps (`openInApplications`) | §1 General | No editor/file-open surface in Manta | differs-by-design |
-| Tab order (`ctrlTabOrderMode`) | §1 General > Tabs | No ADE tab strip | differs-by-design |
-| Preview tabs (`editorPreviewTabsEnabled`) | §1 General > Tabs | Editor-only | differs-by-design |
-| Confirm before closing pinned tabs (`confirmClosePinnedTab`) | §1 General > Confirmations | No pinned tabs | differs-by-design |
+| Tab order (`ctrlTabOrderMode`) | §1 General > Tabs | No ADE tab strip per-use: register#tabs | differs-by-design |
+| Preview tabs (`editorPreviewTabsEnabled`) | §1 General > Tabs | Editor-only per-use: register#tabs | differs-by-design |
+| Confirm before closing pinned tabs (`confirmClosePinnedTab`) | §1 General > Confirmations | No pinned tabs per-use: register#tabs | differs-by-design |
 | Confirm before closing active chats/terminals (`skipCloseTerminalWithRunningProcessConfirm`) | §1 General > Confirmations | Manta has no equivalent confirmation when closing a running conversation | reflected |
 | Ask before deleting workspaces (`skipDeleteWorktreeConfirm`) | §1 General > Confirmations | No workspaces; bot delete already confirms | differs-by-design |
 | Ask before deleting automations (`skipDeleteAutomationConfirm`) | §1 General > Confirmations | Manta schedule delete has no dedicated confirm-toggle (deletion is immediate from the settings row) | reflected |
@@ -58,7 +58,7 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Reduce visual effects (`reduceVisualEffects`) | §2 Appearance | Absent | reflected |
 | Worktree card style (`worktreeCardDetailsRow`, `experimentalWorktreeCardV2`, `compactWorktreeCards`) | §2 Appearance | ADE worktree cards | differs-by-design |
 | Show app name in titlebar (`showTitlebarAppName`) | §2 Appearance | Absent | reflected |
-| Show Tasks button (`showTasksButton`) | §2 Appearance | Manta has no toggleable ADE sidebar buttons; its sections are fixed | differs-by-design |
+| Show Tasks button (`showTasksButton`) | §2 Appearance | Manta has no toggleable ADE sidebar buttons; its sections are fixed per-use: register#sidebar | differs-by-design |
 | Show Automations button (`showAutomationsButton`) | §2 Appearance | Same as above | differs-by-design |
 | Show Artifacts button (`showArtifactsButton`) | §2 Appearance | Same as above | differs-by-design |
 | Show Skills button (`showSkillsButton`) | §2 Appearance | Same as above | differs-by-design |
@@ -66,15 +66,15 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Show Mobile button (`showMobileButton`) | §2 Appearance | Same as above | differs-by-design |
 | Show pinned worktrees in groups (`showPinnedWorktreesInGroups`) | §2 Appearance | ADE worktrees | differs-by-design |
 | Right sidebar open by default (`rightSidebarOpenByDefault`) | §2 Appearance | Equivalent: Bot panel open/closed persists per bot (`manta.bots.panelClosed`) | reflected |
-| Status bar: usage format (`StatusBarUsageFormatSetting`) | §2 Appearance > Status bar | Manta has no status bar; usage lives on account cards （使用量 block) | differs-by-design |
-| Status bar: show usage percentage | §2 Appearance > Status bar | Same as above | differs-by-design |
-| Status bar: per-provider usage toggles (×8) | §2 Appearance > Status bar | Same as above | differs-by-design |
-| Status bar: Git blame item | §2 Appearance > Status bar | ADE source-control surface | differs-by-design |
+| Status bar: usage format (`StatusBarUsageFormatSetting`) | §2 Appearance > Status bar | Manta has no status bar; usage lives on account cards （使用量 block) per-use: register#status-bar | differs-by-design |
+| Status bar: show usage percentage | §2 Appearance > Status bar | Same as above per-use: register#status-bar | differs-by-design |
+| Status bar: per-provider usage toggles (×8) | §2 Appearance > Status bar | Same as above per-use: register#status-bar | differs-by-design |
+| Status bar: Git blame item | §2 Appearance > Status bar | ADE source-control surface per-use: register#status-bar | differs-by-design |
 | Minimize to tray on close (`minimizeToTrayOnClose`) | §2 System presence | Tray was closed as a recorded non-adoption (Orca's tray is ADE-scale) | differs-by-design |
-| Show menu bar icon (`showMenuBarIcon`) | §2 System presence | No menu-bar icon in Manta | differs-by-design |
+| Show menu bar icon (`showMenuBarIcon`) | §2 System presence | No menu-bar icon in Manta per-use: register#menu | differs-by-design |
 | Linux tiling window mode (`linuxTilingWindowMode`) | §2 System presence | macOS-only app | differs-by-design |
-| New tab menu layout (`newTabMenuLayout`) | §2 Interface | No ADE tab menus | differs-by-design |
-| Floating-workspace new tab menu layout (`floatingTerminalNewTabMenuLayout`) | §2 Interface | No floating workspace | differs-by-design |
+| New tab menu layout (`newTabMenuLayout`) | §2 Interface | No ADE tab menus per-use: register#tabs, register#menu | differs-by-design |
+| Floating-workspace new tab menu layout (`floatingTerminalNewTabMenuLayout`) | §2 Interface | No floating workspace per-use: register#tabs, register#menu | differs-by-design |
 | Middle-click paste (`primarySelectionMiddleClickPaste`) | §2 Input | Terminal/input surface; composer paste is native | differs-by-design |
 
 ## §3 Chat appearance
@@ -236,7 +236,7 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 | Agent state rules: local override path (`agentStateRulesPath`) | §7 Agents | ADE state-classification rules; Manta derives status itself | differs-by-design |
 | Agent state rules: live updates (`agentStateRulesLiveUpdates`) | §7 Agents | Same as above | differs-by-design |
 | Claude subagent navigation (`claudeSubagentNavigationEnabled`) | §7 Agents | ADE chat navigation; Manta's analogue is the worker/activity views, not a toggle | differs-by-design |
-| Generated tab titles (`tabAutoGenerateTitle`) | §7 Agents | Differs-by-design (batch R): Manta has no tab surface; the naming behavior itself is reflected as auto-name chats (§4). | differs-by-design |
+| Generated tab titles (`tabAutoGenerateTitle`) | §7 Agents | Differs-by-design (batch R): Manta has no tab surface; the naming behavior itself is reflected as auto-name chats (§4). per-use: register#tabs | differs-by-design |
 | Workspace trust (`agentWorkspaceTrustEnabled`) | §7 Agents | Bots never work in projects directly; workers run in host-managed worktrees or registered folders — no trust prompt concept | differs-by-design |
 | Codex: share history across accounts (`codexShareHistoryAcrossAccounts`) | §7 Agents/Accounts | Sharing history across accounts contradicts physical account separation | differs-by-design |
 | Codex: session-history source home (`codexSessionSourceHome`) | §7 Agents/Accounts | Session homes are the per-account folders by construction | differs-by-design |
@@ -371,7 +371,7 @@ in §8. The rows below are the global-pane-only items.
 | Unread count on Dock icon (`dockUnreadBadge`) | §11 | Dock badge exists but is always-on with no toggle (batch E) | reflected |
 | Send test notification | §11 | Absent | reflected |
 | Performance notices: disk almost full (`perfNoticesOff`) | §11 Perf notices | ADE performance notices; no equivalent surface | differs-by-design |
-| Performance notices: hidden browser tabs (`perfNoticesOff`) | §11 Perf notices | No browser surface | differs-by-design |
+| Performance notices: hidden browser tabs (`perfNoticesOff`) | §11 Perf notices | No browser surface per-use: register#tabs | differs-by-design |
 
 ## §12 Browser
 
@@ -392,10 +392,10 @@ All items in Orca §12 belong to the in-app browser, which Manta does not have.
 | Default browser profile per host (`browserDefaultProfileIdByHostId`) | §12 Profiles | No browser profiles | differs-by-design |
 | Default zoom | §12 Browser | No in-app browser | differs-by-design |
 | Home page | §12 Browser | No in-app browser | differs-by-design |
-| Search engine | §12 Browser | No in-app browser | differs-by-design |
+| Search engine | §12 Browser | No in-app browser per-use: register#search | differs-by-design |
 | User agent | §12 Browser | No in-app browser | differs-by-design |
 | Site permissions | §12 Browser | No in-app browser | differs-by-design |
-| Memory saver idle hours (`browserMemorySaverHours`) | §12 Browser | No browser tabs | differs-by-design |
+| Memory saver idle hours (`browserMemorySaverHours`) | §12 Browser | No browser tabs per-use: register#tabs | differs-by-design |
 | Browser guest worktree retention (`browserGuestWorktreeRetentionBudget`) | §12 Browser | No browser guests | differs-by-design |
 | Browser extensions enabled (`browserExtensionsEnabled`) | §12 Extensions | No in-app browser | differs-by-design |
 | Passwords: offer to save (`browserPasswordsOfferToSave`) | §12 Passwords | No in-app browser | differs-by-design |
@@ -502,7 +502,7 @@ All items in Orca §14 belong to the dictation surface, which Manta does not hav
 | Floating Workspace enabled (`floatingTerminalEnabled`) | §16 Floating Workspace | Terminal surface | differs-by-design |
 | Floating Workspace trigger location (`floatingTerminalTriggerLocation`) | §16 | Terminal surface | differs-by-design |
 | Floating Workspace start directory / trusted dirs | §16 | Terminal surface | differs-by-design |
-| Session history (`aiVaultSearch`) | §16 Session history | Manta journals are local per-bot records by design (no cloud index, no consent gate needed); no transcript-search settings surface | differs-by-design |
+| Session history (`aiVaultSearch`) | §16 Session history | Manta journals are local per-bot records by design (no cloud index, no consent gate needed); no transcript-search settings surface per-use: register#search | differs-by-design |
 | Stats / Usage pane | §16 Stats | Usage visibility reflected on account cards （使用量 blocks, batch J D6); no separate stats pane | reflected |
 
 ## §17 Workspace cleanup
@@ -527,8 +527,8 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 |---|---|---|---|
 | Display name (`displayName`) | §18 Project > Identity | Project rows show the folder-derived name; no rename field | reflected |
 | Project icon & color (`repoIcon`, `badgeColor`) | §18 Identity | Absent | reflected |
-| Hide from sidebar (`hiddenAt`) | §18 Sidebar | Projects do not appear in a sidebar | differs-by-design |
-| Browser profile for new tabs (`browserProfileId`) | §18 Browser profile | No browser surface | differs-by-design |
+| Hide from sidebar (`hiddenAt`) | §18 Sidebar | Projects do not appear in a sidebar per-use: register#sidebar | differs-by-design |
+| Browser profile for new tabs (`browserProfileId`) | §18 Browser profile | No browser surface per-use: register#tabs | differs-by-design |
 | Formatter command (`editorFormatter`) | §18 Formatter | No editor/format-on-save | differs-by-design |
 | Default Jira project (`defaultJiraProject`) | §18 | No task providers | differs-by-design |
 | GitHub account binding (`ghAccount`) | §18 | No hosted-git integration per project | differs-by-design |
@@ -588,12 +588,12 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
 | Pet (`experimentalPet`) | §22 Experimental | Cosmetic ADE companion | differs-by-design |
-| Agents view / Activity (`experimentalActivity`) | §22 | ADE activity feed; Manta's needs-you lives in the Bot panel by design | differs-by-design |
+| Agents view / Activity (`experimentalActivity`) | §22 | ADE activity feed; Manta's needs-you lives in the Bot panel by design per-use: register#panel | differs-by-design |
 | Agent Dashboard pop-out (`experimentalAgentDashboardPopout`) | §22 | ADE dashboard | differs-by-design |
 | Agent Dashboard mode (`experimentalAgentDashboardMode`) | §22 | ADE dashboard | differs-by-design |
 | Agent Dashboard: show idle column (`experimentalAgentDashboardShowIdle`) | §22 | ADE dashboard | differs-by-design |
 | App rail (`experimentalAppRail`) | §22 | ADE navigation experiment | differs-by-design |
-| Activity Center (`experimentalActivityCenter`) | §22 | Manta's equivalent (needs-you in the panel + dock badge) is built-in, not an experiment | differs-by-design |
+| Activity Center (`experimentalActivityCenter`) | §22 | Manta's equivalent (needs-you in the panel + dock badge) is built-in, not an experiment per-use: register#panel, register#badge | differs-by-design |
 | Terminal attention (`experimentalTerminalAttention`) | §22 | Terminal surface | differs-by-design |
 | Agent sleep / hibernation (`experimentalAgentHibernation`) | §22 | Terminal-session hibernation; the bot analogue (idle stop) is tracked in §4 | differs-by-design |
 | Hibernation idle time (`agentHibernationIdleMs`) | §22 | Same as above | differs-by-design |
@@ -619,7 +619,7 @@ mistaken for gaps; none of them is implementation work for Manta.
 | One-shot migration guards (`*DefaultedOn`, `*Migrated`, …) | §23 | Internal to Orca's store evolution | differs-by-design |
 | Dismissal / offer stamps | §23 | Internal | differs-by-design |
 | Retired-but-accepted keys (`antigravityServerAutoUpdateEnabled`, `antigravityGoogleSignIn`, …) | §23 | Retired in Orca itself ("no longer read") | differs-by-design |
-| Legacy keys (`experimentalSidekick`, `artifactsEnabled`, `rightSidebarOpenByDefault`, …) | §23 | Legacy aliases | differs-by-design |
+| Legacy keys (`experimentalSidekick`, `artifactsEnabled`, `rightSidebarOpenByDefault`, …) | §23 | Legacy aliases per-use: register#sidebar | differs-by-design |
 | Cached/runtime state (`workspaceDirHistory`, project caches, telemetry cohorts/counters, account-switch internals) | §23 | Internal state, not settings | differs-by-design |
 | Terminal kill switches with no Settings row (`terminalHiddenViewParking`, …) | §23 | Terminal surface internals | differs-by-design |
 | Per-bot record internals (`avatarRevision`, `itemsSeen`, `importedFrom`, `firstRun`, …) | §23 | Record internals; Manta has its own record fields (see reverse list) | differs-by-design |
@@ -643,18 +643,18 @@ ones are marked individually.
 | Force Reload (`app.forceReload`) | §24 (Global) | Dev-oriented reload; not exposed | differs-by-design |
 | Search Settings (`settings.search`) | §24 (Settings) | Manta settings have no search box at all | reflected |
 | Search this page (`page.search`) | §24 (Global) | No page search | reflected |
-| Search everything (`worktree.palette`) | §24 (Global) | ADE command palette over worktrees | differs-by-design |
+| Search everything (`worktree.palette`) | §24 (Global) | ADE command palette over worktrees per-use: register#search | differs-by-design |
 | Toggle Sidebar (`sidebar.left.toggle`) | §24 (Global) | No key binding for the sidebar | reflected |
 | Toggle Right Sidebar (`sidebar.right.toggle`) | §24 (Global) | Panel toggles by click (header PanelRight); no key binding | reflected |
-| Show Explorer (`sidebar.explorer.toggle`) | §24 (Global) | No file explorer | differs-by-design |
-| Show Search (`sidebar.search.toggle`) | §24 (Global) | ADE sidebar search panel (Manta's sidebar bot-search is a field, not a keybound panel) | differs-by-design |
-| Show Source Control (`sidebar.sourceControl.toggle`) | §24 (Global) | No source-control view | differs-by-design |
-| Show Checks (`sidebar.checks.toggle`) | §24 (Global) | ADE surface | differs-by-design |
-| Show Ports (`sidebar.ports.toggle`) | §24 (Global) | ADE surface | differs-by-design |
-| Collapse / Expand All Projects (`sidebar.projects.toggleCollapse`) | §24 (Global) | ADE sidebar projects | differs-by-design |
-| Toggle Child Workspaces (`sidebar.childWorkspaces.toggle`) | §24 (Global) | ADE workspaces | differs-by-design |
-| Toggle Sleeping Workspaces (`sidebar.sleepingWorkspaces.toggle`) | §24 (Global) | ADE workspaces | differs-by-design |
-| Focus worktree list (`sidebar.focusWorktreeList`) | §24 (Global) | ADE worktrees | differs-by-design |
+| Show Explorer (`sidebar.explorer.toggle`) | §24 (Global) | No file explorer per-use: register#sidebar | differs-by-design |
+| Show Search (`sidebar.search.toggle`) | §24 (Global) | ADE sidebar search panel (Manta's sidebar bot-search is a field, not a keybound panel) per-use: register#sidebar, register#panel, register#search | differs-by-design |
+| Show Source Control (`sidebar.sourceControl.toggle`) | §24 (Global) | No source-control view per-use: register#sidebar | differs-by-design |
+| Show Checks (`sidebar.checks.toggle`) | §24 (Global) | ADE surface per-use: register#sidebar | differs-by-design |
+| Show Ports (`sidebar.ports.toggle`) | §24 (Global) | ADE surface per-use: register#sidebar | differs-by-design |
+| Collapse / Expand All Projects (`sidebar.projects.toggleCollapse`) | §24 (Global) | ADE sidebar projects per-use: register#sidebar | differs-by-design |
+| Toggle Child Workspaces (`sidebar.childWorkspaces.toggle`) | §24 (Global) | ADE workspaces per-use: register#sidebar | differs-by-design |
+| Toggle Sleeping Workspaces (`sidebar.sleepingWorkspaces.toggle`) | §24 (Global) | ADE workspaces per-use: register#sidebar | differs-by-design |
+| Focus worktree list (`sidebar.focusWorktreeList`) | §24 (Global) | ADE worktrees per-use: register#sidebar | differs-by-design |
 | Create worktree (`workspace.create`) | §24 (Global) | ADE workspaces | differs-by-design |
 | Delete Selected Workspace (`workspace.delete`) | §24 (Global) | ADE workspaces | differs-by-design |
 | Rename worktree (`workspace.rename`) | §24 (Global) | ADE workspaces | differs-by-design |
@@ -670,33 +670,33 @@ ones are marked individually.
 | Open Tasks (`view.tasks`) | §24 (Global) | No Tasks surface | differs-by-design |
 | Dictation (`voice.dictation`) | §24 (Global) | No voice input | differs-by-design |
 | Toggle Floating Terminal (`floatingTerminal.toggle`) | §24 (Global) | No floating terminal | differs-by-design |
-| Maximize Floating Workspace Panel (`floatingWorkspace.maximize`) | §24 (Global) | No floating workspace | differs-by-design |
-| Minimize Floating Workspace Panel (`floatingWorkspace.minimize`) | §24 (Global) | No floating workspace | differs-by-design |
+| Maximize Floating Workspace Panel (`floatingWorkspace.maximize`) | §24 (Global) | No floating workspace per-use: register#panel | differs-by-design |
+| Minimize Floating Workspace Panel (`floatingWorkspace.minimize`) | §24 (Global) | No floating workspace per-use: register#panel | differs-by-design |
 | Zoom In (`zoom.in`) | §24 (Global) | No app zoom keys/settings | reflected |
 | Zoom Out (`zoom.out`) | §24 (Global) | Same as above | reflected |
 | Reset Size (`zoom.reset`) | §24 (Global) | Same as above | reflected |
-| New agent tab (`tab.newAgent`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| New browser tab (`tab.newBrowser`) | §24 (Tabs) | No browser tabs | differs-by-design |
-| New browser tab in right split (`tab.newBrowserSplitRight`) | §24 (Tabs) | No browser tabs | differs-by-design |
-| New markdown tab (`tab.newMarkdown`) | §24 (Tabs) | No editor tabs | differs-by-design |
-| Open markdown tab (`tab.openMarkdown`) | §24 (Tabs) | No editor tabs | differs-by-design |
-| New mobile emulator tab (`tab.newSimulator`) | §24 (Tabs) | No emulator | differs-by-design |
-| New terminal tab (`tab.newTerminal`) | §24 (Tabs) | No terminal tabs | differs-by-design |
-| Close active tab (`tab.close`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| Close all editor tabs (`tab.closeAll`) | §24 (Tabs) | No editor tabs | differs-by-design |
-| Move active tab left (`tab.moveLeft`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| Move active tab right (`tab.moveRight`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| Rename active tab (`tab.rename`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| Reopen closed tab (`tab.reopenClosed`) | §24 (Tabs) | No ADE tabs | differs-by-design |
-| Next tab, all types (`tab.nextAllTypes`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Next tab, same type (`tab.nextSameType`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Previous tab, all types (`tab.previousAllTypes`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Previous tab, same type (`tab.previousSameType`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Previous recent tab (`tab.previousRecent`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Next terminal tab (`tab.nextTerminal`) | §24 (Tab Navigation) | No terminal tabs | differs-by-design |
-| Previous terminal tab (`tab.previousTerminal`) | §24 (Tab Navigation) | No terminal tabs | differs-by-design |
-| Select Tab 1–9 (`tab.selectByIndex`) | §24 (Tab Navigation) | No ADE tabs | differs-by-design |
-| Toggle Quick Commands menu (`tab.openQuickCommandsMenu`) | §24 (Quick Commands) | No quick-commands surface | differs-by-design |
+| New agent tab (`tab.newAgent`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| New browser tab (`tab.newBrowser`) | §24 (Tabs) | No browser tabs per-use: register#tabs | differs-by-design |
+| New browser tab in right split (`tab.newBrowserSplitRight`) | §24 (Tabs) | No browser tabs per-use: register#tabs | differs-by-design |
+| New markdown tab (`tab.newMarkdown`) | §24 (Tabs) | No editor tabs per-use: register#tabs | differs-by-design |
+| Open markdown tab (`tab.openMarkdown`) | §24 (Tabs) | No editor tabs per-use: register#tabs | differs-by-design |
+| New mobile emulator tab (`tab.newSimulator`) | §24 (Tabs) | No emulator per-use: register#tabs | differs-by-design |
+| New terminal tab (`tab.newTerminal`) | §24 (Tabs) | No terminal tabs per-use: register#tabs | differs-by-design |
+| Close active tab (`tab.close`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Close all editor tabs (`tab.closeAll`) | §24 (Tabs) | No editor tabs per-use: register#tabs | differs-by-design |
+| Move active tab left (`tab.moveLeft`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Move active tab right (`tab.moveRight`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Rename active tab (`tab.rename`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Reopen closed tab (`tab.reopenClosed`) | §24 (Tabs) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Next tab, all types (`tab.nextAllTypes`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Next tab, same type (`tab.nextSameType`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Previous tab, all types (`tab.previousAllTypes`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Previous tab, same type (`tab.previousSameType`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Previous recent tab (`tab.previousRecent`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Next terminal tab (`tab.nextTerminal`) | §24 (Tab Navigation) | No terminal tabs per-use: register#tabs | differs-by-design |
+| Previous terminal tab (`tab.previousTerminal`) | §24 (Tab Navigation) | No terminal tabs per-use: register#tabs | differs-by-design |
+| Select Tab 1–9 (`tab.selectByIndex`) | §24 (Tab Navigation) | No ADE tabs per-use: register#tabs | differs-by-design |
+| Toggle Quick Commands menu (`tab.openQuickCommandsMenu`) | §24 (Quick Commands) | No quick-commands surface per-use: register#tabs, register#menu | differs-by-design |
 | Clear Pane Title (`terminal.clearPaneTitle`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Clear active pane (`terminal.clear`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Close active pane (`terminal.closePane`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
@@ -707,7 +707,7 @@ ones are marked individually.
 | Focus next pane (`terminal.focusNextPane`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Focus previous pane (`terminal.focusPreviousPane`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Paste into terminal (`terminal.paste`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
-| Search active pane (`terminal.search`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
+| Search active pane (`terminal.search`) | §24 (Terminal Panes) | No terminal panes per-use: register#search | differs-by-design |
 | Select all terminal text (`terminal.selectAll`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Set Title… (`terminal.setTitle`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |
 | Switch input source (`terminal.switchInputSource`) | §24 (Terminal Panes) | No terminal panes | differs-by-design |

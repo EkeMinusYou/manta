@@ -226,6 +226,14 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
     env: { ...process.env, ...accountEnv('codex', account) },
     detached: true
   })
+  // A spawn failure (the binary or the account dir vanished between
+  // resolution and launch) raises an 'error' event on the child;
+  // unhandled, Node throws it and the read never answers. Swallow
+  // it here — stdout's close shuts the peer down, the initialize
+  // call rejects, and the catch below answers with the error state.
+  // (Batch T: the bottom usage strip reads automatically on every
+  // bot switch, so this path must never crash the host.)
+  child.on('error', () => {})
   child.stderr?.resume()
   const peer = new AcpPeer(child, {
     onRequest: () => {

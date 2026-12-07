@@ -98,6 +98,14 @@ for (const f of compareData?.facts ?? []) {
     })
   }
 }
+for (const f of compareData?.structuralFindings ?? []) {
+  holes.push({
+    cls: 'needs-batch', source: 'structural-audit',
+    title: f.problem,
+    where: f.where,
+    detail: '構造要素は use ごとに分解してから分類する（docs/qa/structural-register.md、batch T の教訓）'
+  })
+}
 
 const byClass = { 'small-fix': [], 'needs-batch': [], 'real-machine-only': [] }
 for (const h of holes) byClass[h.cls].push(h)

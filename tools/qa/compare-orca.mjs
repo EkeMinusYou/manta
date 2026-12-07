@@ -101,6 +101,24 @@ function orcaAccountsEntity() {
   }
 }
 
+function orcaConversationTabs() {
+  const pinned = read(join(ORCA, 'src/renderer/src/components/tab-bar/model/pinned-home-tab.ts'))
+  const bar = existsSync(join(ORCA, 'src/renderer/src/components/tab-bar/TabBar.tsx'))
+  if (!pinned || !bar) return null
+  return {
+    value: 'a workspace tab bar (components/tab-bar) whose strip also carries bot home / conversation tabs, the bot Home pinned in a fixed left slot (model/pinned-home-tab.ts)',
+    evidence: 'components/tab-bar/'
+  }
+}
+function orcaStatusBarUsage() {
+  const area = existsSync(join(ORCA, 'src/renderer/src/components/status-bar/StatusBarUsageArea.tsx'))
+  const bar = read(join(ORCA, 'src/renderer/src/components/status-bar/StatusBarSurface.tsx'))
+  if (!area || !bar) return null
+  return {
+    value: 'a bottom status bar (h-6, one line) whose left usage area shows per-provider segments — mini bar + percent per window, the tightest window driving the tone, warning at 80%',
+    evidence: 'components/status-bar/StatusBarSurface.tsx + StatusBarUsageArea.tsx'
+  }
+}
 function mantaPanelTabs() {
   // Only the panel's own tab ids — the same {id, label} shape is used
   // elsewhere (item-status filters) and must not leak in.
@@ -135,7 +153,7 @@ const facts = []
 facts.push(F('sidebar', 'What the sidebar lists',
   { value: 'workspace/bot navigation with a bot chats tree (BotSidebarChats, BotSidebarOlderChats)', evidence: 'components/bots/' },
   { value: 'flat bot list + グループ section; conversations live in the bot panel 会話 tab', evidence: 'src/renderer/src/App.tsx' },
-  'differs-by-design', 'Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch.'))
+  'differs-by-design', 'Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch. per-use: register#sidebar, register#tabs, register#panel'))
 facts.push(F('chat', 'Model picker in the composer',
   { value: 'yes — structured chats offer a picker fed by per-provider catalogs', evidence: 'src/shared/agent-session/options/catalog-providers/' },
   { value: 'yes — model chip fed by live resolution (batch M)', evidence: 'src/renderer/src/App.tsx .model-chip' },
@@ -157,7 +175,7 @@ facts.push(F('chat', 'Permission mode is changeable per conversation',
   facts.push(F('panel', 'Bot panel tabs / shape',
     o ?? { value: 'unknown', evidence: '' },
     m ?? { value: 'unknown', evidence: '' },
-    'differs-by-design', 'Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly.'))
+    'differs-by-design', 'Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly. per-use: register#panel, register#tabs, register#sidebar'))
 }
 {
   const o = orcaRightSidebarWidth()
@@ -182,14 +200,185 @@ facts.push(F('chat', 'Permission mode is changeable per conversation',
 facts.push(F('settings', 'Where bot settings live',
   { value: 'bot settings open from the bot panel/sidebar (bot-settings-open.ts)', evidence: 'components/bots/bot-settings-open.ts' },
   { value: 'a full settings shell (sidebar nav: 全般 + per-bot pages)', evidence: 'src/renderer/src/App.tsx .settings-view-shell' },
-  'differs-by-design', 'Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped.'))
+  'differs-by-design', 'Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped. per-use: register#sidebar, register#panel'))
 {
   const o = orcaNewBotFields()
   facts.push(F('create', 'Creation dialog fields',
     o ?? { value: 'unknown', evidence: '' },
     { value: 'name, purpose, agent, permission, model, account (新規ログイン or existing); effort added by batch N', evidence: 'src/renderer/src/App.tsx NewBotDialog' },
-    'differs-by-design', 'The account choice is the physical-separation invariant surfacing in the flow; the streamlined add-flow (batch: add-flow fix) keeps it to one select.'))
+    'differs-by-design', 'The account choice is the physical-separation invariant surfacing in the flow; the streamlined add-flow (batch: add-flow fix) keeps it to one select. per-use: register#dialog'))
 }
+
+{
+  const o = orcaConversationTabs()
+  const hasTabs = /ConversationTabs/.test(mantaApp)
+  facts.push(F('chat', 'Conversation tabs above the chat area',
+    o ?? { value: 'unknown', evidence: 'extractor found nothing' },
+    hasTabs
+      ? { value: 'yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot', evidence: 'src/renderer/src/App.tsx ConversationTabs + lib/conversation-tabs.ts' }
+      : { value: 'no conversation tab bar found', evidence: 'src/renderer/src/App.tsx' },
+    hasTabs ? 'differs-by-design' : 'differs',
+    'Same element, different scope: Orca’s strip is workspace-scoped, Manta’s is conversation-scoped (BENCHMARK §20). per-use: workspace surfaces = ADE-only, bot conversations = reflected (batch T), pinned bot home slot = reflected, right-panel sections = reflected, tab cycling / order = ADE-only. per-use: register#panel'))
+}
+{
+  const o = orcaStatusBarUsage()
+  const hasStrip = /UsageStrip/.test(mantaApp)
+  facts.push(F('chat', 'Bottom status bar with account usage',
+    o ?? { value: 'unknown', evidence: 'extractor found nothing' },
+    hasStrip
+      ? { value: 'yes — a bottom usage strip (batch T, h-8) showing the selected bot’s account: per-window mini bar + percent, worst window prominent, reset countdown; a click opens Settings → Accounts', evidence: 'src/renderer/src/App.tsx UsageStrip' }
+      : { value: 'no bottom usage strip found', evidence: 'src/renderer/src/App.tsx' },
+    hasStrip ? 'differs-by-design' : 'differs',
+    'Orca’s bar is a general status bar with a provider roster; Manta’s strip is usage-only for the one selected bot (BENCHMARK §20). per-use: account usage = reflected (batch T), attention / notifications = reflected (dock badge + needs-you, batch E), source control = ADE-only, plugin segments = ADE-only, app status = not-adopted. per-use: register#badge'))
+}
+
+// ------------------------------------------- structural audit (batch T)
+// The tabs miss of 2026-12-07: the audits classified a structural UI
+// element wholesale ("No ADE tab strip") and the bot-conversation use
+// was swept into the ADE bucket. Countermeasure: every structural
+// element carries a per-use breakdown in docs/qa/structural-
+// register.md, and any differs-by-design classification whose text
+// mentions a structural element must carry that breakdown — inline
+// (per-use: … naming at least two of the element's uses, or
+// per-use: single-use — reason) or by reference (per-use:
+// register#<element>). This audit scans compare-orca's own facts and
+// every differs-by-design row of docs/qa/orca-settings-parity.md.
+const STRUCTURAL_UI = [
+  { id: 'tabs', patterns: [/\btabs?\b/i, /タブ/] },
+  { id: 'status-bar', patterns: [/status bar/i, /ステータスバー/] },
+  { id: 'sidebar', patterns: [/sidebar/i, /サイドバー/] },
+  { id: 'panel', patterns: [/\bpanels?\b/i, /パネル/] },
+  { id: 'dialog', patterns: [/\bdialogs?\b/i, /ダイアログ/] },
+  { id: 'menu', patterns: [/\bmenus?\b/i, /メニュー/] },
+  { id: 'search', patterns: [/\bsearch\b/i, /検索/] },
+  { id: 'badge', patterns: [/\bbadges?\b/i, /バッジ/, /\bunread\b/i, /未読/] }
+]
+const DISPOSITIONS = ['reflected', 'ADE-only', 'not-adopted', 'n/a']
+
+function parseStructuralRegister(text) {
+  const register = {}
+  if (!text) return register
+  let current = null
+  for (const line of text.split('\n')) {
+    const heading = /^##\s+([a-z-]+)\s*$/.exec(line.trim())
+    if (heading) {
+      current = heading[1]
+      register[current] = register[current] ?? []
+      continue
+    }
+    if (!current || !line.trim().startsWith('|')) continue
+    const cells = line.split('|').slice(1, -1).map((c) => c.trim())
+    if (cells.length < 2 || cells[0] === 'use' || /^-+$/.test(cells[0])) continue
+    register[current].push({ use: cells[0], disposition: cells[1] })
+  }
+  return register
+}
+
+function structuralMentions(text) {
+  return STRUCTURAL_UI.filter((el) => el.patterns.some((p) => p.test(text)))
+}
+
+function hasPerUseBreakdown(text, el, register) {
+  const idx = text.indexOf('per-use:')
+  if (idx < 0) return false
+  const tail = text.slice(idx)
+  if (/single-use/i.test(tail)) return true
+  if (tail.includes(`register#${el.id}`)) return true
+  const uses = (register[el.id] ?? []).map((row) =>
+    row.use.toLowerCase().split(/\s+/).slice(0, 2).join(' ')
+  )
+  const named = uses.filter((u) => u && tail.toLowerCase().includes(u)).length
+  return named >= 2
+}
+
+function auditStructural(register, entries) {
+  const findings = []
+  for (const el of STRUCTURAL_UI) {
+    const rows = register[el.id]
+    if (!rows || rows.length < 2) {
+      findings.push({
+        element: el.id,
+        where: 'docs/qa/structural-register.md',
+        problem: `register has no per-use breakdown for "${el.id}" (needs at least two uses)`
+      })
+      continue
+    }
+    for (const row of rows) {
+      if (!DISPOSITIONS.some((d) => row.disposition.startsWith(d))) {
+        findings.push({
+          element: el.id,
+          where: 'docs/qa/structural-register.md',
+          problem: `use "${row.use}" carries no recognized disposition ("${row.disposition}")`
+        })
+      }
+    }
+  }
+  for (const entry of entries) {
+    for (const el of structuralMentions(entry.text)) {
+      if (!hasPerUseBreakdown(entry.text, el, register)) {
+        findings.push({
+          element: el.id,
+          where: entry.where,
+          problem: `differs-by-design classification mentions "${el.id}" without a per-use breakdown: ${entry.text.slice(0, 160)}`
+        })
+      }
+    }
+  }
+  return findings
+}
+
+function parityClassificationEntries(parityText) {
+  const entries = []
+  for (const line of (parityText ?? '').split('\n')) {
+    if (!line.startsWith('|')) continue
+    const cells = line.split('|').slice(1, -1).map((c) => c.trim())
+    if (cells.length < 4 || cells[cells.length - 1] !== 'differs-by-design') continue
+    entries.push({
+      where: `docs/qa/orca-settings-parity.md: ${cells[0]}`,
+      text: `${cells[0]} | ${cells[1]} | ${cells.slice(2, -1).join(' | ')}`
+    })
+  }
+  return entries
+}
+
+if (process.argv.includes('--self-test')) {
+  const fakeRegister = parseStructuralRegister(
+    '## tabs\n\n| use | disposition | note |\n| --- | --- | --- |\n| workspace surfaces | ADE-only | x |\n| bot conversations | reflected | y |\n'
+  )
+  const cases = []
+  const bare = auditStructural(fakeRegister, [
+    { where: 'sample', text: 'Tab order | §1 General > Tabs | No ADE tab strip' }
+  ])
+  cases.push(['bare element-level classification is flagged', bare.some((f) => f.element === 'tabs' && /without a per-use/.test(f.problem))])
+  cases.push(['incomplete register is flagged', bare.some((f) => /no per-use breakdown/.test(f.problem))])
+  const referenced = auditStructural(fakeRegister, [
+    { where: 'sample', text: 'Tab order | No ADE tab strip. per-use: register#tabs' }
+  ])
+  cases.push(['register reference satisfies the rule', !referenced.some((f) => /without a per-use/.test(f.problem))])
+  const inline = auditStructural(fakeRegister, [
+    { where: 'sample', text: 'Tabs | per-use: workspace surfaces = ADE-only, bot conversations = reflected' }
+  ])
+  cases.push(['inline breakdown naming two uses satisfies the rule', !inline.some((f) => /without a per-use/.test(f.problem))])
+  let failed = 0
+  for (const [name, ok] of cases) {
+    console.log(`${ok ? 'ok' : 'FAIL'} - structural audit: ${name}`)
+    if (!ok) failed++
+  }
+  process.exit(failed ? 1 : 0)
+}
+
+const structuralRegister = parseStructuralRegister(
+  read(join(qaDocs, 'structural-register.md'))
+)
+const structuralFindings = auditStructural(structuralRegister, [
+  ...facts
+    .filter((f) => f.verdict === 'differs-by-design')
+    .map((f) => ({
+      where: `compare-orca fact [${f.surface}] ${f.fact}`,
+      text: `${f.fact} | ${f.orca.value} | ${f.manta.value} | ${f.note ?? ''}`
+    })),
+  ...parityClassificationEntries(read(join(qaDocs, 'orca-settings-parity.md')))
+])
 
 // -------------------------------------------------------------- artifacts
 const shot = (name) => (existsSync(join(uiShots, name)) ? name : null)
@@ -217,6 +406,10 @@ for (const s of surfaces) {
   for (const f of notes) md += `\n- ${f.fact}: ${f.note}\n`
   md += `\n`
 }
+md += `## 構造要素の per-use 監査（batch T）\n\n`
+md += structuralFindings.length
+  ? structuralFindings.map((f) => `- ⚠ [${f.element}] ${f.where} — ${f.problem}\n`).join('')
+  : `問題なし: 全ての differs-by-design 分類が、言及した構造要素について per-use 分解（docs/qa/structural-register.md）を備えている。\n`
 writeFileSync(join(qaDocs, 'orca-compare.md'), md)
 
 let html = `<!doctype html>\n<meta charset="utf-8">\n<title>Manta ↔ Orca contact sheet</title>\n<style>body{font-family:system-ui;background:#111;color:#eee}table{border-collapse:collapse}td{vertical-align:top;padding:8px;border:1px solid #444}img{max-width:520px;display:block}.cap{font-size:12px;color:#bbb;max-width:520px}</style>\n<h1>Manta ↔ Orca contact sheet</h1>\n<p>Manta captures come from the ui-check harness on this VM. Orca is never launched; where the clone holds no genuine screenshot of a surface, the Orca side shows the source-derived checklist verdicts instead — nothing is fabricated.</p>\n<table>\n<tr><th>Surface</th><th>Manta</th><th>Orca</th></tr>\n`
@@ -231,9 +424,11 @@ for (const s of surfaces) {
 }
 html += '</table>\n'
 writeFileSync(join(qaDocs, 'contact-sheet.html'), html)
-writeFileSync(join(here, 'compare-results.json'), JSON.stringify({ generatedAt: new Date().toISOString(), facts }, null, 2) + '\n')
+writeFileSync(join(here, 'compare-results.json'), JSON.stringify({ generatedAt: new Date().toISOString(), facts, structuralFindings }, null, 2) + '\n')
 
 const differs = facts.filter((f) => f.verdict === 'differs')
 console.log(`[compare] ${facts.length} facts, ${differs.length} plain differs`)
 for (const f of differs) console.log(`  differs [${f.surface}] ${f.fact}`)
+console.log(`[compare] structural audit: ${structuralFindings.length} findings`)
+for (const f of structuralFindings) console.log(`  structural [${f.element}] ${f.where} — ${f.problem}`)
 process.exit(0)

@@ -71,6 +71,19 @@ One command runs all three layers and writes a dated hole list,
    holds no real screenshot of a surface, the sheet says so instead of
    fabricating one). Facts marked `differs-by-design` or `manta-extra`
    are informational, not holes.
+   - **Structural audit (batch T)** — the same tool also guards the
+     tabs lesson: structural UI elements (tabs, status bar, sidebar,
+     panel, dialog, menu, search, badge) are classified **per use**,
+     never wholesale. `docs/qa/structural-register.md` holds each
+     element's per-use breakdown; any `differs-by-design`
+     classification — in compare-orca's facts or in
+     `docs/qa/orca-settings-parity.md` — that mentions a structural
+     element without its breakdown (inline `per-use: …` or
+     `per-use: register#<element>`) becomes a needs-batch hole.
+     `node tools/qa/compare-orca.mjs --self-test` proves the audit
+     fires on a bare element-level classification and passes on a
+     referenced/inline breakdown. Prose audits follow the same rule
+     by hand: break the element down per use first, classify second.
 
 ## The loop (standing workflow)
 
@@ -85,9 +98,23 @@ One command runs all three layers and writes a dated hole list,
   looks off in real use, a screenshot (no diagnosis) is enough — it
   becomes a journey step or a static rule here, so the same class is
   never found by hand twice.
+- **Classify per use, never per element** (batch T): before any Orca
+  feature is filed as ADE-only / differs-by-design, check whether it
+  is a structural UI element and break it down per use in
+  `docs/qa/structural-register.md`. The 2026-12-07 tabs miss happened
+  because "tabs" was classified as one ADE thing while its
+  conversation-switching use was Manta-relevant.
 
 ## Closure log
 
+- **2026-12-07 batch T → structural audit added.** The owner's
+  question (why were conversation tabs missed?) traced to
+  classifying Orca's tab bar wholesale as ADE-only. Layer 3 now
+  carries the structural audit described above plus the per-use
+  register (`structural-register.md`); its first run flagged 69
+  unbroken-down classifications, annotated to 0 the same day, and
+  the run-all close reads small-fix 0 / needs-batch 0 /
+  real-machine-only 1. Recorded in `docs/BENCHMARK.md` §20.
 - **2026-12-07 list → closed by batch Q.** The first list (12
   small-fix, 2 needs-batch, 1 real-machine-only) was fixed in full:
   the 「対応待ち」 rename, descriptions for the six SettingsGroups,
@@ -105,7 +132,8 @@ One command runs all three layers and writes a dated hole list,
 - `tools/qa/allowlist.json` — explained findings, each with a reason
 - `tools/qa/fixtures/known-bad.tsx` — seeded violations for the self-test
 - `tools/qa/journeys.mjs` — layer 2 (results: `tools/qa/journeys-results.json`)
-- `tools/qa/compare-orca.mjs` — layer 3 (results: `tools/qa/compare-results.json`)
+- `tools/qa/compare-orca.mjs` — layer 3 (results: `tools/qa/compare-results.json`; `--self-test` covers the structural audit)
+- `docs/qa/structural-register.md` — per-use breakdowns of the structural UI elements (batch T)
 - `tools/qa/run-all.mjs` — the loop above
 - `docs/qa/holes-*.md` — dated hole lists (this folder)
 - `docs/qa/orca-compare.md`, `docs/qa/contact-sheet.html` — layer 3 output

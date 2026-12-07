@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T03:17:27.218Z",
+  "generatedAt": "2026-12-07T03:43:03.032Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -41,7 +41,7 @@
         "evidence": "src/renderer/src/App.tsx"
       },
       "verdict": "differs-by-design",
-      "note": "Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch."
+      "note": "Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch. per-use: register#sidebar, register#tabs, register#panel"
     },
     {
       "surface": "chat",
@@ -97,7 +97,7 @@
         "evidence": ""
       },
       "verdict": "differs-by-design",
-      "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly."
+      "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly. per-use: register#panel, register#tabs, register#sidebar"
     },
     {
       "surface": "panel",
@@ -139,7 +139,7 @@
         "evidence": "src/renderer/src/App.tsx .settings-view-shell"
       },
       "verdict": "differs-by-design",
-      "note": "Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped."
+      "note": "Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped. per-use: register#sidebar, register#panel"
     },
     {
       "surface": "create",
@@ -153,7 +153,36 @@
         "evidence": "src/renderer/src/App.tsx NewBotDialog"
       },
       "verdict": "differs-by-design",
-      "note": "The account choice is the physical-separation invariant surfacing in the flow; the streamlined add-flow (batch: add-flow fix) keeps it to one select."
+      "note": "The account choice is the physical-separation invariant surfacing in the flow; the streamlined add-flow (batch: add-flow fix) keeps it to one select. per-use: register#dialog"
+    },
+    {
+      "surface": "chat",
+      "fact": "Conversation tabs above the chat area",
+      "orca": {
+        "value": "a workspace tab bar (components/tab-bar) whose strip also carries bot home / conversation tabs, the bot Home pinned in a fixed left slot (model/pinned-home-tab.ts)",
+        "evidence": "components/tab-bar/"
+      },
+      "manta": {
+        "value": "yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot",
+        "evidence": "src/renderer/src/App.tsx ConversationTabs + lib/conversation-tabs.ts"
+      },
+      "verdict": "differs-by-design",
+      "note": "Same element, different scope: Orca’s strip is workspace-scoped, Manta’s is conversation-scoped (BENCHMARK §20). per-use: workspace surfaces = ADE-only, bot conversations = reflected (batch T), pinned bot home slot = reflected, right-panel sections = reflected, tab cycling / order = ADE-only. per-use: register#panel"
+    },
+    {
+      "surface": "chat",
+      "fact": "Bottom status bar with account usage",
+      "orca": {
+        "value": "a bottom status bar (h-6, one line) whose left usage area shows per-provider segments — mini bar + percent per window, the tightest window driving the tone, warning at 80%",
+        "evidence": "components/status-bar/StatusBarSurface.tsx + StatusBarUsageArea.tsx"
+      },
+      "manta": {
+        "value": "yes — a bottom usage strip (batch T, h-8) showing the selected bot’s account: per-window mini bar + percent, worst window prominent, reset countdown; a click opens Settings → Accounts",
+        "evidence": "src/renderer/src/App.tsx UsageStrip"
+      },
+      "verdict": "differs-by-design",
+      "note": "Orca’s bar is a general status bar with a provider roster; Manta’s strip is usage-only for the one selected bot (BENCHMARK §20). per-use: account usage = reflected (batch T), attention / notifications = reflected (dock badge + needs-you, batch E), source control = ADE-only, plugin segments = ADE-only, app status = not-adopted. per-use: register#badge"
     }
-  ]
+  ],
+  "structuralFindings": []
 }
