@@ -120,12 +120,6 @@
    "file": "src/main/schedules.ts",
    "match": "前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください",
    "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/lib/repair-fragmented-text.ts",
-   "match": "PUNCTUATION_ONLY",
-   "reason": "A punctuation character class for the batch U fragmentation repair (matches lone punctuation fragments in stored journal text). It is matching data over user content, not UI copy."
   }
  ]
 }
