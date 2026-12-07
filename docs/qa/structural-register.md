@@ -66,7 +66,7 @@ drifts out of shape.
 
 | use | disposition | note |
 | --- | --- | --- |
-| bot panel sections | reflected | The bot-dedicated right panel and its tabs (panel-port batch) |
+| bot panel sections | reflected | The bot-dedicated right panel; batch AD aligned its tabs (activity / chats) and Activity sections (state groups, automations, suggestions) with Orca, and bot settings host in-panel as a settings place |
 | ADE inspectors (diff, git, files) | ADE-only | No ADE surfaces in Manta |
 
 ## dialog

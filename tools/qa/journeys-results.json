@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T13:39:52.515Z",
+  "generatedAt": "2026-12-07T14:26:52.905Z",
   "harnessError": null,
   "journeys": [
     {
@@ -92,7 +92,7 @@
         },
         {
           "journey": "c",
-          "step": "switch to the memory tab",
+          "step": "open the panel settings place",
           "ok": true,
           "notes": []
         },
@@ -123,6 +123,12 @@
         {
           "journey": "d",
           "step": "open settings",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "open the bot settings page",
           "ok": true,
           "notes": []
         },

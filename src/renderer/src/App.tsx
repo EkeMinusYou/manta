@@ -778,14 +778,17 @@ function SidebarResizeHandle(props: {
 }
 
 /**
- * The right Bot panel's drag range and factory width (batch Q).
- * The panel was ported at a fixed w-80; the QA surface loop flagged
- * it (R6) — Orca's right sidebar drags too (its layout constants
- * hold RIGHT_SIDEBAR_MIN/MAX_WIDTH). The main process clamps the
+ * The right Bot panel's drag range and factory width (batch Q;
+ * default aligned to Orca's 344 in batch AD — the 320 was the
+ * port's w-80 inertia, AE #14). The panel was ported at a fixed
+ * w-80; the QA surface loop flagged it (R6) — Orca's right sidebar
+ * drags too (its layout constants hold RIGHT_SIDEBAR_MIN/MAX_WIDTH;
+ * its range is 200–500, Manta keeps 240–560 for its label+value
+ * rows, the recorded batch Q reason). The main process clamps the
  * persisted value to the same range (settings.ts PANEL_WIDTH_*);
  * the numbers are duplicated here, as the sidebar's are.
  */
-const PANEL_WIDTH_DEFAULT = 320
+const PANEL_WIDTH_DEFAULT = 344
 const PANEL_WIDTH_MIN = 240
 const PANEL_WIDTH_MAX = 560
 
@@ -3063,8 +3066,6 @@ interface NeedEntry {
   proposalId?: string
 }
 
-/** How many needs-you rows show before the fold (Orca's NEEDS_YOU_CAP). */
-const NEEDS_YOU_CAP = 5
 
 /** A need's glyph, Orca's BotNeedRow set: stroke 2.25 at size-3. */
 function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
@@ -3084,111 +3085,14 @@ function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
 }
 
 /**
- * The cross-bot "Needs you" section (port map adaptation A4(b)): every
- * bot waiting on the owner — a pending approval, a pending question, a
- * failed turn, a signed-out account — as BotPanelSection / BotNeedRow
- * anatomy, hosted in the right Bot panel's Activity tab, its Orca home
- * (it sat at the top of the chat column until the panel was ported).
- * One row per bot and kind; the bot's name is the title and what it
- * asks rides under it (Orca puts the detail in a hover card — no
- * hover-card primitive is ported, so the detail line is the
- * adaptation). Approvals sort first and never fold; the rest fold past
- * NEEDS_YOU_CAP behind "あと N 件を表示". Clicking a row jumps to that
- * bot, where its pending card already renders.
+ * The right Bot panel's tabs (batch AD): Orca's right-sidebar bot
+ * view has exactly two — bot-activity and bot-chats. Manta's earlier
+ * five-tab invention (activity/items/chats/memory/details) is gone:
+ * the item board lives in Activity under the state sections, and
+ * Memory/Details live in the panel's settings place, as Orca hosts
+ * them in BotSettingsView.
  */
-function NeedsYouSection(props: {
-  entries: NeedEntry[]
-  onOpen: (botName: string) => void
-  onCreateProposal?: (entry: NeedEntry) => void
-  onDismissProposal?: (entry: NeedEntry) => void
-}): React.JSX.Element | null {
-  const [expanded, setExpanded] = useState(false)
-  const ordered = [
-    ...props.entries.filter((entry) => entry.approval),
-    ...props.entries.filter((entry) => !entry.approval)
-  ]
-  const cap = Math.max(NEEDS_YOU_CAP, props.entries.filter((entry) => entry.approval).length)
-  const folds = cap < ordered.length
-  if (!folds && expanded) {
-    // Too few rows to fold: when they grow back, the section starts folded again.
-    setExpanded(false)
-  }
-  if (ordered.length === 0) return null
-  const visible = folds && !expanded ? ordered.slice(0, cap) : ordered
-  const hidden = ordered.length - visible.length
-  return (
-    <section className="needs-you flex flex-col gap-0.5" aria-label={translate('対応待ち')}>
-      <div className="flex h-7 min-w-0 items-center gap-1 pr-2 pl-2">
-        <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
-          {translate('対応待ち')}</h3>
-        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-          {ordered.length}
-        </span>
-      </div>
-      <div role="list" className="flex flex-col">
-        {visible.map((entry) => (
-          <div
-            key={entry.key}
-            role="listitem"
-            className="group/item relative flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
-          >
-            <span className="flex h-5 w-4 shrink-0 items-center justify-center">
-              <NeedGlyph kind={entry.kind} />
-            </span>
-            <button
-              type="button"
-              onClick={() => props.onOpen(entry.botName)}
-              className="min-w-0 flex-1 cursor-pointer rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <span className="block truncate text-[13px] leading-5 text-foreground">
-                {entry.botName}
-              </span>
-              <span className="block truncate text-xs leading-4 text-muted-foreground">
-                {entry.detail}
-              </span>
-            </button>
-            {entry.proposalId && (
-              <span className="flex shrink-0 items-center gap-1 pt-0.5">
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => props.onCreateProposal?.(entry)}
-                >
-                  {translate('作成')}</Button>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="text-muted-foreground"
-                  onClick={() => props.onDismissProposal?.(entry)}
-                >
-                  {translate('却下')}</Button>
-              </span>
-            )}
-            {!entry.proposalId && (
-              <span
-                aria-hidden
-                className="pointer-events-none absolute top-1 right-1 flex h-6 items-center rounded-md px-2 text-xs font-medium text-muted-foreground opacity-0 group-hover/item:opacity-100"
-              >
-                {translate('開く')}</span>
-            )}
-          </div>
-        ))}
-      </div>
-      {hidden > 0 && (
-        <button
-          type="button"
-          aria-expanded={false}
-          onClick={() => setExpanded(true)}
-          className="self-start py-0.5 pr-2 pl-8 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          {translate('あと')}{hidden} {translate('件を表示')}</button>
-      )}
-    </section>
-  )
-}
-
-/** The right Bot panel's tabs (Orca's right-sidebar bot tabs, Manta's subset). */
-type PanelTab = 'activity' | 'items' | 'chats' | 'memory' | 'details'
+type PanelTab = 'activity' | 'chats'
 
 /**
  * One section of the right Bot panel: Orca's BotPanelSection anatomy —
@@ -3448,15 +3352,17 @@ function itemEventLine(
 }
 
 /**
- * The panel's アイテム tab (Orca's bot items board, in the right Bot
- * panel per the panel batch's anatomy): the bot's persistent work
- * items in Orca's group sections, with the owner's full action set —
- * create, comment (an answer to a Needs you question), status moves,
- * links, snooze, close, and reassignment (which wakes the target
- * bot). Mutations answer with the fresh board from main, so the tab
- * renders the record, never optimism.
+ * The item board in the panel's Activity tab (batch AD; Orca's
+ * BotItemsSection): the bot's persistent work items in Orca's group
+ * sections, with the owner's action set — comment (an answer to a
+ * Needs you question), status moves, links, snooze, close, and
+ * reassignment (which wakes the target bot). There is no creation
+ * form: Orca's panel has none — items arrive when the bot takes
+ * something on, and the owner creates by asking in chat (the bot
+ * files it through its CLI). Mutations answer with the fresh board
+ * from main, so the board renders the record, never optimism.
  */
-function ItemsTab(props: {
+function ItemsBoard(props: {
   bot: BotSummary
   surface: BotItemsSurface | undefined
   allBots: BotSummary[]
@@ -3475,12 +3381,6 @@ function ItemsTab(props: {
     null
   )
   const [pendingText, setPendingText] = useState('')
-  const [newTitle, setNewTitle] = useState('')
-  const [newDescription, setNewDescription] = useState('')
-  const [newDoneMeans, setNewDoneMeans] = useState('')
-  const [newStatus, setNewStatus] = useState<BotItemStatus>('planned')
-  const [newForOwner, setNewForOwner] = useState(false)
-  const [showCreateDetails, setShowCreateDetails] = useState(false)
 
   const items = surface?.items ?? []
   const expanded = items.find((item) => item.uid === expandedUid) ?? null
@@ -3561,24 +3461,6 @@ function ItemsTab(props: {
     }
   }
 
-  const createItem = async (): Promise<void> => {
-    const title = newTitle.trim()
-    if (!title) return
-    await run(() =>
-      window.manta.createItem(bot.name, {
-        title,
-        ...(newDescription.trim() ? { description: newDescription.trim() } : {}),
-        ...(newDoneMeans.trim() ? { doneMeans: newDoneMeans.trim() } : {}),
-        status: newStatus,
-        ...(newForOwner ? { forOwner: true } : {})
-      })
-    )
-    setNewTitle('')
-    setNewDescription('')
-    setNewDoneMeans('')
-    setNewForOwner(false)
-  }
-
   const applyPendingAction = async (): Promise<void> => {
     if (!expanded || !pendingAction) return
     const text = pendingText.trim()
@@ -3604,73 +3486,6 @@ function ItemsTab(props: {
 
   return (
     <div className="flex flex-col gap-3.5" data-items-tab="">
-      <div className="flex flex-col gap-1.5 px-2">
-        <div className="flex items-center gap-1.5">
-          <Input
-            value={newTitle}
-            onChange={(event) => setNewTitle(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                void createItem()
-              }
-            }}
-            placeholder={translate('新しいアイテムのタイトル')}
-            aria-label={translate('新しいアイテムのタイトル')}
-            className="h-8 flex-1 text-[13px]"
-          />
-          <Button
-            size="sm"
-            onClick={() => void createItem()}
-            disabled={!newTitle.trim()}
-            data-item-create=""
-          >
-            <Plus />
-            {translate('追加')}</Button>
-        </div>
-        <button
-          type="button"
-          onClick={() => setShowCreateDetails((value) => !value)}
-          className="self-start text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          {showCreateDetails ? translate('詳細を閉じる') : translate('詳細（説明・完了条件・担当）')}
-        </button>
-        {showCreateDetails && (
-          <div className="flex flex-col gap-1.5">
-            <Textarea
-              value={newDescription}
-              onChange={(event) => setNewDescription(event.target.value)}
-              placeholder={translate('説明')}
-              aria-label={translate('説明')}
-              rows={3}
-              className="resize-none text-[13px]"
-            />
-            <Input
-              value={newDoneMeans}
-              onChange={(event) => setNewDoneMeans(event.target.value)}
-              placeholder={translate('完了とは何か')}
-              aria-label={translate('完了とは何か')}
-              className="h-8 text-[13px]"
-            />
-            <div className="flex items-center gap-2">
-              <Select
-                value={newStatus}
-                onValueChange={(value) => setNewStatus(value as BotItemStatus)}
-              >
-                <SelectTrigger className="h-8 w-28 text-[13px]" aria-label={translate('状態')}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="planned">{translate('予定')}</SelectItem>
-                  <SelectItem value="working">{translate('進行中')}</SelectItem>
-                </SelectContent>
-              </Select>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Switch checked={newForOwner} onCheckedChange={setNewForOwner} />
-                {translate('担当はあなた')}</label>
-            </div>
-          </div>
-        )}
-      </div>
       {error && (
         <div className="px-2 text-xs leading-4 text-destructive" role="alert">
           {error}
@@ -4016,37 +3831,54 @@ function ItemsTab(props: {
       })}
       {items.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-          {translate("アイテムはまだありません。上の欄から追加できます。Bot 自身も CLI\n          から追加できます。")}</div>
+          {translate('アイテムはまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
       )}
     </div>
   )
 }
 
 /**
- * The right Bot panel (Orca's bot-activity right sidebar, ported): a
- * tabbed panel beside the chat column. Activity carries the panel
- * header (BotPanelHeader anatomy), the cross-bot Needs you section in
- * its Orca home (A4(b) — it lived at the top of the chat column until
- * this panel existed), the bot's worker dispatches and its schedules
- * as panel rows. Memory is Orca's panel-hosted Memory page as a tab
- * (the settings shell keeps its own groups). Details shows the bot's
- * facts the BotSettingsView way — inset rows, values right — with the
- * full editing surface one click away in Settings. Orca's Connectors
- * and People tabs have no Manta counterpart (no relay, no sharing —
- * core invariants) and Up next has no look-around to fill it; those
- * omissions are recorded in BENCHMARK, not silently dropped.
+ * The right Bot panel (batch AD; Orca's right-sidebar bot view): two
+ * tabs — Activity and Chats — and, inside Activity, a settings
+ * place.
+ *
+ * Activity follows Orca's BotActivityTab order: the panel header
+ * (BotPanelHeader anatomy), the bot's pending decision gates, the
+ * item board in Orca's state sections (Needs you / In progress /
+ * Waiting / Planned / Snoozed / Stale / Closed), the Automations
+ * section (the bot's schedules as Upcoming rows), the Suggestions
+ * section (the bot's pending proposals, in Orca's Up next place —
+ * Look around itself stays unadopted, owner decision 2026-12-07),
+ * and the worker dispatches. The cross-bot Needs you section the
+ * first panel port hosted here (adaptation A4(b)) is gone: Orca
+ * hosts that detail in the sidebar bot-row hover card, which Manta
+ * has had since batch W, and the bot's own asks lead the board's
+ * Needs you section.
+ *
+ * The settings place is Orca's openBotSettingsPanel shape: the
+ * Activity tab swaps wholesale to the bot's settings — the same
+ * renderBotSettings content the settings shell hosts — with an
+ * exit that returns focus to the gear. Memory and the bot's facts
+ * live there, in the settings groups, as Orca hosts them.
  */
 function BotPanel(props: {
   bot: BotSummary
   tab: PanelTab
   onTabChange: (tab: PanelTab) => void
+  /** The Activity tab's place: its home, or the bot's settings hosted in-panel. */
+  place: 'home' | 'settings'
+  onOpenSettings: () => void
+  onExitSettings: () => void
+  settingsNode: React.ReactNode
   activity: string
   attention: BotAttention
   busy: boolean
   failed: boolean
   avatarSrc?: string | null
-  needEntries: NeedEntry[]
-  onOpenNeed: (botName: string) => void
+  /** This bot's own pending needs (approval/question/failure/auth), for the Activity badge. */
+  needCount: number
+  /** This bot's pending proposals, for the Suggestions section. */
+  proposalEntries: NeedEntry[]
   onCreateProposal: (entry: NeedEntry) => void
   onDismissProposal: (entry: NeedEntry) => void
   dispatches: DispatchSummary[]
@@ -4064,20 +3896,11 @@ function BotPanel(props: {
   onDeleteChat: (chatId: string) => void
   gates: DecisionGate[]
   onResolveGate: (gateId: string, resolution: string) => void
-  memory: BotMemorySurface | undefined
-  onMemoryForget: (fact: BotMemoryFactView) => void
-  onMemoryEdit: (fact: BotMemoryFactView, newText: string) => void
-  onMemoryUndo: (rowId: string) => void
-  onOpenSettings: () => void
   onTogglePaused: () => void
   /** Batch Q: the panel's persisted width and its drag plumbing. */
   width: number
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
-  /** The bot's stored model resolved to a display label (batch Q). */
-  modelLabel: string | null
-  /** The bot's account as the owner names it (batch W): display label or slug. */
-  accountLabel: string
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -4088,21 +3911,19 @@ function BotPanel(props: {
       id: 'activity',
       label: translate('アクティビティ'),
       Icon: Activity,
-      badge: props.needEntries.length
+      badge: props.needCount + needsYouItems
     },
-    { id: 'items', label: translate('アイテム'), Icon: ListTodo, badge: needsYouItems },
     {
       id: 'chats',
       label: translate('会話'),
       Icon: MessagesSquare,
       badge: props.chats.filter((chat) => chat.busy).length
-    },
-    { id: 'memory', label: translate('記憶'), Icon: Brain },
-    { id: 'details', label: translate('詳細'), Icon: Info }
+    }
   ]
   const dispatches = [...props.dispatches].sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
   )
+  const inSettings = props.place === 'settings'
   return (
     <aside
       className="bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar"
@@ -4124,12 +3945,12 @@ function BotPanel(props: {
             key={id}
             type="button"
             role="tab"
-            aria-selected={props.tab === id}
+            aria-selected={!inSettings && props.tab === id}
             data-panel-tab={id}
             onClick={() => props.onTabChange(id)}
             className={cn(
               'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 whitespace-nowrap text-[13px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
-              props.tab === id
+              !inSettings && props.tab === id
                 ? 'bg-sidebar-accent font-medium text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
             )}
@@ -4144,7 +3965,28 @@ function BotPanel(props: {
           </button>
         ))}
       </div>
-      <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
+      {inSettings ? (
+        <div className="flex min-h-0 flex-1 flex-col" data-panel-settings="">
+          <div className="flex h-11 shrink-0 items-center gap-1 px-2">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={translate('戻る')}
+              title={translate('戻る')}
+              data-panel-settings-back=""
+              onClick={props.onExitSettings}
+            >
+              <ArrowLeft />
+            </Button>
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
+              {translate('{name} の設定', { name: bot.name })}</span>
+          </div>
+          <div className="scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+            {props.settingsNode}
+          </div>
+        </div>
+      ) : (
+        <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
         {props.tab === 'activity' && (
           <>
             {props.gates.some((gate) => gate.status === 'pending') && (
@@ -4216,31 +4058,13 @@ function BotPanel(props: {
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-            <NeedsYouSection
-              entries={props.needEntries}
-              onOpen={props.onOpenNeed}
-              onCreateProposal={props.onCreateProposal}
-              onDismissProposal={props.onDismissProposal}
+            <ItemsBoard
+              bot={bot}
+              surface={props.itemsSurface}
+              allBots={props.allBots}
+              onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
             />
-            <PanelSection title={translate('ワーカー')} summary={dispatches.length}>
-              {dispatches.map((dispatch) => (
-                <PanelRow
-                  key={dispatch.id}
-                  glyph={dispatchGlyph(dispatch.status)}
-                  title={dispatch.task}
-                  detail={`${dispatch.workerName} · ${dispatch.projectName}`}
-                  trailing={relativeAge(
-                    Date.parse(dispatch.finishedAt ?? dispatch.createdAt)
-                  )}
-                  onClick={() => props.onOpenDispatch(dispatch.id)}
-                />
-              ))}
-              {dispatches.length === 0 && (
-                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-                  {translate('まだ依頼はありません')}</div>
-              )}
-            </PanelSection>
-            <PanelSection title={translate('スケジュール')} summary={props.schedules.length}>
+            <PanelSection title={translate('自動化')} summary={props.schedules.length}>
               {props.schedules.map((schedule) => (
                 <PanelRow
                   key={schedule.id}
@@ -4261,18 +4085,66 @@ function BotPanel(props: {
               ))}
               {props.schedules.length === 0 && (
                 <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-                  {translate('スケジュールはまだありません')}</div>
+                  {translate('自動化はまだありません')}</div>
               )}
             </PanelSection>
+            {props.proposalEntries.length > 0 && (
+              <PanelSection
+                title={translate('提案')}
+                summary={props.proposalEntries.length}
+              >
+                {props.proposalEntries.map((entry) => (
+                  <div
+                    key={entry.key}
+                    className="flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                  >
+                    <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+                      <NeedGlyph kind={entry.kind} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[13px] leading-5 text-foreground">
+                        {entry.detail}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1 pt-0.5">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => props.onCreateProposal(entry)}
+                      >
+                        {translate('作成')}</Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-muted-foreground"
+                        onClick={() => props.onDismissProposal(entry)}
+                      >
+                        {translate('却下')}</Button>
+                    </span>
+                  </div>
+                ))}
+              </PanelSection>
+            )}
+            <PanelSection title={translate('ワーカー')} summary={dispatches.length}>
+              {dispatches.map((dispatch) => (
+                <PanelRow
+                  key={dispatch.id}
+                  glyph={dispatchGlyph(dispatch.status)}
+                  title={dispatch.task}
+                  detail={`${dispatch.workerName} · ${dispatch.projectName}`}
+                  trailing={relativeAge(
+                    Date.parse(dispatch.finishedAt ?? dispatch.createdAt)
+                  )}
+                  onClick={() => props.onOpenDispatch(dispatch.id)}
+                />
+              ))}
+              {dispatches.length === 0 && (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  {translate('まだ依頼はありません')}</div>
+              )}
+            </PanelSection>
+
           </>
-        )}
-        {props.tab === 'items' && (
-          <ItemsTab
-            bot={bot}
-            surface={props.itemsSurface}
-            allBots={props.allBots}
-            onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
-          />
         )}
         {props.tab === 'chats' && (
           <div className="flex flex-col gap-1">
@@ -4343,141 +4215,8 @@ function BotPanel(props: {
             )}
           </div>
         )}
-        {props.tab === 'memory' && (
-          <>
-            <PanelSection title={translate('記憶')} summary={props.memory?.facts.length}>
-              <MemoryFactsList
-                surface={props.memory}
-                onForget={props.onMemoryForget}
-                onEdit={props.onMemoryEdit}
-              />
-            </PanelSection>
-            <PanelSection title={translate('記憶の履歴')} summary={props.memory?.history.length}>
-              {(props.memory?.history ?? []).map((row) => {
-                const firstLine = row.change.added[0] ?? row.change.removed[0]
-                return (
-                  <div
-                    key={row.id}
-                    className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] leading-5 text-foreground">
-                        {firstLine ? memoryLineText(firstLine.line) : translate('（変更なし）')}
-                      </span>
-                      <span className="block truncate text-xs leading-4 text-muted-foreground">
-                        {translate('{value} · {value2} · 追加 {length} 件 / 削除 {length2} 件', { value: formatDateTime(new Date(row.at).toISOString()), value2: memoryAuthorLabel(row.by), length: row.change.added.length, length2: row.change.removed.length })}
-                      </span>
-                    </span>
-                    {row.undone ? (
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {translate('元に戻し済み')}</span>
-                    ) : row.undoable ? (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="shrink-0 text-muted-foreground"
-                        onClick={() => props.onMemoryUndo(row.id)}
-                      >
-                        {translate('元に戻す')}</Button>
-                    ) : null}
-                  </div>
-                )
-              })}
-              {(props.memory?.history ?? []).length === 0 && (
-                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-                  {translate('まだありません')}</div>
-              )}
-            </PanelSection>
-          </>
-        )}
-        {props.tab === 'details' && (
-          <div className="flex flex-col gap-3.5">
-            <div className="flex items-center gap-2.5 rounded-[10px] bg-foreground/[0.035] p-3">
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-sm font-medium text-foreground/70">
-                {bot.name.slice(0, 1).toUpperCase()}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm leading-5 font-semibold text-foreground">
-                  {bot.name}
-                </span>
-                <span className="block truncate text-xs leading-4 text-muted-foreground">
-                  {props.activity}
-                </span>
-              </span>
-            </div>
-            <div className="flex flex-col rounded-[10px] bg-foreground/[0.035] py-1">
-              {(
-                [
-                  {
-                    Icon: Bot,
-                    title: translate('エージェント'),
-                    value: bot.model
-                      ? `${agentLabel(bot.agent)} · ${props.modelLabel ?? translate('既定のモデル')}`
-                      : agentLabel(bot.agent)
-                  },
-                  {
-                    Icon: KeyRound,
-                    title: translate('アカウント'),
-                    // The account's display label only (batch W): the
-                    // sign-in email's homes are the account menu and
-                    // Settings → Accounts, never the bot's surfaces.
-                    value: props.accountLabel
-                  },
-                  {
-                    Icon: ShieldCheck,
-                    title: translate('ログイン'),
-                    value: bot.loginStatus.loggedIn ? translate('ログイン済み') : translate('未ログイン')
-                  },
-                  {
-                    Icon: Shield,
-                    title: translate('権限'),
-                    value: permissionChoiceLabel(bot.permissionMode, bot.agent)
-                  },
-                  {
-                    Icon: Clock,
-                    title: translate('状態'),
-                    value: bot.paused ? translate('一時停止中') : translate('稼働中')
-                  },
-                  {
-                    Icon: FileText,
-                    title: translate('フォルダ'),
-                    value: bot.folder
-                  },
-                  {
-                    Icon: CalendarClock,
-                    title: translate('作成'),
-                    value: formatDateTime(bot.createdAt)
-                  }
-                ] as const
-              ).map(({ Icon, title, value }) => (
-                <div key={title} className="flex min-h-11 items-center gap-2 px-3">
-                  <span className="flex w-4 shrink-0 items-center justify-center text-muted-foreground">
-                    <Icon className="size-4" />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
-                    {title}
-                  </span>
-                  <span className="max-w-[55%] truncate text-[13px] text-muted-foreground">
-                    {value}
-                  </span>
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={props.onOpenSettings}
-                className="flex min-h-11 cursor-pointer items-center gap-2 rounded-[10px] px-3 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-              >
-                <span className="flex w-4 shrink-0 items-center justify-center text-muted-foreground">
-                  <Settings className="size-4" />
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
-                  {translate('設定を開く')}</span>
-                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   )
 }
@@ -8056,6 +7795,13 @@ export default function App(): React.JSX.Element {
   /** The right Bot panel's active tab. */
   const [panelTab, setPanelTab] = useState<PanelTab>('activity')
   /**
+   * The panel Activity tab's place (batch AD; Orca's bot settings
+   * place): 'home' for the activity board, 'settings' while the
+   * bot's settings are hosted in the panel. Session-local — the
+   * panel opens on home, and switching bots leaves the place.
+   */
+  const [panelPlace, setPanelPlace] = useState<'home' | 'settings'>('home')
+  /**
    * Bots whose right panel the owner closed (Orca remembers the panel
    * per bot the same way, in localStorage; a bot's panel is open until
    * closed for that bot).
@@ -8279,7 +8025,7 @@ export default function App(): React.JSX.Element {
         // Cards are a convenience display; the records are in main.
       }
     }
-    // The bot's item board, for the panel's アイテム tab. Items
+    // The bot's item board, for the panel's Activity tab. Items
     // change outside session events too (the bot's own CLI writes),
     // so the board is loaded on refresh and kept current by item
     // events.
@@ -9823,6 +9569,7 @@ export default function App(): React.JSX.Element {
         return next
       })
     }
+    setPanelPlace('home')
     setSettingsName(current?.name ?? '')
     setSettingsModel(current?.model ?? '')
     setSettingsEffort(current?.effort ?? '')
@@ -11720,21 +11467,6 @@ export default function App(): React.JSX.Element {
     })
   }
 
-  /** A Needs you row's jump: select its bot (its pending card renders there). */
-  const handleOpenNeed = (botName: string): void => {
-    setView('chat')
-    if (botName === selected) {
-      // Already here: the pending card sits at the transcript's end (or
-      // in the composer slot) — re-arm the follow and go to it.
-      followRef.current = true
-      const el = scrollRef.current
-      if (el) el.scrollTop = el.scrollHeight
-      setShowJump(false)
-    } else {
-      setSelected(botName)
-    }
-  }
-
   /** The owner's Create press on a bot proposal: the ordinary creation path, then the streamlined login when it named no account. */
   const handleCreateProposal = async (entry: NeedEntry): Promise<void> => {
     if (!entry.proposalId) return
@@ -11779,6 +11511,32 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  /**
+   * A bot's settings in the host the click lives in (batch AD;
+   * Orca's openBotSettings in bot-settings-open.ts): while the
+   * settings view shows, the shell's per-bot page; anywhere else,
+   * the bot's own panel place — selecting the bot and opening its
+   * panel first when needed.
+   */
+  const openBotSettings = (botName: string): void => {
+    if (view === 'settings') {
+      setSettingsPage(`bot:${botName}`)
+      return
+    }
+    if (botName !== selected) setSelected(botName)
+    setPanelOpen(botName, true)
+    setPanelTab('activity')
+    setPanelPlace('settings')
+  }
+
+  /** Leave the panel's settings place; focus returns to the gear (Orca's focusGearAfterClose). */
+  const exitPanelSettings = (): void => {
+    setPanelPlace('home')
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>('[data-bot-panel-gear]')?.focus()
+    })
   }
 
   /** Open or close a bot's right panel, remembered per bot (Orca's panel memory). */
@@ -11991,6 +11749,1059 @@ export default function App(): React.JSX.Element {
     if (seen === undefined || seen <= 0 || seen >= transcriptItems.length) return -1
     return seen
   })()
+
+  /**
+   * The selected bot's settings, one implementation for two hosts
+   * (batch AD; Orca's BotSettingsView in bot-settings-open.ts): the
+   * settings shell's per-bot page and the right Bot panel's settings
+   * place render this same content. The parameter is named
+   * `current` so the body — written against the selected bot —
+   * reads unchanged in both hosts.
+   */
+  const renderBotSettings = (current: BotSummary): React.JSX.Element => (
+    <>
+  <SettingsSection
+    title={current.name}
+    description={translate('{value} · アカウント {account} · {value2}{value3}', { value: agentLabel(current.agent), account: current.account, value2: permissionChoiceLabel(current.permissionMode, current.agent), value3: current.paused ? translate(' · 一時停止中') : '' })}
+  >
+    <SettingsGroup
+      title={translate('プロフィール')}
+      description={translate('Bot の画像です。一覧・パネル・ヘッダーに表示されます。')}
+    >
+      <div data-settings-row="" className="py-3">
+        <BotPicturePicker
+          value={current.avatar}
+          uploadSrc={avatarSrcFor(current)}
+          onPick={(avatar) =>
+            void handleSetAvatar(current.name, avatar)
+          }
+          onUpload={() => void handleUploadAvatar(current.name)}
+          uploading={avatarUploading}
+        />
+      </div>
+      <SettingsRow
+        label={translate('マスコットの色')}
+        description={translate('顔がマスコットまたは頭文字のとき、タイルの背景色になります（画像の顔には効きません）')}
+      >
+        <input
+          type="color"
+          className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
+          value={current.avatarColor ?? '#7c6cf0'}
+          onChange={(e) => {
+            void window.manta
+              .setBotAvatarColor(current.name, e.target.value)
+              .then((updated) =>
+                setBots((prev) =>
+                  prev.map((entry) =>
+                    entry.name === updated.name ? updated : entry
+                  )
+                )
+              )
+              .catch(() => undefined)
+          }}
+          aria-label={translate('マスコットの色')}
+        />
+        {current.avatarColor && (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => {
+              void window.manta
+                .setBotAvatarColor(current.name, null)
+                .then((updated) =>
+                  setBots((prev) =>
+                    prev.map((entry) =>
+                      entry.name === updated.name ? updated : entry
+                    )
+                  )
+                )
+                .catch(() => undefined)
+            }}
+          >
+            {translate('色を消す')}</Button>
+        )}
+      </SettingsRow>
+    </SettingsGroup>
+    <BotSessionSettings
+      bot={current}
+      onUpdated={(updated) =>
+        setBots((prev) =>
+          prev.map((entry) =>
+            entry.name === updated.name ? updated : entry
+          )
+        )
+      }
+    />
+    <SettingsGroup
+      title={translate('Bot')}
+      description={translate('この Bot の名前、モデル、エフォート、アカウント、一時停止などの基本設定です。')}
+    >
+      <SettingsRow
+        label={translate('名前')}
+        description={translate('一覧の表示名です（フォルダ名は作成時に決まり、変わりません）')}
+      >
+        <Input
+          className="w-44"
+          value={settingsName}
+          onChange={(e) => setSettingsName(e.target.value)}
+          placeholder={translate('Bot の名前')}
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={() => void handleRename()}
+          disabled={
+            !settingsName.trim() || settingsName.trim() === current.name
+          }
+        >
+          {translate('名前を変更')}</Button>
+      </SettingsRow>
+      <SettingsRow
+        label={translate('モデル')}
+        description={translate('次にエージェントを起動するときから適用されます（デフォルト＝エージェント標準）')}
+      >
+        <FormSelect
+          className="w-44"
+          value={settingsModel}
+          onValueChange={setSettingsModel}
+          options={[
+            { value: '', label: translate('デフォルト（エージェント標準）') },
+            ...(catalogs[current.name]?.models ?? []).map((model) => ({
+              value: model.id,
+              label: model.label
+            })),
+            ...(settingsModel &&
+            !(catalogs[current.name]?.models ?? []).some(
+              (model) => model.id === settingsModel
+            )
+              ? [{ value: settingsModel, label: settingsModel }]
+              : [])
+          ]}
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={() => void handleSaveModel()}
+          disabled={settingsModel.trim() === (current.model ?? '')}
+        >
+          {translate('保存')}</Button>
+      </SettingsRow>
+      {catalogs[current.name]?.modelFallback && (
+        <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+          {translate('保存されているモデル「')}{catalogs[current.name]?.modelFallback?.stored}
+          {translate('」はこのアカウントでは使えません。実行時は既定のモデル')}{catalogs[current.name]?.modelFallback?.using
+            ? translate('（{using}）', { using: catalogs[current.name]?.modelFallback?.using ?? '' })
+            : ''}
+          {translate('に自動で切り替わります。上のモデルを選び直すと解消します。')}</div>
+      )}
+      <SettingsRow
+        label={translate('エフォート')}
+        description={translate('推論の深さです。次にエージェントを起動するときから適用されます（デフォルト＝モデルの標準）')}
+      >
+        {(catalogs[current.name]?.efforts ?? []).length > 0 ||
+        settingsEffort ? (
+          <>
+            <FormSelect
+              className="w-44"
+              value={settingsEffort}
+              onValueChange={setSettingsEffort}
+              options={[
+                { value: '', label: translate('デフォルト（モデルの標準）') },
+                ...(catalogs[current.name]?.efforts ?? []).map(
+                  (effort) => ({
+                    value: effort.value,
+                    label: effort.label
+                  })
+                ),
+                ...(settingsEffort &&
+                !(catalogs[current.name]?.efforts ?? []).some(
+                  (effort) => effort.value === settingsEffort
+                )
+                  ? [{ value: settingsEffort, label: settingsEffort }]
+                  : [])
+              ]}
+            />
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => void handleSaveEffort()}
+              disabled={settingsEffort === (current.effort ?? '')}
+            >
+              {translate('保存')}</Button>
+          </>
+        ) : (
+          <span className="text-[13px] text-muted-foreground">
+            {translate('このエージェントはエフォート設定を持ちません')}</span>
+        )}
+      </SettingsRow>
+      <SettingsRow label={translate('アカウント')} description={translate('この Bot が使うログイン')}>
+        <FormSelect
+          className="w-44"
+          value={current.account}
+          onValueChange={(value) => void handleSetAccount(value)}
+          options={[
+            ...currentAccounts.map((account) => ({
+              value: account.name,
+              label: account.displayName ?? account.name
+            })),
+            ...(currentAccounts.some((a) => a.name === current.account)
+              ? []
+              : [
+                  {
+                    value: current.account,
+                    label: accountLabel(current.agent, current.account)
+                  }
+                ])
+          ]}
+        />
+      </SettingsRow>
+      <SettingsRow
+        label={translate('一時停止')}
+        description={
+          current.paused ? translate('一時停止中（送信は拒否されます）') : translate('稼働中')
+        }
+      >
+        <Switch
+          checked={!current.paused}
+          onCheckedChange={() => void handleTogglePaused()}
+          aria-label={translate('一時停止')}
+        />
+      </SettingsRow>
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('プロジェクト')}
+      description={translate('ワーカーの作業先フォルダです。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。')}
+    >
+      {current.projects.map((project) => (
+        <Fragment key={project.path}>
+          <SettingsRow
+            label={project.name}
+            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${current.defaultProject === project.path ? translate(' · 既定') : ''}`}
+          >
+            {current.defaultProject !== project.path && (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => void handleSetDefaultProject(project.path)}
+              >
+                {translate('既定にする')}</Button>
+            )}
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() => void handleRemoveProject(project.path)}
+            >
+              {translate('削除')}</Button>
+          </SettingsRow>
+          <ProjectDisplayEditor
+            project={project}
+            onSave={(patch) =>
+              void handleSaveProjectDisplay(project.path, patch)
+            }
+          />
+          <ProjectEnvEditor
+            project={project}
+            onSave={(env, secrets) =>
+              handleSaveProjectEnv(project.path, env, secrets)
+            }
+          />
+        </Fragment>
+      ))}
+      <SettingsRow label={translate('追加')}>
+        <Input
+          className="w-64"
+          value={projectPath}
+          onChange={(e) => setProjectPath(e.target.value)}
+          placeholder="/Users/you/src/project"
+        />
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={() => void handleAddProject()}
+          disabled={!projectPath.trim()}
+        >
+          {translate('プロジェクトを追加')}</Button>
+      </SettingsRow>
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('ワーカー')}
+      description={translate('ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。Ask のワーカーは、承認や質問が必要になると所有者に届けて回答を待ちます（待ち時間はそのタスクの実行時間内まで）。Auto はエージェント側のレビューが判断します。')}
+    >
+      {current.workers.map((worker) => (
+        <SettingsRow
+          key={worker.name}
+          label={worker.name}
+          description={`${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => void handleRemoveWorker(worker.name)}
+          >
+            {translate('削除')}</Button>
+        </SettingsRow>
+      ))}
+      <div data-settings-row="" className="flex flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <Input
+            className="flex-1"
+            value={workerName}
+            onChange={(e) => setWorkerName(e.target.value)}
+            placeholder={translate('ワーカー名')}
+          />
+          <FormSelect
+            value={workerAgent}
+            onValueChange={(value) => setWorkerAgent(value as AgentKind)}
+            options={AGENT_KINDS.map((kind) => ({
+              value: kind,
+              label: agentLabel(kind)
+            }))}
+          />
+          <FormSelect
+            value={effectiveWorkerAccount}
+            onValueChange={setWorkerAccount}
+            options={workerAccounts.map((account) => ({
+              value: account.name,
+              label: account.name
+            }))}
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          <Input
+            className="flex-1"
+            value={workerModel}
+            onChange={(e) => setWorkerModel(e.target.value)}
+            placeholder={translate('モデル（任意）')}
+          />
+          <FormSelect
+            value={workerPermission}
+            onValueChange={(value) =>
+              setWorkerPermission(value as PermissionMode)
+            }
+            options={supportedPermissionModes(workerAgent).map(
+              (mode) => ({
+                value: mode,
+                label: PERMISSION_MODE_LABELS[mode]
+              })
+            )}
+          />
+          <FormSelect
+            value={workerPlacement}
+            onValueChange={(value) =>
+              setWorkerPlacement(value as WorkerPlacement)
+            }
+            options={[
+              { value: 'new-top-level', label: translate('ワークツリー（ホスト管理）') },
+              { value: 'new-child', label: translate('Bot ホーム配下にワークツリー') },
+              { value: 'current', label: translate('そのフォルダで実行') }
+            ]}
+          />
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => void handleAddWorker()}
+            disabled={!workerName.trim() || !effectiveWorkerAccount}
+          >
+            {translate('ワーカーを追加')}</Button>
+        </div>
+      </div>
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('スケジュール')}
+      description={translate('時刻になると、その Bot の専用スレッドでプロンプトが実行されます（チャット本体には入りません）。一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間に過ぎた分は、猶予（既定12時間）以内なら最新の1回だけ実行し、それより古い分はスキップとして記録されます。')}
+    >
+      {schedActionError && (
+        <div className="px-3 pb-1 text-[13px] text-destructive">
+          {schedActionError}
+        </div>
+      )}
+      {currentSchedules.map((schedule) => (
+        <div key={schedule.id} className="flex flex-col">
+          <SettingsRow
+            label={schedule.name}
+            description={translate('{value}{value2}{value3} · 前回：{value4} · 次回：{value5} · {prompt}', { value: scheduleTriggerLabel(schedule.trigger), value2: schedule.timezone ? ` · ${schedule.timezone}` : '', value3: scheduleOriginLabel(schedule) ? ` · ${scheduleOriginLabel(schedule)}` : '', value4: schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : translate('未実行'), value5: schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—', prompt: schedule.prompt })}
+          >
+            <Switch
+              checked={schedule.enabled}
+              onCheckedChange={() => void handleToggleSchedule(schedule.id)}
+              aria-label={translate('スケジュールの有効・無効')}
+            />
+            {schedule.lastRunStatus === 'running' ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => void handleCancelScheduleRun(schedule.id)}
+              >
+                {translate('実行を取り消し')}</Button>
+            ) : (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => void handleRunScheduleNow(schedule.id)}
+              >
+                {translate('今すぐ実行')}</Button>
+            )}
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() => void handleToggleScheduleHistory(schedule.id)}
+            >
+              {translate('履歴')}</Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() => openScheduleEdit(schedule)}
+            >
+              {translate('編集')}</Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() => void handleRemoveSchedule(schedule.id)}
+            >
+              {translate('削除')}</Button>
+          </SettingsRow>
+          {schedHistoryFor === schedule.id && (
+            <div className="flex flex-col gap-1 px-3 pb-2">
+              {schedRuns.length === 0 && (
+                <span className="text-[13px] text-muted-foreground">
+                  {translate('まだ実行履歴がありません。')}</span>
+              )}
+              {schedRuns.map((run, index) => (
+                <div key={index} className="flex flex-col gap-1">
+                  <div className="flex items-center gap-2 text-[13px] text-foreground">
+                    {run.status === 'corrupt' ? (
+                      <span className="text-muted-foreground">
+                        {run.detail}
+                      </span>
+                    ) : (
+                      <>
+                        <span>{formatDateTime(run.firedAt)}</span>
+                        <span className="text-muted-foreground">
+                          {run.status === 'done'
+                            ? translate('完了')
+                            : run.status === 'failed'
+                              ? translate('失敗')
+                              : run.status === 'cancelled'
+                                ? translate('取り消し')
+                                : run.status === 'skipped-paused'
+                                  ? translate('一時停止のためスキップ')
+                                  : translate('アプリ停止中に経過')}
+                        </span>
+                      </>
+                    )}
+                    {run.threadId && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-muted-foreground"
+                        onClick={() =>
+                          void handleToggleThreadView(run.threadId as string)
+                        }
+                      >
+                        {translate('会話を見る')}</Button>
+                    )}
+                    {run.status !== 'corrupt' && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-muted-foreground"
+                        onClick={() =>
+                          void handleRunScheduleNow(schedule.id)
+                        }
+                        title={translate('この自動実行をもう一度、いま実行します')}
+                      >
+                        {translate('再実行')}</Button>
+                    )}
+                  </div>
+                  {run.threadId &&
+                    threadView?.threadId === run.threadId && (
+                      <div className="flex flex-col gap-2 rounded-md border border-border p-2">
+                        {threadView.messages.map((message, mi) =>
+                          message.role === 'assistant' ? (
+                            <div key={mi} className="text-[13px]">
+                              <MarkdownMessage text={message.text} />
+                            </div>
+                          ) : (
+                            <div
+                              key={mi}
+                              className="text-[13px] text-muted-foreground"
+                            >
+                              {message.role === 'tool'
+                                ? translate('ツール： {text}', { text: message.text })
+                                : message.text}
+                            </div>
+                          )
+                        )}
+                        {threadView.messages.length === 0 && (
+                          <span className="text-[13px] text-muted-foreground">
+                            {translate('記録がありません。')}</span>
+                        )}
+                      </div>
+                    )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+      <div data-settings-row="" className="flex flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <Input
+            className="flex-1"
+            value={schedName}
+            onChange={(e) => setSchedName(e.target.value)}
+            placeholder={translate('スケジュールの名前')}
+          />
+          <FormSelect
+            value={schedKind}
+            onValueChange={(value) =>
+              setSchedKind(value as ScheduleTrigger['kind'])
+            }
+            options={[
+              { value: 'interval', label: translate('間隔') },
+              { value: 'daily', label: translate('毎日') },
+              { value: 'weekdays', label: translate('平日') },
+              { value: 'weekly', label: translate('毎週') },
+              { value: 'once', label: translate('一回限り') },
+              { value: 'custom', label: translate('式') }
+            ]}
+          />
+          {schedKind === 'interval' && (
+            <>
+              <Input
+                className="w-20"
+                value={schedInterval}
+                onChange={(e) => setSchedInterval(e.target.value)}
+                placeholder={translate('分')}
+                inputMode="numeric"
+              />
+              <span className="text-[13px] text-foreground">{translate('分ごと')}</span>
+            </>
+          )}
+          {(schedKind === 'daily' ||
+            schedKind === 'weekdays' ||
+            schedKind === 'weekly') && (
+            <Input
+              className="w-28"
+              type="time"
+              value={schedTime}
+              onChange={(e) => setSchedTime(e.target.value)}
+            />
+          )}
+          {schedKind === 'custom' && (
+            <Input
+              className="w-64"
+              value={schedExpression}
+              onChange={(e) => setSchedExpression(e.target.value)}
+              placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
+            />
+          )}
+          {(schedKind === 'daily' ||
+            schedKind === 'weekdays' ||
+            schedKind === 'weekly' ||
+            schedKind === 'custom') && (
+            <Input
+              className="w-40"
+              value={schedTimezone}
+              onChange={(e) => setSchedTimezone(e.target.value)}
+              placeholder={translate('Asia/Tokyo（任意）')}
+            />
+          )}
+          {schedKind === 'weekly' && (
+            <FormSelect
+              value={schedDay}
+              onValueChange={setSchedDay}
+              options={weekdayLabels().map((label, day) => ({
+                value: String(day),
+                label: translate('{label}曜', { label: label })
+              }))}
+            />
+          )}
+          {schedKind === 'once' && (
+            <Input
+              className="w-52"
+              type="datetime-local"
+              value={schedOnceAt}
+              onChange={(e) => setSchedOnceAt(e.target.value)}
+            />
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Input
+            className="flex-1"
+            value={schedPrompt}
+            onChange={(e) => setSchedPrompt(e.target.value)}
+            placeholder={translate('実行するプロンプト')}
+          />
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => void handlePrecheckSchedule()}
+            disabled={!schedName.trim() || !schedPrompt.trim()}
+          >
+            {translate('検証')}</Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => void handleAddSchedule()}
+            disabled={!schedName.trim() || !schedPrompt.trim()}
+          >
+            {translate('スケジュールを追加')}</Button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <FormSelect
+            size="sm"
+            value={schedModel}
+            onValueChange={setSchedModel}
+            options={schedModelOptions}
+            title={translate('このスケジュールの実行に使うモデル')}
+          />
+          <Input
+            className="min-w-48 flex-1"
+            value={schedExtraArgs}
+            onChange={(e) => setSchedExtraArgs(e.target.value)}
+            placeholder={translate('追加のエージェント引数（任意）')}
+            aria-label={translate('追加のエージェント引数')}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] text-foreground">
+            {translate('取りこぼしの猶予')}</span>
+          <Input
+            className="w-24"
+            value={schedGrace}
+            onChange={(e) => setSchedGrace(e.target.value)}
+            placeholder="720"
+            inputMode="numeric"
+            aria-label={translate('取りこぼしの猶予（分）')}
+          />
+          <span className="text-[13px] text-muted-foreground">
+            {translate('分（空欄 = 720 分）')}</span>
+        </div>
+        {schedPrecheck && (
+          <div className="text-[13px] text-muted-foreground">
+            {schedPrecheck.ok
+              ? translate('検証 OK：次回は {value}', { value: schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : translate('（なし）') })
+              : translate('検証エラー：{error}', { error: schedPrecheck.error })}
+          </div>
+        )}
+      </div>
+      <Dialog
+        open={schedEditingId !== null}
+        onOpenChange={(open) => {
+          if (!open) resetScheduleForm()
+        }}
+      >
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>{translate('スケジュールを編集')}</DialogTitle>
+            <DialogDescription>
+              {translate('実行中の状態や履歴はそのままに、定義だけを書き換えます。')}</DialogDescription>
+          </DialogHeader>
+          <ScheduleFormFields
+            name={schedName}
+            prompt={schedPrompt}
+            kind={schedKind}
+            interval={schedInterval}
+            time={schedTime}
+            day={schedDay}
+            onceAt={schedOnceAt}
+            expression={schedExpression}
+            timezone={schedTimezone}
+            model={schedModel}
+            extraArgs={schedExtraArgs}
+            grace={schedGrace}
+            modelOptions={schedModelOptions}
+            precheck={schedPrecheck}
+            onName={setSchedName}
+            onPrompt={setSchedPrompt}
+            onKind={setSchedKind}
+            onInterval={setSchedInterval}
+            onTime={setSchedTime}
+            onDay={setSchedDay}
+            onOnceAt={setSchedOnceAt}
+            onExpression={setSchedExpression}
+            onTimezone={setSchedTimezone}
+            onModel={setSchedModel}
+            onExtraArgs={setSchedExtraArgs}
+            onGrace={setSchedGrace}
+            onPrecheck={() => void handlePrecheckSchedule()}
+            onSubmit={() => void handleSaveScheduleEdit()}
+            submitLabel={translate('保存')}
+          />
+        </DialogContent>
+      </Dialog>
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('権限')}
+      description={translate('新しいセッションの開始時の権限です。それ以上の操作はセッション内で確認されます。変更は次のターンから反映されます（実行中のターンは開始時のモードのまま終わります）。コンポーザーでこの会話だけのモードを選んだ場合、その会話はここでの変更の影響を受けません。')}
+    >
+      {(['own', ...supportedPermissionModes(current.agent)] as PermissionChoice[]).map(
+        (choice) => {
+          const active = current.permissionMode === choice
+          const Icon =
+            choice === 'own'
+              ? Settings
+              : PERMISSION_MODE_ICONS[choice as PermissionMode]
+          return (
+            <SettingsRow
+              key={choice}
+              label={
+                choice === 'own'
+                  ? translate('チャットの既定と同じ')
+                  : PERMISSION_MODE_LABELS[choice as PermissionMode]
+              }
+              description={
+                choice === 'own'
+                  ? translate('この Bot はチャットの既定（現在：{value}）に従います', { value: permissionChoiceLabel(chatPermission, current.agent) })
+                  : permissionModeDescriptions()[choice as PermissionMode]
+              }
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={active}
+                aria-label={
+                  choice === 'own'
+                    ? translate('チャットの既定と同じ')
+                    : PERMISSION_MODE_LABELS[choice as PermissionMode]
+                }
+                onClick={() => void handleSetBotPermission(choice)}
+                className={cn(
+                  'flex size-7 items-center justify-center rounded-full border',
+                  active
+                    ? 'border-primary bg-primary text-primary-foreground'
+                    : 'border-border text-muted-foreground hover:bg-foreground/5',
+                  choice === 'full-access' &&
+                    !active &&
+                    'text-destructive'
+                )}
+              >
+                <Icon className="size-3.5" />
+              </button>
+            </SettingsRow>
+          )
+        }
+      )}
+      <SettingsRow
+        label={translate('チャットの既定')}
+        description={translate('アプリ全体の既定です。「チャットの既定と同じ」を選んだ Bot と会話に影響します')}
+      >
+        <FormSelect
+          value={chatPermission}
+          onValueChange={(value) =>
+            void handleSetChatPermission(value as PermissionChoice)
+          }
+          options={[
+            { value: 'own', label: translate('エージェント自身の設定') },
+            ...PERMISSION_MODES.map((mode) => ({
+              value: mode,
+              label: PERMISSION_MODE_LABELS[mode]
+            }))
+          ]}
+        />
+      </SettingsRow>
+      {currentRules.map((rule, index) => (
+        <SettingsRow
+          key={index}
+          label={rule.toolName}
+          description={rule.ruleContent ?? translate('このツールのすべて')}
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => void handleRevokeRule(index)}
+          >
+            {translate('取り消す')}</Button>
+        </SettingsRow>
+      ))}
+      {currentRules.length === 0 && (
+        <SettingsRow
+          label={translate('常に許可')}
+          description={translate('まだありません。承認カードの「常に許可」で追加されます')}
+        >
+          <span />
+        </SettingsRow>
+      )}
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('通知')}
+      description={translate('デスクトップ通知は Bot ごとに任意です（既定はすべてオフ）。オフでも、対応が必要な Bot はドックのバッジと Needs you に静かに表示されます。')}
+    >
+      {(
+        [
+          {
+            key: 'needsPermission',
+            label: translate('承認・回答が必要なとき'),
+            description: translate('この Bot またはそのワーカーが承認や回答を待っているとき')
+          },
+          {
+            key: 'taskComplete',
+            label: translate('タスクが完了したとき'),
+            description: translate('スレッド・スケジュール実行・ワーカーのタスクが終わったとき')
+          },
+          {
+            key: 'couldNotFinish',
+            label: translate('完了できなかったとき'),
+            description: translate('スケジュール実行やワーカーのタスクが失敗したとき')
+          }
+        ] as const
+      ).map((row) => (
+        <SettingsRow
+          key={row.key}
+          label={row.label}
+          description={row.description}
+        >
+          <Switch
+            checked={current.notifications[row.key]}
+            onCheckedChange={(value) =>
+              void handleToggleNotification(row.key, value)
+            }
+            aria-label={row.label}
+          />
+        </SettingsRow>
+      ))}
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('記憶')}
+      description={translate('MEMORY.md にある事実です。「忘れる」で取り除いた事実は、保持の仕組みでも戻りません（所有者の操作として履歴に残ります）。「編集」は事実の言葉を書き換えます（日付と出典はそのまま残ります）。')}
+    >
+      <MemoryFactsList
+        surface={currentMemory}
+        onForget={(fact) => void handleMemoryForget(fact)}
+        onEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
+      />
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('記憶の履歴')}
+      description={translate('MEMORY.md の変更記録です（Bot のフォルダの外に保持されます）。「元に戻す」は、その変更で動いた事実のうち、後から触られていないものだけを対象にします。')}
+    >
+      {(currentMemory?.history ?? []).map((row) => {
+        const firstLine = row.change.added[0] ?? row.change.removed[0]
+        return (
+          <SettingsRow
+            key={row.id}
+            label={firstLine ? memoryLineText(firstLine.line) : translate('（変更なし）')}
+            description={translate('{value} · {value2} · 追加 {length} 件 / 削除 {length2} 件', { value: formatDateTime(new Date(row.at).toISOString()), value2: memoryAuthorLabel(row.by), length: row.change.added.length, length2: row.change.removed.length })}
+          >
+            {row.undone ? (
+              <span className="text-[13px] text-muted-foreground">
+                {translate('元に戻し済み')}</span>
+            ) : row.undoable ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => void handleMemoryUndo(row.id)}
+              >
+                {translate('元に戻す')}</Button>
+            ) : (
+              <span />
+            )}
+          </SettingsRow>
+        )
+      })}
+      {(currentMemory?.history ?? []).length === 0 && (
+        <SettingsRow label={translate('変更')} description={translate('まだありません')}>
+          <span />
+        </SettingsRow>
+      )}
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('記憶の整理')}
+      description={translate('夜の間（3時以降）に MEMORY.md を自動で整理します。重複した事実をまとめ、90日より前の日付の事実を memory/archive.md へ退避します。整理は履歴に1件として残り、「元に戻す」で戻せます。')}
+    >
+      <SettingsRow
+        label={translate('自動で整理する')}
+        description={
+          currentUpkeep?.lastError
+            ? translate('前回の整理でエラーがありました：{lastError}', { lastError: currentUpkeep.lastError })
+            : currentUpkeep?.last
+              ? translate('前回の整理：{value}（統合 {merged} 件 / 退避 {moved} 件）', { value: formatDateTime(currentUpkeep.last.at), merged: currentUpkeep.last.merged, moved: currentUpkeep.last.moved })
+              : translate('まだ整理は走っていません')
+        }
+      >
+        <Switch
+          checked={currentUpkeep?.setting.on ?? true}
+          onCheckedChange={(value) => void handleSetUpkeep({ on: value })}
+          aria-label={translate('自動で整理する')}
+        />
+      </SettingsRow>
+      <SettingsRow label={translate('頻度')} description={translate('毎晩、または週に一度')}>
+        <FormSelect
+          size="sm"
+          value={currentUpkeep?.setting.every ?? 'night'}
+          onValueChange={(value) =>
+            void handleSetUpkeep({
+              every: value === 'week' ? 'week' : 'night'
+            })
+          }
+          options={[
+            { value: 'night', label: translate('毎晩') },
+            { value: 'week', label: translate('毎週') }
+          ]}
+        />
+      </SettingsRow>
+      <SettingsRow
+        label={translate('今すぐ整理')}
+        description={translate('次回の夜を待たずに、いま整理を1回走らせます')}
+      >
+        <span className="flex items-center gap-1.5">
+          {currentUpkeep?.last?.rowId && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground"
+              onClick={() =>
+                void handleMemoryUndo(currentUpkeep.last!.rowId!)
+              }
+            >
+              {translate('前回の整理を元に戻す')}</Button>
+          )}
+          <Button size="xs" onClick={() => void handleTidyNow()}>
+            {translate('整理する')}</Button>
+        </span>
+      </SettingsRow>
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('ツール（MCP）')}
+      description={translate('この Bot が使える MCP サーバーです。自分のサーバーは Bot のフォルダに保存され、セッション開始時にエージェントへ渡されます。変更は次のセッションから有効です（今のセッションは作り直されます）。')}
+    >
+      <SettingsRow
+        label={translate('ホストの MCP サーバーを使う')}
+        description={translate('設定の「MCP サーバー」に登録され、有効になっているものを一緒に渡します。オフにすると次回から渡されなくなります。')}
+      >
+        <Switch
+          checked={current.hostMcpServers ?? false}
+          onCheckedChange={(checked) => {
+            void window.manta
+              .setBotHostMcpServers(current.name, checked)
+              .then((updated) =>
+                setBots((prev) =>
+                  prev.map((bot) =>
+                    bot.name === updated.name ? updated : bot
+                  )
+                )
+              )
+              .catch(() => {})
+          }}
+          aria-label={translate('ホストの MCP サーバーを使う')}
+        />
+      </SettingsRow>
+      <McpServersEditor
+        servers={current.tools ?? []}
+        onChange={(servers) => {
+          void window.manta
+            .setBotTools(current.name, servers)
+            .then((updated) =>
+              setBots((prev) =>
+                prev.map((bot) =>
+                  bot.name === updated.name ? updated : bot
+                )
+              )
+            )
+            .catch(() => {})
+        }}
+      />
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('スキル')}
+      description={translate('この Bot が使えるスキルです。Bot のフォルダのスキルは無効にすると .disabled へ退避されます。アカウント側のスキルは消せないため、この Bot で使わない指定だけができます。')}
+    >
+      {(skillSurface[current.name] ?? []).map((row) => (
+        <SettingsRow
+          key={`${row.source}:${row.name}`}
+          label={row.name}
+          description={
+            row.source === 'bot'
+              ? translate('Bot のフォルダ · {folder}', { folder: row.folder })
+              : translate('アカウント · {folder}', { folder: row.folder })
+          }
+        >
+          <Switch
+            checked={row.enabled}
+            onCheckedChange={(checked) => {
+              if (row.source === 'bot') {
+                void window.manta
+                  .setSkillEnabled(current.name, row.name, checked)
+                  .then((rows) =>
+                    setSkillSurface((prev) => ({
+                      ...prev,
+                      [current.name]: rows
+                    }))
+                  )
+                  .catch(() => {})
+              } else {
+                const disabled = new Set(
+                  current.disabledSkills ?? []
+                )
+                if (checked) disabled.delete(row.name)
+                else disabled.add(row.name)
+                void window.manta
+                  .setBotDisabledSkills(current.name, [...disabled])
+                  .then((updated) => {
+                    setBots((prev) =>
+                      prev.map((bot) =>
+                        bot.name === updated.name ? updated : bot
+                      )
+                    )
+                    setSkillSurface((prev) => ({
+                      ...prev,
+                      [current.name]: (prev[current.name] ?? []).map(
+                        (entry) =>
+                          entry.source === 'account' &&
+                          entry.name === row.name
+                            ? { ...entry, enabled: checked }
+                            : entry
+                      )
+                    }))
+                  })
+                  .catch(() => {})
+              }
+            }}
+            aria-label={translate('{name} を使う', { name: row.name })}
+          />
+        </SettingsRow>
+      ))}
+      {(skillSurface[current.name] ?? []).length === 0 && (
+        <SettingsRow label={translate('スキル')} description={translate('まだありません')}>
+          <span />
+        </SettingsRow>
+      )}
+    </SettingsGroup>
+    <SettingsGroup
+      title={translate('削除')}
+      description={translate('この Bot を削除します。フォルダは trash へ移動し、アカウントは削除されません。')}
+    >
+      <SettingsRow
+        label={translate('Bot を削除')}
+        description={translate('フォルダは Manta の trash へ移動し、一覧から消えます。アカウントは削除されません')}
+      >
+        <Button
+          size="xs"
+          variant="destructive"
+          onClick={() => setDeleteConfirm(true)}
+        >
+          {translate('Bot を削除')}</Button>
+      </SettingsRow>
+    </SettingsGroup>
+  </SettingsSection>
+  {settingsError && (
+    <p className="form-error text-xs text-destructive">{settingsError}</p>
+  )}
+    </>
+  )
 
   return (
     <ChatBehaviorContext.Provider value={chatBehavior}>
@@ -12658,1050 +13469,8 @@ export default function App(): React.JSX.Element {
                   </SettingsGroup>
                 </SettingsSection>
               )}
-              {settingsPage.startsWith('bot:') && current && (
-                <>
-                  <SettingsSection
-                    title={current.name}
-                    description={translate('{value} · アカウント {account} · {value2}{value3}', { value: agentLabel(current.agent), account: current.account, value2: permissionChoiceLabel(current.permissionMode, current.agent), value3: current.paused ? translate(' · 一時停止中') : '' })}
-                  >
-                    <SettingsGroup
-                      title={translate('プロフィール')}
-                      description={translate('Bot の画像です。一覧・パネル・ヘッダーに表示されます。')}
-                    >
-                      <div data-settings-row="" className="py-3">
-                        <BotPicturePicker
-                          value={current.avatar}
-                          uploadSrc={avatarSrcFor(current)}
-                          onPick={(avatar) =>
-                            void handleSetAvatar(current.name, avatar)
-                          }
-                          onUpload={() => void handleUploadAvatar(current.name)}
-                          uploading={avatarUploading}
-                        />
-                      </div>
-                      <SettingsRow
-                        label={translate('マスコットの色')}
-                        description={translate('顔がマスコットまたは頭文字のとき、タイルの背景色になります（画像の顔には効きません）')}
-                      >
-                        <input
-                          type="color"
-                          className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
-                          value={current.avatarColor ?? '#7c6cf0'}
-                          onChange={(e) => {
-                            void window.manta
-                              .setBotAvatarColor(current.name, e.target.value)
-                              .then((updated) =>
-                                setBots((prev) =>
-                                  prev.map((entry) =>
-                                    entry.name === updated.name ? updated : entry
-                                  )
-                                )
-                              )
-                              .catch(() => undefined)
-                          }}
-                          aria-label={translate('マスコットの色')}
-                        />
-                        {current.avatarColor && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => {
-                              void window.manta
-                                .setBotAvatarColor(current.name, null)
-                                .then((updated) =>
-                                  setBots((prev) =>
-                                    prev.map((entry) =>
-                                      entry.name === updated.name ? updated : entry
-                                    )
-                                  )
-                                )
-                                .catch(() => undefined)
-                            }}
-                          >
-                            {translate('色を消す')}</Button>
-                        )}
-                      </SettingsRow>
-                    </SettingsGroup>
-                    <BotSessionSettings
-                      bot={current}
-                      onUpdated={(updated) =>
-                        setBots((prev) =>
-                          prev.map((entry) =>
-                            entry.name === updated.name ? updated : entry
-                          )
-                        )
-                      }
-                    />
-                    <SettingsGroup
-                      title={translate('Bot')}
-                      description={translate('この Bot の名前、モデル、エフォート、アカウント、一時停止などの基本設定です。')}
-                    >
-                      <SettingsRow
-                        label={translate('名前')}
-                        description={translate('一覧の表示名です（フォルダ名は作成時に決まり、変わりません）')}
-                      >
-                        <Input
-                          className="w-44"
-                          value={settingsName}
-                          onChange={(e) => setSettingsName(e.target.value)}
-                          placeholder={translate('Bot の名前')}
-                        />
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => void handleRename()}
-                          disabled={
-                            !settingsName.trim() || settingsName.trim() === current.name
-                          }
-                        >
-                          {translate('名前を変更')}</Button>
-                      </SettingsRow>
-                      <SettingsRow
-                        label={translate('モデル')}
-                        description={translate('次にエージェントを起動するときから適用されます（デフォルト＝エージェント標準）')}
-                      >
-                        <FormSelect
-                          className="w-44"
-                          value={settingsModel}
-                          onValueChange={setSettingsModel}
-                          options={[
-                            { value: '', label: translate('デフォルト（エージェント標準）') },
-                            ...(catalogs[current.name]?.models ?? []).map((model) => ({
-                              value: model.id,
-                              label: model.label
-                            })),
-                            ...(settingsModel &&
-                            !(catalogs[current.name]?.models ?? []).some(
-                              (model) => model.id === settingsModel
-                            )
-                              ? [{ value: settingsModel, label: settingsModel }]
-                              : [])
-                          ]}
-                        />
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => void handleSaveModel()}
-                          disabled={settingsModel.trim() === (current.model ?? '')}
-                        >
-                          {translate('保存')}</Button>
-                      </SettingsRow>
-                      {catalogs[current.name]?.modelFallback && (
-                        <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
-                          {translate('保存されているモデル「')}{catalogs[current.name]?.modelFallback?.stored}
-                          {translate('」はこのアカウントでは使えません。実行時は既定のモデル')}{catalogs[current.name]?.modelFallback?.using
-                            ? translate('（{using}）', { using: catalogs[current.name]?.modelFallback?.using ?? '' })
-                            : ''}
-                          {translate('に自動で切り替わります。上のモデルを選び直すと解消します。')}</div>
-                      )}
-                      <SettingsRow
-                        label={translate('エフォート')}
-                        description={translate('推論の深さです。次にエージェントを起動するときから適用されます（デフォルト＝モデルの標準）')}
-                      >
-                        {(catalogs[current.name]?.efforts ?? []).length > 0 ||
-                        settingsEffort ? (
-                          <>
-                            <FormSelect
-                              className="w-44"
-                              value={settingsEffort}
-                              onValueChange={setSettingsEffort}
-                              options={[
-                                { value: '', label: translate('デフォルト（モデルの標準）') },
-                                ...(catalogs[current.name]?.efforts ?? []).map(
-                                  (effort) => ({
-                                    value: effort.value,
-                                    label: effort.label
-                                  })
-                                ),
-                                ...(settingsEffort &&
-                                !(catalogs[current.name]?.efforts ?? []).some(
-                                  (effort) => effort.value === settingsEffort
-                                )
-                                  ? [{ value: settingsEffort, label: settingsEffort }]
-                                  : [])
-                              ]}
-                            />
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() => void handleSaveEffort()}
-                              disabled={settingsEffort === (current.effort ?? '')}
-                            >
-                              {translate('保存')}</Button>
-                          </>
-                        ) : (
-                          <span className="text-[13px] text-muted-foreground">
-                            {translate('このエージェントはエフォート設定を持ちません')}</span>
-                        )}
-                      </SettingsRow>
-                      <SettingsRow label={translate('アカウント')} description={translate('この Bot が使うログイン')}>
-                        <FormSelect
-                          className="w-44"
-                          value={current.account}
-                          onValueChange={(value) => void handleSetAccount(value)}
-                          options={[
-                            ...currentAccounts.map((account) => ({
-                              value: account.name,
-                              label: account.displayName ?? account.name
-                            })),
-                            ...(currentAccounts.some((a) => a.name === current.account)
-                              ? []
-                              : [
-                                  {
-                                    value: current.account,
-                                    label: accountLabel(current.agent, current.account)
-                                  }
-                                ])
-                          ]}
-                        />
-                      </SettingsRow>
-                      <SettingsRow
-                        label={translate('一時停止')}
-                        description={
-                          current.paused ? translate('一時停止中（送信は拒否されます）') : translate('稼働中')
-                        }
-                      >
-                        <Switch
-                          checked={!current.paused}
-                          onCheckedChange={() => void handleTogglePaused()}
-                          aria-label={translate('一時停止')}
-                        />
-                      </SettingsRow>
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('プロジェクト')}
-                      description={translate('ワーカーの作業先フォルダです。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。')}
-                    >
-                      {current.projects.map((project) => (
-                        <Fragment key={project.path}>
-                          <SettingsRow
-                            label={project.name}
-                            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${current.defaultProject === project.path ? translate(' · 既定') : ''}`}
-                          >
-                            {current.defaultProject !== project.path && (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-muted-foreground"
-                                onClick={() => void handleSetDefaultProject(project.path)}
-                              >
-                                {translate('既定にする')}</Button>
-                            )}
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              onClick={() => void handleRemoveProject(project.path)}
-                            >
-                              {translate('削除')}</Button>
-                          </SettingsRow>
-                          <ProjectDisplayEditor
-                            project={project}
-                            onSave={(patch) =>
-                              void handleSaveProjectDisplay(project.path, patch)
-                            }
-                          />
-                          <ProjectEnvEditor
-                            project={project}
-                            onSave={(env, secrets) =>
-                              handleSaveProjectEnv(project.path, env, secrets)
-                            }
-                          />
-                        </Fragment>
-                      ))}
-                      <SettingsRow label={translate('追加')}>
-                        <Input
-                          className="w-64"
-                          value={projectPath}
-                          onChange={(e) => setProjectPath(e.target.value)}
-                          placeholder="/Users/you/src/project"
-                        />
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => void handleAddProject()}
-                          disabled={!projectPath.trim()}
-                        >
-                          {translate('プロジェクトを追加')}</Button>
-                      </SettingsRow>
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('ワーカー')}
-                      description={translate('ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。Ask のワーカーは、承認や質問が必要になると所有者に届けて回答を待ちます（待ち時間はそのタスクの実行時間内まで）。Auto はエージェント側のレビューが判断します。')}
-                    >
-                      {current.workers.map((worker) => (
-                        <SettingsRow
-                          key={worker.name}
-                          label={worker.name}
-                          description={`${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
-                        >
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handleRemoveWorker(worker.name)}
-                          >
-                            {translate('削除')}</Button>
-                        </SettingsRow>
-                      ))}
-                      <div data-settings-row="" className="flex flex-col gap-2">
-                        <div className="flex items-center gap-2">
-                          <Input
-                            className="flex-1"
-                            value={workerName}
-                            onChange={(e) => setWorkerName(e.target.value)}
-                            placeholder={translate('ワーカー名')}
-                          />
-                          <FormSelect
-                            value={workerAgent}
-                            onValueChange={(value) => setWorkerAgent(value as AgentKind)}
-                            options={AGENT_KINDS.map((kind) => ({
-                              value: kind,
-                              label: agentLabel(kind)
-                            }))}
-                          />
-                          <FormSelect
-                            value={effectiveWorkerAccount}
-                            onValueChange={setWorkerAccount}
-                            options={workerAccounts.map((account) => ({
-                              value: account.name,
-                              label: account.name
-                            }))}
-                          />
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <Input
-                            className="flex-1"
-                            value={workerModel}
-                            onChange={(e) => setWorkerModel(e.target.value)}
-                            placeholder={translate('モデル（任意）')}
-                          />
-                          <FormSelect
-                            value={workerPermission}
-                            onValueChange={(value) =>
-                              setWorkerPermission(value as PermissionMode)
-                            }
-                            options={supportedPermissionModes(workerAgent).map(
-                              (mode) => ({
-                                value: mode,
-                                label: PERMISSION_MODE_LABELS[mode]
-                              })
-                            )}
-                          />
-                          <FormSelect
-                            value={workerPlacement}
-                            onValueChange={(value) =>
-                              setWorkerPlacement(value as WorkerPlacement)
-                            }
-                            options={[
-                              { value: 'new-top-level', label: translate('ワークツリー（ホスト管理）') },
-                              { value: 'new-child', label: translate('Bot ホーム配下にワークツリー') },
-                              { value: 'current', label: translate('そのフォルダで実行') }
-                            ]}
-                          />
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => void handleAddWorker()}
-                            disabled={!workerName.trim() || !effectiveWorkerAccount}
-                          >
-                            {translate('ワーカーを追加')}</Button>
-                        </div>
-                      </div>
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('スケジュール')}
-                      description={translate('時刻になると、その Bot の専用スレッドでプロンプトが実行されます（チャット本体には入りません）。一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間に過ぎた分は、猶予（既定12時間）以内なら最新の1回だけ実行し、それより古い分はスキップとして記録されます。')}
-                    >
-                      {schedActionError && (
-                        <div className="px-3 pb-1 text-[13px] text-destructive">
-                          {schedActionError}
-                        </div>
-                      )}
-                      {currentSchedules.map((schedule) => (
-                        <div key={schedule.id} className="flex flex-col">
-                          <SettingsRow
-                            label={schedule.name}
-                            description={translate('{value}{value2}{value3} · 前回：{value4} · 次回：{value5} · {prompt}', { value: scheduleTriggerLabel(schedule.trigger), value2: schedule.timezone ? ` · ${schedule.timezone}` : '', value3: scheduleOriginLabel(schedule) ? ` · ${scheduleOriginLabel(schedule)}` : '', value4: schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : translate('未実行'), value5: schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—', prompt: schedule.prompt })}
-                          >
-                            <Switch
-                              checked={schedule.enabled}
-                              onCheckedChange={() => void handleToggleSchedule(schedule.id)}
-                              aria-label={translate('スケジュールの有効・無効')}
-                            />
-                            {schedule.lastRunStatus === 'running' ? (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-muted-foreground"
-                                onClick={() => void handleCancelScheduleRun(schedule.id)}
-                              >
-                                {translate('実行を取り消し')}</Button>
-                            ) : (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-muted-foreground"
-                                onClick={() => void handleRunScheduleNow(schedule.id)}
-                              >
-                                {translate('今すぐ実行')}</Button>
-                            )}
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              onClick={() => void handleToggleScheduleHistory(schedule.id)}
-                            >
-                              {translate('履歴')}</Button>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              onClick={() => openScheduleEdit(schedule)}
-                            >
-                              {translate('編集')}</Button>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              onClick={() => void handleRemoveSchedule(schedule.id)}
-                            >
-                              {translate('削除')}</Button>
-                          </SettingsRow>
-                          {schedHistoryFor === schedule.id && (
-                            <div className="flex flex-col gap-1 px-3 pb-2">
-                              {schedRuns.length === 0 && (
-                                <span className="text-[13px] text-muted-foreground">
-                                  {translate('まだ実行履歴がありません。')}</span>
-                              )}
-                              {schedRuns.map((run, index) => (
-                                <div key={index} className="flex flex-col gap-1">
-                                  <div className="flex items-center gap-2 text-[13px] text-foreground">
-                                    {run.status === 'corrupt' ? (
-                                      <span className="text-muted-foreground">
-                                        {run.detail}
-                                      </span>
-                                    ) : (
-                                      <>
-                                        <span>{formatDateTime(run.firedAt)}</span>
-                                        <span className="text-muted-foreground">
-                                          {run.status === 'done'
-                                            ? translate('完了')
-                                            : run.status === 'failed'
-                                              ? translate('失敗')
-                                              : run.status === 'cancelled'
-                                                ? translate('取り消し')
-                                                : run.status === 'skipped-paused'
-                                                  ? translate('一時停止のためスキップ')
-                                                  : translate('アプリ停止中に経過')}
-                                        </span>
-                                      </>
-                                    )}
-                                    {run.threadId && (
-                                      <Button
-                                        size="xs"
-                                        variant="ghost"
-                                        className="text-muted-foreground"
-                                        onClick={() =>
-                                          void handleToggleThreadView(run.threadId as string)
-                                        }
-                                      >
-                                        {translate('会話を見る')}</Button>
-                                    )}
-                                    {run.status !== 'corrupt' && (
-                                      <Button
-                                        size="xs"
-                                        variant="ghost"
-                                        className="text-muted-foreground"
-                                        onClick={() =>
-                                          void handleRunScheduleNow(schedule.id)
-                                        }
-                                        title={translate('この自動実行をもう一度、いま実行します')}
-                                      >
-                                        {translate('再実行')}</Button>
-                                    )}
-                                  </div>
-                                  {run.threadId &&
-                                    threadView?.threadId === run.threadId && (
-                                      <div className="flex flex-col gap-2 rounded-md border border-border p-2">
-                                        {threadView.messages.map((message, mi) =>
-                                          message.role === 'assistant' ? (
-                                            <div key={mi} className="text-[13px]">
-                                              <MarkdownMessage text={message.text} />
-                                            </div>
-                                          ) : (
-                                            <div
-                                              key={mi}
-                                              className="text-[13px] text-muted-foreground"
-                                            >
-                                              {message.role === 'tool'
-                                                ? translate('ツール： {text}', { text: message.text })
-                                                : message.text}
-                                            </div>
-                                          )
-                                        )}
-                                        {threadView.messages.length === 0 && (
-                                          <span className="text-[13px] text-muted-foreground">
-                                            {translate('記録がありません。')}</span>
-                                        )}
-                                      </div>
-                                    )}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                      <div data-settings-row="" className="flex flex-col gap-2">
-                        <div className="flex items-center gap-2">
-                          <Input
-                            className="flex-1"
-                            value={schedName}
-                            onChange={(e) => setSchedName(e.target.value)}
-                            placeholder={translate('スケジュールの名前')}
-                          />
-                          <FormSelect
-                            value={schedKind}
-                            onValueChange={(value) =>
-                              setSchedKind(value as ScheduleTrigger['kind'])
-                            }
-                            options={[
-                              { value: 'interval', label: translate('間隔') },
-                              { value: 'daily', label: translate('毎日') },
-                              { value: 'weekdays', label: translate('平日') },
-                              { value: 'weekly', label: translate('毎週') },
-                              { value: 'once', label: translate('一回限り') },
-                              { value: 'custom', label: translate('式') }
-                            ]}
-                          />
-                          {schedKind === 'interval' && (
-                            <>
-                              <Input
-                                className="w-20"
-                                value={schedInterval}
-                                onChange={(e) => setSchedInterval(e.target.value)}
-                                placeholder={translate('分')}
-                                inputMode="numeric"
-                              />
-                              <span className="text-[13px] text-foreground">{translate('分ごと')}</span>
-                            </>
-                          )}
-                          {(schedKind === 'daily' ||
-                            schedKind === 'weekdays' ||
-                            schedKind === 'weekly') && (
-                            <Input
-                              className="w-28"
-                              type="time"
-                              value={schedTime}
-                              onChange={(e) => setSchedTime(e.target.value)}
-                            />
-                          )}
-                          {schedKind === 'custom' && (
-                            <Input
-                              className="w-64"
-                              value={schedExpression}
-                              onChange={(e) => setSchedExpression(e.target.value)}
-                              placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
-                            />
-                          )}
-                          {(schedKind === 'daily' ||
-                            schedKind === 'weekdays' ||
-                            schedKind === 'weekly' ||
-                            schedKind === 'custom') && (
-                            <Input
-                              className="w-40"
-                              value={schedTimezone}
-                              onChange={(e) => setSchedTimezone(e.target.value)}
-                              placeholder={translate('Asia/Tokyo（任意）')}
-                            />
-                          )}
-                          {schedKind === 'weekly' && (
-                            <FormSelect
-                              value={schedDay}
-                              onValueChange={setSchedDay}
-                              options={weekdayLabels().map((label, day) => ({
-                                value: String(day),
-                                label: translate('{label}曜', { label: label })
-                              }))}
-                            />
-                          )}
-                          {schedKind === 'once' && (
-                            <Input
-                              className="w-52"
-                              type="datetime-local"
-                              value={schedOnceAt}
-                              onChange={(e) => setSchedOnceAt(e.target.value)}
-                            />
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <Input
-                            className="flex-1"
-                            value={schedPrompt}
-                            onChange={(e) => setSchedPrompt(e.target.value)}
-                            placeholder={translate('実行するプロンプト')}
-                          />
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handlePrecheckSchedule()}
-                            disabled={!schedName.trim() || !schedPrompt.trim()}
-                          >
-                            {translate('検証')}</Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => void handleAddSchedule()}
-                            disabled={!schedName.trim() || !schedPrompt.trim()}
-                          >
-                            {translate('スケジュールを追加')}</Button>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <FormSelect
-                            size="sm"
-                            value={schedModel}
-                            onValueChange={setSchedModel}
-                            options={schedModelOptions}
-                            title={translate('このスケジュールの実行に使うモデル')}
-                          />
-                          <Input
-                            className="min-w-48 flex-1"
-                            value={schedExtraArgs}
-                            onChange={(e) => setSchedExtraArgs(e.target.value)}
-                            placeholder={translate('追加のエージェント引数（任意）')}
-                            aria-label={translate('追加のエージェント引数')}
-                          />
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[13px] text-foreground">
-                            {translate('取りこぼしの猶予')}</span>
-                          <Input
-                            className="w-24"
-                            value={schedGrace}
-                            onChange={(e) => setSchedGrace(e.target.value)}
-                            placeholder="720"
-                            inputMode="numeric"
-                            aria-label={translate('取りこぼしの猶予（分）')}
-                          />
-                          <span className="text-[13px] text-muted-foreground">
-                            {translate('分（空欄 = 720 分）')}</span>
-                        </div>
-                        {schedPrecheck && (
-                          <div className="text-[13px] text-muted-foreground">
-                            {schedPrecheck.ok
-                              ? translate('検証 OK：次回は {value}', { value: schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : translate('（なし）') })
-                              : translate('検証エラー：{error}', { error: schedPrecheck.error })}
-                          </div>
-                        )}
-                      </div>
-                      <Dialog
-                        open={schedEditingId !== null}
-                        onOpenChange={(open) => {
-                          if (!open) resetScheduleForm()
-                        }}
-                      >
-                        <DialogContent className="max-w-xl">
-                          <DialogHeader>
-                            <DialogTitle>{translate('スケジュールを編集')}</DialogTitle>
-                            <DialogDescription>
-                              {translate('実行中の状態や履歴はそのままに、定義だけを書き換えます。')}</DialogDescription>
-                          </DialogHeader>
-                          <ScheduleFormFields
-                            name={schedName}
-                            prompt={schedPrompt}
-                            kind={schedKind}
-                            interval={schedInterval}
-                            time={schedTime}
-                            day={schedDay}
-                            onceAt={schedOnceAt}
-                            expression={schedExpression}
-                            timezone={schedTimezone}
-                            model={schedModel}
-                            extraArgs={schedExtraArgs}
-                            grace={schedGrace}
-                            modelOptions={schedModelOptions}
-                            precheck={schedPrecheck}
-                            onName={setSchedName}
-                            onPrompt={setSchedPrompt}
-                            onKind={setSchedKind}
-                            onInterval={setSchedInterval}
-                            onTime={setSchedTime}
-                            onDay={setSchedDay}
-                            onOnceAt={setSchedOnceAt}
-                            onExpression={setSchedExpression}
-                            onTimezone={setSchedTimezone}
-                            onModel={setSchedModel}
-                            onExtraArgs={setSchedExtraArgs}
-                            onGrace={setSchedGrace}
-                            onPrecheck={() => void handlePrecheckSchedule()}
-                            onSubmit={() => void handleSaveScheduleEdit()}
-                            submitLabel={translate('保存')}
-                          />
-                        </DialogContent>
-                      </Dialog>
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('権限')}
-                      description={translate('新しいセッションの開始時の権限です。それ以上の操作はセッション内で確認されます。変更は次のターンから反映されます（実行中のターンは開始時のモードのまま終わります）。コンポーザーでこの会話だけのモードを選んだ場合、その会話はここでの変更の影響を受けません。')}
-                    >
-                      {(['own', ...supportedPermissionModes(current.agent)] as PermissionChoice[]).map(
-                        (choice) => {
-                          const active = current.permissionMode === choice
-                          const Icon =
-                            choice === 'own'
-                              ? Settings
-                              : PERMISSION_MODE_ICONS[choice as PermissionMode]
-                          return (
-                            <SettingsRow
-                              key={choice}
-                              label={
-                                choice === 'own'
-                                  ? translate('チャットの既定と同じ')
-                                  : PERMISSION_MODE_LABELS[choice as PermissionMode]
-                              }
-                              description={
-                                choice === 'own'
-                                  ? translate('この Bot はチャットの既定（現在：{value}）に従います', { value: permissionChoiceLabel(chatPermission, current.agent) })
-                                  : permissionModeDescriptions()[choice as PermissionMode]
-                              }
-                            >
-                              <button
-                                type="button"
-                                role="radio"
-                                aria-checked={active}
-                                aria-label={
-                                  choice === 'own'
-                                    ? translate('チャットの既定と同じ')
-                                    : PERMISSION_MODE_LABELS[choice as PermissionMode]
-                                }
-                                onClick={() => void handleSetBotPermission(choice)}
-                                className={cn(
-                                  'flex size-7 items-center justify-center rounded-full border',
-                                  active
-                                    ? 'border-primary bg-primary text-primary-foreground'
-                                    : 'border-border text-muted-foreground hover:bg-foreground/5',
-                                  choice === 'full-access' &&
-                                    !active &&
-                                    'text-destructive'
-                                )}
-                              >
-                                <Icon className="size-3.5" />
-                              </button>
-                            </SettingsRow>
-                          )
-                        }
-                      )}
-                      <SettingsRow
-                        label={translate('チャットの既定')}
-                        description={translate('アプリ全体の既定です。「チャットの既定と同じ」を選んだ Bot と会話に影響します')}
-                      >
-                        <FormSelect
-                          value={chatPermission}
-                          onValueChange={(value) =>
-                            void handleSetChatPermission(value as PermissionChoice)
-                          }
-                          options={[
-                            { value: 'own', label: translate('エージェント自身の設定') },
-                            ...PERMISSION_MODES.map((mode) => ({
-                              value: mode,
-                              label: PERMISSION_MODE_LABELS[mode]
-                            }))
-                          ]}
-                        />
-                      </SettingsRow>
-                      {currentRules.map((rule, index) => (
-                        <SettingsRow
-                          key={index}
-                          label={rule.toolName}
-                          description={rule.ruleContent ?? translate('このツールのすべて')}
-                        >
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="text-muted-foreground"
-                            onClick={() => void handleRevokeRule(index)}
-                          >
-                            {translate('取り消す')}</Button>
-                        </SettingsRow>
-                      ))}
-                      {currentRules.length === 0 && (
-                        <SettingsRow
-                          label={translate('常に許可')}
-                          description={translate('まだありません。承認カードの「常に許可」で追加されます')}
-                        >
-                          <span />
-                        </SettingsRow>
-                      )}
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('通知')}
-                      description={translate('デスクトップ通知は Bot ごとに任意です（既定はすべてオフ）。オフでも、対応が必要な Bot はドックのバッジと Needs you に静かに表示されます。')}
-                    >
-                      {(
-                        [
-                          {
-                            key: 'needsPermission',
-                            label: translate('承認・回答が必要なとき'),
-                            description: translate('この Bot またはそのワーカーが承認や回答を待っているとき')
-                          },
-                          {
-                            key: 'taskComplete',
-                            label: translate('タスクが完了したとき'),
-                            description: translate('スレッド・スケジュール実行・ワーカーのタスクが終わったとき')
-                          },
-                          {
-                            key: 'couldNotFinish',
-                            label: translate('完了できなかったとき'),
-                            description: translate('スケジュール実行やワーカーのタスクが失敗したとき')
-                          }
-                        ] as const
-                      ).map((row) => (
-                        <SettingsRow
-                          key={row.key}
-                          label={row.label}
-                          description={row.description}
-                        >
-                          <Switch
-                            checked={current.notifications[row.key]}
-                            onCheckedChange={(value) =>
-                              void handleToggleNotification(row.key, value)
-                            }
-                            aria-label={row.label}
-                          />
-                        </SettingsRow>
-                      ))}
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('記憶')}
-                      description={translate('MEMORY.md にある事実です。「忘れる」で取り除いた事実は、保持の仕組みでも戻りません（所有者の操作として履歴に残ります）。「編集」は事実の言葉を書き換えます（日付と出典はそのまま残ります）。')}
-                    >
-                      <MemoryFactsList
-                        surface={currentMemory}
-                        onForget={(fact) => void handleMemoryForget(fact)}
-                        onEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
-                      />
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('記憶の履歴')}
-                      description={translate('MEMORY.md の変更記録です（Bot のフォルダの外に保持されます）。「元に戻す」は、その変更で動いた事実のうち、後から触られていないものだけを対象にします。')}
-                    >
-                      {(currentMemory?.history ?? []).map((row) => {
-                        const firstLine = row.change.added[0] ?? row.change.removed[0]
-                        return (
-                          <SettingsRow
-                            key={row.id}
-                            label={firstLine ? memoryLineText(firstLine.line) : translate('（変更なし）')}
-                            description={translate('{value} · {value2} · 追加 {length} 件 / 削除 {length2} 件', { value: formatDateTime(new Date(row.at).toISOString()), value2: memoryAuthorLabel(row.by), length: row.change.added.length, length2: row.change.removed.length })}
-                          >
-                            {row.undone ? (
-                              <span className="text-[13px] text-muted-foreground">
-                                {translate('元に戻し済み')}</span>
-                            ) : row.undoable ? (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-muted-foreground"
-                                onClick={() => void handleMemoryUndo(row.id)}
-                              >
-                                {translate('元に戻す')}</Button>
-                            ) : (
-                              <span />
-                            )}
-                          </SettingsRow>
-                        )
-                      })}
-                      {(currentMemory?.history ?? []).length === 0 && (
-                        <SettingsRow label={translate('変更')} description={translate('まだありません')}>
-                          <span />
-                        </SettingsRow>
-                      )}
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('記憶の整理')}
-                      description={translate('夜の間（3時以降）に MEMORY.md を自動で整理します。重複した事実をまとめ、90日より前の日付の事実を memory/archive.md へ退避します。整理は履歴に1件として残り、「元に戻す」で戻せます。')}
-                    >
-                      <SettingsRow
-                        label={translate('自動で整理する')}
-                        description={
-                          currentUpkeep?.lastError
-                            ? translate('前回の整理でエラーがありました：{lastError}', { lastError: currentUpkeep.lastError })
-                            : currentUpkeep?.last
-                              ? translate('前回の整理：{value}（統合 {merged} 件 / 退避 {moved} 件）', { value: formatDateTime(currentUpkeep.last.at), merged: currentUpkeep.last.merged, moved: currentUpkeep.last.moved })
-                              : translate('まだ整理は走っていません')
-                        }
-                      >
-                        <Switch
-                          checked={currentUpkeep?.setting.on ?? true}
-                          onCheckedChange={(value) => void handleSetUpkeep({ on: value })}
-                          aria-label={translate('自動で整理する')}
-                        />
-                      </SettingsRow>
-                      <SettingsRow label={translate('頻度')} description={translate('毎晩、または週に一度')}>
-                        <FormSelect
-                          size="sm"
-                          value={currentUpkeep?.setting.every ?? 'night'}
-                          onValueChange={(value) =>
-                            void handleSetUpkeep({
-                              every: value === 'week' ? 'week' : 'night'
-                            })
-                          }
-                          options={[
-                            { value: 'night', label: translate('毎晩') },
-                            { value: 'week', label: translate('毎週') }
-                          ]}
-                        />
-                      </SettingsRow>
-                      <SettingsRow
-                        label={translate('今すぐ整理')}
-                        description={translate('次回の夜を待たずに、いま整理を1回走らせます')}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          {currentUpkeep?.last?.rowId && (
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              onClick={() =>
-                                void handleMemoryUndo(currentUpkeep.last!.rowId!)
-                              }
-                            >
-                              {translate('前回の整理を元に戻す')}</Button>
-                          )}
-                          <Button size="xs" onClick={() => void handleTidyNow()}>
-                            {translate('整理する')}</Button>
-                        </span>
-                      </SettingsRow>
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('ツール（MCP）')}
-                      description={translate('この Bot が使える MCP サーバーです。自分のサーバーは Bot のフォルダに保存され、セッション開始時にエージェントへ渡されます。変更は次のセッションから有効です（今のセッションは作り直されます）。')}
-                    >
-                      <SettingsRow
-                        label={translate('ホストの MCP サーバーを使う')}
-                        description={translate('設定の「MCP サーバー」に登録され、有効になっているものを一緒に渡します。オフにすると次回から渡されなくなります。')}
-                      >
-                        <Switch
-                          checked={current.hostMcpServers ?? false}
-                          onCheckedChange={(checked) => {
-                            void window.manta
-                              .setBotHostMcpServers(current.name, checked)
-                              .then((updated) =>
-                                setBots((prev) =>
-                                  prev.map((bot) =>
-                                    bot.name === updated.name ? updated : bot
-                                  )
-                                )
-                              )
-                              .catch(() => {})
-                          }}
-                          aria-label={translate('ホストの MCP サーバーを使う')}
-                        />
-                      </SettingsRow>
-                      <McpServersEditor
-                        servers={current.tools ?? []}
-                        onChange={(servers) => {
-                          void window.manta
-                            .setBotTools(current.name, servers)
-                            .then((updated) =>
-                              setBots((prev) =>
-                                prev.map((bot) =>
-                                  bot.name === updated.name ? updated : bot
-                                )
-                              )
-                            )
-                            .catch(() => {})
-                        }}
-                      />
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('スキル')}
-                      description={translate('この Bot が使えるスキルです。Bot のフォルダのスキルは無効にすると .disabled へ退避されます。アカウント側のスキルは消せないため、この Bot で使わない指定だけができます。')}
-                    >
-                      {(skillSurface[current.name] ?? []).map((row) => (
-                        <SettingsRow
-                          key={`${row.source}:${row.name}`}
-                          label={row.name}
-                          description={
-                            row.source === 'bot'
-                              ? translate('Bot のフォルダ · {folder}', { folder: row.folder })
-                              : translate('アカウント · {folder}', { folder: row.folder })
-                          }
-                        >
-                          <Switch
-                            checked={row.enabled}
-                            onCheckedChange={(checked) => {
-                              if (row.source === 'bot') {
-                                void window.manta
-                                  .setSkillEnabled(current.name, row.name, checked)
-                                  .then((rows) =>
-                                    setSkillSurface((prev) => ({
-                                      ...prev,
-                                      [current.name]: rows
-                                    }))
-                                  )
-                                  .catch(() => {})
-                              } else {
-                                const disabled = new Set(
-                                  current.disabledSkills ?? []
-                                )
-                                if (checked) disabled.delete(row.name)
-                                else disabled.add(row.name)
-                                void window.manta
-                                  .setBotDisabledSkills(current.name, [...disabled])
-                                  .then((updated) => {
-                                    setBots((prev) =>
-                                      prev.map((bot) =>
-                                        bot.name === updated.name ? updated : bot
-                                      )
-                                    )
-                                    setSkillSurface((prev) => ({
-                                      ...prev,
-                                      [current.name]: (prev[current.name] ?? []).map(
-                                        (entry) =>
-                                          entry.source === 'account' &&
-                                          entry.name === row.name
-                                            ? { ...entry, enabled: checked }
-                                            : entry
-                                      )
-                                    }))
-                                  })
-                                  .catch(() => {})
-                              }
-                            }}
-                            aria-label={translate('{name} を使う', { name: row.name })}
-                          />
-                        </SettingsRow>
-                      ))}
-                      {(skillSurface[current.name] ?? []).length === 0 && (
-                        <SettingsRow label={translate('スキル')} description={translate('まだありません')}>
-                          <span />
-                        </SettingsRow>
-                      )}
-                    </SettingsGroup>
-                    <SettingsGroup
-                      title={translate('削除')}
-                      description={translate('この Bot を削除します。フォルダは trash へ移動し、アカウントは削除されません。')}
-                    >
-                      <SettingsRow
-                        label={translate('Bot を削除')}
-                        description={translate('フォルダは Manta の trash へ移動し、一覧から消えます。アカウントは削除されません')}
-                      >
-                        <Button
-                          size="xs"
-                          variant="destructive"
-                          onClick={() => setDeleteConfirm(true)}
-                        >
-                          {translate('Bot を削除')}</Button>
-                      </SettingsRow>
-                    </SettingsGroup>
-                  </SettingsSection>
-                  {settingsError && (
-                    <p className="form-error text-xs text-destructive">{settingsError}</p>
-                  )}
-                </>
-              )}
+              {settingsPage.startsWith('bot:') && current &&
+                renderBotSettings(current)}
             </div>
           </div>
         </div>
@@ -14398,10 +14167,7 @@ export default function App(): React.JSX.Element {
                 size="icon-sm"
                 aria-label={translate('設定')}
                 title={translate('設定')}
-                onClick={() => {
-                  setSettingsPage(`bot:${current.name}`)
-                  setView('settings')
-                }}
+                onClick={() => openBotSettings(current.name)}
               >
                 <Settings />
               </Button>
@@ -15486,17 +15252,30 @@ export default function App(): React.JSX.Element {
             width={panelWidth}
             onResizePanel={setPanelWidth}
             onCommitPanelWidth={commitPanelWidth}
-            modelLabel={modelDisplayLabel(currentCatalog, current.model)}
-            accountLabel={accountLabel(current.agent, current.account)}
             avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
-            onTabChange={setPanelTab}
+            onTabChange={(tab) => {
+              setPanelPlace('home')
+              setPanelTab(tab)
+            }}
+            place={panelPlace}
+            onOpenSettings={() => openBotSettings(current.name)}
+            onExitSettings={exitPanelSettings}
+            settingsNode={
+              panelPlace === 'settings' ? renderBotSettings(current) : null
+            }
             activity={botActivity(current)}
             attention={botAttention(current)}
             busy={busy[current.name] ?? false}
             failed={!!failures[current.name]}
-            needEntries={needEntries}
-            onOpenNeed={handleOpenNeed}
+            needCount={
+              needEntries.filter(
+                (entry) => entry.botName === current.name && !entry.proposalId
+              ).length
+            }
+            proposalEntries={needEntries.filter(
+              (entry) => entry.botName === current.name && !!entry.proposalId
+            )}
             onCreateProposal={(entry) => void handleCreateProposal(entry)}
             onDismissProposal={(entry) => void handleDismissProposal(entry)}
             dispatches={dispatches[current.name] ?? []}
@@ -15507,14 +15286,6 @@ export default function App(): React.JSX.Element {
             onItemsSurface={(botName, surface) =>
               setItems((prev) => ({ ...prev, [botName]: surface }))
             }
-            memory={memory[current.name]}
-            onMemoryForget={(fact) => void handleMemoryForget(fact)}
-            onMemoryEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
-            onMemoryUndo={(rowId) => void handleMemoryUndo(rowId)}
-            onOpenSettings={() => {
-              setSettingsPage(`bot:${current.name}`)
-              setView('settings')
-            }}
             onTogglePaused={() => void handleTogglePaused()}
             chats={chats[current.name] ?? []}
             activeChatId={activeChatId[current.name] ?? null}

@@ -121,8 +121,10 @@ function orcaStatusBarUsage() {
 }
 function mantaPanelTabs() {
   // Only the panel's own tab ids — the same {id, label} shape is used
-  // elsewhere (item-status filters) and must not leak in.
-  const tabs = [...mantaApp.matchAll(/id: '(activity|items|chats|memory|details)'[\s\S]{0,120}?label: '([^']+)'/g)]
+  // elsewhere (item-status filters) and must not leak in. Batch AD
+  // narrowed the set to Orca's two (activity / chats) and the labels
+  // now resolve through the catalog (translate('…') form, batch S).
+  const tabs = [...mantaApp.matchAll(/id: '(activity|chats)'[\s\S]{0,120}?label: translate\('([^']+)'\)/g)]
     .map((m) => `${m[2]} (${m[1]})`)
   return tabs.length ? { value: `bot-dedicated right panel with tabs: ${tabs.join(' / ')}`, evidence: 'src/renderer/src/App.tsx panel tab array' } : null
 }
@@ -175,7 +177,7 @@ facts.push(F('chat', 'Permission mode is changeable per conversation',
   facts.push(F('panel', 'Bot panel tabs / shape',
     o ?? { value: 'unknown', evidence: '' },
     m ?? { value: 'unknown', evidence: '' },
-    'differs-by-design', 'Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly. per-use: register#panel, register#tabs, register#sidebar'))
+    'differs-by-design', 'Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Batch AD aligned the tab set itself (activity / chats) and the Activity sections (state groups, automations, suggestions); the host difference remains. per-use: register#panel, register#tabs, register#sidebar'))
 }
 {
   const o = orcaRightSidebarWidth()
@@ -199,8 +201,8 @@ facts.push(F('chat', 'Permission mode is changeable per conversation',
 }
 facts.push(F('settings', 'Where bot settings live',
   { value: 'bot settings open from the bot panel/sidebar (bot-settings-open.ts)', evidence: 'components/bots/bot-settings-open.ts' },
-  { value: 'a full settings shell (sidebar nav: 全般 + per-bot pages)', evidence: 'src/renderer/src/App.tsx .settings-view-shell' },
-  'differs-by-design', 'Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped. per-use: register#sidebar, register#panel'))
+  { value: 'both hosts — the same per-bot settings render in the bot panel (settings place, batch AD) and in the settings shell', evidence: 'src/renderer/src/App.tsx renderBotSettings + BotPanel settings place' },
+  'match', 'Batch AD (AE #8) ported Orca’s openBotSettingsPanel shape: one settings implementation, hosted by the panel place the gear/links were clicked in, plus the shell. per-use: register#sidebar, register#panel'))
 {
   const o = orcaNewBotFields()
   facts.push(F('create', 'Creation dialog fields',

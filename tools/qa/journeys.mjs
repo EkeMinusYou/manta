@@ -419,20 +419,28 @@ const journeys = [
         expectDesc: 'right bot panel is open'
       },
       {
-        name: 'switch to the memory tab',
-        find: q.exists('.bot-panel button'),
-        labelOf: q.nameOfText('.bot-panel button', '記憶'),
-        act: q.clickText('.bot-panel button', '記憶'),
-        expect: `document.querySelector('.bot-panel').textContent.includes('テストは必ず実機でも確認する')`,
-        expectDesc: 'memory tab renders the fixture facts',
-        shot: 'j-c1-memory-tab'
+        // Batch AD: the Memory tab is gone; the facts live in the
+        // panel's settings place （記憶 group), opened from the gear.
+        name: 'open the panel settings place',
+        find: q.exists('.bot-panel [data-bot-panel-gear]'),
+        labelOf: q.nameOf('.bot-panel [data-bot-panel-gear]'),
+        act: q.clickSel('.bot-panel [data-bot-panel-gear]'),
+        expect: `!!document.querySelector('[data-panel-settings]') && document.querySelector('.bot-panel').textContent.includes('テストは必ず実機でも確認する')`,
+        expectDesc: 'settings place renders the fixture facts',
+        shot: 'j-c1-panel-settings'
       },
       {
         name: 'open the fact editor',
-        find: `[...document.querySelectorAll('.bot-panel button')].some((e) => e.textContent.includes('編集') || e.getAttribute('aria-label')?.includes('編集'))`,
+        find: `(() => {
+          const heading = [...document.querySelectorAll('.bot-panel [data-settings-group-heading]')].find((e) => e.textContent.trim() === '記憶')
+          const group = heading?.closest('section')
+          return !!group && [...group.querySelectorAll('button')].some((e) => e.textContent.trim() === '編集')
+        })()`,
         findDesc: 'an 編集 control on a memory fact',
         act: `(() => {
-          const el = [...document.querySelectorAll('.bot-panel button')].find((e) => e.textContent.includes('編集') || e.getAttribute('aria-label')?.includes('編集'))
+          const heading = [...document.querySelectorAll('.bot-panel [data-settings-group-heading]')].find((e) => e.textContent.trim() === '記憶')
+          const group = heading?.closest('section')
+          const el = group ? [...group.querySelectorAll('button')].find((e) => e.textContent.trim() === '編集') : null
           if (!el) return false
           el.click()
           return true
@@ -468,13 +476,23 @@ const journeys = [
     steps: () => [
       selectBot('claude-main'),
       {
+        // Batch AD: the chat-header gear opens the bot's settings in
+        // the panel place; the shell is entered from the sidebar.
         name: 'open settings',
-        find: q.exists('.chat-header button[aria-label="設定"]'),
-        labelOf: q.nameOf('.chat-header button[aria-label="設定"]'),
-        act: q.clickSel('.chat-header button[aria-label="設定"]'),
+        find: q.exists('.sidebar button'),
+        labelOf: q.nameOfText('.sidebar button', '設定'),
+        act: q.clickText('.sidebar button', '設定'),
         expect: q.exists('.settings-view-shell'),
         expectDesc: 'settings shell opens',
         shot: 'j-d1-settings'
+      },
+      {
+        name: 'open the bot settings page',
+        find: q.exists('nav button'),
+        act: q.clickText('nav button', 'claude-main'),
+        expect: `!!document.querySelector('.settings-view-shell input[placeholder="スケジュールの名前"]')`,
+        expectDesc: 'bot settings page renders (schedule form present)',
+        shot: 'j-d1b-bot-page'
       },
       {
         // The add form is always inline at the bottom of the bot

@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-07T13:39:52.996Z
+生成: 2026-12-07T14:26:53.216Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー
@@ -31,21 +31,21 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|
-| Bot panel tabs / shape | the bot panel rides the shared right sidebar; the fixture frames its real tabs over Activity / Chats (tab ids: bot-cos, bot-activity, bot-chats) | unknown | differs-by-design |
+| Bot panel tabs / shape | the bot panel rides the shared right sidebar; the fixture frames its real tabs over Activity / Chats (tab ids: bot-cos, bot-activity, bot-chats) | bot-dedicated right panel with tabs: アクティビティ (activity) / 会話 (chats) | differs-by-design |
 | Panel width is user-resizable | the right sidebar shell takes its width from layout state (see component) | yes — PanelResizeHandle + persisted panelWidth (batch Q) | match |
 
-- Bot panel tabs / shape: Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly. per-use: register#panel, register#tabs, register#sidebar
+- Bot panel tabs / shape: Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Batch AD aligned the tab set itself (activity / chats) and the Activity sections (state groups, automations, suggestions); the host difference remains. per-use: register#panel, register#tabs, register#sidebar
 
 ## 設定シェル
 
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|
 | Accounts are a settings entity | no account entity in bot types — bots ride detected host CLI logins | yes — first-class accounts page; bots reference an account (physical separation) | differs-by-design |
-| Where bot settings live | bot settings open from the bot panel/sidebar (bot-settings-open.ts) | a full settings shell (sidebar nav: 全般 + per-bot pages) | differs-by-design |
+| Where bot settings live | bot settings open from the bot panel/sidebar (bot-settings-open.ts) | both hosts — the same per-bot settings render in the bot panel (settings place, batch AD) and in the settings shell | match |
 
 - Accounts are a settings entity: The physical-separation invariant is Manta’s reason to exist; Orca deliberately has no account entity.
 
-- Where bot settings live: Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped. per-use: register#sidebar, register#panel
+- Where bot settings live: Batch AD (AE #8) ported Orca’s openBotSettingsPanel shape: one settings implementation, hosted by the panel place the gear/links were clicked in, plus the shell. per-use: register#sidebar, register#panel
 
 ## Bot 作成ダイアログ
 

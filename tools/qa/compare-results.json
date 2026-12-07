@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T13:39:52.999Z",
+  "generatedAt": "2026-12-07T14:26:53.221Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -93,11 +93,11 @@
         "evidence": "component-fixtures/fixture-bot-panel.tsx"
       },
       "manta": {
-        "value": "unknown",
-        "evidence": ""
+        "value": "bot-dedicated right panel with tabs: アクティビティ (activity) / 会話 (chats)",
+        "evidence": "src/renderer/src/App.tsx panel tab array"
       },
       "verdict": "differs-by-design",
-      "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Tab sets differ accordingly. per-use: register#panel, register#tabs, register#sidebar"
+      "note": "Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Batch AD aligned the tab set itself (activity / chats) and the Activity sections (state groups, automations, suggestions); the host difference remains. per-use: register#panel, register#tabs, register#sidebar"
     },
     {
       "surface": "panel",
@@ -135,11 +135,11 @@
         "evidence": "components/bots/bot-settings-open.ts"
       },
       "manta": {
-        "value": "a full settings shell (sidebar nav: 全般 + per-bot pages)",
-        "evidence": "src/renderer/src/App.tsx .settings-view-shell"
+        "value": "both hosts — the same per-bot settings render in the bot panel (settings place, batch AD) and in the settings shell",
+        "evidence": "src/renderer/src/App.tsx renderBotSettings + BotPanel settings place"
       },
-      "verdict": "differs-by-design",
-      "note": "Manta ported Orca’s settings anatomy (SettingsSection/Group) into a shell; the shell itself is Manta-shaped. per-use: register#sidebar, register#panel"
+      "verdict": "match",
+      "note": "Batch AD (AE #8) ported Orca’s openBotSettingsPanel shape: one settings implementation, hosted by the panel place the gear/links were clicked in, plus the shell. per-use: register#sidebar, register#panel"
     },
     {
       "surface": "create",
