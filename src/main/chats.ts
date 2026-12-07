@@ -10,6 +10,7 @@ import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { isValidThreadId } from './journal'
 import { t } from './i18n'
+import { sliceAtCodeUnitLimit } from './text-slice'
 
 /**
  * A bot's conversation tree (batch K, G10 — Orca's chat tree:
@@ -123,7 +124,7 @@ export function getBotChat(botName: string, chatId: string): BotChatRecord | nul
 export function createBotChat(botName: string, title?: string): BotChatRecord {
   const chats = listBotChats(botName)
   const now = new Date().toISOString()
-  const trimmed = (title ?? '').trim().slice(0, 80)
+  const trimmed = sliceAtCodeUnitLimit((title ?? '').trim(), 80)
   const chat: BotChatRecord = {
     id: `chat-${randomUUID().slice(0, 8)}`,
     title: trimmed || t('サイド会話 {count}', { count: chats.length + 1 }),
@@ -143,7 +144,7 @@ export function renameBotChat(
   const chats = listBotChats(botName)
   const chat = chats.find((candidate) => candidate.id === chatId)
   if (!chat) throw new Error(`Unknown chat: ${chatId}`)
-  const trimmed = title.trim().slice(0, 80)
+  const trimmed = sliceAtCodeUnitLimit(title.trim(), 80)
   if (!trimmed) throw new Error('A chat title is required.')
   chat.title = trimmed
   chat.updatedAt = new Date().toISOString()

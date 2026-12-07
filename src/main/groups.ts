@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { getBotById, mantaHome, type BotDefinition } from './bots'
+import { sliceAtCodeUnitLimit } from './text-slice'
 
 /**
  * Group chats (batch K, G15 — Orca's BotGroupChat): several bots in
@@ -121,7 +122,7 @@ function normalizeGroup(raw: unknown): BotGroupRecord | null {
     : []
   return {
     id,
-    name: name.slice(0, 80),
+    name: sliceAtCodeUnitLimit(name, 80),
     memberBotIds,
     replyMode: normalizeReplyMode(raw['replyMode'], memberBotIds),
     createdAt: typeof raw['createdAt'] === 'string' ? raw['createdAt'] : '',
@@ -173,7 +174,7 @@ export interface CreateGroupInput {
 
 /** Create a group. Members must be existing bots; at least two. */
 export function createGroup(input: CreateGroupInput): BotGroupRecord {
-  const name = input.name.trim().slice(0, 80)
+  const name = sliceAtCodeUnitLimit(input.name.trim(), 80)
   if (!name) throw new Error('A group name is required.')
   const memberBotIds = [...new Set(input.memberBotIds)]
   if (memberBotIds.length < 2) {
@@ -201,7 +202,7 @@ export function updateGroup(
   const group = getGroup(id)
   if (!group) throw new Error(`Unknown group: ${id}`)
   if (patch.name !== undefined) {
-    const name = patch.name.trim().slice(0, 80)
+    const name = sliceAtCodeUnitLimit(patch.name.trim(), 80)
     if (!name) throw new Error('A group name is required.')
     group.name = name
   }
@@ -316,7 +317,7 @@ export class GroupManager {
           ? {
               latest: {
                 authorName: last.role === 'assistant' ? (last.botName ?? null) : null,
-                text: last.text.slice(0, 500),
+                text: sliceAtCodeUnitLimit(last.text, 500),
                 at: last.at
               }
             }

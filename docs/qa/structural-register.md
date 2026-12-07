@@ -1,4 +1,4 @@
-# Structural UI register — per-use breakdowns (batch T)
+# Structural UI register — per-use breakdowns (batch T; extended in batch X)
 
 Why this file exists: the Orca audits once classified **tabs**
 wholesale as ADE-only ("No ADE tab strip"), because Orca's tab bar
@@ -98,3 +98,85 @@ drifts out of shape.
 | attention counts | reflected | Panel tab badges, dock badge (batch E) |
 | unread markers | reflected | Sidebar unread weight; conversation-tab unread dots (batch T) |
 | running indicators | reflected | Pulse dots and spinners on rows and tabs |
+
+## split-view
+
+| use | disposition | note |
+| --- | --- | --- |
+| sidebar / main split | reflected | Drag-resizable sidebar (batch M), width persisted |
+| main / bot-panel split | reflected | Drag-resizable right Bot panel (batch Q) |
+| editor split panes | ADE-only | Orca splits editor panes side by side; Manta has no editor |
+| terminal splits | ADE-only | Orca splits terminal panes; Manta has no terminal surface |
+
+## toast
+
+| use | disposition | note |
+| --- | --- | --- |
+| transient confirmations | reflected | Sonner toasts for completed actions (batch G) |
+| error surfacing | reflected | Failure toasts alongside the transcript failure rows |
+| update-available prompt | not-adopted | No self-updater yet (owner decision outstanding); the toast channel itself exists |
+
+## popover
+
+| use | disposition | note |
+| --- | --- | --- |
+| account usage popover | not-adopted | Orca shows usage in a status-bar popover; Manta puts it in the bottom usage strip and the Accounts page (batch T) |
+| hover cards | reflected | Sidebar bot hover card (batch W surface list) |
+| quick pickers | reflected | Model / effort / account pickers anchored to their chips (batches M/N) |
+
+## composer
+
+| use | disposition | note |
+| --- | --- | --- |
+| text entry with drafts | reflected | Per-bot drafts, IME-safe entry (batch F) |
+| attachments | reflected | File attachments with type/size rules (batch F; axis-1 table in the batch X result) |
+| slash commands | reflected | /plan /clear /compact /fork /help /side /btw (batches F/K) |
+| model / effort chips | reflected | Scoped per conversation (batches M/N) |
+| queue / steer affordances | reflected | Queued-message list with steer and edit (batch F) |
+| cross-bot @-mention | not-adopted | Orca can @ a bot into any chat; Manta's multi-bot surface is the group chat (batch K) — flagged for the owner in the batch X result |
+
+## titlebar
+
+| use | disposition | note |
+| --- | --- | --- |
+| window controls | reflected | Native traffic lights; the app name shows per the batch R setting |
+| workspace actions in the titlebar | ADE-only | Orca puts workspace controls in its titlebar; Manta's titlebar carries no actions |
+
+## drag-and-drop
+
+| use | disposition | note |
+| --- | --- | --- |
+| sidebar bot reorder | reflected | Drag reorder in the bot list (batch G) |
+| account reorder | reflected | Up/down + drag order on the Accounts page (batch R) |
+| file drop into the composer | not-adopted | Attachments are picker-only today (batch F); the composer has no drop target — filed as a small finding in the batch X result |
+| workspace / worktree dragging | ADE-only | Orca drags workspaces and tabs between windows; Manta has neither |
+
+## empty-state
+
+| use | disposition | note |
+| --- | --- | --- |
+| first run | reflected | First-run screen when no bot exists (batch G) |
+| empty lists | reflected | Bots / items / schedules empty states carry the next action |
+| empty workspace | ADE-only | Orca's no-workspace state belongs to the ADE shell |
+
+## loading
+
+| use | disposition | note |
+| --- | --- | --- |
+| inline loading copy | reflected | Usage strip and model resolution show explicit 読み込み中 / unavailable states (batches M/T) |
+| skeleton screens | not-adopted | Manta uses explicit loading copy instead of skeleton placeholders; the surfaces are small and local |
+
+## os-notification
+
+| use | disposition | note |
+| --- | --- | --- |
+| needs-you alerts | reflected | Per-bot opt-in OS notifications + dock badge (batch E), global pane (batch R) |
+| terminal bell notifications | ADE-only | Orca notifies on terminal bell; Manta has no terminal |
+
+## shortcuts
+
+| use | disposition | note |
+| --- | --- | --- |
+| in-chat find (Cmd+F) | reflected | Batch R find-in-chat |
+| fixed keybinding reference | reflected | The batch R keybindings page lists the fixed set |
+| full shortcut customization | not-adopted | Orca lets the owner remap workspace shortcuts; Manta's set is small and fixed (parity §24) |

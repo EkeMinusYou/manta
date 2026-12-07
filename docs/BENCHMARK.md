@@ -668,3 +668,24 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - **バッチU の残骸削除（項目4）**： revert 済み機能の主張をしていた driver-batchU.js / capture-batchU.mjs とフィクスチャのバックアップ jsonl を削除。run-all / run.sh 側に参照は無かった（run.sh は capture.mjs のみ実行、QA ツールは U を名指ししていない）。
 - **提案作成後に Bot が選択されない問題（項目5、バッチV で A/B 実証済みの既存バグ）**： 原因は選択遷移そのものの欠落ではなく順序だった。handleCreateProposal と作成／インポートダイアログの両ハンドラが setSelected(bot.name) を await refresh() の「後」に置いており、refresh() は Bot ごとの全件再読込でフィクスチャ環境では約16秒かかるため、選択が capture の20秒待ちの外に落ちていた（所有者の実機でも「作ったのに画面が変わらない」体感になる）。refresh() の選択キーパーは新リストに存在する選択を保持するので、setSelected を先に呼ぶ順序へ入れ替えて解決。ついでに capture-batchI の I-4 に埋もれていた古い期待（候補名の提案がスラグ 'molty'）を発見： バッチV が botNameSuggestion を「候補名そのもの（'Molty'、フォルダスラグは main で導出）」へ意図的に変えた際の取り残しで、I-3 のクラッシュに隠れて見えていなかった。バッチV の挙動に合わせて capture を更新。
 - 検証： driver-batchW.js 41/41（表示名の保存／クリア／上限、スラグ非漏洩、カタログキーとプレースホルダ、配線、メールの居場所）。capture-batchW 21/21（shots 79–80： メールが状態メモに出ないこと、トリガーに盾が無いこと、改名が全表示面へ届くこと、メールの居場所が残ること、クリアでスラグへ戻ること）。capture-batchI 17/17（I-3・I-4 とも通過）。全ドライバ緑（driver-test / driver-codex は初期の実セッション用プローブで、VM の既定 ~/.manta に残る probe Bot／アカウントとの衝突で落ちる既存状態。本バッチとは無関係）。全 capture 緑（run.sh・first-run・batchF 14/14・batchH 14/14・batchR 9/9・batchS 9/9・batchT 12/12・batchV 4/4）。カタログは 1004 → 1007 キー（待機中／表示名を変更／表示名は {max} 文字以内で入力してください）。`node tools/qa/run-all.mjs` は small-fix 0・needs-batch 0・real-machine-only 1（journey e、従来どおり）・explained 21。厳密 tsc（node+web）＋ electron-vite ビルド通過。状態は全て「部分」： 実機での表示名設定・実セッション実行は未確認。
+
+## 23. 再監査バッチX：制約・構造・鮮度・既定値（2026-12-07、バッチX）
+
+所有者承認の再監査。きっかけは形の同じ取りこぼし2件（タブの丸ごと ADE 分類＝バッチT で修正、Bot 名のスラグ検証＝バッチV で修正）と、Orca 台帳の基準が v1.4.214 世代で止まっていたこと。4軸で再照合した。全表と分類は `~/workspace/manta/batchX-result.md` が正。
+
+| 項目 | 基準 | 状態 |
+| --- | --- | --- |
+| 軸1 制約と検証 | Manta の全入力制約（main＋renderer＋CLI）を列挙し、Orca の対応規則と照合。根拠のない Orca より厳しい制約は小規模なら是正 | 部分（バッチX） |
+| 軸2 構造要素の用途別分解 | 構造レジストリを8要素から18要素へ拡張し、compare-orca の構造監査と同期。用途別分解のない ADE 分類は findings | 部分（バッチX） |
+| 軸3 Orca 差分（鮮度） | VM の Orca クローンを最新化（v1.4.214 世代 10ad6516 → 94227116、371コミット）し、台帳の前提が変わった行を findings 化 | 部分（バッチX） |
+| 軸4 既定値 | ユーザー向け設定の既定値を Orca と照合。差異には記録済みの理由か是正 | 部分（バッチX） |
+
+実装メモ（2026-12-07、バッチX）：
+- **是正1（軸1/軸3）**： 保存タイトルのサロゲート安全な切り詰め。Orca は差分期間にグループスレッドタイトルを `sliceAtCodeUnitLimit` で切るよう変更していたが、Manta のサイド会話タイトル・グループ名・アイテムタイトルは素の `.slice(0, 80)` で、境界が絵文字の途中に来ると孤立サロゲートを保存していた。Orca の `src/shared/text/surrogate-safe-text-slice.ts` から最小対を `src/main/text-slice.ts` へ移植し、chats.ts（2箇所）・groups.ts（4箇所）・items.ts（1箇所）に適用。driver-batchX が実経路で検証。
+- **是正2（軸4）**： サイドバーの工場幅 260 → 280。Orca の永続 UI 既定は 280（`src/shared/orca-profiles/constants.ts`）で、バッチM は値の差異を記録しないまま 260 を出荷していた。settings.ts と App.tsx の両定数を揃え、driver-batchM の期待値を更新。
+- **是正3（軸4）**： サイドバー色合い不透明度の工場値 40 → 8。Orca の `DEFAULT_LEFT_SIDEBAR_TINT_OPACITY` は 0.08（8%）。Manta の百分率スケールで 8 に揃えた（色自体は未設定が既定で、影響は色を選んだ後の初期表示のみ）。driver-batchR の期待値を更新。
+- **理由を記録して維持（軸4）**： 通知の `suppressWhenFocused` 既定 false（Orca は true）。根拠はパリティ §11 の行に記録： 配信は Bot ごとの opt-in（既定オフ）が前提で、抑制はウィンドウ単位のため、別 Bot を見ている所有者が opt-in した唯一の通知を取りこぼす。トグル自体は通知ペインにある。
+- **台帳の手当て**： パリティ台帳の status セル52件を更新。バッチR が分類だけ反転して status 文を旧来のまま残していた行（「Absent」「no …」のまま reflected になっていた §1/§2/§4/§7/§8/§10/§11/§18/§19/§21/§24 の各行）を実態に書き直し、軸3 の前提変化（アカウント表示名の Antigravity 拡張、Claude リセット付与の読み取り、会話タイトルの第一メッセージ既定化、`experimentalTerminalAttention` の Orca 側削除）を前提注記として追記。分類そのものは変更なし（136/5/425/0 を維持）。ORCA-ALIGNMENT の agy ログイン判定の provisional 記録に、Orca 側の硬化（895890b8、読み取り不能→unknown）への追随条件を追記。
+- **構造レジストリ拡張（軸2）**： split-view / toast / popover / composer / titlebar / drag-and-drop / empty-state / loading / os-notification / shortcuts の10要素を追加し、各要素に用途別 disposition を付けた。compare-orca.mjs の STRUCTURAL_UI も同期（パターンは誤検出を避けて狭く）。拡張で見つけた実穴は2件： composer へのファイルドロップが無い（添付はピッカーのみ）、主チャットへの他 Bot @メンションが無い（グループが多 Bot 面という判断はレジストリに記録し、所有者判断待ちとして result に挙げた）。
+- **軸3 の結論**： Bot 関連の前提変化は上記の前提注記の範囲に収まった。アカウント自動切替まわり（paused accounts 等）は Manta の「全体ポインタを持たない」不変条件の側で既に differs-by-design であり分類は不変。agy の再起動跨ぎ保持は Orca 側で revert 済み（9041e50b）のため現行 Orca にも無い。Bot スキーマの差分は提供元 'qoder-cn' の追加のみで、Manta の3提供元固定の範囲外。
+- **軸1 の結論**： 列挙した制約の大半は Orca 由来か記録済みの Manta 固有の理由あり。名札系（Bot 名64字・アカウント表示名120字・目的1000字・アバター画像制限・アイテム上限）は Orca の定数と一致。スケジュール名100字・プロンプト20,000字、添付25MB、ワーカー同時4件・タスク20,000字、インポート上限（24体・計画40件・読み取り512KB）は Manta 側の健全性上限として分類し、result の表に理由を明記した。

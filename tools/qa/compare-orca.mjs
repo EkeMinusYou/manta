@@ -251,7 +251,20 @@ const STRUCTURAL_UI = [
   { id: 'dialog', patterns: [/\bdialogs?\b/i, /ダイアログ/] },
   { id: 'menu', patterns: [/\bmenus?\b/i, /メニュー/] },
   { id: 'search', patterns: [/\bsearch\b/i, /検索/] },
-  { id: 'badge', patterns: [/\bbadges?\b/i, /バッジ/, /\bunread\b/i, /未読/] }
+  { id: 'badge', patterns: [/\bbadges?\b/i, /バッジ/, /\bunread\b/i, /未読/] },
+  // Batch X: the register grows past the original eight. Patterns stay
+  // narrow on purpose — a broad pattern floods the parity ledger with
+  // false mentions; a missed mention is cheaper than a noisy audit.
+  { id: 'split-view', patterns: [/split view/i, /分割表示/] },
+  { id: 'toast', patterns: [/\btoasts?\b/i, /トースト/] },
+  { id: 'popover', patterns: [/\bpopovers?\b/i, /ポップオーバー/] },
+  { id: 'composer', patterns: [/\bcomposer\b/i, /コンポーザ/] },
+  { id: 'titlebar', patterns: [/titlebar/i, /タイトルバー/] },
+  { id: 'drag-and-drop', patterns: [/drag[- ]and[- ]drop/i, /ドラッグ＆ドロップ/] },
+  { id: 'empty-state', patterns: [/empty state/i, /空状態/] },
+  { id: 'loading', patterns: [/\bloading\b/i, /ローディング/] },
+  { id: 'os-notification', patterns: [/OS notifications?/i, /システム通知/] },
+  { id: 'shortcuts', patterns: [/\bshortcuts?\b/i, /ショートカット/] }
 ]
 const DISPOSITIONS = ['reflected', 'ADE-only', 'not-adopted', 'n/a']
 

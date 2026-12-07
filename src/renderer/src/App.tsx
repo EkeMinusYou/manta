@@ -695,7 +695,7 @@ const NEW_ACCOUNT = '__new__'
  * (settings.ts SIDEBAR_WIDTH_*); the numbers are duplicated here
  * because the renderer cannot import main-process values.
  */
-const SIDEBAR_WIDTH_DEFAULT = 260
+const SIDEBAR_WIDTH_DEFAULT = 280
 const SIDEBAR_WIDTH_MIN = 200
 const SIDEBAR_WIDTH_MAX = 480
 
@@ -12092,7 +12092,7 @@ export default function App(): React.JSX.Element {
                         min={0}
                         max={100}
                         className="h-7 w-20 text-[13px]"
-                        value={hostAppearance?.sidebarTintOpacity ?? 40}
+                        value={hostAppearance?.sidebarTintOpacity ?? 8}
                         aria-label={translate('サイドバーの色の濃さ')}
                         onChange={(e) => {
                           const value = Number(e.target.value)

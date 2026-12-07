@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
 import { t } from './i18n'
+import { ellipsizeCodeUnits } from './text-slice'
 
 /**
  * Bot items: the persistent work-item board (Orca's bot items, ported).
@@ -804,7 +805,7 @@ function dispatchStateOf(
   fact: ItemDispatchFact | undefined
 ): { state: BotItemWorkerState; title: string | null } {
   if (!fact) return { state: 'missing', title: null }
-  const title = fact.task.length > 80 ? fact.task.slice(0, 79) + '…' : fact.task
+  const title = fact.task.length > 80 ? ellipsizeCodeUnits(fact.task, 79) : fact.task
   switch (fact.status) {
     case 'running':
       return { state: 'working', title }

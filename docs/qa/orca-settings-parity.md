@@ -13,6 +13,7 @@ Classifications:
 Counts (produced by counting the classification column of this file after writing it; 566 rows total):
 **reflected 136 · missing-bot-relevant 5 · differs-by-design 425 · missing-trivial 0.** (Updated by batch R, 2026-12-07: every missing row it implemented is now reflected, every row it reclassified carries its one-line reason in its note cell, and the only rows still missing are the five owner-decision rows — look-around ×4 and automatic updates.)
 The same counts headline `~/workspace/manta/settings-parity-result.md`.
+(Batch X, 2026-12-07: no classification changed; 52 status cells were refreshed — batch R had flipped classes without rewriting the pre-R status texts, so stale "Absent / no …" texts sat under reflected rows — and premise notes were added where Orca's v1.4.215+ delta moved the ground: account display names extended to Antigravity, Claude reset-grant reading, first-message chat titles, and the removal of `experimentalTerminalAttention`.)
 
 ---
 
@@ -27,12 +28,12 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Tab order (`ctrlTabOrderMode`) | §1 General > Tabs | No ADE tab strip per-use: register#tabs | differs-by-design |
 | Preview tabs (`editorPreviewTabsEnabled`) | §1 General > Tabs | Editor-only per-use: register#tabs | differs-by-design |
 | Confirm before closing pinned tabs (`confirmClosePinnedTab`) | §1 General > Confirmations | No pinned tabs per-use: register#tabs | differs-by-design |
-| Confirm before closing active chats/terminals (`skipCloseTerminalWithRunningProcessConfirm`) | §1 General > Confirmations | Manta has no equivalent confirmation when closing a running conversation | reflected |
+| Confirm before closing active chats/terminals (`skipCloseTerminalWithRunningProcessConfirm`) | §1 General > Confirmations | Implemented in batch R: host chat-behaviour toggle `confirmCloseRunningConversation` gates closing while a conversation runs | reflected |
 | Ask before deleting workspaces (`skipDeleteWorktreeConfirm`) | §1 General > Confirmations | No workspaces; bot delete already confirms | differs-by-design |
-| Ask before deleting automations (`skipDeleteAutomationConfirm`) | §1 General > Confirmations | Manta schedule delete has no dedicated confirm-toggle (deletion is immediate from the settings row) | reflected |
+| Ask before deleting automations (`skipDeleteAutomationConfirm`) | §1 General > Confirmations | Implemented in batch R: host toggle `confirmDeleteAutomation` gates automation deletion | reflected |
 | Ask before deleting artifacts (`skipDeleteArtifactConfirm`) | §1 General > Confirmations | No artifacts surface | differs-by-design |
-| Ask before deleting a chat (`skipDeleteChatConfirm`) | §1 General > Confirmations | No confirm-toggle for conversation deletion | reflected |
-| Skip Codex rate-limit reset confirmation (`skipCodexRateLimitResetConfirm`) | §1 Confirmations | Manta never consumes reset credits (owner-only action by invariant) | differs-by-design |
+| Ask before deleting a chat (`skipDeleteChatConfirm`) | §1 General > Confirmations | Implemented in batch R: host toggle `confirmDeleteChat` gates chat deletion | reflected |
+| Skip Codex rate-limit reset confirmation (`skipCodexRateLimitResetConfirm`) | §1 Confirmations | Manta never consumes reset credits (owner-only action by invariant) Batch X premise note: Orca’s delta added reset-grant balance reading and spend actions on its usage popover; the spend half stays owner-only here by the same invariant. per-use: register#popover | differs-by-design |
 | Always force-delete worktrees (`alwaysForceDeleteWorktrees`) | §1 Worktree deletion | Manta's sweep only removes clean, unparked worktrees and always keeps the branch (recorded batch L shape) | differs-by-design |
 | Always force-delete preserved branches (`alwaysForceDeletePreservedBranches`) | §1 Worktree deletion | Branches are always kept in Manta (recorded) | differs-by-design |
 | Default Windows project runtime (`localWindowsRuntimeDefault`) | §1 Project runtime | macOS-only app | differs-by-design |
@@ -43,21 +44,21 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Theme (`theme`) | §2 Appearance | Manta follows the OS appearance; no manual system/dark/light select | reflected |
+| Theme (`theme`) | §2 Appearance | Implemented in batch R: host appearance `theme` (system/light/dark) on the 外観 page | reflected |
 | Plugin app themes (`pluginAppThemeLight/Dark`, `pluginAppTheme`) | §2 Appearance | No plugin system | differs-by-design |
 | Editor themes (`editorThemeLight/Dark`) | §2 Appearance | No editor | differs-by-design |
 | Plugin icon theme (`pluginIconTheme`) | §2 Appearance | No plugin system | differs-by-design |
-| Left sidebar appearance (`leftSidebarAppearanceMode`) | §2 Appearance | No sidebar appearance modes | reflected |
-| Left sidebar tint color (`leftSidebarTintColor`) | §2 Appearance | Absent | reflected |
-| Left sidebar tint opacity (`leftSidebarTintOpacity`) | §2 Appearance | Absent | reflected |
+| Left sidebar appearance (`leftSidebarAppearanceMode`) | §2 Appearance | Implemented in batch R: host appearance `sidebarAppearance` | reflected |
+| Left sidebar tint color (`leftSidebarTintColor`) | §2 Appearance | Implemented in batch R: host appearance `sidebarTintColor` | reflected |
+| Left sidebar tint opacity (`leftSidebarTintOpacity`) | §2 Appearance | Implemented in batch R: host appearance `sidebarTintOpacity` (percent scale, clamped 0–100; factory value aligned to Orca's 0.08 → 8 in batch X) | reflected |
 | App icon (`appIcon`) | §2 Appearance | Differs-by-design (batch R): Manta ships a single placeholder icon; there is no icon set for a picker to choose from. | differs-by-design |
 | App font family (`appFontFamily`) | §2 Appearance | Only the chat font is settable （外観 page); app-wide font is fixed | reflected |
 | UI language (`uiLanguage`) | §2 Appearance | Batch S: host setting `language` ('system' \| ja \| en, default 'system' = OS locale) on the 外観 page; the full UI resolves through the shared ja/en catalog and switches live | reflected |
-| Window material (`windowMaterial`) | §2 Appearance | Absent | reflected |
-| Window background blur (`windowBackgroundBlur`) | §2 Appearance | Absent | reflected |
-| Reduce visual effects (`reduceVisualEffects`) | §2 Appearance | Absent | reflected |
+| Window material (`windowMaterial`) | §2 Appearance | Implemented in batch R: host appearance `windowMaterial` | reflected |
+| Window background blur (`windowBackgroundBlur`) | §2 Appearance | Implemented in batch R: host appearance `windowBackgroundBlur` | reflected |
+| Reduce visual effects (`reduceVisualEffects`) | §2 Appearance | Implemented in batch R: host appearance `reduceVisualEffects` | reflected |
 | Worktree card style (`worktreeCardDetailsRow`, `experimentalWorktreeCardV2`, `compactWorktreeCards`) | §2 Appearance | ADE worktree cards | differs-by-design |
-| Show app name in titlebar (`showTitlebarAppName`) | §2 Appearance | Absent | reflected |
+| Show app name in titlebar (`showTitlebarAppName`) | §2 Appearance | Implemented in batch R: host appearance `showTitlebarAppName`. per-use: register#titlebar | reflected |
 | Show Tasks button (`showTasksButton`) | §2 Appearance | Manta has no toggleable ADE sidebar buttons; its sections are fixed per-use: register#sidebar | differs-by-design |
 | Show Automations button (`showAutomationsButton`) | §2 Appearance | Same as above | differs-by-design |
 | Show Artifacts button (`showArtifactsButton`) | §2 Appearance | Same as above | differs-by-design |
@@ -75,7 +76,7 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Linux tiling window mode (`linuxTilingWindowMode`) | §2 System presence | macOS-only app | differs-by-design |
 | New tab menu layout (`newTabMenuLayout`) | §2 Interface | No ADE tab menus per-use: register#tabs, register#menu | differs-by-design |
 | Floating-workspace new tab menu layout (`floatingTerminalNewTabMenuLayout`) | §2 Interface | No floating workspace per-use: register#tabs, register#menu | differs-by-design |
-| Middle-click paste (`primarySelectionMiddleClickPaste`) | §2 Input | Terminal/input surface; composer paste is native | differs-by-design |
+| Middle-click paste (`primarySelectionMiddleClickPaste`) | §2 Input | Terminal/input surface; composer paste is native per-use: register#composer | differs-by-design |
 
 ## §3 Chat appearance
 
@@ -99,25 +100,25 @@ The same counts headline `~/workspace/manta/settings-parity-result.md`.
 | Resume work on restart (`nativeChatResumeWorkOnRestart`) | §4 Chat | Implemented as restart continuation for mid-flight turns/workers/runs (batch L, D7 extension) — always-on behaviour, no toggle | reflected |
 | Queue follow-ups (`nativeChatQueueFollowUps`) | §4 Chat | Persistent send queue with hold/steer/edit (stages 1A/2, batch F) — always-on, no toggle | reflected |
 | Auto-continue after usage limit (`nativeChatAutoContinueAfterUsageLimit`) | §4 Chat | Implemented (stage 4): persisted intent, resumes on the same account after reset — behaviour present; Orca's host-level toggle is not exposed | reflected |
-| Idle stop (`nativeChatIdleStopMinutes`) | §4 Chat | No idle-stop for long-lived bot sessions. Expected home: host settings （この Mac) or per-bot | reflected |
-| Idle compaction (`nativeChatIdleCompaction`) | §4 Chat | Manual /compact exists; automatic idle compaction of Claude sessions absent. Expected home: per-bot settings | reflected |
-| Inline visuals (`nativeChatInlineVisuals`) | §4 Chat | Absent | reflected |
+| Idle stop (`nativeChatIdleStopMinutes`) | §4 Chat | Implemented in batch R: host setting `idleStopMinutes` (default 30, clamped 0–1440; 0 disables) | reflected |
+| Idle compaction (`nativeChatIdleCompaction`) | §4 Chat | Implemented in batch R: idle compaction alongside idle stop (host settings) | reflected |
+| Inline visuals (`nativeChatInlineVisuals`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `inlineVisuals` | reflected |
 | Link previews (`nativeChatLinkPreviews`) | §4 Chat | Differs-by-design (batch R): chat links render as 「開く」 rows (batch L); a preview card would need an outbound fetch + cache layer for arbitrary URLs, which Manta deliberately does not run from the chat surface. | differs-by-design |
-| Composer spellcheck (`nativeChatComposerSpellcheck`) | §4 Chat | Absent | reflected |
-| Composer Markdown (`nativeChatComposerMarkdown`) | §4 Chat | Absent | reflected |
-| Composer details (`nativeChatComposerDetails`) | §4 Chat | Differs-by-design (batch R): the model/effort chips are permanent composer furniture in Manta (batch F/N), not a toggleable detail row. | differs-by-design |
+| Composer spellcheck (`nativeChatComposerSpellcheck`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `composerSpellcheck`. per-use: register#composer | reflected |
+| Composer Markdown (`nativeChatComposerMarkdown`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `composerMarkdown`. per-use: register#composer | reflected |
+| Composer details (`nativeChatComposerDetails`) | §4 Chat | Differs-by-design (batch R): the model/effort chips are permanent composer furniture in Manta (batch F/N), not a toggleable detail row. per-use: register#composer | differs-by-design |
 | Prompt suggestions (`nativeChatPromptSuggestions`) | §4 Chat | Differs-by-design (batch R): Manta has no suggestion source (no prompt library or history model) to populate suggestions from. | differs-by-design |
-| Mark new messages (`nativeChatMarkNewMessages`) | §4 Chat | Absent (unread marking exists only as a manual sidebar toggle) | reflected |
-| Scroll to latest on send (`nativeChatScrollToLatestOnSend`) | §4 Chat | Behaviour exists informally; no toggle | reflected |
+| Mark new messages (`nativeChatMarkNewMessages`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `markNewMessages` （新着 divider) | reflected |
+| Scroll to latest on send (`nativeChatScrollToLatestOnSend`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `scrollToLatestOnSend` | reflected |
 | Turn diff summary (`nativeChatTurnDiffSummary`) | §4 Chat | Diff summaries are a coding-workspace surface; Manta tool rows show edits without a diff-summary setting | differs-by-design |
 | CI result lines (`nativeChatCiResultLines`) | §4 Chat | No CI integration surface | differs-by-design |
 | Opened pull requests card (`nativeChatOpenedPullRequests`) | §4 Chat | No PR surface in bot chats (items carry PR links only) | differs-by-design |
-| Turn activity display (`ChatTurnActivitySetting`) | §4 Chat | Live status line + plan panel exist (batch F); a display-mode setting for them is absent. Expected home: 外観 or host chat settings | reflected |
-| Auto-name chats (`nativeChatAutoName`) | §4 Chat > Naming | Conversations are not auto-named in Manta | reflected |
+| Turn activity display (`ChatTurnActivitySetting`) | §4 Chat | Implemented in batch R: host chat-behaviour `turnActivityDisplay` (full/compact/hidden) | reflected |
+| Auto-name chats (`nativeChatAutoName`) | §4 Chat > Naming | Implemented in batch R: host chat-behaviour toggle `autoNameChats`; side chats take their first message as the title. Premise note (batch X): Orca’s v1.4.215+ delta made first-message titles Orca’s own default too (custom naming recipes aside) — the two now agree | reflected |
 | Antigravity chat naming (`antigravityChatNaming`) | §4 Chat > Naming | Differs-by-design (batch R): the generic auto-name chats behavior (§4) covers every provider; no per-provider naming switch. | differs-by-design |
 | Chat permission mode (`nativeChatPermissionMode`) | §4 Chat | チャットの既定 (`chatPermissionChoice`, four modes + own-inherit) in per-Bot 権限 group; factory default differs (Manta `ask`, recorded) | reflected |
-| Inherit shell environment (`nativeChatInheritShellEnvironment`) | §4 Chat | Sessions inherit the app process env; no toggle. (Per-project env injection exists separately, §18) | reflected |
-| Shell environment variables allowlist (`nativeChatShellEnvironmentVariables`) | §4 Chat | Absent | reflected |
+| Inherit shell environment (`nativeChatInheritShellEnvironment`) | §4 Chat | Implemented in batch R: host chat-behaviour toggle `inheritShellEnvironment` | reflected |
+| Shell environment variables allowlist (`nativeChatShellEnvironmentVariables`) | §4 Chat | Implemented in batch R: host chat-behaviour `shellEnvAllowlist` | reflected |
 | Per-session model + options (`nativeChatSessionOptions`) | §4 Chat (store) | Composer model/effort chips, session-scoped, incl. side-chat and group-member scopes (batches F/M/N) | reflected |
 | Host switch for native chat (`NativeChatHostSwitchSetting`) | §4 Chat | No remote hosts | differs-by-design |
 
@@ -145,7 +146,7 @@ for completeness.
 | Scrollback rows (`terminalScrollbackRows`) | §5 | No terminal surface | differs-by-design |
 | GPU acceleration (`terminalGpuAcceleration`) | §5 | No terminal surface | differs-by-design |
 | Inline images (`terminalInlineImages`) | §5 | No terminal surface | differs-by-design |
-| Dropped-images preview (`terminalDroppedImagesPreview`) | §5 | No terminal surface (composer attach exists instead) | differs-by-design |
+| Dropped-images preview (`terminalDroppedImagesPreview`) | §5 | No terminal surface (composer attach exists instead) per-use: register#composer | differs-by-design |
 | Cursor style (`terminalCursorStyle`) | §5 | No terminal surface | differs-by-design |
 | Cursor blink (`terminalCursorBlink`) | §5 | No terminal surface | differs-by-design |
 | Cursor opacity (`terminalCursorOpacity`) | §5 | No terminal surface | differs-by-design |
@@ -176,7 +177,7 @@ for completeness.
 | Pinned WSL distro (`terminalWindowsWslDistro`) | §5 Windows | Same as above | differs-by-design |
 | Scope shell history by worktree (`terminalScopeHistoryByWorktree`) | §5 | No terminal surface | differs-by-design |
 | Terminal quick commands (`terminalQuickCommands`) | §5 Quick Commands | No terminal surface (Manta's analogue is slash commands, not a settings list) | differs-by-design |
-| Terminal shortcut policy (`terminalShortcutPolicy`) | §5 Shortcuts | No terminal surface | differs-by-design |
+| Terminal shortcut policy (`terminalShortcutPolicy`) | §5 Shortcuts | No terminal surface per-use: register#shortcuts | differs-by-design |
 
 ## §6 Editor & Diff
 
@@ -215,11 +216,11 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Default agent (`defaultTuiAgent`) | §7 Agents | No global default-agent setting; the creation dialog remembers the last-used agent (`manta.bots.lastAgent`) instead | reflected |
+| Default agent (`defaultTuiAgent`) | §7 Agents | Implemented in batch R: host setting `defaultAgent` (the creation dialog still remembers the last-used agent) | reflected |
 | Per-agent launch settings (`agentLaunchChoices`) — model, thinking/effort, args per agent | §7 Agents | Reflected per-bot instead of per-agent: per-Bot モデル/エフォート + per-automation extra args (batches J/M) | reflected |
-| Per-agent CLI command override (`agentCmdOverrides`) | §7 Agents | Manta resolves fixed CLI install paths; no override field. Expected home: host settings （この Mac) | reflected |
-| Per-agent default CLI arguments (`agentDefaultArgs`) | §7 Agents | Only per-automation `extraArgs` exists; no per-agent/per-bot default args. Expected home: per-bot settings or host | reflected |
-| Per-agent default environment (`agentDefaultEnv`) | §7 Agents | Env injection exists per-project only; no per-agent default env. Expected home: per-bot settings | reflected |
+| Per-agent CLI command override (`agentCmdOverrides`) | §7 Agents | Implemented in batch R: per-agent host setting `commandOverride` | reflected |
+| Per-agent default CLI arguments (`agentDefaultArgs`) | §7 Agents | Implemented in batch R: per-agent host setting `defaultArgs` (per-automation `extraArgs` still exists separately) | reflected |
+| Per-agent default environment (`agentDefaultEnv`) | §7 Agents | Implemented in batch R: per-agent host setting `defaultEnv` | reflected |
 | Disabled/hidden agents (`disabledTuiAgents`) | §7 Agents | All three providers always appear in pickers | reflected |
 | Agent permission default (`agentPermissionDefault`) | §7 Agents > Permissions | チャットの既定 (`chatPermissionChoice`) is the host-wide default (factory `ask`, recorded deviation) | reflected |
 | Per-agent permission override (`agentPermissionOverrides`) | §7 Agents > Permissions | Per-Bot 権限 (five choices incl. own-inherit) covers the override role | reflected |
@@ -230,8 +231,8 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 | Agent CLI update offers (per CLI) | §7 Agents/Accounts | この Mac → per-CLI 更新する rows | reflected |
 | Disable Antigravity background self-update | §7 Behaviour | Implemented: `AGY_CLI_DISABLE_AUTO_UPDATE` in every agy account env (batch L, F4) — always-on, no toggle | reflected |
 | Keep computer awake (`computerAwakeMode`) | §7 Agents | この Mac → スリープ防止 (off/auto/on, same three modes; Manta default off) | reflected |
-| Prompt cache timer (`promptCacheTimerEnabled`) | §7 Agents | No cache countdown surface for Claude bots | reflected |
-| Prompt cache TTL (`promptCacheTtlMs`) | §7 Agents | Absent | reflected |
+| Prompt cache timer (`promptCacheTimerEnabled`) | §7 Agents | Implemented in batch R: host prompt-cache setting `timerEnabled` | reflected |
+| Prompt cache TTL (`promptCacheTtlMs`) | §7 Agents | Implemented in batch R: host prompt-cache setting `ttlMs` (300_000 or 3_600_000) | reflected |
 | Agent status hooks (`agentStatusHooksEnabled`) | §7 Agents | Status is derived from the structured transports; no hook integration to toggle | differs-by-design |
 | Agent state rules: local override path (`agentStateRulesPath`) | §7 Agents | ADE state-classification rules; Manta derives status itself | differs-by-design |
 | Agent state rules: live updates (`agentStateRulesLiveUpdates`) | §7 Agents | Same as above | differs-by-design |
@@ -248,12 +249,12 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 | Delete agent transcripts with workspace (`deleteAgentTranscriptsWithWorkspace`) | §7 Agents | Same as above | differs-by-design |
 | Claude managed accounts (`claudeManagedAccounts`, active id) | §7 Accounts > Claude | Reflected in Manta's shape: named accounts under `~/.manta/accounts/claude-code/<name>/`, login once, bots reference by name; deliberately NO active-account pointer (core invariant) | reflected |
 | Codex managed accounts (`codexManagedAccounts`, active id) | §7 Accounts > Codex | Same as above for `accounts/codex/<name>/` | reflected |
-| Account display names (`managedAccountDisplayNames`) | §7 Accounts | Account names are first-class record fields in Manta | reflected |
-| Provider account order (`providerAccountOrder`) | §7 Accounts | Accounts list is not reorderable | reflected |
+| Account display names (`managedAccountDisplayNames`) | §7 Accounts | Account names are first-class record fields in Manta Batch X premise check: Orca’s delta extended rename to Antigravity accounts (Claude-only at this ledger’s baseline); Manta’s rename has been provider-agnostic since batch W, so the extension is already covered. | reflected |
+| Provider account order (`providerAccountOrder`) | §7 Accounts | Implemented in batch R: accounts are reorderable; the order persists as host `accountOrders` | reflected |
 | Automatic account switching (`automaticAccountSwitching`, `accountCooldowns`) | §7 Accounts | Switching accounts under a running bot contradicts per-bot account pinning (physical separation) | differs-by-design |
 | Claude account switch: running sessions (`claudeAccountSwitchRunningSessions`) | §7 Accounts | No account switching exists | differs-by-design |
 | Antigravity account switch: running sessions (`antigravityAccountSwitchRunningSessions`) | §7 Accounts | No account switching exists | differs-by-design |
-| Poll Claude usage via CLI credentials (`claudeOAuthUsageEnabled`) | §7 Accounts > Claude | Usage readings exist on account cards (from recorded rate-limit events); the polling toggle is not exposed | reflected |
+| Poll Claude usage via CLI credentials (`claudeOAuthUsageEnabled`) | §7 Accounts > Claude | Usage readings exist on account cards (from recorded rate-limit events); the polling toggle is not exposed Batch X premise note: Orca’s delta added reading Claude reset grants over this same OAuth fetch; Manta shows the Codex reset-credit balance but not Claude’s — a consequence of the no-polling posture recorded here. | reflected |
 | Gemini CLI OAuth usage (`geminiCliOAuthEnabled`) | §7 Accounts > Gemini | Differs-by-design (batch R): Manta has no Gemini CLI provider (Antigravity is the Google provider); there is no OAuth usage surface to enable. | differs-by-design |
 | OpenCode Go session cookie / workspace ID | §7 Accounts > OpenCode | Provider not supported by Manta (Claude/Codex/Antigravity only) | differs-by-design |
 | MiniMax group ID / usage models / endpoint | §7 Accounts > MiniMax | Provider not supported | differs-by-design |
@@ -272,7 +273,7 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Enable bots (`botsEnabled`) | §8 Settings > Bots | No global bots on/off switch. Expected home: host settings | reflected |
+| Enable bots (`botsEnabled`) | §8 Settings > Bots | Implemented in batch R: host master switch `botsEnabled` | reflected |
 | Enable bots on \<host\> (per-host switch) | §8 Bots | Single-host app, no paired hosts | differs-by-design |
 | Ask before a new Home Chat (`skipNewHomeChatConfirm`) | §8 Bots | Manta conversations do not replace a carried home conversation in Orca's sense | differs-by-design |
 | Ask before removing access (`skipRemoveAccessConfirm`) | §8 Bots | No bot sharing exists (no relay invariant) | differs-by-design |
@@ -296,14 +297,14 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 | Picture: mascot tile color (`avatarColor`) | §8 Per-bot > picture | Manta's 20 verbatim Orca mascots are pre-colored; no separate color pick | reflected |
 | Picture: mascot outfit (`avatarOutfit`) | §8 Per-bot > picture | Differs-by-design (batch R): the verbatim Orca mascot set ships no outfit variants; there is nothing for an outfit picker to select. | differs-by-design |
 | Picture: generated avatar (`generatedOverMascot`) | §8 Per-bot > picture | Recorded non-adoption (AI face generation) | differs-by-design |
-| Soul (SOUL.md editor) | §8 Per-bot > Soul and memory | SOUL.md is seeded from 目的 at creation, but there is no in-app SOUL viewer/editor (recorded remainder since stage 3). Expected home: per-bot settings | reflected |
+| Soul (SOUL.md editor) | §8 Per-bot > Soul and memory | Implemented in batch R: in-app SOUL.md viewer/editor in per-bot settings | reflected |
 | Memory (files list/editor) | §8 Per-bot > Soul and memory | Per-Bot → 記憶 (search, roomy edit dialog, forget, topics, history with undo) + panel 記憶 tab | reflected |
 | Memory upkeep — Tidy-up (`tidyUp.on`) | §8 Per-bot > Memory upkeep | Per-Bot → 記憶の整理: 自動で整理する + 頻度 （毎晩/毎週） + 今すぐ整理 + undo (batch J, S3) | reflected |
 | Look around: on/off (`lookAround.on`) | §8 Per-bot > Look around | Absent. Scope-excluded in batch J as connector/workspace-bound; re-flagged here for an owner decision. Expected home: per-bot settings | missing-bot-relevant |
 | Look around: frequency (`lookAround.every`) | §8 Per-bot > Look around | Absent (same as above) | missing-bot-relevant |
 | Look around: weekdays only (`lookAround.weekdaysOnly`) | §8 Per-bot > Look around | Absent (same as above) | missing-bot-relevant |
 | Look around: focus (`lookAround.focus`) | §8 Per-bot > Look around | Absent (same as above) | missing-bot-relevant |
-| Items: mark items stale after (`itemsStale`) | §8 Per-bot > Items | Bot Items exist with Orca's 5-day stale rule hard-coded (batch H); the threshold is not settable. Expected home: per-bot settings | reflected |
+| Items: mark items stale after (`itemsStale`) | §8 Per-bot > Items | Implemented in batch R: the stale threshold is settable in per-bot items settings; Orca’s 5-day default kept | reflected |
 | Notifications: master mute | §8 Per-bot > Notifications | Sidebar 通知をミュート (`notificationsMuted`) — present, but lives in the sidebar menu rather than the settings group | reflected |
 | Notifications: needs permission (`notifications.needsPermission`) | §8 Per-bot > Notifications | Per-Bot → 通知 → 承認・回答が必要なとき (default off, quiet-by-default) | reflected |
 | Notifications: task complete (`notifications.taskComplete`) | §8 Per-bot > Notifications | Per-Bot → 通知 → タスクが完了したとき (default off) | reflected |
@@ -346,9 +347,9 @@ All items in Orca §6 belong to the built-in editor/diff viewer, which Manta doe
 | Model (per-automation override) | §10 Automation editor | Form → model picker (batch J, S5) | reflected |
 | Extra CLI args (per-automation) | §10 Automation editor | Form → 追加のエージェント引数 (batch J, S5) | reflected |
 | Upcoming runs preview | §10 Activity panel / pane | Schedule rows show next run; per-run 履歴 + 再実行 (batch J) | reflected |
-| Global Automations pane (list across bots) | §10 Automations pane | Manta lists schedules per-bot only; no cross-bot automations page. Expected home: host settings | reflected |
+| Global Automations pane (list across bots) | §10 Automations pane | Implemented in batch R: global Automations pane in host settings (cross-bot list) | reflected |
 | Bot-managed automations (bot creates/edits its own, incl. one-time timers) | §10 (docs D2) | Implemented (batch I): CLI automation-* incl. `--in` timers, origin marks | reflected |
-| Missed-run handling | §10 (engine) | Grace catch-up (default 720 min) implemented (stage 2 scheduler); the grace value is persisted (`missedRunGraceMinutes`) but not exposed in any UI | reflected |
+| Missed-run handling | §10 (engine) | Implemented (stage 2 scheduler; batch R exposed the value): grace catch-up with `missedRunGraceMinutes` (default 720) editable in the schedule form | reflected |
 
 ## §11 Notifications (global)
 
@@ -358,18 +359,18 @@ in §8. The rows below are the global-pane-only items.
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Enable notifications (`enabled`) — global master | §11 Notifications | No global master; delivery is gated per-bot (opt-in toggles + mute + paused) | reflected |
+| Enable notifications (`enabled`) — global master | §11 Notifications | Implemented in batch R: global notification master (`notifications.master`, default on); per-bot opt-in toggles still gate delivery | reflected |
 | Agent task complete (`agentTaskComplete`) — global | §11 | Per-bot equivalent reflected (§8); no global row | differs-by-design |
 | Agent needs input (`agentNeedsInput`) — global | §11 | Per-bot equivalent reflected (§8); no global row | differs-by-design |
 | Terminal bell (`terminalBell`) | §11 | No terminal surface | differs-by-design |
-| Suppress when focused (`suppressWhenFocused`) | §11 | Absent | reflected |
-| Notification sound (`customSoundId`) | §11 Sound | OS default sound only; no sound picker | reflected |
-| Custom sound file (`customSoundPath`) | §11 Sound | Absent | reflected |
+| Suppress when focused (`suppressWhenFocused`) | §11 | Implemented in batch R: `notifications.suppressWhenFocused`. Default false vs Orca’s true — reason recorded in batch X: delivery is already per-bot opt-in (default off) and suppression is window-wide, so an owner focused on another bot would miss the one alert they opted into; the toggle is on the 通知 pane | reflected |
+| Notification sound (`customSoundId`) | §11 Sound | Implemented in batch R: notification sound picker (`notifications.soundId`) | reflected |
+| Custom sound file (`customSoundPath`) | §11 Sound | Implemented in batch R: `notifications.customSoundPath` | reflected |
 | Custom sound volume (`customSoundVolume`) | §11 Sound | Differs-by-design (batch R): Electron Notification exposes no volume control; the OS owns notification volume. | differs-by-design |
-| Muted notification sources (`mutedNotificationSourceIds`) | §11 | Per-bot mute covers the bot-source case (§8); no global source list | reflected |
+| Muted notification sources (`mutedNotificationSourceIds`) | §11 | Implemented in batch R: global muted-source list alongside the per-bot mute (§8) | reflected |
 | Notify for hidden workspaces (`notifyHiddenWorkspaces`) | §11 | No workspaces | differs-by-design |
-| Unread count on Dock icon (`dockUnreadBadge`) | §11 | Dock badge exists but is always-on with no toggle (batch E) | reflected |
-| Send test notification | §11 | Absent | reflected |
+| Unread count on Dock icon (`dockUnreadBadge`) | §11 | Implemented in batch R: `notifications.dockBadge` toggle (default on; batch E’s always-on behaviour became a setting). per-use: register#badge | reflected |
+| Send test notification | §11 | Implemented in batch R: test-notification button on the 通知 pane | reflected |
 | Performance notices: disk almost full (`perfNoticesOff`) | §11 Perf notices | ADE performance notices; no equivalent surface | differs-by-design |
 | Performance notices: hidden browser tabs (`perfNoticesOff`) | §11 Perf notices | No browser surface per-use: register#tabs | differs-by-design |
 
@@ -382,7 +383,7 @@ All items in Orca §12 belong to the in-app browser, which Manta does not have.
 | Open links in app (`openLinksInApp`) | §12 Browser > Routing | No in-app browser; links open in the system browser | differs-by-design |
 | Open links in background (`openLinksInAppInBackground`) | §12 Routing | No in-app browser | differs-by-design |
 | Modifier inverts link routing (`openLinksInAppModifierInverts`) | §12 Routing | No in-app browser | differs-by-design |
-| Terminal link actions (`terminalLinkActionPopoverEnabled`) | §12 Routing | No terminal/browser link popover | differs-by-design |
+| Terminal link actions (`terminalLinkActionPopoverEnabled`) | §12 Routing | No terminal/browser link popover per-use: register#popover | differs-by-design |
 | Terminal link click behaviour (`terminalLinkClickBehavior`) | §12 Routing | No in-app browser | differs-by-design |
 | Terminal URL middle-click behaviour (`terminalUrlMiddleClickBehavior`) | §12 Routing | No in-app browser | differs-by-design |
 | Localhost worktree labels (`localhostWorktreeLabelsEnabled`) | §12 Routing | ADE worktrees | differs-by-design |
@@ -525,8 +526,8 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Display name (`displayName`) | §18 Project > Identity | Project rows show the folder-derived name; no rename field | reflected |
-| Project icon & color (`repoIcon`, `badgeColor`) | §18 Identity | Absent | reflected |
+| Display name (`displayName`) | §18 Project > Identity | Implemented in batch R: project display name is editable (the folder-derived name is the default) | reflected |
+| Project icon & color (`repoIcon`, `badgeColor`) | §18 Identity | Implemented in batch R: project icon & color are settable. per-use: register#badge | reflected |
 | Hide from sidebar (`hiddenAt`) | §18 Sidebar | Projects do not appear in a sidebar per-use: register#sidebar | differs-by-design |
 | Browser profile for new tabs (`browserProfileId`) | §18 Browser profile | No browser surface per-use: register#tabs | differs-by-design |
 | Formatter command (`editorFormatter`) | §18 Formatter | No editor/format-on-save | differs-by-design |
@@ -540,7 +541,7 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 | Wait for setup to complete | §18 Hooks | Same as above | differs-by-design |
 | Command source (`hookSettings` source) | §18 Hooks | Same as above | differs-by-design |
 | Custom GitHub issue command | §18 Hooks | No issue integration | differs-by-design |
-| Worktree base ref (`worktreeBaseRef`) / base path (`worktreeBasePath`) | §18 Worktrees | Worker worktrees are host-managed from the project's current HEAD; no base-ref choice. Expected home: per-bot プロジェクト | reflected |
+| Worktree base ref (`worktreeBaseRef`) / base path (`worktreeBasePath`) | §18 Worktrees | Implemented in batch R: per-project base-ref choice for worker worktrees | reflected |
 | Sparse checkout presets | §18 Worktrees | ADE worktree feature | differs-by-design |
 | Per-project workspace cleanup policy | §18 Workspace cleanup | No per-project cleanup policy (global sweep only) | differs-by-design |
 | Per-project source-control AI overrides | §18 AI | No SC AI surface | differs-by-design |
@@ -557,7 +558,7 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
 | Share anonymous usage data (`telemetry.optedIn`) | §19 Privacy | Manta collects no telemetry at all — there is nothing to consent to | differs-by-design |
-| Diagnostics bundle (create/send, redacted) | §19 Privacy > Diagnostics | No diagnostics export. Expected home: Manta について | reflected |
+| Diagnostics bundle (create/send, redacted) | §19 Privacy > Diagnostics | Implemented in batch R: redacted diagnostics export on the Manta について page | reflected |
 | Privacy policy (link) | §19 Privacy | Differs-by-design (batch R): there is no external policy page to link; the About page states the no-telemetry fact directly instead. | differs-by-design |
 | Developer permissions pane | §19 Developer permissions | ADE developer capabilities surface | differs-by-design |
 | Delete account (Orca account) | §19 Advanced | No cloud account exists | differs-by-design |
@@ -575,8 +576,8 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| HTTP proxy URL (`httpProxyUrl`) | §21 Advanced > Network | Agent CLIs inherit the system environment; no app-level proxy setting | reflected |
-| Proxy bypass rules (`httpProxyBypassRules`) | §21 Network | Absent | reflected |
+| HTTP proxy URL (`httpProxyUrl`) | §21 Advanced > Network | Implemented in batch R: app-level proxy URL (host network settings) | reflected |
+| Proxy bypass rules (`httpProxyBypassRules`) | §21 Network | Implemented in batch R: proxy bypass rules (host network settings) | reflected |
 | Node.js distribution mirror URL (`nodeDistMirrorUrl`) | §21 Network | For Orca's SSH/WSL server installs; no remote installs in Manta | differs-by-design |
 | HTTP/1.1 compatibility mode (`electronHttp1CompatibilityMode`) | §21 Network | Absent | reflected |
 | Settings host scope picker | §21 Settings header | Single-host app | differs-by-design |
@@ -594,7 +595,7 @@ project-settings rows are therefore ADE-only. The bot-relevant rows are marked i
 | Agent Dashboard: show idle column (`experimentalAgentDashboardShowIdle`) | §22 | ADE dashboard | differs-by-design |
 | App rail (`experimentalAppRail`) | §22 | ADE navigation experiment | differs-by-design |
 | Activity Center (`experimentalActivityCenter`) | §22 | Manta's equivalent (needs-you in the panel + dock badge) is built-in, not an experiment per-use: register#panel, register#badge | differs-by-design |
-| Terminal attention (`experimentalTerminalAttention`) | §22 | Terminal surface | differs-by-design |
+| Terminal attention (`experimentalTerminalAttention`) | §22 | Terminal surface Premise changed (batch X): Orca removed this setting in the v1.4.215+ delta — the item no longer exists upstream, so the ADE-only disposition is moot. | differs-by-design |
 | Agent sleep / hibernation (`experimentalAgentHibernation`) | §22 | Terminal-session hibernation; the bot analogue (idle stop) is tracked in §4 | differs-by-design |
 | Hibernation idle time (`agentHibernationIdleMs`) | §22 | Same as above | differs-by-design |
 | New worktree card style (`experimentalNewWorktreeCardStyle`) | §22 | ADE worktree cards | differs-by-design |
@@ -634,7 +635,7 @@ ones are marked individually.
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Find in chat (`chat.find`) | §24 Shortcuts (Chat) | No in-chat find. Expected home: chat surface (Cmd+F) | reflected |
+| Find in chat (`chat.find`) | §24 Shortcuts (Chat) | Implemented in batch R: find-in-chat on Cmd+F. per-use: register#shortcuts | reflected |
 | Switch between Chat UI and terminal (`terminal.toggleNativeChat`) | §24 (Chat) | Chat-only app | differs-by-design |
 | Back to Items (`botItem.back`) | §24 (Bots) | Bot Items exist; no keyboard back navigation | reflected |
 | Next item (`botItem.next`) | §24 (Bots) | No keyboard item navigation | reflected |

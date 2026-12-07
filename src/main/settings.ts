@@ -126,8 +126,13 @@ export interface HostSettings {
   accountOrders: Partial<Record<AgentKind, string[]>>
 }
 
-/** The sidebar width's factory value and drag range (batch M). */
-export const SIDEBAR_WIDTH_DEFAULT = 260
+/**
+ * The sidebar width's factory value and drag range (batch M). The
+ * factory value is Orca's persisted-ui default (280,
+ * src/shared/orca-profiles/constants.ts); batch X aligned the value —
+ * batch M had shipped 260 with the difference unrecorded.
+ */
+export const SIDEBAR_WIDTH_DEFAULT = 280
 export const SIDEBAR_WIDTH_MIN = 200
 export const SIDEBAR_WIDTH_MAX = 480
 
@@ -414,7 +419,10 @@ export const DEFAULT_HOST_APPEARANCE: HostAppearanceSettings = {
   theme: 'system',
   sidebarAppearance: 'default',
   sidebarTintColor: null,
-  sidebarTintOpacity: 40,
+  // Orca's DEFAULT_LEFT_SIDEBAR_TINT_OPACITY is 0.08 (an 8% tint);
+  // Manta's scale is percent, so the factory value is 8 (batch X —
+  // batch R's 40 had no recorded reason).
+  sidebarTintOpacity: 8,
   appFontFamily: null,
   windowMaterial: 'under-window',
   windowBackgroundBlur: false,
