@@ -695,6 +695,7 @@ export interface MantaApi {
   onProposalsEvent: (callback: () => void) => () => void
   onFocusBot: (callback: (payload: FocusBotPayload) => void) => () => void
   onCloseRequested: (callback: () => void) => () => void
+  onFullScreen: (callback: (fullScreen: boolean) => void) => () => void
   confirmClose: () => Promise<void>
   zoomIn: () => Promise<number>
   zoomOut: () => Promise<number>
@@ -1231,6 +1232,12 @@ const api: MantaApi = {
     const handler = (): void => callback()
     ipcRenderer.on('app:closeRequested', handler)
     return () => ipcRenderer.removeListener('app:closeRequested', handler)
+  },
+  onFullScreen: (callback) => {
+    const handler = (_event: IpcRendererEvent, fullScreen: boolean): void =>
+      callback(fullScreen)
+    ipcRenderer.on('app:fullScreen', handler)
+    return () => ipcRenderer.removeListener('app:fullScreen', handler)
   },
   confirmClose: () => ipcRenderer.invoke('app:confirmClose') as Promise<void>,
   // Window zoom (batch R keybindings): webFrame lives in the

@@ -761,6 +761,16 @@ function createWindow(): void {
       : { width: 1100, height: 760 }),
     show: false,
     autoHideMenuBar: true,
+    // Batch AP (Orca createMainWindow.ts): the window chrome is the
+    // renderer's own 36px titlebar; the macOS traffic lights float
+    // inset at the same spot Orca pins them (x 16, y 12 = the 18px
+    // titlebar centre minus the 6px light radius).
+    ...(process.platform === 'darwin'
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 16, y: 12 }
+        }
+      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false
@@ -804,6 +814,15 @@ function createWindow(): void {
     mainWindow.webContents.send('app:closeRequested')
   })
 
+  // Batch AP: the renderer's custom titlebar drops its traffic-light
+  // pad in full screen (the lights are hidden there), mirroring Orca's
+  // layout state.
+  mainWindow.on('enter-full-screen', () => {
+    mainWindow.webContents.send('app:fullScreen', true)
+  })
+  mainWindow.on('leave-full-screen', () => {
+    mainWindow.webContents.send('app:fullScreen', false)
+  })
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
   })

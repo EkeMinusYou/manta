@@ -426,7 +426,7 @@ const journeys = [
         find: q.exists('.chat-header'),
         act: `(() => {
           if (document.querySelector('.bot-panel')) return true
-          const b = document.querySelector('.chat-header button[aria-label="Bot パネル"]')
+          const b = document.querySelector('.app-titlebar button[aria-label="Bot パネル"]')
           if (!b) return false
           b.click()
           return true
@@ -499,8 +499,9 @@ const journeys = [
     steps: () => [
       selectBot('claude-main'),
       {
-        // Batch AD: the chat-header gear opens the bot's settings in
-        // the panel place; the shell is entered from the sidebar.
+        // Batch AD/AP: bot settings open from the panel's own gear
+        // (the chat header carries none); the shell is entered from
+        // the sidebar.
         name: 'open settings',
         find: q.exists('.sidebar button'),
         labelOf: q.nameOfText('.sidebar button', '設定'),

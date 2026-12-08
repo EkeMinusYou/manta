@@ -193,12 +193,14 @@ await cdp.evaluate(`(() => {
 await waitFor('first screen', `!!document.querySelector('.bot-first-screen')`)
 await sleep(800)
 
-// Make sure the right Bot panel is open.
+// Make sure the right Bot panel is open. Batch AP: the toggle
+// lives in the titlebar band now (it renders only while the panel
+// is closed); the chat header no longer carries one.
 {
   const open = await cdp.evaluate(`document.querySelectorAll('.bot-panel').length`)
   if (!open) {
     await cdp.evaluate(`(() => {
-      const b = document.querySelector('.chat-header button[aria-label="Bot パネル"]')
+      const b = document.querySelector('.app-titlebar button[aria-label="Bot パネル"]')
       if (b) b.click()
       return !!b
     })()`)
@@ -224,13 +226,21 @@ const metrics = await cdp.evaluate(`(() => {
   while (composer && R(composer).h < 60) composer = composer.parentElement
   const searchInput = aside ? aside.querySelector('input') : null
   const usageStrip = [...document.querySelectorAll('body *')].filter((e) => e.children.length > 0 && e.textContent.includes('使用量はまだ取得できていません')).sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)[0] ?? null
-  const tabBar = header ? R(header) : null
+  const tabBar = R(document.querySelector('.conversation-tabs'))
+  // Batch AP top-region metrics: the titlebar band, the first tab
+  // pill, the panel's top strip row, and the home chat's banner pill.
+  const titlebar = R(document.querySelector('.app-titlebar'))
+  const tabPill = R(document.querySelector('.conversation-tabs [role="tab"]'))
+  const panelStrip = R(panel?.firstElementChild?.nextElementSibling ?? null)
+  const chatPill = R(document.querySelector('.bot-home-chip'))
+  const chatPillAvatar = R(document.querySelector('.bot-home-chip > span:first-child > span'))
   return {
     viewport: { w: innerWidth, h: innerHeight },
     theme: document.documentElement.getAttribute('data-theme') ?? document.documentElement.className ?? null,
     sidebar: R(aside), botCard: R(botItem), botCardText: botItem?.innerText ?? null,
     homeRow: R(homeRow), treeText: tree?.innerText.slice(0, 300) ?? null,
     searchKind: searchInput ? 'input' : null, searchPlaceholder: searchInput?.getAttribute('placeholder') ?? null,
+    titlebar, tabPill, panelStrip, chatPill, chatPillAvatar,
     panel: R(panel), panelTabs,
     panelText: panel?.innerText.slice(0, 600) ?? null,
     headerText: header?.innerText.slice(0, 200) ?? null, tabBar,
@@ -249,6 +259,9 @@ const center = { x: sb.x + sb.w, y: 0, w: pn.x - (sb.x + sb.w), h: metrics.viewp
 
 // ------------------------------------------------------------ surfaces
 await cdp.shot('state-home.png')
+// Batch AP: the dedicated top-region crop (titlebar band, tab
+// strip, chat banner pill, panel strip) in the home state.
+await cdp.shot('g-top-region.png', { x: 0, y: 0, w: metrics.viewport.w, h: 128 })
 await cdp.shot('a-sidebar.png', { x: 0, y: 0, w: sb.x + sb.w, h: metrics.viewport.h })
 await cdp.shot('b-home-chat.png', center)
 await cdp.shot('c-panel-home.png', { x: pn.x, y: 0, w: pn.w, h: metrics.viewport.h })

@@ -1010,3 +1010,53 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 21。
 - strict tsc（node/web）＋ electron-vite ビルド緑。状態は「部分」：実機で所有者の実ワーカー（home／チャット／スケジュール起源）がツリーにネストして出ること、既存記録の書き換えが実データで無事なことの確認は所有者の実機チェック待ち。
 - **ドライバ束のビルド注意（再発防止）**：`tsc -p tsconfig.drivers.json` は TS 7 で TS5108 により失敗する。`--moduleResolution node16 --module node16` の強制は見かけ上成功するが壊れた束を出し、stage1a-queue / stage1b-memory / stage1b-uuid / stage3ui が偽の失敗をする。正しい手順は `--module commonjs --moduleResolution node16`（TS5110 は出るが emit は正しい CJS）。再構築時は driver-stage1a-queue.js（ALL PASS）で束を sanity-check してから回帰を信じること。
+
+## 41. 上部領域の整列：タイトルバー帯・タブ・チャットヘッダー・パネル帯（2026-12-08、バッチAP）
+
+所有者の実機スクリーンショット（本家 Orca 左／Manta 右、2026-12-08 20:16）「上部のデザインが違うんだけど、本家に合わせられないかな？」への応答。AK（§36）と AM（§38 F8）の分類を、Orca の実ソース（clone 5f512e0b0）とリグ実測で再検証した。状態は「部分」：所有者が実機で左右を見比べるまで閉じない。
+
+### Orca の実物（ソースで確認）
+
+- **ウィンドウとタイトルバー**：`titleBarStyle: 'hiddenInset'`（darwin)、`trafficLightPosition {x:16, y:12}`。`.titlebar` は 36px（`--app-header-height`)、背景はタブバーの色、下端に 1px の境界、ドラッグ領域。帯はコンテンツ列の上だけにあり、右サイドバーは全高の兄弟列で、その最上部の 36px 行（アクティビティ帯）が帯と連続して見える。
+- **左セグメント**（サイドバーの上、背景 --worktree-sidebar)：信号機パッド 80px → アプリ名（12px・太さ600・ミュート、h-24px、右クリックで「アプリ名を隠す」→ `showTitlebarAppName` 設定）→ サイドバー切り替え（専用 SVG グリフ 16px、padding 4px 8px)。
+- **戻る/進む**：`shouldShowWorktreeHistoryControls` は activeView が {terminal, tasks, automations, artifacts, skills} のときだけ真。**Bot 画面では決して出ない**。所有者のスクリーンショットに出ていたのは、Orca が自動化ページを開いていたため。AK の DIFFERS-BY-DESIGN は証拠を固めて維持（下記）。
+- **タブ**：タイトルバー帯の中にポータルされる。ピルは `h-pill` = 26px（`--pill-height`)、text-xs、px-2、rounded-md、透明ボーダー。アクティブ = bg-pill-active-bg / text-tab-active-foreground、非アクティブ = bg-pill-bg / text-tab-inactive-foreground、ホバーで bg-pill-hover-bg。非アクティブタブの閉じるボタンはレイアウト枠を保ったまま透明（押下はタブ側へ抜ける）。Bot ホームのタブは Bot の顔をアイコンにする。帯の右端には、パネルが閉じているときだけ RightSidebarToggle が出る（開いているときはパネル側の帯が閉じるボタンを持つ）。
+- **チャットヘッダー**：`NativeChatPaneHeader` は絶対配置・透明（帯も境界も無い）。`BotHomeBanner` のピルは **Bot の Home 会話のときだけ**：絶対配置・上端 8px・中央、h-32px、padding 0 12px 0 4px、背景 --notice-surface、影は --bot-home-banner-shadow（リングは影の 1px 成分）、14px/500、名前 max-w 200px、顔は rounded-full。クリックで Bot のアクティビティパネルが開く。ペイン幅 264px 以下では隠れる。本文の上インセットは 48px。右上の操作はアイコンボタン（ハンドオフ/分割/チャットの見た目）のみ——**アカウントドロップダウンも Bot 設定ギアもパネル切り替えも、ペインのヘッダーには無い**。アカウントは Bot 設定と設定ページに、モデルはコンポーザにある。
+- **パネル帯**：36px 行、下端は border-sidebar-border、帯は pl-2、ピル間 gap-0.5。ラベル付きピルは h-7・text-xs・font-medium（常時）・gap-1.5・px-2・アイコン 14px、トークンはタブと同じ。件数バッジは ActivityCount（h-4 min-w-4、rounded-full、bg-foreground / text-background、text-3xs font-semibold）——赤ではない。行の右端にパネル自身の閉じるボタン。
+- **サイドバー上部の行**：SidebarNav は px-2 pt-2 pb-1・gap-0.5。行は px-2 py-1.5・text-[13px]・font-medium・tracking-tight・色は worktree-sidebar-foreground/60、ホバー bg は foreground/8、アイコンの strokeWidth は 1.75（アクティブ 2.25）。
+
+### 分類の再検証（AK/AM から変わったもの）
+
+- **タイトルバー帯の置き場（AK の「反映/不採用」群）→ ALIGN へ覆した**。AK の前提は「Manta のタイトルはネイティブ」という所与であって、記録された不変条件ではなかった。所有者の左右比較と Orca のソースが証拠。Manta は hiddenInset + 自前タイトルバーを採用し、サイドバー切り替えはタブ帯左端（AK の置き場）からタイトルバー左セグメントへ移った。
+- **F8 チャットピル（AM §38）→ 解剖学は維持、表面を ALIGN**。ピルの存在自体は Orca の BotHomeBanner が実在で正しかった（AM のフィクスチャ読みは正しい）。ただし表面は近似（bg-popover + shadow-md + ring-1）だったので、--notice-surface と --bot-home-banner-shadow トークン（トークン自体は既に styles.css にあったが未使用だった）へ是正し、顔を 28→24px、ピルの上端を 8px（帯 48px 化で中央 = 8px）にした。264px の非表示もコンテナクエリで写した。
+- **戻る/進む（AK) → DIFFERS-BY-DESIGN を再確認**。上のソース規則が証拠：Bot 画面では出ず、指す先（ワークツリー履歴）が Manta に無い。所有者のスクリーンショットは自動化ページの姿。
+- **パネル幅 344（AD) は AL で 350 に訂正済み**——本バッチでもリグ実測 350 を維持。
+
+### ALIGN — 実装
+
+- **main**：`titleBarStyle: 'hiddenInset'` + `trafficLightPosition {x:16, y:12}`（darwin のみ）。フルスクリーンの enter/leave を `app:fullScreen` でレンダラへ転送（preload に `onFullScreen` を追加、onCloseRequested と同じ形）。
+- **AppTitlebar（新設）**：36px の帯（bg-tab-bar、下端境界、ドラッグ領域）。左セグメントはサイドバー幅（隠れているときは自然幅）でサイドバーの表面処理（ティント/半透明）を共有：信号機パッド 80px（フルスクリーンでは消える）→ アプリ名「Manta」（表示は既存の `showTitlebarAppName` 設定に従い、右クリックで隠せる。設定側の説明文も実態へ更新）→ サイドバー切り替え（Orca の SidebarToggleIcon を MIT 表記つきで移植）。中央に会話タブ帯、右端にパネル切り替え（パネルが閉じているときだけ）。
+- **レイアウト**：ルートを [外側の行 [コンテンツ列 [タイトルバー帯＋従来の行] ＋ Bot パネル] ＋ 使用量ストリップ] へ再構成。Bot パネルは全高の兄弟列になり、その帯（36px）がタイトルバー帯と揃う。使用量ストリップは従来どおり全幅。
+- **会話タブ**：帯の中へ移設。ピルは h-pill 26px・text-xs・pill トークン群（アクティブ/非アクティブ/ホバー）、閉じるボタンは Orca の枠保持＋すり抜け、Home タブのアイコンは Bot の顔（BotAvatar 16px・rounded-full）へ。区切り線（AK）は維持。
+- **チャットヘッダー（ホーム）**：帯を h-12 化（ピル上端 8px、本文 pt-12 = 48px は不変）。ピルは --notice-surface + banner shadow、リング除去、顔 24px。**設定ギアとパネル切り替えを帯から撤去**（ギアの受け先はパネルヘッダーのギア、切り替えの受け先はタイトルバー帯とパネル帯の閉じるボタン——どちらも既存）。アカウントメニューは残す（DIFFERS、下記）が、トリガをヘッダーの寸法（xs・text-xs）に落とした。PromptCacheCountdown は維持（Manta の機能面）。
+- **サイド/ワーカーのピル**：表面をバナーと同じ（--notice-surface + banner shadow、リング除去）、帯は h-12 に統一（ワーカーのメタ行は mt-12 へ追随）。
+- **Bot パネル帯**：h-11→h-9（36px)、border-sidebar-border、pl-2。ピルは text-xs・font-medium 常時・アイコン 14px・pill トークン、バッジは ActivityCount の解剖学（bg-foreground / text-background）へ。右端にパネルを閉じる X を追加（`onClosePanel`)。
+- **サイドバーの自動化行**：SidebarNav の解剖学へ（コンテナ px-2 pt-2 pb-1、行は py-1.5・font-medium・tracking-tight・foreground/60・ホバー foreground/8、アイコン strokeWidth 1.75）。
+- 文言：新規2キー（アプリ名を隠す / パネルを閉じる）、設定の説明文1キーを差し替え。カタログは **1131 キー/側**。
+
+### DIFFERS-BY-DESIGN（理由を記録して維持）
+
+- **チャットヘッダーのアカウントメニュー**：Orca には無いが、ログイン導線（ログインする/し直す・再確認）を常時たどれる場所の確保は 2026-12-06 の認証修正で生まれた不変条件（auth-fix invariant)。受け先のない撤去はしない。トリガの寸法だけヘッダーに合わせた。
+- **ピルの顔の注意ドット**：AM §38 の記録済み設計（帯が持っていた注意の置き場）。維持。
+- **戻る/進む**：上記（ワークツリー履歴が無い）。
+- **サイド/ワーカーの戻るボタンとタイトルピル**：単一ペインの移動手段として AG の記録済み設計。表面だけバナーに合わせた。グループ帯（返信モードを持つ部屋の面）も据え置き。
+- **コネクター/ファイルのパネルセグメント**：AK の決定どおり不採用のまま。帯の解剖学と置き場だけ写した。
+- **タイトルバーのズーム連動の信号機位置同期**：Orca はズーム変更時に setWindowButtonPosition で寄せる。Manta のズームは webFrame 側で main に届かないため未移植（実害はズーム時の数 px のずれのみ）。
+
+### 検証
+
+- リグ（orca-rig `runs/2026-12-08-1137`、面 (g) 上部領域を新設し両ドライバに titlebar / tabPill / panelStrip / chatPill / chatPillAvatar の実測を追加）：Manta 実測 = 帯 36px（幅はコンテンツ列 1250)、タブピル 26px（y=5)、サイドバー開始 y=36、パネル y=0・帯 36px、チャットピル 32px・ペイン上端から 8px、顔 24px——すべて Orca の macOS コード経路の値と一致。Orca 側は Linux 変種のため帯が y=36・h=40 に出て、`.titlebar` とバナーはセレクタで拾えなかった（バナーは Failed 状態のフィクスチャではレイアウトされない）——写像の対象は macOS のソース値であり、その旨をラン内 findings.md に明記。
+- 実施前後のペア：runs/2026-12-08-1125（実施前）→ 1133（パネル全高化の途中実測）→ 1137（最終）。
+- QA 一式：journeys 6本中5本緑、残る (e) の穴は実施前の記録（scaffold の journeys-results.json）と文言まで同一の既知のフィクスチャ限界。run-all は **small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 21。mirror-capture と journey (c) のパネル開閉はタイトルバーの切り替えへ追随済み。
+- strict tsc（node/web）＋ electron-vite ビルド緑。生成 CSS で banner shadow のユーティリティ・@container（264px）規則・app-region の drag/no-drag が出ていることを確認。
+- 状態は「部分」：実機での左右見比べ（特に信号機まわりと帯の質感）、フルスクリーンでのパッド消去、ティント時の帯の馴染みは所有者の実機チェック待ち。

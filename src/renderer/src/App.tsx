@@ -57,7 +57,6 @@ import {
   MessagesSquare,
   Moon,
   MoreHorizontal,
-  PanelLeft,
   PanelRight,
   Paperclip,
   Pause,
@@ -4516,6 +4515,10 @@ function BotPanel(props: {
   width: number
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
+  /** Batch AP: the panel's own close button, at the right end of
+   * its top strip (Orca's activity bar carries the close; the
+   * titlebar's panel toggle shows only while the panel is closed). */
+  onClosePanel: () => void
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -4562,7 +4565,13 @@ function BotPanel(props: {
         onCommit={props.onCommitPanelWidth}
       />
       <div
-        className="flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        // Batch AP: Orca's right-sidebar top activity bar — a 36px
+        // row continuous with the titlebar band (the panel is a
+        // full-height sibling now), labeled pills at h-7 text-xs
+        // font-medium on the pill tokens, the count in Orca's
+        // neutral ActivityCount anatomy, and the panel's close at
+        // the row's right end.
+        className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-sidebar-border pr-1 pl-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         aria-label={translate('Bot パネル')}
       >
@@ -4575,21 +4584,31 @@ function BotPanel(props: {
             data-panel-tab={id}
             onClick={() => props.onTabChange(id)}
             className={cn(
-              'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 whitespace-nowrap text-[13px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
               !inSettings && props.tab === id
-                ? 'bg-sidebar-accent font-medium text-foreground'
-                : 'text-muted-foreground hover:text-foreground'
+                ? 'bg-pill-active-bg text-tab-active-foreground'
+                : 'bg-pill-bg text-tab-inactive-foreground hover:bg-pill-hover-bg hover:text-tab-active-foreground'
             )}
           >
-            <Icon className="size-4" />
+            <Icon className="size-3.5" />
             {label}
             {badge !== undefined && badge > 0 && (
-              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-3xs font-semibold text-white tabular-nums">
+              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-foreground px-1 text-3xs font-semibold text-background tabular-nums">
                 {badge}
               </span>
             )}
           </button>
         ))}
+        <span className="flex-1" />
+        <button
+          type="button"
+          aria-label={translate('パネルを閉じる')}
+          title={translate('パネルを閉じる')}
+          onClick={props.onClosePanel}
+          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <X className="size-4" />
+        </button>
       </div>
       {inSettings ? (
         <div className="flex min-h-0 flex-1 flex-col" data-panel-settings="">
@@ -6079,8 +6098,129 @@ function BotSidebarTree(props: {
   )
 }
 
+/**
+ * Orca's sidebar toggle glyph (Titlebar.tsx SidebarToggleIcon,
+ * ported verbatim under MIT): a rounded window outline whose left
+ * pane is filled — the sidebar itself, not a generic panel icon.
+ */
+function SidebarToggleIcon(): React.JSX.Element {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect
+        x="1"
+        y="2.5"
+        width="14"
+        height="11"
+        rx="3"
+        stroke="currentColor"
+        strokeOpacity="0.7"
+      />
+      <path
+        d="M6 2.5v11H4.75a2.25 2.25 0 0 1-2.25-2.25V4.75A2.25 2.25 0 0 1 4.75 2.5H6Z"
+        fill="currentColor"
+        fillOpacity="0.7"
+        stroke="currentColor"
+        strokeOpacity="0.7"
+      />
+    </svg>
+  )
+}
+
+/**
+ * The window's own titlebar (batch AP; Orca's .titlebar anatomy).
+ * One 36px band across the content column: a left segment over the
+ * sidebar (traffic-light pad, the app name, the sidebar toggle),
+ * the conversation tab strip in the middle, and — only while the
+ * Bot panel is closed — the panel toggle at the right end; when the
+ * panel is open its own strip carries the close button, as Orca's
+ * does. The band is the window's drag region; every control opts
+ * out. Back/forward worktree-history arrows are NOT here: Orca
+ * shows them only on its ADE views (terminal/tasks/automations/
+ * artifacts/skills), never on the bot view, and Manta has no
+ * worktree history for them to walk (BENCHMARK §41).
+ */
+function AppTitlebar(props: {
+  sidebarVisible: boolean
+  sidebarWidth: number
+  /** The sidebar surface treatment (tint/translucency) for the left segment. */
+  surfaceStyle: React.CSSProperties
+  showAppName: boolean
+  onHideAppName: () => void
+  onToggleSidebar: () => void
+  fullScreen: boolean
+  /** The panel toggle shows only while the panel is closed. */
+  showPanelToggle: boolean
+  panelOpen: boolean
+  onTogglePanel: () => void
+  children?: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <div className="app-titlebar flex h-9 shrink-0 items-stretch border-b border-border bg-tab-bar [-webkit-app-region:drag]">
+      <div
+        className="flex shrink-0 items-center bg-worktree-sidebar"
+        style={{
+          ...(props.sidebarVisible ? { width: props.sidebarWidth } : {}),
+          ...props.surfaceStyle
+        }}
+      >
+        {!props.fullScreen && <span aria-hidden className="w-20 shrink-0" />}
+        {props.showAppName && (
+          <ContextMenu>
+            <ContextMenuTrigger asChild>
+              <span className="mr-1 ml-0.5 flex h-6 shrink-0 cursor-default items-center rounded px-1.5 text-xs font-semibold whitespace-nowrap text-muted-foreground [-webkit-app-region:no-drag]">
+                Manta
+              </span>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuItem onSelect={props.onHideAppName}>
+                {translate('アプリ名を隠す')}
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
+        )}
+        <button
+          type="button"
+          aria-label={translate('サイドバーを切り替え')}
+          title={translate('サイドバーを切り替え')}
+          onClick={props.onToggleSidebar}
+          className="flex shrink-0 items-center justify-center rounded px-2 py-1 text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <SidebarToggleIcon />
+        </button>
+      </div>
+      <div className="flex min-w-0 flex-1 items-center">{props.children}</div>
+      {props.showPanelToggle && (
+        <div className="flex shrink-0 items-center pr-2">
+          <button
+            type="button"
+            aria-label={translate('Bot パネル')}
+            title={translate('Bot パネル')}
+            aria-pressed={props.panelOpen}
+            onClick={props.onTogglePanel}
+            className={cn(
+              'flex size-7 items-center justify-center rounded-md text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              props.panelOpen && 'bg-accent text-foreground'
+            )}
+          >
+            <PanelRight className="size-4" />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ConversationTabs(props: {
   bot: BotSummary
+  /** The bot's uploaded-face source, for the Home tab's face icon. */
+  botAvatarSrc?: string | null
   tabs: ConversationTabRef[]
   chats: BotChatSummary[]
   groups: BotGroupSummary[]
@@ -6098,8 +6238,6 @@ function ConversationTabs(props: {
   /** Drag reorder (batch AG, AE #10): move a tab to an open-set index. */
   onReorder: (ref: ConversationTabRef, toIndex: number) => void
   onNew: () => void
-  /** Batch AK: the sidebar toggle at the bar's left edge (Orca's titlebar toggle, Cmd+B's visible twin). */
-  onToggleSidebar?: () => void
 }): React.JSX.Element {
   const { bot } = props
   const activeKey = tabIdKey(props.activeTab)
@@ -6111,7 +6249,8 @@ function ConversationTabs(props: {
     tab: ConversationTabId,
     label: string,
     Icon: typeof MessageSquare,
-    running: boolean
+    running: boolean,
+    iconNode?: React.ReactNode
   ): React.JSX.Element => {
     const key = tabIdKey(tab)
     const isActive = key === activeKey
@@ -6172,15 +6311,18 @@ function ConversationTabs(props: {
           }
         }}
         className={cn(
-          'group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md pr-1.5 pl-2 text-[13px] whitespace-nowrap select-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+          // Batch AP: Orca's tab root (getTabRootStateClasses) — a
+          // 26px pill (--pill-height) at text-xs on the pill tokens,
+          // with a transparent border holding the geometry.
+          'group flex h-pill shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-transparent pr-1.5 pl-2 text-xs whitespace-nowrap select-none [-webkit-app-region:no-drag] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
           isActive
-            ? 'bg-accent font-medium text-foreground'
-            : 'text-muted-foreground hover:text-foreground',
+            ? 'bg-pill-active-bg text-tab-active-foreground'
+            : 'bg-pill-bg text-tab-inactive-foreground hover:bg-pill-hover-bg hover:text-tab-active-foreground',
           dropKey === key && dragRef && '[box-shadow:inset_2px_0_0_var(--color-ring)]',
           dragRef && tab !== 'main' && sameTabRef(dragRef, tab) && 'opacity-50'
         )}
       >
-        <Icon className="size-4 shrink-0" />
+        {iconNode ?? <Icon className="size-3.5 shrink-0" />}
         <span
           className={cn(
             'max-w-40 truncate',
@@ -6206,8 +6348,13 @@ function ConversationTabs(props: {
               props.onClose(tab as ConversationTabRef)
             }}
             className={cn(
-              'flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
-              isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              // Orca's inactive-tab close keeps its layout slot and
+              // lets presses fall through to the tab until hover or
+              // keyboard focus (INACTIVE_TAB_CLOSE_BUTTON_CLASSES).
+              'flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:pointer-events-auto focus-visible:bg-muted focus-visible:text-foreground focus-visible:opacity-100',
+              isActive
+                ? 'opacity-100'
+                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
             )}
           >
             <X className="size-3" />
@@ -6218,21 +6365,16 @@ function ConversationTabs(props: {
   }
   return (
     <div
-      className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-chat-canvas px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      // Batch AP: the strip lives inside the AppTitlebar band now
+      // (Orca's tabs portal into the titlebar); the band carries the
+      // height, background and bottom border. Batch AK's sidebar
+      // toggle at the strip's left edge is superseded — the toggle
+      // sits in the titlebar's left segment, after the app name,
+      // where Orca puts it (BENCHMARK §41).
+      className="conversation-tabs flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       role="tablist"
       aria-label={translate('会話タブ')}
     >
-      {props.onToggleSidebar && (
-        <button
-          type="button"
-          aria-label={translate('サイドバーを切り替え')}
-          title={translate('サイドバーを切り替え')}
-          onClick={props.onToggleSidebar}
-          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
-        >
-          <PanelLeft className="size-4" />
-        </button>
-      )}
       {(() => {
         // Batch AK extension: Orca's strip separates its tabs with
         // thin dividers that step aside around the selected pill.
@@ -6240,7 +6382,22 @@ function ConversationTabs(props: {
           {
             key: 'main',
             active: activeKey === 'main',
-            node: renderTab('main', translate('Home Chat'), MessageSquare, props.mainBusy)
+            // Batch AP: Orca's bot-home tab carries the bot's face,
+            // not a generic message glyph (visible in the owner's
+            // side-by-side and the rig's top-region crop).
+            node: renderTab(
+              'main',
+              translate('Home Chat'),
+              MessageSquare,
+              props.mainBusy,
+              <BotAvatar
+                name={bot.name}
+                avatar={bot.avatar}
+                uploadSrc={props.botAvatarSrc}
+                color={bot.avatarColor}
+                className="size-4 shrink-0 rounded-full text-3xs"
+              />
+            )
           }
         ]
         for (const tab of props.tabs) {
@@ -6288,7 +6445,7 @@ function ConversationTabs(props: {
         aria-label={translate('サイド会話を追加')}
         title={translate('サイド会話を追加')}
         onClick={props.onNew}
-        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
       >
         <Plus className="size-4" />
       </button>
@@ -7401,7 +7558,7 @@ function SideChatView(props: {
           #16): a transparent strip over the transcript, the chat's
           title a centered pill; the controls at the edges stay
           clickable through pointer-events. */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-1.5 px-3">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-12 items-center gap-1.5 px-3">
         <Button
           variant="ghost"
           size="sm"
@@ -7433,7 +7590,7 @@ function SideChatView(props: {
         ) : (
           <button
             type="button"
-            className="pointer-events-auto absolute top-1/2 left-1/2 block h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 truncate rounded-full bg-popover px-3 text-[13px] font-medium text-popover-foreground shadow-md ring-1 ring-border/50"
+            className="pointer-events-auto absolute top-1/2 left-1/2 block h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 truncate rounded-full bg-(--notice-surface) px-3 text-[13px] font-medium text-popover-foreground shadow-(--bot-home-banner-shadow)"
             title={translate('タイトルを編集')}
             onClick={() => {
               setTitleDraft(props.chat.title)
@@ -7766,7 +7923,7 @@ function WorkerView(props: {
       {/* The header is Orca's overlaid title bar (batch AG, AE
           #16): a transparent strip over the transcript, the
           worker's identity a centered pill. */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-2 px-3">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-12 items-center gap-2 px-3">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -7777,7 +7934,7 @@ function WorkerView(props: {
         >
           <ArrowLeft />
         </Button>
-        <span className="pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 truncate rounded-full bg-popover px-3 shadow-md ring-1 ring-border/50">
+        <span className="pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 truncate rounded-full bg-(--notice-surface) px-3 shadow-(--bot-home-banner-shadow)">
           <Workflow className="size-4 shrink-0 text-chat-foreground-faint" />
           <span className="min-w-0 truncate text-[13px] font-medium text-popover-foreground">
             {worker?.workerName ?? translate('ワーカー')}
@@ -7804,7 +7961,7 @@ function WorkerView(props: {
         )}
       </div>
       {worker && (
-        <div className="mt-11 shrink-0 truncate px-3 pt-2 pl-12 text-xs text-chat-foreground-faint">
+        <div className="mt-12 shrink-0 truncate px-3 pt-2 pl-12 text-xs text-chat-foreground-faint">
           {worker.projectName} · {agentLabel(worker.agent)} {translate('· アカウント')}
           {props.accountLabel} {translate('· 作業場所')} {worker.workdir}
           {worker.branch ? translate(' · ブランチ {branch}', { branch: worker.branch }) : ''}
@@ -10911,6 +11068,14 @@ export default function App(): React.JSX.Element {
   /** The main process's quit gate (batch R): work is running; ask. */
   useEffect(() => {
     return window.manta.onCloseRequested(() => setCloseConfirmOpen(true))
+  }, [])
+
+  /** Batch AP: full-screen state from the main process — the
+   * titlebar's traffic-light pad exists only outside full screen,
+   * where the lights themselves are hidden. */
+  const [windowFullScreen, setWindowFullScreen] = useState(false)
+  useEffect(() => {
+    return window.manta.onFullScreen(setWindowFullScreen)
   }, [])
 
   const handleHostAppearanceChange = async (
@@ -16324,9 +16489,88 @@ export default function App(): React.JSX.Element {
     )
   }
 
+  // Batch AP: the sidebar's surface treatment, shared by the aside
+  // and the titlebar's left segment so the band reads as one piece
+  // of the sidebar.
+  const sidebarSurfaceStyle: React.CSSProperties =
+    hostAppearance?.sidebarAppearance === 'tinted' && hostAppearance.sidebarTintColor
+      ? {
+          backgroundColor: `${hostAppearance.sidebarTintColor}${Math.round(
+            (hostAppearance.sidebarTintOpacity / 100) * 255
+          )
+            .toString(16)
+            .padStart(2, '0')}`
+        }
+      : hostAppearance?.sidebarAppearance === 'translucent'
+        ? { backgroundColor: 'transparent' }
+        : {}
+
   return (
     <ChatBehaviorContext.Provider value={chatBehavior}>
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col">
+      {/* Batch AP: the window's own titlebar band (Orca's .titlebar).
+          The tab strip lives in it; the Bot panel toggle sits at its
+          right end only while the panel is closed. */}
+      <AppTitlebar
+        sidebarVisible={!sidebarHidden}
+        sidebarWidth={sidebarWidth}
+        surfaceStyle={view === 'chat' ? sidebarSurfaceStyle : {}}
+        showAppName={hostAppearance?.showTitlebarAppName ?? true}
+        onHideAppName={() =>
+          void handleHostAppearanceChange({ showTitlebarAppName: false })
+        }
+        onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
+        fullScreen={windowFullScreen}
+        showPanelToggle={
+          view === 'chat' && !!current && panelClosed.includes(current.name)
+        }
+        panelOpen={!!current && !panelClosed.includes(current.name)}
+        onTogglePanel={() => {
+          if (current) {
+            setPanelOpen(current.name, panelClosed.includes(current.name))
+          }
+        }}
+      >
+        {view === 'chat' && current && (
+          <ConversationTabs
+            bot={current}
+            botAvatarSrc={avatarSrcFor(current)}
+            tabs={currentOpenTabs}
+            chats={chats[current.name] ?? []}
+            groups={groups}
+            workers={workersByBot[current.name] ?? []}
+            activeTab={activeTab}
+            mainBusy={busy[current.name] ?? false}
+            chatBusy={chatBusy}
+            unread={tabUnread}
+            attention={currentTabAttention}
+            onActivate={(tab) => activateTab(current.name, tab)}
+            onReorder={(ref, toIndex) => {
+              setOpenTabs((prev) => ({
+                ...prev,
+                [current.name]: moveOpenTab(prev[current.name] ?? [], ref, toIndex)
+              }))
+            }}
+            onClose={(ref) =>
+              closeTab(
+                current.name,
+                ref,
+                activeTab !== 'main' &&
+                  activeTab.kind === ref.kind &&
+                  activeTab.id === ref.id
+              )
+            }
+            onNew={() => {
+              void (async () => {
+                const chatId = await handleCreateChat(current.name)
+                if (chatId) openChat(current.name, chatId)
+              })()
+            }}
+          />
+        )}
+      </AppTitlebar>
       <div className="flex min-h-0 flex-1 overflow-hidden">
       {view === 'settings' ? (
         <div className="settings-view-shell flex min-h-0 flex-1 overflow-hidden bg-background">
@@ -16848,7 +17092,7 @@ export default function App(): React.JSX.Element {
                         aria-label={translate('視覚効果を減らす')}
                       />
                     </SettingsRow>
-                    <SettingsRow label={translate('タイトルバーにアプリ名')} description={translate('オフにすると、選択中の Bot の名前がタイトルになります')}>
+                    <SettingsRow label={translate('タイトルバーにアプリ名')} description={translate('オフにすると、タイトルバーのアプリ名を隠します')}>
                       <Switch
                         checked={hostAppearance?.showTitlebarAppName ?? true}
                         onCheckedChange={(checked) =>
@@ -17006,18 +17250,7 @@ export default function App(): React.JSX.Element {
         )}
         style={{
           width: sidebarWidth,
-          ...(hostAppearance?.sidebarAppearance === 'tinted' &&
-          hostAppearance.sidebarTintColor
-            ? {
-                backgroundColor: `${hostAppearance.sidebarTintColor}${Math.round(
-                  (hostAppearance.sidebarTintOpacity / 100) * 255
-                )
-                  .toString(16)
-                  .padStart(2, '0')}`
-              }
-            : hostAppearance?.sidebarAppearance === 'translucent'
-              ? { backgroundColor: 'transparent' }
-              : {})
+          ...sidebarSurfaceStyle
         }}
       >
         {/* Batch AK: the app-level nav block. Orca's sidebar opens
@@ -17030,16 +17263,16 @@ export default function App(): React.JSX.Element {
             anatomy. The duplicate in-sidebar "Manta" heading that
             used to sit above this is gone: the window title already
             names the app (owner screenshot, 2026-12-08). */}
-        <div className="shrink-0 px-1 pt-2">
+        <div className="shrink-0 px-2 pt-2 pb-1">
           <button
             type="button"
             onClick={() => {
               setSettingsPage('automations')
               setView('settings')
             }}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-[13px] text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-medium tracking-tight text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-foreground/8 hover:text-foreground"
           >
-            <CalendarClock className="size-4 shrink-0" />
+            <CalendarClock className="size-4 shrink-0" strokeWidth={1.75} />
             {translate('自動化')}
           </button>
         </div>
@@ -17561,43 +17794,8 @@ export default function App(): React.JSX.Element {
           )
         })()}
       <div className="flex min-w-0 flex-1 flex-col">
-        {current && (
-          <ConversationTabs
-            bot={current}
-            tabs={currentOpenTabs}
-            chats={chats[current.name] ?? []}
-            groups={groups}
-            workers={workersByBot[current.name] ?? []}
-            activeTab={activeTab}
-            mainBusy={busy[current.name] ?? false}
-            chatBusy={chatBusy}
-            unread={tabUnread}
-            attention={currentTabAttention}
-            onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
-            onActivate={(tab) => activateTab(current.name, tab)}
-            onReorder={(ref, toIndex) => {
-              setOpenTabs((prev) => ({
-                ...prev,
-                [current.name]: moveOpenTab(prev[current.name] ?? [], ref, toIndex)
-              }))
-            }}
-            onClose={(ref) =>
-              closeTab(
-                current.name,
-                ref,
-                activeTab !== 'main' &&
-                  activeTab.kind === ref.kind &&
-                  activeTab.id === ref.id
-              )
-            }
-            onNew={() => {
-              void (async () => {
-                const chatId = await handleCreateChat(current.name)
-                if (chatId) openChat(current.name, chatId)
-              })()
-            }}
-          />
-        )}
+      {/* Batch AP: the tab strip moved into the AppTitlebar band
+          above; this column is the chat pane alone now. */}
       <main className="flex min-h-0 min-w-0 flex-1 bg-chat-canvas">
         {activeGroup ? (
           <div
@@ -17835,22 +18033,32 @@ export default function App(): React.JSX.Element {
         ) : current ? (
           <>
           <div
-            className="chat-appearance relative flex min-w-0 flex-1 flex-col"
+            className="chat-appearance relative flex min-w-0 flex-1 flex-col @container"
             style={chatAppearanceStyle}
             {...mainDrop.dropProps}
           >
             {mainDrop.dragActive && <DropAttachOverlay />}
-            <div className="chat-header pointer-events-none absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-1.5 px-3">
+            <div className="chat-header pointer-events-none absolute inset-x-0 top-0 z-20 flex h-12 items-center gap-1.5 px-3">
               {/* Identity chip: Orca's BotHomeBanner pill (avatar + name +
                   status note), centered over the pane as an overlaid
                   title bar (batch AG, AE #16 — the bar form this
                   replaced was AE's recorded deviation). The strip is
                   transparent and click-through except its controls;
                   the transcript insets below it. Opening the pill
-                  opens the bot's panel on Activity, as Orca's does. */}
+                  opens the bot's panel on Activity, as Orca's does.
+                  Batch AP: the pill's surface is Orca's exactly —
+                  --notice-surface with the --bot-home-banner-shadow
+                  token (the ring-1/shadow-md approximation is gone),
+                  a 24px avatar, and the pill sits 8px below the pane
+                  top (the 48px strip centers it there), hiding when
+                  the pane narrows to Orca's 264px cutoff. The strip
+                  no longer carries a settings gear or a panel toggle:
+                  Orca's pane header has neither — bot settings open
+                  from the panel's own header gear, and the panel
+                  toggle lives in the titlebar (BENCHMARK §41). */}
               <button
                 type="button"
-                className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-popover py-0.5 pr-3 pl-1 shadow-md ring-1 ring-border/50 hover:bg-popover focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-(--notice-surface) pr-3 pl-1 shadow-(--bot-home-banner-shadow) @max-[264px]:hidden focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                 aria-label={translate('{name} のパネルを開く', { name: current.name })}
                 onClick={() => {
                   setPanelTab('activity')
@@ -17863,7 +18071,7 @@ export default function App(): React.JSX.Element {
                     avatar={current.avatar}
                     uploadSrc={avatarSrcFor(current)}
                     color={current.avatarColor}
-                    className="size-7 rounded-full"
+                    className="size-6 rounded-full"
                   />
                   {(botAttention(current) || failures[current.name]) && (
                     <span
@@ -17906,7 +18114,7 @@ export default function App(): React.JSX.Element {
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant="ghost"
-                    size="sm"
+                    size="xs"
                     className="account-menu-trigger pointer-events-auto shrink-0 text-muted-foreground"
                     aria-label={translate('アカウント')}
                     title={translate('アカウント')}
@@ -17984,32 +18192,12 @@ export default function App(): React.JSX.Element {
                     {translate('アカウント管理…')}</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={translate('設定')}
-                title={translate('設定')}
-                className="pointer-events-auto"
-                onClick={() => openBotSettings(current.name)}
-              >
-                <Settings />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={translate('Bot パネル')}
-                title={translate('Bot パネル')}
-                aria-pressed={!panelClosed.includes(current.name)}
-                className={cn(
-                  'pointer-events-auto',
-                  !panelClosed.includes(current.name) && 'bg-accent'
-                )}
-                onClick={() =>
-                  setPanelOpen(current.name, panelClosed.includes(current.name))
-                }
-              >
-                <PanelRight />
-              </Button>
+              {/* Batch AP: no settings gear and no panel toggle in
+                  this strip (see the pill's note above). The account
+                  menu above stays — it is the one place the login
+                  actions always live (the auth-fix invariant), a
+                  recorded Manta-side need Orca meets elsewhere;
+                  BENCHMARK §41. */}
             </div>
             <div className="relative min-h-0 flex-1">
               {mainFind.open && <FindBar find={mainFind} />}
@@ -19264,12 +19452,22 @@ export default function App(): React.JSX.Element {
               {translate('新規 Bot')}</Button>
           </div>
         )}
-        {current && !panelClosed.includes(current.name) && (
+      </main>
+      </div>
+        </>
+      )}
+      </div>
+      </div>
+        {/* Batch AP: the Bot panel is a full-height sibling of the
+            content column now (Orca's RightSidebar), so its top
+            strip lines up with the titlebar band. */}
+        {view === 'chat' && current && !panelClosed.includes(current.name) && (
           <BotPanel
             bot={current}
             width={panelWidth}
             onResizePanel={setPanelWidth}
             onCommitPanelWidth={commitPanelWidth}
+            onClosePanel={() => setPanelOpen(current.name, false)}
             avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
             onTabChange={(tab) => {
@@ -19345,10 +19543,6 @@ export default function App(): React.JSX.Element {
             }}
           />
         )}
-      </main>
-      </div>
-        </>
-      )}
       </div>
       {view === 'chat' && current && (
         <UsageStrip
