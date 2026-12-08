@@ -1407,10 +1407,12 @@
   text-decoration: underline;
 }
 
+/* Orca's transcript blockquote, document variant (batch AM):
+   my-3, a 2px bar in the theme border at 70%, ps-3, muted text. */
 .markdown blockquote {
-  margin: 0 0 0.6em;
+  margin: 0.75em 0;
   padding-left: 12px;
-  border-left: 2px solid var(--chat-user-border);
+  border-left: 2px solid color-mix(in srgb, var(--border) 70%, transparent);
   color: var(--chat-foreground-faint);
 }
 

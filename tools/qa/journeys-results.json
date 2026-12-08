@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T04:18:17.709Z",
+  "generatedAt": "2026-12-08T07:45:34.202Z",
   "harnessError": null,
   "journeys": [
     {
@@ -98,6 +98,12 @@
         },
         {
           "journey": "c",
+          "step": "open the memory page",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "c",
           "step": "open the fact editor",
           "ok": true,
           "notes": []
@@ -129,6 +135,12 @@
         {
           "journey": "d",
           "step": "open the bot settings page",
+          "ok": true,
+          "notes": []
+        },
+        {
+          "journey": "d",
+          "step": "open the schedules page",
           "ok": true,
           "notes": []
         },

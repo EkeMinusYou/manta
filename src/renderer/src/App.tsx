@@ -66,6 +66,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Reply,
   RotateCcw,
   Search,
   Settings,
@@ -103,6 +104,16 @@ import {
   botGroupDraftAudience,
   botGroupMentionSegments
 } from '@shared/group-mentions'
+import {
+  appendSelectionQuote,
+  formatSelectionQuote,
+  replyExcerpt,
+  replyQuoteOf,
+  withReplyContext,
+  type ReplyTarget
+} from '@shared/reply-quote'
+import { composerLines, type ComposerLine } from '@shared/composer-markdown'
+import { isLongPaste, PASTED_TEXT_FILE_NAME } from '@shared/composer-paste'
 import {
   arrangeBotSidebarEntries,
   botTreeWorkerWindow,
@@ -2189,7 +2200,46 @@ function applyComposerMarkdownKey(
   return false
 }
 
-function MarkdownMessage(props: { text: string }): React.JSX.Element {
+/**
+ * remark plugin (batch AM): single newlines become line breaks.
+ * Orca renders chat Markdown with remark-breaks so a message keeps
+ * the line shape its author typed; Manta's dependency set has no
+ * remark-breaks, so the transform is hand-rolled here — split `text`
+ * nodes on newlines and interleave `break` nodes. Code nodes carry
+ * their text in `value` with no children, so fenced and inline code
+ * are never touched. Used for the owner's messages (see
+ * UserMessageText); assistant rendering is unchanged.
+ */
+function remarkLineBreaks() {
+  interface LooseNode {
+    type?: string
+    value?: string
+    children?: LooseNode[]
+  }
+  const visit = (node: LooseNode): void => {
+    if (!Array.isArray(node.children)) return
+    const next: LooseNode[] = []
+    for (const child of node.children) {
+      if (
+        child.type === 'text' &&
+        typeof child.value === 'string' &&
+        child.value.includes('\n')
+      ) {
+        child.value.split('\n').forEach((part, index) => {
+          if (index > 0) next.push({ type: 'break' })
+          if (part !== '') next.push({ type: 'text', value: part })
+        })
+      } else {
+        visit(child)
+        next.push(child)
+      }
+    }
+    node.children = next
+  }
+  return (tree: LooseNode): void => visit(tree)
+}
+
+function MarkdownMessage(props: { text: string; userText?: boolean }): React.JSX.Element {
   // Inline visuals (batch R; Orca's §4 row): while off, an image in
   // a message renders as its alt text with the destination named,
   // instead of loading inline.
@@ -2197,7 +2247,7 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={props.userText ? [remarkGfm, remarkLineBreaks] : [remarkGfm]}
         components={{
           a: ({ href, children }) => (
             <LinkPeek href={href} enabled={behavior.linkPreviews}>
@@ -2243,13 +2293,68 @@ function MarkdownMessage(props: { text: string }): React.JSX.Element {
 }
 
 /**
- * The owner's own message text (batch AI, D1): bare URLs become
- * links carrying the hover peek, as assistant Markdown links do
- * through MarkdownMessage's `a` renderer.
+ * The compact reply chip (batch AM, Orca's NativeChatReplyQuote):
+ * a Reply glyph, who the message answers, and the quoted words —
+ * one excerpt line in the bubble (the full excerpt rides the title),
+ * the whole excerpt in the composer's target chip. With `onClear`
+ * it is the composer's chip and the × cancels the reply.
+ */
+function ReplyQuoteChip(props: {
+  author: 'agent' | 'user'
+  label: string | null
+  excerpt: string
+  onClear?: () => void
+}): React.JSX.Element {
+  const firstLine = props.excerpt.split('\n')[0] ?? ''
+  return (
+    <div
+      className="reply-quote-chip mb-1.5 flex items-start gap-1.5 rounded-md bg-foreground/5 px-2 py-1"
+      title={props.excerpt}
+    >
+      <Reply className="mt-0.5 size-3 shrink-0 text-chat-foreground-faint" />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="text-xs font-medium text-chat-foreground">
+          {props.author === 'agent' && props.label
+            ? translate('{name} への返信', { name: props.label })
+            : translate('自分のメッセージへの返信')}
+        </span>
+        {firstLine && (
+          <span className="truncate text-xs text-chat-foreground-faint">{firstLine}</span>
+        )}
+      </span>
+      {props.onClear && (
+        <button
+          type="button"
+          aria-label={translate('返信を取り消す')}
+          title={translate('返信を取り消す')}
+          onClick={props.onClear}
+          className="flex size-4 shrink-0 items-center justify-center rounded text-chat-foreground-faint hover:bg-foreground/10 hover:text-chat-foreground"
+        >
+          <X className="size-3" />
+        </button>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The owner's own message text (batch AM; batch AI's linkified plain
+ * text before it): Orca renders user messages as full Markdown, so a
+ * quote the owner writes shows as a quote — with remark-breaks
+ * keeping single newlines, and MarkdownMessage's `a` renderer still
+ * carrying the link peek bare URLs get through GFM autolinking. A
+ * reply prefix (shared/reply-quote) reads back into the compact
+ * chip over the rest of the message.
  */
 function UserMessageText(props: { text: string }): React.JSX.Element {
-  const behavior = useContext(ChatBehaviorContext)
-  return <LinkifiedText text={props.text} enabled={behavior.linkPreviews} />
+  const quote = replyQuoteOf(props.text)
+  if (!quote) return <MarkdownMessage text={props.text} userText />
+  return (
+    <>
+      <ReplyQuoteChip author={quote.author} label={quote.label} excerpt={quote.excerpt} />
+      {quote.rest !== '' && <MarkdownMessage text={quote.rest} userText />}
+    </>
+  )
 }
 
 /** A clock time (HH:mm) for a message's hover timestamp. */
@@ -2267,7 +2372,12 @@ function formatTime(iso: string | undefined): string {
  * actions): a copy button and the time, hung under the row and shown
  * while the row is hovered (the row carries the `group` class).
  */
-function MessageActions(props: { text: string; at?: string }): React.JSX.Element {
+function MessageActions(props: {
+  text: string
+  at?: string
+  /** Set this message as the composer's reply target (batch AM). */
+  onReply?: () => void
+}): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = (): void => {
     void navigator.clipboard
@@ -2289,6 +2399,17 @@ function MessageActions(props: { text: string; at?: string }): React.JSX.Element
       >
         {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
       </button>
+      {props.onReply && (
+        <button
+          type="button"
+          aria-label={translate('返信')}
+          title={translate('返信')}
+          onClick={props.onReply}
+          className="flex size-5 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+        >
+          <Reply className="size-3" />
+        </button>
+      )}
       {props.at && (
         <span className="text-xs text-chat-foreground-faint">{formatTime(props.at)}</span>
       )}
@@ -6242,6 +6363,8 @@ function SideChatTranscript(props: {
   items: ChatItem[]
   busy: boolean
   onToggleTool: (id: string) => void
+  /** Set a message as this chat's reply target (batch AM). */
+  onReply?: (item: ChatItem) => void
   /** The find-in-chat current row (batch R), or null when no match is current. */
   findCurrentRow?: number | null
 }): React.JSX.Element {
@@ -6307,7 +6430,7 @@ function SideChatTranscript(props: {
               )}
             >
               <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                <div className="break-words whitespace-pre-wrap">
+                <div className="break-words">
                   <UserMessageText text={item.text} />
                 </div>
                 {item.attachments && item.attachments.length > 0 && (
@@ -6324,7 +6447,11 @@ function SideChatTranscript(props: {
                   </div>
                 )}
               </div>
-              <MessageActions text={item.text} at={item.at} />
+              <MessageActions
+                text={item.text}
+                at={item.at}
+                onReply={props.onReply ? () => props.onReply?.(item) : undefined}
+              />
             </div>
           )
         }
@@ -6333,6 +6460,7 @@ function SideChatTranscript(props: {
             <div
               key={index}
               data-find-current={findCurrent || undefined}
+              data-quote-source
               className={cn(
                 'group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text',
                 findRowClass(findCurrent)
@@ -6341,7 +6469,11 @@ function SideChatTranscript(props: {
               {item.text ? (
                 <>
                   <MarkdownMessage text={item.text} />
-                  <MessageActions text={item.text} at={item.at} />
+                  <MessageActions
+                    text={item.text}
+                    at={item.at}
+                    onReply={props.onReply ? () => props.onReply?.(item) : undefined}
+                  />
                 </>
               ) : props.busy ? (
                 <span className="text-chat-foreground-faint">…</span>
@@ -6663,6 +6795,299 @@ function droppedFilePaths(files: File[]): string[] {
 }
 
 /**
+ * The composer paste intake (batch AM, Orca's paste rules): pasted
+ * files and images become attachments — by path when the clipboard
+ * file has one, by staged bytes when it does not (a copied image);
+ * a paste of 32 KiB or more becomes a "Pasted text" file instead of
+ * landing in the draft. Returns true when the paste was consumed
+ * (the caller then skips the default paste). In group rooms
+ * (`botName` null) attachments arrive as source paths, the room's
+ * own intake shape.
+ */
+async function handleComposerPaste(
+  event: React.ClipboardEvent,
+  targets: {
+    botName: string | null
+    onAttachments: (attachments: SessionAttachment[]) => void
+    onSourcePaths?: (files: { path: string; name: string }[]) => void
+  }
+): Promise<boolean> {
+  const clipboard = event.clipboardData
+  if (!clipboard) return false
+  const files = Array.from(clipboard.files ?? [])
+  if (files.length > 0) {
+    event.preventDefault()
+    const staged: SessionAttachment[] = []
+    const sourcePaths: { path: string; name: string }[] = []
+    const localPaths: string[] = []
+    for (const file of files) {
+      let path = ''
+      try {
+        path = window.manta.getPathForFile(file)
+      } catch {
+        path = ''
+      }
+      if (path) {
+        if (targets.botName) localPaths.push(path)
+        else sourcePaths.push({ path, name: file.name })
+        continue
+      }
+      try {
+        const data = await file.arrayBuffer()
+        if (targets.botName) {
+          staged.push(
+            await window.manta.stageAttachmentData(
+              targets.botName,
+              file.name || 'pasted-image.png',
+              data
+            )
+          )
+        } else {
+          const temp = await window.manta.stageTempFile(
+            file.name || 'pasted-file',
+            data
+          )
+          sourcePaths.push({ path: temp, name: file.name || 'pasted-file' })
+        }
+      } catch {
+        // A file that will not stage simply does not attach.
+      }
+    }
+    if (targets.botName && localPaths.length > 0) {
+      try {
+        staged.push(...(await window.manta.stageAttachments(targets.botName, localPaths)))
+      } catch {
+        // Same contract as the drop intake: what staged is what shows.
+      }
+    }
+    if (staged.length > 0) targets.onAttachments(staged)
+    if (sourcePaths.length > 0) targets.onSourcePaths?.(sourcePaths)
+    return true
+  }
+  const text = clipboard.getData('text/plain')
+  if (text && isLongPaste(text)) {
+    event.preventDefault()
+    try {
+      if (targets.botName) {
+        const attachment = await window.manta.stagePastedText(targets.botName, text)
+        targets.onAttachments([attachment])
+      } else {
+        const path = await window.manta.stageTempFile(
+          PASTED_TEXT_FILE_NAME,
+          new TextEncoder().encode(text).buffer as ArrayBuffer
+        )
+        targets.onSourcePaths?.([{ path, name: PASTED_TEXT_FILE_NAME }])
+      }
+    } catch {
+      // Staging failed: the paste is still consumed — a 32 KiB wall
+      // of text in the draft is the outcome the rule exists to avoid.
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * The composer's live-Markdown backdrop (batch AM): Orca decorates
+ * the draft in its ProseMirror composer — headings grow, quote
+ * lines gain a bar and mute, marks style with faint delimiters,
+ * fences read as code. Manta's composers are textareas, whose caret
+ * model forbids touching the text layout, so the same reading
+ * (shared/composer-markdown) is painted on a backdrop behind the
+ * textarea and the textarea's own text goes transparent. Two
+ * adaptations, both forced by the textarea (BENCHMARK §38): markers
+ * stay visible but faint (Orca hides them off the caret line, which
+ * would shift glyphs against the caret), and a quote line's text is
+ * not indented (the bar rides in the padding gutter instead), so
+ * the caret always sits exactly on the glyph it edits.
+ *
+ * The caller mirrors the textarea's text metrics in
+ * `metricsClassName`, syncs scroll through `innerRef`, and hides
+ * the backdrop while an IME composition is live (the composing text
+ * must show as the textarea renders it).
+ */
+function ComposerBackdrop(props: {
+  text: string
+  metricsClassName: string
+  /** The quote bar's offset from the text's left edge (gutter side). */
+  barLeft: number
+  innerRef?: React.RefObject<HTMLDivElement | null>
+  className?: string
+}): React.JSX.Element {
+  const lines = composerLines(props.text)
+  const rawLines = props.text.replace(/\r\n?/g, '\n').split('\n')
+  return (
+    <div
+      aria-hidden
+      className={cn(
+        'composer-backdrop pointer-events-none absolute inset-0 overflow-hidden',
+        props.className
+      )}
+    >
+      <div
+        ref={props.innerRef}
+        className={cn('whitespace-pre-wrap break-words', props.metricsClassName)}
+      >
+        {lines.map((line, index) => (
+          <ComposerBackdropLine
+            key={index}
+            text={rawLines[index] ?? ''}
+            line={line}
+            barLeft={props.barLeft}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+const BACKDROP_FAINT = 'text-chat-foreground-faint'
+const BACKDROP_MARK_CLASS: Record<string, string> = {
+  strong: 'font-semibold text-chat-foreground-strong',
+  emphasis: 'italic',
+  strike: 'line-through',
+  code: 'rounded-[3px] bg-foreground/10 px-0.5 font-mono text-[0.95em]'
+}
+
+function ComposerBackdropLine(props: {
+  text: string
+  line: ComposerLine
+  barLeft: number
+}): React.JSX.Element {
+  const { text, line } = props
+  // Paint order: the line marker and each mark's delimiters faint,
+  // mark contents styled. Intervals clip against what is already
+  // painted, so an overlap (a mark touching the marker) can never
+  // double-paint a glyph.
+  const intervals: { from: number; to: number; className?: string }[] = []
+  if (line.marker) {
+    intervals.push({ from: line.marker.from, to: line.marker.to, className: BACKDROP_FAINT })
+  }
+  for (const mark of line.marks) {
+    intervals.push({ from: mark.from, to: mark.from + mark.open, className: BACKDROP_FAINT })
+    intervals.push({
+      from: mark.from + mark.open,
+      to: mark.to - mark.close,
+      className: BACKDROP_MARK_CLASS[mark.kind]
+    })
+    intervals.push({ from: mark.to - mark.close, to: mark.to, className: BACKDROP_FAINT })
+  }
+  intervals.sort((a, b) => a.from - b.from)
+  const nodes: React.ReactNode[] = []
+  let cursor = 0
+  let key = 0
+  const push = (from: number, to: number, className?: string): void => {
+    if (to <= from) return
+    nodes.push(
+      <span key={key++} className={className}>
+        {text.slice(from, to)}
+      </span>
+    )
+  }
+  for (const interval of intervals) {
+    if (interval.to <= cursor) continue
+    const from = Math.max(interval.from, cursor)
+    push(cursor, from)
+    push(from, interval.to, interval.className)
+    cursor = interval.to
+  }
+  push(cursor, text.length)
+  const lineClass = cn(
+    'relative',
+    line.style === 'heading1' && 'text-[1.2857em] font-semibold text-chat-foreground-strong',
+    line.style === 'heading2' && 'text-[1.1429em] font-semibold text-chat-foreground-strong',
+    line.style === 'heading3' && 'text-[1.0714em] font-semibold text-chat-foreground-strong',
+    line.style === 'quote' && 'text-chat-foreground-faint',
+    line.style === 'code' && 'bg-foreground/[0.05] font-mono',
+    line.style === 'fence' && 'bg-foreground/[0.05] font-mono text-chat-foreground-faint',
+    line.style === 'rule' && 'text-chat-foreground-faint'
+  )
+  return (
+    <div className={lineClass}>
+      {line.style === 'quote' && (
+        <span
+          className="absolute top-0 bottom-0 w-[2px] bg-border"
+          style={{ left: props.barLeft }}
+        />
+      )}
+      {line.style === 'rule' && (
+        <span className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-chat-foreground-faint/50" />
+      )}
+      {nodes.length > 0 ? nodes : '​'}
+    </div>
+  )
+}
+
+/**
+ * The selection-quote popover (batch AM, Orca's
+ * SelectionAddToChatPopover): when a selection settles inside an
+ * assistant message (marked `data-quote-source`), a small
+ * "add to chat" action floats over the selection's top edge;
+ * choosing it appends the selection to the draft as a Markdown
+ * quote. The host renders one over each transcript surface and
+ * wires `onAdd` to that surface's composer.
+ */
+function SelectionQuotePopover(props: {
+  containerRef: React.RefObject<HTMLElement | null>
+  onAdd: (text: string) => void
+}): React.JSX.Element | null {
+  const [offer, setOffer] = useState<{ text: string; x: number; y: number } | null>(null)
+  useEffect(() => {
+    const read = (): void => {
+      const container = props.containerRef.current
+      const selection = window.getSelection()
+      if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) {
+        setOffer(null)
+        return
+      }
+      const range = selection.getRangeAt(0)
+      const anchor = range.commonAncestorContainer
+      const anchorEl =
+        anchor instanceof Element ? anchor : (anchor.parentElement ?? null)
+      if (!anchorEl || !container.contains(anchorEl) || !anchorEl.closest('[data-quote-source]')) {
+        setOffer(null)
+        return
+      }
+      const text = selection.toString()
+      if (text.trim() === '') {
+        setOffer(null)
+        return
+      }
+      const rect = range.getBoundingClientRect()
+      setOffer({ text, x: rect.left + rect.width / 2, y: rect.top })
+    }
+    const onMouseUp = (): void => read()
+    const onSelectionChange = (): void => {
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed) setOffer(null)
+    }
+    document.addEventListener('mouseup', onMouseUp)
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('mouseup', onMouseUp)
+      document.removeEventListener('selectionchange', onSelectionChange)
+    }
+  }, [props.containerRef])
+  if (!offer) return null
+  return (
+    <button
+      type="button"
+      className="selection-quote-popover fixed z-50 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full bg-popover px-2.5 py-1 text-xs font-medium text-popover-foreground shadow-md ring-1 ring-border/50"
+      style={{ left: offer.x, top: offer.y - 6 }}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => {
+        props.onAdd(offer.text)
+        window.getSelection()?.removeAllRanges()
+        setOffer(null)
+      }}
+    >
+      <Reply className="size-3" />
+      {translate('チャットに追加')}
+    </button>
+  )
+}
+
+/**
  * One bot's side chat (batch K, G10): its own conversation — own
  * journal stream, own provider session — beside the home chat. The
  * header returns to the home conversation; the composer is the
@@ -6736,6 +7161,11 @@ function SideChatView(props: {
   // The prompt suggestion (batch AG): this chat's newest sent prompt.
   const suggestion = draft === '' ? latestPromptSuggestion(props.items) : null
   const [pendingAttachments, setPendingAttachments] = useState<SessionAttachment[]>([])
+  // The reply target (batch AM): this chat's own, like its draft.
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
+  const [composing, setComposing] = useState(false)
+  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -6753,8 +7183,11 @@ function SideChatView(props: {
     if (el) el.scrollTop = el.scrollHeight
   }, [props.items, props.approvals, props.questions])
   const send = (): void => {
-    const text = draft.trim()
-    if (!text) return
+    const trimmed = draft.trim()
+    if (!trimmed) return
+    // A reply target quotes itself into the sent text (batch AM).
+    const text = withReplyContext(trimmed, replyTarget)
+    setReplyTarget(null)
     const attachments = pendingAttachments
     setDraft('')
     setPendingAttachments([])
@@ -6784,7 +7217,7 @@ function SideChatView(props: {
       isDefaultSideChatTitle(props.chat.title) &&
       !ownItems.some((item) => item.kind === 'message' && item.role === 'user')
     ) {
-      props.onRename(truncateGraphemes(text, 40))
+      props.onRename(truncateGraphemes(trimmed, 40))
     }
     props.onSend(text, attachments)
   }
@@ -6864,6 +7297,13 @@ function SideChatView(props: {
       </div>
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
+        <SelectionQuotePopover
+          containerRef={scrollRef}
+          onAdd={(text) => {
+            setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+            textareaRef.current?.focus()
+          }}
+        />
         <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
             {props.items.length === 0 && (
@@ -6876,6 +7316,15 @@ function SideChatView(props: {
               items={props.items}
               busy={props.busy}
               onToggleTool={props.onToggleTool}
+              onReply={(item) => {
+                if (item.kind !== 'message') return
+                setReplyTarget({
+                  author: item.role === 'user' ? 'user' : 'agent',
+                  excerpt: replyExcerpt(item.text),
+                  label: props.bot.name
+                })
+                textareaRef.current?.focus()
+              }}
               findCurrentRow={find.currentRow}
             />
             {props.approvals.map((approval) => (
@@ -6905,12 +7354,69 @@ function SideChatView(props: {
               setPendingAttachments((prev) => prev.filter((entry) => entry.path !== path))
             }
           />
+          {replyTarget && (
+            <ReplyQuoteChip
+              author={replyTarget.author}
+              label={replyTarget.label}
+              excerpt={replyTarget.excerpt}
+              onClear={() => setReplyTarget(null)}
+            />
+          )}
           <div className="flex items-end gap-1.5">
+            <button
+              type="button"
+              className="attach-button flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              aria-label={translate('ファイルを添付')}
+              title={translate('ファイルを添付')}
+              onClick={() => {
+                void window.manta
+                  .pickAttachments(props.bot.name)
+                  .then((staged) =>
+                    setPendingAttachments((prev) => [...prev, ...staged])
+                  )
+                  .catch(() => {})
+              }}
+            >
+              <Paperclip className="size-4" />
+            </button>
             <div className="relative min-w-0 flex-1">
+              {behavior.composerMarkdown && (
+                <ComposerBackdrop
+                  text={draft}
+                  metricsClassName="px-3 py-2 text-base md:text-sm"
+                  barLeft={-8}
+                  innerRef={backdropInnerRef}
+                  className={composing ? 'invisible' : undefined}
+                />
+              )}
               <Textarea
+                ref={textareaRef}
                 value={draft}
                 spellCheck={behavior.composerSpellcheck}
                 onChange={(e) => setDraft(e.target.value)}
+                onScroll={(e) => {
+                  const inner = backdropInnerRef.current
+                  if (inner) {
+                    inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
+                  }
+                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onPaste={(e) => {
+                  void handleComposerPaste(e, {
+                    botName: props.bot.name,
+                    onAttachments: (staged) =>
+                      setPendingAttachments((prev) => [...prev, ...staged])
+                  })
+                }}
+                style={
+                  behavior.composerMarkdown && !composing
+                    ? {
+                        color: 'transparent',
+                        caretColor: 'var(--chat-foreground-strong)'
+                      }
+                    : undefined
+                }
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return
                   // The suggestion's accept keys (batch AG): Tab or
@@ -7042,6 +7548,9 @@ function WorkerView(props: {
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [queuedNote, setQueuedNote] = useState(false)
+  const [composing, setComposing] = useState(false)
+  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const behavior = useContext(ChatBehaviorContext)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const read = props.read
   const worker = read?.worker ?? props.worker
@@ -7325,21 +7834,48 @@ function WorkerView(props: {
               <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
                 {translate('メッセージは送信待ちに並んでいます。')}</div>
             )}
-            <textarea
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' || event.shiftKey) return
-                if (event.nativeEvent.isComposing) return
-                event.preventDefault()
-                void send()
-              }}
-              placeholder={translate('{name} へのメッセージ', {
-                name: worker?.workerName ?? translate('ワーカー')
-              })}
-              rows={2}
-              className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
-            />
+            <div className="relative">
+              {behavior.composerMarkdown && (
+                <ComposerBackdrop
+                  text={draft}
+                  metricsClassName="px-2 pt-1.5 text-sm"
+                  barLeft={-5}
+                  innerRef={backdropInnerRef}
+                  className={composing ? 'invisible' : undefined}
+                />
+              )}
+              <textarea
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onScroll={(event) => {
+                  const inner = backdropInnerRef.current
+                  if (inner) {
+                    inner.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`
+                  }
+                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.shiftKey) return
+                  if (event.nativeEvent.isComposing) return
+                  event.preventDefault()
+                  void send()
+                }}
+                placeholder={translate('{name} へのメッセージ', {
+                  name: worker?.workerName ?? translate('ワーカー')
+                })}
+                rows={2}
+                style={
+                  behavior.composerMarkdown && !composing
+                    ? {
+                        color: 'transparent',
+                        caretColor: 'var(--chat-foreground-strong)'
+                      }
+                    : undefined
+                }
+                className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+              />
+            </div>
             {sendError && (
               <div className="worker-send-error px-2 text-xs text-destructive">
                 {sendError}
@@ -7403,6 +7939,14 @@ function GroupView(props: {
   // names, not staged rows — the room owns no folder, and each
   // responder's staged copy is made from the source at delivery.
   const [pendingFiles, setPendingFiles] = useState<{ path: string; name: string }[]>([])
+  // Mention completion (batch AM): the caret position drives the
+  // @ query; the menu mirrors the main composer's slash picker.
+  const [caret, setCaret] = useState<number | null>(null)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [mentionDismissed, setMentionDismissed] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const behavior = useContext(ChatBehaviorContext)
   // Find in this room (batch R): frontmost while mounted.
@@ -7482,6 +8026,58 @@ function GroupView(props: {
   const recipientCatalog = recipient
     ? (props.catalogs[recipient.name] ?? null)
     : null
+  // The mention being typed at the caret (batch AM): an `@` at the
+  // parser's own boundary (shared/group-mentions' MENTION_START —
+  // not preceded by a letter, number, `_`, `.` or `@`), with no
+  // whitespace between it and the caret. Completing inserts the
+  // full name, which the parser always reads unambiguously.
+  const mentionQuery = ((): { start: number; query: string } | null => {
+    if (caret === null) return null
+    const before = draft.slice(0, caret)
+    const at = before.lastIndexOf('@')
+    if (at < 0) return null
+    const query = before.slice(at + 1)
+    if (/\s/.test(query) || query.includes('@')) return null
+    const prev = at > 0 ? (before[at - 1] ?? '') : ''
+    if (prev !== '' && /[\p{L}\p{N}_.@]/u.test(prev)) return null
+    return { start: at, query }
+  })()
+  const mentionCandidates: { name: string; bot: BotSummary | null }[] = (() => {
+    if (!mentionQuery) return []
+    const query = mentionQuery.query.toLowerCase()
+    const members = memberBots
+      .filter((bot) => bot.name.toLowerCase().includes(query))
+      .sort((a, b) => {
+        const aPrefix = a.name.toLowerCase().startsWith(query) ? 0 : 1
+        const bPrefix = b.name.toLowerCase().startsWith(query) ? 0 : 1
+        return aPrefix - bPrefix
+      })
+      .map((bot) => ({ name: bot.name, bot: bot as BotSummary | null }))
+    if ('everyone'.startsWith(query)) {
+      members.push({ name: 'everyone', bot: null })
+    }
+    return members
+  })()
+  const mentionOpen =
+    mentionQuery !== null &&
+    mentionCandidates.length > 0 &&
+    mentionDismissed !== draft.slice(0, caret ?? 0)
+  const pickMention = (candidate: { name: string }): void => {
+    if (!mentionQuery || caret === null) return
+    const insert = `@${candidate.name} `
+    const next = draft.slice(0, mentionQuery.start) + insert + draft.slice(caret)
+    setDraft(next)
+    const nextCaret = mentionQuery.start + insert.length
+    setCaret(nextCaret)
+    setMentionIndex(0)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(nextCaret, nextCaret)
+      }
+    })
+  }
   return (
     <div className="relative flex min-h-0 flex-1 flex-col" {...drop.dropProps}>
       {drop.dragActive && <DropAttachOverlay />}
@@ -7641,7 +8237,45 @@ function GroupView(props: {
         </div>
       )}
       <div className="shrink-0 px-3 pb-3">
-        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+        <div className="relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          {mentionOpen && (
+            <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
+              {mentionCandidates.map((candidate, candidateIndex) => (
+                <button
+                  key={candidate.name}
+                  type="button"
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
+                    candidateIndex === mentionIndex && 'bg-accent'
+                  )}
+                  onMouseEnter={() => setMentionIndex(candidateIndex)}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    pickMention(candidate)
+                  }}
+                >
+                  {candidate.bot ? (
+                    <BotAvatar
+                      name={candidate.bot.name}
+                      avatar={candidate.bot.avatar}
+                      color={candidate.bot.avatarColor}
+                      className="size-5 shrink-0 rounded-full"
+                    />
+                  ) : (
+                    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/5">
+                      <Users className="size-3" />
+                    </span>
+                  )}
+                  <span className="shrink-0 font-medium text-popover-foreground">
+                    @{candidate.name}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                    {candidate.bot ? candidate.bot.purpose : translate('部屋の全員')}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <AttachmentChips
             attachments={pendingFiles}
             onRemove={(path) =>
@@ -7649,28 +8283,100 @@ function GroupView(props: {
             }
           />
           <div className="flex items-end gap-1.5">
-            <Textarea
-              value={draft}
-              spellCheck={behavior.composerSpellcheck}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return
-                if (
-                  behavior.composerMarkdown &&
-                  applyComposerMarkdownKey(e, draft, setDraft)
-                ) {
-                  return
+            <div className="relative min-w-0 flex-1">
+              {behavior.composerMarkdown && (
+                <ComposerBackdrop
+                  text={draft}
+                  metricsClassName="px-3 py-2 text-base md:text-sm"
+                  barLeft={-8}
+                  innerRef={backdropInnerRef}
+                  className={composing ? 'invisible' : undefined}
+                />
+              )}
+              <Textarea
+                ref={textareaRef}
+                value={draft}
+                spellCheck={behavior.composerSpellcheck}
+                onChange={(e) => {
+                  setDraft(e.target.value)
+                  setCaret(e.target.selectionStart)
+                  setMentionIndex(0)
+                }}
+                onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+                onScroll={(e) => {
+                  const inner = backdropInnerRef.current
+                  if (inner) {
+                    inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
+                  }
+                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onPaste={(e) => {
+                  void handleComposerPaste(e, {
+                    botName: null,
+                    onAttachments: () => {},
+                    onSourcePaths: (files) =>
+                      setPendingFiles((prev) => [
+                        ...prev.filter(
+                          (entry) => !files.some((file) => file.path === entry.path)
+                        ),
+                        ...files
+                      ])
+                  })
+                }}
+                style={
+                  behavior.composerMarkdown && !composing
+                    ? {
+                        color: 'transparent',
+                        caretColor: 'var(--chat-foreground-strong)'
+                      }
+                    : undefined
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  send()
-                }
-              }}
-              placeholder={translate('{name} に送信（@Bot名 でメンション）', { name: props.group.name })}
-              aria-label={translate('グループへのメッセージ')}
-              className="max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-              rows={1}
-            />
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return
+                  if (mentionOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setMentionIndex((index) =>
+                        Math.min(index + 1, mentionCandidates.length - 1)
+                      )
+                      return
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setMentionIndex((index) => Math.max(index - 1, 0))
+                      return
+                    }
+                    if (e.key === 'Enter' || e.key === 'Tab') {
+                      e.preventDefault()
+                      const candidate =
+                        mentionCandidates[mentionIndex] ?? mentionCandidates[0]
+                      if (candidate) pickMention(candidate)
+                      return
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setMentionDismissed(draft.slice(0, caret ?? 0))
+                      return
+                    }
+                  }
+                  if (
+                    behavior.composerMarkdown &&
+                    applyComposerMarkdownKey(e, draft, setDraft)
+                  ) {
+                    return
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    send()
+                  }
+                }}
+                placeholder={translate('{name} に送信（@Bot名 でメンション）', { name: props.group.name })}
+                aria-label={translate('グループへのメッセージ')}
+                className="max-h-40 min-h-9 w-full resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+                rows={1}
+              />
+            </div>
             <Button
               size="icon-sm"
               aria-label={translate('送信')}
@@ -9193,6 +9899,20 @@ export default function App(): React.JSX.Element {
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, SessionAttachment[]>
   >({})
+  /**
+   * The main composer's reply target per bot (batch AM): the message
+   * the next send answers, quoted into the sent text by
+   * withReplyContext. Ephemeral composer state, like Orca's — it is
+   * not part of the draft and does not persist.
+   */
+  const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget | null>>({})
+  /** The main composer backdrop's inner box (batch AM): scroll sync
+   *  is imperative, no re-render per scroll frame. */
+  const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  /** An IME composition is live in the main composer (batch AM): the
+   *  backdrop hides and the textarea's own text shows meanwhile. */
+  const [mainComposing, setMainComposing] = useState(false)
   /** The queue row being edited in place, and its working text. */
   const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
   /** Grouped tool runs the owner toggled, by first item id. */
@@ -11397,6 +12117,23 @@ export default function App(): React.JSX.Element {
     return models.find((row) => row.id === worker.model)?.label ?? translate('既定のモデル')
   }
   const currentAttachments = current ? (pendingAttachments[current.name] ?? []) : []
+  /** The main composer's reply target for the open bot (batch AM). */
+  const currentReplyTarget = current ? (replyTargets[current.name] ?? null) : null
+  /** Set a transcript message as the open bot's reply target and
+   *  bring the composer into reach (batch AM). */
+  const beginReply = (item: ChatItem): void => {
+    if (!current || item.kind !== 'message') return
+    const botName = current.name
+    setReplyTargets((prev) => ({
+      ...prev,
+      [botName]: {
+        author: item.role === 'user' ? 'user' : 'agent',
+        excerpt: replyExcerpt(item.text),
+        label: botName
+      }
+    }))
+    mainTextareaRef.current?.focus()
+  }
   const currentTurnStartedAt = current ? turnStartedAt[current.name] : undefined
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
   /**
@@ -13009,11 +13746,10 @@ export default function App(): React.JSX.Element {
   const handleSend = async (): Promise<void> => {
     if (!current || !draft.trim()) return
     const botName = current.name
-    const text = draft
     const atts = currentAttachments
     // Host slash commands run locally; the draft and any picked
     // files are consumed by the command, not sent as a message.
-    const slashMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
+    const slashMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(draft.trim())
     const commandName = slashMatch?.[1]
     if (
       slashMatch &&
@@ -13024,6 +13760,11 @@ export default function App(): React.JSX.Element {
       await runHostCommand(commandName ?? '', slashMatch[2] ?? '')
       return
     }
+    // A reply target quotes itself into the sent text (batch AM,
+    // Orca's withReplyContext); commands above never carry it, and
+    // the target is consumed by the send either way it lands.
+    const text = withReplyContext(draft, currentReplyTarget)
+    setReplyTargets((prev) => ({ ...prev, [botName]: null }))
     setDraft('')
     recallRef.current = null
     setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
@@ -13053,7 +13794,8 @@ export default function App(): React.JSX.Element {
   const handleSteerSend = async (): Promise<void> => {
     if (!current || !draft.trim() || !currentBusy) return
     const botName = current.name
-    const text = draft
+    const text = withReplyContext(draft, currentReplyTarget)
+    setReplyTargets((prev) => ({ ...prev, [botName]: null }))
     const atts = currentAttachments
     setDraft('')
     recallRef.current = null
@@ -16940,7 +17682,7 @@ export default function App(): React.JSX.Element {
                   opens the bot's panel on Activity, as Orca's does. */}
               <button
                 type="button"
-                className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-popover py-0.5 pr-3 pl-0.5 shadow-md ring-1 ring-border/50 hover:bg-popover focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-popover py-0.5 pr-3 pl-1 shadow-md ring-1 ring-border/50 hover:bg-popover focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                 aria-label={translate('{name} のパネルを開く', { name: current.name })}
                 onClick={() => {
                   setPanelTab('activity')
@@ -16967,11 +17709,14 @@ export default function App(): React.JSX.Element {
                     />
                   )}
                 </span>
-                <span className="truncate text-sm font-medium text-foreground">
+                {/* Orca's banner carries avatar + name only (batch AM,
+                    F8): its note slot is shared-home attribution, so
+                    the live activity text this pill used to show is
+                    gone — activity lives in the sidebar card and the
+                    panel, as Orca's does. The avatar's attention dot
+                    stays: the header rebuild's recorded design. */}
+                <span className="max-w-[200px] truncate text-sm font-medium text-foreground">
                   {current.name}
-                </span>
-                <span className="hidden truncate text-[13px] text-muted-foreground md:inline">
-                  {botActivity(current)}
                 </span>
               </button>
               {promptCache?.timerEnabled && current.agent === 'claude-code' && (
@@ -17100,6 +17845,13 @@ export default function App(): React.JSX.Element {
             </div>
             <div className="relative min-h-0 flex-1">
               {mainFind.open && <FindBar find={mainFind} />}
+              <SelectionQuotePopover
+                containerRef={scrollRef}
+                onAdd={(text) => {
+                  setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+                  mainTextareaRef.current?.focus()
+                }}
+              />
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
@@ -17230,7 +17982,9 @@ export default function App(): React.JSX.Element {
                               <ArrowUp className="size-3" />
                               {translate('実行中のターンへ割り込み')}</div>
                           )}
-                          <div className="break-words whitespace-pre-wrap">{item.text}</div>
+                          <div className="break-words">
+                            <UserMessageText text={item.text} />
+                          </div>
                           {item.attachments && item.attachments.length > 0 && (
                             <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
                               {item.attachments.map((name) => (
@@ -17245,11 +17999,16 @@ export default function App(): React.JSX.Element {
                             </div>
                           )}
                         </div>
-                        <MessageActions text={item.text} at={item.at} />
+                        <MessageActions
+                          text={item.text}
+                          at={item.at}
+                          onReply={() => beginReply(item)}
+                        />
                       </div>
                     ) : item.role === 'assistant' ? (
                       <div
                         key={index}
+                        data-quote-source
                         className="group relative max-w-full text-sm leading-relaxed text-chat-foreground select-text"
                       >
                         {item.scheduleResult && item.scheduleName && (
@@ -17260,7 +18019,11 @@ export default function App(): React.JSX.Element {
                         {item.text ? (
                           <>
                             <MarkdownMessage text={item.text} />
-                            <MessageActions text={item.text} at={item.at} />
+                            <MessageActions
+                              text={item.text}
+                              at={item.at}
+                              onReply={() => beginReply(item)}
+                            />
                           </>
                         ) : currentBusy ? (
                           <span className="text-chat-foreground-faint">…</span>
@@ -17769,7 +18532,26 @@ export default function App(): React.JSX.Element {
                         ) : (
                           <>
                             <span className="queued-text min-w-0 flex-1 break-words whitespace-pre-wrap text-foreground">
-                              {item.text}
+                              {(() => {
+                                // A queued reply shows its chip, not
+                                // the raw quote block (batch AM, as
+                                // Orca's queued cards do).
+                                const quote = replyQuoteOf(item.text)
+                                if (!quote) return item.text
+                                return (
+                                  <>
+                                    <span className="mb-0.5 flex items-center gap-1 text-xs text-muted-foreground">
+                                      <Reply className="size-3 shrink-0" />
+                                      {quote.author === 'agent' && quote.label
+                                        ? translate('{name} への返信', {
+                                            name: quote.label
+                                          })
+                                        : translate('自分のメッセージへの返信')}
+                                    </span>
+                                    {quote.rest}
+                                  </>
+                                )
+                              })()}
                             </span>
                             {item.attachments && item.attachments.length > 0 && (
                               <span className="mt-0.5 flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
@@ -17957,10 +18739,52 @@ export default function App(): React.JSX.Element {
                       attachments={currentAttachments}
                       onRemove={handleRemoveAttachment}
                     />
+                    {currentReplyTarget && (
+                      <ReplyQuoteChip
+                        author={currentReplyTarget.author}
+                        label={currentReplyTarget.label}
+                        excerpt={currentReplyTarget.excerpt}
+                        onClear={() =>
+                          setReplyTargets((prev) => ({
+                            ...prev,
+                            [current.name]: null
+                          }))
+                        }
+                      />
+                    )}
                     <div className="relative">
+                      {chatBehavior.composerMarkdown && (
+                        <ComposerBackdrop
+                          text={draft}
+                          metricsClassName="px-2 pt-1.5 text-sm"
+                          barLeft={-5}
+                          innerRef={composerBackdropInnerRef}
+                          className={mainComposing ? 'invisible' : undefined}
+                        />
+                      )}
                       <textarea
+                        ref={mainTextareaRef}
                         value={draft}
                         spellCheck={chatBehavior.composerSpellcheck}
+                        onScroll={(e) => {
+                          const inner = composerBackdropInnerRef.current
+                          if (inner) {
+                            inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
+                          }
+                        }}
+                        onPaste={(e) => {
+                          void handleComposerPaste(e, {
+                            botName: current.name,
+                            onAttachments: (staged) =>
+                              setPendingAttachments((prev) => ({
+                                ...prev,
+                                [current.name]: [
+                                  ...(prev[current.name] ?? []),
+                                  ...staged
+                                ]
+                              }))
+                          })
+                        }}
                       onChange={(e) => {
                         const value = e.target.value
                         // Editing a recalled prompt ends the recall
@@ -17974,8 +18798,14 @@ export default function App(): React.JSX.Element {
                         }
                         setDraft(value)
                       }}
-                      onCompositionStart={() => ime.setComposing(true)}
-                      onCompositionEnd={() => ime.setComposing(false)}
+                      onCompositionStart={() => {
+                        ime.setComposing(true)
+                        setMainComposing(true)
+                      }}
+                      onCompositionEnd={() => {
+                        ime.setComposing(false)
+                        setMainComposing(false)
+                      }}
                       onKeyDown={(e) => {
                         // IME: an Enter that belongs to a composition
                         // (confirming a conversion) must never send,
@@ -18073,6 +18903,14 @@ export default function App(): React.JSX.Element {
                       }
                       rows={2}
                       disabled={current.paused}
+                      style={
+                        chatBehavior.composerMarkdown && !mainComposing
+                          ? {
+                              color: 'transparent',
+                              caretColor: 'var(--chat-foreground-strong)'
+                            }
+                          : undefined
+                      }
                       className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
                       />
                       {promptSuggestion && (
@@ -18185,6 +19023,24 @@ export default function App(): React.JSX.Element {
                           </DropdownMenuRadioGroup>
                         </DropdownMenuContent>
                       </DropdownMenu>
+                      {currentCatalog?.planAvailable && (
+                        <button
+                          type="button"
+                          className={cn(
+                            'plan-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                            currentCatalog.planOn
+                              ? 'bg-foreground/10 text-foreground'
+                              : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
+                          )}
+                          aria-pressed={currentCatalog.planOn}
+                          aria-label={translate('プランモードのオン / オフ')}
+                          title={translate('プランモードのオン / オフ')}
+                          onClick={() => void runHostCommand('plan', '')}
+                        >
+                          <ListTodo className="size-3" />
+                          {translate('プラン')}
+                        </button>
+                      )}
                       <ModelEffortChips
                         catalog={currentCatalog ?? null}
                         botModel={current.model}

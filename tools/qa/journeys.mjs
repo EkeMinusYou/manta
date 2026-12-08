@@ -435,28 +435,35 @@ const journeys = [
         expectDesc: 'right bot panel is open'
       },
       {
-        // Batch AD: the Memory tab is gone; the facts live in the
-        // panel's settings place （記憶 group), opened from the gear.
+        // Batch AL: the panel's settings place is the drill-in view;
+        // the facts live on its memory page, opened from the gear.
         name: 'open the panel settings place',
         find: q.exists('.bot-panel [data-bot-panel-gear]'),
         labelOf: q.nameOf('.bot-panel [data-bot-panel-gear]'),
         act: q.clickSel('.bot-panel [data-bot-panel-gear]'),
-        expect: `!!document.querySelector('[data-panel-settings]') && document.querySelector('.bot-panel').textContent.includes('テストは必ず実機でも確認する')`,
-        expectDesc: 'settings place renders the fixture facts',
+        expect: `!!document.querySelector('[data-panel-settings] [data-settings-screen="root"]')`,
+        expectDesc: 'settings place opens at the drill-in root',
         shot: 'j-c1-panel-settings'
+      },
+      {
+        name: 'open the memory page',
+        find: q.exists('.bot-panel [data-settings-page="memory"]'),
+        labelOf: q.nameOf('.bot-panel [data-settings-page="memory"]'),
+        act: q.clickSel('.bot-panel [data-settings-page="memory"]'),
+        expect: `!!document.querySelector('[data-settings-screen="memory"]') && document.querySelector('.bot-panel').textContent.includes('テストは必ず実機でも確認する')`,
+        expectDesc: 'memory page renders the fixture facts',
+        shot: 'j-c1b-memory-page'
       },
       {
         name: 'open the fact editor',
         find: `(() => {
-          const heading = [...document.querySelectorAll('.bot-panel [data-settings-group-heading]')].find((e) => e.textContent.trim() === '記憶')
-          const group = heading?.closest('section')
-          return !!group && [...group.querySelectorAll('button')].some((e) => e.textContent.trim() === '編集')
+          const screen = document.querySelector('[data-settings-screen="memory"]')
+          return !!screen && [...screen.querySelectorAll('button')].some((e) => e.textContent.trim() === '編集')
         })()`,
         findDesc: 'an 編集 control on a memory fact',
         act: `(() => {
-          const heading = [...document.querySelectorAll('.bot-panel [data-settings-group-heading]')].find((e) => e.textContent.trim() === '記憶')
-          const group = heading?.closest('section')
-          const el = group ? [...group.querySelectorAll('button')].find((e) => e.textContent.trim() === '編集') : null
+          const screen = document.querySelector('[data-settings-screen="memory"]')
+          const el = screen ? [...screen.querySelectorAll('button')].find((e) => e.textContent.trim() === '編集') : null
           if (!el) return false
           el.click()
           return true
@@ -503,16 +510,27 @@ const journeys = [
         shot: 'j-d1-settings'
       },
       {
+        // Batch AL: the shell's bot page is the same drill-in view;
+        // schedules live on its schedules page.
         name: 'open the bot settings page',
         find: q.exists('nav button'),
         act: q.clickText('nav button', 'claude-main'),
-        expect: `!!document.querySelector('.settings-view-shell input[placeholder="スケジュールの名前"]')`,
-        expectDesc: 'bot settings page renders (schedule form present)',
+        expect: `!!document.querySelector('.settings-view-shell [data-settings-screen="root"]')`,
+        expectDesc: 'bot settings page renders (drill-in root)',
         shot: 'j-d1b-bot-page'
       },
       {
-        // The add form is always inline at the bottom of the bot
-        // settings page — there is no separate "open" affordance; the
+        name: 'open the schedules page',
+        find: q.exists('.settings-view-shell [data-settings-page="schedules"]'),
+        labelOf: q.nameOf('.settings-view-shell [data-settings-page="schedules"]'),
+        act: q.clickSel('.settings-view-shell [data-settings-page="schedules"]'),
+        expect: `!!document.querySelector('.settings-view-shell input[placeholder="スケジュールの名前"]')`,
+        expectDesc: 'schedules page renders (schedule form present)',
+        shot: 'j-d1c-schedules-page'
+      },
+      {
+        // The add form is always inline at the bottom of the
+        // schedules page — there is no separate "open" affordance; the
         // スケジュールを追加 button is the submit, disabled until the
         // name and prompt are filled.
         name: 'the inline add form is on the page',

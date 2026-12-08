@@ -468,6 +468,16 @@ export interface MantaApi {
   getPathForFile: (file: File) => string
   /** Stage dropped files (already resolved to paths) for a bot. */
   stageAttachments: (botName: string, paths: string[]) => Promise<SessionAttachment[]>
+  /** Stage pasted bytes (a clipboard image has no path) for a bot (batch AM). */
+  stageAttachmentData: (
+    botName: string,
+    name: string,
+    data: ArrayBuffer
+  ) => Promise<SessionAttachment>
+  /** Stage a long paste as a "Pasted text" file for a bot (batch AM). */
+  stagePastedText: (botName: string, text: string) => Promise<SessionAttachment>
+  /** Stage bytes as a host temp file (group-room pastes) (batch AM). */
+  stageTempFile: (name: string, data: ArrayBuffer) => Promise<string>
   clearConversation: (botName: string) => Promise<boolean>
   forkConversation: (botName: string) => Promise<boolean>
   compactConversation: (botName: string) => Promise<boolean>
@@ -913,6 +923,12 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:stageAttachments', botName, paths) as Promise<
       SessionAttachment[]
     >,
+  stageAttachmentData: (botName, name, data) =>
+    ipcRenderer.invoke('session:stageAttachmentData', botName, name, data) as Promise<SessionAttachment>,
+  stagePastedText: (botName, text) =>
+    ipcRenderer.invoke('session:stagePastedText', botName, text) as Promise<SessionAttachment>,
+  stageTempFile: (name, data) =>
+    ipcRenderer.invoke('session:stageTempFile', name, data) as Promise<string>,
   clearConversation: (botName) =>
     ipcRenderer.invoke('session:clearConversation', botName) as Promise<boolean>,
   forkConversation: (botName) =>

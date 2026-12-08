@@ -219,7 +219,13 @@ import {
   type QuestionAnswers,
   type SessionAttachment
 } from './sessions'
-import { stageAttachmentFiles, validateAttachments } from './attachments'
+import {
+  stageAttachmentData,
+  stageAttachmentFiles,
+  stagePastedText,
+  stageTempFile,
+  validateAttachments
+} from './attachments'
 import {
   catalogModels,
   defaultModelOf,
@@ -1389,6 +1395,32 @@ void app.whenReady().then(() => {
         ? paths.filter((path): path is string => typeof path === 'string' && path.length > 0)
         : []
       return stageAttachmentFiles(bot.name, clean)
+    }
+  )
+  // Composer paste intake (batch AM): a pasted image arrives as
+  // bytes (the clipboard has no path for it), and a long paste
+  // arrives as text to stage as a "Pasted text" file — the same
+  // attachments directory and caps as picked files. The group form
+  // returns a temp source path instead: a room stages per responder
+  // at delivery time.
+  ipcMain.handle(
+    'session:stageAttachmentData',
+    (_event, botName: string, name: string, data: ArrayBuffer): SessionAttachment => {
+      const bot = findBot(botName)
+      return stageAttachmentData(bot.name, String(name ?? ''), Buffer.from(data))
+    }
+  )
+  ipcMain.handle(
+    'session:stagePastedText',
+    (_event, botName: string, text: string): SessionAttachment => {
+      const bot = findBot(botName)
+      return stagePastedText(bot.name, String(text ?? ''))
+    }
+  )
+  ipcMain.handle(
+    'session:stageTempFile',
+    (_event, name: string, data: ArrayBuffer): string => {
+      return stageTempFile(String(name ?? ''), Buffer.from(data))
     }
   )
   ipcMain.handle('session:clearConversation', (_event, botName: string) => {

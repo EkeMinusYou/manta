@@ -1,7 +1,9 @@
-import { copyFileSync, mkdirSync, statSync } from 'node:fs'
+import { copyFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { botDir } from './bots'
+import { PASTED_TEXT_FILE_NAME } from '../shared/composer-paste'
 import type { SessionAttachment } from './sessions'
 
 /**
@@ -82,6 +84,59 @@ export function stageAttachmentFiles(botName: string, sourcePaths: string[]): Se
     }
   }
   return staged
+}
+
+/** A display name safe to show and to land on disk as-is. */
+function safeAttachmentName(name: string): string {
+  const cleaned = basename(name).replace(/[/\\]/g, '_').trim()
+  return cleaned === '' || cleaned === '.' || cleaned === '..' ? 'pasted-file' : cleaned
+}
+
+/**
+ * Stage bytes that never existed as a file the owner picked — a
+ * pasted image, whose clipboard form is data, not a path (batch AM,
+ * Orca's paste-to-attachment intake). Same directory, same cap, same
+ * SessionAttachment shape as a picked file.
+ */
+export function stageAttachmentData(
+  botName: string,
+  name: string,
+  data: Buffer
+): SessionAttachment {
+  if (data.length > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`File is too large to attach (max 25 MB): ${name}`)
+  }
+  const dir = attachmentsDir(botName)
+  mkdirSync(dir, { recursive: true })
+  const safe = safeAttachmentName(name)
+  const staged = join(dir, `${randomUUID()}-${safe}`)
+  writeFileSync(staged, data)
+  return { name: safe, mimeType: mimeTypeFor(safe), path: staged }
+}
+
+/**
+ * Stage a long paste as a text file in the bot's attachments
+ * (batch AM — Orca's long-paste rule: at 32 KiB a paste becomes a
+ * "Pasted text" file attachment instead of prompt text).
+ */
+export function stagePastedText(botName: string, text: string): SessionAttachment {
+  return stageAttachmentData(botName, PASTED_TEXT_FILE_NAME, Buffer.from(text, 'utf8'))
+}
+
+/**
+ * Stage bytes as a host temp file and return its path (batch AM).
+ * The group-room form of the paste intakes: a room has no single bot
+ * folder to stage into, and a group send journals the owner's line
+ * with source paths — so a pasted file or long paste lands here and
+ * the path travels like a picked file's would (each responder stages
+ * its own copy from it at delivery, groups.ts).
+ */
+export function stageTempFile(name: string, data: Buffer): string {
+  const dir = join(tmpdir(), 'manta-pastes')
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, `${randomUUID()}-${safeAttachmentName(name)}`)
+  writeFileSync(path, data)
+  return path
 }
 
 /**
