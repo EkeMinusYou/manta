@@ -249,6 +249,17 @@ export function updateGroup(
   }
   if (patch.replyMode !== undefined) {
     group.replyMode = normalizeReplyMode(patch.replyMode, group.memberBotIds)
+  } else if (
+    patch.memberBotIds !== undefined &&
+    group.replyMode.kind === 'bot' &&
+    !group.memberBotIds.includes(group.replyMode.botId)
+  ) {
+    // The member the room answered through left: Orca's members
+    // dialog says the removal "changes Replies to Only when
+    // mentioned" — the mode becomes mentions-only, never a silent
+    // widening to everyone (batch AU; the read-path normalizer's
+    // 'all' fallback stays a repair for unreadable records only).
+    group.replyMode = { kind: 'mentions' }
   }
   group.updatedAt = new Date().toISOString()
   return writeGroup(group)

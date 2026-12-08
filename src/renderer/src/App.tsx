@@ -147,6 +147,11 @@ import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { needsYouFold } from '@shared/needs-you-fold'
 import {
+  botGroupFaces,
+  BOT_GROUP_FACE_GAP,
+  BOT_GROUP_FACE_SLOT
+} from '@shared/group-faces'
+import {
   itemWalkCanStep,
   itemWalkOf,
   itemWalkPlace,
@@ -3905,6 +3910,12 @@ interface PanelAsk {
   requestId?: string
   approvalPrompt?: PendingApproval
   questionPrompt?: PendingQuestion
+  /**
+   * The bot the prompt belongs to (batch AU): a group panel's asks
+   * span the room's members, so the ask carries its owner and the
+   * panel's actions route by it. Absent = the panel's own bot.
+   */
+  botName?: string
 }
 
 /** The panel ask callbacks, all bound in the App root to the shared handlers. */
@@ -4436,8 +4447,29 @@ function ItemsBoard(props: {
   onOpenItem: (uid: string, walk: string[], action?: 'cancel') => void
   /** The item pane is open over the board: its chords own the keys. */
   suspended?: boolean
+  /**
+   * Batch AU (SW-06): the group board's adaptations — the board
+   * renders several bots' items merged, so an action routes to the
+   * store that holds its item (`BotItemView.ownerBotName`), the
+   * returned surface lands in that bot's slot, opening the board
+   * marks every shown bot's items seen, and the empty line speaks
+   * for the group. Absent on the single-bot board, whose items all
+   * live in its own store.
+   */
+  onSurfaceFor?: (botName: string, surface: BotItemsSurface) => void
+  seenNames?: string[]
+  boardKey?: string
+  emptyText?: string
+  /** Rows name their owning bot (a merged board's #numbers repeat across stores). */
+  showOwnerName?: boolean
 }): React.JSX.Element {
   const { bot, surface } = props
+  /** The store an item's actions address: its owner's, never the board's host bot. */
+  const storeOf = (item: BotItemView): string => item.ownerBotName ?? bot.name
+  const applySurface = (botName: string, next: BotItemsSurface): void => {
+    if (props.onSurfaceFor) props.onSurfaceFor(botName, next)
+    else props.onSurface(next)
+  }
   const [expandedAskKey, setExpandedAskKey] = useState<string | null>(null)
   const [needsYouExpanded, setNeedsYouExpanded] = useState(false)
   /** Batch AR (SW-03): the panel items filter — Orca's BotItemFilter
@@ -4467,11 +4499,16 @@ function ItemsBoard(props: {
   }
 
   /** A row hover action's write (batch AT, SW-05), the board's
-   * error line carrying a refusal like the pane's does. */
-  const runAction = async (action: () => Promise<BotItemsSurface>): Promise<void> => {
+   * error line carrying a refusal like the pane's does. The fresh
+   * surface lands in the slot of the store the action addressed
+   * (batch AU: a merged board's items live in different stores). */
+  const runAction = async (
+    storeName: string,
+    action: () => Promise<BotItemsSurface>
+  ): Promise<void> => {
     try {
       setError(null)
-      props.onSurface(await action())
+      applySurface(storeName, await action())
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -4523,14 +4560,18 @@ function ItemsBoard(props: {
     setExpandedAskKey(null)
     setNeedsYouExpanded(false)
     setNeedsYouOnly(false)
-  }, [bot.name])
+  }, [props.boardKey ?? bot.name])
 
   // Opening the board marks the bot's items seen (batch AH, AE #12;
   // Orca's markItemsSeen): the surface on screen keeps the unseen
   // flags it was loaded with — the mark applies from the next load.
+  // A merged board marks every shown bot (batch AU).
+  const seenKey = (props.seenNames ?? [bot.name]).join('\n')
   useEffect(() => {
-    void window.manta.markItemsSeen(bot.name).catch(() => {})
-  }, [bot.name])
+    for (const name of seenKey.split('\n')) {
+      void window.manta.markItemsSeen(name).catch(() => {})
+    }
+  }, [seenKey])
 
   return (
     <div className="flex flex-col gap-3.5" data-items-tab="">
@@ -4666,12 +4707,15 @@ function ItemsBoard(props: {
               ))}
             {!isFolded &&
               shownGroupItems.map((item) => {
-                const detailLine =
+                const rawDetailLine =
                   item.status === 'needs_you' && item.question
                     ? item.question.text
                     : item.status === 'waiting' && item.wait
                       ? item.wait.text
                       : translate('担当: {value}', { value: itemAssigneeLabel(item, bot, props.allBots) })
+                const detailLine = props.showOwnerName
+                  ? `${storeOf(item)} · ${rawDetailLine}`
+                  : rawDetailLine
                 const open = item.status !== 'done' && item.status !== 'canceled'
                 return (
                   <div
@@ -4703,15 +4747,19 @@ function ItemsBoard(props: {
                           <ItemRowHoverActions
                             item={item}
                             onDone={() =>
-                              void runAction(() => window.manta.doneItem(bot.name, item.uid))
+                              void runAction(storeOf(item), () =>
+                                window.manta.doneItem(storeOf(item), item.uid)
+                              )
                             }
                             onSnooze={(until) =>
-                              void runAction(() =>
-                                window.manta.snoozeItem(bot.name, item.uid, until)
+                              void runAction(storeOf(item), () =>
+                                window.manta.snoozeItem(storeOf(item), item.uid, until)
                               )
                             }
                             onUnsnooze={() =>
-                              void runAction(() => window.manta.unsnoozeItem(bot.name, item.uid))
+                              void runAction(storeOf(item), () =>
+                                window.manta.unsnoozeItem(storeOf(item), item.uid)
+                              )
                             }
                             onCancel={() => openItem(item.uid, 'cancel')}
                           />
@@ -4737,7 +4785,8 @@ function ItemsBoard(props: {
       })}
       {items.length === 0 && props.asks.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-          {translate('アイテムはまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
+          {props.emptyText ??
+            translate('アイテムはまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
       )}
     </div>
   )
@@ -6212,6 +6261,344 @@ function BotPanel(props: {
           />
         </div>
       )}
+    </aside>
+  )
+}
+
+/** A worker instance's state glyph (the activity panel's row set). */
+function workerInstanceGlyph(
+  status: WorkerSummary['status']
+): React.JSX.Element {
+  switch (status) {
+    case 'running':
+      return <Loader2 className="size-3.5 animate-spin text-agent-working" />
+    case 'idle':
+      return <Check className="size-3.5 text-status-success" />
+    default:
+      return <X className="size-3.5 text-muted-foreground" />
+  }
+}
+
+/**
+ * The strip the surface-following panels wear (batch AU, SW-06):
+ * the bot panel's segment set belongs to a bot; a group room and a
+ * worker conversation each have just the one place — their items /
+ * activity — so the strip shows the single ホーム segment as the
+ * active place and the close control, nothing else.
+ */
+function PanelSurfaceStrip(props: {
+  onClosePanel: () => void
+}): React.JSX.Element {
+  return (
+    <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sidebar-border bg-sidebar px-2">
+      <button
+        type="button"
+        aria-selected={true}
+        className="h-6.5 shrink-0 rounded-full bg-background px-2.5 text-xs font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)]"
+      >
+        {translate('ホーム')}
+      </button>
+      <span className="flex-1" />
+      <button
+        type="button"
+        onClick={props.onClosePanel}
+        aria-label={translate('パネルを閉じる')}
+        title={translate('パネルを閉じる')}
+        className="flex size-6.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      >
+        <X className="size-4" />
+      </button>
+    </div>
+  )
+}
+
+/**
+ * The panel while a group room is the focused surface (batch AU,
+ * SW-06; Orca's BotGroupItemsPanel): the room's header — the
+ * members' faces opening the members menu, the room's name, and
+ * the counts line — over the members' items merged into ONE board.
+ * Each item still belongs to its bot: the board routes every
+ * action and surface by the item's owner, and the item pane opens
+ * with the owner's bot. The gear and the "…" menu both reach the
+ * members dialog (SW-12); the menu also carries the delete.
+ */
+function GroupPanel(props: {
+  group: BotGroupSummary
+  members: BotSummary[]
+  allBots: BotSummary[]
+  surfaces: Record<string, BotItemsSurface>
+  onItemsSurface: (botName: string, surface: BotItemsSurface) => void
+  asks: PanelAsk[]
+  askActions: PanelAskActions
+  /** Members with a turn running (the header's counts line). */
+  workingCount: number
+  onOpenMemberHome: (botId: string) => void
+  onManageMembers: () => void
+  onDeleteGroup: () => void
+  avatarSrcFor?: (bot: BotSummary) => string | null
+  width: number
+  onResizePanel: (width: number) => void
+  onCommitPanelWidth: (width: number) => void
+  onClosePanel: () => void
+}): React.JSX.Element {
+  const host = props.members[0]
+  const mergedItems = props.members
+    .flatMap((bot) => props.surfaces[bot.name]?.items ?? [])
+    .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+  const mergedSurface: BotItemsSurface = {
+    items: mergedItems,
+    corruptCount: props.members.reduce(
+      (sum, bot) => sum + (props.surfaces[bot.name]?.corruptCount ?? 0),
+      0
+    )
+  }
+  const [openItem, setOpenItem] = useState<{
+    uid: string
+    walk: string[]
+    action?: 'cancel'
+  } | null>(null)
+  useEffect(() => {
+    setOpenItem(null)
+  }, [props.group.id])
+  const openItemView = openItem
+    ? mergedItems.find((item) => item.uid === openItem.uid)
+    : undefined
+  useEffect(() => {
+    if (openItem && !openItemView) setOpenItem(null)
+  }, [openItem, openItemView])
+  const liveUids = new Set(mergedItems.map((item) => item.uid))
+  const ownerOf = (item: BotItemView): BotSummary =>
+    props.allBots.find((bot) => bot.name === item.ownerBotName) ??
+    props.members.find((bot) => bot.name === item.ownerBotName) ??
+    host
+  const needsYouItems = mergedItems.filter(
+    (item) => item.group === 'needs_you'
+  ).length
+  const countsLine = [
+    props.asks.length + needsYouItems > 0
+      ? translate('{count} 件の対応待ち', {
+          count: props.asks.length + needsYouItems
+        })
+      : null,
+    props.workingCount > 0
+      ? translate('{count} 件が作業中', { count: props.workingCount })
+      : null
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <aside
+      className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground [--group-face-ring:var(--sidebar)]"
+      style={{ width: props.width }}
+    >
+      <PanelResizeHandle
+        width={props.width}
+        onResize={props.onResizePanel}
+        onCommit={props.onCommitPanelWidth}
+      />
+      <PanelSurfaceStrip onClosePanel={props.onClosePanel} />
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <div className="scrollbar-sleek flex h-full flex-col gap-2 overflow-y-auto px-2 pt-1 pb-3">
+          <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
+            <GroupMembersMenu
+              group={props.group}
+              members={props.members}
+              avatarSrcFor={props.avatarSrcFor}
+              onOpenMemberHome={props.onOpenMemberHome}
+              onManageMembers={props.onManageMembers}
+            >
+              <button
+                type="button"
+                aria-label={translate('メンバー')}
+                title={translate('メンバー')}
+                className="shrink-0 rounded-[9px] focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <GroupFaces
+                  members={props.members}
+                  size={36}
+                  avatarSrcFor={props.avatarSrcFor}
+                />
+              </button>
+            </GroupMembersMenu>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm leading-5 font-semibold text-foreground">
+                {props.group.name}
+              </span>
+              {countsLine && (
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {countsLine}
+                </span>
+              )}
+            </span>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={props.onManageMembers}
+              aria-label={translate('グループ設定')}
+              title={translate('グループ設定')}
+              className="shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <Settings className="size-4" />
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={translate('その他の操作')}
+                  title={translate('その他の操作')}
+                  className="shrink-0 text-muted-foreground hover:text-foreground"
+                >
+                  <MoreHorizontal className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-48">
+                <DropdownMenuItem onSelect={props.onManageMembers}>
+                  <Users />
+                  {translate('メンバーを管理…')}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={props.onDeleteGroup}
+                >
+                  <Trash2 />
+                  {translate('グループを削除')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+          {host && (
+            <ItemsBoard
+              bot={host}
+              allBots={props.allBots}
+              surface={mergedSurface}
+              onSurface={(next) => props.onItemsSurface(host.name, next)}
+              asks={props.asks}
+              askActions={props.askActions}
+              onSurfaceFor={props.onItemsSurface}
+              seenNames={props.members.map((bot) => bot.name)}
+              boardKey={props.group.id}
+              emptyText={translate('まだ何もありません。グループで何か始まると、ここに並びます。')}
+              showOwnerName
+              onOpenItem={(uid, walk, action) =>
+                setOpenItem({ uid, walk, action })
+              }
+            />
+          )}
+        </div>
+        {openItem && openItemView && (
+          <div
+            className="absolute inset-0 flex flex-col bg-sidebar px-2 py-3"
+            data-item-pane-wrap=""
+          >
+            <ItemPane
+              bot={ownerOf(openItemView)}
+              item={openItemView}
+              allBots={props.allBots}
+              onSurface={(next) =>
+                props.onItemsSurface(ownerOf(openItemView).name, next)
+              }
+              walk={openItem.walk}
+              liveUids={liveUids}
+              initialAction={openItem.action}
+              onBack={() => setOpenItem(null)}
+              onStep={(direction) => {
+                const next = itemWalkStep(
+                  openItem.walk,
+                  liveUids,
+                  openItem.uid,
+                  direction
+                )
+                if (next) setOpenItem({ uid: next, walk: openItem.walk })
+              }}
+            />
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+/**
+ * The panel while a worker conversation is the focused surface
+ * (batch AU, SW-06; Orca's ChatWorkersActivity): the workers THAT
+ * conversation dispatched — AO's chat origin makes the set
+ * knowable — running first, then the finished ones. Each row names
+ * its origin ("Started in <the open conversation>"), opens the
+ * worker's own conversation, and a running row can be stopped.
+ * Home and side chats keep the bot panel; only a worker surface
+ * swaps to this one.
+ */
+function WorkerActivityPanel(props: {
+  bot: BotSummary
+  /** The open worker conversation whose own dispatches these are. */
+  worker: WorkerSummary
+  workers: WorkerSummary[]
+  onOpenWorker: (workerId: string) => void
+  onStopWorker: (workerId: string) => void
+  width: number
+  onResizePanel: (width: number) => void
+  onCommitPanelWidth: (width: number) => void
+  onClosePanel: () => void
+}): React.JSX.Element {
+  const nested = props.workers.filter(
+    (worker) =>
+      worker.chat?.kind === 'worker' && worker.chat.workerId === props.worker.id
+  )
+  const running = nested.filter((worker) => worker.status === 'running')
+  const finished = nested.filter((worker) => worker.status !== 'running')
+  const originName = props.worker.lastTask?.task ?? props.worker.workerName
+  const row = (worker: WorkerSummary): React.JSX.Element => (
+    <PanelRow
+      key={worker.id}
+      glyph={workerInstanceGlyph(worker.status)}
+      title={worker.lastTask?.task ?? worker.workerName}
+      detail={translate('{name} で開始', { name: originName })}
+      trailing={relativeAge(Date.parse(worker.updatedAt))}
+      onClick={() => props.onOpenWorker(worker.id)}
+      hoverActions={
+        worker.status === 'running' ? (
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={(event) => {
+              event.stopPropagation()
+              props.onStopWorker(worker.id)
+            }}
+          >
+            {translate('停止')}
+          </Button>
+        ) : undefined
+      }
+    />
+  )
+  return (
+    <aside
+      className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground"
+      style={{ width: props.width }}
+    >
+      <PanelResizeHandle
+        width={props.width}
+        onResize={props.onResizePanel}
+        onCommit={props.onCommitPanelWidth}
+      />
+      <PanelSurfaceStrip onClosePanel={props.onClosePanel} />
+      <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-3">
+        {nested.length === 0 && (
+          <p className="px-2 py-1 text-[13px] text-muted-foreground">
+            {translate('まだ依頼はありません')}
+          </p>
+        )}
+        {running.length > 0 && (
+          <PanelSection title={translate('ワーカー')} summary={running.length}>
+            {running.map(row)}
+          </PanelSection>
+        )}
+        {finished.length > 0 && (
+          <PanelSection title={translate('完了')}>{finished.map(row)}</PanelSection>
+        )}
+      </div>
     </aside>
   )
 }
@@ -10162,6 +10549,405 @@ function WorkerView(props: {
 }
 
 /**
+ * A group's overlapping member faces (batch AU, SW-12; Orca's
+ * BotGroupFaces over the shared/group-faces layout): up to three
+ * members, then two faces and a "+N" circle, each face cut out of
+ * the next by a gap ring in the surface color — the caller sets
+ * `--group-face-ring` to the color behind the cluster (panel:
+ * sidebar, room header: background, menu: popover).
+ */
+function GroupFaces(props: {
+  members: BotSummary[]
+  /** The slot's side in px (Orca's panel header slot is 36). */
+  size?: number
+  avatarSrcFor?: (bot: BotSummary) => string | null
+  className?: string
+}): React.JSX.Element {
+  const size = props.size ?? 36
+  const faces = botGroupFaces(
+    props.members,
+    (bot) => bot.id,
+    size / BOT_GROUP_FACE_SLOT
+  )
+  return (
+    <span
+      className={cn('relative block shrink-0', props.className)}
+      style={{ width: size, height: size }}
+      data-group-faces=""
+    >
+      {faces.map((face) => (
+        <span
+          key={face.key}
+          className="absolute overflow-hidden rounded-full"
+          style={{
+            left: face.x,
+            top: face.y,
+            width: face.size,
+            height: face.size,
+            boxShadow: `0 0 0 ${BOT_GROUP_FACE_GAP}px var(--group-face-ring, transparent)`
+          }}
+        >
+          {'member' in face.face ? (
+            <BotAvatar
+              name={face.face.member.name}
+              avatar={face.face.member.avatar}
+              uploadSrc={props.avatarSrcFor?.(face.face.member)}
+              color={face.face.member.avatarColor}
+              className="size-full rounded-full"
+            />
+          ) : (
+            <span
+              className="flex size-full items-center justify-center bg-muted font-medium text-muted-foreground"
+              style={{ fontSize: face.font }}
+            >
+              +{face.face.more}
+            </span>
+          )}
+        </span>
+      ))}
+    </span>
+  )
+}
+
+/**
+ * The members dropdown shared by the room header and the group
+ * panel header (batch AU, SW-12; Orca's BotGroupPanelHeader cluster
+ * menu): a Members label with the count, one row per member (its
+ * face, name and purpose — the row opens the member's home), and
+ * the manage-members entry at the foot.
+ */
+function GroupMembersMenu(props: {
+  group: BotGroupSummary
+  members: BotSummary[]
+  avatarSrcFor?: (bot: BotSummary) => string | null
+  onOpenMemberHome: (botId: string) => void
+  onManageMembers: () => void
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>{props.children}</DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-64">
+        <DropdownMenuLabel>
+          {translate('メンバー {count}', { count: props.members.length })}
+        </DropdownMenuLabel>
+        <div className="scrollbar-sleek max-h-[16.5rem] overflow-y-auto">
+          {props.members.map((bot) => (
+            <DropdownMenuItem
+              key={bot.id}
+              onSelect={() => props.onOpenMemberHome(bot.id)}
+            >
+              <BotAvatar
+                name={bot.name}
+                avatar={bot.avatar}
+                uploadSrc={props.avatarSrcFor?.(bot)}
+                color={bot.avatarColor}
+                className="size-7 shrink-0 rounded-full text-sm"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13px] leading-5">{bot.name}</span>
+                {bot.purpose && (
+                  <span className="block truncate text-xs leading-4 text-muted-foreground">
+                    {bot.purpose}
+                  </span>
+                )}
+              </span>
+            </DropdownMenuItem>
+          ))}
+        </div>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={props.onManageMembers}>
+          <Users />
+          {translate('メンバーを管理…')}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/**
+ * Member management for an existing group (batch AU, SW-12; Orca's
+ * BotGroupMembersDialog edit shape): the room's faces, its name,
+ * and the member pick rows. Saving sends ONE updateGroup patch
+ * (name + members) — the store validates it (a name, at least two
+ * existing bots) and the refusal lands on the dialog's error line.
+ * Removing the bot the reply mode names turns the mode
+ * mentions-only (the store's rule, batch AU); the dialog says so
+ * before it happens. Delete lives at the footer's left, as Orca's
+ * does. Creation keeps the root's existing dialog — this one edits.
+ */
+function GroupMembersDialog(props: {
+  group: BotGroupSummary
+  bots: BotSummary[]
+  avatarSrcFor?: (bot: BotSummary) => string | null
+  onClose: () => void
+  onSave: (patch: { name: string; memberBotIds: string[] }) => Promise<void>
+  onDelete: () => void
+}): React.JSX.Element {
+  const { group } = props
+  const [name, setName] = useState(group.name)
+  const [selected, setSelected] = useState<string[]>(group.memberBotIds)
+  const [query, setQuery] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const picked = selected
+    .map((id) => props.bots.find((bot) => bot.id === id))
+    .filter((bot): bot is BotSummary => bot !== undefined)
+  const replyBotId = group.replyMode.kind === 'bot' ? group.replyMode.botId : null
+  const removedDefault = replyBotId !== null && !selected.includes(replyBotId)
+  const removedDefaultName =
+    replyBotId !== null
+      ? (props.bots.find((bot) => bot.id === replyBotId)?.name ?? '')
+      : ''
+  const missing =
+    name.trim() === ''
+      ? translate('名前を入力してください')
+      : selected.length < 2
+        ? translate('Bot を2つ以上選んでください')
+        : null
+  const unchanged =
+    name.trim() === group.name &&
+    selected.length === group.memberBotIds.length &&
+    selected.every((id, index) => id === group.memberBotIds[index])
+  const shownBots = query.trim()
+    ? props.bots.filter((bot) =>
+        bot.name.toLowerCase().includes(query.trim().toLowerCase())
+      )
+    : props.bots
+  const toggle = (bot: BotSummary): void => {
+    setSelected((prev) =>
+      prev.includes(bot.id) ? prev.filter((id) => id !== bot.id) : [...prev, bot.id]
+    )
+  }
+  const save = async (): Promise<void> => {
+    if (saving || missing || unchanged) return
+    setSaving(true)
+    try {
+      await props.onSave({ name: name.trim(), memberBotIds: selected })
+      props.onClose()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+      setSaving(false)
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) props.onClose()
+      }}
+    >
+      <DialogContent className="group-members-dialog sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{translate('メンバーを管理')}</DialogTitle>
+          <DialogDescription>
+            {translate('グループの Bot は1つの部屋を共有します。')}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex h-32 items-center justify-center">
+          <GroupFaces
+            members={picked}
+            size={96}
+            avatarSrcFor={props.avatarSrcFor}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="group-members-name" className="sr-only">
+            {translate('名前')}
+          </Label>
+          <Input
+            id="group-members-name"
+            value={name}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={translate('グループ名を入力')}
+            onChange={(event) => setName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') void save()
+            }}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <Label id="group-members-label">{translate('メンバー')}</Label>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {selected.length > 0
+                ? translate('{count} 件選択中', { count: selected.length })
+                : null}
+            </span>
+          </div>
+          {props.bots.length > 6 && (
+            <Input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={translate('Bot を検索')}
+              aria-label={translate('Bot を検索')}
+              className="h-8 text-[13px]"
+            />
+          )}
+          <div
+            role="group"
+            aria-labelledby="group-members-label"
+            className="scrollbar-sleek flex max-h-64 flex-col gap-0.5 overflow-y-auto"
+          >
+            {shownBots.map((bot) => {
+              const on = selected.includes(bot.id)
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  aria-pressed={on}
+                  disabled={saving}
+                  onClick={() => toggle(bot)}
+                  className={cn(
+                    'flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                    on ? 'bg-accent' : 'hover:bg-accent/50'
+                  )}
+                >
+                  <BotAvatar
+                    name={bot.name}
+                    avatar={bot.avatar}
+                    uploadSrc={props.avatarSrcFor?.(bot)}
+                    color={bot.avatarColor}
+                    className="size-8 shrink-0 rounded-full"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13px] leading-5 text-foreground">
+                      {bot.name}
+                    </span>
+                    {bot.purpose && (
+                      <span className="block truncate text-xs leading-4 text-muted-foreground">
+                        {bot.purpose}
+                      </span>
+                    )}
+                  </span>
+                  {on && <Check className="size-4 shrink-0 text-foreground" />}
+                </button>
+              )
+            })}
+            {shownBots.length === 0 && (
+              <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                {translate('一致する Bot がありません')}
+              </p>
+            )}
+          </div>
+        </div>
+        {removedDefault && (
+          <p className="text-xs text-muted-foreground">
+            {translate('「{name}」を外すと、応答はメンションのみになります', {
+              name: removedDefaultName
+            })}
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <DialogFooter className="items-center">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="mr-auto text-destructive hover:text-destructive"
+            disabled={saving}
+            onClick={props.onDelete}
+          >
+            {translate('グループを削除')}
+          </Button>
+          {missing && !unchanged && (
+            <span className="mr-auto text-xs text-muted-foreground">{missing}</span>
+          )}
+          <Button variant="ghost" size="sm" onClick={props.onClose} disabled={saving}>
+            {translate('キャンセル')}
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => void save()}
+            disabled={saving || missing !== null || unchanged}
+          >
+            {saving ? translate('保存中…') : translate('保存')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/**
+ * The room's approval dock (batch AU, SW-13; Orca's
+ * BotGroupApprovalDock): above the group composer, the members'
+ * parked prompts — one member's first prompt at a time, with a
+ * member picker while more than one member waits. Approvals lead
+ * (the needs-you fold's rule; Manta keeps approvals and questions
+ * in separate lists, so no cross-kind order exists to read).
+ * Resolving goes through the room's own handlers — the same ones
+ * the transcript cards use; the cards stay in the transcript too.
+ */
+function GroupApprovalDock(props: {
+  members: BotSummary[]
+  approvals: (PendingApproval & { botName: string })[]
+  questions: (PendingQuestion & { botName: string })[]
+  onApproval: (botName: string, requestId: string, decision: ApprovalDecision) => void
+  onAnswerQuestion: (
+    botName: string,
+    requestId: string,
+    answers: QuestionAnswers
+  ) => void
+  onDismissQuestion: (botName: string, requestId: string) => void
+}): React.JSX.Element | null {
+  const waiting = props.members
+    .map((bot) => ({
+      bot,
+      approval: props.approvals.find((entry) => entry.botName === bot.name),
+      question: props.questions.find((entry) => entry.botName === bot.name)
+    }))
+    .filter((entry) => entry.approval || entry.question)
+  const [selectedName, setSelectedName] = useState<string | null>(null)
+  const member = waiting.find((entry) => entry.bot.name === selectedName) ?? waiting[0]
+  if (!member) return null
+  return (
+    <div className="shrink-0 px-3 pb-2" data-group-approval-dock="">
+      <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col">
+        {waiting.length > 1 ? (
+          <FormSelect
+            size="sm"
+            value={member.bot.name}
+            onValueChange={setSelectedName}
+            options={waiting.map((entry) => ({
+              value: entry.bot.name,
+              label: translate('{name} · 対応待ち', { name: entry.bot.name })
+            }))}
+          />
+        ) : (
+          <div className="pb-1 text-xs text-muted-foreground">
+            {translate('{name} · 対応待ち', { name: member.bot.name })}
+          </div>
+        )}
+        {member.approval ? (
+          <ApprovalCardLite
+            approval={member.approval}
+            botName={member.bot.name}
+            onRespond={(requestId, decision) =>
+              props.onApproval(member.bot.name, requestId, decision)
+            }
+          />
+        ) : member.question ? (
+          <QuestionPanel
+            pending={member.question}
+            onAnswer={(requestId, answers) =>
+              props.onAnswerQuestion(member.bot.name, requestId, answers)
+            }
+            onDismiss={(requestId) =>
+              props.onDismissQuestion(member.bot.name, requestId)
+            }
+          />
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/**
  * A group chat room (batch K, G15): the shared transcript, member
  * replies attributed by bot, the members' parked prompts answered
  * here, and the room's composer. Each member answers in its own
@@ -10195,6 +10981,11 @@ function GroupView(props: {
   onDelete: () => void
   /** A member receipt's open-memory action (batch AS). */
   onOpenMemory?: (botName: string) => void
+  /** Batch AU (SW-12): the members dialog opens from the room header's cluster menu. */
+  onManageMembers: () => void
+  /** Batch AU (SW-12): a member row in the cluster menu opens that member's home. */
+  onOpenMemberHome: (botId: string) => void
+  avatarSrcFor?: (bot: BotSummary) => string | null
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
@@ -10208,6 +10999,16 @@ function GroupView(props: {
   const [mentionIndex, setMentionIndex] = useState(0)
   const [mentionDismissed, setMentionDismissed] = useState<string | null>(null)
   const [composing, setComposing] = useState(false)
+  // The composer's reply target (batch AU, OD-2): the room gains
+  // the home composer's reply machinery — the quote rides as
+  // context in the sent text, never as an address: the mention
+  // parser blanks blockquote lines, so who answers stays the
+  // mentions in the owner's own words, else the room's reply mode
+  // (the owner's 2026-12-08 decision, Orca's rule).
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
+  useEffect(() => {
+    setReplyTarget(null)
+  }, [props.group.id])
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -10238,14 +11039,20 @@ function GroupView(props: {
   const send = (): void => {
     const text = draft.trim()
     if (!text) return
+    // The reply target composes first (batch AU, OD-2): the quote
+    // head and excerpt are blockquote lines, which the parser
+    // blanks, so the audience reading of the composed text is the
+    // draft's own reading — a quote never retargets the room.
+    const composed = withReplyContext(text, replyTarget)
     // A draft whose mentions the parser refuses (ambiguous, or an
     // unknown name in the leading address list) never sends; the
     // composer shows the correction hint instead (Orca's shape).
-    if (botGroupDraftAudience(text, roomShape, memberShapes) === 'invalid') return
+    if (botGroupDraftAudience(composed, roomShape, memberShapes) === 'invalid') return
     const paths = pendingFiles.map((file) => file.path)
     setDraft('')
     setPendingFiles([])
-    props.onSend(text, paths)
+    setReplyTarget(null)
+    props.onSend(composed, paths)
   }
   // File drop (batch Y): the room surface is a drop target like
   // the other composers; dropped files join the draft as source
@@ -10344,13 +11151,29 @@ function GroupView(props: {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col" {...drop.dropProps}>
       {drop.dragActive && <DropAttachOverlay />}
-      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3">
-        <Users className="size-4 shrink-0 text-muted-foreground" />
+      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3 [--group-face-ring:var(--background)]">
+        <GroupMembersMenu
+          group={props.group}
+          members={memberBots}
+          avatarSrcFor={props.avatarSrcFor}
+          onOpenMemberHome={props.onOpenMemberHome}
+          onManageMembers={props.onManageMembers}
+        >
+          <button
+            type="button"
+            aria-label={translate('メンバー')}
+            title={translate('メンバー')}
+            className="shrink-0 rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            <GroupFaces
+              members={memberBots}
+              size={28}
+              avatarSrcFor={props.avatarSrcFor}
+            />
+          </button>
+        </GroupMembersMenu>
         <span className="min-w-0 truncate text-sm font-medium text-foreground">
           {props.group.name}
-        </span>
-        <span className="hidden truncate text-[13px] text-muted-foreground md:inline">
-          {props.group.memberBotIds.map((id) => memberName(id)).join(' · ')}
         </span>
         <span className="flex-1" />
         <FormSelect
@@ -10383,6 +11206,12 @@ function GroupView(props: {
           <Trash2 />
         </Button>
       </div>
+      <SelectionQuotePopover
+        containerRef={scrollRef as React.RefObject<HTMLElement | null>}
+        onAdd={(text) =>
+          setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+        }
+      />
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
         <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
@@ -10395,6 +11224,14 @@ function GroupView(props: {
             )}
             {props.lines.map((line, index) =>
               line.role === 'user' ? (
+                // A sent reply reads its quote back as the chip over
+                // the rest of the message (batch AU, OD-2), the same
+                // read-back the home transcript does; the rest keeps
+                // the room's mention highlighting.
+                (() => {
+                  const quote = replyQuoteOf(line.text)
+                  const bodyText = quote ? quote.rest : line.text
+                  return (
                 <div
                   key={index}
                   data-find-current={find.currentRow === index || undefined}
@@ -10404,9 +11241,16 @@ function GroupView(props: {
                   )}
                 >
                   <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                    <div className="break-words whitespace-pre-wrap">
+                    {quote && (
+                      <ReplyQuoteChip
+                        author={quote.author}
+                        label={quote.label}
+                        excerpt={quote.excerpt}
+                      />
+                    )}
+                    <div className="break-words whitespace-pre-wrap" data-quote-source>
                       {botGroupMentionSegments(
-                        line.text,
+                        bodyText,
                         memberBots.map((bot) => bot.name)
                       ).map((segment, segmentIndex) =>
                         segment.mention ? (
@@ -10440,13 +11284,26 @@ function GroupView(props: {
                       </div>
                     )}
                   </div>
+                  <MessageActions
+                    text={line.text}
+                    at={line.at}
+                    onReply={() =>
+                      setReplyTarget({
+                        author: 'user',
+                        label: null,
+                        excerpt: replyExcerpt(line.text)
+                      })
+                    }
+                  />
                 </div>
+                  )
+                })()
               ) : line.role === 'assistant' ? (
                 <div
                   key={index}
                   data-find-current={find.currentRow === index || undefined}
                   className={cn(
-                    'flex max-w-full flex-col gap-1',
+                    'group flex max-w-full flex-col gap-1',
                     findRowClass(find.currentRow === index)
                   )}
                 >
@@ -10454,9 +11311,23 @@ function GroupView(props: {
                     <Bot className="size-3" />
                     {line.botName ?? memberName(line.botId)}
                   </span>
-                  <div className="text-sm leading-relaxed text-chat-foreground select-text">
+                  <div
+                    className="text-sm leading-relaxed text-chat-foreground select-text"
+                    data-quote-source
+                  >
                     <MarkdownMessage text={line.text} />
                   </div>
+                  <MessageActions
+                    text={line.text}
+                    at={line.at}
+                    onReply={() =>
+                      setReplyTarget({
+                        author: 'agent',
+                        label: line.botName ?? memberName(line.botId),
+                        excerpt: replyExcerpt(line.text)
+                      })
+                    }
+                  />
                 </div>
               ) : line.memoryUpdated ? (
                 <div
@@ -10504,23 +11375,24 @@ function GroupView(props: {
           </div>
         </div>
       </div>
-      {props.questions[0] && (
-        <div className="shrink-0 px-3 pb-2">
-          <div className="pb-1 text-xs text-muted-foreground">
-            {props.questions[0].botName} {translate('からの質問')}</div>
-          <QuestionPanel
-            pending={props.questions[0]}
-            onAnswer={(requestId, answers) =>
-              props.onAnswerQuestion(props.questions[0]!.botName, requestId, answers)
-            }
-            onDismiss={(requestId) =>
-              props.onDismissQuestion(props.questions[0]!.botName, requestId)
-            }
-          />
-        </div>
-      )}
+      <GroupApprovalDock
+        members={memberBots}
+        approvals={props.approvals}
+        questions={props.questions}
+        onApproval={props.onApproval}
+        onAnswerQuestion={props.onAnswerQuestion}
+        onDismissQuestion={props.onDismissQuestion}
+      />
       <div className="shrink-0 px-3 pb-3">
         <div className="relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+          {replyTarget && (
+            <ReplyQuoteChip
+              author={replyTarget.author}
+              label={replyTarget.label}
+              excerpt={replyTarget.excerpt}
+              onClear={() => setReplyTarget(null)}
+            />
+          )}
           {mentionOpen && (
             <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
               {mentionCandidates.map((candidate, candidateIndex) => (
@@ -12307,6 +13179,10 @@ export default function App(): React.JSX.Element {
   /** Group chats (batch K, G15): the rooms, the open one, its lines. */
   const [groups, setGroups] = useState<BotGroupSummary[]>([])
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
+  // The members dialog's target room (batch AU, SW-12): opened
+  // from the room header's cluster menu, the group panel, or a
+  // group row's menu; the dialog edits that room's name + members.
+  const [managingGroupId, setManagingGroupId] = useState<string | null>(null)
   const [groupLines, setGroupLines] = useState<Record<string, GroupJournalLine[]>>(
     {}
   )
@@ -16865,26 +17741,114 @@ export default function App(): React.JSX.Element {
   const panelAskActions: PanelAskActions = {
     onApproval: (ask, decision) => {
       if (!current || !ask.requestId) return
-      if (ask.surface === 'home') void handleApproval(ask.requestId, decision)
+      // A group panel's asks belong to the room's members (batch
+      // AU): the ask carries its bot, and resolution is the room's
+      // own path — the scoped handlers the room view itself uses.
+      if (ask.surface === 'group' && ask.botName)
+        void handleScopedApproval(ask.botName, ask.requestId, decision)
+      else if (ask.surface === 'home') void handleApproval(ask.requestId, decision)
       else if (ask.surface === 'worker')
         void handleWorkerApproval(current.name, ask.requestId, decision)
       else void handleScopedApproval(current.name, ask.requestId, decision)
     },
     onAnswer: (ask, answers) => {
       if (!current || !ask.requestId) return
-      if (ask.surface === 'home') void handleAnswerQuestion(ask.requestId, answers)
+      if (ask.surface === 'group' && ask.botName)
+        void handleScopedAnswerQuestion(ask.botName, ask.requestId, answers)
+      else if (ask.surface === 'home') void handleAnswerQuestion(ask.requestId, answers)
       else if (ask.surface === 'worker')
         void handleWorkerAnswerQuestion(current.name, ask.requestId, answers)
       else void handleScopedAnswerQuestion(current.name, ask.requestId, answers)
     },
     onDismiss: (ask) => {
       if (!current || !ask.requestId) return
-      if (ask.surface === 'home') void handleDismissQuestion(ask.requestId)
+      if (ask.surface === 'group' && ask.botName)
+        void handleScopedDismissQuestion(ask.botName, ask.requestId)
+      else if (ask.surface === 'home') void handleDismissQuestion(ask.requestId)
       else if (ask.surface === 'worker')
         void handleWorkerDismissQuestion(current.name, ask.requestId)
       else void handleScopedDismissQuestion(current.name, ask.requestId)
     },
     onLogin: () => void handleLogin()
+  }
+
+  /**
+   * A group's delete (batch AU): one path for the room view, the
+   * group panel's menu and the members dialog.
+   */
+  const handleDeleteGroup = (groupId: string): void => {
+    void window.manta
+      .deleteGroup(groupId)
+      .then((list) => {
+        setGroups(list)
+        if (activeGroupId === groupId) setActiveGroupId(null)
+        if (managingGroupId === groupId) setManagingGroupId(null)
+      })
+      .catch(() => {})
+  }
+
+  /**
+   * The members dialog's save (batch AU, SW-12): ONE updateGroup
+   * patch (name + members). A store refusal rejects, so the dialog
+   * shows it on its error line and stays open.
+   */
+  const handleSaveGroupMembers = async (
+    groupId: string,
+    patch: { name: string; memberBotIds: string[] }
+  ): Promise<void> => {
+    setGroups(await window.manta.updateGroup(groupId, patch))
+  }
+
+  /** A member row's press (batch AU, SW-12): the member's home conversation. */
+  const openMemberHome = (botId: string): void => {
+    const bot = bots.find((entry) => entry.id === botId)
+    if (!bot) return
+    setSelected(bot.name)
+    setActiveGroupId(null)
+    openChat(bot.name, null)
+  }
+
+  const managingGroup = managingGroupId
+    ? (groups.find((group) => group.id === managingGroupId) ?? null)
+    : null
+
+  /**
+   * The group panel's asks (batch AU): the room's parked prompts
+   * across ALL its members — panelAsksFor filters each bot's own
+   * panel to that bot, but the room's panel is the members merged,
+   * so each ask carries its bot (its detail line names it) and the
+   * panel actions route by it.
+   */
+  const groupPanelAsks = (group: BotGroupSummary): PanelAsk[] => {
+    const asks: PanelAsk[] = []
+    for (const prompt of groupApprovals[group.id] ?? [])
+      asks.push({
+        key: `group:approval:${prompt.requestId}`,
+        kind: 'approval',
+        approval: true,
+        title: translate('ツールの使用許可：{toolName}{value}', {
+          toolName: prompt.toolName,
+          value: ''
+        }),
+        detail: prompt.botName,
+        surface: 'group',
+        requestId: prompt.requestId,
+        approvalPrompt: prompt,
+        botName: prompt.botName
+      })
+    for (const prompt of groupQuestions[group.id] ?? [])
+      asks.push({
+        key: `group:question:${prompt.requestId}`,
+        kind: 'question',
+        approval: false,
+        title: prompt.questions[0]?.question ?? translate('回答待ちです'),
+        detail: prompt.botName,
+        surface: 'group',
+        requestId: prompt.requestId,
+        questionPrompt: prompt,
+        botName: prompt.botName
+      })
+    return asks
   }
 
   /** The owner's Create press on a bot proposal: the ordinary creation path, then the streamlined login when it named no account. */
@@ -20199,16 +21163,11 @@ export default function App(): React.JSX.Element {
                   .then(setGroups)
                   .catch(() => {})
               }}
-              onDelete={() => {
-                void window.manta
-                  .deleteGroup(activeGroup.id)
-                  .then((list) => {
-                    setGroups(list)
-                    setActiveGroupId(null)
-                  })
-                  .catch(() => {})
-              }}
+              onDelete={() => handleDeleteGroup(activeGroup.id)}
               onOpenMemory={(botName) => openMemoryFacts(botName)}
+              onManageMembers={() => setManagingGroupId(activeGroup.id)}
+              onOpenMemberHome={openMemberHome}
+              avatarSrcFor={(bot) => avatarSrcFor(bot)}
             />
           </div>
         ) : current && currentWorkerId ? (
@@ -21816,8 +22775,67 @@ export default function App(): React.JSX.Element {
       </div>
         {/* Batch AP: the Bot panel is a full-height sibling of the
             content column now (Orca's RightSidebar), so its top
-            strip lines up with the titlebar band. */}
+            strip lines up with the titlebar band. Batch AU (SW-06):
+            the panel FOLLOWS the focused surface, the main column's
+            own precedence — a group room shows the group's panel, a
+            worker conversation its dispatched workers, and home /
+            side chats keep the bot panel. */}
         {view === 'chat' && current && !panelClosed.includes(current.name) && (
+          activeGroup ? (
+            <GroupPanel
+              key={`group:${activeGroup.id}`}
+              group={activeGroup}
+              members={bots.filter((bot) =>
+                activeGroup.memberBotIds.includes(bot.id)
+              )}
+              allBots={bots}
+              surfaces={items}
+              onItemsSurface={(botName, surface) =>
+                setItems((prev) => ({ ...prev, [botName]: surface }))
+              }
+              asks={groupPanelAsks(activeGroup)}
+              askActions={panelAskActions}
+              workingCount={
+                bots.filter(
+                  (bot) =>
+                    activeGroup.memberBotIds.includes(bot.id) && busy[bot.name]
+                ).length
+              }
+              onOpenMemberHome={openMemberHome}
+              onManageMembers={() => setManagingGroupId(activeGroup.id)}
+              onDeleteGroup={() => handleDeleteGroup(activeGroup.id)}
+              avatarSrcFor={(bot) => avatarSrcFor(bot)}
+              width={panelWidth}
+              onResizePanel={setPanelWidth}
+              onCommitPanelWidth={commitPanelWidth}
+              onClosePanel={() => setPanelOpen(current.name, false)}
+            />
+          ) : currentWorkerId && currentWorker ? (
+            <WorkerActivityPanel
+              key={`worker:${currentWorkerId}`}
+              bot={current}
+              worker={currentWorker}
+              workers={workersByBot[current.name] ?? []}
+              onOpenWorker={(workerId) => openWorker(current.name, workerId)}
+              onStopWorker={(workerId) => {
+                void window.manta
+                  .stopWorker(current.name, workerId)
+                  .then((stopped) =>
+                    setWorkersByBot((prev) => ({
+                      ...prev,
+                      [current.name]: (prev[current.name] ?? []).map((entry) =>
+                        entry.id === stopped.id ? stopped : entry
+                      )
+                    }))
+                  )
+                  .catch(() => {})
+              }}
+              width={panelWidth}
+              onResizePanel={setPanelWidth}
+              onCommitPanelWidth={commitPanelWidth}
+              onClosePanel={() => setPanelOpen(current.name, false)}
+            />
+          ) : (
           <BotPanel
             bot={current}
             width={panelWidth}
@@ -21914,6 +22932,7 @@ export default function App(): React.JSX.Element {
                 .catch(() => {})
             }}
           />
+          )
         )}
       </div>
       {view === 'chat' && current && (
@@ -21933,6 +22952,16 @@ export default function App(): React.JSX.Element {
             setView('settings')
             void handleAccountLogin(account)
           }}
+        />
+      )}
+      {managingGroup && (
+        <GroupMembersDialog
+          group={managingGroup}
+          bots={bots}
+          avatarSrcFor={(bot) => avatarSrcFor(bot)}
+          onClose={() => setManagingGroupId(null)}
+          onSave={(patch) => handleSaveGroupMembers(managingGroup.id, patch)}
+          onDelete={() => handleDeleteGroup(managingGroup.id)}
         />
       )}
       <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>

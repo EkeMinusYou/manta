@@ -1199,3 +1199,40 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - 全回帰：ドライバは保守対象の全51本が緑（stage 系＋バッチ系、AT 42 を含む）。キャプチャは全本緑（メイン run.sh、first-run、F・H 15・I・R 9・S・T 12・V・W・Y 15・AA・AC 6・AD 17・AF・AG・AH・AI・AK・AL・AM・AN・AO 14・AQ・AR・AS 12・AT 17）。AC／AO／AS／R／V はチェック全合格後にプロセス終了が遅れてタイムアウト扱い（従来からある環境性の終了遅延と同種、ログで全合格を確認）。T／Y は当初「サイド会話のテストです」が見つからず失敗——フィクスチャの chats.json で同チャットのタイトルが以前のインプレース実行で「サイド会話 1」に化けていたためで、シードのタイトルへ戻して両方緑（AT の変更とは無関係のフィクスチャ側ドリフト）。
 - リグ実行（orca-rig/runs/2026-12-08-1908）：新規の解剖学的相違は無し（フィクスチャ Bot にアイテムが無く、ペイン／ホバーは既知の盲点の範囲）。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 21。strict tsc（node/web）＋ electron-vite ビルド緑。
 - カタログ **1178 → 1183 キー/側**（+5：前の項目／次の項目／{index} / {total}／項目 {index} / {total}／添付画像）。
+
+## 46. パネルの文脈追従＋グループのメンバー管理・承認ドック・引用返信（2026-12-09、バッチAU）
+
+スイープ監査（sweep-result.md）の SW-06／SW-12／SW-13 と、所有者決定 OD-2（owner-decisions-20261208.md、2026-12-08 21:09 確定：グループの引用返信は Orca の規則——引用は文脈のみ、応答者は @メンション、無ければ部屋の replyMode で決まる）への対応。状態は「部分」：実機での実グループ（実 Bot の部屋）に対するパネル追従・メンバー編集・ドック解決・引用返信の往復は所有者の実機チェック待ち。OD-2 は本節で閉じる。
+
+### 根本原因（検証済み）
+
+- 右パネルは常時 BotPanel で、焦点がグループ部屋でもワーカー会話でも Bot のボードが出続けた。Orca のディスパッチは焦点追従（グループ→BotGroupItemsPanel、Bot→Bot パネル、その他の焦点会話→ChatWorkersActivity）。
+- グループのメンバー管理 UI が無く、renderer は updateGroup に replyMode しか送ったことがなかった（main 側は name／memberBotIds のパッチを既に受けていた）。
+- グループの承認待ちはトランスクリプト内のカードだけで、作曲欄の上に立つドックが無かった。Orca の BotGroupApprovalDock は作曲欄の上に常駐し、待ちメンバーが複数のときはセレクタで切り替える。
+- 引用返信はホーム／サイド会話だけ（AM §38 の記録上の残件がグループ）。ただし応答者決定（shared/group-mentions.ts）は引用行を最初から数えない作りで、不足していたのは GroupView の配線だけだった。
+
+### ALIGN — 実装
+
+- **パネル追従（SW-06）**：ルートの振り分けは activeGroup → GroupPanel、開いているワーカー会話 → WorkerActivityPanel、それ以外 → BotPanel（優先順位は activeTab の導出と同じ group > worker > bot）。GroupPanel は Orca の BotGroupItemsPanel の形——顔クラスタ（36px）＋部屋名＋件数行（対応待ち・作業中、無ければ静かな行）、歯車→メンバー管理ダイアログ、「…」メニュー（メンバーを管理…／グループを削除）。本体はメンバー全員のアイテムを統合したボードで、各アイテムの操作は所有 Bot のストアへ回す（下記）。WorkerActivityPanel は Orca の ChatWorkersActivity 相当——開いているワーカー会話から派生したワーカーだけを、実行中を先に（見出しに作業中件数）、「{name} で開始」の出自行つきで並べ、行クリックでそのワーカーを開き、実行中行はホバーで停止できる。出自は AO の DispatchChat（instance.chat = {kind:'worker', workerId}）が運ぶ。
+- **顔クラスタ（shared/group-faces.ts）**：Orca の bot-group-face-layout.ts の写し（28px スロットに緩く配置、3枚まで、以降は2枚＋「+N」）。部屋ヘッダー（28px）、パネル（36px）、タブで共用。
+- **メンバー管理（SW-12）**：GroupMembersMenu（顔クラスタ＋「メンバー {count}」ラベル。行はメンバーのホームを開き、末尾に「メンバーを管理…」）と GroupMembersDialog（Orca の BotGroupMembersDialog の編集形——顔クラスタのプレビュー、名前入力、メンバーの付け外し＋選択件数、応答先 Bot を外したときの注記、エラー行、フッター左に削除／キャンセル／保存。未変更・不正のとき保存は無効、ストアの拒否はエラー行に出して開いたまま）。保存は updateGroup への1回のパッチ（name＋memberBotIds）。
+- **削除された応答先の規則（main/groups.ts）**：メンバーパッチで replyMode の指す Bot が外れたら replyMode は {kind:'mentions'} に落ちる（Orca の removed-default 意味論）。明示的な replyMode パッチは上書きしない。読み取り側 normalizer の 'all' フォールバックは壊れた記録の修復として残置。
+- **承認ドック（SW-13）**：GroupApprovalDock が作曲欄の上に立つ。待ちメンバーが複数なら「{name} · 対応待ち」のセレクタ、1人なら同文言のテキスト。体はそのメンバーの最初のプロンプト（承認を質問より先に——AR の折り畳み規則と同じ優先順）で、解決は部屋の既存ハンドラ（handleScopedApproval／質問の回答・却下）を通す。従来作曲欄の上にあった「最初の質問だけ」のブロックはドックに吸収。承認はトランスクリプトのカードも残る（Orca の止まり木どおり）。
+- **引用返信（OD-2）**：GroupView に AM の選択引用を移植——アシスタント行と所有者行に返信アクション、選択ポップオーバーが下書きへ引用ブロックを足し、送信は withReplyContext で組み立て、草稿の応答者判定は組み立て後のテキストで回す（引用の中の @Name は shared/group-mentions.ts が最初から数えない＝引用は文脈のみ）。所有者行は引用チップ＋残文のメンション描画で読み戻す。
+- **統合ボードの所有者ルーティング**：ItemsBoard に任意 props（onSurfaceFor／seenNames／boardKey／emptyText／showOwnerName）を足し、アイテムの所有 Bot（item.ownerBotName ?? 表示中 Bot）ごとに surface の適用・既読化・行アクションを回す。グループのボードはメンバー全員の surface を lastActivityAt 降順に統合し、行に所有者名を前置する。ItemPane は開いたアイテムの所有 Bot で開く（ItemAskDecisions はペイン内専用なので無変更）。
+
+### 記録上の適応・相違
+
+- **パネル帯の節**：BotPanel の帯（ホーム／チャット＋設定歯車）は Bot に属する節の組。グループ／ワーカーの面には Orca でも対応する節が無く、帯は「ホーム」ピル＋閉じる×だけにした（GroupPanel／WorkerActivityPanel 共通の PanelSurfaceStrip）。
+- **ドックの順序**：Manta の承認と質問は別リストで跨ぎ順が無いため、ドックは承認を先に出す（AR の Needs you 折り畳みと同規則）。Orca は単一のプロンプト列。
+- **実行中節はリグ盲点**：listWorkers は陳腐化した 'running' を読み取り時に idle へ落ち着かせる設計のため、ファイルシードでは実行中行を保持できない。実行中が先＋停止はドライバのソースピンで固定し、キャプチャは落ち着いた描画と出自行を確認する（AU-6）。
+- **グループ id は回転する**：フィクスチャのグループ id は capture.mjs の完走ごとに変わる（部屋を作り直すため）。capture-batchAU は id でなく部屋名でフォルダを解決する形に直した（capture-batchAI の先例）。
+
+### 検証
+
+- driver-batchAU **56/56**（新規）：ストア往復（改名パッチ、メンバーパッチ、応答先 Bot の除外→mentions 化、明示 replyMode は不変、2人未満／未知 Bot／空名の拒否と拒否時の無変更）、OD-2 の応答者ピン（@Beta を含む引用返信が all／mentions／bot の各モードで replyMode に従う、所有者自身の言葉の @Beta は起こす、選択引用の下書き往復、replyQuoteOf の読み戻し）、顔レイアウト（2人→2枚、4人→2枚＋more:2、キーはメンバー id、スロット内に収まる）、配線ピン（パネル振り分け順、GroupPanel の onSurfaceFor／showOwnerName／GroupMembersMenu／件数行、ワーカーパネルの出自フィルター＋実行中先行＋停止配線、ドックの GroupView 取り付けと旧質問ブロックの除去、組み立て後テキストでの送信拒否判定、ダイアログの保存経路、removed-default の警告文言）、カタログ 1202 対。
+- capture-batchAU **全23チェック OK**（新規、shots batchAU-group-panel.png／batchAU-group-dock.png／batchAU-members-dialog.png／batchAU-worker-activity.png、全て目視確認）：グループパネル（顔・両メンバーのアイテム・所有者名・「1 件の対応待ち」）、所有者ペインの開閉と Esc、ライブの質問で立つドック（「claude-main · 対応待ち」＋質問文）、部屋での選択引用の下書き追加、メンバーダイアログ（1人では保存不可＋ヒント、codex-sub 追加と改名が group.json に実保存）、ワーカー活動パネル（子ワーカーと出自行）。
+- 追随更新：カタログ総数ピン 1183→1202（ドライバ14本）。capture-batchAO の AO-6 はタブ標識を [role=tab] へ是正＋ポーリング化——旧検査は「button がワーカー名を含む」を探していたが、それを満たしていたのは AU 以前の Bot パネルのワーカー行ボタンで、AU のパネル追従でその代理が消えた（タブ自体は AP 以来 div[role=tab]。終了状態は失敗時スクリーンショットでも常に正しかった）。capture-batchAI の AI-1 はホバーを最後の一致へ（hoverLast）——フィクスチャ台帳に AI 自身の開発期のシード対が4組残っており、先頭の一致は約64,000px 遡った履歴行で、スクロール整定と競合した（ピーク自体は新規行で約1秒で開くことを単独プローブで確認済み）。
+- 全回帰：ドライバは保守対象の全本が緑（AU 56 を含む。driver-codex／driver-test は実セッション用プローブで suite 外）。キャプチャは全本緑（メイン capture.mjs、first-run、F・H・I・R 9・S・T・V・W・Y 15・AA・AC 6・AD・AF・AG・AH・AI 11・AK 31・AL・AM・AN・AO 14・AQ・AR・AS 12・AT・AU 23）。AC／AO／AS／R／V はチェック全合格後にプロセス終了が遅れてタイムアウト扱い（従来からある環境性の終了遅延と同種、ログで全合格を確認）。capture.mjs が途中で落ちた回があり、その残した chats.json／グループのドリフトで T／Y／AK が一時失敗したが、capture.mjs の完走で正規状態に戻して全て緑（AU の変更とは無関係のフィクスチャ側ドリフト。AT 節の同種前例あり）。
+- リグ実行（orca-rig/runs/2026-12-08-2126）：新規の解剖学的相違は無し（フィクスチャにグループが無く、グループ面・ワーカー活動は既知の盲点の範囲）。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 22（AU の small-fix 2件——グループ空文言の translate 一行化と、boardKey は内部キー prop という allowlist 記録——は本バッチ内で消化）。strict tsc（node/web）＋ electron-vite ビルド緑。
+- カタログ **1183 → 1202 キー/側**（+19：メンバー系・グループ設定・対応待ち件数・「{name} で開始」ほか）。

@@ -120,6 +120,12 @@
    "file": "src/main/schedules.ts",
    "match": "前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください",
    "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
+  },
+  {
+   "file": "src/renderer/src/App.tsx",
+   "match": "boardKey={props.group.id}",
+   "reason": "boardKey is ItemsBoard's internal reset/identity key prop (batch AU) — it keys the board's effects and is never rendered as text.",
+   "rule": "R5"
   }
  ]
 }
