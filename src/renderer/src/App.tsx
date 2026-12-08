@@ -92,6 +92,7 @@ import {
   botGroupMentionSegments
 } from '@shared/group-mentions'
 import type { UpdateSnapshot } from '@shared/update-status'
+import { truncateGraphemes } from '@shared/text-truncate'
 import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
@@ -488,7 +489,7 @@ const BOT_IMPORT_APP_LABELS: Record<BotImportSource['app'], string> = {
  * it. The folder slug is derived in main at creation.
  */
 function botNameSuggestion(value: string): string {
-  const name = value.trim().slice(0, 64)
+  const name = truncateGraphemes(value.trim(), 64)
   return name || 'imported-bot'
 }
 
@@ -6335,7 +6336,7 @@ function SideChatView(props: {
       isDefaultSideChatTitle(props.chat.title) &&
       !ownItems.some((item) => item.kind === 'message' && item.role === 'user')
     ) {
-      props.onRename(text.slice(0, 40))
+      props.onRename(truncateGraphemes(text, 40))
     }
     props.onSend(text, attachments)
   }

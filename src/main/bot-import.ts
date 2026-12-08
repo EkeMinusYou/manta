@@ -44,6 +44,7 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir, listBots, type BotDefinition, type BotImportApp } from './bots'
+import { stripBom } from '../shared/text-truncate'
 
 // ---------------------------------------------------------------------------
 // Discovery (port of Orca's bot-import-sources.ts)
@@ -606,7 +607,7 @@ function readImportJson<T>(botName: string, file: string): T | null {
   const path = join(botImportDir(botName), file)
   if (!existsSync(path)) return null
   try {
-    return JSON.parse(readFileSync(path, 'utf8')) as T
+    return JSON.parse(stripBom(readFileSync(path, 'utf8'))) as T
   } catch {
     return null
   }

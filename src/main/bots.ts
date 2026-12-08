@@ -44,6 +44,7 @@ import {
   migrateLegacyPermissionMode
 } from './permission-modes'
 import { t } from './i18n'
+import { stripBom, truncateGraphemes } from '../shared/text-truncate'
 
 /**
  * Per-bot desktop-notification opt-ins, Orca's BotNotifications
@@ -461,7 +462,7 @@ export function resolveBotFolder(name: string): string | null {
     if (!entry.isDirectory()) continue
     try {
       const parsed = JSON.parse(
-        readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
+        stripBom(readFileSync(join(dir, entry.name, 'bot.json'), 'utf8'))
       ) as Partial<BotDefinition>
       if (typeof parsed.name === 'string' && parsed.name) {
         map.set(parsed.name, entry.name)
@@ -737,7 +738,7 @@ function readBotFolder(folder: string): BotDefinition | null {
   const file = join(botFolderPath(folder), 'bot.json')
   if (!existsSync(file)) return null
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as BotDefinition
+    const parsed = JSON.parse(stripBom(readFileSync(file, 'utf8'))) as BotDefinition
     if (typeof parsed.name !== 'string' || !isValidBotName(parsed.name)) return null
     let migrated = false
     if (typeof parsed.id !== 'string' || !parsed.id) {
@@ -961,7 +962,7 @@ export function normalizePurpose(purpose: string | undefined): string | null {
   if (typeof purpose !== 'string') return null
   const oneLine = purpose.replace(/\s+/g, ' ').trim()
   if (!oneLine) return null
-  return oneLine.slice(0, PURPOSE_MAX_LENGTH)
+  return truncateGraphemes(oneLine, PURPOSE_MAX_LENGTH)
 }
 
 /**
@@ -1946,7 +1947,7 @@ export function readBotSoulHistory(name: string): BotSoulRevision[] {
   const path = soulHistoryPath(name)
   if (!existsSync(path)) return []
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    const parsed = JSON.parse(stripBom(readFileSync(path, 'utf8'))) as unknown
     if (!Array.isArray(parsed)) return []
     return parsed.filter(
       (row): row is BotSoulRevision =>
