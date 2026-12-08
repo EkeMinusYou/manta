@@ -141,8 +141,8 @@ export function normalizeSidebarWidth(raw: unknown): number {
   return clampNumber(raw, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_DEFAULT)
 }
 
-/** The Bot panel width's factory value (Orca's 344 since batch AD; the ported w-80 before) and drag range (batch Q). */
-export const PANEL_WIDTH_DEFAULT = 344
+/** The Bot panel width's factory value (Orca's 350 — the rig measured Orca's stored default at 350, rendered 349, batch AL; batch AD's 344 rested on a wrong reading) and drag range (batch Q). */
+export const PANEL_WIDTH_DEFAULT = 350
 export const PANEL_WIDTH_MIN = 240
 export const PANEL_WIDTH_MAX = 560
 
