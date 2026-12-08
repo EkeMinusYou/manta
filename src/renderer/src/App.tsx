@@ -17,6 +17,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ArrowUpDown,
   Bell,
   BellOff,
   BookOpen,
@@ -35,6 +36,7 @@ import {
   CircleHelp,
   CircleX,
   Clock,
+  Coffee,
   Copy,
   Download,
   ExternalLink,
@@ -128,6 +130,10 @@ import {
   type DispatchChatKnown
 } from '@shared/dispatch-chat'
 import { formatElapsedDuration, formatShortTimeAgo } from '@shared/short-time-ago'
+import {
+  getDisplayedUsagePercentage,
+  type UsagePercentageDisplay
+} from '@shared/usage-display'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { Button } from '@renderer/components/ui/button'
@@ -2004,6 +2010,21 @@ const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
 }
 
 const ChatBehaviorContext = createContext<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
+
+/**
+ * The usage percentage display mode (batch AQ; Orca's
+ * `usagePercentageDisplay`): every usage surface — the bottom
+ * strip, its popover, the header account menu's line, Settings →
+ * Accounts — renders a window's percent through this one choice,
+ * 'used' or 'remaining'. The value is a host setting (settings.ts);
+ * App owns it and provides it here. Reads always yield USED
+ * percent; only the rendering turns (shared/usage-display), and
+ * health tones always follow the used percent.
+ */
+const UsageDisplayContext = createContext<{
+  display: UsagePercentageDisplay
+  onChangeDisplay: (mode: UsagePercentageDisplay) => void
+}>({ display: 'used', onChangeDisplay: () => {} })
 
 /**
  * Find in chat (batch R; Orca's §24 page search): Cmd+F opens a bar
@@ -5433,10 +5454,14 @@ function usageResetDuration(resetsAt: string | null, now: number): string | null
  * carried none) speaks its label and status instead, with its
  * duration while the reset is still ahead.
  */
-function usageWindowSegment(window: UsageWindow, now: number): string {
+function usageWindowSegment(
+  window: UsageWindow,
+  now: number,
+  display: UsagePercentageDisplay
+): string {
   const duration = usageResetDuration(window.resetsAt, now)
   if (window.usedPercent !== null) {
-    return `${window.usedPercent}% ${duration ?? window.label}`
+    return `${getDisplayedUsagePercentage(window.usedPercent, display)}% ${duration ?? window.label}`
   }
   const status =
     window.status === 'rejected'
@@ -5467,6 +5492,100 @@ function usageWorstPercent(usage: AccountUsage): number | null {
 }
 
 /**
+ * One account's window rows in the details form (batch AN; shared
+ * by Settings → Accounts' UsageBlock and the strip popover's
+ * verbose rows since batch AQ — one usage system, not two): each
+ * window's label, a full-width bar and its percent. Health tones
+ * always follow consumption (the raw used percent: emerald under
+ * 80, yellow from 80, red from 90 or on rejection); the fill WIDTH
+ * and the number follow the owner's display mode (batch AQ; Orca's
+ * split, exactly). Below the windows, the reset-credit block —
+ * the available count and the next expiry, Orca's roster wording —
+ * and the credit balance. The consume action Orca puts next to
+ * the credits is NOT here: spending a reset credit is the owner's
+ * call, never a surface default (BENCHMARK §42, OWNER-DECISION).
+ */
+function UsageWindowRows(props: {
+  usage: AccountUsage
+  now: number
+  display: UsagePercentageDisplay
+}): React.JSX.Element {
+  const { usage, now, display } = props
+  const creditExpiry =
+    usage.resetCreditExpiresAt !== null
+      ? usageResetDuration(usage.resetCreditExpiresAt, now)
+      : null
+  return (
+    <>
+      {usage.windows.map((window) => {
+        const effective =
+          window.status === 'rejected' ? 100 : (window.usedPercent ?? 0)
+        const warn = effective >= 80
+        const urgent = effective >= 90
+        const shownPercent =
+          window.usedPercent !== null
+            ? getDisplayedUsagePercentage(window.usedPercent, display)
+            : effective
+        const duration = usageResetDuration(window.resetsAt, now)
+        return (
+          <div key={window.label} className="flex items-center gap-2">
+            <span className="w-14 shrink-0 text-2xs leading-4 text-muted-foreground">
+              {window.label}
+            </span>
+            <span className="h-1.5 min-w-10 flex-1 overflow-hidden rounded-full bg-foreground/10">
+              <span
+                className={cn(
+                  'block h-full rounded-full',
+                  urgent
+                    ? 'bg-red-500'
+                    : warn
+                      ? 'bg-yellow-600 dark:bg-yellow-500'
+                      : 'bg-emerald-600 dark:bg-emerald-500'
+                )}
+                style={{
+                  width: `${Math.min(100, Math.max(0, shownPercent))}%`
+                }}
+              />
+            </span>
+            <span
+              className={cn(
+                'shrink-0 text-2xs leading-4',
+                urgent
+                  ? 'font-medium text-red-600 dark:text-red-400'
+                  : warn
+                    ? 'font-medium text-amber-600 dark:text-amber-400'
+                    : 'text-muted-foreground'
+              )}
+            >
+              {window.status === 'rejected'
+                ? translate('上限に達しています')
+                : window.usedPercent !== null
+                  ? `${shownPercent}%`
+                  : (window.status ?? '')}
+              {duration ? ` · ${duration}` : ''}
+            </span>
+          </div>
+        )
+      })}
+      {usage.resetCredits !== null && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          {translate('レート制限リセットが{count}回利用可能', {
+            count: usage.resetCredits
+          })}</span>
+      )}
+      {creditExpiry !== null && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          {translate('次は {duration} 後に期限切れ', { duration: creditExpiry })}</span>
+      )}
+      {usage.creditBalance !== null && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          {usageCreditBalanceText(usage.creditBalance)}</span>
+      )}
+    </>
+  )
+}
+
+/**
  * One account's proactive usage (D6; Orca's usage-tracking shape):
  * each plan window with its used percentage and its own reset
  * duration, the provider's own status where it reports one, and
@@ -5479,6 +5598,7 @@ function UsageBlock(props: {
   account: string
   compact?: boolean
 }): React.JSX.Element | null {
+  const { display } = useContext(UsageDisplayContext)
   const [usage, setUsage] = useState<AccountUsage | null>(null)
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
@@ -5514,7 +5634,7 @@ function UsageBlock(props: {
             : undefined
         }
       >
-        {usage.windows.map((window) => usageWindowSegment(window, now)).join(' · ')}
+        {usage.windows.map((window) => usageWindowSegment(window, now, display)).join(' · ')}
       </span>
     )
   }
@@ -5533,64 +5653,7 @@ function UsageBlock(props: {
         <span className="text-2xs leading-4 text-muted-foreground">
           {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
       )}
-      {usage.windows.map((window) => {
-        // Batch AN: the details rows take Orca's health tones
-        // (emerald under 80, yellow from 80, red from 90 or when
-        // the window itself reports rejection) and the compact
-        // reset duration, the strip's form.
-        const effective =
-          window.status === 'rejected' ? 100 : (window.usedPercent ?? 0)
-        const warn = effective >= 80
-        const urgent = effective >= 90
-        const duration = usageResetDuration(window.resetsAt, now)
-        return (
-          <div key={window.label} className="flex items-center gap-2">
-            <span className="w-14 shrink-0 text-2xs leading-4 text-muted-foreground">
-              {window.label}
-            </span>
-            <span className="h-1.5 min-w-10 flex-1 overflow-hidden rounded-full bg-foreground/10">
-              <span
-                className={cn(
-                  'block h-full rounded-full',
-                  urgent
-                    ? 'bg-red-500'
-                    : warn
-                      ? 'bg-yellow-600 dark:bg-yellow-500'
-                      : 'bg-emerald-600 dark:bg-emerald-500'
-                )}
-                style={{
-                  width: `${Math.min(100, Math.max(0, effective))}%`
-                }}
-              />
-            </span>
-            <span
-              className={cn(
-                'shrink-0 text-2xs leading-4',
-                urgent
-                  ? 'font-medium text-red-600 dark:text-red-400'
-                  : warn
-                    ? 'font-medium text-amber-600 dark:text-amber-400'
-                    : 'text-muted-foreground'
-              )}
-            >
-              {window.status === 'rejected'
-                ? translate('上限に達しています')
-                : window.usedPercent !== null
-                  ? `${window.usedPercent}%`
-                  : (window.status ?? '')}
-              {duration ? ` · ${duration}` : ''}
-            </span>
-          </div>
-        )
-      })}
-      {usage.resetCredits !== null && (
-        <span className="text-2xs leading-4 text-muted-foreground">
-          {translate('リセットクレジット：')}{usage.resetCredits} {translate('件')}</span>
-      )}
-      {usage.creditBalance !== null && (
-        <span className="text-2xs leading-4 text-muted-foreground">
-          {usageCreditBalanceText(usage.creditBalance)}</span>
-      )}
+      <UsageWindowRows usage={usage} now={now} display={display} />
       <button
         type="button"
         className="self-start text-2xs leading-4 text-muted-foreground underline-offset-2 hover:underline"
@@ -5607,48 +5670,453 @@ function UsageBlock(props: {
 }
 
 /**
- * The bottom usage strip (batch T): the selected bot's agent
- * account usage, on screen at all times under the chat view.
- *
- * Orca precedent: its status bar (h-6, one line) carries a usage
- * area — per-provider segments with ONE mini bar (the tightest
- * window) and, per window, the bare percent plus that window's own
- * compact reset duration, the tightest window driving the warning
- * tone (80%), a click opening the provider's details. Batch AN
- * brought the strip's anatomy to that form (it previously drew a
- * bar per window and showed only the worst window's countdown).
- * Manta's adaptation (BENCHMARK §20): the strip shows the SELECTED bot's account only
- * (Manta's front door is one bot conversation at a time; the
- * all-accounts roster already lives in Settings → Accounts), at
- * Manta's chrome scale (h-8), and a click opens that existing
- * Accounts surface. The data is UsageBlock's — the same
- * getAccountUsage read, refreshed when the bot (or its account)
- * changes and at the main cache's own one-minute cadence — and the
- * states are the read's own: loading, not-yet-read (Claude before
- * its first announcement), unavailable (Antigravity), and error,
- * never an invented number.
+ * The usage roster (batch AQ): EVERY account's usage, through the
+ * same per-account read UsageBlock uses. Batch T/AN's strip showed
+ * only the selected bot's account; the owner's real-machine
+ * comparison (2026-12-08) proved Orca's strip is account-global —
+ * and a single-account fixture could not tell the two scopes
+ * apart. Entries are ordered by provider (picker order), then by
+ * the accounts list's own order. A read that itself fails answers
+ * as an error entry, never a stuck spinner.
  */
-function UsageStrip(props: {
-  bot: BotSummary
-  /** The bot's account as the owner names it (batch W): display label or slug. */
-  accountLabel: string
-  onOpenUsage: () => void
-}): React.JSX.Element {
-  const { bot } = props
-  const [usage, setUsage] = useState<AccountUsage | null>(null)
+interface UsageRosterEntry {
+  account: AccountSummary
+  usage: AccountUsage
+}
+
+function useUsageRoster(refreshKey: string): {
+  entries: UsageRosterEntry[] | null
+  refreshing: boolean
+  refresh: (force: boolean) => void
+  now: number
+} {
+  const [entries, setEntries] = useState<UsageRosterEntry[] | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const load = useCallback((force: boolean) => {
+    setRefreshing(true)
+    void window.manta
+      .listAccounts()
+      .then((accounts) => {
+        const ordered = [...accounts].sort(
+          (a, b) => AGENT_KINDS.indexOf(a.provider) - AGENT_KINDS.indexOf(b.provider)
+        )
+        // The account identities (labels included) land at once,
+        // carrying each account's previous reading until its fresh
+        // one resolves — a rename shows immediately, and one slow
+        // read never holds the whole roster back.
+        setEntries((previous) => {
+          const before = new Map(
+            (previous ?? []).map((entry) => [
+              `${entry.account.provider}/${entry.account.name}`,
+              entry.usage
+            ])
+          )
+          return ordered.map((account) => ({
+            account,
+            usage: before.get(`${account.provider}/${account.name}`) ?? {
+              provider: account.provider,
+              account: account.name,
+              readAt: new Date().toISOString(),
+              source: 'session',
+              windows: [],
+              plan: null,
+              resetCredits: null,
+              resetCreditExpiresAt: null,
+              creditBalance: null,
+              error: null
+            }
+          }))
+        })
+        let pending = ordered.length
+        if (pending === 0) setRefreshing(false)
+        for (const account of ordered) {
+          window.manta
+            .getAccountUsage(account.provider, account.name, force)
+            .catch(
+              (): AccountUsage => ({
+                provider: account.provider,
+                account: account.name,
+                readAt: new Date().toISOString(),
+                source: 'error',
+                windows: [],
+                plan: null,
+                resetCredits: null,
+                resetCreditExpiresAt: null,
+                creditBalance: null,
+                error: null
+              })
+            )
+            .then((usage) => {
+              setEntries((current) =>
+                (current ?? []).map((entry) =>
+                  entry.account.provider === account.provider &&
+                  entry.account.name === account.name
+                    ? { account: entry.account, usage }
+                    : entry
+                )
+              )
+              pending -= 1
+              if (pending === 0) setRefreshing(false)
+            })
+        }
+      })
+      .catch(() => setRefreshing(false))
+  }, [])
+  useEffect(() => {
+    load(false)
+    const timer = setInterval(() => load(false), 60_000)
+    return () => clearInterval(timer)
+  }, [load])
+  // A rename of the current bot's account (its label is part of
+  // the key) re-reads the roster at once instead of waiting out
+  // the cadence — the strip names accounts by their labels.
+  const firstKey = useRef(refreshKey)
+  useEffect(() => {
+    if (firstKey.current === refreshKey) return
+    firstKey.current = refreshKey
+    load(false)
+  }, [refreshKey, load])
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  return { entries, refreshing, refresh: load, now }
+}
+
+/** The unit label at the strip's left edge (Orca's UsageUnitLabel):
+ * it names what the percentages count — 使用済み or 残り. */
+function usageUnitLabel(display: UsagePercentageDisplay): string {
+  return display === 'used' ? translate('使用済み') : translate('残り')
+}
+
+/**
+ * One account's strip segment group (batch AQ; Orca's
+ * ProviderSegment anatomy): the account's identity, ONE mini bar
+ * for its tightest window, then every window's own segment
+ * (percent + its own reset duration). The bar's fill follows the
+ * display mode; its ≥80% amber warning (batch AN's recorded
+ * adaptation) and the segment emphasis keep following consumption.
+ */
+function UsageAccountSegments(props: {
+  entry: UsageRosterEntry
+  now: number
+  display: UsagePercentageDisplay
+}): React.JSX.Element {
+  const { entry, now, display } = props
+  const usage = entry.usage
+  const worst = usageWorstPercent(usage)
+  const worstWindow =
+    usage.windows.find(
+      (window) => window.usedPercent !== null && window.usedPercent === worst
+    ) ??
+    usage.windows.find((window) => window.status === 'rejected') ??
+    null
+  const fill =
+    worstWindow?.usedPercent != null
+      ? getDisplayedUsagePercentage(worstWindow.usedPercent, display)
+      : (worst ?? 0)
+  return (
+    <span className="flex shrink-0 items-center gap-1.5">
+      <span className="text-muted-foreground">
+        {agentLabel(entry.account.provider)} ·{' '}
+        {entry.account.displayName ?? entry.account.name}
+      </span>
+      <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+        <span
+          className={cn(
+            'block h-full rounded-full',
+            worst !== null && worst >= 80 ? 'bg-amber-500' : 'bg-primary/60'
+          )}
+          style={{ width: `${Math.min(100, Math.max(0, fill))}%` }}
+        />
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5">
+        {usage.windows.map((window, index) => {
+          const warn =
+            (window.usedPercent !== null && window.usedPercent >= 80) ||
+            window.status === 'rejected'
+          const isWorst = worstWindow === window
+          return (
+            <span key={window.label} className="flex shrink-0 items-center gap-1.5">
+              {index > 0 && <span className="text-muted-foreground">·</span>}
+              <span
+                className={cn(
+                  warn
+                    ? 'font-medium text-amber-600 dark:text-amber-400'
+                    : isWorst
+                      ? 'font-medium text-foreground'
+                      : 'text-muted-foreground'
+                )}
+              >
+                {usageWindowSegment(window, now, display)}
+              </span>
+            </span>
+          )
+        })}
+      </span>
+    </span>
+  )
+}
+
+/**
+ * The strip popover's density (Orca's StatusBarUsageMode): the
+ * popover's own persisted choice, defaulting to Orca's default.
+ */
+type UsagePopoverMode = 'verbose' | 'compact'
+
+const USAGE_POPOVER_MODE_KEY = 'manta.usage.popoverMode'
+
+function storedUsagePopoverMode(): UsagePopoverMode {
+  try {
+    return window.localStorage.getItem(USAGE_POPOVER_MODE_KEY) === 'verbose'
+      ? 'verbose'
+      : 'compact'
+  } catch {
+    return 'compact'
+  }
+}
+
+/** The soonest future reset among a usage's windows, as a caption. */
+function usageSoonestResetCaption(usage: AccountUsage, now: number): string | null {
+  let soonest: string | null = null
+  for (const window of usage.windows) {
+    if (window.resetsAt === null) continue
+    if (Date.parse(window.resetsAt) <= now) continue
+    if (soonest === null || window.resetsAt < soonest) soonest = window.resetsAt
+  }
+  if (soonest === null) return null
+  const duration = usageResetDuration(soonest, now)
+  return duration
+    ? translate('{duration}後にリセット', { duration })
+    : null
+}
+
+/**
+ * One account's row in the usage popover (batch AQ; Orca's
+ * UsageRow converged onto Manta's account-first shape): identity
+ * (agent · plan · account, the selected bot's account checked —
+ * Orca's active-account mark, mapped to the bot whose chat the
+ * strip sits under), then the state or the windows. Verbose lists
+ * every window through UsageWindowRows; compact carries the
+ * strip's own segment summary. An account whose read failed shows
+ * Orca's unfetchable row: the plain fact plus a sign-in action.
+ */
+function UsagePopoverRow(props: {
+  entry: UsageRosterEntry
+  bot: BotSummary
+  now: number
+  display: UsagePercentageDisplay
+  mode: UsagePopoverMode
+  onSignInAccount: (account: AccountSummary) => void
+}): React.JSX.Element {
+  const { entry, now, display, mode } = props
+  const usage = entry.usage
+  const isCurrent =
+    entry.account.provider === props.bot.agent &&
+    entry.account.name === props.bot.account
+  const soonest = mode === 'verbose' ? usageSoonestResetCaption(usage, now) : null
+  return (
+    <div className="flex flex-col gap-1 px-3.5 py-2.5">
+      <div className="flex items-center gap-2">
+        {isCurrent ? (
+          <Check className="size-3.5 shrink-0 text-foreground" />
+        ) : (
+          <span className="size-3.5 shrink-0" />
+        )}
+        <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+          {agentLabel(entry.account.provider)}
+          {usage.plan ? (
+            <span className="font-normal text-muted-foreground"> · {usage.plan}</span>
+          ) : null}
+          <span className="font-normal text-muted-foreground">
+            {' '}
+            · {entry.account.displayName ?? entry.account.name}
+          </span>
+        </span>
+        {soonest && (
+          <span className="shrink-0 text-[11px] text-muted-foreground">{soonest}</span>
+        )}
+        {mode === 'compact' && usage.windows.length > 0 && (
+          <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
+            {usage.windows
+              .map((window) => usageWindowSegment(window, now, display))
+              .join(' · ')}
+          </span>
+        )}
+      </div>
+      {usage.source === 'unavailable' && (
+        <span className="pl-6 text-[11px] text-muted-foreground">
+          {translate('このプロバイダーには使用量の読み取りがありません')}</span>
+      )}
+      {usage.source === 'error' && (
+        <div className="flex items-center gap-2 pl-6">
+          <span className="min-w-0 text-[11px] break-words text-muted-foreground">
+            {translate('使用量を取得できません')}</span>
+          <button
+            type="button"
+            className="shrink-0 rounded-md border border-border bg-secondary px-2.5 py-0.5 text-xs text-foreground hover:bg-accent"
+            onClick={() => props.onSignInAccount(entry.account)}
+          >
+            {translate('サインイン')}</button>
+        </div>
+      )}
+      {usage.source === 'session' && usage.windows.length === 0 && (
+        <span className="pl-6 text-[11px] text-muted-foreground">
+          {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
+      )}
+      {mode === 'verbose' && usage.windows.length > 0 && (
+        <div className="flex flex-col gap-1 pl-6">
+          <UsageWindowRows usage={usage} now={now} display={display} />
+        </div>
+      )}
+      {mode === 'compact' && usage.resetCredits !== null && (
+        <span className="pl-6 text-[11px] text-muted-foreground">
+          {translate('レート制限リセットが{count}回利用可能', {
+            count: usage.resetCredits
+          })}</span>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The usage popover (batch AQ; Orca's UsageRosterPanel): header
+ * (使用量 · 全 Agent, a refresh, and the used/remaining toggle at
+ * the top right — the perch Orca gives it, flipping the same host
+ * setting the Appearance page edits), the 詳細/コンパクト density
+ * segmented control, one row per account, and the footer. Orca's
+ * other footer row （使用量の詳細と履歴） has no Manta counterpart
+ * and is not rendered (BENCHMARK §42). The reset-credit consume
+ * button Orca shows in its expanded Codex detail is likewise not
+ * ported — OWNER-DECISION, §42.
+ */
+function UsagePopoverBody(props: {
+  entries: UsageRosterEntry[]
+  bot: BotSummary
+  now: number
+  refreshing: boolean
+  onRefresh: () => void
+  onOpenAccounts: () => void
+  onSignInAccount: (account: AccountSummary) => void
+}): React.JSX.Element {
+  const { display, onChangeDisplay } = useContext(UsageDisplayContext)
+  const [mode, setMode] = useState<UsagePopoverMode>(storedUsagePopoverMode)
+  const changeMode = (next: UsagePopoverMode): void => {
+    setMode(next)
+    try {
+      window.localStorage.setItem(USAGE_POPOVER_MODE_KEY, next)
+    } catch {
+      // The density lives for the run only.
+    }
+  }
+  return (
+    <div className="usage-popover w-full text-xs">
+      <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+          <span className="text-[13px] font-semibold text-foreground">
+            {translate('使用量')}</span>
+          <span className="truncate text-[11px]">· {translate('全 Agent')}</span>
+          <button
+            type="button"
+            aria-label={translate('使用量を更新')}
+            className="flex size-5 items-center justify-center rounded hover:bg-accent hover:text-foreground"
+            onClick={props.onRefresh}
+          >
+            <RefreshCw size={12} className={props.refreshing ? 'animate-spin' : ''} />
+          </button>
+        </div>
+        <button
+          type="button"
+          className="flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          title={
+            display === 'used'
+              ? translate('残りの使用量を表示')
+              : translate('使用済みの使用量を表示')
+          }
+          aria-label={
+            display === 'used'
+              ? translate('残りの使用量を表示')
+              : translate('使用済みの使用量を表示')
+          }
+          data-usage-display-toggle={display}
+          onClick={() => onChangeDisplay(display === 'used' ? 'remaining' : 'used')}
+        >
+          {usageUnitLabel(display)}
+          <ArrowUpDown className="size-3" />
+        </button>
+      </div>
+      <div className="px-3.5 pb-2.5">
+        <div className="flex rounded-lg bg-foreground/5 p-0.5">
+          {(
+            [
+              ['verbose', translate('詳細')],
+              ['compact', translate('コンパクト')]
+            ] as Array<[UsagePopoverMode, string]>
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className={cn(
+                'flex-1 rounded-md px-2 py-1 text-[11px]',
+                mode === value
+                  ? 'bg-background font-medium text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+              onClick={() => changeMode(value)}
+            >
+              {label}</button>
+          ))}
+        </div>
+      </div>
+      <div className="border-t border-border/70" />
+      <div className="max-h-80 overflow-y-auto">
+        {props.entries.map((entry) => (
+          <UsagePopoverRow
+            key={`${entry.account.provider}/${entry.account.name}`}
+            entry={entry}
+            bot={props.bot}
+            now={props.now}
+            display={display}
+            mode={mode}
+            onSignInAccount={props.onSignInAccount}
+          />
+        ))}
+      </div>
+      <div className="border-t border-border/70" />
+      <button
+        type="button"
+        className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[13px] text-foreground hover:bg-accent"
+        onClick={props.onOpenAccounts}
+      >
+        {translate('アカウントを管理...')}
+        <ChevronRight size={14} className="text-muted-foreground" />
+      </button>
+    </div>
+  )
+}
+
+/**
+ * The strip's keep-awake segment (batch AQ; Orca's
+ * CaffeinateStatusSegment perch): the coffee icon, lit while the
+ * machine is being held awake. Orca's icon opens a mode menu;
+ * Manta's mode lives on the host settings page, so the click goes
+ * there — the state and its perch are Orca's, the menu is not
+ * duplicated.
+ */
+function StripKeepAwakeButton(props: {
+  onOpenHost: () => void
+}): React.JSX.Element | null {
+  const [integration, setIntegration] = useState<HostIntegration | null>(null)
   useEffect(() => {
     let live = true
-    setUsage(null)
     const load = (): void => {
       window.manta
-        .getAccountUsage(bot.agent, bot.account)
+        .getHostIntegration()
         .then((next) => {
-          if (live) setUsage(next)
+          if (live) setIntegration(next)
         })
-        .catch(() => {
-          if (live) setUsage(null)
-        })
+        .catch(() => {})
     }
     load()
     const timer = setInterval(load, 60_000)
@@ -5656,102 +6124,201 @@ function UsageStrip(props: {
       live = false
       clearInterval(timer)
     }
-  }, [bot.agent, bot.account])
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
   }, [])
-  const worst = usage ? usageWorstPercent(usage) : null
-  const worstWindow = usage
-    ? (usage.windows.find(
-        (window) => window.usedPercent !== null && window.usedPercent === worst
-      ) ??
-      usage.windows.find((window) => window.status === 'rejected') ??
-      null)
-    : null
+  if (!integration) return null
+  const active = integration.keepAwakeActive
   return (
     <button
       type="button"
-      className="usage-strip flex h-8 shrink-0 items-center gap-3 overflow-hidden border-t border-border bg-background px-3 text-left whitespace-nowrap focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-      aria-label={translate('使用量')}
-      title={translate('使用量の詳細を開く')}
-      onClick={props.onOpenUsage}
+      className={cn(
+        'flex shrink-0 items-center rounded p-1 hover:bg-accent',
+        active ? 'text-foreground' : 'text-muted-foreground/60 hover:text-foreground'
+      )}
+      title={translate('スリープ防止')}
+      aria-label={translate('スリープ防止')}
+      onClick={props.onOpenHost}
     >
-      <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <Gauge className="size-3.5" />
-        {agentLabel(bot.agent)} · {props.accountLabel}
-      </span>
-      {usage === null && (
-        <span className="text-xs text-muted-foreground">
-          {translate('使用量を取得中…')}</span>
-      )}
-      {usage?.source === 'unavailable' && (
-        <span className="truncate text-xs text-muted-foreground">
-          {translate('このプロバイダーには使用量の読み取りがありません')}</span>
-      )}
-      {usage?.source === 'error' && (
-        <span className="truncate text-xs text-destructive">
-          {translate('使用量を取得できませんでした')}</span>
-      )}
-      {usage?.source === 'session' && usage.windows.length === 0 && (
-        <span className="truncate text-xs text-muted-foreground">
-          {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
-      )}
-      {usage && usage.windows.length > 0 && (
-        <span className="flex min-w-0 items-center gap-3 overflow-hidden">
-          {/* Batch AN: Orca's segment anatomy — ONE mini bar, for
-              the tightest window, then every window's own segment
-              (percent + its own reset duration) joined by " · ".
-              The bar keeps Manta's ≥80% amber warning (§20: the
-              strip is a dedicated one-account surface whose
-              headline is the worst window; Orca's plain bar serves
-              its multi-provider roster). */}
-          <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
-            <span
-              className={cn(
-                'block h-full rounded-full',
-                worst !== null && worst >= 80 ? 'bg-amber-500' : 'bg-primary/60'
-              )}
-              style={{
-                width: `${Math.min(100, Math.max(0, worst ?? 0))}%`
-              }}
-            />
-          </span>
-          <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-            {usage.windows.map((window, index) => {
-              const warn =
-                (window.usedPercent !== null && window.usedPercent >= 80) ||
-                window.status === 'rejected'
-              const isWorst = worstWindow === window
-              return (
-                <span key={window.label} className="flex shrink-0 items-center gap-1.5 text-xs">
-                  {index > 0 && <span className="text-muted-foreground">·</span>}
-                  <span
-                    className={cn(
-                      warn
-                        ? 'font-medium text-amber-600 dark:text-amber-400'
-                        : isWorst
-                          ? 'font-medium text-foreground'
-                          : 'text-muted-foreground'
-                    )}
-                  >
-                    {usageWindowSegment(window, now)}
-                  </span>
-                </span>
-              )
-            })}
-          </span>
-          {usage.resetCredits !== null && (
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {translate('リセットクレジット：')}{usage.resetCredits} {translate('件')}</span>
-          )}
-          {usage.creditBalance !== null && (
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {usageCreditBalanceText(usage.creditBalance)}</span>
-          )}
-        </span>
-      )}
+      <Coffee className="size-3.5" />
     </button>
+  )
+}
+
+/**
+ * The strip's update segment (batch AQ; Orca's attention-pill
+ * download): the count of agent CLIs with an update available,
+ * opening the host settings page where CLI updates run. App
+ * updates keep their own card (batch AI) and are not counted
+ * here — the pill is the CLI half of Orca's pill, at its perch.
+ */
+function StripCliUpdatePill(props: {
+  onOpenHost: () => void
+}): React.JSX.Element | null {
+  const [count, setCount] = useState(0)
+  useEffect(() => {
+    let live = true
+    const load = (): void => {
+      window.manta
+        .checkCliUpdates()
+        .then((statuses) => {
+          if (live) setCount(statuses.filter((s) => s.updateAvailable).length)
+        })
+        .catch(() => {})
+    }
+    load()
+    const timer = setInterval(load, 600_000)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [])
+  if (count === 0) return null
+  return (
+    <button
+      type="button"
+      className="flex shrink-0 items-center gap-1 rounded-full bg-foreground/10 px-2 py-0.5 text-[11px] text-foreground hover:bg-foreground/15"
+      title={translate('更新があります')}
+      aria-label={translate('更新があります')}
+      onClick={props.onOpenHost}
+    >
+      <Download className="size-3" />
+      {count}
+    </button>
+  )
+}
+
+/**
+ * The bottom usage strip (batch T; account-global since batch AQ):
+ * usage for EVERY signed-in account, on screen at all times under
+ * the chat view — Orca's status-bar usage area at Manta's chrome
+ * scale (h-8). The unit label names what the percentages count
+ * （使用済み/残り， the display mode), then each readable account's
+ * segment group, then a refresh; the trailing segments are the
+ * keep-awake coffee and the CLI-update pill. A click on the usage
+ * area opens the usage popover; when NO account has a readable
+ * window yet, the strip falls back to the selected bot's account's
+ * honest state line (loading / not-yet-read / unavailable / error)
+ * and a click opens Settings → Accounts, as before. Numbers come
+ * only from the per-account read; nothing is invented.
+ */
+function UsageStrip(props: {
+  bot: BotSummary
+  /** The bot's account as the owner names it (batch W): display label or slug. */
+  accountLabel: string
+  onOpenUsage: () => void
+  onOpenHost: () => void
+  onSignInAccount: (account: AccountSummary) => void
+}): React.JSX.Element {
+  const { bot } = props
+  const { display } = useContext(UsageDisplayContext)
+  const { entries, refreshing, refresh, now } = useUsageRoster(
+    `${bot.agent}/${bot.account}/${props.accountLabel}`
+  )
+  const [popoverOpen, setPopoverOpen] = useState(false)
+  // Opening the popover re-reads the roster (Orca refreshes on
+  // open too) — renames and fresh windows are never a cadence
+  // behind when the owner actually looks.
+  useEffect(() => {
+    if (popoverOpen) refresh(false)
+  }, [popoverOpen, refresh])
+  const readable = (entries ?? []).filter((entry) => entry.usage.windows.length > 0)
+  const ownEntry = (entries ?? []).find(
+    (entry) => entry.account.provider === bot.agent && entry.account.name === bot.account
+  )
+  return (
+    <div className="usage-strip-bar flex h-8 shrink-0 items-center gap-3 overflow-hidden border-t border-border bg-background px-3 whitespace-nowrap">
+      {entries === null || readable.length > 0 ? (
+        <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className="usage-strip flex min-w-0 items-center gap-3 overflow-hidden rounded px-1 py-0.5 text-left text-xs focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              aria-label={translate('使用量')}
+              title={translate('使用量の詳細を開く')}
+            >
+              {entries === null ? (
+                <span className="text-muted-foreground">{translate('使用量を取得中…')}</span>
+              ) : (
+                <>
+                  <span className="shrink-0 text-muted-foreground">
+                    {usageUnitLabel(display)}</span>
+                  {readable.map((entry) => (
+                    <UsageAccountSegments
+                      key={`${entry.account.provider}/${entry.account.name}`}
+                      entry={entry}
+                      now={now}
+                      display={display}
+                    />
+                  ))}
+                </>
+              )}
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            side="top"
+            align="start"
+            sideOffset={8}
+            className="w-[440px] max-w-[calc(100vw-1rem)] p-0"
+          >
+            {entries !== null && (
+              <UsagePopoverBody
+                entries={entries}
+                bot={bot}
+                now={now}
+                refreshing={refreshing}
+                onRefresh={() => refresh(true)}
+                onOpenAccounts={() => {
+                  setPopoverOpen(false)
+                  props.onOpenUsage()
+                }}
+                onSignInAccount={(account) => {
+                  setPopoverOpen(false)
+                  props.onSignInAccount(account)
+                }}
+              />
+            )}
+          </PopoverContent>
+        </Popover>
+      ) : (
+        <button
+          type="button"
+          className="usage-strip flex min-w-0 items-center gap-1.5 overflow-hidden rounded px-1 py-0.5 text-left text-xs text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          aria-label={translate('使用量')}
+          title={translate('使用量の詳細を開く')}
+          onClick={props.onOpenUsage}
+        >
+          <Gauge className="size-3.5 shrink-0" />
+          <span className="shrink-0">
+            {agentLabel(bot.agent)} · {props.accountLabel}
+          </span>
+          {ownEntry?.usage.source === 'unavailable' && (
+            <span className="truncate">
+              {translate('このプロバイダーには使用量の読み取りがありません')}</span>
+          )}
+          {ownEntry?.usage.source === 'error' && (
+            <span className="truncate text-destructive">
+              {translate('使用量を取得できませんでした')}</span>
+          )}
+          {ownEntry && ownEntry.usage.source !== 'unavailable' && ownEntry.usage.source !== 'error' && (
+            <span className="truncate">
+              {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
+          )}
+        </button>
+      )}
+      {entries !== null && readable.length > 0 && (
+        <button
+          type="button"
+          className="flex shrink-0 items-center rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          aria-label={translate('使用量を更新')}
+          title={translate('使用量を更新')}
+          onClick={() => refresh(true)}
+        >
+          <RefreshCw className={cn('size-3', refreshing && 'animate-spin')} />
+        </button>
+      )}
+      <span className="flex-1" />
+      <StripKeepAwakeButton onOpenHost={props.onOpenHost} />
+      <StripCliUpdatePill onOpenHost={props.onOpenHost} />
+    </div>
   )
 }
 
@@ -10605,6 +11172,12 @@ export default function App(): React.JSX.Element {
   )
   /** The stored language setting (batch S): 'system' follows the OS. */
   const [languageSetting, setLanguageSetting] = useState<LanguageSetting>('system')
+  /**
+   * The usage percentage display mode (batch AQ): every usage
+   * surface renders through this host setting, via
+   * UsageDisplayContext.
+   */
+  const [usageDisplay, setUsageDisplay] = useState<UsagePercentageDisplay>('used')
   /** The chat behaviour toggles (batch R), shared through context. */
   const [chatBehavior, setChatBehaviorState] =
     useState<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
@@ -11014,6 +11587,10 @@ export default function App(): React.JSX.Element {
       .catch(() => undefined)
     const offLocale = window.manta.onLocaleChanged((locale) => setLocale(locale))
     void window.manta
+      .getUsagePercentageDisplay()
+      .then(setUsageDisplay)
+      .catch(() => undefined)
+    void window.manta
       .getHostAppearance()
       .then(setHostAppearance)
       .catch(() => undefined)
@@ -11037,6 +11614,15 @@ export default function App(): React.JSX.Element {
     const next = await window.manta.setLanguage(language)
     setLanguageSetting(next.language)
     setLocale(next.locale)
+  }
+
+  /** The usage display change handler (batch AQ): optimistic + persisted. */
+  const handleUsageDisplayChange = (mode: UsagePercentageDisplay): void => {
+    setUsageDisplay(mode)
+    void window.manta
+      .setUsagePercentageDisplay(mode)
+      .then(setUsageDisplay)
+      .catch(() => undefined)
   }
 
   /**
@@ -16507,6 +17093,9 @@ export default function App(): React.JSX.Element {
 
   return (
     <ChatBehaviorContext.Provider value={chatBehavior}>
+    <UsageDisplayContext.Provider
+      value={{ display: usageDisplay, onChangeDisplay: handleUsageDisplayChange }}
+    >
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
       <div className="flex min-h-0 flex-1 overflow-hidden">
       <div className="flex min-w-0 flex-1 flex-col">
@@ -16999,6 +17588,22 @@ export default function App(): React.JSX.Element {
                           { value: 'system', label: translate('システム設定に従う') },
                           { value: 'ja', label: translate('日本語') },
                           { value: 'en', label: translate('English') }
+                        ]}
+                      />
+                    </SettingsRow>
+                    <SettingsRow
+                      label={translate('使用率')}
+                      description={translate('プロバイダーの制限を使用済みまたは残りの割合で表示するかを選択します。')}
+                    >
+                      <FormSelect
+                        className="w-44"
+                        value={usageDisplay}
+                        onValueChange={(value) =>
+                          handleUsageDisplayChange(value as UsagePercentageDisplay)
+                        }
+                        options={[
+                          { value: 'used', label: translate('使用済み') },
+                          { value: 'remaining', label: translate('残り') }
                         ]}
                       />
                     </SettingsRow>
@@ -19552,6 +20157,15 @@ export default function App(): React.JSX.Element {
             setSettingsPage('accounts')
             setView('settings')
           }}
+          onOpenHost={() => {
+            setSettingsPage('host')
+            setView('settings')
+          }}
+          onSignInAccount={(account) => {
+            setSettingsPage('accounts')
+            setView('settings')
+            void handleAccountLogin(account)
+          }}
         />
       )}
       <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
@@ -20061,6 +20675,7 @@ export default function App(): React.JSX.Element {
       <AppUpdateCard />
       <Toaster position="bottom-right" />
     </div>
+    </UsageDisplayContext.Provider>
     </ChatBehaviorContext.Provider>
   )
 }

@@ -131,6 +131,7 @@ import {
   getHttp1CompatibilityMode,
   getIdleStopMinutes,
   getLanguage,
+  getUsagePercentageDisplay,
   getNotificationSettings,
   getOrchestrationSettings,
   getPromptCacheSettings,
@@ -145,6 +146,7 @@ import {
   setHttp1CompatibilityMode,
   setIdleStopMinutes,
   setLanguage,
+  setUsagePercentageDisplay,
   setNotificationSettings,
   setOrchestrationSettings,
   setPromptCacheSettings,
@@ -160,6 +162,7 @@ import {
 import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { systemLocale, t } from './i18n'
 import { resolveLocale, type LanguageSetting, type Locale } from '../shared/locales'
+import type { UsagePercentageDisplay } from '../shared/usage-display'
 import { BotNotificationService } from './notifications'
 import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
@@ -1979,6 +1982,18 @@ void app.whenReady().then(() => {
       }
       return { language: settings.language, locale }
     }
+  )
+  // Batch AQ: the usage percentage display mode (used/remaining).
+  // A pure display preference; no broadcast is needed — the renderer
+  // that changes it re-renders, and other surfaces read it on open.
+  ipcMain.handle(
+    'app:getUsagePercentageDisplay',
+    (): UsagePercentageDisplay => getUsagePercentageDisplay()
+  )
+  ipcMain.handle(
+    'app:setUsagePercentageDisplay',
+    (_event, mode: UsagePercentageDisplay): UsagePercentageDisplay =>
+      setUsagePercentageDisplay(mode).usagePercentageDisplay
   )
   ipcMain.handle('app:getHostAppearance', (): HostAppearanceSettings => getHostAppearance())
   ipcMain.handle(

@@ -72,8 +72,15 @@ export interface AccountUsage {
    */
   source: 'live' | 'session' | 'unavailable' | 'error'
   windows: UsageWindow[]
+  /** The plan the read names, when it names one (Codex's snapshot planType). */
+  plan: string | null
   /** Codex rate-limit reset credits available, when the read carried them. */
   resetCredits: number | null
+  /**
+   * When the soonest reset credit expires, ISO (batch AQ; Orca's
+   * roster credit block shows the count and the next expiry).
+   */
+  resetCreditExpiresAt: string | null
   /**
    * The provider's pay-as-you-go credit balance (Codex `credits`),
    * when the read carried one the account actually holds.
@@ -179,7 +186,9 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
       readAt: new Date().toISOString(),
       source: 'session',
       windows: [],
+      plan: null,
       resetCredits: null,
+      resetCreditExpiresAt: null,
       creditBalance: null,
       error: null
     }
@@ -197,7 +206,9 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
         resetsAt: window.resetsAt,
         status: window.status
       })),
+    plan: null,
     resetCredits: null,
+    resetCreditExpiresAt: null,
     creditBalance: null,
     error: null
   }
@@ -339,7 +350,9 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
     readAt: new Date().toISOString(),
     source: 'live',
     windows,
+    plan: null,
     resetCredits: null,
+    resetCreditExpiresAt: null,
     creditBalance: null,
     error: null
   }
@@ -477,11 +490,44 @@ function codexCreditBalance(raw: unknown): AccountUsage['creditBalance'] {
   }
 }
 
+/** A reset credit's expiry (epoch seconds, epoch ms, or ISO text) as ISO, or null. */
+function creditExpiryIso(value: unknown): string | null {
+  return usageResetIso(value)
+}
+
+/**
+ * The reset-credit facts of one snapshot (batch AQ): the available
+ * count and the soonest credit expiry, the two facts Orca's roster
+ * credit block renders ("N rate-limit resets available" / "Next
+ * expires in …"). The credits array rides the same
+ * `rateLimitResetCredits` object as the count.
+ */
+function codexResetCredits(raw: unknown): {
+  count: number | null
+  expiresAt: string | null
+} {
+  if (!isRecord(raw)) return { count: null, expiresAt: null }
+  const available = raw['availableCount']
+  let soonest: string | null = null
+  const credits = raw['credits']
+  if (Array.isArray(credits)) {
+    for (const credit of credits) {
+      if (!isRecord(credit)) continue
+      const iso = creditExpiryIso(credit['expiresAt'])
+      if (iso && (soonest === null || iso < soonest)) soonest = iso
+    }
+  }
+  return {
+    count: typeof available === 'number' ? available : null,
+    expiresAt: soonest
+  }
+}
+
 /** One live `account/rateLimits/read` against the account's app-server. */
 async function readCodexUsage(account: string): Promise<AccountUsage> {
   const base: Omit<
     AccountUsage,
-    'source' | 'windows' | 'resetCredits' | 'creditBalance' | 'error'
+    'source' | 'windows' | 'plan' | 'resetCredits' | 'resetCreditExpiresAt' | 'creditBalance' | 'error'
   > = {
     provider: 'codex',
     account,
@@ -504,7 +550,9 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
           ...base,
           source: 'unavailable',
           windows: [],
+          plan: null,
           resetCredits: null,
+          resetCreditExpiresAt: null,
           creditBalance: null,
           error: null
         }
@@ -515,7 +563,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
   }
   const binary = resolveAgentBinary('codex')
   if (!binary) {
-    return { ...base, source: 'error', windows: [], resetCredits: null, creditBalance: null, error: 'Codex (codex) was not found on this machine.' }
+    return { ...base, source: 'error', windows: [], plan: null, resetCredits: null, resetCreditExpiresAt: null, creditBalance: null, error: 'Codex (codex) was not found on this machine.' }
   }
   const child = spawn(binary, ['app-server'], {
     cwd: home,
@@ -552,13 +600,20 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
     })) as Record<string, unknown> | null
     const rateLimits = (result?.['rateLimits'] ?? {}) as Record<string, unknown>
     const windows = codexClassifiedWindows(rateLimits)
-    const credits = result?.['rateLimitResetCredits'] as Record<string, unknown> | undefined
-    const available = credits?.['availableCount']
+    const reset = codexResetCredits(result?.['rateLimitResetCredits'])
+    const plan =
+      typeof rateLimits['planType'] === 'string' && rateLimits['planType'] !== ''
+        ? rateLimits['planType']
+        : typeof result?.['planType'] === 'string' && result['planType'] !== ''
+          ? result['planType']
+          : null
     return {
       ...base,
       source: 'live',
       windows,
-      resetCredits: typeof available === 'number' ? available : null,
+      plan,
+      resetCredits: reset.count,
+      resetCreditExpiresAt: reset.expiresAt,
       creditBalance: codexCreditBalance(rateLimits['credits']),
       error: null
     }
@@ -567,7 +622,9 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       ...base,
       source: 'error',
       windows: [],
+      plan: null,
       resetCredits: null,
+      resetCreditExpiresAt: null,
       creditBalance: null,
       error: error instanceof Error ? error.message : String(error)
     }
@@ -614,7 +671,9 @@ export async function getAccountUsage(
       readAt: new Date().toISOString(),
       source: 'unavailable',
       windows: [],
+      plan: null,
       resetCredits: null,
+      resetCreditExpiresAt: null,
       creditBalance: null,
       error: null
     }

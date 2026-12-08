@@ -102,6 +102,8 @@ import type {
   ProxySettings
 } from '../main/settings'
 import type { LanguageSetting, Locale } from '../shared/locales'
+import type { UsagePercentageDisplay } from '../shared/usage-display'
+export type { UsagePercentageDisplay } from '../shared/usage-display'
 
 export type { LanguageSetting, Locale } from '../shared/locales'
 import type { BotScheduleListing } from '../main/schedules'
@@ -351,6 +353,11 @@ export interface MantaApi {
     language: LanguageSetting
   ) => Promise<{ language: LanguageSetting; locale: Locale }>
   onLocaleChanged: (callback: (locale: Locale) => void) => () => void
+  /** Batch AQ: the usage percentage display mode (used/remaining). */
+  getUsagePercentageDisplay: () => Promise<UsagePercentageDisplay>
+  setUsagePercentageDisplay: (
+    mode: UsagePercentageDisplay
+  ) => Promise<UsagePercentageDisplay>
   getProxySettings: () => Promise<ProxySettings>
   setProxySettings: (patch: Partial<ProxySettings>) => Promise<ProxySettings>
   getPromptCacheSettings: () => Promise<PromptCacheSettings>
@@ -765,6 +772,13 @@ const api: MantaApi = {
     ipcRenderer.on('app:locale-changed', handler)
     return () => ipcRenderer.removeListener('app:locale-changed', handler)
   },
+  getUsagePercentageDisplay: () =>
+    ipcRenderer.invoke('app:getUsagePercentageDisplay') as Promise<UsagePercentageDisplay>,
+  setUsagePercentageDisplay: (mode) =>
+    ipcRenderer.invoke(
+      'app:setUsagePercentageDisplay',
+      mode
+    ) as Promise<UsagePercentageDisplay>,
   getProxySettings: () =>
     ipcRenderer.invoke('app:getProxySettings') as Promise<ProxySettings>,
   setProxySettings: (patch) =>

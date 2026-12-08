@@ -12,6 +12,11 @@ import {
   normalizeLanguageSetting,
   type LanguageSetting
 } from '../shared/locales'
+import {
+  DEFAULT_USAGE_PERCENTAGE_DISPLAY,
+  normalizeUsagePercentageDisplay,
+  type UsagePercentageDisplay
+} from '../shared/usage-display'
 
 /**
  * Host-level settings that are not any one bot's: a single JSON file
@@ -39,6 +44,14 @@ export interface HostSettings {
    * appearance, because it also drives main-process copy.
    */
   language: LanguageSetting
+  /**
+   * The usage percentage display mode (batch AQ; Orca's
+   * `usagePercentageDisplay`): whether every usage surface renders
+   * a window's USED percent or its REMAINING percent. A display
+   * preference only — reads always yield used percent, and health
+   * tones always follow consumption. Default 'used' (Orca's).
+   */
+  usagePercentageDisplay: UsagePercentageDisplay
   chatPermissionChoice: PermissionChoice
   chatAppearance: ChatAppearance
   orchestration: OrchestrationSettings
@@ -602,6 +615,7 @@ export function normalizeChatAppearance(raw: unknown): ChatAppearance {
 
 const DEFAULT_SETTINGS: HostSettings = {
   language: LANGUAGE_SETTING_DEFAULT,
+  usagePercentageDisplay: DEFAULT_USAGE_PERCENTAGE_DISPLAY,
   chatPermissionChoice: 'ask',
   chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
   orchestration: { ...DEFAULT_ORCHESTRATION },
@@ -649,6 +663,9 @@ export function loadHostSettings(): HostSettings {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<HostSettings>
     return {
       language: normalizeLanguageSetting(parsed.language),
+      usagePercentageDisplay: normalizeUsagePercentageDisplay(
+        parsed.usagePercentageDisplay
+      ),
       chatPermissionChoice: isPermissionChoice(parsed.chatPermissionChoice)
         ? parsed.chatPermissionChoice
         : DEFAULT_SETTINGS.chatPermissionChoice,
@@ -694,6 +711,19 @@ export function getLanguage(): LanguageSetting {
 export function setLanguage(language: LanguageSetting): HostSettings {
   const settings = loadHostSettings()
   settings.language = normalizeLanguageSetting(language)
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings
+}
+
+/** The stored usage percentage display mode (batch AQ). */
+export function getUsagePercentageDisplay(): UsagePercentageDisplay {
+  return loadHostSettings().usagePercentageDisplay
+}
+
+/** Set the usage percentage display mode; returns the stored settings. */
+export function setUsagePercentageDisplay(mode: UsagePercentageDisplay): HostSettings {
+  const settings = loadHostSettings()
+  settings.usagePercentageDisplay = normalizeUsagePercentageDisplay(mode)
   writeJsonFileAtomic(settingsPath(), settings)
   return settings
 }
