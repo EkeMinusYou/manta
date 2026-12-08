@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-08T07:45:34.519Z
+生成: 2026-12-08T08:59:41.233Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー
@@ -21,7 +21,7 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 | Effort (reasoning depth) picker | yes — reasoning effort is part of the agent-session options | yes — effort chip next to the model chip (batch M) | match |
 | Permission mode is changeable per conversation | yes — four modes with per-conversation stickiness | yes — permission chip with four modes (batch E) | match |
 | Conversation tabs above the chat area | a workspace tab bar (components/tab-bar) whose strip also carries bot home / conversation tabs, the bot Home pinned in a fixed left slot (model/pinned-home-tab.ts) | yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot | differs-by-design |
-| Bottom status bar with account usage | a bottom status bar (h-6, one line) whose left usage area shows per-provider segments — mini bar + percent per window, the tightest window driving the tone, warning at 80% | yes — a bottom usage strip (batch T, h-8) showing the selected bot’s account: per-window mini bar + percent, worst window prominent, reset countdown; a click opens Settings → Accounts | differs-by-design |
+| Bottom status bar with account usage | a bottom status bar (h-6, one line) whose left usage area shows per-provider segments — mini bar + percent per window, the tightest window driving the tone, warning at 80% | yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by " · ", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts | differs-by-design |
 
 - Conversation tabs above the chat area: Same element, different scope: Orca’s strip is workspace-scoped, Manta’s is conversation-scoped (BENCHMARK §20). per-use: workspace surfaces = ADE-only, bot conversations = reflected (batch T), pinned bot home slot = reflected, right-panel sections = reflected, tab cycling / order = ADE-only. per-use: register#panel
 

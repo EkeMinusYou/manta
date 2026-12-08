@@ -12,6 +12,7 @@ export type {
   AccountIdentity,
   AccountSummary,
   AccountUsage,
+  UsageWindow,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,

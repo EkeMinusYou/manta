@@ -19,7 +19,7 @@ import type {
   BotMemoryTopicView
 } from '../main/bot-memory'
 import type { MemoryUpkeepView } from '../main/memory-upkeep'
-import type { AccountUsage } from '../main/usage'
+import type { AccountUsage, UsageWindow } from '../main/usage'
 import type {
   AgentKind,
   BotImportedFrom,
@@ -117,6 +117,7 @@ export type {
   AccountIdentity,
   AccountSummary,
   AccountUsage,
+  UsageWindow,
   MemoryUpkeepView,
   AgentAvailability,
   AgentKind,

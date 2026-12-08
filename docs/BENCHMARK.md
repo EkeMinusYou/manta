@@ -478,7 +478,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - G12： `editBotMemoryFact`（bot-memory.ts）は Orca の `reword` 意味論： 事実は言葉で特定し、日付・出典サフィックスを保って言葉だけ差し替える。対象が消えていたら新しい事実として一覧の先頭に入る。記録は著者 `owner` の履歴行で、forget/undo と同じガード機械を通る。トピックは `listBotMemoryTopics`： memory/ 配下の .md（archive.md は別枠、事実数は同じ行モデルで数える）。所有者面は両面（パネルの記憶タブ・設定の記憶グループ）共通の `MemoryFactsList`（検索＋インライン編集＋トピック表示）。
 - G13+S5： `ScheduleDefinition.model` / `extraArgs` を追加（Orca の automation definition の `extraAgentArgs` は1文字列）。検証は timezone/grace と同じ「省略＝継承、明示 null＝解除」。実行時は `SessionManager.runScheduled` の launch 引数で渡り、モデルはセッションのモデル選択に、追加引数は起動時に効く： Claude は SDK の `extraArgs` レコード形（`parseExtraAgentArgs` のシェル風分割→`extraArgsRecord`）、Codex は `app-server` の前段のグローバル引数、agy は ACP 起動行への追加（**記録済みの適応**： Orca は自動化の引数を起動コマンド末尾に足すが、Manta の各輸送に相当する場所がこれ）。編集は設定のスケジュール行「編集」→ダイアログ（追加フォームと同一部品 `ScheduleFormFields`、id を保つので実行状態は残る）。再実行は実行履歴の各行のボタンで、既存の runNow（同じ自動化の新規手動実行）を使う（**記録**： 実行レコードに設定スナップショットが無いため、Orca の「その実行の再実行」とは厳密には違い、現在の定義で再実行する）。
 - G14： `CreateBotInput.model` を追加し作成ダイアログにモデル選択（IPC `bots:modelCatalog`＝composer と同じカタログ、agy は空＝既定のみ）。名前の候補は Orca の `BotNameSuggestion` 形状（名前欄の下に16px固定高の候補行、クリックまたは Tab で採用）。候補の源は Orca と同じ文脈由来（テンプレート名）で、名前プールは持たない。テンプレート： Orca のカタログ49件のうちコネクタ宣言が無いのは `unreviewed-work` の1件だけで、残り48件は GitHub/Linear/Slack/Google のコネクタを宣言するため Manta の「コネクタを持たない」不変条件により対象外（**記録済み**）。1件は名前・一文・マスコット K2・スケジュール（cron `0 9 * * 1-5`、custom トリガー）を取り込み、プロンプトの "workspaces" は Manta のワーカー dispatch/worktree に最小限で読み替えた。
-- D6： 形は Orca の /docs/agents/usage-tracking（窓ごとの使用率とリセット時刻、80% 警告、リセットクレジット）。新規 `src/main/usage.ts`： Codex は短命 app-server への `account/rateLimits/read` の実読み取り（60秒キャッシュ）、Claude は独立した読み取りが無いためセッションの `rate_limit_event` の全告知をアカウント単位で記録して出す（従来は rejected のリセットだけを拾っていた）、agy は読み取りが無いので unavailable と正直に出す。所有者面はアカウントカード（窓・バー・残り時間・手動更新）とヘッダーのアカウントメニューの1行（最悪窓の %＋残り時間、80%以上は琥珀色）。
+- D6： 形は Orca の /docs/agents/usage-tracking（窓ごとの使用率とリセット時刻、80% 警告、リセットクレジット）。新規 `src/main/usage.ts`： Codex は短命 app-server への `account/rateLimits/read` の実読み取り（60秒キャッシュ）、Claude は独立した読み取りが無いためセッションの `rate_limit_event` の全告知をアカウント単位で記録して出す（従来は rejected のリセットだけを拾っていた）、agy は読み取りが無いので unavailable と正直に出す。所有者面はアカウントカード（窓・バー・残り時間・手動更新）とヘッダーのアカウントメニューの1行（最悪窓の %＋残り時間、80%以上は琥珀色）。**（2026-12-08、バッチAN で2点訂正）**： (1) ヘッダーメニューの1行は「最悪窓の %＋別の窓のリセット」という取り違えをやめ、ストリップと同じ窓ごとセグメント（%＋その窓自身の残り時間）になった。(2) 「Claude は独立した読み取りが無い」はバッチAN で解消： アカウント自身の CLI OAuth トークンで Anthropic の usage を読む読み取り（`readClaudeOAuthUsage`、60秒キャッシュ、トークンは IPC を渡らない）を主経路とし、セッション告知はフォールバックになった。詳細は §39。
 - S3： Orca の tidy-up（`src/shared/bots/bot-tidy-up.ts`： Bot レコード上の設定、既定オン/毎晩、3時以降、履歴1行＋Undo、連続10回失敗で自動オフ）を Manta の既存機械へ。設定は `BotDefinition.memoryUpkeep`、実行は `bot-memory.ts` の `tidyBotMemory`（決定的な部分： 重複事実の統合と90日超の日付事実の memory/archive.md への退避、著者 `upkeep` の履歴1行）、期日判定と状態ファイルは `src/main/memory-upkeep.ts` で、駆動はスケジューラの tick（onUpkeepDue）＋起動時の catch-up。**記録済みの縮小**： Orca の実行がエージェントの判断で行う「変わった事実の印付け」と「トピックファイルへの仕分け」は移植していない（判断が要る部分で、決定的パスには無い）。Undo はキー空間（事実の言葉）の変更モデルのため、退避した事実は戻るが統合された重複は戻らない（事実自体はファイルから消えていない）。**Look around は対象外**： 入力がコネクタ（Slack/Linear/GitHub）とワークスペース認識で、Manta は不変条件により両方を持たない。
 - 検証： driver-batchJ.js 30/30（追加引数の分割とレコード形、モデルの作成、事実編集の往復、トピック、整理の実行と Undo、スケジュールの編集継承と解除・発火時のモデル/引数・再実行、Claude の告知由来の窓と Codex の偽 app-server 実読み取り）。回帰は全ドライバ＋capture 群（run.sh / first-run / batchF / batchH / batchI）緑。状態は全て「部分」： 実機での実アカウント読み取り（Codex の実 app-server、Claude の実告知）と実利用の往復は未確認。
 
@@ -625,7 +625,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 
 | 項目 | 基準 | 状態 |
 | --- | --- | --- |
-| 下部使用量ストリップ | チャット画面の下部に選択中 Bot のエージェント・アカウントの使用量を常時表示する。各ウィンドウの使用率バー＋%、最悪ウィンドウが主役、そのリセットまでのカウントダウン、リセット権の残数。数値は既存の per-account 読み（usage.ts）だけから出し、未取得/利用不可/エラーは正直な状態文で示す（数値は作らない） | 部分（バッチT） |
+| 下部使用量ストリップ | チャット画面の下部に選択中 Bot のエージェント・アカウントの使用量を常時表示する。形は Orca のセグメント解剖学（バッチAN で改訂）：最もタイトなウィンドウのミニバー1本（80%以上で琥珀色警告——この警告色だけが Manta の適応、下記メモ）＋全ウィンドウのセグメント（%＋その窓自身のリセットまでの残り時間）を「 · 」で連結し、プロバイダーが出す範囲でリセット権の残数とクレジット残高も続ける。プランが実際に課すウィンドウは全て載せ、存在しないウィンドウは作らない。数値は既存の per-account 読み（usage.ts）だけから出し、未取得/利用不可/エラーは正直な状態文で示す（数値は作らない） | 部分（バッチT→AN） |
 | ストリップの更新 | Bot/エージェント/アカウント切替で読み直し、usage キャッシュの周期（60秒）で自動更新。クリックで既存の使用量画面（設定→アカウント）を開く | 部分（バッチT） |
 | 会話タブ | チャット領域の上にタブバーを置く。先頭は固定のホーム会話（メイン会話、閉じられない）、その後に開いたサイド会話とグループ会話のタブが開いた順に並ぶ。クリックで切替、非メインのタブは×で閉じられる（会話自体は消えない）、＋はサイド会話を新規作成して開く | 部分（バッチT） |
 | タブの状態表示 | 実行中はパルスドット、未読（別タブ表示中にターンが終わった会話）は太字＋ドット。いずれも既存のバッジ意味論（サイドバーの太字、パネルの working ドット）の再利用 | 部分（バッチT） |
@@ -639,6 +639,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - 新規文言7キーはバッチSのカタログ経由（ja/en 両方）。カタログは 996 → 1003 キー。
 - QA 構造監査の初回実行では 69件の未内訳分類が見つかり、パリティ台帳56行への用途別参照の付記と compare-orca 側5事実の内訳明記で 0件になった。監査自体の self-test 4/4（内訳なし分類の検出、台帳の不完全検出、台帳参照の充足、インライン内訳の充足）。
 - 検証： driver-batchT.js 37/37（ストリップのデータ状態＝live/キャッシュ/force/セッション未取得/セッション鮮度保持/利用不可/死んだ app-server/フォルダ消失、ja/en ラベル、タブ意味論、配線、 カタログ）。capture-batchT 12/12（shots 72–75： ja のタブ＋ストリップ、サイド会話タブ、グループタブ、閉じる→隣接へ・会話は残る、リロード永続化、英語表示）。全ドライバ28本・全 capture（run.sh、first-run、batchF/H/I/R/S/T）緑。`node tools/qa/run-all.mjs` は small-fix 0・needs-batch 0・real-machine-only 1（journey e、従来どおり）・explained 21。厳密 tsc（node+web）＋ electron-vite ビルド通過。状態は全て「部分」： 実機での実アカウントに対するストリップ表示、実再起動でのタブ復元、実セッションの未読遷移は未確認。
+- **（2026-12-08、バッチAN で訂正）**： ストリップの形は上の基準行のとおり改訂された。バッチTの「各ウィンドウのバー＋%、最悪ウィンドウのカウントダウンだけ」という形は Orca のセグメント解剖学（ミニバー1本＋窓ごとの % と残り時間）に置き換わり、§11 D6 のヘッダーメニュー1行も同じセグメント形式に揃った。残る適応はミニバーの80%琥珀色警告のみ（D6 適応： ストリップは選択中 Bot の1アカウント専用面で主役は最悪ウィンドウ。Orca の無地バーは複数プロバイダーの名簿バーの流儀）。詳細は §39。
 
 ## 21. Bot 表示名の自由化（2026-12-07、バッチV）
 
@@ -952,3 +953,31 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1（従来からの journey (e)）/ explained 21。初回に出た needs-batch 6件は journeys (c)/(d) が AL 以前の平坦な設定画面前提のままだったためのもので、ドリルイン構造（メモリーページ／スケジュールページ経由）へ再照準して (c) 6/6・(d) 7/7 に復帰（AL の run-all はスナップショット未更新のまま走り、この陳腐化を検出できていなかった）。
 - 比較リグ：before = runs/2026-12-08-0556（Manta コンポーザにプランチップ無し）、after = runs/2026-12-08-0745（プランチップが下部コントロールに出現）。(f) ペアの残差（メタ行、常時チップ、プレースホルダ）は上記の分類どおり。引用・バックドロップの描画はフィクスチャ状態では種まきできないため capture-batchAM が担う。
 - strict tsc（node/web）＋ electron-vite ビルド緑。状態は「部分」：所有者が実機で使うまで閉じない。
+
+## 39. 使用量／リミット表示：完全性＋帯の解剖学（2026-12-08、バッチAN）
+
+所有者の指摘2点への応答：(1)「5hとweeklyのリミットの片方だけしか表示されていないような？プランによるけど、有効なリミットはのせるべき」 (2) 下部使用量ストリップのデザインが本家と違うかも。Orca の usage サービス／ステータスバー実装（clone 5f512e0b0）を実物で確認し、列挙の完全性と表示の解剖学の両方を寄せた。状態は「部分」：所有者が実機で実アカウント（Claude/Codex）の帯を確認するまで閉じない。
+
+### ALIGN — 実装
+
+- **Codex の窓列挙（usage.ts）**：`account/rateLimits/read` の primary/secondary を**長さで分類**する（300分→セッション、10080分→週間、±1 許容。未知の長さは従来順序を保持し、余りは落とさず後ろに足す）。`individualLimit` はプラン窓が無いときだけ月次（支出上限）窓になる。`credits {hasCredits, balance, unlimited}` は `AccountUsage.creditBalance` として載り、リセット権残数と並ぶ。API キーのみのアカウントは ChatGPT の制限を読む対象ではないため app-server を起動せず `source: 'unavailable'` を返す（Orca の専用エラーと同じ結論）。
+- **Claude の窓列挙（usage.ts＋auth.ts）**：アカウント自身の CLI OAuth トークン（`readClaudeAccessToken`、main 内のみ・IPC を渡らない）で Anthropic の OAuth usage を読む `readClaudeOAuthUsage` を主経路にした（60秒キャッシュ）。窓は five_hour、seven_day、`limits[]` の weekly_scoped（大文字小文字を区別せず重複排除し、旧来の seven_day_opus/sonnet/fable 個別フィールドより優先）、支出上限の月次はプラン窓が無いときだけ。セッションの `rate_limit_event` 告知はフォールバックとして残し、そちらにも正規の並び順を適用した。これで §11 D6 の「Claude は独立した読み取りが無い」と台帳（orca-settings-parity の `claudeOAuthUsageEnabled` 行）の「読み取り自体を行わない」という前提は解消され、両方に訂正を入れた。
+- **帯の解剖学（App.tsx UsageStrip）**：Orca のセグメント形式へ——Gauge＋エージェント/アカウント、最もタイトな窓のミニバー1本、窓ごとのセグメント（%＋その窓自身のリセット残り時間、`usageResetDuration` の compact 形式：47分／3時間54分／6日7時間のように floor する）を「 · 」で連結し、リセット権とクレジット残高が続く。冗長な `usageCountdown` は削除。
+- **ヘッダーメニューの compact 1行**：最悪%＋**別の窓**のリセットという取り違えをやめ、帯と同じ窓ごとセグメントになった。
+- **詳細ブロック（UsageBlock）**：残り時間は compact 形式に統一し、バーは Orca 詳細行の健康トーン（80%未満 emerald／80%以上 yellow／90%以上または rejected は red）。
+- カタログ **1121 → 1129 キー/側**（+8：残り時間の形式5種、`週間（{model}）`、`クレジット残高：{amount}`、`無制限`）。
+
+### DIFFERS-BY-DESIGN／見送り（記録）
+
+- **帯ミニバーの80%琥珀色警告は Manta の適応として保持**（§20/D6）：帯は選択中 Bot の1アカウント専用面で主役は最悪ウィンドウ。Orca の無地バーは複数プロバイダー名簿バーの流儀。
+- **Antigravity は `unavailable` のまま**：Orca はネイティブのアカウント保管庫＋ホスト側コマンドで Google 側を読むが、Manta の HOME/キーチェーン分離には等価な読み取り経路が無い（バッチZ〜AB の分離不変条件）。
+- **Claude の支出／追加使用量の金額行とリセット権付与（reset grants）は見送り**：Orca の金額正規化機構ごと要る話で、個人サブスクリプションのアカウントには該当窓が無い。パリティ台帳に据え置きを明記。
+- **Orca の OAuth ポーリング opt-out トグルは持たない**：Manta の読みは面が開いたときのオンデマンド（60秒キャッシュ）で、常駐ポーリングではないため、止める対象のポーリングが存在しない。パリティ台帳の行はこの理由で differs-by-design のまま、文言だけ実態に書き換えた。
+
+### 検証
+
+- driver-batchAN **26/26**（新規：偽 app-server で長さ分類・窓ごとのリセット・1窓プラン・individualLimit のみ・クレジット残高・API キー無起動／フィクスチャサーバーで Claude 実読み＝全窓の正規順・limits[] 重複排除・トークンヘッダ・キャッシュ/force・401→セッション fallback・トークン無しは読まない）。driver-batchT **38/38**、driver-batchJ **30/30**（配線主張を新解剖学へ更新）。driver-batchY の台帳ピン1件（旧前提 'never performed'）を AN の理由へ更新し **60/60**。
+- capture-batchAN **11/11**（新規）：帯（ja）で両窓が各々の残り時間つきで出る（`5時間 上限に達しています 27分 · 82% 4日23時間`）、1280px 幅でも両セグメント維持、設定→アカウントの詳細ブロックに両窓＋82% 窓の yellow トーン、帯（en）。初回実行の失敗9件は全てキャプチャ側のロケータ欠陥（帯は `div` ではなく `<button class="usage-strip">`、設定遷移はバッチW の実績経路に是正）で、アプリ欠陥は無かった。
+- 全回帰：ドライバ46本緑（driver-test / driver-codex は一回限りの実プローブで対象外）。キャプチャ全緑（run.sh メイン、first-run、F 14・H 15・I 17・R 9・S 9・T 12・V 4・W 21・Y 15・AA 7・AC 6・AD 17・AF 20・AG 27・AH 20・AI 11・AK 31・AL 52・AM 24・AN 11。H は NODE_PATH 指定で実行、T/V/Y の初回失敗は CDP ポート競合で単独再実行し緑）。
+- QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1（従来からの journey (e)）/ explained 21。compare-orca の帯 fact-text を新解剖学へ更新済み。
+- strict tsc（node/web）＋ electron-vite ビルド緑。状態は「部分」：実機の実アカウントで帯に両窓が出ることの確認は所有者の実機チェック待ち。

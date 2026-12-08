@@ -158,6 +158,40 @@ async function claudeStatus(dir: string): Promise<LoginStatus> {
   return { loggedIn: presence.access || presence.refresh }
 }
 
+/** The access token inside one Claude credentials payload, or null. */
+function claudeAccessToken(raw: string): string | null {
+  let data: unknown
+  try {
+    data = JSON.parse(raw) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(data)) return null
+  const oauth = data['claudeAiOauth']
+  if (!isRecord(oauth)) return null
+  const token = oauth['accessToken']
+  return nonEmptyString(token) ? token : null
+}
+
+/**
+ * The account's Claude OAuth access token, for main-process reads
+ * that act as the account (the usage read in usage.ts — Orca polls
+ * the same endpoint with the same credential). Keychain first on
+ * macOS, then `.credentials.json`, the stores claudeStatus judges.
+ * The value never crosses IPC and is never logged; it stays inside
+ * the main process, which is the boundary auth.ts's presence-only
+ * readers exist to protect.
+ */
+export async function readClaudeAccessToken(dir: string): Promise<string | null> {
+  const probe = await probeClaudeKeychain(dir)
+  if (probe.kind === 'found') {
+    const token = claudeAccessToken(probe.payload)
+    if (token) return token
+  }
+  const raw = readTextFile(join(dir, '.credentials.json'))
+  return raw === null ? null : claudeAccessToken(raw)
+}
+
 function codexStatus(accountDir: string): LoginStatus {
   const data = readJsonFile(join(accountDir, 'auth.json'))
   if (!isRecord(data)) return NOT_LOGGED_IN

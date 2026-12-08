@@ -196,6 +196,7 @@ import {
 import type {
   AccountSummary,
   AccountUsage,
+  UsageWindow,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
@@ -5362,18 +5363,71 @@ function botSettingsPageTitle(page: BotSettingsPageId): string {
  * referenced by bots — so the card's states are signed-in and
  * needs-sign-in only (map adaptation A10).
  */
-/** The remaining time until an ISO instant, in the surface's words. */
-function usageCountdown(resetsAt: string | null, now: number): string | null {
+/**
+ * The remaining time until an ISO instant, in Orca's compact
+ * duration form (batch AN; its formatResetDuration floors to whole
+ * units: "47m", "3h 54m", "6d 7h" — the label a usage window
+ * carries next to its percent). A passed reset reads as the now
+ * word, as Orca's does.
+ */
+function usageResetDuration(resetsAt: string | null, now: number): string | null {
   if (!resetsAt) return null
   const ms = Date.parse(resetsAt) - now
   if (!Number.isFinite(ms)) return null
-  if (ms <= 0) return translate('リセット時刻を過ぎています')
+  if (ms <= 0) return translate('今')
   const minutes = Math.floor(ms / 60_000)
-  if (minutes < 60) return translate('あと {value} 分', { value: Math.max(1, minutes) })
+  if (minutes < 60) {
+    return translate('{durationMinutes}分', { durationMinutes: Math.max(1, minutes) })
+  }
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return translate('あと {hours} 時間 {value} 分', { hours: hours, value: minutes % 60 })
+  if (hours < 24) {
+    const rest = minutes % 60
+    return rest > 0
+      ? translate('{durationHours}時間{durationMinutes}分', {
+          durationHours: hours,
+          durationMinutes: rest
+        })
+      : translate('{durationHours}時間', { durationHours: hours })
+  }
   const days = Math.floor(hours / 24)
-  return translate('あと {days} 日 {value} 時間', { days: days, value: hours % 24 })
+  const restHours = hours % 24
+  return restHours > 0
+    ? translate('{durationDays}日{durationHours}時間', {
+        durationDays: days,
+        durationHours: restHours
+      })
+    : translate('{durationDays}日', { durationDays: days })
+}
+
+/**
+ * One usage window as the strip and the account menu speak it
+ * (batch AN, Orca's status-bar section form): the used percent and
+ * the window's OWN reset duration — "72% 1h 53m" — with the
+ * window's name standing in only when the provider names no reset.
+ * Every window gets its segment; no window's reset stands in for
+ * another's. A window with no percent (a session announcement that
+ * carried none) speaks its label and status instead, with its
+ * duration while the reset is still ahead.
+ */
+function usageWindowSegment(window: UsageWindow, now: number): string {
+  const duration = usageResetDuration(window.resetsAt, now)
+  if (window.usedPercent !== null) {
+    return `${window.usedPercent}% ${duration ?? window.label}`
+  }
+  const status =
+    window.status === 'rejected'
+      ? translate('上限に達しています')
+      : (window.status ?? '')
+  const ahead =
+    window.resetsAt !== null && Date.parse(window.resetsAt) > now ? duration : null
+  return [window.label, status, ahead].filter(Boolean).join(' ')
+}
+
+/** The credit-balance line the usage surfaces append (batch AN). */
+function usageCreditBalanceText(balance: { amount: number; unlimited: boolean }): string {
+  return translate('クレジット残高：{amount}', {
+    amount: balance.unlimited ? translate('無制限') : String(balance.amount)
+  })
 }
 
 /** A usage reading's worst window: the highest known percentage. */
@@ -5390,9 +5444,11 @@ function usageWorstPercent(usage: AccountUsage): number | null {
 
 /**
  * One account's proactive usage (D6; Orca's usage-tracking shape):
- * each plan window with its used percentage and reset countdown, an
- * amber warning from 80%, and the provider's own status where it
- * reports one. `compact` renders the header chip's one line.
+ * each plan window with its used percentage and its own reset
+ * duration, the provider's own status where it reports one, and
+ * Orca's details health tones on the bars (emerald / yellow from
+ * 80% / red from 90%). `compact` renders the header menu's one
+ * line — every window's segment, the strip's form (batch AN).
  */
 function UsageBlock(props: {
   provider: AgentKind
@@ -5421,13 +5477,20 @@ function UsageBlock(props: {
   }, [])
   if (!usage) return null
   if (props.compact) {
+    // Batch AN: the menu's one line carries every window's own
+    // segment (percent + its reset duration), the strip's form —
+    // not the worst percent with some other window's reset.
+    if (usage.windows.length === 0) return null
     const worst = usageWorstPercent(usage)
-    if (worst === null) return null
-    const reset = usage.windows.find((window) => window.resetsAt)?.resetsAt ?? null
-    const countdown = usageCountdown(reset, now)
     return (
-      <span className={worst >= 80 ? 'text-amber-600 dark:text-amber-400' : undefined}>
-        {translate('使用量 {worst}%{value}', { worst: worst, value: countdown ? translate(' · {countdown}でリセット', { countdown }) : '' })}
+      <span
+        className={
+          worst !== null && worst >= 80
+            ? 'text-amber-600 dark:text-amber-400'
+            : undefined
+        }
+      >
+        {usage.windows.map((window) => usageWindowSegment(window, now)).join(' · ')}
       </span>
     )
   }
@@ -5447,10 +5510,15 @@ function UsageBlock(props: {
           {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
       )}
       {usage.windows.map((window) => {
-        const warn =
-          (window.usedPercent !== null && window.usedPercent >= 80) ||
-          window.status === 'rejected'
-        const countdown = usageCountdown(window.resetsAt, now)
+        // Batch AN: the details rows take Orca's health tones
+        // (emerald under 80, yellow from 80, red from 90 or when
+        // the window itself reports rejection) and the compact
+        // reset duration, the strip's form.
+        const effective =
+          window.status === 'rejected' ? 100 : (window.usedPercent ?? 0)
+        const warn = effective >= 80
+        const urgent = effective >= 90
+        const duration = usageResetDuration(window.resetsAt, now)
         return (
           <div key={window.label} className="flex items-center gap-2">
             <span className="w-14 shrink-0 text-2xs leading-4 text-muted-foreground">
@@ -5460,17 +5528,25 @@ function UsageBlock(props: {
               <span
                 className={cn(
                   'block h-full rounded-full',
-                  warn ? 'bg-amber-500' : 'bg-primary/60'
+                  urgent
+                    ? 'bg-red-500'
+                    : warn
+                      ? 'bg-yellow-600 dark:bg-yellow-500'
+                      : 'bg-emerald-600 dark:bg-emerald-500'
                 )}
                 style={{
-                  width: `${Math.min(100, Math.max(0, window.usedPercent ?? 0))}%`
+                  width: `${Math.min(100, Math.max(0, effective))}%`
                 }}
               />
             </span>
             <span
               className={cn(
                 'shrink-0 text-2xs leading-4',
-                warn ? 'font-medium text-amber-600 dark:text-amber-400' : 'text-muted-foreground'
+                urgent
+                  ? 'font-medium text-red-600 dark:text-red-400'
+                  : warn
+                    ? 'font-medium text-amber-600 dark:text-amber-400'
+                    : 'text-muted-foreground'
               )}
             >
               {window.status === 'rejected'
@@ -5478,7 +5554,7 @@ function UsageBlock(props: {
                 : window.usedPercent !== null
                   ? `${window.usedPercent}%`
                   : (window.status ?? '')}
-              {countdown ? ` · ${countdown}` : ''}
+              {duration ? ` · ${duration}` : ''}
             </span>
           </div>
         )
@@ -5486,6 +5562,10 @@ function UsageBlock(props: {
       {usage.resetCredits !== null && (
         <span className="text-2xs leading-4 text-muted-foreground">
           {translate('リセットクレジット：')}{usage.resetCredits} {translate('件')}</span>
+      )}
+      {usage.creditBalance !== null && (
+        <span className="text-2xs leading-4 text-muted-foreground">
+          {usageCreditBalanceText(usage.creditBalance)}</span>
       )}
       <button
         type="button"
@@ -5507,10 +5587,13 @@ function UsageBlock(props: {
  * account usage, on screen at all times under the chat view.
  *
  * Orca precedent: its status bar (h-6, one line) carries a usage
- * area — per-provider segments with a mini bar and a bare percent
- * per window, the tightest window driving the warning tone (80%),
- * a click opening the provider's details. Manta's adaptation
- * (BENCHMARK §20): the strip shows the SELECTED bot's account only
+ * area — per-provider segments with ONE mini bar (the tightest
+ * window) and, per window, the bare percent plus that window's own
+ * compact reset duration, the tightest window driving the warning
+ * tone (80%), a click opening the provider's details. Batch AN
+ * brought the strip's anatomy to that form (it previously drew a
+ * bar per window and showed only the worst window's countdown).
+ * Manta's adaptation (BENCHMARK §20): the strip shows the SELECTED bot's account only
  * (Manta's front door is one bot conversation at a time; the
  * all-accounts roster already lives in Settings → Accounts), at
  * Manta's chrome scale (h-8), and a click opens that existing
@@ -5562,9 +5645,6 @@ function UsageStrip(props: {
       usage.windows.find((window) => window.status === 'rejected') ??
       null)
     : null
-  const countdown = worstWindow
-    ? usageCountdown(worstWindow.resetsAt, now)
-    : null
   return (
     <button
       type="button"
@@ -5595,50 +5675,55 @@ function UsageStrip(props: {
       )}
       {usage && usage.windows.length > 0 && (
         <span className="flex min-w-0 items-center gap-3 overflow-hidden">
-          {usage.windows.map((window) => {
-            const warn =
-              (window.usedPercent !== null && window.usedPercent >= 80) ||
-              window.status === 'rejected'
-            const isWorst = worstWindow === window
-            return (
-              <span key={window.label} className="flex items-center gap-1.5 text-xs">
-                <span className="text-muted-foreground">{window.label}</span>
-                <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+          {/* Batch AN: Orca's segment anatomy — ONE mini bar, for
+              the tightest window, then every window's own segment
+              (percent + its own reset duration) joined by " · ".
+              The bar keeps Manta's ≥80% amber warning (§20: the
+              strip is a dedicated one-account surface whose
+              headline is the worst window; Orca's plain bar serves
+              its multi-provider roster). */}
+          <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
+            <span
+              className={cn(
+                'block h-full rounded-full',
+                worst !== null && worst >= 80 ? 'bg-amber-500' : 'bg-primary/60'
+              )}
+              style={{
+                width: `${Math.min(100, Math.max(0, worst ?? 0))}%`
+              }}
+            />
+          </span>
+          <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+            {usage.windows.map((window, index) => {
+              const warn =
+                (window.usedPercent !== null && window.usedPercent >= 80) ||
+                window.status === 'rejected'
+              const isWorst = worstWindow === window
+              return (
+                <span key={window.label} className="flex shrink-0 items-center gap-1.5 text-xs">
+                  {index > 0 && <span className="text-muted-foreground">·</span>}
                   <span
                     className={cn(
-                      'block h-full rounded-full',
-                      warn ? 'bg-amber-500' : 'bg-primary/60'
+                      warn
+                        ? 'font-medium text-amber-600 dark:text-amber-400'
+                        : isWorst
+                          ? 'font-medium text-foreground'
+                          : 'text-muted-foreground'
                     )}
-                    style={{
-                      width: `${Math.min(100, Math.max(0, window.usedPercent ?? 0))}%`
-                    }}
-                  />
+                  >
+                    {usageWindowSegment(window, now)}
+                  </span>
                 </span>
-                <span
-                  className={cn(
-                    warn
-                      ? 'font-medium text-amber-600 dark:text-amber-400'
-                      : isWorst
-                        ? 'font-medium text-foreground'
-                        : 'text-muted-foreground'
-                  )}
-                >
-                  {window.status === 'rejected'
-                    ? translate('上限に達しています')
-                    : window.usedPercent !== null
-                      ? `${window.usedPercent}%`
-                      : (window.status ?? '')}
-                </span>
-              </span>
-            )
-          })}
-          {countdown && (
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {translate('{countdown}でリセット', { countdown })}</span>
-          )}
+              )
+            })}
+          </span>
           {usage.resetCredits !== null && (
             <span className="shrink-0 text-xs text-muted-foreground">
               {translate('リセットクレジット：')}{usage.resetCredits} {translate('件')}</span>
+          )}
+          {usage.creditBalance !== null && (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {usageCreditBalanceText(usage.creditBalance)}</span>
           )}
         </span>
       )}

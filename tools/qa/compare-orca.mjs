@@ -228,7 +228,7 @@ facts.push(F('settings', 'Where bot settings live',
   facts.push(F('chat', 'Bottom status bar with account usage',
     o ?? { value: 'unknown', evidence: 'extractor found nothing' },
     hasStrip
-      ? { value: 'yes — a bottom usage strip (batch T, h-8) showing the selected bot’s account: per-window mini bar + percent, worst window prominent, reset countdown; a click opens Settings → Accounts', evidence: 'src/renderer/src/App.tsx UsageStrip' }
+      ? { value: 'yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by " · ", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts', evidence: 'src/renderer/src/App.tsx UsageStrip' }
       : { value: 'no bottom usage strip found', evidence: 'src/renderer/src/App.tsx' },
     hasStrip ? 'differs-by-design' : 'differs',
     'Orca’s bar is a general status bar with a provider roster; Manta’s strip is usage-only for the one selected bot (BENCHMARK §20). per-use: account usage = reflected (batch T), attention / notifications = reflected (dock badge + needs-you, batch E), source control = ADE-only, plugin segments = ADE-only, app status = not-adopted. per-use: register#badge'))

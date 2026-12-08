@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { AcpPeer, AcpRpcError } from './acp'
 import { accountDir, accountEnv, writeJsonFileAtomic } from './accounts'
+import { readClaudeAccessToken } from './auth'
 import { resolveAgentBinary } from './agents'
 import { mantaHome, type AgentKind } from './bots'
 
@@ -19,15 +20,28 @@ import { mantaHome, type AgentKind } from './bots'
  *   the account's CODEX_HOME and asked `account/rateLimits/read` —
  *   the same read Orca's usage service makes (its rateLimits carry
  *   usedPercent, windowDurationMins and resetsAt per window, plus the
- *   rateLimitResetCredits balance). Cached for a minute; a failed
- *   read answers with the error, never with invented numbers.
- * - Claude: there is no standalone usage read. The CLI announces its
- *   windows in `rate_limit_event` messages during conversations; the
- *   Claude session records every one of them here (see
- *   noteClaudeRateLimit), keyed by account, and the surface shows the
- *   latest announcement — status and reset, and the utilization when
- *   the event carried one. Before the first conversation the surface
- *   honestly says nothing has been read yet.
+ *   rateLimitResetCredits balance). Windows are classified by
+ *   duration (300 = session, 10080 = weekly, Orca's classification),
+ *   the individualLimit spend cap becomes the monthly window when no
+ *   plan window exists, and the credits balance rides along. Cached
+ *   for a minute; a failed read answers with the error, never with
+ *   invented numbers. An API-key-only account has no ChatGPT limits
+ *   to read and answers unavailable (Orca's dedicated state).
+ * - Claude: a live read of the OAuth usage endpoint with the
+ *   account's own CLI credential (Orca's claude-oauth-usage-request:
+ *   GET api.anthropic.com/api/oauth/usage), returning every window
+ *   the plan enforces — five_hour, seven_day, and the model-scoped
+ *   weeklies (limits[] weekly_scoped, or the seven_day_opus /
+ *   seven_day_sonnet fields). Cached for a minute like Codex. When
+ *   the read cannot happen (no credential, a failed request), the
+ *   fallback is the CLI's own announcements: the session records
+ *   every `rate_limit_event` here (see noteClaudeRateLimit), keyed
+ *   by account, and the surface shows the latest announcement.
+ *   Before the first conversation that fallback honestly says
+ *   nothing has been read yet. (Batch AN: this read supersedes the
+ *   batch X/Y "Manta never polls" posture; Orca's opt-out toggle
+ *   for the poll stays absent — the read is per-account, on the
+ *   account's own credential, for the owner's own surfaces.)
  * - Antigravity: no usage read exists on its ACP surface that Manta
  *   speaks; the surface reports the source as unavailable rather than
  *   guessing (its quota notices still classify turn failures in
@@ -60,6 +74,11 @@ export interface AccountUsage {
   windows: UsageWindow[]
   /** Codex rate-limit reset credits available, when the read carried them. */
   resetCredits: number | null
+  /**
+   * The provider's pay-as-you-go credit balance (Codex `credits`),
+   * when the read carried one the account actually holds.
+   */
+  creditBalance: { amount: number; unlimited: boolean } | null
   error: string | null
 }
 
@@ -161,6 +180,7 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
       source: 'session',
       windows: [],
       resetCredits: null,
+      creditBalance: null,
       error: null
     }
   }
@@ -169,13 +189,158 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
     account,
     readAt: record.at,
     source: 'session',
-    windows: Object.entries(record.windows).map(([type, window]) => ({
-      label: claudeWindowLabels()[type] ?? type,
-      usedPercent: window.usedPercent,
-      resetsAt: window.resetsAt,
-      status: window.status
-    })),
+    windows: Object.entries(record.windows)
+      .sort(([a], [b]) => claudeWindowOrder(a) - claudeWindowOrder(b))
+      .map(([type, window]) => ({
+        label: claudeWindowLabels()[type] ?? type,
+        usedPercent: window.usedPercent,
+        resetsAt: window.resetsAt,
+        status: window.status
+      })),
     resetCredits: null,
+    creditBalance: null,
+    error: null
+  }
+}
+
+/** Canonical Claude window order on every surface: session, weekly, scoped weeklies, overage. */
+function claudeWindowOrder(type: string): number {
+  const order: Record<string, number> = {
+    five_hour: 0,
+    seven_day: 1,
+    seven_day_opus: 2,
+    seven_day_sonnet: 3,
+    overage: 5
+  }
+  return order[type] ?? 4
+}
+
+// ---------------------------------------------------------------------------
+// Claude: the live OAuth usage read (batch AN).
+
+const CLAUDE_USAGE_TIMEOUT_MS = 10_000
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** A provider reset field (ISO text, epoch seconds, or epoch ms) as ISO, or null. */
+function usageResetIso(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value > 10_000_000_000 ? value : value * 1000
+    const date = new Date(ms)
+    return Number.isNaN(date.getTime()) ? null : date.toISOString()
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const date = new Date(value)
+    return Number.isNaN(date.getTime()) ? null : date.toISOString()
+  }
+  return null
+}
+
+/** One window of the OAuth usage response (`utilization` is already a percent). */
+function claudeOAuthWindow(raw: unknown, label: string): UsageWindow | null {
+  if (!isRecord(raw)) return null
+  const percent =
+    typeof raw['utilization'] === 'number'
+      ? raw['utilization']
+      : typeof raw['used_percentage'] === 'number'
+        ? raw['used_percentage']
+        : null
+  if (percent === null || !Number.isFinite(percent)) return null
+  return {
+    label,
+    usedPercent: Math.min(100, Math.max(0, Math.round(percent))),
+    resetsAt: usageResetIso(raw['resets_at']),
+    status: null
+  }
+}
+
+/**
+ * The OAuth usage read for one Claude account: every window the
+ * plan enforces, from the provider's own endpoint, with the
+ * account's own credential. Answers null when the read cannot
+ * happen — no credential, a failed or misshapen response, or a
+ * response with no windows — and the caller falls back to the
+ * session announcements. The endpoint is overridable by env so
+ * drivers can stand a fixture server in for the provider.
+ */
+async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | null> {
+  const token = await readClaudeAccessToken(accountDir('claude-code', account))
+  if (!token) return null
+  const url =
+    process.env['MANTA_CLAUDE_USAGE_URL'] ?? 'https://api.anthropic.com/api/oauth/usage'
+  let data: unknown
+  try {
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'User-Agent': 'claude-code/2.1.0'
+      },
+      signal: AbortSignal.timeout(CLAUDE_USAGE_TIMEOUT_MS)
+    })
+    if (!response.ok) return null
+    data = (await response.json()) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(data)) return null
+  const windows: UsageWindow[] = []
+  const fiveHour = claudeOAuthWindow(data['five_hour'], t('5時間'))
+  if (fiveHour) windows.push(fiveHour)
+  const sevenDay = claudeOAuthWindow(data['seven_day'], t('週間'))
+  if (sevenDay) windows.push(sevenDay)
+  // Model-scoped weeklies: the limits array is the current shape
+  // (kind weekly_scoped, the model named in its scope); the
+  // top-level seven_day_<model> fields are the older one. A model
+  // named by both is read once, from the limits array (Orca's
+  // precedence in mapFableWeeklyWindow).
+  const scopedModels = new Set<string>()
+  const limits = data['limits']
+  if (Array.isArray(limits)) {
+    for (const limit of limits) {
+      if (!isRecord(limit) || limit['kind'] !== 'weekly_scoped') continue
+      if (limit['is_active'] === false) continue
+      const scope = isRecord(limit['scope']) ? limit['scope'] : null
+      const model = isRecord(scope?.['model']) ? scope['model'] : null
+      const name =
+        typeof model?.['display_name'] === 'string' ? model['display_name'].trim() : ''
+      if (name === '') continue
+      const window = claudeOAuthWindow(
+        { utilization: limit['percent'], resets_at: limit['resets_at'] },
+        t('週間（{model}）', { model: name })
+      )
+      if (window) {
+        windows.push(window)
+        scopedModels.add(name.toLowerCase())
+      }
+    }
+  }
+  const topLevelScoped: Array<[string, string, string]> = [
+    ['seven_day_opus', 'opus', t('週間（Opus）')],
+    ['seven_day_sonnet', 'sonnet', t('週間（Sonnet）')],
+    ['fable_weekly', 'fable', t('週間（{model}）', { model: 'Fable' })],
+    ['seven_day_fable', 'fable', t('週間（{model}）', { model: 'Fable' })],
+    ['fable_seven_day', 'fable', t('週間（{model}）', { model: 'Fable' })]
+  ]
+  for (const [field, model, label] of topLevelScoped) {
+    if (scopedModels.has(model)) continue
+    const window = claudeOAuthWindow(data[field], label)
+    if (window) {
+      windows.push(window)
+      scopedModels.add(model)
+    }
+  }
+  if (windows.length === 0) return null
+  return {
+    provider: 'claude-code',
+    account,
+    readAt: new Date().toISOString(),
+    source: 'live',
+    windows,
+    resetCredits: null,
+    creditBalance: null,
     error: null
   }
 }
@@ -193,14 +358,100 @@ function codexWindowLabel(windowDurationMins: unknown, fallback: string): string
   return t('{windowDurationMins}分', { windowDurationMins: windowDurationMins })
 }
 
-function codexWindow(raw: unknown, fallback: string): UsageWindow | null {
+function codexWindow(
+  raw: unknown,
+  fallback: string
+): { window: UsageWindow; durationMins: number | null } | null {
   if (typeof raw !== 'object' || raw === null) return null
   const value = raw as Record<string, unknown>
   const used = value['usedPercent']
   const resetsAt = value['resetsAt']
+  const duration = value['windowDurationMins']
   return {
-    label: codexWindowLabel(value['windowDurationMins'], fallback),
-    usedPercent: typeof used === 'number' ? Math.round(used) : null,
+    window: {
+      label: codexWindowLabel(value['windowDurationMins'], fallback),
+      usedPercent:
+        typeof used === 'number' && Number.isFinite(used) ? Math.round(used) : null,
+      resetsAt:
+        typeof resetsAt === 'number' && resetsAt > 0
+          ? new Date(resetsAt * 1000).toISOString()
+          : null,
+      status: null
+    },
+    durationMins: typeof duration === 'number' && Number.isFinite(duration) ? duration : null
+  }
+}
+
+/**
+ * The snapshot's windows in surface order, classified by duration
+ * the way Orca's codex-rate-limit-window-classification does:
+ * ≈300 min is the session window, ≈10080 the weekly (older builds
+ * drift by a minute); a window whose duration names neither keeps
+ * the legacy slot for its position (primary → session, secondary →
+ * weekly) when that slot is free. A window that still has no slot
+ * is appended, never dropped — every window the provider reports
+ * is a limit the plan enforces. Labels keep following the real
+ * duration (a free plan's 30-day primary reads "30 days", not "5 hours").
+ */
+function codexClassifiedWindows(rateLimits: Record<string, unknown>): UsageWindow[] {
+  const entries: Array<{
+    parsed: { window: UsageWindow; durationMins: number | null }
+    position: number
+  }> = []
+  ;[rateLimits['primary'], rateLimits['secondary']].forEach((raw, position) => {
+    const parsed = codexWindow(raw, position === 0 ? t('主ウィンドウ') : t('副ウィンドウ'))
+    if (parsed && parsed.window.usedPercent !== null) entries.push({ parsed, position })
+  })
+  if (entries.length === 0) {
+    // No plan windows at all: a per-seat spend cap, when the
+    // snapshot carries one, is the account's only limit (Orca's
+    // individualLimit monthly fallback).
+    const monthly = codexIndividualLimitWindow(rateLimits['individualLimit'])
+    return monthly ? [monthly] : []
+  }
+  const kindOf = (durationMins: number | null): 'session' | 'weekly' | null => {
+    if (durationMins === null) return null
+    if (Math.abs(durationMins - 300) <= 1) return 'session'
+    if (Math.abs(durationMins - 10080) <= 1) return 'weekly'
+    return null
+  }
+  let session: UsageWindow | null = null
+  let weekly: UsageWindow | null = null
+  const rest: typeof entries = []
+  for (const entry of entries) {
+    const kind = kindOf(entry.parsed.durationMins)
+    if (kind === 'session' && !session) session = entry.parsed.window
+    else if (kind === 'weekly' && !weekly) weekly = entry.parsed.window
+    else rest.push(entry)
+  }
+  const appended: UsageWindow[] = []
+  for (const entry of rest) {
+    if (kindOf(entry.parsed.durationMins) === null) {
+      if (entry.position === 0 && !session) {
+        session = entry.parsed.window
+        continue
+      }
+      if (entry.position === 1 && !weekly) {
+        weekly = entry.parsed.window
+        continue
+      }
+    }
+    appended.push(entry.parsed.window)
+  }
+  return [session, weekly, ...appended].filter(
+    (window): window is UsageWindow => window !== null
+  )
+}
+
+/** The workspace spend cap (remainingPercent) as the monthly window. */
+function codexIndividualLimitWindow(raw: unknown): UsageWindow | null {
+  if (!isRecord(raw)) return null
+  const remaining = raw['remainingPercent']
+  if (typeof remaining !== 'number' || !Number.isFinite(remaining)) return null
+  const resetsAt = raw['resetsAt']
+  return {
+    label: codexWindowLabel(43200, t('主ウィンドウ')),
+    usedPercent: Math.min(100, Math.max(0, Math.round(100 - remaining))),
     resetsAt:
       typeof resetsAt === 'number' && resetsAt > 0
         ? new Date(resetsAt * 1000).toISOString()
@@ -209,18 +460,63 @@ function codexWindow(raw: unknown, fallback: string): UsageWindow | null {
   }
 }
 
+/** The snapshot's pay-as-you-go credit balance (Orca's mapCodexCredits shape). */
+function codexCreditBalance(raw: unknown): AccountUsage['creditBalance'] {
+  if (!isRecord(raw)) return null
+  const hasCredits = raw['hasCredits'] === true
+  const unlimited = raw['unlimited'] === true
+  if (!hasCredits && !unlimited) return null
+  const parsed =
+    typeof raw['balance'] === 'string' && raw['balance'].trim() !== ''
+      ? Number(raw['balance'])
+      : raw['balance']
+  if ((typeof parsed !== 'number' || !Number.isFinite(parsed)) && !unlimited) return null
+  return {
+    amount: typeof parsed === 'number' && Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
+    unlimited
+  }
+}
+
 /** One live `account/rateLimits/read` against the account's app-server. */
 async function readCodexUsage(account: string): Promise<AccountUsage> {
-  const base: Omit<AccountUsage, 'source' | 'windows' | 'resetCredits' | 'error'> = {
+  const base: Omit<
+    AccountUsage,
+    'source' | 'windows' | 'resetCredits' | 'creditBalance' | 'error'
+  > = {
     provider: 'codex',
     account,
     readAt: new Date().toISOString()
   }
+  const home = accountDir('codex', account)
+  // An API-key-only account has no ChatGPT usage limits to read
+  // (Orca answers this state with a dedicated error; Manta's honest
+  // form of it is 'unavailable' — there is no read to fail).
+  try {
+    const auth = JSON.parse(readFileSync(join(home, 'auth.json'), 'utf8')) as unknown
+    if (isRecord(auth)) {
+      const tokens = isRecord(auth['tokens']) ? auth['tokens'] : null
+      const hasToken =
+        typeof tokens?.['access_token'] === 'string' && tokens['access_token'] !== ''
+      const hasKey =
+        typeof auth['OPENAI_API_KEY'] === 'string' && auth['OPENAI_API_KEY'] !== ''
+      if (hasKey && !hasToken) {
+        return {
+          ...base,
+          source: 'unavailable',
+          windows: [],
+          resetCredits: null,
+          creditBalance: null,
+          error: null
+        }
+      }
+    }
+  } catch {
+    // No readable auth.json — the app-server read below arbitrates.
+  }
   const binary = resolveAgentBinary('codex')
   if (!binary) {
-    return { ...base, source: 'error', windows: [], resetCredits: null, error: 'Codex (codex) was not found on this machine.' }
+    return { ...base, source: 'error', windows: [], resetCredits: null, creditBalance: null, error: 'Codex (codex) was not found on this machine.' }
   }
-  const home = accountDir('codex', account)
   const child = spawn(binary, ['app-server'], {
     cwd: home,
     env: { ...process.env, ...accountEnv('codex', account) },
@@ -255,10 +551,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       timeoutMs: READ_TIMEOUT_MS
     })) as Record<string, unknown> | null
     const rateLimits = (result?.['rateLimits'] ?? {}) as Record<string, unknown>
-    const windows = [
-      codexWindow(rateLimits['primary'], t('主ウィンドウ')),
-      codexWindow(rateLimits['secondary'], t('副ウィンドウ'))
-    ].filter((window): window is UsageWindow => window !== null)
+    const windows = codexClassifiedWindows(rateLimits)
     const credits = result?.['rateLimitResetCredits'] as Record<string, unknown> | undefined
     const available = credits?.['availableCount']
     return {
@@ -266,6 +559,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       source: 'live',
       windows,
       resetCredits: typeof available === 'number' ? available : null,
+      creditBalance: codexCreditBalance(rateLimits['credits']),
       error: null
     }
   } catch (error) {
@@ -274,6 +568,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       source: 'error',
       windows: [],
       resetCredits: null,
+      creditBalance: null,
       error: error instanceof Error ? error.message : String(error)
     }
   } finally {
@@ -291,16 +586,27 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
 // ---------------------------------------------------------------------------
 
 /**
- * The account's usage for the surfaces. Codex reads live (cached for
- * a minute; `force` bypasses the cache), Claude answers from its
- * recorded announcements, Antigravity reports unavailable.
+ * The account's usage for the surfaces. Codex and Claude read live
+ * (cached for a minute; `force` bypasses the cache); a Claude read
+ * that cannot happen falls back to its recorded announcements,
+ * Antigravity reports unavailable.
  */
 export async function getAccountUsage(
   provider: AgentKind,
   account: string,
   force = false
 ): Promise<AccountUsage> {
-  if (provider === 'claude-code') return claudeUsage(provider, account)
+  if (provider === 'claude-code') {
+    const key = accountKey(provider, account)
+    const hit = cache.get(key)
+    if (!force && hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.usage
+    const live = await readClaudeOAuthUsage(account)
+    if (live) {
+      cache.set(key, { at: Date.now(), usage: live })
+      return live
+    }
+    return claudeUsage(provider, account)
+  }
   if (provider === 'antigravity') {
     return {
       provider,
@@ -309,6 +615,7 @@ export async function getAccountUsage(
       source: 'unavailable',
       windows: [],
       resetCredits: null,
+      creditBalance: null,
       error: null
     }
   }

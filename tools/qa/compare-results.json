@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T07:45:34.520Z",
+  "generatedAt": "2026-12-08T08:59:41.240Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -177,7 +177,7 @@
         "evidence": "components/status-bar/StatusBarSurface.tsx + StatusBarUsageArea.tsx"
       },
       "manta": {
-        "value": "yes — a bottom usage strip (batch T, h-8) showing the selected bot’s account: per-window mini bar + percent, worst window prominent, reset countdown; a click opens Settings → Accounts",
+        "value": "yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by \" · \", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts",
         "evidence": "src/renderer/src/App.tsx UsageStrip"
       },
       "verdict": "differs-by-design",
