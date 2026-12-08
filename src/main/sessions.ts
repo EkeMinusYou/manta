@@ -17,12 +17,7 @@ import {
   type BotDefinition
 } from './bots'
 import { AcpPeer, AcpRpcError } from './acp'
-import {
-  applyBotMemoryChange,
-  guardBotMemory,
-  readBotMemoryText,
-  type BotMemoryChange
-} from './bot-memory'
+import { guardBotMemory, seedBotMemoryRecord } from './bot-memory'
 import {
   claudeTranscriptExists,
   createClaudeUserMessageQueue,
@@ -6555,11 +6550,11 @@ interface BotRunState {
   holdQueue: boolean
   stopRequested: boolean
   /**
-   * MEMORY.md exactly as it was when the turn in flight was
-   * delivered, and the provenance label for facts that turn adds.
-   * Consumed once when the turn's end is observed (bot-memory.ts).
+   * The provenance label for facts the turn in flight adds to
+   * MEMORY.md. The guard's baseline is the bot's persistent memory
+   * record (bot-memory.ts), seeded from the file at delivery; the
+   * label is consumed once when the turn's end is observed.
    */
-  memoryBefore?: string | null
   memorySource?: string | null
   /**
    * The text of the most recent message delivered to the agent. A
@@ -6574,15 +6569,14 @@ interface BotRunState {
 export type ScheduledRunOutcome = 'done' | 'failed' | 'cancelled'
 
 /**
- * One side chat's live turn state (batch K): a busy flag, the FIFO
- * queued behind the running turn, and the MEMORY.md snapshot the
- * running turn is guarded against (a side chat edits the same bot
- * memory the main conversation does — same guard, owner source).
+ * One side chat's live turn state (batch K): a busy flag and the
+ * FIFO queued behind the running turn. A side chat edits the same
+ * bot memory the main conversation does — same record guard, owner
+ * source; the record is seeded at each delivery.
  */
 interface ChatRunState {
   busy: boolean
   queue: { text: string; attachments?: SessionAttachment[]; hostTurn?: string }[]
-  memoryBefore?: string | null
 }
 
 /** One group delivery waiting on or riding a group-thread session. */
@@ -7403,12 +7397,10 @@ export class SessionManager {
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.runStates.get(bot.name)
           if (state) {
-            if (state.memoryBefore !== undefined) {
-              const before = state.memoryBefore
+            if (state.memorySource !== undefined) {
               const source = state.memorySource ?? null
-              state.memoryBefore = undefined
               state.memorySource = undefined
-              guardBotMemory(state.bot, before, source)
+              guardBotMemory(state.bot, source, bot.name)
             }
             state.busy = false
             state.stopRequested = false
@@ -7497,7 +7489,7 @@ export class SessionManager {
     const threadId = `run-${stamp}-${randomUUID().slice(0, 8)}`
     const scope: ConversationScope = { threadId }
     const convKey = this.threadKey(bot.name, threadId)
-    const memoryBefore = readBotMemoryText(bot.name)
+    seedBotMemoryRecord(bot)
     let failed = false
     let settled = false
     // The run's text is accumulated here, in the emit wrapper,
@@ -7516,7 +7508,7 @@ export class SessionManager {
       // conversation (batch AH, AE #9).
       const resultText = runText.trim()
       this.turnText.delete(convKey)
-      guardBotMemory(bot, memoryBefore, `schedule "${schedule.name}"`)
+      guardBotMemory(bot, `schedule "${schedule.name}"`, convKey)
       try {
         onSettled(outcome, resultText)
       } finally {
@@ -7643,8 +7635,9 @@ export class SessionManager {
    * thread, runScheduled's shape: the prompt is the host's tidy-up
    * brief with the memory and chats fenced in, the reply is a draft
    * the HOST checks and writes (memory-upkeep.ts) — the turn itself
-   * changes no files the guard does not see (its MEMORY.md snapshot
-   * is guarded with the tidy-up source). `onSettled` fires exactly
+   * changes no files the guard does not see (its MEMORY.md writes
+   * are guarded against the record with the tidy-up source).
+   * `onSettled` fires exactly
    * once with the turn's reply text, or '' when the turn failed or
    * its session died: a failed tidy-up applies nothing.
    */
@@ -7657,7 +7650,7 @@ export class SessionManager {
     const threadId = `tidy-${stamp}-${randomUUID().slice(0, 8)}`
     const scope: ConversationScope = { threadId }
     const convKey = this.threadKey(bot.name, threadId)
-    const memoryBefore = readBotMemoryText(bot.name)
+    seedBotMemoryRecord(bot)
     let failed = false
     let settled = false
     let reply = ''
@@ -7667,7 +7660,7 @@ export class SessionManager {
       this.threadSessions.delete(convKey)
       this.threadCancels.delete(convKey)
       this.turnText.delete(convKey)
-      guardBotMemory(bot, memoryBefore, 'tidy-up')
+      guardBotMemory(bot, 'tidy-up', convKey)
       try {
         onSettled(text)
       } finally {
@@ -7780,11 +7773,7 @@ export class SessionManager {
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.chatStates.get(key)
           if (state) {
-            if (state.memoryBefore !== undefined) {
-              const before = state.memoryBefore
-              state.memoryBefore = undefined
-              guardBotMemory(bot, before, null)
-            }
+            if (state.busy) guardBotMemory(bot, null, key)
             state.busy = false
             this.dispatchChatNext(bot, chatId)
           }
@@ -7815,7 +7804,7 @@ export class SessionManager {
     const next = state.queue.shift()
     if (!next) return
     state.busy = true
-    state.memoryBefore = readBotMemoryText(bot.name)
+    seedBotMemoryRecord(bot)
     this.journalAppend(
       bot.name,
       {
@@ -7963,6 +7952,10 @@ export class SessionManager {
     const current = state.current
     state.current = undefined
     state.running = false
+    // A group turn is an agent turn of this bot: its MEMORY.md
+    // writes reconcile against the record like any other turn's
+    // (batch AJ — group turns previously went unguarded).
+    guardBotMemory(bot, null, key)
     const failed = exited || state.failed
     state.failed = false
     const text = state.settledText ?? (this.turnText.get(key) ?? '').trim()
@@ -7988,6 +7981,7 @@ export class SessionManager {
     state.running = true
     state.failed = false
     state.current = next
+    seedBotMemoryRecord(bot)
     this.journalAppend(
       bot.name,
       {
@@ -8091,7 +8085,7 @@ export class SessionManager {
   private deliver(state: BotRunState, item: QueuedMessage): void {
     state.busy = true
     state.lastDeliveredText = item.text
-    state.memoryBefore = readBotMemoryText(state.bot.name)
+    seedBotMemoryRecord(state.bot)
     state.memorySource = item.schedule
       ? `schedule "${item.schedule.name}"`
       : item.worker
@@ -8715,24 +8709,6 @@ export class SessionManager {
         null
       )
     }
-  }
-
-  /**
-   * An owner memory change from the Settings surface (a forget, an
-   * undo) also lands in the in-flight turn's snapshot: the turn-end
-   * guard diffs the live file against this snapshot, so a fact the
-   * owner just retired must leave the snapshot too, or the guard
-   * would put it back as if the turn had lost it. Orca gets the same
-   * guarantee by routing every change through its one persistent
-   * record; Manta's per-turn snapshot is the record a turn consults,
-   * so the change is applied to it directly. (A scheduled run's
-   * thread snapshot is a closure local to runScheduled and is not
-   * adjusted — the recorded per-turn-snapshot adaptation.)
-   */
-  noteOwnerMemoryChange(botName: string, change: BotMemoryChange): void {
-    const state = this.runStates.get(botName)
-    if (!state || state.memoryBefore === undefined || state.memoryBefore === null) return
-    state.memoryBefore = applyBotMemoryChange(state.memoryBefore, change)
   }
 
   // -----------------------------------------------------------------

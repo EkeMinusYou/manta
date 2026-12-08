@@ -254,11 +254,15 @@ Settle those before rebuilding.
    **History/tagging/put-back done 2026-12-06** (stage 1B; BENCHMARK
    §1, stage-1B memo): `src/main/bot-memory.ts` ports Orca's fact
    model (one fact per line, fences excluded, anchored put-back,
-   ` · from: ` provenance). SessionManager snapshots MEMORY.md at
-   delivery and applies the guard once at turn end: facts lost during
-   the turn are put back, new facts are tagged with the turn's source
-   (a schedule's name; owner turns untagged), and both movements are
-   recorded in `<MANTA_HOME>/memory-history/<bot UUID>.json` (90
+   ` · from: ` provenance). The guard's baseline is the bot's
+   persistent cross-turn record (batch AJ, BENCHMARK §34 — the
+   per-turn snapshot this entry used to record is gone):
+   SessionManager seeds the record from the file at delivery and
+   applies the guard once at turn end against it: facts lost since
+   the record are put back, new facts are tagged with the turn's
+   source (a schedule's name; owner turns untagged), and both
+   movements are recorded in
+   `<MANTA_HOME>/memory-history/<bot UUID>.json` (90
    days, ≤1000 rows, authors chat/kept; removed with the bot).
    Driver 7/7. **Forget + undo done 2026-12-06** (stage-3
    remainder; BENCHMARK §1 + the stage-3 UI memo): the settings
@@ -269,22 +273,29 @@ Settle those before rebuilding.
    undo applies a row's inverse only while its added lines are
    untouched by later rows (superseded rows refuse), and is itself
    recorded as an `undo {of}` row — Orca's record-model semantics
-   in `bot-memory-record.ts`. Owner actions during a live turn are
-   also applied to that turn's snapshot
-   (`SessionManager.noteOwnerMemoryChange`), so the guard does not
-   overwrite them; the scheduled-thread snapshot is a closure local
-   and stays unadjusted (part of the recorded per-turn-snapshot
-   adaptation). Driver-stage3ui 37/37 covers the round trips.
+   in `bot-memory-record.ts`, routed through the record itself
+   since batch AJ: every change (turn ends, owner forget / edit /
+   undo, upkeep) is one record step applied to file and record
+   together, so a fact leaves only through the record and the
+   guard cannot resurrect a retired fact whenever it was retired
+   (the mid-turn forget gap of the snapshot model is closed;
+   `SessionManager.noteOwnerMemoryChange` is deleted). Group turns,
+   which previously went unguarded, reconcile at settle too.
+   Driver-stage3ui 37/37 and driver-batchAJ 43/43 cover the round
+   trips, the gap case, and a simulated restart.
    **Tidy-up**: landed in batch J as a settings-bearing per-bot job
    on the existing memory machinery (BENCHMARK §11) — the
-   deterministic pass only (merge repeats, archive >90-day dated
-   facts); Orca's agent-judgement parts (replaced-marking, filing
-   into topics) stay unported, recorded there. An owner's direct
-   edit between turns still becomes the next turn's baseline.
-   Adaptations recorded in BENCHMARK: per-turn snapshot instead of
-   Orca's persistent cross-turn record, and no secret-redaction of
-   history rows (no redactor in Manta; the history never leaves the
-   owner's data folder). Status stays 部分 until a real-machine
+   deterministic pass (merge repeats, archive >90-day dated
+   facts) — and batch AH added Orca's agent-judgement half
+   (replaced-marking, filing into topics; BENCHMARK §32). Both
+   halves land through the record since batch AJ. An owner's direct
+   edit between turns is reconciled against the record at the next
+   turn end (a deletion the record never made is put back, as in
+   Orca). Adaptations recorded in BENCHMARK: no secret-redaction
+   of history rows (no redactor in Manta; the history never leaves
+   the owner's data folder), and history rows carry no session id
+   (writer identity lives in the record's writers map). Status
+   stays 部分 until a real-machine
    round trip with a real CLI rewriting MEMORY.md in a live session.
 9. ~~**Claude transport: hand-rolled print stream-json → Agent SDK**
    host, as Orca's structured sessions. Also validate transcript

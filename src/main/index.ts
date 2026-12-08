@@ -329,9 +329,10 @@ const keepAwake = new KeepAwakeService()
 /**
  * Kick one bot's memory-upkeep agent half (batch AH): the tidy-up
  * turn runs in its own thread through the session manager, and a
- * landed change is an owner-visible memory change, noted to any
- * in-flight turn's guard like the deterministic pass's. Fire and
- * forget — the module records its own failures in the upkeep state.
+ * landed change goes through the bot's memory record like every
+ * other memory change (batch AJ), so no in-flight turn needs to be
+ * told about it. Fire and forget — the module records its own
+ * failures in the upkeep state.
  */
 function kickMemoryUpkeepAgent(bot: BotDefinition, now: Date, force = false): void {
   void maybeRunMemoryUpkeepAgent(
@@ -342,13 +343,9 @@ function kickMemoryUpkeepAgent(bot: BotDefinition, now: Date, force = false): vo
         sessions.runMemoryTidy(target, prompt, resolve)
       }),
     force ? { force: true } : undefined
-  )
-    .then((landed) => {
-      if (landed) sessions.noteOwnerMemoryChange(bot.name, landed.change)
-    })
-    .catch((error) => {
-      console.warn(`[memory-upkeep] agent kick failed for ${bot.name}`, error)
-    })
+  ).catch((error) => {
+    console.warn(`[memory-upkeep] agent kick failed for ${bot.name}`, error)
+  })
 }
 
 const sessions = new SessionManager((botName, event) => {
@@ -417,13 +414,12 @@ scheduler = new Scheduler({
     broadcast('schedule:event', { botName, schedules })
   },
   // Memory upkeep rides the scheduler's tick (S3): a run that lands
-  // is an owner-visible memory change, so an in-flight turn's guard
-  // hears about it like any other host-side edit. The agent half
+  // is a memory-record change like any other (batch AJ), so no
+  // in-flight turn needs to hear about it. The agent half
   // (batch AH) is kicked after the deterministic pass, in the
   // background: its tidy-up turn takes minutes, never the tick.
   onUpkeepDue: (bot, now) => {
-    const landed = maybeRunMemoryUpkeep(bot, now)
-    if (landed) sessions.noteOwnerMemoryChange(bot.name, landed.change)
+    maybeRunMemoryUpkeep(bot, now)
     kickMemoryUpkeepAgent(bot, now)
   },
   onRunSettled: (botName, outcome) => {
@@ -1722,26 +1718,23 @@ void app.whenReady().then(() => {
     'bots:memoryForget',
     (_event, botName: string, fact: { line: number; text: string }) => {
       const bot = findBot(botName)
-      const made = forgetBotMemoryFact(bot, fact)
-      if (made) sessions.noteOwnerMemoryChange(botName, made)
+      forgetBotMemoryFact(bot, fact)
       return memorySurface(bot)
     }
   )
-  // The owner's inline edit of a fact (G12): same guard/history
+  // The owner's inline edit of a fact (G12): same record/history
   // machinery as a forget, answered with the fresh surface.
   ipcMain.handle(
     'bots:memoryEdit',
     (_event, botName: string, fact: { text: string }, newText: string) => {
       const bot = findBot(botName)
-      const made = editBotMemoryFact(bot, fact, newText)
-      if (made) sessions.noteOwnerMemoryChange(botName, made)
+      editBotMemoryFact(bot, fact, newText)
       return memorySurface(bot)
     }
   )
   ipcMain.handle('bots:memoryUndo', (_event, botName: string, rowId: string) => {
     const bot = findBot(botName)
-    const made = undoBotMemoryHistoryRow(bot, rowId)
-    if (made) sessions.noteOwnerMemoryChange(botName, made)
+    undoBotMemoryHistoryRow(bot, rowId)
     return memorySurface(bot)
   })
   // Memory upkeep (S3): the per-bot setting and its last run, the
@@ -1765,8 +1758,7 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:tidyNowMemory', (_event, botName: string) => {
     const bot = findBot(botName)
     if (bot.paused) throw new Error(`Bot "${botName}" is paused`)
-    const landed = runMemoryUpkeep(bot, new Date())
-    if (landed) sessions.noteOwnerMemoryChange(botName, landed.change)
+    runMemoryUpkeep(bot, new Date())
     // The agent half rides along asynchronously (batch AH): the
     // answer keeps carrying the deterministic result, as before.
     kickMemoryUpkeepAgent(bot, new Date(), true)

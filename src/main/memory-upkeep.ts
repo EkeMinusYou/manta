@@ -175,9 +175,9 @@ function hasNewMemoryActivity(bot: BotDefinition, lastRunAt: string | null): boo
 
 /**
  * Judge one bot's upkeep due-ness at `now`; when due, run it.
- * Returns the change that landed (for the caller's session note),
- * or null when not due / nothing to tidy / failed (the failure is
- * recorded in the state file either way).
+ * Returns the change that landed, or null when not due / nothing
+ * to tidy / failed (the failure is recorded in the state file
+ * either way).
  */
 export function maybeRunMemoryUpkeep(
   bot: BotDefinition,
@@ -455,8 +455,8 @@ function recordAgentFailure(bot: BotDefinition, now: Date, error: unknown): void
  * deterministic pass may already have stamped its own run this
  * tick), plus new chat activity since the last agent run read the
  * chats. `force` (the Settings "tidy now") skips the slot and week
- * judgements, never the activity one. Returns the landed change —
- * for the caller's session note — or null.
+ * judgements, never the activity one. Returns the landed change,
+ * or null.
  */
 export async function maybeRunMemoryUpkeepAgent(
   bot: BotDefinition,
@@ -485,6 +485,9 @@ export async function maybeRunMemoryUpkeepAgent(
     writeMemoryUpkeepState(bot.id, { ...state, agentLastRunAt: now.toISOString() })
     return null
   }
+  // The draft is judged against the file as the run reads it (Orca's
+  // tidy-up home read); the landing goes through the record, which
+  // reconciles the judged change against its own baseline (batch AJ).
   const before = readBotMemoryText(bot.name)
   if (before === null) {
     writeMemoryUpkeepState(bot.id, {
