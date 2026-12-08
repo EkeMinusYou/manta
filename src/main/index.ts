@@ -223,6 +223,7 @@ import {
   type SessionAttachment
 } from './sessions'
 import {
+  mimeTypeFor,
   stageAttachmentData,
   stageAttachmentFiles,
   stagePastedText,
@@ -1657,10 +1658,44 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'items:comment',
-    (_event, botName: string, uid: string, text: string) => {
+    (
+      _event,
+      botName: string,
+      uid: string,
+      text: string,
+      attachments?: SessionAttachment[]
+    ) => {
       const bot = findBot(botName)
-      items.commentItem(bot, ownerItemActor(), uid, text)
+      // The staged-rows boundary, the sessions' own: only rows the
+      // picker actually staged for this bot reach the comment.
+      const staged = validateAttachments(botName, attachments)
+      items.commentItem(
+        bot,
+        ownerItemActor(),
+        uid,
+        text,
+        staged ? { attachments: staged } : {}
+      )
       return items.listItemViews(bot)
+    }
+  )
+  // A comment image's bytes for the pane's thumbnails: the avatar
+  // precedent (a data URL read in main), behind the same staged-
+  // rows containment — a path outside the bot's attachments
+  // directory reads as nothing.
+  ipcMain.handle(
+    'items:attachmentDataUrl',
+    (_event, botName: string, path: string): string | null => {
+      const staged = validateAttachments(botName, [
+        { name: basename(path), mimeType: mimeTypeFor(path), path }
+      ])
+      if (!staged || staged.length === 0) return null
+      try {
+        const mime = mimeTypeFor(path)
+        return `data:${mime};base64,${readFileSync(path).toString('base64')}`
+      } catch {
+        return null
+      }
     }
   )
   ipcMain.handle(

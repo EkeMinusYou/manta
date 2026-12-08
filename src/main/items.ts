@@ -1,10 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
 import { t } from './i18n'
 import { ellipsizeCodeUnits } from './text-slice'
+import {
+  BOT_ITEM_COMMENT_FILE_MAX_COUNT,
+  formatItemFileReference,
+  partitionItemCommentAttachments,
+  type BotItemCommentImage,
+  type ItemCommentAttachmentRow
+} from '../shared/item-comment'
 
 /**
  * Bot items: the persistent work-item board (Orca's bot items, ported).
@@ -1523,22 +1530,48 @@ export class ItemManager {
    * the answer: the question clears and the item moves back to In
    * progress, and the assigned bot is woken with the answer. Any
    * owner comment wakes the assigned bot (Orca's change mail);
-   * a bot's own comment never wakes anyone.
+   * a bot's own comment never wakes anyone. Attachments follow
+   * Orca's comment model (batch AT): images on the event, files in
+   * the text as `@path` references.
    */
   commentItem(
     storeBot: BotDefinition,
     actor: BotItemActor,
     ref: string | number,
     text: string,
-    options: { answer?: { decisions: { picks: number[] }[] } } = {}
+    options: {
+      answer?: { decisions: { picks: number[] }[] }
+      /**
+       * Staged attachment rows (the composer's intake, batch AT;
+       * Orca's comment attachments): admitted by
+       * admitItemCommentAttachments — images land on the event,
+       * files ride in the text as `@path` references.
+       */
+      attachments?: readonly ItemCommentAttachmentRow[]
+    } = {}
   ): BotItem {
     const item = this.getItem(storeBot, ref)
     if (actor.kind === 'bot') this.assertWritable(storeBot, actor, item)
-    const body = checkText('Comment', text, BOT_ITEM_LIMITS.text, true)!
+    const admitted = admitItemCommentAttachments(options.attachments)
+    // The text is required only when nothing rides with it: an
+    // attachment-only comment's body is its file references (or,
+    // with images alone, empty beside the image records).
+    const checked = checkText('Comment', text, BOT_ITEM_LIMITS.text, admitted === null)
+    let body = checked ?? ''
+    if (admitted && admitted.references) {
+      body = body ? `${body}\n\n${admitted.references}` : admitted.references
+    }
+    if (body.length > BOT_ITEM_LIMITS.text) {
+      throw new BotItemError(
+        'invalid_argument',
+        `Comment is over ${BOT_ITEM_LIMITS.text} characters.`
+      )
+    }
     const read = readStore(storeBot)
     const at = this.now()
     this.append(storeBot, read, item.uid, 'commented', actor, {
       text: body,
+      ...(admitted && admitted.images.length > 0 ? { images: admitted.images } : {}),
       // A quick-reply answer records its picks on the comment
       // (batch AH; Orca's recorded decisions), so the answer's
       // shape survives even where only the text is shown.
@@ -1564,7 +1597,11 @@ export class ItemManager {
           this.wake(
             target,
             updated,
-            itemCommentWakeText(updated, { answered, text: body })
+            itemCommentWakeText(updated, {
+              answered,
+              text: body,
+              images: admitted?.images
+            })
           )
         }
       }
@@ -1875,16 +1912,68 @@ export function itemHandoffText(
 /** The brief delivered to a bot when the owner comments on its item. */
 export function itemCommentWakeText(
   item: BotItem,
-  options: { answered: boolean; text: string }
+  options: { answered: boolean; text: string; images?: readonly BotItemCommentImage[] }
 ): string {
   const lines = [
     options.answered
       ? `[Manta: your owner answered item #${item.number} — "${item.title}". It is back In progress.]`
       : `[Manta: your owner commented on item #${item.number} — "${item.title}".]`,
-    `Comment: ${options.text}`,
-    `See the whole item with ./manta orchestration item-show --item ${item.number}.`
+    `Comment: ${options.text}`
   ]
+  // The comment's files already ride in its text as `@path`
+  // references; its images ride the event as records, so the brief
+  // names their staged copies for the bot to read with its tools.
+  if (options.images && options.images.length > 0) {
+    lines.push(
+      `Attached images (staged copies in this bot's folder):\n${options.images
+        .map((image) => `- ${image.name}: ${image.path}`)
+        .join('\n')}`
+    )
+  }
+  lines.push(
+    `See the whole item with ./manta orchestration item-show --item ${item.number}.`
+  )
   return lines.join('\n')
+}
+
+/**
+ * Admit a comment's staged attachments (batch AT; Orca's
+ * admitBotItemCommentAttachments reduced to Manta's one host):
+ * every row must name a real file — an image's size is read here,
+ * never trusted from the caller — and files past the cap refuse
+ * the whole comment. Returns null for a text-only comment.
+ */
+function admitItemCommentAttachments(
+  rows: readonly ItemCommentAttachmentRow[] | undefined
+): { images: BotItemCommentImage[]; references: string } | null {
+  if (!rows || rows.length === 0) return null
+  const { images, files } = partitionItemCommentAttachments(rows)
+  if (files.length > BOT_ITEM_COMMENT_FILE_MAX_COUNT) {
+    throw new BotItemError(
+      'invalid_argument',
+      `A comment takes at most ${BOT_ITEM_COMMENT_FILE_MAX_COUNT} files.`
+    )
+  }
+  const admittedImages = images.map((row) => {
+    return { path: row.path, name: row.name, bytes: stagedFileSize(row) }
+  })
+  for (const row of files) stagedFileSize(row)
+  const references = files.map((row) => formatItemFileReference(row.path)).join('\n')
+  return { images: admittedImages, references }
+}
+
+/** The size of a staged attachment row's file, or a refusal naming it. */
+function stagedFileSize(row: ItemCommentAttachmentRow): number {
+  try {
+    const stat = statSync(row.path)
+    if (!stat.isFile()) throw new Error('not a file')
+    return stat.size
+  } catch {
+    throw new BotItemError(
+      'invalid_argument',
+      `Attached file is not available: ${row.name}`
+    )
+  }
 }
 
 /** Owner-side actor for IPC call sites. */

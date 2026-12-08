@@ -1188,6 +1188,11 @@ export const ja: Record<string, string> = {
   "ログイン中": "ログイン中",
   "Bot の画像": "Bot の画像",
   "（これまでの保存 {count} 件）": "（これまでの保存 {count} 件）",
+  "前の項目": "前の項目",
+  "次の項目": "次の項目",
+  "{index} / {total}": "{index} / {total}",
+  "項目 {index} / {total}": "項目 {index} / {total}",
+  "添付画像": "添付画像",
 }
 
 export const en: Record<string, string> = {
@@ -2369,4 +2374,9 @@ export const en: Record<string, string> = {
   "ログイン中": "Signed in",
   "Bot の画像": "Bot's picture",
   "（これまでの保存 {count} 件）": "({count} saves so far)",
+  "前の項目": "Previous item",
+  "次の項目": "Next item",
+  "{index} / {total}": "{index} / {total}",
+  "項目 {index} / {total}": "Item {index} of {total}",
+  "添付画像": "Attached image",
 }

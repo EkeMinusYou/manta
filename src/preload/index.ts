@@ -584,7 +584,14 @@ export interface MantaApi {
       forOwner?: boolean
     }
   ) => Promise<BotItemsSurface>
-  commentItem: (botName: string, uid: string, text: string) => Promise<BotItemsSurface>
+  commentItem: (
+    botName: string,
+    uid: string,
+    text: string,
+    attachments?: SessionAttachment[]
+  ) => Promise<BotItemsSurface>
+  /** A comment image's data URL for the item pane's thumbnails. */
+  itemAttachmentDataUrl: (botName: string, path: string) => Promise<string | null>
   answerItem: (botName: string, uid: string, picks: number[][]) => Promise<BotItemsSurface>
   markItemsSeen: (botName: string) => Promise<void>
   setItem: (
@@ -1046,8 +1053,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('items:show', botName, uid) as Promise<BotItemDetail>,
   createItem: (botName, input) =>
     ipcRenderer.invoke('items:create', botName, input) as Promise<BotItemsSurface>,
-  commentItem: (botName, uid, text) =>
-    ipcRenderer.invoke('items:comment', botName, uid, text) as Promise<BotItemsSurface>,
+  commentItem: (botName, uid, text, attachments) =>
+    ipcRenderer.invoke(
+      'items:comment',
+      botName,
+      uid,
+      text,
+      attachments
+    ) as Promise<BotItemsSurface>,
+  itemAttachmentDataUrl: (botName, path) =>
+    ipcRenderer.invoke('items:attachmentDataUrl', botName, path) as Promise<string | null>,
   answerItem: (botName, uid, picks) =>
     ipcRenderer.invoke('items:answer', botName, uid, picks) as Promise<BotItemsSurface>,
   markItemsSeen: (botName) =>

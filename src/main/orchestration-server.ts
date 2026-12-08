@@ -14,7 +14,7 @@
  */
 import { existsSync, unlinkSync } from 'node:fs'
 import { connect, createServer, type Server, type Socket } from 'node:net'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
   botImportDoneText,
   botImportPlanText,
@@ -26,6 +26,8 @@ import {
   validateBotImportPlan
 } from './bot-import'
 import { getBotById, listBots, mantaHome, type BotDefinition } from './bots'
+import { stageAttachmentFile } from './attachments'
+import type { SessionAttachment } from './sessions'
 import type { ProposalManager } from './proposals'
 import {
   addSchedule,
@@ -447,11 +449,25 @@ export class OrchestrationServer {
       }
       case 'items.comment': {
         const bot = this.botFor(params)
+        // A bot's --file paths (batch AT; Orca's `bot reply --file`):
+        // absolute paths on this host, copied into the bot's own
+        // attachments directory by the staging intake, then admitted
+        // by the comment path like any staged row.
+        const files = Array.isArray(params['files'])
+          ? params['files'].filter((file): file is string => typeof file === 'string')
+          : []
+        const attachments: SessionAttachment[] = files.map((file) => {
+          if (!isAbsolute(file)) {
+            throw new Error(`Comment file must be an absolute path: ${file}`)
+          }
+          return stageAttachmentFile(bot.name, file)
+        })
         const item = this.itemManager().commentItem(
           bot,
           botItemActor(bot),
           numberParam(params, 'number'),
-          stringParam(params, 'text')
+          stringParam(params, 'text'),
+          attachments.length > 0 ? { attachments } : {}
         )
         return { item: viewItem(item, this.dispatchFacts(bot.name)) }
       }

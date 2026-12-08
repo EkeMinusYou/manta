@@ -4,63 +4,63 @@
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 1839,
+      "line": 1849,
       "snippet": "placeholder=\"http://proxy.example:8080\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 1856,
+      "line": 1866,
       "snippet": "placeholder=\"localhost, 127.0.0.1\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 11132,
+      "line": 11612,
       "snippet": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 16958,
+      "line": 17438,
       "snippet": "placeholder=\"/Users/you/src/project\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 18693,
+      "line": 19173,
       "snippet": "placeholder=\"font-family\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 19060,
+      "line": 19540,
       "snippet": "github.com/EkeMinusYou/manta",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 19068,
+      "line": 19548,
       "snippet": "THIRD-PARTY-NOTICES.md",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 20406,
+      "line": 20886,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 20518,
+      "line": 20998,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
@@ -88,21 +88,21 @@
     {
       "rule": "R7",
       "file": "src/main/orchestration-server.ts",
-      "line": 323,
+      "line": 325,
       "snippet": "'Coordinator approve is off. Your owner can turn it on in Settings → オーケストレーション; until then worker prompts are theirs to",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/orchestration-server.ts",
-      "line": 598,
+      "line": 614,
       "snippet": "message: 'Plan posted in your chat. Wait for your owner\\u2019s answer before setting anything up.'",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/orchestration-server.ts",
-      "line": 605,
+      "line": 621,
       "snippet": "message: 'Import summary posted in your chat.'",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
