@@ -165,6 +165,13 @@ import {
   panelAutomationRows,
   visiblePanelAutomationRows
 } from '@shared/panel-automations'
+import {
+  EMPTY_AUTOMATION_FILTER,
+  automationFilterCount,
+  filterAutomationRows,
+  mergeScheduleRuns,
+  type AutomationListFilterState
+} from '@shared/automations-view'
 import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
@@ -295,6 +302,7 @@ import type {
   WorkerSummary,
   AgentHostSettings,
   BotScheduleListing,
+  BotScheduleRunListing,
   ChatBehaviorSettings,
   GlobalNotificationSettings,
   HostAppearanceSettings,
@@ -2882,6 +2890,153 @@ function ScheduleFormFields(props: {
       )}
     </div>
   )
+}
+
+/** The schedule form's field values, as an editor surface holds them. */
+interface ScheduleFormValues {
+  name: string
+  prompt: string
+  kind: ScheduleTrigger['kind']
+  interval: string
+  time: string
+  day: string
+  onceAt: string
+  expression: string
+  timezone: string
+  model: string
+  extraArgs: string
+  grace: string
+  resultsTo: 'chat' | 'none'
+}
+
+/** The add-mode defaults for the schedule form. */
+function emptyScheduleFormValues(): ScheduleFormValues {
+  return {
+    name: '',
+    prompt: '',
+    kind: 'daily',
+    interval: '60',
+    time: '09:00',
+    day: '1',
+    onceAt: '',
+    expression: '',
+    timezone: '',
+    model: '',
+    extraArgs: '',
+    grace: '',
+    resultsTo: 'chat'
+  }
+}
+
+/** A stored schedule's form values (the edit dialog's prefill). */
+function scheduleFormValuesOf(schedule: ScheduleSummary): ScheduleFormValues {
+  const values = emptyScheduleFormValues()
+  values.name = schedule.name
+  values.prompt = schedule.prompt
+  values.timezone = schedule.timezone ?? ''
+  values.model = schedule.model ?? ''
+  values.extraArgs = schedule.extraArgs ?? ''
+  values.grace =
+    schedule.missedRunGraceMinutes !== undefined
+      ? String(schedule.missedRunGraceMinutes)
+      : ''
+  values.resultsTo = schedule.resultsTo ?? 'chat'
+  const trigger = schedule.trigger
+  values.kind = trigger.kind
+  if (trigger.kind === 'interval') values.interval = String(trigger.everyMinutes)
+  if (trigger.kind === 'daily' || trigger.kind === 'weekdays') values.time = trigger.time
+  if (trigger.kind === 'weekly') {
+    values.time = trigger.time
+    values.day = String(trigger.dayOfWeek)
+  }
+  if (trigger.kind === 'once') {
+    const at = new Date(trigger.at)
+    const pad = (value: number): string => String(value).padStart(2, '0')
+    values.onceAt = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}`
+  }
+  if (trigger.kind === 'custom') values.expression = trigger.expression
+  return values
+}
+
+/**
+ * The form values as a ScheduleInput, or the validation problem as a
+ * message — the same rules the bot-settings form enforces (its
+ * buildScheduleFormInput), returned instead of reported so an editor
+ * surface can show the problem where its form lives.
+ */
+function scheduleInputFromForm(
+  values: ScheduleFormValues
+): { input: ScheduleInput } | { error: string } {
+  let trigger: ScheduleTrigger
+  if (values.kind === 'interval') {
+    const every = Number(values.interval)
+    if (!Number.isInteger(every) || every < 1) {
+      return { error: translate('間隔は1以上の整数（分）で指定してください。') }
+    }
+    trigger = { kind: 'interval', everyMinutes: every }
+  } else if (values.kind === 'daily') {
+    trigger = { kind: 'daily', time: values.time }
+  } else if (values.kind === 'weekdays') {
+    trigger = { kind: 'weekdays', time: values.time }
+  } else if (values.kind === 'weekly') {
+    trigger = { kind: 'weekly', dayOfWeek: Number(values.day), time: values.time }
+  } else if (values.kind === 'custom') {
+    if (!values.expression.trim()) {
+      return { error: translate('式を指定してください（cron 5フィールド、または RRULE）。') }
+    }
+    trigger = { kind: 'custom', expression: values.expression.trim() }
+  } else {
+    if (!values.onceAt) {
+      return { error: translate('一回限りの実行日時を指定してください。') }
+    }
+    trigger = { kind: 'once', at: new Date(values.onceAt).toISOString() }
+  }
+  const zoned =
+    values.kind === 'daily' ||
+    values.kind === 'weekdays' ||
+    values.kind === 'weekly' ||
+    values.kind === 'custom'
+  let grace: number | undefined
+  if (values.grace.trim()) {
+    const parsed = Number(values.grace)
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      return { error: translate('取りこぼしの猶予は0以上の整数（分）で指定してください。') }
+    }
+    grace = parsed
+  }
+  return {
+    input: {
+      name: values.name.trim(),
+      prompt: values.prompt,
+      trigger,
+      enabled: true,
+      ...(grace !== undefined ? { missedRunGraceMinutes: grace } : {}),
+      ...(zoned && values.timezone.trim() ? { timezone: values.timezone.trim() } : {}),
+      model: values.model || null,
+      extraArgs: values.extraArgs.trim() || null,
+      resultsTo: values.resultsTo
+    }
+  }
+}
+
+/** A run record's status as the history surfaces show it. */
+function scheduleRunStatusLabel(status: string): string {
+  switch (status) {
+    case 'done':
+      return translate('完了')
+    case 'failed':
+      return translate('失敗')
+    case 'cancelled':
+      return translate('取り消し')
+    case 'skipped-paused':
+      return translate('一時停止のためスキップ')
+    case 'skipped-missed':
+      return translate('アプリ停止中に経過')
+    case 'corrupt':
+      return ''
+    default:
+      return ''
+  }
 }
 
 /** Orca's tool-line iconography: the tool family picks the glyph. */
@@ -12717,29 +12872,192 @@ function ChatBehaviorPage(props: {
 }
 
 /**
- * The global Automations pane (batch R; Orca's Automations
- * surface): every bot's automations in one list, with their origin
- * marks. Pause, run-now and delete reach the same per-bot machinery
- * the bot settings use (setSchedules / runScheduleNow); edit jumps
- * to the owning bot's settings page, where the full form lives.
+ * The schedule editor dialog (batch AV; Orca's
+ * AutomationsPageEditorDialog): create and edit in place, on the
+ * cross-bot Automations view. The fields are the existing
+ * ScheduleFormFields and the save is the same wholesale setSchedules
+ * the bot settings use — the dialog holds its own field state so it
+ * can serve any bot, where the settings form's state belongs to the
+ * selected bot. A create picks its bot; an edit stays with the
+ * schedule's bot (a schedule cannot move between bots).
  */
-function AutomationsPage(props: {
+function ScheduleEditorDialog(props: {
   bots: BotSummary[]
-  onOpenBot: (botName: string) => void
+  initialBotName: string
+  schedule: ScheduleSummary | null
+  modelOptionsFor: (botName: string) => { value: string; label: string }[]
+  onClose: () => void
+  onSaved: () => void
+}): React.JSX.Element {
+  const [botName, setBotName] = useState(props.initialBotName)
+  const [values, setValues] = useState<ScheduleFormValues>(() =>
+    props.schedule ? scheduleFormValuesOf(props.schedule) : emptyScheduleFormValues()
+  )
+  const [precheck, setPrecheck] = useState<SchedulePrecheckResult | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const set = (patch: Partial<ScheduleFormValues>): void => {
+    setValues((prev) => ({ ...prev, ...patch }))
+  }
+  const editing = props.schedule
+  const submit = async (): Promise<void> => {
+    if (!values.name.trim() || !values.prompt.trim()) return
+    const built = scheduleInputFromForm(values)
+    if ('error' in built) {
+      setError(built.error)
+      return
+    }
+    setError(null)
+    try {
+      const current = await window.manta.listSchedules(botName)
+      const next = editing
+        ? current.map((row) =>
+            row.id === editing.id
+              ? { ...built.input, id: row.id, enabled: row.enabled }
+              : scheduleToInput(row)
+          )
+        : [...current.map(scheduleToInput), built.input]
+      await window.manta.setSchedules(botName, next)
+      props.onSaved()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const runPrecheck = async (): Promise<void> => {
+    if (!values.name.trim() || !values.prompt.trim()) return
+    const built = scheduleInputFromForm(values)
+    if ('error' in built) {
+      setError(built.error)
+      return
+    }
+    setError(null)
+    try {
+      setPrecheck(await window.manta.precheckSchedule(botName, built.input))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) props.onClose()
+      }}
+    >
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>
+            {editing ? translate('スケジュールを編集') : translate('新しい自動化')}</DialogTitle>
+          <DialogDescription>
+            {editing
+              ? translate('実行中の状態や履歴はそのままに、定義だけを書き換えます。')
+              : translate('選んだ Bot に新しい自動実行を作ります。')}</DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          {!editing && props.bots.length > 1 && (
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] text-foreground">{translate('対象の Bot')}</span>
+              <FormSelect
+                size="sm"
+                value={botName}
+                onValueChange={setBotName}
+                options={props.bots.map((bot) => ({ value: bot.name, label: bot.name }))}
+              />
+            </div>
+          )}
+          <ScheduleFormFields
+            name={values.name}
+            prompt={values.prompt}
+            kind={values.kind}
+            interval={values.interval}
+            time={values.time}
+            day={values.day}
+            onceAt={values.onceAt}
+            expression={values.expression}
+            timezone={values.timezone}
+            model={values.model}
+            extraArgs={values.extraArgs}
+            grace={values.grace}
+            resultsTo={values.resultsTo}
+            modelOptions={props.modelOptionsFor(botName)}
+            precheck={precheck}
+            onName={(value) => set({ name: value })}
+            onPrompt={(value) => set({ prompt: value })}
+            onKind={(value) => set({ kind: value })}
+            onInterval={(value) => set({ interval: value })}
+            onTime={(value) => set({ time: value })}
+            onDay={(value) => set({ day: value })}
+            onOnceAt={(value) => set({ onceAt: value })}
+            onExpression={(value) => set({ expression: value })}
+            onTimezone={(value) => set({ timezone: value })}
+            onModel={(value) => set({ model: value })}
+            onExtraArgs={(value) => set({ extraArgs: value })}
+            onGrace={(value) => set({ grace: value })}
+            onResultsTo={(value) => set({ resultsTo: value })}
+            onPrecheck={() => void runPrecheck()}
+            onSubmit={() => void submit()}
+            submitLabel={editing ? translate('保存') : translate('追加')}
+          />
+          {error && <p className="text-[13px] text-destructive">{error}</p>}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/**
+ * The top-level Automations view (batch AV; sweep SW-14; Orca's
+ * Automations page): every bot's automations in one list under the
+ * 自動化 tab — bot filter and ⌘F search in the toolbar, create/edit
+ * in place — and the cross-bot run history under 実行. It replaces
+ * the settings-shell page batch R built: one automations surface,
+ * reached from the sidebar's 自動化 row. Pause, run-now and delete
+ * reach the same per-bot machinery everything else uses
+ * (setSchedules / runScheduleNow).
+ */
+function AutomationsView(props: {
+  bots: BotSummary[]
+  modelOptionsFor: (botName: string) => { value: string; label: string }[]
 }): React.JSX.Element {
   const behavior = useContext(ChatBehaviorContext)
+  const [tab, setTab] = useState<'automations' | 'runs'>('automations')
   const [listings, setListings] = useState<BotScheduleListing[] | null>(null)
+  const [runListings, setRunListings] = useState<BotScheduleRunListing[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [filter, setFilter] = useState<AutomationListFilterState>(EMPTY_AUTOMATION_FILTER)
+  const [query, setQuery] = useState('')
+  const [editor, setEditor] = useState<{
+    botName: string
+    schedule: ScheduleSummary | null
+    nonce: number
+  } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<{
     botName: string
     schedule: ScheduleSummary
   } | null>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const load = useCallback(async (): Promise<void> => {
-    setListings(await window.manta.listAllSchedules())
+    const [schedules, runs] = await Promise.all([
+      window.manta.listAllSchedules(),
+      window.manta.listAllScheduleRuns()
+    ])
+    setListings(schedules)
+    setRunListings(runs)
   }, [])
   useEffect(() => {
     void load().catch(() => undefined)
   }, [load])
+  // ⌘F focuses the list search (Orca's search field carries the hint).
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        searchRef.current?.focus()
+        searchRef.current?.select()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
   const mutate = async (
     botName: string,
     change: (schedules: ScheduleSummary[]) => ScheduleInput[]
@@ -12780,72 +13098,317 @@ function AutomationsPage(props: {
       setError(err instanceof Error ? err.message : String(err))
     }
   }
-  const byBot = props.bots
-    .map((bot) => ({
-      bot,
-      rows: (listings ?? []).filter((listing) => listing.botName === bot.name)
-    }))
-    .filter((group) => group.rows.length > 0)
+  const rows = listings ? filterAutomationRows(listings, filter, query) : []
+  const merged = runListings
+    ? mergeScheduleRuns(runListings)
+    : { runs: [], corruptNotices: [] }
+  const activeFilters = automationFilterCount(filter)
+  const openCreate = (): void => {
+    const first = filter.botName ?? props.bots[0]?.name
+    if (first) setEditor({ botName: first, schedule: null, nonce: Date.now() })
+  }
   return (
-    <SettingsSection
-      title={translate('自動化')}
-      description={translate('すべての Bot の自動実行をまとめて見る場所です。編集は各 Bot の設定ページのスケジュールで行います。')}
+    <div
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+      data-automations-view=""
     >
-      {error && <p className="text-[13px] text-destructive">{error}</p>}
-      {listings === null && (
-        <p className="text-[13px] text-muted-foreground">{translate('読み込み中…')}</p>
-      )}
-      {listings !== null && byBot.length === 0 && (
-        <p className="text-[13px] text-muted-foreground">
-          {translate('自動実行はまだありません。各 Bot の設定ページで追加できます。')}</p>
-      )}
-      {byBot.map((group) => (
-        <SettingsGroup
-          key={group.bot.name}
-          title={group.bot.name}
-          description={translate('{value} · アカウント {account}', { value: agentLabel(group.bot.agent), account: group.bot.account })}
-        >
-          {group.rows.map(({ schedule }) => (
-            <SettingsRow
-              key={schedule.id}
-              label={schedule.name}
-              description={[
-                scheduleTriggerLabel(schedule.trigger),
-                scheduleStatusLabel(schedule),
-                scheduleOriginLabel(schedule)
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+      <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col px-6 pt-5 pb-6">
+        <div className="flex items-center gap-3">
+          <h2 className="min-w-0 flex-1 truncate text-xl font-semibold tracking-tight">
+            {translate('自動化')}</h2>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={translate('再読み込み')}
+            title={translate('再読み込み')}
+            onClick={() => void load().catch(() => undefined)}
+          >
+            <RefreshCw className="size-4" />
+          </Button>
+          <Button size="sm" onClick={openCreate} disabled={props.bots.length === 0}>
+            <Plus className="size-4" />
+            {translate('新しい自動化')}</Button>
+        </div>
+        <div className="mt-4 flex items-center gap-4 border-b border-border">
+          {(
+            [
+              { id: 'automations', label: translate('自動化') },
+              { id: 'runs', label: translate('実行') }
+            ] as const
+          ).map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              data-automations-tab={entry.id}
+              aria-current={tab === entry.id ? 'page' : undefined}
+              onClick={() => setTab(entry.id)}
+              className={cn(
+                '-mb-px border-b-2 px-1 pb-2 text-[13px]',
+                tab === entry.id
+                  ? 'border-foreground font-medium text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              )}
             >
-              <Switch
-                checked={schedule.enabled}
-                onCheckedChange={() => toggleEnabled(group.bot.name, schedule)}
-                aria-label={translate('{name} を有効にする', { name: schedule.name })}
-              />
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => void runNow(group.bot.name, schedule)}
-              >
-                {translate('今すぐ実行')}</Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="text-muted-foreground"
-                onClick={() => props.onOpenBot(group.bot.name)}
-              >
-                {translate('編集')}</Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="text-muted-foreground"
-                onClick={() => remove(group.bot.name, schedule)}
-              >
-                {translate('削除')}</Button>
-            </SettingsRow>
+              {entry.label}</button>
           ))}
-        </SettingsGroup>
-      ))}
+        </div>
+        {error && <p className="pt-3 text-[13px] text-destructive">{error}</p>}
+        {tab === 'automations' && (
+          <>
+            <div className="flex items-center gap-2 pt-4">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="outline" data-automations-filter="">
+                    <ListFilter className="size-4" />
+                    {translate('フィルター')}
+                    {activeFilters > 0 && (
+                      <span className="flex size-4 items-center justify-center rounded-full bg-foreground text-[10px] font-medium text-background">
+                        {activeFilters}</span>
+                    )}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="w-56">
+                  <DropdownMenuLabel>{translate('対象の Bot')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={filter.botName ?? ''}
+                    onValueChange={(value) =>
+                      setFilter((prev) => ({ ...prev, botName: value || null }))
+                    }
+                  >
+                    <DropdownMenuRadioItem value="">
+                      {translate('すべての Bot')}</DropdownMenuRadioItem>
+                    {props.bots.map((bot) => (
+                      <DropdownMenuRadioItem key={bot.name} value={bot.name}>
+                        {bot.name}</DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{translate('状態')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={filter.status}
+                    onValueChange={(value) =>
+                      setFilter((prev) => ({
+                        ...prev,
+                        status: value as AutomationListFilterState['status']
+                      }))
+                    }
+                  >
+                    <DropdownMenuRadioItem value="all">
+                      {translate('すべて')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="enabled">
+                      {translate('有効')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="paused">
+                      {translate('一時停止')}</DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{translate('前回の実行')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={filter.lastRun}
+                    onValueChange={(value) =>
+                      setFilter((prev) => ({
+                        ...prev,
+                        lastRun: value as AutomationListFilterState['lastRun']
+                      }))
+                    }
+                  >
+                    <DropdownMenuRadioItem value="all">
+                      {translate('すべて')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="failed">
+                      {translate('失敗')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="succeeded">
+                      {translate('完了')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="never">
+                      {translate('未実行')}</DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <div className="relative ml-auto">
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={translate('検索…')}
+                  aria-label={translate('検索…')}
+                  data-automations-search=""
+                  className="h-8 w-64 pr-14 pl-8 text-[13px]"
+                />
+                <span className="pointer-events-none absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-0.5">
+                  <kbd className="flex size-4 items-center justify-center rounded border border-border bg-muted text-[10px] text-muted-foreground">
+                    ⌘</kbd>
+                  <kbd className="flex size-4 items-center justify-center rounded border border-border bg-muted text-[10px] text-muted-foreground">
+                    F</kbd>
+                </span>
+              </div>
+            </div>
+            <div className="scrollbar-sleek mt-3 min-h-0 flex-1 overflow-y-auto">
+              {listings === null && (
+                <p className="text-[13px] text-muted-foreground">{translate('読み込み中…')}</p>
+              )}
+              {listings !== null && listings.length === 0 && (
+                <p className="text-[13px] text-muted-foreground">
+                  {translate('自動化はまだありません')}</p>
+              )}
+              {listings !== null && listings.length > 0 && rows.length === 0 && (
+                <p className="text-[13px] text-muted-foreground">
+                  {translate('条件に合う自動化がありません')}</p>
+              )}
+              {rows.length > 0 && (
+                <div className="divide-y divide-border rounded-lg border border-border">
+                  {rows.map(({ botName, schedule }) => {
+                    const origin = scheduleOriginLabel(schedule)
+                    return (
+                      <div
+                        key={`${botName}:${schedule.id}`}
+                        className="flex items-center gap-3 px-3 py-2.5"
+                        data-automation-row=""
+                      >
+                        {scheduleGlyph(schedule)}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline gap-2">
+                            <button
+                              type="button"
+                              className="min-w-0 truncate text-left text-[13px] font-medium text-foreground hover:underline"
+                              onClick={() =>
+                                setEditor({
+                                  botName,
+                                  schedule,
+                                  nonce: Date.now()
+                                })
+                              }
+                            >
+                              {schedule.name}</button>
+                            {origin && (
+                              <span className="shrink-0 text-[11px] text-muted-foreground">
+                                {origin}</span>
+                            )}
+                          </div>
+                          <div className="truncate text-xs text-muted-foreground">
+                            {botName}
+                            {' · '}
+                            {scheduleTriggerLabel(schedule.trigger)}
+                            {' · '}
+                            {translate('次回の実行')}
+                            {' '}
+                            {schedule.nextRunAt
+                              ? formatDateTime(schedule.nextRunAt)
+                              : '—'}
+                            {' · '}
+                            {translate('前回の実行')}
+                            {' '}
+                            {scheduleStatusLabel(schedule)}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={schedule.enabled}
+                          onCheckedChange={() => toggleEnabled(botName, schedule)}
+                          aria-label={translate('{name} を有効にする', { name: schedule.name })}
+                        />
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() => void runNow(botName, schedule)}
+                        >
+                          {translate('今すぐ実行')}</Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() =>
+                            setEditor({ botName, schedule, nonce: Date.now() })
+                          }
+                        >
+                          {translate('編集')}</Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() => remove(botName, schedule)}
+                        >
+                          {translate('削除')}</Button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+        {tab === 'runs' && (
+          <div className="scrollbar-sleek mt-3 min-h-0 flex-1 overflow-y-auto pt-1">
+            {runListings === null && (
+              <p className="text-[13px] text-muted-foreground">{translate('読み込み中…')}</p>
+            )}
+            {runListings !== null && merged.runs.length === 0 && (
+              <p className="text-[13px] text-muted-foreground">
+                {translate('まだ実行履歴がありません。')}</p>
+            )}
+            {merged.runs.length > 0 && (
+              <div className="divide-y divide-border rounded-lg border border-border">
+                {merged.runs.map(({ botName, run }, index) => (
+                  <div
+                    key={`${botName}:${run.scheduleId}:${run.firedAt}:${index}`}
+                    className="flex items-center gap-3 px-3 py-2.5"
+                    data-automation-run-row=""
+                  >
+                    <span
+                      className={cn(
+                        'size-2 shrink-0 rounded-full',
+                        run.status === 'done' && 'bg-emerald-500',
+                        run.status === 'failed' && 'bg-destructive',
+                        (run.status === 'cancelled' ||
+                          run.status === 'skipped-paused' ||
+                          run.status === 'skipped-missed') &&
+                          'bg-muted-foreground'
+                      )}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline gap-2">
+                        <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+                          {run.name}</span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground">
+                          {botName}</span>
+                      </div>
+                      <div className="truncate text-xs text-muted-foreground">
+                        {formatDateTime(run.firedAt)}
+                        {' · '}
+                        {scheduleRunStatusLabel(run.status)}
+                        {run.finishedAt &&
+                          ` · ${formatElapsedDuration(new Date(run.firedAt).getTime(), new Date(run.finishedAt).getTime())}`}
+                        {run.detail && ` · ${run.detail}`}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {merged.corruptNotices.map((notice) => (
+              <p
+                key={notice.botName}
+                className="pt-3 text-[13px] text-muted-foreground"
+              >
+                {notice.botName}
+                {'：'}
+                {notice.detail}</p>
+            ))}
+          </div>
+        )}
+      </div>
+      {editor && (
+        <ScheduleEditorDialog
+          key={editor.nonce}
+          bots={props.bots}
+          initialBotName={editor.botName}
+          schedule={editor.schedule}
+          modelOptionsFor={props.modelOptionsFor}
+          onClose={() => setEditor(null)}
+          onSaved={() => {
+            setEditor(null)
+            void load().catch(() => undefined)
+          }}
+        />
+      )}
       <Dialog
         open={confirmDelete !== null}
         onOpenChange={(open) => {
@@ -12882,7 +13445,7 @@ function AutomationsPage(props: {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </SettingsSection>
+    </div>
   )
 }
 
@@ -13014,7 +13577,7 @@ export default function App(): React.JSX.Element {
   const [appliedTemplate, setAppliedTemplate] = useState<BotTemplateSeed | null>(null)
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false)
   /** The top-level surface: the chat, or the settings shell (map §6). */
-  const [view, setView] = useState<'chat' | 'settings'>('chat')
+  const [view, setView] = useState<'chat' | 'settings' | 'automations'>('chat')
   /** The settings shell's page: 'accounts', 'about', or `bot:<name>`. */
   const [settingsPage, setSettingsPage] = useState('accounts')
 
@@ -16638,8 +17201,8 @@ export default function App(): React.JSX.Element {
 
   /**
    * Batch AR: the panel Automations section's actions — the same
-   * wholesale save the settings surfaces use (AutomationsPage's
-   * mutate pattern), bound to the panel's bot.
+   * wholesale save the settings surfaces use (the Automations
+   * view's mutate pattern), bound to the panel's bot.
    */
   const handlePanelToggleSchedule = (
     botName: string,
@@ -19805,7 +20368,7 @@ export default function App(): React.JSX.Element {
       <AppTitlebar
         sidebarVisible={!sidebarHidden}
         sidebarWidth={sidebarWidth}
-        surfaceStyle={view === 'chat' ? sidebarSurfaceStyle : {}}
+        surfaceStyle={view !== 'settings' ? sidebarSurfaceStyle : {}}
         showAppName={hostAppearance?.showTitlebarAppName ?? true}
         onHideAppName={() =>
           void handleHostAppearanceChange({ showTitlebarAppName: false })
@@ -19898,7 +20461,6 @@ export default function App(): React.JSX.Element {
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, translate('外観'))}
                     {settingsNavItem('chat', <MessageSquare className="size-4 shrink-0" />, translate('チャット'))}
                     {settingsNavItem('notifications', <Bell className="size-4 shrink-0" />, translate('通知'))}
-                    {settingsNavItem('automations', <CalendarClock className="size-4 shrink-0" />, translate('自動化'))}
                     {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, translate('MCP サーバー'))}
                     {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, translate('ワーカー連携'))}
                     {settingsNavItem('host', <Gauge className="size-4 shrink-0" />, translate('この Mac'))}
@@ -20461,16 +21023,6 @@ export default function App(): React.JSX.Element {
                   }}
                 />
               )}
-              {settingsPage === 'automations' && (
-                <AutomationsPage
-                  bots={bots}
-                  onOpenBot={(botName) => {
-                    setSelected(botName)
-                    setSettingsPage(`bot:${botName}`)
-                    setShellSettingsPlace({ bot: botName, page: 'schedules' })
-                  }}
-                />
-              )}
               {settingsPage === 'host' && <HostIntegrationPage />}
               {settingsPage === 'about' && (
                 <SettingsSection
@@ -20563,19 +21115,24 @@ export default function App(): React.JSX.Element {
             per use, the palette and the external-work-item Tasks
             page are ADE surfaces Manta does not carry (structural
             register #search, BENCHMARK §36), while Automations'
-            bot-relevant destination exists — the settings shell's
-            cross-bot 自動化 page — so its row stands here in Orca's
-            anatomy. The duplicate in-sidebar "Manta" heading that
-            used to sit above this is gone: the window title already
-            names the app (owner screenshot, 2026-12-08). */}
+            bot-relevant destination exists — the top-level cross-bot
+            Automations view (batch AV) — so its row stands here in
+            Orca's anatomy. The duplicate in-sidebar "Manta" heading
+            that used to sit above this is gone: the window title
+            already names the app (owner screenshot, 2026-12-08). */}
         <div className="shrink-0 px-2 pt-2 pb-1">
           <button
             type="button"
             onClick={() => {
-              setSettingsPage('automations')
-              setView('settings')
+              setView('automations')
             }}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-medium tracking-tight text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-foreground/8 hover:text-foreground"
+            aria-current={view === 'automations' ? 'page' : undefined}
+            className={cn(
+              'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-medium tracking-tight hover:bg-worktree-sidebar-foreground/8 hover:text-foreground',
+              view === 'automations'
+                ? 'bg-worktree-sidebar-foreground/8 text-foreground'
+                : 'text-worktree-sidebar-foreground/60'
+            )}
           >
             <CalendarClock className="size-4 shrink-0" strokeWidth={1.75} />
             {translate('自動化')}
@@ -20807,8 +21364,11 @@ export default function App(): React.JSX.Element {
                   onSelect={() => {
                     // Picking a bot leaves any open group room: the
                     // room is not this bot's conversation (batch K).
+                    // It also leaves the Automations view (batch AV):
+                    // the row's destination is the bot's chat.
                     setActiveGroupId(null)
                     setSelected(bot.name)
+                    setView('chat')
                   }}
                   onHover={handleRowHover}
                   onHoverEnd={handleRowHoverEnd}
@@ -20983,8 +21543,14 @@ export default function App(): React.JSX.Element {
                     [bot.name]: { ...(prev[bot.name] ?? {}), [parentKey]: 0 }
                   }))
                 }
-                onActivate={(tab) => activateTab(bot.name, tab)}
-                onOpenGroup={(groupId) => openGroup(groupId)}
+                onActivate={(tab) => {
+                  setView('chat')
+                  activateTab(bot.name, tab)
+                }}
+                onOpenGroup={(groupId) => {
+                  setView('chat')
+                  openGroup(groupId)
+                }}
               />
             )}
             </Fragment>
@@ -21102,7 +21668,18 @@ export default function App(): React.JSX.Element {
       {/* Batch AP: the tab strip moved into the AppTitlebar band
           above; this column is the chat pane alone now. */}
       <main className="flex min-h-0 min-w-0 flex-1 bg-chat-canvas">
-        {activeGroup ? (
+        {view === 'automations' ? (
+          <AutomationsView
+            bots={bots}
+            modelOptionsFor={(botName) => [
+              { value: '', label: translate('Bot のモデル') },
+              ...(catalogs[botName]?.models ?? []).map((model) => ({
+                value: model.id,
+                label: model.label
+              }))
+            ]}
+          />
+        ) : activeGroup ? (
           <div
             className="chat-appearance flex min-w-0 flex-1 flex-col"
             style={chatAppearanceStyle}
@@ -22887,8 +23464,7 @@ export default function App(): React.JSX.Element {
             onToggleUpkeep={(on) => handlePanelToggleUpkeep(current.name, on)}
             onOpenSettingsPage={(page) => openBotSettings(current.name, page)}
             onOpenAllAutomations={() => {
-              setSettingsPage('automations')
-              setView('settings')
+              setView('automations')
             }}
             itemsSurface={items[current.name]}
             allBots={bots}

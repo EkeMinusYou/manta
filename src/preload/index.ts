@@ -106,7 +106,7 @@ import type { UsagePercentageDisplay } from '../shared/usage-display'
 export type { UsagePercentageDisplay } from '../shared/usage-display'
 
 export type { LanguageSetting, Locale } from '../shared/locales'
-import type { BotScheduleListing } from '../main/schedules'
+import type { BotScheduleListing, BotScheduleRunListing } from '../main/schedules'
 import type { WorkerCleanupActivity } from '../main/workers'
 import type {
   BotItemAsk,
@@ -159,6 +159,7 @@ export type {
   OrchestrationSettings,
   AgentHostSettings,
   BotScheduleListing,
+  BotScheduleRunListing,
   ChatBehaviorSettings,
   GlobalNotificationSettings,
   HostAppearanceSettings,
@@ -379,6 +380,7 @@ export interface MantaApi {
     text: string
   ) => Promise<{ text: string; revisions: number }>
   listAllSchedules: () => Promise<BotScheduleListing[]>
+  listAllScheduleRuns: () => Promise<BotScheduleRunListing[]>
   cleanupWorkersNow: () => Promise<WorkerCleanupActivity[]>
   listCleanupActivity: () => Promise<WorkerCleanupActivity[]>
   getSessionActivity: (
@@ -824,6 +826,8 @@ const api: MantaApi = {
     }>,
   listAllSchedules: () =>
     ipcRenderer.invoke('schedules:listAll') as Promise<BotScheduleListing[]>,
+  listAllScheduleRuns: () =>
+    ipcRenderer.invoke('schedules:listAllRuns') as Promise<BotScheduleRunListing[]>,
   cleanupWorkersNow: () =>
     ipcRenderer.invoke('workers:cleanupNow') as Promise<WorkerCleanupActivity[]>,
   listCleanupActivity: () =>

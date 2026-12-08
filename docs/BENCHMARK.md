@@ -1236,3 +1236,29 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - 全回帰：ドライバは保守対象の全本が緑（AU 56 を含む。driver-codex／driver-test は実セッション用プローブで suite 外）。キャプチャは全本緑（メイン capture.mjs、first-run、F・H・I・R 9・S・T・V・W・Y 15・AA・AC 6・AD・AF・AG・AH・AI 11・AK 31・AL・AM・AN・AO 14・AQ・AR・AS 12・AT・AU 23）。AC／AO／AS／R／V はチェック全合格後にプロセス終了が遅れてタイムアウト扱い（従来からある環境性の終了遅延と同種、ログで全合格を確認）。capture.mjs が途中で落ちた回があり、その残した chats.json／グループのドリフトで T／Y／AK が一時失敗したが、capture.mjs の完走で正規状態に戻して全て緑（AU の変更とは無関係のフィクスチャ側ドリフト。AT 節の同種前例あり）。
 - リグ実行（orca-rig/runs/2026-12-08-2126）：新規の解剖学的相違は無し（フィクスチャにグループが無く、グループ面・ワーカー活動は既知の盲点の範囲）。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 22（AU の small-fix 2件——グループ空文言の translate 一行化と、boardKey は内部キー prop という allowlist 記録——は本バッチ内で消化）。strict tsc（node/web）＋ electron-vite ビルド緑。
 - カタログ **1183 → 1202 キー/側**（+19：メンバー系・グループ設定・対応待ち件数・「{name} で開始」ほか）。
+
+## 47. Bot 横断の自動化ビュー：トップレベル面＋実行タブ（2026-12-09、バッチAV）【部分】
+
+スイープ SW-14 の是正。自動化の止まり木が設定シェルの1ページ（バッチR の AutomationsPage）しか無く、Bot を跨いだ実行履歴はどこにも無かった。Orca は自動化がトップレベルの面で、サイドバーの自動化行がそこへ着地し、自動化／実行の2タブ、フィルター＋⌘F 検索、新しい自動化を備える（オーナーの 2026-12-08 スクリーンショットで確認）。
+
+### ALIGN — 実装
+
+- **トップレベルビュー化**：App の view 状態に 'automations' を追加。サイドバーの自動化行とパネルの「すべての自動化」がここへ着地する（行は現在面としてアクティブ描画）。設定シェルからは自動化のナビ項目とページ描画を撤去し、自動化の面は1つに収束させた（per-Bot のスケジュール設定ページ＝AL ドリルインは Orca にもある編集の止まり木として不変）。ボットカード／ツリーの選択は先に chat 面へ戻す。
+- **自動化タブ**：全 Bot の自動実行を1リストに（行ごとに Bot の顔＋名前）。フィルターは Orca の次元（Bot／状態／前回の実行）＋件数バッジ、検索は名前・Bot 名・プロンプト先頭2048文字を対象に ⌘F でフォーカス。並びは次回実行が先。作成／編集はその場のダイアログ（ScheduleEditorDialog：独自のフィールド状態を持ち、作成時は Bot を選び、編集は所有 Bot 固定。検証は precheckSchedule、保存は従来どおり Bot 単位の wholesale setSchedules）。一時停止／再開・今すぐ実行・削除は AR のパネルカードと同じストア操作へ合流。削除確認は confirmDeleteAutomation 設定に従う。
+- **実行タブ**：main に listAllScheduleRuns（Bot ごとの BotScheduleRunListing）を追加し、IPC schedules:listAllRuns＋preload を配線。shared/automations-view.ts の mergeScheduleRuns が Bot 横断で新しい順に統合し、状態ドット＋所要時間で並べる。
+- **共有ロジック**：src/shared/automations-view.ts（AutomationListFilterState／filterAutomationRows／mergeScheduleRuns）に切り出し、ドライバで直接検証できる形にした。
+
+### 記録上の適応・相違
+
+- **実行履歴は台帳にある分だけ**：実行タブが読むのは各 Bot の schedule-runs.jsonl（読み取り上限50件／Bot）にある記録のみで、記録が無い実行は作らない。壊れた行は firedAt 空のマーカーとして返し、ビューでは Bot 単位の破損通知として出す（黙って捨てない）。
+- **リグに (h) automations 面を追加**：mirror-capture がサイドバー自動化行から面を開いて metrics.automations を記録し、Orca 側も同面を撮る。実行 2026-12-08-2141 で3チェック（作成アクション／タブ／ツールバー）一致。
+- **追随更新**：capture-batchR の R-2 は設定シェルの自動化ペイン前提だったため、新ビューへ再照準した（シェルを「チャットに戻る」で抜け→サイドバー自動化行→ morning-check と所有 Bot 名を確認→設定へ戻る）。driver-batchR の A7 ピンは AutomationsView の存在へ、driver-batchT の openGroup ピンは AV のラップ済み呼び出しへ更新。カタログ総数ピン 1202→1212（ドライバ15本）。
+
+### 検証
+
+- driver-batchAV **31/31**（新規）：フィルター／検索／並び順、実行の統合＋破損通知、実ストアでの2 Bot 跨ぎ作成・編集往復、配線ピン、カタログ 1212。
+- capture-batchAV **全13チェック OK**（新規、shots av-automations.png／av-editor.png／av-runs.png）：サイドバー行→ビュー、検索の絞り込み、Bot フィルター、フィルター中 Bot へのその場作成（実ファイルに着地）、編集の改名往復、フィルター解除で4行、実行タブの新しい順統合＋失敗詳細。
+- 全回帰：ドライバは保守対象の全53本が緑。キャプチャはメイン（run.sh）・first-run・F 14・H 15・I・R 9（R-2 再照準後）・S・T 12・V・W 21・Y 15・AA・AC 6・AD 17・AF・AG・AH 20・AI・AK 28/31（下記）・AL・AM・AN・AO 14・AQ・AR・AS 12・AT・AU・AV 13 が緑。AC／AO／AS／R／V はチェック全合格後にプロセス終了が遅れてタイムアウト扱い（従来からある環境性の終了遅延と同種、ログで全合格を確認）。strict tsc（node/web）＋electron-vite ビルド緑。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 22。
+- **AK の3件（AK-2／AK-3／AK-8）はフィクスチャ側ドリフトとして記録**：いずれもサイドバーのカード副題・ツリーの古い折り畳み・en ツリー文言で、AV の差分（自動化ビュー、view 状態、カタログ）とは交わらない。仕組みは、capture.mjs の反復実行でホーム台帳に新しい行が積まれ、AG 式フォークのスレッド複製が AK の「52分前のシード行」より新しいアシスタント行を持つようになり、AK-2 のチェック時期待値（台帳＋全スレッドの最新行）とカードの実表示がずれること。AK-3／AK-8 は chats.json の構成変化で折り畳みの窓がずれる。§46 で記録した同種のドリフト（capture.mjs の中途状態で T／Y／AK が一時失敗）と同じ系譜で、T／Y は正規タイトルのサイド会話（『サイド会話のテストです』）を chats.json へ戻すことで緑に復帰した。AK の3件はフィクスチャ台帳の若返りが要るため本バッチでは直さず、実機確認とは別枠の既知残件とする。
+- カタログ **1202 → 1212 キー/側**（+12：新しい自動化／実行／フィルター／検索…／すべての Bot／有効／次回の実行／前回の実行／条件に合う自動化がありません／対象の Bot／選んだ Bot に新しい自動実行を作ります。／再読み込み、−2：旧シェルページ専用の2キー）。
+- 状態は【部分】：オーナーの実スケジュールでの実機使用（実データでの一覧・実行タブ・その場作成）で閉じる。

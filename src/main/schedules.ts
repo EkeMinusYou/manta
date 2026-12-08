@@ -388,6 +388,28 @@ export function listAllSchedules(botNames: readonly string[]): BotScheduleListin
   return listings
 }
 
+/** One bot's run history, dressed for the cross-bot runs view. */
+export interface BotScheduleRunListing {
+  botName: string
+  runs: ScheduleRunRecord[]
+}
+
+/**
+ * Every bot's run history in one read (batch AV; the top-level
+ * Automations view's 実行 tab): the same per-bot history files the
+ * settings surface reads, grouped by bot — the view merges and
+ * orders them, the store stays per-bot. Each bot's list is the
+ * newest-last file order loadScheduleRuns returns, capped as there.
+ */
+export function listAllScheduleRuns(
+  botNames: readonly string[]
+): BotScheduleRunListing[] {
+  return botNames.map((botName) => ({
+    botName,
+    runs: loadScheduleRuns(botName)
+  }))
+}
+
 /** Read a bot's schedules; a missing or malformed file reads as none. */
 export function listSchedules(botName: string): ScheduleDefinition[] {
   const path = schedulesPath(botName)

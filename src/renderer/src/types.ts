@@ -100,6 +100,7 @@ export type {
   WorkerSummary,
   AgentHostSettings,
   BotScheduleListing,
+  BotScheduleRunListing,
   ChatBehaviorSettings,
   GlobalNotificationSettings,
   HostAppearanceSettings,

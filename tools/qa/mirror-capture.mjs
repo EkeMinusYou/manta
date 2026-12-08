@@ -324,6 +324,30 @@ await sleep(900)
 metrics.settingsDrilledScreen = await cdp.evaluate(`document.querySelector('[data-panel-settings] [data-settings-screen]')?.getAttribute('data-settings-screen') ?? null`)
 metrics.settingsPageRows = await cdp.evaluate(`[...document.querySelectorAll('[data-panel-settings] [data-settings-screen]:not([data-settings-screen="root"]) [data-inset-row]')].slice(0, 4).map((e) => e.textContent.trim().slice(0, 40))`)
 
+// (h) the top-level Automations view (batch AV), from the sidebar's
+// 自動化 row. The fixture bot has no schedules, so the view shows
+// its empty state — the pair checks the page's anatomy (heading,
+// tabs, toolbar), not seeded rows (capture-batchAV covers those).
+const automationsClicked = await cdp.evaluate(`(() => {
+  const b = [...document.querySelectorAll('.sidebar button')].find((e) => e.textContent.trim() === '自動化')
+  if (b) { b.click(); return true }
+  return false
+})()`)
+log('automations row clicked:', automationsClicked)
+await sleep(1200)
+metrics.automations = await cdp.evaluate(`(() => {
+  const view = document.querySelector('[data-automations-view]')
+  if (!view) return null
+  return {
+    hasCreate: view.innerText.includes('新しい自動化'),
+    hasSearch: !!view.querySelector('[data-automations-search]'),
+    hasFilter: !!view.querySelector('[data-automations-filter]'),
+    tabs: [...view.querySelectorAll('[data-automations-tab]')].map((e) => e.getAttribute('data-automations-tab')),
+    text: view.innerText.slice(0, 400)
+  }
+})()`)
+await cdp.shot('h-automations.png')
+
 writeFileSync(join(OUT, 'metrics.json'), JSON.stringify({ app: 'manta', version: 'ui-check snapshot (current scaffold)', capturedAt: new Date().toISOString(), ...metrics }, null, 2) + '\n')
 log('done')
 ws.close()

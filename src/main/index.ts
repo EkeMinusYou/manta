@@ -205,12 +205,14 @@ import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
   Scheduler,
+  listAllScheduleRuns,
   listAllSchedules,
   listSchedules,
   loadScheduleRuns,
   precheckSchedule,
   setBotSchedules,
   type BotScheduleListing,
+  type BotScheduleRunListing,
   type ScheduleInput,
   type SchedulePrecheckResult,
   type ScheduleRunRecord,
@@ -2139,6 +2141,11 @@ void app.whenReady().then(() => {
   // handlers above, so the pane invents no second machinery.
   ipcMain.handle('schedules:listAll', (): BotScheduleListing[] =>
     listAllSchedules(listBots().map((bot) => bot.name))
+  )
+  // The cross-bot run history (batch AV): the 実行 tab of the
+  // top-level Automations view reads every bot's history at once.
+  ipcMain.handle('schedules:listAllRuns', (): BotScheduleRunListing[] =>
+    listAllScheduleRuns(listBots().map((bot) => bot.name))
   )
   // Worker cleanup (batch R): the manual run of the same sweep the
   // launch performs (plus auto-release), and the activity it and
