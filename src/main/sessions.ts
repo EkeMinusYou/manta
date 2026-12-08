@@ -56,6 +56,10 @@ import {
   type JournalMessage,
   type PendingContinue
 } from './journal'
+import {
+  encodeDispatchChat,
+  HOME_DISPATCH_CHAT
+} from '../shared/dispatch-chat'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
 import { isOpenBotItemStatus, readBotItems } from './items'
@@ -465,11 +469,21 @@ type Listener = (
   event: SessionEvent & { chatId?: string; groupId?: string }
 ) => void
 
-function baseEnv(bot: BotDefinition): NodeJS.ProcessEnv {
+function baseEnv(bot: BotDefinition, scope?: ConversationScope): NodeJS.ProcessEnv {
   // The provider base (agents.ts agentBaseEnv: shell inheritance or
   // the minimal set, the provider's default env, the proxy) under
   // the account pinning, which always keeps the last word.
-  return { ...agentBaseEnv(bot.agent), ...agentEnv(bot), PATH: spawnPath() }
+  return {
+    ...agentBaseEnv(bot.agent),
+    ...agentEnv(bot),
+    PATH: spawnPath(),
+    // The conversation this session IS (batch AO): the bot's
+    // `./manta` CLI forwards it on worker-start, so the dispatch is
+    // recorded under the conversation that made it and the chats
+    // tree nests the worker there. Set after the inherited sets —
+    // a shell's stray value never reattributes a dispatch.
+    MANTA_CHAT: encodeDispatchChat(scope?.dispatchChat ?? HOME_DISPATCH_CHAT)
+  }
 }
 
 /**
@@ -1639,7 +1653,7 @@ class ClaudeSession implements BotSession {
       prompt: inbox.messages,
       options: {
         cwd: botDir(this.bot.name),
-        env: baseEnv(this.bot),
+        env: baseEnv(this.bot, this.scope),
         ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
         pathToClaudeCodeExecutable: binary,
         includePartialMessages: true,
@@ -3122,7 +3136,7 @@ class CodexSession implements BotSession {
       : []
     const child = spawn(binary, [...launchTokens, 'app-server'], {
       cwd: botDir(this.bot.name),
-      env: baseEnv(this.bot),
+      env: baseEnv(this.bot, this.scope),
       detached: true
     })
     // stderr is drained (an unread pipe can fill and block the child) and
@@ -5429,7 +5443,7 @@ class AgySession implements BotSession {
     this.stderrTail = ''
     const child = spawn(binary, args, {
       cwd: botDir(this.bot.name),
-      env: baseEnv(this.bot),
+      env: baseEnv(this.bot, this.scope),
       detached: true
     })
     // stderr is drained (an unread pipe can fill and block the child) and
@@ -7487,7 +7501,10 @@ export class SessionManager {
   ): string {
     const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)
     const threadId = `run-${stamp}-${randomUUID().slice(0, 8)}`
-    const scope: ConversationScope = { threadId }
+    const scope: ConversationScope = {
+      threadId,
+      dispatchChat: { kind: 'schedule', scheduleId: schedule.id, threadId }
+    }
     const convKey = this.threadKey(bot.name, threadId)
     seedBotMemoryRecord(bot)
     let failed = false
@@ -7648,7 +7665,11 @@ export class SessionManager {
   ): string {
     const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)
     const threadId = `tidy-${stamp}-${randomUUID().slice(0, 8)}`
-    const scope: ConversationScope = { threadId }
+    // The tidy thread is a host-internal conversation the owner
+    // never sees; a worker dispatched from it (a corner, but a
+    // possible one) belongs to no visible chat, so it declares the
+    // home conversation — Orca's place for a dispatch with no chat.
+    const scope: ConversationScope = { threadId, dispatchChat: HOME_DISPATCH_CHAT }
     const convKey = this.threadKey(bot.name, threadId)
     seedBotMemoryRecord(bot)
     let failed = false
@@ -7766,7 +7787,10 @@ export class SessionManager {
     const key = this.threadKey(bot.name, chatId)
     let session = this.chatSessions.get(key)
     if (!session) {
-      const scope: ConversationScope = { threadId: chatId }
+      const scope: ConversationScope = {
+        threadId: chatId,
+        dispatchChat: { kind: 'chat', chatId }
+      }
       const emit: Emit = (event) => {
         this.journalEvent(bot, event, key, scope)
         this.listener(bot.name, { ...event, chatId })
@@ -7887,7 +7911,10 @@ export class SessionManager {
     const key = this.threadKey(bot.name, threadId)
     let session = this.groupSessions.get(key)
     if (!session) {
-      const scope: ConversationScope = { threadId }
+      const scope: ConversationScope = {
+        threadId,
+        dispatchChat: { kind: 'group', groupId: group.id }
+      }
       const emit: Emit = (event) => {
         if (event.type === 'turn_end' || event.type === 'exit') {
           // Capture the reply before journalEvent's turn-end flush

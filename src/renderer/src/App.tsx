@@ -123,6 +123,11 @@ import {
   type BotSidebarSignals,
   type BotSidebarView
 } from '@shared/bot-sidebar-view'
+import {
+  dispatchChatKey,
+  workerParentKey,
+  type DispatchChatKnown
+} from '@shared/dispatch-chat'
 import { formatElapsedDuration, formatShortTimeAgo } from '@shared/short-time-ago'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
@@ -5775,6 +5780,7 @@ function BotSidebarTree(props: {
   chats: BotChatSummary[]
   workers: WorkerSummary[]
   groups: BotGroupSummary[]
+  schedules: ScheduleSummary[]
   activeTab: ConversationTabId
   activeGroupId: string | null
   mainBusy: boolean
@@ -5788,10 +5794,10 @@ function BotSidebarTree(props: {
   hideSleepingWorkers: boolean
   olderShown: boolean
   onToggleOlder: () => void
-  /** Extra worker pages past the caps, in show-more steps. */
-  workerExtra: number
-  onShowMoreWorkers: () => void
-  onShowFewerWorkers: () => void
+  /** Extra worker pages past the caps, per tree parent (batch AO). */
+  workerExtras: Record<string, number>
+  onShowMoreWorkers: (parentKey: string) => void
+  onShowFewerWorkers: (parentKey: string) => void
   onActivate: (tab: ConversationTabId) => void
   onOpenGroup: (groupId: string) => void
 }): React.JSX.Element {
@@ -5817,26 +5823,44 @@ function BotSidebarTree(props: {
   const olderChats = sortedChats.filter(
     (chat) => !recentChats.includes(chat)
   )
-  // Orca's worker window: running workers always show, the newest
-  // 2 finished join them, and each show-more step opens the window
-  // by 8 (botTreeWorkerWindow). The hide-sleeping filter drops the
-  // settled rows before the window applies.
-  const byRecency = (a: WorkerSummary, b: WorkerSummary): number =>
-    b.updatedAt.localeCompare(a.updatedAt)
-  const orderedWorkers = [
-    ...props.workers.filter((worker) => worker.status === 'running').sort(byRecency),
-    ...props.workers.filter((worker) => worker.status !== 'running').sort(byRecency)
-  ].filter(
-    (worker) => !props.hideSleepingWorkers || worker.status === 'running'
-  )
-  const workerWindow = botTreeWorkerWindow(
-    orderedWorkers,
-    (worker) => worker.status === 'running',
-    props.workerExtra
-  )
   const memberGroups = props.groups.filter((group) =>
     group.memberBotIds.includes(bot.id)
   )
+  // Batch AO: workers nest under the conversation that dispatched
+  // them (their instance's `chat`, recorded at start), Orca's chats
+  // tree shape. A worker whose conversation is gone — a deleted
+  // chat, group or schedule, a parent worker no longer listed —
+  // renders under Home, Orca's placement for a worker without a
+  // chat. AK's worker window (running always show, the newest 2
+  // finished join them, +8 a step, never exactly one hidden) now
+  // applies per parent instead of once per bot, as Orca's caps are
+  // per chat (CHAT_TREE_CAPS).
+  const known: DispatchChatKnown = {
+    chatIds: new Set(props.chats.map((chat) => chat.id)),
+    groupIds: new Set(memberGroups.map((group) => group.id)),
+    scheduleIds: new Set(props.schedules.map((schedule) => schedule.id)),
+    workerIds: new Set(props.workers.map((worker) => worker.id))
+  }
+  const childrenOf = new Map<string, WorkerSummary[]>()
+  for (const worker of props.workers) {
+    const key = workerParentKey(worker.chat, known)
+    const siblings = childrenOf.get(key) ?? []
+    siblings.push(worker)
+    childrenOf.set(key, siblings)
+  }
+  const byRecency = (a: WorkerSummary, b: WorkerSummary): number =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  const orderedChildren = (parentKey: string): WorkerSummary[] =>
+    [
+      ...(childrenOf.get(parentKey) ?? [])
+        .filter((worker) => worker.status === 'running')
+        .sort(byRecency),
+      ...(childrenOf.get(parentKey) ?? [])
+        .filter((worker) => worker.status !== 'running')
+        .sort(byRecency)
+    ].filter(
+      (worker) => !props.hideSleepingWorkers || worker.status === 'running'
+    )
   const rowClass = (active: boolean): string =>
     cn(
       'flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs',
@@ -5893,6 +5917,99 @@ function BotSidebarTree(props: {
     }
     return time(Date.parse(worker.updatedAt))
   }
+  // One parent's worker rows, its own show-more window, and — under
+  // each shown worker — the workers that worker dispatched, one
+  // indent deeper. Children of a worker the window hides stay
+  // hidden with it.
+  const renderWorkers = (parentKey: string, depth: number): React.JSX.Element[] => {
+    const siblings = orderedChildren(parentKey)
+    if (siblings.length === 0) return []
+    const extra = props.workerExtras[parentKey] ?? 0
+    const workerWindow = botTreeWorkerWindow(
+      siblings,
+      (worker) => worker.status === 'running',
+      extra
+    )
+    const pad = { paddingLeft: `${28 + (depth + 1) * 12}px` }
+    const out: React.JSX.Element[] = []
+    for (const worker of workerWindow.shown) {
+      out.push(
+        <button
+          key={worker.id}
+          type="button"
+          style={pad}
+          className={rowClass(
+            props.activeTab !== 'main' &&
+              props.activeTab.kind === 'worker' &&
+              props.activeTab.id === worker.id
+          )}
+          onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
+        >
+          {workerStateIcon(worker)}
+          <span className="min-w-0 flex-1 truncate">
+            {worker.lastTask?.task.split('\n')[0] || worker.workerName}
+          </span>
+          {workerMeta(worker)}
+        </button>
+      )
+      out.push(...renderWorkers(dispatchChatKey({ kind: 'worker', workerId: worker.id }), depth + 1))
+    }
+    if (workerWindow.hiddenCount > 0) {
+      out.push(
+        <button
+          key={`${parentKey}:more`}
+          type="button"
+          style={pad}
+          onClick={() => props.onShowMoreWorkers(parentKey)}
+          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          {translate('さらに {count} 件のワーカーを表示', {
+            count: String(workerWindow.nextStepCount)
+          })}
+        </button>
+      )
+    }
+    if (extra > 0) {
+      out.push(
+        <button
+          key={`${parentKey}:fewer`}
+          type="button"
+          style={pad}
+          onClick={() => props.onShowFewerWorkers(parentKey)}
+          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          {translate('表示数を減らす')}
+        </button>
+      )
+    }
+    return out
+  }
+  const chatRow = (chat: BotChatSummary, withStatus = true): React.JSX.Element => (
+    <button
+      key={chat.id}
+      type="button"
+      className={rowClass(isActiveChat(chat))}
+      onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
+    >
+      <MessageSquare className="size-3.5 shrink-0" />
+      <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+      {withStatus &&
+        dot(
+          { kind: 'chat', id: chat.id },
+          props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
+        )}
+      {time(Date.parse(chat.updatedAt))}
+    </button>
+  )
+  // Schedules with workers get a header row to hold them: a
+  // schedule is not a sidebar conversation the owner opens, so the
+  // row names it and its workers carry the navigation (each opens
+  // its worker conversation, as everywhere in this tree). The
+  // parent key is the schedule's (dispatchChatKey's schedule form:
+  // the run's thread id is not part of it).
+  const schedulesWithWorkers = props.schedules.filter((schedule) =>
+    childrenOf.has(`schedule:${schedule.id}`)
+  )
   return (
     <div className="bot-chat-tree pb-1">
       <button
@@ -5905,21 +6022,12 @@ function BotSidebarTree(props: {
         {dot('main', props.mainBusy)}
         {props.homeAt !== null && time(props.homeAt)}
       </button>
+      {renderWorkers('home', 0)}
       {recentChats.map((chat) => (
-        <button
-          key={chat.id}
-          type="button"
-          className={rowClass(isActiveChat(chat))}
-          onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
-        >
-          <MessageSquare className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-          {dot(
-            { kind: 'chat', id: chat.id },
-            props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
-          )}
-          {time(Date.parse(chat.updatedAt))}
-        </button>
+        <Fragment key={chat.id}>
+          {chatRow(chat)}
+          {renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
+        </Fragment>
       ))}
       {olderChats.length > 0 && (
         <button
@@ -5937,68 +6045,35 @@ function BotSidebarTree(props: {
       )}
       {props.olderShown &&
         olderChats.map((chat) => (
-          <button
-            key={chat.id}
-            type="button"
-            className={rowClass(isActiveChat(chat))}
-            onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
-          >
-            <MessageSquare className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-            {time(Date.parse(chat.updatedAt))}
-          </button>
+          <Fragment key={chat.id}>
+            {chatRow(chat, false)}
+            {renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
+          </Fragment>
         ))}
-      {workerWindow.shown.map((worker) => (
-        <button
-          key={worker.id}
-          type="button"
-          className={rowClass(
-            props.activeTab !== 'main' &&
-              props.activeTab.kind === 'worker' &&
-              props.activeTab.id === worker.id
-          )}
-          onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
-        >
-          {workerStateIcon(worker)}
-          <span className="min-w-0 flex-1 truncate">
-            {worker.lastTask?.task.split('\n')[0] || worker.workerName}
-          </span>
-          {workerMeta(worker)}
-        </button>
+      {schedulesWithWorkers.map((schedule) => (
+        <Fragment key={schedule.id}>
+          <div className="flex h-6 w-full items-center gap-1.5 pr-2 pl-7 text-xs text-muted-foreground">
+            <CalendarClock className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{schedule.name}</span>
+          </div>
+          {renderWorkers(`schedule:${schedule.id}`, 0)}
+        </Fragment>
       ))}
-      {workerWindow.hiddenCount > 0 && (
-        <button
-          type="button"
-          onClick={props.onShowMoreWorkers}
-          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground hover:text-foreground"
-        >
-          {translate('さらに {count} 件のワーカーを表示', {
-            count: String(workerWindow.nextStepCount)
-          })}
-        </button>
-      )}
-      {props.workerExtra > 0 && (
-        <button
-          type="button"
-          onClick={props.onShowFewerWorkers}
-          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground hover:text-foreground"
-        >
-          {translate('表示数を減らす')}
-        </button>
-      )}
       {memberGroups.map((group) => (
-        <button
-          key={group.id}
-          type="button"
-          className={rowClass(props.activeGroupId === group.id)}
-          onClick={() => props.onOpenGroup(group.id)}
-        >
-          <Users className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{group.name}</span>
-          {group.busy && (
-            <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
-          )}
-        </button>
+        <Fragment key={group.id}>
+          <button
+            type="button"
+            className={rowClass(props.activeGroupId === group.id)}
+            onClick={() => props.onOpenGroup(group.id)}
+          >
+            <Users className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{group.name}</span>
+            {group.busy && (
+              <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+            )}
+          </button>
+          {renderWorkers(dispatchChatKey({ kind: 'group', groupId: group.id }), 0)}
+        </Fragment>
       ))}
     </div>
   )
@@ -10092,7 +10167,11 @@ export default function App(): React.JSX.Element {
     }
   }, [chatTreeClosed])
   const [olderChatsShown, setOlderChatsShown] = useState<Record<string, boolean>>({})
-  const [treeWorkerCounts, setTreeWorkerCounts] = useState<Record<string, number>>({})
+  // The tree's per-parent worker windows (batch AO): bot name →
+  // tree parent key → extra pages past the caps.
+  const [treeWorkerCounts, setTreeWorkerCounts] = useState<
+    Record<string, Record<string, number>>
+  >({})
   const [chatMessages, setChatMessages] = useState<Record<string, ChatItem[]>>({})
   const [chatBusy, setChatBusy] = useState<Record<string, boolean>>({})
   const [chatApprovals, setChatApprovals] = useState<
@@ -17349,17 +17428,21 @@ export default function App(): React.JSX.Element {
                     [bot.name]: !(prev[bot.name] ?? false)
                   }))
                 }
-                workerExtra={treeWorkerCounts[bot.name] ?? 0}
-                onShowMoreWorkers={() =>
+                schedules={schedules[bot.name] ?? []}
+                workerExtras={treeWorkerCounts[bot.name] ?? {}}
+                onShowMoreWorkers={(parentKey) =>
                   setTreeWorkerCounts((prev) => ({
                     ...prev,
-                    [bot.name]: (prev[bot.name] ?? 0) + 1
+                    [bot.name]: {
+                      ...(prev[bot.name] ?? {}),
+                      [parentKey]: ((prev[bot.name] ?? {})[parentKey] ?? 0) + 1
+                    }
                   }))
                 }
-                onShowFewerWorkers={() =>
+                onShowFewerWorkers={(parentKey) =>
                   setTreeWorkerCounts((prev) => ({
                     ...prev,
-                    [bot.name]: 0
+                    [bot.name]: { ...(prev[bot.name] ?? {}), [parentKey]: 0 }
                   }))
                 }
                 onActivate={(tab) => activateTab(bot.name, tab)}

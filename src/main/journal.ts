@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { FAILURE_KINDS, type FailureKind } from './failures'
+import type { DispatchChat } from '../shared/dispatch-chat'
 import { t } from './i18n'
 
 /**
@@ -216,6 +217,15 @@ export interface JournalMessage {
  */
 export interface ConversationScope {
   threadId?: string
+  /**
+   * The conversation's identity as a worker-dispatch origin (batch
+   * AO): the session launch turns it into the MANTA_CHAT env the
+   * bot's CLI forwards, so a worker dispatched from this
+   * conversation is recorded under it. Set by the SessionManager at
+   * every scoped session's creation; the main conversation has no
+   * scope and encodes as home.
+   */
+  dispatchChat?: DispatchChat
 }
 
 const THREAD_ID_RE = /^[a-z0-9][a-z0-9-]*$/

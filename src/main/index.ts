@@ -2402,6 +2402,13 @@ void app.whenReady().then(() => {
   // was pending when the app closed (sessions.restoreContinues).
   sessions.restoreContinues(listBots())
 
+  // Batch AO's one-time destructive rewrite: worker instance and
+  // dispatch record files from before records carried their
+  // dispatching conversation gain one in place (see workers.ts).
+  // Before the resume below, so continuations copy a rewritten
+  // instance's chat like any new task does.
+  workers.rewriteLegacyChats(listBots())
+
   // Restart survival for worker tasks (batch L, D7 extension):
   // mid-flight tasks continue on their workers — before the first
   // listing settles stale records the ordinary way — and finished

@@ -37,6 +37,7 @@ import {
   type ScheduleTrigger
 } from './schedules'
 import type { WorkerManager } from './workers'
+import { decodeDispatchChat } from '../shared/dispatch-chat'
 import { getOrchestrationSettings } from './settings'
 import {
   botItemActor,
@@ -242,6 +243,14 @@ export class OrchestrationServer {
                   taskId: optionalStringParam(params, 'parentTaskId') ?? ''
                 }
               }
+            : {}),
+          // Dispatching conversation (batch AO): the calling bot
+          // session's MANTA_CHAT, forwarded verbatim by the CLI and
+          // decoded here. A parent start overrides it in the
+          // manager's derivation — a worker run's own words name
+          // the worker, never the session it inherited nothing from.
+          ...(optionalStringParam(params, 'chat')
+            ? { chat: decodeDispatchChat(optionalStringParam(params, 'chat')) }
             : {}),
           ...(params['keepOpen'] === true ? { keepOpen: true } : {}),
           ...(optionalStringParam(params, 'retryOf')

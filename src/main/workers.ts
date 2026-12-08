@@ -75,6 +75,11 @@ import {
 } from './sessions'
 import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
+import {
+  HOME_DISPATCH_CHAT,
+  isDispatchChat,
+  type DispatchChat
+} from '../shared/dispatch-chat'
 import { resolveProjectEnv } from './project-env'
 import { agentDefaultArgs, getOrchestrationSettings } from './settings'
 
@@ -185,6 +190,14 @@ export interface DispatchRecord {
   origin?: DispatchOrigin
   /** Who wrote this task's brief (batch AF; see TaskSender). */
   sentBy?: TaskSender
+  /**
+   * The conversation that dispatched this task (batch AO): copied
+   * from the worker instance at beginTask, so every task of a worker
+   * names the conversation the worker sits under in the chats tree.
+   * Orca's Dispatch carries its creator the same way (the chat
+   * session, or the worker session for a worker's own dispatches).
+   */
+  chat: DispatchChat
   /** The dispatching bot's stable UUID: the identity that survives a rename. */
   botId: string
   botName: string
@@ -288,6 +301,12 @@ export interface WorkerInstance {
   repoRoot?: string
   /** Who started this worker: the owner from the UI, or the bot via the CLI. */
   origin: DispatchOrigin
+  /**
+   * The conversation that dispatched this worker (batch AO), fixed
+   * at its start like `origin`: the chats tree nests the worker
+   * under it, and every task record copies it (see DispatchRecord).
+   */
+  chat: DispatchChat
   /** One-shot workers close when their task settles (the UI dispatch shape). */
   oneShot: boolean
   /**
@@ -648,6 +667,7 @@ function corruptDispatchSummary(botName: string, id: string): DispatchSummary {
   }
   return toSummary({
     id,
+    chat: HOME_DISPATCH_CHAT,
     botId: owner?.id ?? '',
     botName,
     workerName: '',
@@ -717,6 +737,7 @@ function corruptWorkerSummary(botName: string, id: string): WorkerSummary {
     effectivePlacement: 'current',
     workdir: '',
     origin: 'ui',
+    chat: HOME_DISPATCH_CHAT,
     oneShot: false,
     status: 'closed',
     taskCount: 0,
@@ -2218,6 +2239,14 @@ export interface StartWorkerOptions {
    * MANTA_TASK_ID. The new worker nests one level under it.
    */
   parent?: { workerId: string; taskId: string }
+  /**
+   * The conversation dispatching this worker (batch AO): decoded by
+   * the orchestration server from the calling session's MANTA_CHAT.
+   * Absent means the home conversation — the UI dispatch's shape.
+   * A `parent` start overrides it: the parent worker's conversation
+   * is the dispatcher then (see startWorker's derivation).
+   */
+  chat?: DispatchChat
   /** Keep the worker addressable after its task settles (--keep-open). */
   keepOpen?: boolean
   /**
@@ -2232,6 +2261,18 @@ export interface StartWorkerOptions {
    * resolves, with the resolution in front of the brief.
    */
   gate?: { question: string; options?: string[] }
+}
+
+/**
+ * The conversation a start is dispatched from (batch AO): a start
+ * from inside a worker run is that worker's conversation; an
+ * explicit chat (the calling bot session's, decoded by the
+ * orchestration server) is next; anything else — the owner's UI
+ * dispatch above all — is the home conversation.
+ */
+function dispatchChatFor(options: StartWorkerOptions): DispatchChat {
+  if (options.parent) return { kind: 'worker', workerId: options.parent.workerId }
+  return options.chat ?? HOME_DISPATCH_CHAT
 }
 
 /** A parked worker prompt and the settlers of its runner's wait. */
@@ -2612,6 +2653,7 @@ export class WorkerManager {
       effectivePlacement: 'current',
       workdir: project.path,
       origin: options.origin,
+      chat: dispatchChatFor(options),
       oneShot: options.oneShot === true,
       depth,
       ...(parentWorker
@@ -2688,6 +2730,15 @@ export class WorkerManager {
       ...(sourceWorker.branch ? { branch: sourceWorker.branch } : {}),
       ...(sourceWorker.repoRoot ? { repoRoot: sourceWorker.repoRoot } : {}),
       origin: options.origin,
+      // The retry sits where its dispatcher sits (batch AO): a
+      // parent worker's retry nests under it, an explicit chat
+      // names its conversation — and a caller naming neither keeps
+      // the source worker's conversation, so the retry replaces the
+      // original under the same tree parent.
+      chat:
+        options.parent || options.chat
+          ? dispatchChatFor(options)
+          : sourceWorker.chat,
       oneShot: sourceWorker.oneShot,
       depth: sourceWorker.depth ?? 1,
       ...(sourceWorker.parentWorkerId
@@ -2931,6 +2982,7 @@ export class WorkerManager {
       id: newDispatchId(),
       workerId: worker.id,
       origin: worker.origin,
+      chat: worker.chat,
       botId: bot.id,
       botName: bot.name,
       workerName: def.name,
@@ -3358,6 +3410,69 @@ export class WorkerManager {
     return entries
       .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
       .slice(0, 50)
+  }
+
+  /**
+   * One-time destructive rewrite for batch AO: worker instance and
+   * dispatch record files written before dispatch records carried
+   * their conversation gain one, in place. The derivation is the
+   * only honest one the old files support — a worker started by
+   * another worker names that worker's conversation (its
+   * parentWorkerId was always recorded); a dispatch record takes
+   * its worker instance's chat; everything else goes to the home
+   * conversation, where Orca puts a dispatch with no chat. The
+   * files' other fields — timestamps included — are untouched, and
+   * no read path branches on the field's absence afterwards: this
+   * runs once at boot (index.ts, before resumeInterruptedWork) and
+   * later runs find nothing to do. Returns how many files changed.
+   */
+  rewriteLegacyChats(bots: BotDefinition[]): number {
+    let rewritten = 0
+    for (const bot of bots) {
+      const chatsByWorker = new Map<string, DispatchChat>()
+      const wdir = workersDir(bot.name)
+      if (existsSync(wdir)) {
+        for (const entry of readdirSync(wdir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+          const id = entry.name.slice(0, -'.json'.length)
+          const worker = readInstance(bot.name, id)
+          if (!worker) continue
+          if (isDispatchChat(worker.chat)) {
+            chatsByWorker.set(worker.id, worker.chat)
+            continue
+          }
+          const chat: DispatchChat = worker.parentWorkerId
+            ? { kind: 'worker', workerId: worker.parentWorkerId }
+            : HOME_DISPATCH_CHAT
+          chatsByWorker.set(worker.id, chat)
+          writeJsonFileAtomic(workerPath(bot.name, worker.id), {
+            ...worker,
+            chat
+          })
+          rewritten += 1
+        }
+      }
+      const ddir = dispatchesDir(bot.name)
+      if (existsSync(ddir)) {
+        for (const entry of readdirSync(ddir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+          const id = entry.name.slice(0, -'.json'.length)
+          const record = readRecord(bot.name, id)
+          if (!record || isDispatchChat(record.chat)) continue
+          const chat: DispatchChat =
+            (record.workerId ? chatsByWorker.get(record.workerId) : undefined) ??
+            (record.parentWorkerId
+              ? { kind: 'worker', workerId: record.parentWorkerId }
+              : HOME_DISPATCH_CHAT)
+          writeJsonFileAtomic(dispatchPath(bot.name, record.id), {
+            ...record,
+            chat
+          })
+          rewritten += 1
+        }
+      }
+    }
+    return rewritten
   }
 
   /**

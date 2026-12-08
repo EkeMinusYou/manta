@@ -981,3 +981,32 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - 全回帰：ドライバ46本緑（driver-test / driver-codex は一回限りの実プローブで対象外）。キャプチャ全緑（run.sh メイン、first-run、F 14・H 15・I 17・R 9・S 9・T 12・V 4・W 21・Y 15・AA 7・AC 6・AD 17・AF 20・AG 27・AH 20・AI 11・AK 31・AL 52・AM 24・AN 11。H は NODE_PATH 指定で実行、T/V/Y の初回失敗は CDP ポート競合で単独再実行し緑）。
 - QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1（従来からの journey (e)）/ explained 21。compare-orca の帯 fact-text を新解剖学へ更新済み。
 - strict tsc（node/web）＋ electron-vite ビルド緑。状態は「部分」：実機の実アカウントで帯に両窓が出ることの確認は所有者の実機チェック待ち。
+
+## 40. ワーカーの会話別ネスト（2026-12-08、バッチAO）
+
+バッチAK監査の OWNER-DECISION 項目（所有者が 2026-12-08 に「これはやっちゃって！破壊的に互換性とか気にせずやっていいよ」と承認）：ワーカーのディスパッチ記録が「どの会話から出たか」を持ち、サイドバーのチャットツリーが Orca の形に会話ごとにネストする。状態は「部分」：所有者が実機で自分のワーカーを眺めるまで閉じない。
+
+### Orca の実物（clone 5f512e0b0 で確認）
+
+- Dispatch は作成者を運ぶ（`creator_orca_session_id` / `creator_pane_key` と `assignee_*`、dispatch-context / dispatch-links-by-id.ts）。配置歩行（bot-chat-dispatches.ts の `BotDispatchPlacement`）は作成者リンクを BFS で辿り（深さ0、連鎖上限8）、ワーカー自身のディスパッチはそのワーカーの作成者連鎖へ帰属させる。ツリーはチャットごとにワーカーをネストする（`BotChatTreeChat.running / finished`）。上限はチャットごと：`CHAT_TREE_CAPS { runningShown 5, finishedShown 2, step 8 }`。チャットが消えたワーカーは Home Chat の下へ（注記 'from-closed-chat'——「チャットが無いものは Home」）。
+- パネル側の Chats タブ（chatsTabWorkers）はチャットごとに1つの合算ウィンドウ（先頭5件、+8/段、ちょうど1件は隠さない）——ツリーとは別形。アクティビティ面は Bot 単位のまま。
+
+### ALIGN — 実装
+
+- **記録（workers.ts）**：`WorkerInstance.chat` と `DispatchRecord.chat`（必須フィールド、`src/shared/dispatch-chat.ts` の `DispatchChat`）。会話の同一性はホスト側の会話そのもの：`home` / `chat`（チャット id）/ `group`（グループ id）/ `schedule`（スケジュール id＋実行スレッド id）/ `worker`（親ワーカー id）。インスタンスの chat は開始時に `origin` と同じく固定され、`beginTask` が全タスク記録へコピーする（フォローアップ・所有者のステアリング・ゲート保留・再起動継続のすべてが同じ会話に付く）。
+- **導出（startWorker）**：親ワーカーからの開始は親の会話が優先（Orca の作成者連鎖）→ 明示された chat → 既定は home（所有者の UI ディスパッチの形）。リトライは、親も chat も名指しされなければ元のワーカーの会話を引き継ぐ。
+- **配線（sessions.ts / journal.ts / orchestration-server.ts / cli）**：Bot セッションは起動時に自会話を `MANTA_CHAT` env として運ぶ（`ConversationScope.dispatchChat` を getChatSession / getGroupSession / runScheduled が設定。runMemoryTidy は所有者に見えない内部スレッドなので home を明示——チャットの無いディスパッチは Home、という Orca の置き場）。CLI の `worker start` がそのまま転送し、サーバが decode して startWorker へ渡す。ワーカー実行自身の env はホスト構築（MANTA_WORKER_ID / MANTA_TASK_ID を明示）で MANTA_CHAT を運ばないため、親の同一性が常に勝つ。
+- **破壊的書き換え（workers.ts `rewriteLegacyChats`、index.ts 起動時に resumeInterruptedWork の直前で1回）**：chat の無い／壊れたインスタンス・記録ファイルへ、その場で chat を書き込む。導出は旧ファイルが正直に支えられる唯一のもの——親ワーカーがいればその会話、記録は自インスタンスの（書き換え後の）chat、他はすべて home。他のフィールド（更新時刻含む）は不変。読み取り側に欠落を分岐する互換コードは残していない（検証は従来どおり寛容）。
+- **ツリー（App.tsx BotSidebarTree）**：ワーカーはディスパッチ元の会話の下にネストする——home は Home 行の下、各チャットはその行の下（古いフォールド内のチャットも）、各グループはその行の下、ワーカーの子はそのワーカーの行の下（階層ごとに +12px のインデント）。AK のウィンドウ（実行中は全件、終了は新しい2件、+8/段、ちょうど1件は隠さない）は **親ごと** に適用され（Orca のチャットごと上限）、表示増減の状態も親ごとに持つ。会話が既に存在しないワーカーは Home の下に出る（Orca の from-closed-chat 配置——削除後に効く恒常的な意味論であって互換経路ではない）。**スケジュールは見出し行**を持つ：スケジュールはサイドバーの会話ではないため遷移先にはせず、名前の行の下にそのワーカーをぶら下げる（行自体はデータ表示で、新規文言は無し）。
+- **据え置き（確認のうえ変更なし）**：パネルのワーカー節と Worker Dock は Bot 単位のまま——Orca でも会話別なのはチャットツリーだけで、アクティビティ／作業面は Bot 単位（AF §30・AD の記録どおり）。パネルのチャットタブはチャット一覧そのもので、ネスト対象は無い。
+- 新規文言は無し（見出し行はスケジュール名という既存データ、表示増減は既存キー）。カタログは **1129 キー/側** のまま。
+
+### 検証
+
+- driver-batchAO **56/56**（新規）：コーデック往復・不正値の home 落ち・親キー・消えた会話の home フォールバック／home・チャット・グループ・スケジュール各起源の記録（インスタンス＋記録の両方、フォローアップ継承）／ワーカーの子は親の会話（chat 同時指定より親が勝つ）・リトライの会話継承／破壊的書き換え（5ファイル、親連鎖・インスタンス継承・home 落ち、時刻不変、有効ファイルはバイト不変、冪等、書き換え後も一覧で失われない）／AF フロー（所有者ステアリングのキュー→ドレイン→記録に chat、readWorker）。
+- capture-batchAO **14/14**（新規、shots 101/102）：4会話分のネストを DOM 順＋インデントで検証（Home 直下、書き換え済みレガシーも Home、チャットの行直下＋親ごとの上限「さらに 3 件」、子の深いインデント、スケジュール見出し行＋直下のワーカー）、親ごとの表示増減、ネスト行から AF のワーカー会話が開く。共有フィクスチャの既存レガシーファイルは起動時書き換えで変わるため、キャプチャがバイト単位で復元する。
+- 全回帰：ドライバ **49本全緑**（AO 56・AF 58・AK 35 ほか。driver-test / driver-codex は一回限りの実プローブで対象外）。キャプチャ **全緑**（メイン、first-run、F 14・H 15・I 17・R 9・S 9・T 12・V 4・W 21・Y 15・AA 7・AC 6・AD 17・AF 20・AG 27・AH 20・AI 11・AK 31・AL 52・AM 24・AN 11・AO 14。AD/AH/H は NODE_PATH 指定で実行。AK の初回2件失敗とメインの初回起動失敗は負荷時のタイミング揺れで、単独再実行で緑）。
+- リグ（orca-rig `runs/2026-12-08-1012`）：サイドバー幅 280・Home Chat 行高 24 は AK 実測と一致を維持。新規の相違なし（リグのフィクスチャにはツリー内ワーカーを seed できないため、ネスト自体の証明は capture-batchAO が担う——リグの正直な限界どおり）。
+- QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 21。
+- strict tsc（node/web）＋ electron-vite ビルド緑。状態は「部分」：実機で所有者の実ワーカー（home／チャット／スケジュール起源）がツリーにネストして出ること、既存記録の書き換えが実データで無事なことの確認は所有者の実機チェック待ち。
+- **ドライバ束のビルド注意（再発防止）**：`tsc -p tsconfig.drivers.json` は TS 7 で TS5108 により失敗する。`--moduleResolution node16 --module node16` の強制は見かけ上成功するが壊れた束を出し、stage1a-queue / stage1b-memory / stage1b-uuid / stage3ui が偽の失敗をする。正しい手順は `--module commonjs --moduleResolution node16`（TS5110 は出るが emit は正しい CJS）。再構築時は driver-stage1a-queue.js（ALL PASS）で束を sanity-check してから回帰を信じること。
