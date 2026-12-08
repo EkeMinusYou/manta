@@ -287,9 +287,25 @@ const journeys = [
     steps: () => [
       {
         name: 'open the new-bot dialog',
-        find: q.exists('.new-bot-button'),
-        labelOf: q.nameOf('.new-bot-button'),
-        act: q.clickSel('.new-bot-button'),
+        // Batch AK: the full-width new-bot button survives only in
+        // the zero-bot state; with bots present the dialog opens from
+        // the Bots header's + menu （新規 Bot またはグループ → 新規 Bot),
+        // the path ui-check/driver/capture.mjs takes.
+        find: q.exists('aside button[aria-label="新規 Bot またはグループ"]'),
+        labelOf: q.nameOf('aside button[aria-label="新規 Bot またはグループ"]'),
+        act: `(async () => {
+          const trigger = document.querySelector('aside button[aria-label="新規 Bot またはグループ"]')
+          if (!trigger) return false
+          trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
+          trigger.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))
+          trigger.click()
+          await new Promise((r) => setTimeout(r, 600))
+          const item = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')]
+            .find((e) => e.textContent.trim() === '新規 Bot')
+          if (!item) return false
+          item.click()
+          return true
+        })()`,
         expect: q.exists('[data-slot="dialog-content"]'),
         expectDesc: 'creation dialog opens',
         shot: 'j-a1-dialog'

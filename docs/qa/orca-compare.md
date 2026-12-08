@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-07T20:04:55.734Z
+生成: 2026-12-08T03:59:20.699Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー
@@ -31,7 +31,7 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|
-| Bot panel tabs / shape | the bot panel rides the shared right sidebar; the fixture frames its real tabs over Activity / Chats (tab ids: bot-cos, bot-activity, bot-chats) | bot-dedicated right panel with tabs: アクティビティ (activity) / 会話 (chats) | differs-by-design |
+| Bot panel tabs / shape | the bot panel rides the shared right sidebar; the fixture frames its real tabs over Activity / Chats (tab ids: bot-cos, bot-activity, bot-chats) | bot-dedicated right panel with tabs: ホーム (activity) / チャット (chats) | differs-by-design |
 | Panel width is user-resizable | the right sidebar shell takes its width from layout state (see component) | yes — PanelResizeHandle + persisted panelWidth (batch Q) | match |
 
 - Bot panel tabs / shape: Orca’s bot view is a mode of the shared right sidebar; Manta’s panel is bot-dedicated (panel-port batch, recorded). Batch AD aligned the tab set itself (activity / chats) and the Activity sections (state groups, automations, suggestions); the host difference remains. per-use: register#panel, register#tabs, register#sidebar

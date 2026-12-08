@@ -492,6 +492,55 @@ export function loadJournal(botName: string, scope?: ConversationScope): Journal
   return messages
 }
 
+/**
+ * Batch AK: the bot's newest assistant line across its home journal
+ * and every side-chat journal — the sidebar row's subtitle, the way
+ * Orca's bot row carries the agent's latest activity text. Read from
+ * the journal tails only; corrupt or torn lines are skipped (the row
+ * is a preview, not the record — loadJournal owns the integrity
+ * surface). Returns null when the bot has never replied.
+ */
+export function latestAssistantLine(
+  botName: string,
+  threadIds: readonly string[]
+): { text: string; at: number } | null {
+  let best: { text: string; at: number } | null = null
+  const scopes: (ConversationScope | undefined)[] = [
+    undefined,
+    ...threadIds.filter(isValidThreadId).map((threadId) => ({ threadId }))
+  ]
+  for (const scope of scopes) {
+    const path = journalPath(botName, scope)
+    if (!existsSync(path)) continue
+    let raw: string
+    try {
+      raw = readFileSync(path, 'utf8')
+    } catch {
+      continue
+    }
+    const lines = raw.split('\n')
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index]?.trim()
+      if (!line) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        continue
+      }
+      const message = toJournalMessage(parsed)
+      if (!message || message.role !== 'assistant' || !message.text.trim()) continue
+      const at = Date.parse(message.at)
+      const atMs = Number.isNaN(at) ? 0 : at
+      if (!best || atMs >= best.at) {
+        best = { text: message.text, at: atMs }
+      }
+      break
+    }
+  }
+  return best
+}
+
 /** The provider-side conversation handles a bot's sessions resume from. */
 export interface ProviderSessionState {
   claudeSessionId?: string

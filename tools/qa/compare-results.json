@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T20:04:55.739Z",
+  "generatedAt": "2026-12-08T03:59:20.701Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -93,7 +93,7 @@
         "evidence": "component-fixtures/fixture-bot-panel.tsx"
       },
       "manta": {
-        "value": "bot-dedicated right panel with tabs: アクティビティ (activity) / 会話 (chats)",
+        "value": "bot-dedicated right panel with tabs: ホーム (activity) / チャット (chats)",
         "evidence": "src/renderer/src/App.tsx panel tab array"
       },
       "verdict": "differs-by-design",

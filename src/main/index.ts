@@ -197,7 +197,7 @@ import {
   type MemoryUpkeepView
 } from './memory-upkeep'
 import { getAccountUsage } from './usage'
-import { isValidThreadId, loadJournal, type JournalMessage } from './journal'
+import { isValidThreadId, latestAssistantLine, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
@@ -651,7 +651,11 @@ async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> 
     ...bot,
     homePath: botDir(bot.name),
     loginStatus: await getLoginStatus(bot.agent, bot.account),
-    identity: await getAccountIdentity(bot.agent, bot.account)
+    identity: await getAccountIdentity(bot.agent, bot.account),
+    latestLine: latestAssistantLine(
+      bot.name,
+      listBotChats(bot.name).map((chat) => chat.id)
+    )
   }
 }
 

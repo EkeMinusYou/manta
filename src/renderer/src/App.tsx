@@ -27,9 +27,12 @@ import {
   ChevronLeft,
   ChevronUp,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Circle,
   CircleAlert,
   CircleHelp,
+  CircleX,
   Clock,
   Copy,
   Download,
@@ -40,6 +43,7 @@ import {
   Globe,
   GripVertical,
   Hand,
+  House,
   Info,
   KeyRound,
   ListTodo,
@@ -49,6 +53,7 @@ import {
   MessagesSquare,
   Moon,
   MoreHorizontal,
+  PanelLeft,
   PanelRight,
   Paperclip,
   Pause,
@@ -64,6 +69,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  SlidersHorizontal,
   Sparkles,
   Square,
   SquareTerminal,
@@ -91,6 +97,16 @@ import {
   botGroupDraftAudience,
   botGroupMentionSegments
 } from '@shared/group-mentions'
+import {
+  arrangeBotSidebarEntries,
+  botTreeWorkerWindow,
+  countActiveBotSidebarFilters,
+  normalizeBotSidebarView,
+  BOT_SIDEBAR_SORT_CHOICES,
+  type BotSidebarSignals,
+  type BotSidebarView
+} from '@shared/bot-sidebar-view'
+import { formatElapsedDuration, formatShortTimeAgo } from '@shared/short-time-ago'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { Button } from '@renderer/components/ui/button'
@@ -99,6 +115,7 @@ import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -3155,6 +3172,15 @@ function relativeAge(at: number): string {
   return translate('{value}日', { value: Math.floor(hours / 24) })
 }
 
+/**
+ * Batch AK: Orca's short relative form (5m / 3h / 2d, 今 under a
+ * minute) — the age the bot rows and chat-tree rows carry. The
+ * longer relativeAge stays for panels and cards that have room.
+ */
+function shortAge(at: number): string {
+  return formatShortTimeAgo(at, Date.now(), translate('今'))
+}
+
 type BotAttention =
   | 'approval'
   | 'question'
@@ -3168,8 +3194,13 @@ type BotAttention =
  * One bot in the sidebar, on Orca's worktree-card surface (map
  * adaptation A1: the card tokens carry a bot row — avatar tile,
  * typography-carried state, a corner needs-attention badge on the
- * avatar, and a relative age). The activity line is Manta's own
- * summary of what the bot needs or is doing.
+ * avatar, and a relative age). Batch AK aligned the row's anatomy
+ * with Orca's BotRow: the subtitle is the bot's latest line (the
+ * agent's own text, raw), the age sits on the name line in Orca's
+ * short form and belongs to that line, the working spinner rides
+ * the row's trailing edge, and the selected bot carries Orca's
+ * fold strip at its right edge — the control that folds its chat
+ * tree, with the tree's live-status summary while folded.
  */
 function BotRow(props: {
   bot: BotSummary
@@ -3177,7 +3208,9 @@ function BotRow(props: {
   unread: boolean
   busy: boolean
   attention: BotAttention
+  /** The row's subtitle line (botRowLine's text). */
   activity: string
+  /** The subtitle line's own age, short form; '' when the line has none. */
   age: string
   /** The bot's uploaded picture as a data URL, when it has one. */
   avatarSrc?: string | null
@@ -3186,6 +3219,20 @@ function BotRow(props: {
   onHoverEnd?: () => void
   /** Sidebar drag reorder (batch G, F6): the row is the drag source. */
   dragProps?: React.HTMLAttributes<HTMLElement>
+  /**
+   * The chat-tree fold strip (batch AK, Orca's BotRowFoldToggle),
+   * present on the selected bot only — Manta's tree hangs off the
+   * selected row (batch AG), so the strip does too. The strip
+   * carries one mark: the tree's most urgent live state, or the
+   * bot's own working mark (Orca parks the working mark here, not
+   * beside the name).
+   */
+  fold?: {
+    closed: boolean
+    onToggle: () => void
+    /** The strip's one live mark, most urgent first. */
+    mark: 'attention' | 'failed' | 'working' | null
+  } | null
 }): React.JSX.Element {
   const { bot } = props
   /**
@@ -3216,7 +3263,7 @@ function BotRow(props: {
       data-worktree-card-surface=""
       {...(props.selected ? { 'data-worktree-card-active': 'primary' as const } : {})}
       className={cn(
-        'bot-item relative ml-1 flex w-[calc(100%-4px)] cursor-pointer items-start overflow-hidden rounded-lg border border-transparent pr-1.5 text-left outline-none select-none',
+        'bot-item group relative ml-1 flex w-[calc(100%-4px)] cursor-pointer items-start overflow-hidden rounded-lg border border-transparent pr-1.5 text-left outline-none select-none',
         !props.selected && 'worktree-sidebar-card-hover',
         bot.paused && 'opacity-60'
       )}
@@ -3233,12 +3280,10 @@ function BotRow(props: {
                 <CircleHelp className="size-3 text-agent-question" />
               )}
               {props.attention === 'auth' && (
-                <CircleAlert className="size-3 text-destructive" />
+                <CircleAlert className="size-3 text-muted-foreground" />
               )}
               {props.attention === 'failed' && (
-                <span className="flex size-3 items-center justify-center rounded-full bg-destructive text-destructive-foreground">
-                  <X className="size-2" strokeWidth={3.5} />
-                </span>
+                <span className="block size-1.5 rounded-full bg-red-500" />
               )}
               {props.attention === 'limit' && (
                 <span className="flex size-3 items-center justify-center rounded-full bg-status-warning text-black">
@@ -3263,12 +3308,10 @@ function BotRow(props: {
             >
               {bot.name}
             </span>
-            {props.busy && (
-              <span
-                className="size-3 shrink-0 animate-spin rounded-full border-[1.5px] border-agent-working/35 border-t-agent-working"
-                role="img"
-                aria-label={translate('作業中')}
-              />
+            {props.age && (
+              <span className="ml-auto shrink-0 text-3xs leading-none text-muted-foreground tabular-nums">
+                {props.age}
+              </span>
             )}
           </span>
           <span className="truncate text-xs leading-4 text-muted-foreground">
@@ -3276,9 +3319,64 @@ function BotRow(props: {
           </span>
         </span>
       </span>
-      {props.age && (
-        <span className="shrink-0 pt-2.5 pr-0.5 text-3xs leading-none text-muted-foreground tabular-nums">
-          {props.age}
+      {props.busy && !props.fold && (
+        <span
+          className="mt-2.5 mr-0.5 size-3 shrink-0 animate-spin rounded-full border-[1.5px] border-agent-working/35 border-t-agent-working"
+          role="img"
+          aria-label={translate('作業中')}
+        />
+      )}
+      {props.fold && (
+        <span
+          role="button"
+          tabIndex={0}
+          aria-label={
+            props.fold.closed
+              ? translate('{name} を展開', { name: bot.name })
+              : translate('{name} を折りたたむ', { name: bot.name })
+          }
+          aria-expanded={!props.fold.closed}
+          title={
+            props.fold.closed
+              ? translate('{name} を展開', { name: bot.name })
+              : translate('{name} を折りたたむ', { name: bot.name })
+          }
+          onClick={(e) => {
+            e.stopPropagation()
+            props.fold?.onToggle()
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              e.stopPropagation()
+              props.fold?.onToggle()
+            }
+          }}
+          className="-mt-1.25 -mr-1.5 -mb-1.25 flex min-w-6 shrink-0 cursor-pointer flex-col items-center justify-start gap-0.5 self-stretch px-1 pt-2 text-muted-foreground hover:text-foreground"
+        >
+          {props.fold.mark === 'attention' && (
+            <CircleHelp className="size-3 shrink-0 text-agent-question" />
+          )}
+          {props.fold.mark === 'failed' && (
+            <span className="block size-1.5 shrink-0 rounded-full bg-red-500" />
+          )}
+          {props.fold.mark === 'working' && (
+            <span
+              className="size-3 shrink-0 animate-spin rounded-full border-[1.5px] border-agent-working/35 border-t-agent-working"
+              role="img"
+              aria-label={translate('作業中')}
+            />
+          )}
+          <span className="flex size-4 items-center justify-center">
+            <ChevronDown
+              className={cn(
+                'size-3.5 shrink-0 transition-transform',
+                props.fold.closed
+                  ? '-rotate-90'
+                  : 'opacity-0 group-hover:opacity-100'
+              )}
+            />
+          </span>
         </span>
       )}
     </button>
@@ -4284,16 +4382,19 @@ function BotPanel(props: {
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
     (item) => item.group === 'needs_you'
   ).length
-  const tabs: { id: PanelTab; label: string; Icon: typeof Activity; badge?: number }[] = [
+  const tabs: { id: PanelTab; label: string; Icon: typeof House; badge?: number }[] = [
     {
+      // Batch AK extension: Orca's bot-page strip names this tab
+      // Home (House icon) — it IS the bot's home (items, gates,
+      // automations, workers), not an activity feed.
       id: 'activity',
-      label: translate('アクティビティ'),
-      Icon: Activity,
+      label: translate('ホーム'),
+      Icon: House,
       badge: props.needCount + needsYouItems
     },
     {
       id: 'chats',
-      label: translate('会話'),
+      label: translate('チャット'),
       Icon: MessagesSquare,
       badge: props.chats.filter((chat) => chat.busy).length
     }
@@ -4302,6 +4403,14 @@ function BotPanel(props: {
     b.createdAt.localeCompare(a.createdAt)
   )
   const inSettings = props.place === 'settings'
+  // The Chats tab's search field (batch AK extension; Orca's
+  // BotChatsPanel opens with one — Manta's list is this bot's chats,
+  // so the filter is local to them).
+  const [chatsQuery, setChatsQuery] = useState('')
+  const chatsNeedle = chatsQuery.trim().toLowerCase()
+  const shownPanelChats = chatsNeedle
+    ? props.chats.filter((chat) => chat.title.toLowerCase().includes(chatsNeedle))
+    : props.chats
   return (
     <aside
       className="bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar"
@@ -4395,9 +4504,10 @@ function BotPanel(props: {
                   <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full bg-agent-question ring-2 ring-sidebar" />
                 ) : props.failed || props.attention === 'auth' ? (
                   <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full bg-destructive ring-2 ring-sidebar" />
-                ) : props.busy ? (
-                  <span className="absolute -right-1 -bottom-1 size-2.5 animate-pulse rounded-full bg-agent-working ring-2 ring-sidebar" />
-                ) : (
+                ) : props.busy ? null : (
+                  // Orca's panel header leaves the picture's corner
+                  // empty while the bot works — the line under the
+                  // name already says it (batch AK extension).
                   <span className="absolute -right-1 -bottom-1 size-2.5 rounded-full border-2 border-muted-foreground/50 bg-sidebar" />
                 )}
               </span>
@@ -4527,8 +4637,13 @@ function BotPanel(props: {
         {props.tab === 'chats' && (
           <div className="flex flex-col gap-1">
             <div className="flex items-center gap-1.5 px-2 pb-1">
-              <span className="flex-1 text-xs font-medium text-muted-foreground">
-                {translate('会話ツリー')}</span>
+              <Input
+                className="h-7 flex-1 text-[13px]"
+                value={chatsQuery}
+                onChange={(event) => setChatsQuery(event.target.value)}
+                placeholder={translate('チャットを検索')}
+                aria-label={translate('チャットを検索')}
+              />
               <Button size="xs" variant="outline" onClick={props.onCreateChat}>
                 <Plus className="size-3.5" />
                 {translate('サイド会話')}</Button>
@@ -4543,13 +4658,13 @@ function BotPanel(props: {
                   : 'text-muted-foreground hover:text-foreground'
               )}
             >
-              <MessageSquare className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{translate('ホーム会話')}</span>
+              <House className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{translate('Home Chat')}</span>
               {props.busy && (
                 <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
               )}
             </button>
-            {props.chats.map((chat) => (
+            {shownPanelChats.map((chat) => (
               <div
                 key={chat.id}
                 className={cn(
@@ -5199,6 +5314,17 @@ function UsageStrip(props: {
  * stands; this is the chats-tree use the AE audit found
  * unclassified inside it.
  */
+/**
+ * The selected bot's conversation tree (batch AG, AE #2; anatomy
+ * aligned in batch AK): Orca's BotSidebarChats rows — h-6, text-xs,
+ * a small origin icon, the title, and the row's own short time at
+ * the trailing edge. The tree starts directly with the Home Chat
+ * row: Orca has no section label here (the fold control is the bot
+ * row's strip, batch AK), and neither does Manta now. Workers stay
+ * a flat group after the chats — Manta's dispatch records carry no
+ * dispatching-chat id, so Orca's per-chat nesting is an owner
+ * decision, not an anatomy port (BENCHMARK §36).
+ */
 function BotSidebarTree(props: {
   bot: BotSummary
   chats: BotChatSummary[]
@@ -5209,13 +5335,18 @@ function BotSidebarTree(props: {
   mainBusy: boolean
   chatBusy: Record<string, boolean>
   unread: Record<string, boolean>
-  closed: boolean
-  onToggleClosed: () => void
+  /** The home conversation's last activity (epoch ms), for its row's time. */
+  homeAt: number | null
+  /** Worker ids with a prompt parked on the owner (approval/question). */
+  workerAsking: Record<string, boolean>
+  /** The Bots view's hide-sleeping-workers filter (batch AK). */
+  hideSleepingWorkers: boolean
   olderShown: boolean
   onToggleOlder: () => void
-  /** Extra worker rows past Orca's caps, paged in by the show-more row. */
+  /** Extra worker pages past the caps, in show-more steps. */
   workerExtra: number
   onShowMoreWorkers: () => void
+  onShowFewerWorkers: () => void
   onActivate: (tab: ConversationTabId) => void
   onOpenGroup: (groupId: string) => void
 }): React.JSX.Element {
@@ -5241,28 +5372,29 @@ function BotSidebarTree(props: {
   const olderChats = sortedChats.filter(
     (chat) => !recentChats.includes(chat)
   )
-  // Orca's chat-tree caps: at most 5 running and the newest 2
-  // finished show before the show-more row; each press of it pages
-  // both windows open by 8.
+  // Orca's worker window: running workers always show, the newest
+  // 2 finished join them, and each show-more step opens the window
+  // by 8 (botTreeWorkerWindow). The hide-sleeping filter drops the
+  // settled rows before the window applies.
   const byRecency = (a: WorkerSummary, b: WorkerSummary): number =>
     b.updatedAt.localeCompare(a.updatedAt)
-  const runningWorkers = props.workers
-    .filter((worker) => worker.status === 'running')
-    .sort(byRecency)
-  const finishedWorkers = props.workers
-    .filter((worker) => worker.status !== 'running')
-    .sort(byRecency)
-  const shownWorkers = [
-    ...runningWorkers.slice(0, 5 + props.workerExtra),
-    ...finishedWorkers.slice(0, 2 + props.workerExtra)
-  ]
-  const hiddenWorkerCount = props.workers.length - shownWorkers.length
+  const orderedWorkers = [
+    ...props.workers.filter((worker) => worker.status === 'running').sort(byRecency),
+    ...props.workers.filter((worker) => worker.status !== 'running').sort(byRecency)
+  ].filter(
+    (worker) => !props.hideSleepingWorkers || worker.status === 'running'
+  )
+  const workerWindow = botTreeWorkerWindow(
+    orderedWorkers,
+    (worker) => worker.status === 'running',
+    props.workerExtra
+  )
   const memberGroups = props.groups.filter((group) =>
     group.memberBotIds.includes(bot.id)
   )
   const rowClass = (active: boolean): string =>
     cn(
-      'flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px]',
+      'flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs',
       active
         ? 'bg-sidebar-accent font-medium text-foreground'
         : 'text-muted-foreground hover:text-foreground'
@@ -5277,122 +5409,152 @@ function BotSidebarTree(props: {
     if (unseen) return <span className="size-1.5 shrink-0 rounded-full bg-primary" />
     return null
   }
+  const time = (at: number): React.JSX.Element => (
+    <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
+      {shortAge(at)}
+    </span>
+  )
+  const workerStateIcon = (worker: WorkerSummary): React.JSX.Element => {
+    if (props.workerAsking[worker.id]) {
+      return <CircleHelp className="size-3.5 shrink-0 text-agent-question" />
+    }
+    if (worker.status === 'running') {
+      return (
+        <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+      )
+    }
+    if (worker.lastTask?.status === 'failed') {
+      return <CircleX className="size-3.5 shrink-0 text-destructive" />
+    }
+    if (worker.lastTask) {
+      return <span className="size-2 shrink-0 rounded-full bg-emerald-500" />
+    }
+    return <span className="size-2 shrink-0 rounded-full bg-muted-foreground/40" />
+  }
+  const workerMeta = (worker: WorkerSummary): React.JSX.Element | null => {
+    if (props.workerAsking[worker.id]) {
+      return (
+        <span className="shrink-0 text-3xs text-agent-question">
+          {translate('対応が必要')}
+        </span>
+      )
+    }
+    if (worker.status === 'running' && worker.lastTask) {
+      return (
+        <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
+          {formatElapsedDuration(Date.parse(worker.lastTask.createdAt), now)}
+        </span>
+      )
+    }
+    return time(Date.parse(worker.updatedAt))
+  }
   return (
     <div className="bot-chat-tree pb-1">
       <button
         type="button"
-        aria-expanded={!props.closed}
-        onClick={props.onToggleClosed}
-        className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
+        className={rowClass(props.activeTab === 'main' && !props.activeGroupId)}
+        onClick={() => props.onActivate('main')}
       >
-        {props.closed ? (
-          <ChevronRight className="size-3.5 shrink-0" />
-        ) : (
-          <ChevronDown className="size-3.5 shrink-0" />
-        )}
-        {translate('会話ツリー')}
+        <House className="size-3.5 shrink-0" />
+        <span className="min-w-0 flex-1 truncate">{translate('Home Chat')}</span>
+        {dot('main', props.mainBusy)}
+        {props.homeAt !== null && time(props.homeAt)}
       </button>
-      {!props.closed && (
-        <>
-          <button
-            type="button"
-            className={rowClass(props.activeTab === 'main' && !props.activeGroupId)}
-            onClick={() => props.onActivate('main')}
-          >
-            <MessageSquare className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{translate('ホーム会話')}</span>
-            {dot('main', props.mainBusy)}
-          </button>
-          {recentChats.map((chat) => (
-            <button
-              key={chat.id}
-              type="button"
-              className={rowClass(isActiveChat(chat))}
-              onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
-            >
-              <MessagesSquare className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-              {dot(
-                { kind: 'chat', id: chat.id },
-                props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
-              )}
-            </button>
-          ))}
-          {olderChats.length > 0 && (
-            <button
-              type="button"
-              aria-expanded={props.olderShown}
-              onClick={props.onToggleOlder}
-              className="flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px] text-muted-foreground hover:text-foreground"
-            >
-              {props.olderShown
-                ? translate('古い会話を隠す')
-                : translate('古い会話を表示 ({count})', {
-                    count: String(olderChats.length)
-                  })}
-            </button>
+      {recentChats.map((chat) => (
+        <button
+          key={chat.id}
+          type="button"
+          className={rowClass(isActiveChat(chat))}
+          onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
+        >
+          <MessageSquare className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+          {dot(
+            { kind: 'chat', id: chat.id },
+            props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
           )}
-          {props.olderShown &&
-            olderChats.map((chat) => (
-              <button
-                key={chat.id}
-                type="button"
-                className={rowClass(isActiveChat(chat))}
-                onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
-              >
-                <MessagesSquare className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-                <span className="shrink-0 text-[11px] text-muted-foreground/70">
-                  {relativeAge(Date.parse(chat.updatedAt))}
-                </span>
-              </button>
-            ))}
-          {shownWorkers.map((worker) => (
-            <button
-              key={worker.id}
-              type="button"
-              className={rowClass(
-                props.activeTab !== 'main' &&
-                  props.activeTab.kind === 'worker' &&
-                  props.activeTab.id === worker.id
-              )}
-              onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
-            >
-              <Workflow className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{worker.workerName}</span>
-              {dot(
-                { kind: 'worker', id: worker.id },
-                worker.status === 'running'
-              )}
-            </button>
-          ))}
-          {hiddenWorkerCount > 0 && (
-            <button
-              type="button"
-              onClick={props.onShowMoreWorkers}
-              className="flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-7 text-left text-[13px] text-muted-foreground hover:text-foreground"
-            >
-              {translate('ワーカーをさらに表示 ({count})', {
-                count: String(hiddenWorkerCount)
+          {time(Date.parse(chat.updatedAt))}
+        </button>
+      ))}
+      {olderChats.length > 0 && (
+        <button
+          type="button"
+          aria-expanded={props.olderShown}
+          onClick={props.onToggleOlder}
+          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          {props.olderShown
+            ? translate('古い項目を隠す')
+            : translate('古い{count}件を表示', {
+                count: String(olderChats.length)
               })}
-            </button>
-          )}
-          {memberGroups.map((group) => (
-            <button
-              key={group.id}
-              type="button"
-              className={rowClass(props.activeGroupId === group.id)}
-              onClick={() => props.onOpenGroup(group.id)}
-            >
-              <Users className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{group.name}</span>
-              {group.busy && (
-                <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
-              )}
-            </button>
-          ))}
-        </>
+        </button>
       )}
+      {props.olderShown &&
+        olderChats.map((chat) => (
+          <button
+            key={chat.id}
+            type="button"
+            className={rowClass(isActiveChat(chat))}
+            onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
+          >
+            <MessageSquare className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+            {time(Date.parse(chat.updatedAt))}
+          </button>
+        ))}
+      {workerWindow.shown.map((worker) => (
+        <button
+          key={worker.id}
+          type="button"
+          className={rowClass(
+            props.activeTab !== 'main' &&
+              props.activeTab.kind === 'worker' &&
+              props.activeTab.id === worker.id
+          )}
+          onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
+        >
+          {workerStateIcon(worker)}
+          <span className="min-w-0 flex-1 truncate">
+            {worker.lastTask?.task.split('\n')[0] || worker.workerName}
+          </span>
+          {workerMeta(worker)}
+        </button>
+      ))}
+      {workerWindow.hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={props.onShowMoreWorkers}
+          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          {translate('さらに {count} 件のワーカーを表示', {
+            count: String(workerWindow.nextStepCount)
+          })}
+        </button>
+      )}
+      {props.workerExtra > 0 && (
+        <button
+          type="button"
+          onClick={props.onShowFewerWorkers}
+          className="flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs text-muted-foreground hover:text-foreground"
+        >
+          {translate('表示数を減らす')}
+        </button>
+      )}
+      {memberGroups.map((group) => (
+        <button
+          key={group.id}
+          type="button"
+          className={rowClass(props.activeGroupId === group.id)}
+          onClick={() => props.onOpenGroup(group.id)}
+        >
+          <Users className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{group.name}</span>
+          {group.busy && (
+            <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+          )}
+        </button>
+      ))}
     </div>
   )
 }
@@ -5407,11 +5569,17 @@ function ConversationTabs(props: {
   mainBusy: boolean
   chatBusy: Record<string, boolean>
   unread: Record<string, boolean>
+  /** Batch AK extension: tabs whose conversation is parked on the
+   * owner (a pending approval/question), keyed like `unread` — Orca
+   * marks such a tab with its yellow AttentionDot. */
+  attention: Record<string, boolean>
   onActivate: (tab: ConversationTabId) => void
   onClose: (ref: ConversationTabRef) => void
   /** Drag reorder (batch AG, AE #10): move a tab to an open-set index. */
   onReorder: (ref: ConversationTabRef, toIndex: number) => void
   onNew: () => void
+  /** Batch AK: the sidebar toggle at the bar's left edge (Orca's titlebar toggle, Cmd+B's visible twin). */
+  onToggleSidebar?: () => void
 }): React.JSX.Element {
   const { bot } = props
   const activeKey = tabIdKey(props.activeTab)
@@ -5428,6 +5596,7 @@ function ConversationTabs(props: {
     const key = tabIdKey(tab)
     const isActive = key === activeKey
     const unread = (props.unread[tabUnreadKey(bot.name, tab)] ?? false) && !isActive
+    const attention = props.attention[tabUnreadKey(bot.name, tab)] ?? false
     const closable = tab !== 'main'
     // The open-set index a drop on this tab means (batch AG): main
     // is the pinned slot before the set, so dropping on it is
@@ -5500,7 +5669,9 @@ function ConversationTabs(props: {
         >
           {label}
         </span>
-        {running ? (
+        {attention ? (
+          <span className="size-1.5 shrink-0 rounded-full bg-status-warning" />
+        ) : running ? (
           <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
         ) : unread ? (
           <span className="size-1.5 shrink-0 rounded-full bg-primary" />
@@ -5531,29 +5702,67 @@ function ConversationTabs(props: {
       role="tablist"
       aria-label={translate('会話タブ')}
     >
-      {renderTab('main', translate('ホーム会話'), MessageSquare, props.mainBusy)}
-      {props.tabs.map((tab) => {
-        if (tab.kind === 'chat') {
-          const chat = props.chats.find((row) => row.id === tab.id)
-          return renderTab(
-            tab,
-            chat?.title ?? translate('サイド会話'),
-            MessagesSquare,
-            props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
-          )
+      {props.onToggleSidebar && (
+        <button
+          type="button"
+          aria-label={translate('サイドバーを切り替え')}
+          title={translate('サイドバーを切り替え')}
+          onClick={props.onToggleSidebar}
+          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+        >
+          <PanelLeft className="size-4" />
+        </button>
+      )}
+      {(() => {
+        // Batch AK extension: Orca's strip separates its tabs with
+        // thin dividers that step aside around the selected pill.
+        const entries: { key: string; active: boolean; node: React.JSX.Element }[] = [
+          {
+            key: 'main',
+            active: activeKey === 'main',
+            node: renderTab('main', translate('Home Chat'), MessageSquare, props.mainBusy)
+          }
+        ]
+        for (const tab of props.tabs) {
+          let node: React.JSX.Element
+          if (tab.kind === 'chat') {
+            const chat = props.chats.find((row) => row.id === tab.id)
+            node = renderTab(
+              tab,
+              chat?.title ?? translate('サイド会話'),
+              MessagesSquare,
+              props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
+            )
+          } else if (tab.kind === 'worker') {
+            const worker = props.workers.find((row) => row.id === tab.id)
+            node = renderTab(
+              tab,
+              worker?.workerName ?? translate('ワーカー'),
+              Workflow,
+              worker?.status === 'running'
+            )
+          } else {
+            const group = props.groups.find((row) => row.id === tab.id)
+            node = renderTab(tab, group?.name ?? tab.id, Users, group?.busy ?? false)
+          }
+          entries.push({ key: tabIdKey(tab), active: tabIdKey(tab) === activeKey, node })
         }
-        if (tab.kind === 'worker') {
-          const worker = props.workers.find((row) => row.id === tab.id)
-          return renderTab(
-            tab,
-            worker?.workerName ?? translate('ワーカー'),
-            Workflow,
-            worker?.status === 'running'
-          )
-        }
-        const group = props.groups.find((row) => row.id === tab.id)
-        return renderTab(tab, group?.name ?? tab.id, Users, group?.busy ?? false)
-      })}
+        return entries.map((entry, index) => (
+          <Fragment key={entry.key}>
+            {index > 0 && (
+              <span
+                aria-hidden
+                data-tab-divider=""
+                className={cn(
+                  'h-4 w-px shrink-0 bg-border',
+                  (entry.active || entries[index - 1].active) && 'opacity-0'
+                )}
+              />
+            )}
+            {entry.node}
+          </Fragment>
+        ))
+      })()}
       <button
         type="button"
         aria-label={translate('サイド会話を追加')}
@@ -9021,6 +9230,17 @@ export default function App(): React.JSX.Element {
   const [unread, setUnread] = useState<Record<string, boolean>>({})
   /** Last session/worker activity per bot, for the sidebar's age. */
   const [lastActivity, setLastActivity] = useState<Record<string, number>>({})
+  /**
+   * Batch AK: each bot's newest assistant line as committed by the
+   * live event stream (the sidebar row's subtitle between list
+   * refreshes; botSummary's latestLine is the stored equivalent).
+   * The streaming buffer itself lives in a ref — only the finished
+   * turn's text becomes the row's line, as in Orca.
+   */
+  const [liveLines, setLiveLines] = useState<
+    Record<string, { text: string; at: number }>
+  >({})
+  const streamTextRef = useRef<Record<string, string>>({})
   /** Approval cards whose detail block is expanded, by request id. */
   const [approvalDetailsOpen, setApprovalDetailsOpen] = useState<Record<string, boolean>>(
     {}
@@ -9163,6 +9383,47 @@ export default function App(): React.JSX.Element {
   const [appearanceFontCustom, setAppearanceFontCustom] = useState('')
   /** The sidebar's in-place search text; null while search is closed (G7). */
   const [sidebarQuery, setSidebarQuery] = useState<string | null>(null)
+  /**
+   * Batch AK: the Bots section's sort/filter view (Orca's
+   * bot-sidebar-view), persisted across runs like the tree folds.
+   */
+  const [sidebarView, setSidebarView] = useState<BotSidebarView>(() => {
+    try {
+      return normalizeBotSidebarView(
+        JSON.parse(window.localStorage.getItem('manta.sidebar.botView') ?? 'null')
+      )
+    } catch {
+      return normalizeBotSidebarView(null)
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'manta.sidebar.botView',
+        JSON.stringify(sidebarView)
+      )
+    } catch {
+      // A full or unavailable store: the view lives for the run only.
+    }
+  }, [sidebarView])
+  /** The Bots section's own fold (batch AK: the header title is the toggle). */
+  const [botsSectionClosed, setBotsSectionClosed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('manta.sidebar.botsClosed') === '1'
+    } catch {
+      return false
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'manta.sidebar.botsClosed',
+        botsSectionClosed ? '1' : '0'
+      )
+    } catch {
+      // A full or unavailable store: the fold lives for the run only.
+    }
+  }, [botsSectionClosed])
   /** Sidebar drag reorder (F6): the dragged bot and the row under the pointer. */
   const [dragBotName, setDragBotName] = useState<string | null>(null)
   const [dropTargetName, setDropTargetName] = useState<string | null>(null)
@@ -9918,7 +10179,9 @@ export default function App(): React.JSX.Element {
         setUnread((prev) => ({ ...prev, [botName]: true }))
       }
       if (event.type === 'user_message') {
-        // A new turn started: the bot's last failure is superseded.
+        // A new turn started: the bot's last failure is superseded,
+        // and any uncommitted stream buffer belongs to the old turn.
+        streamTextRef.current[botName] = ''
         setFailures((prev) => {
           if (!prev[botName]) return prev
           const next = { ...prev }
@@ -9983,6 +10246,10 @@ export default function App(): React.JSX.Element {
           [botName]: { items: event.items, held: event.held }
         }))
       } else if (event.type === 'text') {
+        // The sidebar row's live line buffer (batch AK): the finished
+        // turn's text becomes the bot's latest line at turn_end.
+        streamTextRef.current[botName] =
+          (streamTextRef.current[botName] ?? '') + event.text
         setMessages((prev) => {
           const list = [...(prev[botName] ?? [])]
           const last = list[list.length - 1]
@@ -10046,6 +10313,12 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'conversation_cleared') {
         // `/clear`: the pane starts fresh; the old conversation is
         // archived on disk in the bot's folder.
+        delete streamTextRef.current[botName]
+        setLiveLines((prev) => {
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         setMessages((prev) => ({ ...prev, [botName]: [] }))
         setPlans((prev) => {
           const next = { ...prev }
@@ -10140,6 +10413,16 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'permission_rules') {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
+        // Commit the turn's streamed text as the bot's latest line
+        // for the sidebar row (batch AK).
+        const streamed = streamTextRef.current[botName]
+        delete streamTextRef.current[botName]
+        if (streamed && streamed.trim()) {
+          setLiveLines((prev) => ({
+            ...prev,
+            [botName]: { text: streamed, at: Date.now() }
+          }))
+        }
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setActivities((prev) => {
           const next = { ...prev }
@@ -10742,6 +11025,43 @@ export default function App(): React.JSX.Element {
     return list
   })()
 
+  // Batch AK extension: which of the current bot's tabs are parked
+  // on the owner — a pending approval or question in that
+  // conversation (worker tabs: a prompt parked by that worker).
+  const currentTabAttention: Record<string, boolean> = (() => {
+    if (!current) return {}
+    const out: Record<string, boolean> = {}
+    const mark = (tab: ConversationTabId, on: boolean): void => {
+      if (on) out[tabUnreadKey(current.name, tab)] = true
+    }
+    mark(
+      'main',
+      (approvals[current.name]?.length ?? 0) > 0 ||
+        (questions[current.name]?.length ?? 0) > 0
+    )
+    for (const tab of currentOpenTabs) {
+      if (tab.kind === 'chat') {
+        const key = `${current.name}\n${tab.id}`
+        mark(
+          tab,
+          (chatApprovals[key]?.length ?? 0) > 0 || (chatQuestions[key]?.length ?? 0) > 0
+        )
+      } else if (tab.kind === 'worker') {
+        mark(
+          tab,
+          (workerPrompts[current.name] ?? []).some((prompt) => prompt.workerId === tab.id)
+        )
+      } else {
+        mark(
+          tab,
+          (groupApprovals[tab.id]?.length ?? 0) > 0 ||
+            (groupQuestions[tab.id]?.length ?? 0) > 0
+        )
+      }
+    }
+    return out
+  })()
+
   // A side chat's catalog loads when the chat opens (batch N).
   const currentChatBotName = current?.name ?? null
   const currentChatIdForCatalog = currentChat?.id ?? null
@@ -11311,6 +11631,20 @@ export default function App(): React.JSX.Element {
       toast.error(err instanceof Error ? err.message : String(err))
       void refresh()
     }
+  }
+
+  /**
+   * Open the new-bot dialog (batch AK: the Bots header's + menu is
+   * the entry now, Orca's shape). Each opening starts from the
+   * default account choice (new login); picking an existing account
+   * is a deliberate act inside the dialog, not a leftover.
+   */
+  const openNewBotDialog = (importMode: boolean): void => {
+    setAccountChoice(NEW_ACCOUNT)
+    setNewAvatar(null)
+    setCreateMode('create')
+    setShowForm(true)
+    if (importMode) enterImportMode()
   }
 
   /** The row menu's mute toggle: the record flag the delivery decision reads. */
@@ -12764,6 +13098,97 @@ export default function App(): React.JSX.Element {
     // status, instead of borrowed identity.
     return bot.purpose ?? translate('待機中')
   }
+
+  /**
+   * Batch AK: the sidebar row's subtitle, Orca's bot-row line
+   * priority — what needs the owner first (the same summaries
+   * botActivity leads with), then the running turn's live activity
+   * text, then the bot's own latest line (raw, markdown and all —
+   * Orca does not strip it in the row), then the state fallbacks.
+   * The returned `at` is the line's own time, the age the row shows
+   * beside the name; state lines carry no age, as in Orca.
+   */
+  const botRowLine = (bot: BotSummary): { text: string; at: number | null } => {
+    if (bot.paused) return { text: translate('一時停止中'), at: null }
+    if ((approvals[bot.name] ?? []).length > 0) {
+      return { text: translate('承認待ちです'), at: null }
+    }
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'approval')) {
+      return { text: translate('ワーカーの承認待ちです'), at: null }
+    }
+    if ((questions[bot.name] ?? []).length > 0) {
+      return { text: translate('回答待ちです'), at: null }
+    }
+    if ((workerPrompts[bot.name] ?? []).some((prompt) => prompt.kind === 'question')) {
+      return { text: translate('ワーカーの回答待ちです'), at: null }
+    }
+    const activity = activities[bot.name]
+    if (busy[bot.name] && activity) {
+      const at = lastActivity[bot.name] ?? null
+      if (activity.kind === 'working' && activity.text) {
+        return { text: activity.text, at }
+      }
+      if (activity.kind === 'retrying') {
+        return {
+          text: activity.text
+            ? translate('再試行中： {text}', { text: activity.text })
+            : translate('再試行中…'),
+          at
+        }
+      }
+      if (activity.kind === 'thinking') {
+        return { text: translate('考え中…'), at }
+      }
+    }
+    const live = liveLines[bot.name]
+    const stored = bot.latestLine
+    const line = live && (!stored || live.at >= stored.at) ? live : stored
+    if (line) return { text: line.text, at: line.at }
+    if (busy[bot.name]) return { text: translate('作業中…'), at: null }
+    if (!bot.loginStatus.loggedIn) return { text: translate('未ログイン'), at: null }
+    return { text: bot.purpose ?? translate('待機中'), at: null }
+  }
+
+  /**
+   * Batch AK: the Bots list as the section shows it — Orca's
+   * arrangement (the sidebar view's sort + hide filters over the
+   * stored order) or, while the search field is open, the matches
+   * (name or purpose, Orca's search fields). A bot counts as asleep
+   * when it is paused or has never spoken and is not working — the
+   * states in which Manta holds no live session for it.
+   */
+  const sidebarSignals = new Map<string, BotSidebarSignals>()
+  bots.forEach((bot, index) => {
+    const attention = botAttention(bot)
+    const lineAt = Math.max(
+      bot.latestLine?.at ?? 0,
+      liveLines[bot.name]?.at ?? 0,
+      lastActivity[bot.name] ?? 0
+    )
+    sidebarSignals.set(bot.name, {
+      attention: attention !== null && attention !== 'sleeping',
+      unread: unread[bot.name] ?? false,
+      working: busy[bot.name] ?? false,
+      asleep:
+        bot.paused ||
+        (!(busy[bot.name] ?? false) && !bot.latestLine && !liveLines[bot.name]),
+      paused: bot.paused,
+      open: bot.name === selected,
+      lastActivityAt: lineAt,
+      manualIndex: index
+    })
+  })
+  const sidebarSearchText = sidebarQuery?.trim().toLowerCase() ?? ''
+  const sidebarBots =
+    sidebarQuery === null
+      ? arrangeBotSidebarEntries(bots, sidebarSignals, sidebarView)
+      : bots.filter(
+          (bot) =>
+            bot.name.toLowerCase().includes(sidebarSearchText) ||
+            (bot.purpose ?? '').toLowerCase().includes(sidebarSearchText)
+        )
+  /** Collapse-all's direction: any open tree means the action folds all. */
+  const anyBotTreeOpen = bots.some((bot) => !(chatTreeClosed[bot.name] ?? false))
 
   /** Every bot waiting on the owner, for the Needs you section (A4(b)). */
   const needEntries: NeedEntry[] = []
@@ -14951,26 +15376,176 @@ export default function App(): React.JSX.Element {
               : {})
         }}
       >
-        <div className="flex h-11 shrink-0 items-center px-3">
-          <span className="text-[13px] font-semibold text-foreground">Manta</span>
+        {/* Batch AK: the app-level nav block. Orca's sidebar opens
+            with a palette search field and Tasks/Automations rows;
+            per use, the palette and the external-work-item Tasks
+            page are ADE surfaces Manta does not carry (structural
+            register #search, BENCHMARK §36), while Automations'
+            bot-relevant destination exists — the settings shell's
+            cross-bot 自動化 page — so its row stands here in Orca's
+            anatomy. The duplicate in-sidebar "Manta" heading that
+            used to sit above this is gone: the window title already
+            names the app (owner screenshot, 2026-12-08). */}
+        <div className="shrink-0 px-1 pt-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsPage('automations')
+              setView('settings')
+            }}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-[13px] text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+          >
+            <CalendarClock className="size-4 shrink-0" />
+            {translate('自動化')}
+          </button>
         </div>
         <div className="bot-sidebar-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-2">
-          {sidebarQuery === null ? (
-            <div className="flex h-8 items-center px-2">
-              <span className="flex-1 text-xs font-semibold text-muted-foreground/80">
-                Bots
-              </span>
-              <button
-                type="button"
-                aria-label={translate('Bot を検索')}
-                title={translate('Bot を検索')}
-                className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
-                onClick={() => setSidebarQuery('')}
-              >
-                <Search className="size-3.5" />
-              </button>
-            </div>
-          ) : (
+          <div className="flex h-8 items-center px-2">
+            <button
+              type="button"
+              aria-expanded={!botsSectionClosed}
+              aria-label={
+                botsSectionClosed
+                  ? translate('Bot を展開')
+                  : translate('Bot を折りたたむ')
+              }
+              onClick={() => setBotsSectionClosed((closed) => !closed)}
+              className="flex flex-1 items-center text-left text-xs font-semibold text-muted-foreground/80 hover:text-foreground"
+            >
+              Bots
+            </button>
+            <button
+              type="button"
+              aria-label={
+                anyBotTreeOpen
+                  ? translate('すべての Bot を折りたたむ')
+                  : translate('すべての Bot を展開')
+              }
+              title={
+                anyBotTreeOpen
+                  ? translate('すべての Bot を折りたたむ')
+                  : translate('すべての Bot を展開')
+              }
+              className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+              onClick={() => {
+                const closed = anyBotTreeOpen
+                setChatTreeClosed(
+                  Object.fromEntries(bots.map((bot) => [bot.name, closed]))
+                )
+              }}
+            >
+              {anyBotTreeOpen ? (
+                <ChevronsDownUp className="size-3.5" />
+              ) : (
+                <ChevronsUpDown className="size-3.5" />
+              )}
+            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={translate('Bot のオプション')}
+                  title={translate('Bot のオプション')}
+                  className="relative flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                >
+                  <SlidersHorizontal className="size-3.5" />
+                  {countActiveBotSidebarFilters(sidebarView) > 0 && (
+                    <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary" />
+                  )}
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-60">
+                <DropdownMenuLabel>{translate('並べ替え')}</DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  value={sidebarView.sortBy}
+                  onValueChange={(value) =>
+                    setSidebarView((view) =>
+                      normalizeBotSidebarView({ ...view, sortBy: value })
+                    )
+                  }
+                >
+                  {BOT_SIDEBAR_SORT_CHOICES.map((choice) => (
+                    <DropdownMenuRadioItem key={choice.value} value={choice.value}>
+                      {translate(choice.labelKey)}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuCheckboxItem
+                  checked={sidebarView.hidePausedBots}
+                  onCheckedChange={(checked) =>
+                    setSidebarView((view) => ({ ...view, hidePausedBots: checked }))
+                  }
+                >
+                  {translate('一時停止中の Bot を隠す')}
+                </DropdownMenuCheckboxItem>
+                <DropdownMenuCheckboxItem
+                  checked={sidebarView.hideSleepingBots}
+                  onCheckedChange={(checked) =>
+                    setSidebarView((view) => ({ ...view, hideSleepingBots: checked }))
+                  }
+                >
+                  {translate('スリープ中の Bot を隠す')}
+                </DropdownMenuCheckboxItem>
+                <DropdownMenuCheckboxItem
+                  checked={sidebarView.hideSleepingWorkers}
+                  onCheckedChange={(checked) =>
+                    setSidebarView((view) => ({
+                      ...view,
+                      hideSleepingWorkers: checked
+                    }))
+                  }
+                >
+                  {translate('スリープ中のワーカーを隠す')}
+                </DropdownMenuCheckboxItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <button
+              type="button"
+              aria-label={translate('Bot を検索')}
+              title={translate('Bot を検索')}
+              className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+              onClick={() => setSidebarQuery((query) => (query === null ? '' : null))}
+            >
+              <Search className="size-3.5" />
+            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={translate('新規 Bot またはグループ')}
+                  title={translate('新規 Bot またはグループ')}
+                  className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-60">
+                <DropdownMenuItem onSelect={() => openNewBotDialog(false)}>
+                  <Bot className="size-3.5" />
+                  {translate('新規 Bot')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => openNewBotDialog(true)}>
+                  <Download className="size-3.5" />
+                  {translate('他のアプリからインポート…')}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  disabled={bots.length < 2}
+                  onSelect={() => {
+                    setGroupName('')
+                    setGroupMembers([])
+                    setGroupError(null)
+                    setGroupDialogOpen(true)
+                  }}
+                >
+                  <Users className="size-3.5" />
+                  {translate('新規グループ')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+          {sidebarQuery !== null && (
             <div className="flex h-8 items-center gap-1 px-1">
               <Search className="size-3.5 shrink-0 text-muted-foreground" />
               <input
@@ -15010,12 +15585,11 @@ export default function App(): React.JSX.Element {
               ))}
             </div>
           )}
-          {(sidebarQuery === null
-            ? bots
-            : bots.filter((bot) =>
-                bot.name.toLowerCase().includes(sidebarQuery.trim().toLowerCase())
-              )
-          ).map((bot) => (
+          {!botsSectionClosed &&
+            sidebarBots.map((bot) => {
+              const line = botRowLine(bot)
+              const attention = botAttention(bot)
+              return (
             <Fragment key={bot.name}>
             <ContextMenu>
               <ContextMenuTrigger asChild>
@@ -15024,9 +15598,29 @@ export default function App(): React.JSX.Element {
                   selected={bot.name === selected}
                   unread={unread[bot.name] ?? false}
                   busy={busy[bot.name] ?? false}
-                  attention={botAttention(bot)}
-                  activity={botActivity(bot)}
-                  age={lastActivity[bot.name] ? relativeAge(lastActivity[bot.name]!) : ''}
+                  attention={attention}
+                  activity={line.text}
+                  age={line.at !== null ? shortAge(line.at) : ''}
+                  fold={
+                    bot.name === selected && sidebarQuery === null
+                      ? {
+                          closed: chatTreeClosed[bot.name] ?? false,
+                          onToggle: () =>
+                            setChatTreeClosed((prev) => ({
+                              ...prev,
+                              [bot.name]: !(prev[bot.name] ?? false)
+                            })),
+                          mark:
+                            attention === 'approval' || attention === 'question'
+                              ? ('attention' as const)
+                              : (busy[bot.name] ?? false)
+                                ? ('working' as const)
+                                : attention === 'failed'
+                                  ? ('failed' as const)
+                                  : null
+                        }
+                      : null
+                  }
                   avatarSrc={avatarSrcFor(bot)}
                   onSelect={() => {
                     // Picking a bot leaves any open group room: the
@@ -15036,7 +15630,11 @@ export default function App(): React.JSX.Element {
                   }}
                   onHover={handleRowHover}
                   onHoverEnd={handleRowHoverEnd}
-                  dragProps={{
+                  dragProps={
+                    // Orca's rule: rows drag only in the manual sort —
+                    // any other order is computed, not stored.
+                    sidebarView.sortBy === 'manual' && sidebarQuery === null
+                      ? {
                     draggable: true,
                     onDragStart: (e) => {
                       setDragBotName(bot.name)
@@ -15079,7 +15677,9 @@ export default function App(): React.JSX.Element {
                           ? 'inset 0 2px 0 0 var(--primary)'
                           : undefined
                     }
-                  }}
+                        }
+                      : undefined
+                  }
                 />
               </ContextMenuTrigger>
               <ContextMenuContent className="w-52">
@@ -15151,7 +15751,10 @@ export default function App(): React.JSX.Element {
                   {translate('Bot を削除')}</ContextMenuItem>
               </ContextMenuContent>
             </ContextMenu>
-            {sidebarQuery === null && bot.name === selected && current && (
+            {sidebarQuery === null &&
+              bot.name === selected &&
+              current &&
+              !(chatTreeClosed[bot.name] ?? false) && (
               <BotSidebarTree
                 bot={bot}
                 chats={chats[bot.name] ?? []}
@@ -15162,13 +15765,18 @@ export default function App(): React.JSX.Element {
                 mainBusy={busy[bot.name] ?? false}
                 chatBusy={chatBusy}
                 unread={tabUnread}
-                closed={chatTreeClosed[bot.name] ?? false}
-                onToggleClosed={() =>
-                  setChatTreeClosed((prev) => ({
-                    ...prev,
-                    [bot.name]: !(prev[bot.name] ?? false)
-                  }))
-                }
+                homeAt={Math.max(
+                  bot.latestLine?.at ?? 0,
+                  liveLines[bot.name]?.at ?? 0,
+                  lastActivity[bot.name] ?? 0
+                ) || null}
+                workerAsking={Object.fromEntries(
+                  (workerPrompts[bot.name] ?? []).map((prompt) => [
+                    prompt.workerId,
+                    true
+                  ])
+                )}
+                hideSleepingWorkers={sidebarView.hideSleepingWorkers}
                 olderShown={olderChatsShown[bot.name] ?? false}
                 onToggleOlder={() =>
                   setOlderChatsShown((prev) => ({
@@ -15180,7 +15788,13 @@ export default function App(): React.JSX.Element {
                 onShowMoreWorkers={() =>
                   setTreeWorkerCounts((prev) => ({
                     ...prev,
-                    [bot.name]: (prev[bot.name] ?? 0) + 8
+                    [bot.name]: (prev[bot.name] ?? 0) + 1
+                  }))
+                }
+                onShowFewerWorkers={() =>
+                  setTreeWorkerCounts((prev) => ({
+                    ...prev,
+                    [bot.name]: 0
                   }))
                 }
                 onActivate={(tab) => activateTab(bot.name, tab)}
@@ -15188,59 +15802,38 @@ export default function App(): React.JSX.Element {
               />
             )}
             </Fragment>
-          ))}
-          {botsLoaded && bots.length === 0 && (
-            <div className="bot-list-empty px-2 py-2 text-xs leading-relaxed text-muted-foreground">
-              {translate('Bot はまだありません。下のボタンから最初の Bot を作成できます。')}</div>
+              )
+            })}
+          {botsLoaded && bots.length === 0 && !botsSectionClosed && (
+            <>
+              <div className="bot-list-empty px-2 py-2 text-xs leading-relaxed text-muted-foreground">
+                {translate('Bot はまだありません。下のボタンから最初の Bot を作成できます。')}</div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="new-bot-button mt-1 w-full justify-start text-muted-foreground"
+                onClick={() => openNewBotDialog(false)}
+              >
+                <Plus className="size-4" />
+                {translate('新規 Bot')}</Button>
+            </>
           )}
-          {sidebarQuery !== null &&
-            bots.length > 0 &&
-            bots.every(
-              (bot) =>
-                !bot.name.toLowerCase().includes(sidebarQuery.trim().toLowerCase())
-            ) && (
-              <div className="px-2 py-2 text-xs text-muted-foreground">
-                {translate('「')}{sidebarQuery}{translate('」に一致する Bot はありません')}</div>
-            )}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="new-bot-button mt-1 w-full justify-start text-muted-foreground"
-            onClick={() => {
-              // Each opening starts from the default account choice
-              // (new login); picking an existing account is a deliberate
-              // act inside the dialog, not a leftover from last time.
-              setAccountChoice(NEW_ACCOUNT)
-              setNewAvatar(null)
-              setShowForm(true)
-            }}
-          >
-            <Plus className="size-4" />
-            {translate('新規 Bot')}</Button>
-          {/* Group rooms live in each member bot's chats tree
-              (batch AG, AE #2 — Orca's sidebar shape); this section
-              keeps only creation. */}
-          <div className="group-list mt-3 border-t border-border pt-2">
-            <div className="flex items-center gap-1.5 px-2 pb-1">
-              <span className="flex-1 text-xs font-medium text-muted-foreground">
-                {translate('グループ')}</span>
+          {sidebarQuery !== null && bots.length > 0 && sidebarBots.length === 0 && (
+            <div className="flex flex-col items-start gap-1 px-2 py-2">
+              <p className="text-xs text-muted-foreground">
+                {translate('一致する Bot はありません')}</p>
+              <button
+                type="button"
+                onClick={() => setSidebarQuery(null)}
+                className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+              >
+                {translate('検索をクリア')}
+              </button>
             </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="mt-1 w-full justify-start text-muted-foreground"
-              disabled={bots.length < 2}
-              title={bots.length < 2 ? translate('グループには Bot が2つ以上必要です') : undefined}
-              onClick={() => {
-                setGroupName('')
-                setGroupMembers([])
-                setGroupError(null)
-                setGroupDialogOpen(true)
-              }}
-            >
-              <Plus className="size-4" />
-              {translate('新規グループ')}</Button>
-          </div>
+          )}
+          {/* Group rooms live in each member bot's chats tree
+              (batch AG, AE #2); creation moved to the Bots header's
+              + menu (batch AK) — Orca has no separate section. */}
         </div>
         <div className="shrink-0 border-t border-border p-2">
           <Button
@@ -15331,6 +15924,8 @@ export default function App(): React.JSX.Element {
             mainBusy={busy[current.name] ?? false}
             chatBusy={chatBusy}
             unread={tabUnread}
+            attention={currentTabAttention}
+            onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
             onActivate={(tab) => activateTab(current.name, tab)}
             onReorder={(ref, toIndex) => {
               setOpenTabs((prev) => ({

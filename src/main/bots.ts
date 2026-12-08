@@ -413,6 +413,12 @@ export interface BotSummary extends BotDefinition {
   loginStatus: LoginStatus
   /** Who the bot's account is signed in as, when its files say (display only). */
   identity: AccountIdentity | null
+  /**
+   * Batch AK: the bot's newest assistant line across its journals
+   * (main-process dressed from journal.ts's latestAssistantLine) —
+   * the sidebar row's subtitle, Orca's shape. `at` is epoch ms.
+   */
+  latestLine: { text: string; at: number } | null
 }
 
 export function mantaHome(): string {

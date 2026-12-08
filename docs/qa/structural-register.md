@@ -39,6 +39,9 @@ drifts out of shape.
 | workspace surfaces (terminals, editors, browsers) | ADE-only | Manta has no workspace surfaces; this is the use Orca's strip is built around |
 | bot conversations (home / side / group) | reflected | Batch T conversation tab bar above the chat area |
 | pinned bot home slot | reflected | The main conversation is the strip's pinned first tab (batch T), as Orca pins the bot Home |
+| bot face on a tab | not-adopted | Orca's strip is global (tabs of several bots side by side), so the face identifies the bot; Manta's strip is per-bot (batch T), the bot is constant, and the origin icon carries the kind instead (batch AK extension) |
+| attention dot on a tab | reflected | Orca marks a tab whose conversation waits on the owner with its yellow AttentionDot; Manta's tabs show the same warning dot from the parked approval/question state, ahead of the running/unread marks (batch AK extension) |
+| dividers between tabs | reflected | Thin separators that step aside around the selected pill (batch AK extension) |
 | right-panel sections | reflected | The Bot panel's own tab strip (panel-port batch) |
 | settings navigation | n/a | Neither app navigates settings by tabs; both use a nav list |
 | tab cycling / order (Ctrl+Tab, MRU order) | ADE-only | The settings govern Orca's workspace strip; Manta's conversation strip has no cycling — revisit if the strip grows |
@@ -67,6 +70,12 @@ drifts out of shape.
 | use | disposition | note |
 | --- | --- | --- |
 | bot panel sections | reflected | The bot-dedicated right panel; batch AD aligned its tabs (activity / chats) and Activity sections (state groups, automations, suggestions) with Orca, and bot settings host in-panel as a settings place |
+| panel tab names (Orca's bot-page strip) | reflected | Orca's strip reads Home / Connectors / Chats / Files; Manta's two tabs carry Orca's names for the same uses — ホーム (House) and チャット — since batch AK extension (they read アクティビティ / 会話 before) |
+| panel strip placement | not-adopted | Orca's strip rides the window's top bar (its custom titlebar); Manta's window title is native, so the tabs sit at the panel's own top — the same perch difference as the sidebar toggle (see titlebar) |
+| panel toggle perch | reflected | Orca's toggle closes the strip's right end; Manta's rides the chat header (PanelRight) — same control, titlebar-driven perch difference |
+| connectors tab (places that can reach the bot) | not-adopted | Owner decision: Manta's front door is the app chat only — no external messaging windows (DESIGN.md); Manta's MCP registry is a settings surface (tool access for the agent), not a reach channel, and is not presented as one |
+| files tab (the bot workspace's file explorer) | ADE-only | Orca's bot page borrows the workspace file explorer; Manta has no file-browsing surface by design (not an editor) — the bot home is reachable from Finder and its path from the sidebar |
+| people tab (shared-host access) | n/a | Orca shows it only for shared-capable hosts (relay/multi-user); Manta is single-owner local — the surface has no referent |
 | ADE inspectors (diff, git, files) | ADE-only | No ADE surfaces in Manta |
 
 ## dialog
@@ -89,7 +98,8 @@ drifts out of shape.
 | use | disposition | note |
 | --- | --- | --- |
 | global / command search | ADE-only | Orca's command palette is ADE-scale; Manta has no palette |
-| list filtering | reflected | Sidebar bot search (G7), settings search and find-in-chat (batch R) |
+| list filtering | reflected | Sidebar bot search (G7; batch AK: the field opens under the Bots header, matches name + purpose, Orca's no-match copy), settings search and find-in-chat (batch R) |
+| sidebar-top search field (Orca's nav block) | ADE-only | The field is the palette's door (above); its bot-filter use is the Bots header search. Batch AK audited the nav block per use: the Automations row's bot-relevant destination (the cross-bot list) is reflected as a sidebar nav row into the settings shell's 自動化 page; the Tasks row opens Orca's external work-item page (GitHub/GitLab/Linear/Jira) — ADE-only, Manta's bot items live per-bot in the panel |
 
 ## badge
 
@@ -141,12 +151,14 @@ drifts out of shape.
 | --- | --- | --- |
 | window controls | reflected | Native traffic lights; the app name shows per the batch R setting |
 | workspace actions in the titlebar | ADE-only | Orca puts workspace controls in its titlebar; Manta's titlebar carries no actions |
+| sidebar toggle in the titlebar | reflected | Batch AK: Manta's titlebar is native (no room for controls), so the toggle sits at the conversation tab bar's left edge — always visible, Cmd+B's twin. The duplicate in-sidebar app-name heading is removed (the window title names the app) |
+| back / forward in the titlebar | ADE-only | Orca's arrows walk workspace history; Manta has no navigation history to walk |
 
 ## drag-and-drop
 
 | use | disposition | note |
 | --- | --- | --- |
-| sidebar bot reorder | reflected | Drag reorder in the bot list (batch G) |
+| sidebar bot reorder | reflected | Drag reorder in the bot list (batch G; batch AK: offered only in the manual sort — computed orders are not stored, Orca's rule) |
 | account reorder | reflected | Up/down + drag order on the Accounts page (batch R) |
 | file drop into the composer | reflected | All three composers (main / side / group) accept OS file drops over the whole conversation surface (batch Y, X-S1): the picker's staging intake for main and side; per-responder staging from source paths for groups. Non-file drags are never claimed |
 | workspace / worktree dragging | ADE-only | Orca drags workspaces and tabs between windows; Manta has neither |
