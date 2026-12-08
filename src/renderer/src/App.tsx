@@ -34,6 +34,7 @@ import {
   Circle,
   CircleAlert,
   CircleHelp,
+  CirclePlay,
   CircleX,
   Clock,
   Coffee,
@@ -52,6 +53,7 @@ import {
   Info,
   KeyRound,
   Laptop,
+  ListFilter,
   ListTodo,
   Loader2,
   MessageCircleQuestionMark,
@@ -136,6 +138,11 @@ import {
 } from '@shared/usage-display'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
+import { needsYouFold } from '@shared/needs-you-fold'
+import {
+  panelAutomationRows,
+  visiblePanelAutomationRows
+} from '@shared/panel-automations'
 import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
@@ -3574,6 +3581,116 @@ function NeedGlyph(props: { kind: NeedKind }): React.JSX.Element {
 }
 
 /**
+ * One pending ask of the panel's bot (batch AR; sweep SW-01): a parked
+ * approval or question from any of the bot's conversations, a failed
+ * turn, or a sign-in stop. Orca's BotNeedsYouSection leads its Needs
+ * you group with these; batch AD's panel restructure had dropped the
+ * prompt rows batch E once had, leaving only a badge count. The panel
+ * resolves an ask through the very handlers the asking surface uses
+ * (home / scoped / worker) — there is no panel-only resolution path.
+ */
+type PanelAskSurface = 'home' | 'chat' | 'group' | 'worker'
+
+interface PanelAsk {
+  key: string
+  kind: 'approval' | 'question' | 'failure' | 'auth'
+  /** Approvals sort first and never fold (needsYouFold). */
+  approval: boolean
+  title: string
+  detail?: string
+  /** Where the prompt was parked; absent for failure/auth rows. */
+  surface?: PanelAskSurface
+  requestId?: string
+  approvalPrompt?: PendingApproval
+  questionPrompt?: PendingQuestion
+}
+
+/** The panel ask callbacks, all bound in the App root to the shared handlers. */
+interface PanelAskActions {
+  onApproval: (ask: PanelAsk, decision: ApprovalDecision) => void
+  onAnswer: (ask: PanelAsk, answers: QuestionAnswers) => void
+  onDismiss: (ask: PanelAsk) => void
+  onLogin: () => void
+}
+
+/**
+ * One ask row in the panel's Needs you group: the panel row anatomy,
+ * expanding in place to the same answer UI the transcript carries
+ * (ApprovalCardLite / QuestionPanel). A failure row is informational —
+ * it clears with the bot's next turn, as the transcript's does. The
+ * auth row carries the sign-in action itself.
+ */
+function PanelAskRow(props: {
+  ask: PanelAsk
+  expanded: boolean
+  onToggle: () => void
+  actions: PanelAskActions
+}): React.JSX.Element {
+  const { ask, actions } = props
+  const expandable = ask.kind === 'approval' || ask.kind === 'question'
+  return (
+    <div className="flex flex-col" data-panel-ask={ask.key}>
+      <div className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent">
+        <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+          <NeedGlyph kind={ask.kind} />
+        </span>
+        <button
+          type="button"
+          disabled={!expandable}
+          onClick={props.onToggle}
+          className={cn(
+            'min-w-0 flex-1 text-left',
+            expandable &&
+              'cursor-pointer focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none'
+          )}
+        >
+          <span className="block truncate text-[13px] leading-5 text-foreground">
+            {ask.title}
+          </span>
+          {ask.detail && (
+            <span className="block truncate text-xs leading-4 text-muted-foreground">
+              {ask.detail}
+            </span>
+          )}
+        </button>
+        {ask.kind === 'auth' && (
+          <Button size="xs" className="mt-0.5 shrink-0" onClick={actions.onLogin}>
+            {translate('ログイン')}
+          </Button>
+        )}
+        {expandable &&
+          (props.expanded ? (
+            <ChevronDown className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          ))}
+      </div>
+      {props.expanded && ask.kind === 'approval' && ask.approvalPrompt && (
+        <div className="px-2 pt-1 pb-2 pl-8" data-panel-ask-answer="">
+          <ApprovalCardLite
+            approval={ask.approvalPrompt}
+            onRespond={(requestId, decision) =>
+              actions.onApproval({ ...ask, requestId }, decision)
+            }
+          />
+        </div>
+      )}
+      {props.expanded && ask.kind === 'question' && ask.questionPrompt && (
+        <div className="px-2 pt-1 pb-2 pl-8" data-panel-ask-answer="">
+          <QuestionPanel
+            pending={ask.questionPrompt}
+            onAnswer={(requestId, answers) =>
+              actions.onAnswer({ ...ask, requestId }, answers)
+            }
+            onDismiss={(requestId) => actions.onDismiss({ ...ask, requestId })}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
  * The right Bot panel's tabs (batch AD): Orca's right-sidebar bot
  * view has exactly two — bot-activity and bot-chats. Manta's earlier
  * five-tab invention (activity/items/chats/memory/details) is gone:
@@ -3970,9 +4087,17 @@ function ItemsBoard(props: {
   surface: BotItemsSurface | undefined
   allBots: BotSummary[]
   onSurface: (surface: BotItemsSurface) => void
+  /** Batch AR (SW-01): the bot's pending asks, leading Needs you. */
+  asks: PanelAsk[]
+  askActions: PanelAskActions
 }): React.JSX.Element {
   const { bot, surface } = props
   const [expandedUid, setExpandedUid] = useState<string | null>(null)
+  const [expandedAskKey, setExpandedAskKey] = useState<string | null>(null)
+  const [needsYouExpanded, setNeedsYouExpanded] = useState(false)
+  /** Batch AR (SW-03): the panel items filter — Orca's BotItemFilter
+   * reduced to its single-owner part, the Needs you only toggle. */
+  const [needsYouOnly, setNeedsYouOnly] = useState(false)
   const [detail, setDetail] = useState<BotItemDetail | null>(null)
   const [folded, setFolded] = useState<ReadonlySet<string>>(
     () => new Set(itemGroups().filter((group) => group.foldedByDefault).map((g) => g.id))
@@ -3987,6 +4112,10 @@ function ItemsBoard(props: {
 
   const items = surface?.items ?? []
   const expanded = items.find((item) => item.uid === expandedUid) ?? null
+  const shownItems = needsYouOnly
+    ? items.filter((item) => item.group === 'needs_you')
+    : items
+  const needsYouItemCount = items.filter((item) => item.group === 'needs_you').length
 
   /**
    * Keyboard navigation (batch R; Orca's §24 items keys): j / k and
@@ -4034,6 +4163,9 @@ function ItemsBoard(props: {
     setExpandedUid(null)
     setDetail(null)
     setError(null)
+    setExpandedAskKey(null)
+    setNeedsYouExpanded(false)
+    setNeedsYouOnly(false)
   }, [bot.name])
 
   // Opening the board marks the bot's items seen (batch AH, AE #12;
@@ -4105,9 +4237,88 @@ function ItemsBoard(props: {
         <div className="px-2 text-xs leading-4 text-destructive">
           {translate('アイテムの記録に読み取れない行が')}{surface?.corruptCount} {translate("件あります（記録は保護のため\n          書き込みを停止しています）")}</div>
       )}
+      <div className="flex items-center gap-1.5 px-2" data-items-filter="">
+        {needsYouOnly && (
+          <span className="flex h-6 items-center gap-1 rounded-md border border-input bg-background pr-1 pl-2 text-xs text-foreground">
+            {translate('対応待ちのみ')}
+            <button
+              type="button"
+              aria-label={translate('対応待ちのみ')}
+              onClick={() => setNeedsYouOnly(false)}
+              className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        )}
+        <span className="flex-1" />
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={translate('絞り込み')}
+              title={translate('絞り込み')}
+              data-items-filter-button=""
+              className="relative text-muted-foreground"
+            >
+              <ListFilter />
+              {needsYouOnly && (
+                <span className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
+              )}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuCheckboxItem
+              checked={needsYouOnly}
+              onCheckedChange={(checked) => setNeedsYouOnly(checked === true)}
+            >
+              {translate('対応待ちのみ')}
+              <span className="ml-auto pl-4 text-xs text-muted-foreground tabular-nums">
+                {needsYouItemCount + props.asks.length}
+              </span>
+            </DropdownMenuCheckboxItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
       {itemGroups().map((group) => {
-        const groupItems = items.filter((item) => item.group === group.id)
-        if (groupItems.length === 0) return null
+        const groupItems = shownItems.filter((item) => item.group === group.id)
+        const groupAsks = group.id === 'needs_you' ? props.asks : []
+        if (groupItems.length === 0 && groupAsks.length === 0) return null
+        // Batch AR (SW-01): the Needs you group folds asks + items as
+        // one list (needsYouFold) — approvals first, never folded.
+        const askFold =
+          group.id === 'needs_you'
+            ? needsYouFold(
+                [
+                  ...groupAsks.map((ask) => ({
+                    key: ask.key,
+                    approval: ask.approval,
+                    ask
+                  })),
+                  ...groupItems.map((item) => ({
+                    key: `item:${item.uid}`,
+                    approval: false,
+                    ask: null as PanelAsk | null,
+                    item
+                  }))
+                ],
+                { expanded: needsYouExpanded }
+              )
+            : null
+        if (askFold && !askFold.folds && needsYouExpanded) {
+          // Too few rows to fold: the group starts folded again when
+          // it grows back (Orca's rule).
+          setNeedsYouExpanded(false)
+        }
+        const shownAsks = askFold
+          ? askFold.ordered
+              .filter((row) => row.ask && askFold.visible.has(row.key))
+              .map((row) => row.ask!)
+          : []
+        const shownGroupItems = askFold
+          ? groupItems.filter((item) => askFold.visible.has(`item:${item.uid}`))
+          : groupItems
         const isFolded = folded.has(group.id)
         return (
           <section key={group.id} className="flex flex-col gap-0.5" aria-label={group.label}>
@@ -4132,11 +4343,23 @@ function ItemsBoard(props: {
                 {group.label}
               </h3>
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                {groupItems.length}
+                {groupItems.length + groupAsks.length}
               </span>
             </button>
             {!isFolded &&
-              groupItems.map((item) => {
+              shownAsks.map((ask) => (
+                <PanelAskRow
+                  key={ask.key}
+                  ask={ask}
+                  expanded={expandedAskKey === ask.key}
+                  onToggle={() =>
+                    setExpandedAskKey(expandedAskKey === ask.key ? null : ask.key)
+                  }
+                  actions={props.askActions}
+                />
+              ))}
+            {!isFolded &&
+              shownGroupItems.map((item) => {
                 const isExpanded = item.uid === expandedUid
                 const detailLine =
                   item.status === 'needs_you' && item.question
@@ -4461,14 +4684,357 @@ function ItemsBoard(props: {
                   </div>
                 )
               })}
+            {!isFolded && askFold && askFold.hidden > 0 && (
+              <button
+                type="button"
+                aria-expanded={false}
+                onClick={() => setNeedsYouExpanded(true)}
+                data-needs-you-more=""
+                className="self-start py-0.5 pr-2 pl-8 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                {translate('あと {count} 件を表示', { count: askFold.hidden })}
+              </button>
+            )}
           </section>
         )
       })}
-      {items.length === 0 && (
+      {items.length === 0 && props.asks.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
           {translate('アイテムはまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
       )}
     </div>
+  )
+}
+
+/**
+ * The panel's Automations section (batch AR; sweep SW-02): Orca's
+ * BotUpcomingSection rows — the tidy-up built-in, the bot's
+ * automations as actionable rows (Pause/Resume, Run now, Delete),
+ * and waits (a `once` automation still ahead of its moment, whose
+ * Cancel deletes it). Rows rank trouble → running → next fire → off
+ * and fold past five automations behind the section footer.
+ *
+ * Delete follows Orca's hide model (bot-automation-delete-hides):
+ * the delete commits at once and the row hides until the schedule
+ * store's next read stops listing it; a commit that fails — or a
+ * read that still lists the row — brings it back with an error
+ * toast. There is no undo button in Orca's current source; the
+ * hide/reappear cycle is the whole mechanism.
+ *
+ * Look around, Orca's other built-in row, stays not-adopted
+ * (connector premise, owner decision 2026-12-07); the tidy-up row
+ * stands because Manta's upkeep model exists (MemoryUpkeepView).
+ */
+function PanelAutomations(props: {
+  bot: BotSummary
+  schedules: ScheduleSummary[]
+  upkeep: MemoryUpkeepView | undefined
+  onToggleSchedule: (schedule: ScheduleSummary, enabled: boolean) => void
+  onRunSchedule: (schedule: ScheduleSummary) => void
+  onDeleteSchedule: (schedule: ScheduleSummary) => Promise<void>
+  onToggleUpkeep: (on: boolean) => void
+  onOpenSettingsPage: (page: BotSettingsPageId) => void
+  onOpenAllAutomations: () => void
+}): React.JSX.Element {
+  const behavior = useContext(ChatBehaviorContext)
+  const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string>>(new Set())
+  const [confirmDelete, setConfirmDelete] = useState<ScheduleSummary | null>(null)
+
+  // A hide lives only while the store still lists the row (Orca's
+  // prune-on-read): once a read drops the id, the hide is done.
+  useEffect(() => {
+    setHiddenIds((prev) => {
+      if (prev.size === 0) return prev
+      const listed = new Set(props.schedules.map((schedule) => schedule.id))
+      const next = new Set([...prev].filter((id) => listed.has(id)))
+      return next.size === prev.size ? prev : next
+    })
+  }, [props.schedules])
+
+  const commitDelete = async (schedule: ScheduleSummary): Promise<void> => {
+    setHiddenIds((prev) => new Set(prev).add(schedule.id))
+    try {
+      await props.onDeleteSchedule(schedule)
+    } catch {
+      setHiddenIds((prev) => {
+        const next = new Set(prev)
+        next.delete(schedule.id)
+        return next
+      })
+      toast.error(
+        translate('「{name}」を削除できませんでした', { name: schedule.name })
+      )
+    }
+  }
+
+  const requestDelete = (schedule: ScheduleSummary): void => {
+    if (behavior.confirmDeleteAutomation) {
+      setConfirmDelete(schedule)
+      return
+    }
+    void commitDelete(schedule)
+  }
+
+  const rows = panelAutomationRows(
+    props.schedules.filter((schedule) => !hiddenIds.has(schedule.id)),
+    props.upkeep ? props.upkeep.setting.on : null,
+    Date.now()
+  )
+  const { visible, automationTotal, folds } = visiblePanelAutomationRows(rows)
+  const hoverActions =
+    'flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+
+  const pauseResumeButton = (onClick: () => void, paused: boolean, label: string) => (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={(event) => {
+        event.stopPropagation()
+        onClick()
+      }}
+      className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+    >
+      {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+    </button>
+  )
+
+  return (
+    <PanelSection title={translate('自動化')} summary={automationTotal}>
+      <div data-panel-automations="">
+        {visible.map((row) => {
+          if (row.kind === 'tidy-up') {
+            return (
+              <div
+                key={row.key}
+                data-automation-row="tidy-up"
+                className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+              >
+                <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+                  {row.on ? (
+                    <Moon className="size-3.5 text-muted-foreground" />
+                  ) : (
+                    <Pause className="size-3.5 text-muted-foreground" />
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => props.onOpenSettingsPage('tidy-up')}
+                  className="min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <span className="block truncate text-[13px] leading-5 text-foreground">
+                    {translate('メモリーを整理')}
+                  </span>
+                  <span className="block truncate text-xs leading-4 text-muted-foreground">
+                    {row.on
+                      ? props.upkeep?.setting.every === 'week'
+                        ? translate('毎週')
+                        : translate('毎晩')
+                      : translate('一時停止中')}
+                  </span>
+                </button>
+                <span className={hoverActions}>
+                  {pauseResumeButton(
+                    () => props.onToggleUpkeep(!row.on),
+                    !row.on,
+                    row.on ? translate('一時停止する') : translate('再開する')
+                  )}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={translate('その他')}
+                        title={translate('その他')}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                      >
+                        <MoreHorizontal className="size-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => props.onToggleUpkeep(!row.on)}>
+                        {row.on ? <Pause /> : <Play />}
+                        {row.on ? translate('一時停止する') : translate('再開する')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() => props.onOpenSettingsPage('tidy-up')}
+                      >
+                        <Settings />
+                        {translate('メモリーのメンテナンス')}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </span>
+              </div>
+            )
+          }
+          const schedule = row.schedule
+          const running = schedule.lastRunStatus === 'running'
+          const failed = schedule.lastRunStatus === 'failed'
+          const detail = [
+            scheduleTriggerLabel(schedule.trigger),
+            scheduleOriginLabel(schedule),
+            !schedule.enabled
+              ? translate('一時停止中')
+              : failed
+                ? translate('失敗')
+                : null
+          ]
+            .filter(Boolean)
+            .join(' · ')
+          return (
+            <div
+              key={row.key}
+              data-automation-row={row.kind}
+              data-schedule-id={schedule.id}
+              className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+            >
+              <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+                {row.kind === 'wait' ? (
+                  <Hourglass className="size-3.5 text-muted-foreground" />
+                ) : (
+                  scheduleGlyph(schedule)
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => props.onOpenSettingsPage('schedules')}
+                className="min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <span className="block truncate text-[13px] leading-5 text-foreground">
+                  {schedule.name}
+                </span>
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {detail}
+                </span>
+              </button>
+              {schedule.enabled && schedule.nextRunAt && (
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {nextRunShort(schedule.nextRunAt)}
+                </span>
+              )}
+              {row.kind === 'wait' ? (
+                <span className={hoverActions}>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground"
+                    onClick={() => requestDelete(schedule)}
+                  >
+                    {translate('キャンセル')}
+                  </Button>
+                </span>
+              ) : (
+                <span className={hoverActions}>
+                  {pauseResumeButton(
+                    () => props.onToggleSchedule(schedule, !schedule.enabled),
+                    !schedule.enabled,
+                    schedule.enabled ? translate('一時停止する') : translate('再開する')
+                  )}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={translate('その他')}
+                        title={translate('その他')}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                      >
+                        <MoreHorizontal className="size-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        disabled={running}
+                        onSelect={() => props.onRunSchedule(schedule)}
+                      >
+                        <CirclePlay />
+                        {translate('今すぐ実行')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          props.onToggleSchedule(schedule, !schedule.enabled)
+                        }
+                      >
+                        {schedule.enabled ? <Pause /> : <Play />}
+                        {schedule.enabled
+                          ? translate('一時停止する')
+                          : translate('再開する')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() => props.onOpenSettingsPage('schedules')}
+                      >
+                        <Settings />
+                        {translate('設定を開く')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => requestDelete(schedule)}
+                      >
+                        <Trash2 />
+                        {translate('削除')}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </span>
+              )}
+            </div>
+          )
+        })}
+        {visible.length === 0 && (
+          <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+            {translate('自動化はまだありません')}
+          </div>
+        )}
+        {folds && (
+          <button
+            type="button"
+            onClick={props.onOpenAllAutomations}
+            data-automations-all=""
+            className="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-[13px] leading-5 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            {translate('すべての自動化（{count}）', { count: automationTotal })}
+          </button>
+        )}
+      </div>
+      <Dialog
+        open={confirmDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDelete(null)
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>
+              {translate('「')}
+              {confirmDelete?.name}
+              {translate('」を削除しますか？')}
+            </DialogTitle>
+            <DialogDescription>
+              {props.bot.name}{' '}
+              {translate('の自動実行を削除します。実行履歴は残ります。')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                {translate('キャンセル')}
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                if (!confirmDelete) return
+                const schedule = confirmDelete
+                setConfirmDelete(null)
+                void commitDelete(schedule)
+              }}
+            >
+              {translate('削除する')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </PanelSection>
   )
 }
 
@@ -4519,6 +5085,18 @@ function BotPanel(props: {
   dispatches: DispatchSummary[]
   onOpenDispatch: (dispatchId: string) => void
   schedules: ScheduleSummary[]
+  /** Batch AR: the bot's pending asks for the board's Needs you, the
+   * upkeep view for the Automations section's built-in row, and the
+   * section's actions (all bound to the shared stores in the root). */
+  asks: PanelAsk[]
+  askActions: PanelAskActions
+  upkeep: MemoryUpkeepView | undefined
+  onToggleSchedule: (schedule: ScheduleSummary, enabled: boolean) => void
+  onRunSchedule: (schedule: ScheduleSummary) => void
+  onDeleteSchedule: (schedule: ScheduleSummary) => Promise<void>
+  onToggleUpkeep: (on: boolean) => void
+  onOpenSettingsPage: (page: BotSettingsPageId) => void
+  onOpenAllAutomations: () => void
   itemsSurface: BotItemsSurface | undefined
   allBots: BotSummary[]
   onItemsSurface: (botName: string, surface: BotItemsSurface) => void
@@ -4714,31 +5292,20 @@ function BotPanel(props: {
               surface={props.itemsSurface}
               allBots={props.allBots}
               onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
+              asks={props.asks}
+              askActions={props.askActions}
             />
-            <PanelSection title={translate('自動化')} summary={props.schedules.length}>
-              {props.schedules.map((schedule) => (
-                <PanelRow
-                  key={schedule.id}
-                  glyph={scheduleGlyph(schedule)}
-                  title={schedule.name}
-                  detail={`${scheduleTriggerLabel(schedule.trigger)}${
-                    scheduleOriginLabel(schedule)
-                      ? ` · ${scheduleOriginLabel(schedule)}`
-                      : ''
-                  }`}
-                  trailing={
-                    schedule.enabled && schedule.nextRunAt
-                      ? nextRunShort(schedule.nextRunAt)
-                      : undefined
-                  }
-                  onClick={props.onOpenSettings}
-                />
-              ))}
-              {props.schedules.length === 0 && (
-                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-                  {translate('自動化はまだありません')}</div>
-              )}
-            </PanelSection>
+            <PanelAutomations
+              bot={bot}
+              schedules={props.schedules}
+              upkeep={props.upkeep}
+              onToggleSchedule={props.onToggleSchedule}
+              onRunSchedule={props.onRunSchedule}
+              onDeleteSchedule={props.onDeleteSchedule}
+              onToggleUpkeep={props.onToggleUpkeep}
+              onOpenSettingsPage={props.onOpenSettingsPage}
+              onOpenAllAutomations={props.onOpenAllAutomations}
+            />
             {props.proposalEntries.length > 0 && (
               <PanelSection
                 title={translate('提案')}
@@ -14290,12 +14857,74 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /** Replace one bot's schedules wholesale (the settings form's model). */
+  const saveSchedulesFor = async (
+    botName: string,
+    next: ScheduleInput[]
+  ): Promise<ScheduleSummary[]> => {
+    const saved = await window.manta.setSchedules(botName, next)
+    setSchedules((prev) => ({ ...prev, [botName]: saved }))
+    return saved
+  }
+
   /** Replace the current bot's schedules wholesale (the settings form's model). */
   const saveSchedules = async (next: ScheduleInput[]): Promise<void> => {
     if (!current) return
-    const botName = current.name
-    const saved = await window.manta.setSchedules(botName, next)
-    setSchedules((prev) => ({ ...prev, [botName]: saved }))
+    await saveSchedulesFor(current.name, next)
+  }
+
+  /**
+   * Batch AR: the panel Automations section's actions — the same
+   * wholesale save the settings surfaces use (AutomationsPage's
+   * mutate pattern), bound to the panel's bot.
+   */
+  const handlePanelToggleSchedule = (
+    botName: string,
+    schedule: ScheduleSummary,
+    enabled: boolean
+  ): void => {
+    void (async () => {
+      try {
+        const currentList = await window.manta.listSchedules(botName)
+        await saveSchedulesFor(
+          botName,
+          currentList.map((row) =>
+            row.id === schedule.id
+              ? { ...scheduleToInput(row), enabled }
+              : scheduleToInput(row)
+          )
+        )
+      } catch {
+        // The section keeps the last known list; the store is unchanged.
+      }
+    })()
+  }
+
+  /** Delete one schedule from the panel; throws while the store still lists it. */
+  const handlePanelDeleteSchedule = async (
+    botName: string,
+    schedule: ScheduleSummary
+  ): Promise<void> => {
+    const currentList = await window.manta.listSchedules(botName)
+    const saved = await saveSchedulesFor(
+      botName,
+      currentList.filter((row) => row.id !== schedule.id).map(scheduleToInput)
+    )
+    if (saved.some((row) => row.id === schedule.id)) {
+      throw new Error(`schedule ${schedule.id} is still listed after delete`)
+    }
+  }
+
+  /** The panel tidy-up row's Pause/Resume: the upkeep setting itself. */
+  const handlePanelToggleUpkeep = (botName: string, on: boolean): void => {
+    void (async () => {
+      try {
+        const view = await window.manta.setMemoryUpkeep(botName, { on })
+        setUpkeep((prev) => ({ ...prev, [botName]: view }))
+      } catch {
+        // The row keeps showing the last known view.
+      }
+    })()
   }
 
   /** The schedule-add form's fields as a ScheduleInput (null: a local problem was reported). */
@@ -15164,6 +15793,211 @@ export default function App(): React.JSX.Element {
       approval: false,
       proposalId: proposal.id
     })
+  }
+
+  /**
+   * Batch AR (SW-01): one bot's pending asks for the panel's Needs
+   * you — every parked prompt of the bot's conversations (home, side
+   * chats, its group threads, its workers), its failed turn, and its
+   * sign-in stop. Orca's panel asks come from the bot's session needs
+   * across its chats (BotActivityPanel's `now.needs`); the badge
+   * count above (needEntries) stays the aggregate, these rows are
+   * the per-prompt set the panel answers.
+   */
+  const panelAsksFor = (bot: BotSummary): PanelAsk[] => {
+    const asks: PanelAsk[] = []
+    const name = bot.name
+    const approvalTitle = (toolName: string): string =>
+      translate('ツールの使用許可：{toolName}{value}', { toolName, value: '' })
+    for (const prompt of approvals[name] ?? []) {
+      asks.push({
+        key: `home:approval:${prompt.requestId}`,
+        kind: 'approval',
+        approval: true,
+        title: approvalTitle(prompt.toolName),
+        detail: translate('Home Chat'),
+        surface: 'home',
+        requestId: prompt.requestId,
+        approvalPrompt: prompt
+      })
+    }
+    for (const [key, list] of Object.entries(chatApprovals)) {
+      const [botName, chatId] = key.split('\n')
+      if (botName !== name) continue
+      const title =
+        (chats[name] ?? []).find((chat) => chat.id === chatId)?.title ??
+        translate('サイド会話')
+      for (const prompt of list) {
+        asks.push({
+          key: `chat:approval:${prompt.requestId}`,
+          kind: 'approval',
+          approval: true,
+          title: approvalTitle(prompt.toolName),
+          detail: title,
+          surface: 'chat',
+          requestId: prompt.requestId,
+          approvalPrompt: prompt
+        })
+      }
+    }
+    for (const [groupId, list] of Object.entries(groupApprovals)) {
+      const groupName =
+        groups.find((group) => group.id === groupId)?.name ?? translate('グループ')
+      for (const prompt of list) {
+        if (prompt.botName !== name) continue
+        asks.push({
+          key: `group:approval:${prompt.requestId}`,
+          kind: 'approval',
+          approval: true,
+          title: approvalTitle(prompt.toolName),
+          detail: groupName,
+          surface: 'group',
+          requestId: prompt.requestId,
+          approvalPrompt: prompt
+        })
+      }
+    }
+    for (const prompt of workerPrompts[name] ?? []) {
+      if (prompt.kind !== 'approval') continue
+      asks.push({
+        key: `worker:approval:${prompt.requestId}`,
+        kind: 'approval',
+        approval: true,
+        title: approvalTitle(prompt.toolName),
+        detail: translate('ワーカー「{workerName}」', {
+          workerName: prompt.workerName
+        }),
+        surface: 'worker',
+        requestId: prompt.requestId,
+        approvalPrompt: {
+          requestId: prompt.requestId,
+          toolName: prompt.toolName,
+          summary: prompt.summary,
+          detail: prompt.detail,
+          ...(prompt.alwaysAllowLabel
+            ? { alwaysAllowLabel: prompt.alwaysAllowLabel }
+            : {})
+        }
+      })
+    }
+    for (const prompt of questions[name] ?? []) {
+      asks.push({
+        key: `home:question:${prompt.requestId}`,
+        kind: 'question',
+        approval: false,
+        title: prompt.questions[0]?.question ?? translate('回答待ちです'),
+        detail: translate('Home Chat'),
+        surface: 'home',
+        requestId: prompt.requestId,
+        questionPrompt: prompt
+      })
+    }
+    for (const [key, list] of Object.entries(chatQuestions)) {
+      const [botName, chatId] = key.split('\n')
+      if (botName !== name) continue
+      const title =
+        (chats[name] ?? []).find((chat) => chat.id === chatId)?.title ??
+        translate('サイド会話')
+      for (const prompt of list) {
+        asks.push({
+          key: `chat:question:${prompt.requestId}`,
+          kind: 'question',
+          approval: false,
+          title: prompt.questions[0]?.question ?? translate('回答待ちです'),
+          detail: title,
+          surface: 'chat',
+          requestId: prompt.requestId,
+          questionPrompt: prompt
+        })
+      }
+    }
+    for (const [groupId, list] of Object.entries(groupQuestions)) {
+      const groupName =
+        groups.find((group) => group.id === groupId)?.name ?? translate('グループ')
+      for (const prompt of list) {
+        if (prompt.botName !== name) continue
+        asks.push({
+          key: `group:question:${prompt.requestId}`,
+          kind: 'question',
+          approval: false,
+          title: prompt.questions[0]?.question ?? translate('回答待ちです'),
+          detail: groupName,
+          surface: 'group',
+          requestId: prompt.requestId,
+          questionPrompt: prompt
+        })
+      }
+    }
+    for (const prompt of workerPrompts[name] ?? []) {
+      if (prompt.kind !== 'question') continue
+      asks.push({
+        key: `worker:question:${prompt.requestId}`,
+        kind: 'question',
+        approval: false,
+        title: prompt.questions[0]?.question ?? translate('ワーカーの回答待ちです'),
+        detail: translate('ワーカー「{workerName}」', {
+          workerName: prompt.workerName
+        }),
+        surface: 'worker',
+        requestId: prompt.requestId,
+        questionPrompt: { requestId: prompt.requestId, questions: prompt.questions }
+      })
+    }
+    const botFailure = failures[name]
+    if (botFailure) {
+      asks.push({
+        key: `${name}:failure`,
+        kind: 'failure',
+        approval: false,
+        title:
+          botFailure.failure?.kind === 'usage_limit'
+            ? translate('利用上限に達しました{value}', { value: botFailure.failure.resetsAt
+                  ? translate('（{at} にリセット）', { at: formatResetAt(botFailure.failure.resetsAt) })
+                  : '' })
+            : botFailure.failure?.kind === 'not_authenticated'
+              ? translate('ログインが必要です')
+              : (botFailure.message.split('\n')[0] ?? translate('ターンが失敗しました'))
+      })
+    }
+    if (!bot.loginStatus.loggedIn) {
+      asks.push({
+        key: `${name}:auth`,
+        kind: 'auth',
+        approval: false,
+        title: translate('未ログイン — ログインすると Bot が使えるようになります')
+      })
+    }
+    return asks
+  }
+
+  /**
+   * The panel ask rows' actions: the SAME handlers the asking
+   * surfaces use, picked by where the prompt was parked. There is no
+   * panel-only resolution path (batch AR).
+   */
+  const panelAskActions: PanelAskActions = {
+    onApproval: (ask, decision) => {
+      if (!current || !ask.requestId) return
+      if (ask.surface === 'home') void handleApproval(ask.requestId, decision)
+      else if (ask.surface === 'worker')
+        void handleWorkerApproval(current.name, ask.requestId, decision)
+      else void handleScopedApproval(current.name, ask.requestId, decision)
+    },
+    onAnswer: (ask, answers) => {
+      if (!current || !ask.requestId) return
+      if (ask.surface === 'home') void handleAnswerQuestion(ask.requestId, answers)
+      else if (ask.surface === 'worker')
+        void handleWorkerAnswerQuestion(current.name, ask.requestId, answers)
+      else void handleScopedAnswerQuestion(current.name, ask.requestId, answers)
+    },
+    onDismiss: (ask) => {
+      if (!current || !ask.requestId) return
+      if (ask.surface === 'home') void handleDismissQuestion(ask.requestId)
+      else if (ask.surface === 'worker')
+        void handleWorkerDismissQuestion(current.name, ask.requestId)
+      else void handleScopedDismissQuestion(current.name, ask.requestId)
+    },
+    onLogin: () => void handleLogin()
   }
 
   /** The owner's Create press on a bot proposal: the ordinary creation path, then the streamlined login when it named no account. */
@@ -20105,6 +20939,22 @@ export default function App(): React.JSX.Element {
             dispatches={dispatches[current.name] ?? []}
             onOpenDispatch={handleOpenDispatch}
             schedules={schedules[current.name] ?? []}
+            asks={panelAsksFor(current)}
+            askActions={panelAskActions}
+            upkeep={upkeep[current.name]}
+            onToggleSchedule={(schedule, enabled) =>
+              handlePanelToggleSchedule(current.name, schedule, enabled)
+            }
+            onRunSchedule={(schedule) => void handleRunScheduleNow(schedule.id)}
+            onDeleteSchedule={(schedule) =>
+              handlePanelDeleteSchedule(current.name, schedule)
+            }
+            onToggleUpkeep={(on) => handlePanelToggleUpkeep(current.name, on)}
+            onOpenSettingsPage={(page) => openBotSettings(current.name, page)}
+            onOpenAllAutomations={() => {
+              setSettingsPage('automations')
+              setView('settings')
+            }}
             itemsSurface={items[current.name]}
             allBots={bots}
             onItemsSurface={(botName, surface) =>

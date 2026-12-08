@@ -281,6 +281,10 @@ const chatsClicked = await cdp.evaluate(`(() => {
 })()`)
 if (chatsClicked) {
   await sleep(900)
+  // Batch AR (rig L-2): the search field's placeholder lives on the
+  // input element, never in innerText — read it directly, the way
+  // capture-orca.mjs reads Orca's.
+  metrics.panelChatsSearch = await cdp.evaluate(`document.querySelector('.bot-panel input')?.getAttribute('placeholder') ?? null`)
   metrics.panelChatsText = await cdp.evaluate(`document.querySelector('.bot-panel')?.innerText.slice(0, 600) ?? null`)
   await cdp.shot('d-panel-chats.png', { x: pn.x, y: 0, w: pn.w, h: metrics.viewport.h })
 } else {
@@ -297,10 +301,28 @@ const gearClicked = await cdp.evaluate(`(() => {
 })()`)
 log('gear clicked:', gearClicked)
 await sleep(1200)
-metrics.settingsHeadings = await cdp.evaluate(`[...document.querySelectorAll('[data-panel-settings] [data-settings-group-heading]')].map((e) => e.textContent.trim())`)
+// Batch AR (rig L-1): since batch AL the panel settings place is a
+// drill-in — the root is a section list (rows carrying
+// data-settings-page), and group headings exist only inside a
+// drilled-in page. The old extractor queried group headings at the
+// root and always returned []. Extract the root's section list, then
+// drill into the first section and read its group headings.
+metrics.settingsSections = await cdp.evaluate(`[...document.querySelectorAll('[data-panel-settings] [data-settings-screen="root"] [data-settings-page]')].map((e) => e.getAttribute('aria-label') ?? e.textContent.trim())`)
 metrics.settingsText = await cdp.evaluate(`document.querySelector('[data-panel-settings]')?.innerText.slice(0, 800) ?? null`)
 await cdp.shot('state-bot-settings.png')
 await cdp.shot('e-bot-settings.png', { x: pn.x, y: 0, w: pn.w, h: metrics.viewport.h })
+const drilled = await cdp.evaluate(`(() => {
+  const row = document.querySelector('[data-panel-settings] [data-settings-screen="root"] [data-settings-page]')
+  if (row) { row.click(); return true }
+  return false
+})()`)
+log('settings drilled:', drilled)
+await sleep(900)
+// A drilled-in page is inset groups of rows, not SettingsGroup
+// headings (those live on the shell's own pages) — the drill-in
+// proof is the screen marker plus the page's first row titles.
+metrics.settingsDrilledScreen = await cdp.evaluate(`document.querySelector('[data-panel-settings] [data-settings-screen]')?.getAttribute('data-settings-screen') ?? null`)
+metrics.settingsPageRows = await cdp.evaluate(`[...document.querySelectorAll('[data-panel-settings] [data-settings-screen]:not([data-settings-screen="root"]) [data-inset-row]')].slice(0, 4).map((e) => e.textContent.trim().slice(0, 40))`)
 
 writeFileSync(join(OUT, 'metrics.json'), JSON.stringify({ app: 'manta', version: 'ui-check snapshot (current scaffold)', capturedAt: new Date().toISOString(), ...metrics }, null, 2) + '\n')
 log('done')

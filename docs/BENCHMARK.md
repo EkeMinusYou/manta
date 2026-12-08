@@ -1103,3 +1103,36 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - 全回帰：ドライバは保守対象の全本が緑（AQ 43・AN 26・T 38 ほか。陳腐化していたカタログ総数ピン 1129→1145 と AG のヘッダーピン h-11→h-12（AP の変更）を追随更新。driver-test / driver-codex は一回限りの実プローブで対象外）。キャプチャは全緑（メイン、first-run、F 14・H 15・I 17・R 9・S 9・T 12・V 4・W 21・Y 15・AA 7・AC 6・AD 17・AF 20・AG 27・AH 20・AI 11・AK 31・AL 52・AM 24・AN 11・AO 14・AQ 全 ok。AG のピル影ピンは AP の banner shadow へ追随。メインキャプチャの設定ギア経路4か所を AP のパネルヘッダーのギアへ更新）。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1 / explained 21。strict tsc（node/web）＋ electron-vite ビルド緑。
 - キャプチャ環境の注意（再発防止）：フィクスチャの CLI シム（sleep 600）が Electron の DevTools リッスンソケットの fd を継いで孤児化すると、固定ポート 9233 の後続キャプチャが起動待ちで落ちる。落ちたキャプチャはシム孤児を片付けてから単独で再実行すること（本バッチの初回ループの起動失敗はすべてこれとタイミング揺れで、単独再実行で全緑）。
 - 状態は「部分」：実機で所有者が Manta を残りモードにし、同じアカウントで Orca と数字が一致すること、ポップオーバーの実アカウント行、クレジット表示（消費ボタン無し）の確認は所有者の実機チェック待ち。
+
+## 43. パネルの Needs you（ask 行）＋自動化カード＋アイテムフィルター（2026-12-08、バッチAR）
+
+スイープ監査（sweep-result.md）の SW-01／SW-02／SW-03 と台帳修正 L-1／L-2／L-3／L-5 への対応。状態は「部分」：パネルでの実 ask（実セッションの承認・質問）の往復と、実スケジュールでの Pause/削除は所有者の実機チェック待ち。
+
+### SW-01 の根本原因（検証済み）と L-5 の記録訂正
+
+- バッチE（§4 の実装メモ）は「右パネルの Needs you にワーカー名入りの行」を実装したと記録したが、**バッチAD（§29）のパネル再構成でその行は失われた**。AD 以後の BotPanel は needCount（バッジの数字）しか受け取らず、Bot 自身の保留中の ask（承認・質問・失敗・サインイン停止）はパネル内のどこにも操作可能な行として存在しなかった。§4 のバッチEメモの当該記述は AD 以後の実態と食い違う——本節をもって訂正とする（メモ自体は当時の記録として残す）。
+- Orca の形：BotActivityPanel の asks は Bot の全チャットのセッションニーズ（`now.needs`）であり、「Every ask leads Needs you, whatever the filter」。Manta のパネル ask も同じ範囲にした：ホーム＋サイドチャット＋グループスレッド＋ワーカーの保留プロンプト全件、その Bot の失敗ターン、サインイン停止。
+
+### ALIGN — 実装
+
+- **ask 行（PanelAskRow）**：ボードの対応待ちグループの先頭に並ぶ。行はパネル行の解剖学（グリフは NeedGlyph の既存セット）で、承認・質問はその場に展開して**トランスクリプトと同じ回答 UI**（ApprovalCardLite／QuestionPanel）を出す。解決は表面ごとに既存ハンドラへそのまま渡す——ホームは handleApproval／handleAnswerQuestion／handleDismissQuestion、サイドチャットとグループは handleScoped*、ワーカーは handleWorker*。**パネル専用の解決経路は作っていない**（行コンポーネント自体は IPC を一切触らないことを driver-batchAR が固定）。失敗行は情報のみ（次のターンで消える、トランスクリプトと同じ意味論）。サインイン行はログインアクション自体を担う（handleLogin）。
+- **折り畳み（shared/needs-you-fold.ts＋list-overflow.ts）**：Orca の needs-you-fold を写し、上限5・承認が先頭かつ決して畳まれない・隠れる行がちょうど1行なら畳まない。「あと {count} 件を表示」フッター。ask と対応待ちアイテムを1つのリストとして畳む（Orca の BotNeedsYouSection と同じ合成）。Orca は畳まれた行をマウントしたまま隠すが、Manta のボードにはそのフォーカス機械が無いため表示分だけ描画する（記録上の適応）。
+- **自動化カード（PanelAutomations＋shared/panel-automations.ts）**：Orca の BotUpcomingSection の行モデルを写し——順位は 失敗→実行中→次回が近い順→次回の無い有効→無効、自動化だけが5件で畳まれ（組み込み行と waits は常時表示）、超過時は「すべての自動化（{count}）」フッターが横断ページを開く。行のホバー操作は Pause/Resume ボタン＋「…」メニュー（今すぐ実行／一時停止・再開／設定を開く／削除）。行クリックはスケジュール設定ページへドリルインする。**削除は Orca の hide モデル**：削除は即座にコミットされ、行はストアの次回読みが載せなくなるまで隠れる。コミット失敗（または読みに残った場合）は行が戻り「「{name}」を削除できませんでした」トースト。Orca の現行ソースに利用者の Undo ボタンは無い——スイープ文言の「undo-hide」はこの hide／再出現の意味論を指す。確認ダイアログは behavior 設定（confirmDeleteAutomation）に従い、AutomationsPage と同じ文面。Pause/Resume は設定面と同じ wholesale 保存（setSchedules）へ流す。
+- **組み込み行 tidy-up**：Orca の組み込み行のうち見回りは不採用のまま（コネクタ前提、所有者決定 2026-12-07）。メモリー整理は Manta にモデル（MemoryUpkeepView：setting.on／every、setMemoryUpkeep）があるため行を立てた：Moon グリフ、Pause/Resume は upkeep 設定そのものの切替、クリックとメニューは「メモリーのメンテナンス」設定へ。
+- **waits**：未来の `once` スケジュールは Hourglass の wait 行として並び、キャンセル＝削除（同じ削除経路）。実行中の once は自動化行。
+- **アイテムフィルター（SW-03）**：ボード上部に Orca の BotItemsFilter の形——ListFilter ボタン（有効時はドット）＋ドロップダウンの「対応待ちのみ」チェック項目（件数つき）＋外せるチップ。Manta は単一所有者のため絞り込みは needs-you のみ（Orca のグループ Bot／人物の選択肢は複数利用者前提で対象外）。**ask はフィルターの影響を受けない**（Orca の明記どおり）。
+
+### リグ／台帳の修正（L-1／L-2／L-3）
+
+- **L-1**：mirror-capture の settingsHeadings 抽出は AL のドリルイン以後のルート（節の一覧）に対してグループ見出しを探し、常時 [] を返していた。抽出を現行構造へ是正：ルートの節一覧（settingsSections、実測10件）＋ドリルイン先の画面マーカーと先頭行（settingsDrilledScreen／settingsPageRows）。compare.mjs (e) の文言も AL 以前の姿（「全項目を1枚に展開」「14節」）から是正し、構造とヘッダーは「一致」になった。
+- **L-2**：(d) の検索欄チェックは innerText で探すため常時「なし」の誤検知だった。実測（input の placeholder）へ是正：Manta は「チャットを検索」で実在する。**残差**：Orca の欄はチャット＋ワーカーを検索対象にするが Manta はこの Bot のチャットのみ——**batch AW の台帳へ記録**（compare.mjs (d) の備考にも明記）。
+- **L-3**：(c) の自動化注記は AD 以前の姿だった。AR の tidy-up 組み込み行がリグでも実測され、注記を是正（残差は見回りのみ＝不採用）。
+
+### 検証
+
+- driver-batchAR **46/46**（新規）：needsYouFold の単体（上限・承認の不畳み・1行だけ隠さない・展開）、panel-automations の順位付けと畳み（組み込み行と wait は畳まれない）、実スケジュールストアでの Pause（enabled 反転と次回解除）／Resume（次回の再装填）／削除（次回読みから消える＝hide の終了条件）、配線（行が IPC を触らないこと、表面ごとの既存ハンドラへの路由、旧来の表示専用自動化節の不在）、カタログ 1152 対。
+- capture-batchAR **16/16**（新規）：実 ItemManager で種をまいた7件の対応待ち（畳み 5＋「あと 2 件を表示」→展開で全件）、フィルターのチップと進行中アイテムの除外、状態の違う6スケジュール＋ tidy-up 行の描画と順位、**パネルの Pause が実ストアの enabled を反転**、wait 行のキャンセルが確認ダイアログ経由で削除されストアから消える、資格情報の無いアカウントの Bot でサインイン ask がアイテムより先頭にログインアクションつきで並ぶ。承認・質問の ask は実セッション状態のためフィクスチャに種をまけない（リグの既知の盲点）——共有解決経路はドライバの配線固定で担保する。
+- リグ実行（orca-rig/runs/2026-12-08-1413）：(c)(d)(e) の是正が報告に反映され、新規の解剖学的相違は無し。
+- 追随更新：カタログ総数ピン 1145→1152（ドライバ11本）、driver-batchAD の節順序チェックのアンカー（PanelAutomations）、capture-batchAD の AD-4（行クリックは schedules ページへドリルインする AR の挙動へ）。
+- 全回帰：ドライバは保守対象の全本が緑（stage 系13本＋バッチ系35本、AR 46 を含む）。キャプチャは全本緑（メイン、first-run、F・H・I・R・S・T・V・W・Y・AA・AC・AD 17・AF・AG・AH・AI・AK・AL・AM・AN・AO 14・AQ・AR 16）。途中、/tmp のドライババンドルが外部要因で消える事象とシム孤児による起動失敗が再発したが、いずれも再構築・単独再実行で全緑（AQ 節の注意と同じ）。QA run-all：**small-fix 0 / needs-batch 0** / real-machine-only 1（journey e の実派遣、フィクスチャ限界）/ explained 21。strict tsc（node/web）＋ electron-vite ビルド緑。
+- カタログ **1145 → 1152 キー/側**（+7：あと {count} 件を表示／すべての自動化（{count}）／メモリーを整理／ワーカー「{workerName}」／対応待ちのみ／「{name}」を削除できませんでした／絞り込み）。
