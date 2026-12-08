@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir, mantaHome, type BotDefinition } from './bots'
+import {
+  botMemoryUpdatedTotal,
+  type BotMemoryUpdatedNote
+} from '../shared/memory-notes'
 
 /**
  * Host-side protection for a bot's MEMORY.md, ported from Orca's bot
@@ -294,6 +298,28 @@ function isEmptyBotMemoryChange(change: BotMemoryChange): boolean {
   return change.added.length === 0 && change.removed.length === 0
 }
 
+/** Whether only fact lines differ, blank lines aside (Orca's onlyBotMemoryFactsChanged). */
+export function onlyBotMemoryFactsChanged(before: string, after: string): boolean {
+  const others = (text: string): string[] => {
+    const { lines } = splitLines(text)
+    const keys = lineKeys(lines)
+    return lines.flatMap((raw, index) =>
+      raw.trim() !== '' && keys[index] === null ? [raw.trim()] : []
+    )
+  }
+  const [a, b] = [others(before), others(after)]
+  return a.length === b.length && a.every((line, index) => line === b[index])
+}
+
+/**
+ * The words of each recorded line — its fact text without bullet,
+ * date or source suffix (Orca's receipt words: parseBotMemoryFacts
+ * of the line, the raw line when it states no fact).
+ */
+export function botMemoryFactWords(lines: readonly BotMemoryLine[]): string[] {
+  return lines.map(({ line }) => factParts(line)?.text ?? line.trim())
+}
+
 /** The facts `text` states, by their words (Orca's botMemoryFactKeys). */
 export function botMemoryFactKeys(text: string): Set<string> {
   return new Set(lineKeys(splitLines(text).lines).flatMap((key) => key ?? []))
@@ -416,6 +442,15 @@ export interface BotMemoryGuardResult {
   text: string
   kept: BotMemoryChange
   added: BotMemoryChange
+  /**
+   * The transcript receipt for this turn end (batch AS; shared/
+   * memory-notes.ts), built from this turn's own record movements —
+   * the chat change, the kept put-backs, and any non-fact movement
+   * Orca counts as an index change. Null when the turn end recorded
+   * nothing, or the record did not know the file yet (an unknown
+   * record writes no chat row, so it leaves no receipt either).
+   */
+  note: BotMemoryUpdatedNote | null
 }
 
 /** What one record change landed: the merged change and its history row, when it wrote one. */
@@ -582,7 +617,28 @@ export function createBotMemoryRecord(): BotMemoryRecord {
         if (recorded !== null) appendBotMemoryHistory(bot.id, { kind: 'chat', source }, added)
         appendBotMemoryHistory(bot.id, { kind: 'kept' }, kept)
         settled(entry, tagged, writer)
-        return { text: tagged, kept, added }
+        // The transcript receipt (batch AS): this turn's recorded
+        // movements only — new facts and put-backs as added (the two
+        // are disjoint in fact space: a put-back was the record's
+        // already, a new fact was not), facts this turn end settled
+        // as gone as removed, and non-fact movement as Orca's index
+        // change. A file-level reword is a deletion plus an addition
+        // to the guard, so it lands as the new words added and the
+        // old words put back — the same shape its history rows take.
+        let note: BotMemoryUpdatedNote | null = null
+        if (recorded !== null) {
+          const candidate: BotMemoryUpdatedNote = {
+            added: [
+              ...botMemoryFactWords(added.added),
+              ...botMemoryFactWords(kept.added)
+            ],
+            removed: botMemoryFactWords(added.removed),
+            topics: [],
+            otherChanges: onlyBotMemoryFactsChanged(recorded, tagged) ? 0 : 1
+          }
+          if (botMemoryUpdatedTotal(candidate) > 0) note = candidate
+        }
+        return { text: tagged, kept, added, note }
       }
     } catch (error) {
       console.warn(`[bots] memory guard failed for ${bot.name}`, error)
@@ -882,6 +938,10 @@ export interface BotMemoryAgentTidyResult {
   learned: number
   /** Old facts a newer line replaced. */
   replaced: number
+  /** The replaced facts' words, for the review surface (Orca's summary shape). */
+  replacedFacts: string[]
+  /** Old lines moved to the archive, replaced ones aside. */
+  moved: number
   /** Lines filed into each topic. */
   filed: { topic: string; count: number }[]
 }
@@ -1047,7 +1107,7 @@ export function applyTidyUpDraft(
   if (landed === null) return { refused: 'MEMORY.md could not be rewritten.' }
   const made = landed.change
   if (made.added.length === 0 && made.removed.length === 0) {
-    return { rowId: null, learned: 0, replaced: 0, filed: [] }
+    return { rowId: null, learned: 0, replaced: 0, replacedFacts: [], moved: 0, filed: [] }
   }
   const today = now.toISOString().slice(0, 10)
   const removedKeys = new Set(
@@ -1067,10 +1127,17 @@ export function applyTidyUpDraft(
     if (count > 0) filed.push({ topic, count })
   }
   const inTopics = new Set([...topics.values()].flat().map((line) => line.trimEnd()))
+  // Archived lines split by kind as they are written: a replaced
+  // line lands struck through, every other retired line as moved —
+  // the review surface's counts read the same split.
+  let moved = 0
   const archived = made.removed.flatMap(({ line }) => {
     const key = rawFactKey(line)
     if (key === null || (filedKeys.has(key) && inTopics.has(line.trimEnd()))) return []
-    if (!replacedKeys.has(key)) return [`${line.trimEnd()} · moved ${today}`]
+    if (!replacedKeys.has(key)) {
+      moved += 1
+      return [`${line.trimEnd()} · moved ${today}`]
+    }
     const fact = factParts(line)
     return [
       `- ${fact?.date ? `${fact.date} ` : ''}~~${fact?.text ?? line.trim()}~~ · replaced ${today}`
@@ -1079,13 +1146,16 @@ export function applyTidyUpDraft(
   if (archived.length > 0) {
     appendBotMemoryFileLines(bot.name, 'archive', archived)
   }
+  const replacedLines = made.removed.filter(({ line }) => {
+    const key = rawFactKey(line)
+    return key !== null && replacedKeys.has(key)
+  })
   return {
     rowId: landed.rowId,
     learned: made.added.filter(({ line }) => !/memory\/[a-z0-9-]+\.md/.test(line)).length,
-    replaced: made.removed.filter(({ line }) => {
-      const key = rawFactKey(line)
-      return key !== null && replacedKeys.has(key)
-    }).length,
+    replaced: replacedLines.length,
+    replacedFacts: botMemoryFactWords(replacedLines),
+    moved,
     filed
   }
 }

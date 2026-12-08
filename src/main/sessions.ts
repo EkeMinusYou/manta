@@ -17,7 +17,11 @@ import {
   type BotDefinition
 } from './bots'
 import { AcpPeer, AcpRpcError } from './acp'
-import { guardBotMemory, seedBotMemoryRecord } from './bot-memory'
+import {
+  guardBotMemory,
+  seedBotMemoryRecord,
+  type BotMemoryGuardResult
+} from './bot-memory'
 import {
   claudeTranscriptExists,
   createClaudeUserMessageQueue,
@@ -60,6 +64,12 @@ import {
   encodeDispatchChat,
   HOME_DISPATCH_CHAT
 } from '../shared/dispatch-chat'
+import {
+  botMemoryUpdatedSummary,
+  botTidyUpNoteText,
+  type BotMemoryUpdatedNote,
+  type BotTidyUpNote
+} from '../shared/memory-notes'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
 import { isOpenBotItemStatus, readBotItems } from './items'
@@ -224,6 +234,26 @@ export type SessionEvent =
       scheduleName: string
       text: string
       failed?: boolean
+    }
+  | {
+      /**
+       * A turn end changed the bot's memory (batch AS): the journal
+       * already holds the receipt row in that turn's conversation;
+       * this event lets the open surface draw it now. A group turn's
+       * event carries the group id, and the host turns it into the
+       * room's own attributed line instead.
+       */
+      type: 'memory_updated'
+      note: BotMemoryUpdatedNote
+    }
+  | {
+      /**
+       * A memory-upkeep run changed the bot's memory (batch AS):
+       * the journal already holds the tidy-up line in the main
+       * conversation; this event lets the open Home Chat draw it now.
+       */
+      type: 'tidy_up'
+      note: BotTidyUpNote
     }
   | { type: 'exit' }
   | {
@@ -7060,6 +7090,62 @@ export class SessionManager {
     }
   }
 
+  /**
+   * Leave a turn end's memory receipt in its own conversation
+   * (batch AS): the guard result's note exists exactly when the
+   * record gained this turn's movements, so the row appears exactly
+   * then — a journal system entry in the turn's scope, plus the
+   * live event for the surface that shows that scope. Group turns
+   * route the event to the room (the host turns it into the room's
+   * attributed line); the member's own thread journal still holds
+   * the receipt here.
+   */
+  private noteMemoryGuard(
+    bot: BotDefinition,
+    result: BotMemoryGuardResult | null,
+    scope?: ConversationScope,
+    route?: { chatId?: string; groupId?: string; silent?: boolean }
+  ): void {
+    const note = result?.note
+    if (!note) return
+    this.journalAppend(
+      bot.name,
+      {
+        role: 'system',
+        text: botMemoryUpdatedSummary(note, t),
+        memoryUpdated: note,
+        at: new Date().toISOString()
+      },
+      scope
+    )
+    // Thread runs with no live surface of their own (scheduled runs,
+    // the host-internal tidy thread) keep the receipt in their
+    // thread journal only: an untagged live event would land in the
+    // bot's home transcript, a conversation the turn never touched.
+    if (!route?.silent) {
+      this.listener(bot.name, { type: 'memory_updated', note, ...route })
+    }
+  }
+
+  /**
+   * Leave a memory-upkeep run's tidy-up line in the bot's Home Chat
+   * (batch AS): a journal system entry in the main conversation plus
+   * the live event. Called by the host for both upkeep halves
+   * (memory-upkeep.ts computes the change count); a run that changed
+   * nothing leaves no line, matching Orca's tidy-up note rule.
+   */
+  noteTidyUp(bot: BotDefinition, changes: number): void {
+    if (changes <= 0) return
+    const note: BotTidyUpNote = { changes }
+    this.journalAppend(bot.name, {
+      role: 'system',
+      text: botTidyUpNoteText(note, t),
+      tidyUp: note,
+      at: new Date().toISOString()
+    })
+    this.listener(bot.name, { type: 'tidy_up', note })
+  }
+
   private emitQueue(botName: string): void {
     const state = this.runStates.get(botName)
     if (!state) return
@@ -7414,7 +7500,7 @@ export class SessionManager {
             if (state.memorySource !== undefined) {
               const source = state.memorySource ?? null
               state.memorySource = undefined
-              guardBotMemory(state.bot, source, bot.name)
+              this.noteMemoryGuard(state.bot, guardBotMemory(state.bot, source, bot.name))
             }
             state.busy = false
             state.stopRequested = false
@@ -7525,7 +7611,12 @@ export class SessionManager {
       // conversation (batch AH, AE #9).
       const resultText = runText.trim()
       this.turnText.delete(convKey)
-      guardBotMemory(bot, `schedule "${schedule.name}"`, convKey)
+      this.noteMemoryGuard(
+        bot,
+        guardBotMemory(bot, `schedule "${schedule.name}"`, convKey),
+        scope,
+        { silent: true }
+      )
       try {
         onSettled(outcome, resultText)
       } finally {
@@ -7681,7 +7772,9 @@ export class SessionManager {
       this.threadSessions.delete(convKey)
       this.threadCancels.delete(convKey)
       this.turnText.delete(convKey)
-      guardBotMemory(bot, 'tidy-up', convKey)
+      this.noteMemoryGuard(bot, guardBotMemory(bot, 'tidy-up', convKey), scope, {
+        silent: true
+      })
       try {
         onSettled(text)
       } finally {
@@ -7797,7 +7890,9 @@ export class SessionManager {
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.chatStates.get(key)
           if (state) {
-            if (state.busy) guardBotMemory(bot, null, key)
+            if (state.busy) {
+              this.noteMemoryGuard(bot, guardBotMemory(bot, null, key), scope, { chatId })
+            }
             state.busy = false
             this.dispatchChatNext(bot, chatId)
           }
@@ -7982,7 +8077,7 @@ export class SessionManager {
     // A group turn is an agent turn of this bot: its MEMORY.md
     // writes reconcile against the record like any other turn's
     // (batch AJ — group turns previously went unguarded).
-    guardBotMemory(bot, null, key)
+    const memoryResult = guardBotMemory(bot, null, key)
     const failed = exited || state.failed
     state.failed = false
     const text = state.settledText ?? (this.turnText.get(key) ?? '').trim()
@@ -7994,6 +8089,10 @@ export class SessionManager {
     try {
       current.onSettled({ text, failed })
     } finally {
+      // The room's receipt lands after the member's reply line:
+      // the group manager appends replies inside onSettled, so the
+      // memory note is forwarded only once it has returned (batch AS).
+      this.noteMemoryGuard(bot, memoryResult, { threadId }, { groupId: group.id })
       this.dispatchGroupNext(bot, group)
     }
   }

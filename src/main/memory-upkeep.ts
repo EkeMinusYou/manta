@@ -71,8 +71,25 @@ export interface MemoryUpkeepLastRun {
   learned?: number
   /** Agent half only: old facts a newer line replaced. */
   replaced?: number
+  /** Agent half only (batch AS): the replaced facts' words, for the review dialog. */
+  replacedFacts?: string[]
   /** Agent half only: lines filed into each topic file. */
   filed?: { topic: string; count: number }[]
+}
+
+/**
+ * How much one recorded run changed, in Orca's tidyUpChangeCount
+ * terms: learned + replaced + filed + moved + merged. The Home Chat
+ * tidy-up line (batch AS) is left exactly when this is positive.
+ */
+export function tidyUpChangeCount(last: MemoryUpkeepLastRun): number {
+  return (
+    (last.learned ?? 0) +
+    (last.replaced ?? 0) +
+    (last.filed ?? []).reduce((sum, entry) => sum + entry.count, 0) +
+    last.moved +
+    last.merged
+  )
 }
 
 export interface MemoryUpkeepState {
@@ -182,7 +199,7 @@ function hasNewMemoryActivity(bot: BotDefinition, lastRunAt: string | null): boo
 export function maybeRunMemoryUpkeep(
   bot: BotDefinition,
   now: Date
-): { change: BotMemoryChange; rowId: string | null } | null {
+): { change: BotMemoryChange; rowId: string | null; changes: number } | null {
   const setting = botMemoryUpkeep(bot)
   if (!setting.on || bot.paused) return null
   const state = readMemoryUpkeepState(bot.id)
@@ -210,7 +227,7 @@ export function maybeRunMemoryUpkeep(
 export function runMemoryUpkeep(
   bot: BotDefinition,
   now: Date
-): { change: BotMemoryChange; rowId: string | null } | null {
+): { change: BotMemoryChange; rowId: string | null; changes: number } | null {
   const state = readMemoryUpkeepState(bot.id)
   try {
     const result = tidyBotMemory(bot, now)
@@ -227,7 +244,9 @@ export function runMemoryUpkeep(
       lastError: null,
       consecutiveFailures: 0
     })
-    return result ? { change: result.change, rowId: result.rowId } : null
+    return result
+      ? { change: result.change, rowId: result.rowId, changes: tidyUpChangeCount(last) }
+      : null
   } catch (error) {
     const failures = state.consecutiveFailures + 1
     writeMemoryUpkeepState(bot.id, {
@@ -463,7 +482,7 @@ export async function maybeRunMemoryUpkeepAgent(
   now: Date,
   runTidy: MemoryTidyRunner,
   opts?: { force?: boolean }
-): Promise<{ change: BotMemoryChange; rowId: string | null } | null> {
+): Promise<{ change: BotMemoryChange; rowId: string | null; changes: number } | null> {
   const setting = botMemoryUpkeep(bot)
   if (!setting.on || bot.paused) return null
   if (agentRunsInFlight.has(bot.id)) return null
@@ -514,29 +533,27 @@ export async function maybeRunMemoryUpkeepAgent(
     if ('refused' in outcome) throw new Error(outcome.refused)
     const landed = readMemoryUpkeepState(bot.id)
     const changed = outcome.rowId !== null
+    const last: MemoryUpkeepLastRun = {
+      at: now.toISOString(),
+      rowId: outcome.rowId,
+      merged: 0,
+      moved: outcome.moved,
+      learned: outcome.learned,
+      replaced: outcome.replaced,
+      replacedFacts: outcome.replacedFacts,
+      filed: outcome.filed
+    }
     writeMemoryUpkeepState(bot.id, {
       ...landed,
       agentLastRunAt: now.toISOString(),
       agentThrough: now.toISOString(),
       lastError: null,
       consecutiveFailures: 0,
-      ...(changed
-        ? {
-            last: {
-              at: now.toISOString(),
-              rowId: outcome.rowId,
-              merged: 0,
-              moved: 0,
-              learned: outcome.learned,
-              replaced: outcome.replaced,
-              filed: outcome.filed
-            } satisfies MemoryUpkeepLastRun
-          }
-        : {})
+      ...(changed ? { last } : {})
     })
     if (!changed) return null
     const row = listBotMemoryHistory(bot.id).find((entry) => entry.id === outcome.rowId)
-    return row ? { change: row.change, rowId: row.id } : null
+    return row ? { change: row.change, rowId: row.id, changes: tidyUpChangeCount(last) } : null
   } catch (error) {
     recordAgentFailure(bot, now, error)
     return null

@@ -11,6 +11,12 @@ import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
 import { FAILURE_KINDS, type FailureKind } from './failures'
 import type { DispatchChat } from '../shared/dispatch-chat'
+import {
+  readBotMemoryUpdatedNote,
+  readBotTidyUpNote,
+  type BotMemoryUpdatedNote,
+  type BotTidyUpNote
+} from '../shared/memory-notes'
 import { t } from './i18n'
 
 /**
@@ -207,6 +213,23 @@ export interface JournalMessage {
    */
   failureKind?: FailureKind
   failureResetsAt?: string
+  /**
+   * System entries only: the memory-updated receipt a turn end left
+   * (batch AS; shared/memory-notes.ts) — what the turn's record
+   * movements changed in the bot's MEMORY.md. The line's `text` is
+   * the summary; the chat renders the note itself as the collapsible
+   * receipt row. Optional and additive — older readers simply show
+   * the text.
+   */
+  memoryUpdated?: BotMemoryUpdatedNote
+  /**
+   * System entries only (main conversation): the tidy-up line a
+   * memory-upkeep run left (batch AS) — how much the run changed.
+   * The line's `text` is the plain rendering; the chat renders the
+   * note itself, its count opening the review dialog. Optional and
+   * additive.
+   */
+  tidyUp?: BotTidyUpNote
 }
 
 /**
@@ -422,6 +445,10 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   if (typeof parsed.workerWakeName === 'string' && parsed.workerWakeName) {
     message.workerWakeName = parsed.workerWakeName
   }
+  const memoryUpdated = readBotMemoryUpdatedNote(parsed.memoryUpdated)
+  if (memoryUpdated) message.memoryUpdated = memoryUpdated
+  const tidyUp = readBotTidyUpNote(parsed.tidyUp)
+  if (tidyUp) message.tidyUp = tidyUp
   if (typeof parsed.itemWakeUid === 'string' && parsed.itemWakeUid) {
     message.itemWakeUid = parsed.itemWakeUid
   }

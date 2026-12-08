@@ -352,9 +352,16 @@ function kickMemoryUpkeepAgent(bot: BotDefinition, now: Date, force = false): vo
         sessions.runMemoryTidy(target, prompt, resolve)
       }),
     force ? { force: true } : undefined
-  ).catch((error) => {
-    console.warn(`[memory-upkeep] agent kick failed for ${bot.name}`, error)
-  })
+  )
+    .then((result) => {
+      // A landed agent tidy leaves its line in the Home Chat when
+      // it settles (batch AS), like the deterministic half does at
+      // its own return below.
+      if (result) sessions.noteTidyUp(bot, result.changes)
+    })
+    .catch((error) => {
+      console.warn(`[memory-upkeep] agent kick failed for ${bot.name}`, error)
+    })
 }
 
 const sessions = new SessionManager((botName, event) => {
@@ -385,6 +392,18 @@ const sessions = new SessionManager((botName, event) => {
       // view renders them from there.)
       const groupId = (event as { groupId?: string }).groupId
       if (groupId) groups.noteSystem(groupId, botName, event.message)
+      break
+    }
+    case 'memory_updated': {
+      // A group-thread member's memory receipt (batch AS): the
+      // session manager forwards it tagged with the group id after
+      // the member's reply settled, and the room's shared journal
+      // records it as an attributed system line carrying the note —
+      // the same receipt, in the room's transcript. Main and side
+      // chat receipts need no host work: they journal in their own
+      // streams and their views render them from the live event.
+      const groupId = (event as { groupId?: string }).groupId
+      if (groupId) groups.noteMemory(groupId, botName, event.note)
       break
     }
     case 'text':
@@ -428,7 +447,8 @@ scheduler = new Scheduler({
   // (batch AH) is kicked after the deterministic pass, in the
   // background: its tidy-up turn takes minutes, never the tick.
   onUpkeepDue: (bot, now) => {
-    maybeRunMemoryUpkeep(bot, now)
+    const result = maybeRunMemoryUpkeep(bot, now)
+    if (result) sessions.noteTidyUp(bot, result.changes)
     kickMemoryUpkeepAgent(bot, now)
   },
   onRunSettled: (botName, outcome) => {
@@ -1816,7 +1836,8 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:tidyNowMemory', (_event, botName: string) => {
     const bot = findBot(botName)
     if (bot.paused) throw new Error(`Bot "${botName}" is paused`)
-    runMemoryUpkeep(bot, new Date())
+    const result = runMemoryUpkeep(bot, new Date())
+    if (result) sessions.noteTidyUp(bot, result.changes)
     // The agent half rides along asynchronously (batch AH): the
     // answer keeps carrying the deterministic result, as before.
     kickMemoryUpkeepAgent(bot, new Date(), true)

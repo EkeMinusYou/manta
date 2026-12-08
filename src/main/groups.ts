@@ -16,6 +16,11 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { getBotById, mantaHome, type BotDefinition } from './bots'
+import {
+  botMemoryUpdatedSummary,
+  readBotMemoryUpdatedNote,
+  type BotMemoryUpdatedNote
+} from '../shared/memory-notes'
 import { attachmentSourceNames, stageAttachmentFiles } from './attachments'
 import type { SessionAttachment } from './sessions'
 import { sliceAtCodeUnitLimit } from './text-slice'
@@ -72,6 +77,13 @@ export interface GroupJournalLine {
   botId?: string
   botName?: string
   text: string
+  /**
+   * System lines only: the memory-updated receipt a member's group
+   * turn end left (batch AS; shared/memory-notes.ts), attributed to
+   * the member by botName like its other system lines. The line's
+   * `text` is the summary; the room renders the note itself.
+   */
+  memoryUpdated?: BotMemoryUpdatedNote
   /**
    * Names of the files the owner attached to a user line (batch Y).
    * Names only: the room has no folder of its own — each responder
@@ -274,11 +286,13 @@ export function loadGroupJournal(id: string): GroupJournalLine[] {
         (parsed.role === 'user' || parsed.role === 'assistant' || parsed.role === 'system') &&
         typeof parsed.text === 'string'
       ) {
+        const memoryUpdated = readBotMemoryUpdatedNote(parsed.memoryUpdated)
         out.push({
           role: parsed.role,
           ...(typeof parsed.botId === 'string' ? { botId: parsed.botId } : {}),
           ...(typeof parsed.botName === 'string' ? { botName: parsed.botName } : {}),
           text: parsed.text,
+          ...(memoryUpdated ? { memoryUpdated } : {}),
           ...(Array.isArray(parsed.attachments) &&
           parsed.attachments.every((name) => typeof name === 'string')
             ? { attachments: parsed.attachments }
@@ -450,6 +464,26 @@ export class GroupManager {
       role: 'system',
       botName,
       text,
+      at: new Date().toISOString()
+    })
+  }
+
+  /**
+   * Record a member's memory-updated receipt in the room (batch AS):
+   * the member's group turn end changed its MEMORY.md, and the room
+   * shows the same receipt its own transcript does, attributed to
+   * the member. The line's text is the summary; the note rides along
+   * for the room's renderer. The session manager forwards the turn
+   * end; the host (index.ts) hands it over through this method.
+   */
+  noteMemory(groupId: string, botName: string, note: BotMemoryUpdatedNote): void {
+    const group = getGroup(groupId)
+    if (!group) return
+    this.append(group, {
+      role: 'system',
+      botName,
+      text: botMemoryUpdatedSummary(note, t),
+      memoryUpdated: note,
       at: new Date().toISOString()
     })
   }

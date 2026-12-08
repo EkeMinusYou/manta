@@ -116,6 +116,13 @@ import {
   type ReplyTarget
 } from '@shared/reply-quote'
 import { composerLines, type ComposerLine } from '@shared/composer-markdown'
+import {
+  botMemoryUpdatedRows,
+  botMemoryUpdatedSummary,
+  botTidyUpNoteText,
+  type BotMemoryUpdatedNote,
+  type BotTidyUpNote
+} from '@shared/memory-notes'
 import { isLongPaste, PASTED_TEXT_FILE_NAME } from '@shared/composer-paste'
 import {
   arrangeBotSidebarEntries,
@@ -352,6 +359,18 @@ type ChatItem =
       itemWakeTitle?: string
       /** User lines that are the host's auto-continue after a usage limit reset. */
       autoContinue?: boolean
+      /**
+       * System lines that are a turn end's memory receipt (batch AS;
+       * journal.ts's memoryUpdated): rendered as the collapsible
+       * receipt row, never as a plain system line.
+       */
+      memoryUpdated?: BotMemoryUpdatedNote
+      /**
+       * System lines that are an upkeep run's tidy-up line (batch
+       * AS; journal.ts's tidyUp): rendered as the quiet line whose
+       * count opens the tidy-up review dialog.
+       */
+      tidyUp?: BotTidyUpNote
       /**
        * User lines the host itself injected (batch AC; journal.ts's
        * hostTurn): rendered as a system notice, never as an owner
@@ -747,6 +766,8 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
           : {}),
         ...(entry.autoContinue ? { autoContinue: true } : {}),
         ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
+        ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
+        ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
         ...(entry.steered ? { steered: true } : {}),
         ...(entry.attachments ? { attachments: entry.attachments } : {}),
         ...(entry.failureKind
@@ -3311,6 +3332,277 @@ function SystemRow(props: {
   }
   return (
     <div className="flex items-start gap-2 text-sm text-chat-foreground">{body}</div>
+  )
+}
+
+/** A recorded memory line's fact words (the record's line format, bot-memory.ts). */
+function memoryFactText(line: string): string {
+  return line
+    .replace(/^\s*[-*]\s+/, '')
+    .replace(/^\d{4}-\d{2}-\d{2}(?:\s*[:–—-]\s*|\s+)/, '')
+    .replace(/\s+·\s+from:\s+.*$/, '')
+}
+
+/**
+ * A turn end's memory receipt (batch AS; Orca's
+ * NativeChatMemoryUpdatedRow): the summary line, expandable to the
+ * changes themselves — added words, removed words struck through,
+ * changed notes in mono, an index-change line when MEMORY.md moved
+ * outside the facts — and the open-memory action landing on the
+ * settings memory page.
+ */
+function MemoryUpdatedRow(props: {
+  note: BotMemoryUpdatedNote
+  onOpenMemory: () => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const rows = botMemoryUpdatedRows(props.note)
+  return (
+    <div className="text-sm text-chat-foreground">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex items-center gap-1 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span>{botMemoryUpdatedSummary(props.note, translate)}</span>
+        <ChevronRight
+          className={cn('size-3.5 shrink-0 transition-transform', open && 'rotate-90')}
+        />
+      </button>
+      {open && (
+        <div className="mt-1.5 flex flex-col items-start gap-1 border-l-2 border-border pl-3">
+          {rows.map((row) => (
+            <div key={row.key} className="flex items-baseline gap-2">
+              <span className="shrink-0 text-xs text-chat-foreground-faint">
+                {row.change === 'added'
+                  ? translate('追加')
+                  : row.change === 'removed'
+                    ? translate('削除')
+                    : translate('メモを変更')}
+              </span>
+              <span
+                className={cn(
+                  row.change === 'noteChanged' && 'font-mono text-xs',
+                  row.change === 'removed' && 'line-through'
+                )}
+              >
+                {row.text}
+              </span>
+            </div>
+          ))}
+          {props.note.otherChanges > 0 && (
+            <div className="text-xs text-chat-foreground-faint">
+              {translate('MEMORY.md を変更')}
+            </div>
+          )}
+          <button
+            type="button"
+            className="text-sm underline"
+            onClick={props.onOpenMemory}
+          >
+            {translate('メモリーを開く')}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * An upkeep run's tidy-up line (batch AS; Orca's BotTidyUpLine):
+ * a quiet line whose change count opens the run's review dialog.
+ */
+function TidyUpLine(props: {
+  note: BotTidyUpNote
+  onOpenReview: () => void
+}): React.JSX.Element {
+  return (
+    <p className="text-sm text-chat-foreground-faint">
+      {translate('メモリーを整理しました · ')}
+      <button
+        type="button"
+        className="underline"
+        aria-label={translate('{count} 件の変更を確認', { count: props.note.changes })}
+        onClick={props.onOpenReview}
+      >
+        {translate('{count} 件の変更', { count: props.note.changes })}
+      </button>
+    </p>
+  )
+}
+
+/**
+ * The tidy-up review (batch AS; Orca's BotTidyUpReview): the last
+ * run's shape, read from the upkeep state and the record's own
+ * history row for that run — what it learned, what it tidied — with
+ * the run's Undo going through the record like every other history
+ * undo. Fetched when opened: the dialog always shows the run as it
+ * stands now, undone state included.
+ */
+function TidyUpReviewDialog(props: {
+  botName: string | null
+  onClose: () => void
+  onOpenHistory: (botName: string) => void
+  onUndoApplied: (botName: string, surface: BotMemorySurface) => void
+}): React.JSX.Element {
+  const botName = props.botName
+  const [upkeep, setUpkeep] = useState<MemoryUpkeepView | null>(null)
+  const [surface, setSurface] = useState<BotMemorySurface | null>(null)
+  const [undoing, setUndoing] = useState(false)
+  useEffect(() => {
+    if (!botName) {
+      setUpkeep(null)
+      setSurface(null)
+      return
+    }
+    let live = true
+    void (async () => {
+      try {
+        const [view, memory] = await Promise.all([
+          window.manta.getMemoryUpkeep(botName),
+          window.manta.getBotMemory(botName)
+        ])
+        if (live) {
+          setUpkeep(view)
+          setSurface(memory)
+        }
+      } catch {
+        // The dialog keeps its empty state; the records are in main.
+      }
+    })()
+    return () => {
+      live = false
+    }
+  }, [botName])
+  const last = upkeep?.last ?? null
+  const row = last?.rowId
+    ? (surface?.history.find((entry) => entry.id === last.rowId) ?? null)
+    : null
+  const undone = row?.undone ?? false
+  const learned = row
+    ? row.change.added
+        .map((entry) => memoryFactText(entry.line))
+        .filter((text) => !/memory\/[a-z0-9-]+\.md/.test(text))
+    : []
+  const tidied: string[] = []
+  if (last) {
+    if (last.merged > 0) {
+      tidied.push(
+        translate('重複していた {count} 行をまとめました', { count: last.merged })
+      )
+    }
+    for (const fact of last.replacedFacts ?? []) {
+      tidied.push(translate('置き換え済みにしました: {fact}', { fact }))
+    }
+    for (const entry of last.filed ?? []) {
+      tidied.push(
+        translate('{count} 行を memory/{topic}.md に整理しました', {
+          count: entry.count,
+          topic: entry.topic
+        })
+      )
+    }
+    if (last.moved > 0) {
+      tidied.push(
+        translate('古い {count} 行を memory/archive.md に移動しました', {
+          count: last.moved
+        })
+      )
+    }
+  }
+  const title =
+    last && new Date(last.at).getHours() < 9
+      ? translate('昨夜の整理')
+      : translate('前回の整理')
+  const undo = async (): Promise<void> => {
+    if (!botName || !last?.rowId || undone || undoing) return
+    setUndoing(true)
+    try {
+      const fresh = await window.manta.undoBotMemoryHistoryRow(botName, last.rowId)
+      setSurface(fresh)
+      props.onUndoApplied(botName, fresh)
+    } catch {
+      // The dialog keeps its state; the record is unchanged.
+    } finally {
+      setUndoing(false)
+    }
+  }
+  return (
+    <Dialog
+      open={botName !== null}
+      onOpenChange={(open) => {
+        if (!open) props.onClose()
+      }}
+    >
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          {last && <DialogDescription>{formatDateTime(last.at)}</DialogDescription>}
+        </DialogHeader>
+        {last === null ? (
+          <p className="text-sm text-muted-foreground">
+            {translate('まだ整理は走っていません')}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {learned.length > 0 && (
+              <div className="flex flex-col gap-1">
+                <p className="text-xs font-medium text-muted-foreground">
+                  {translate('チャットから学んだこと')}
+                </p>
+                {learned.map((line, index) => (
+                  <p key={index} className="text-sm">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+            {tidied.length > 0 && (
+              <div className="flex flex-col gap-1">
+                <p className="text-xs font-medium text-muted-foreground">
+                  {translate('整理済み')}
+                </p>
+                {tidied.map((line, index) => (
+                  <p key={index} className="text-sm">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">
+              {undone
+                ? translate('元に戻しました: MEMORY.md はこの整理の前の状態に戻っています。')
+                : translate('元に戻すと、MEMORY.md がこの整理の前の状態に一括で戻ります。トピックファイルとアーカイブのコピーはそのまま残ります。')}
+            </p>
+          </div>
+        )}
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            disabled={undone || !last?.rowId || undoing}
+            onClick={() => void undo()}
+          >
+            <RotateCcw />
+            {translate('整理を元に戻す')}
+          </Button>
+          <Button
+            variant="ghost"
+            onClick={() => {
+              if (botName) {
+                props.onOpenHistory(botName)
+                props.onClose()
+              }
+            }}
+          >
+            {translate('履歴を開く')}
+          </Button>
+          <DialogClose asChild>
+            <Button>{translate('完了')}</Button>
+          </DialogClose>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -7816,6 +8108,10 @@ function SideChatTranscript(props: {
   onToggleTool: (id: string) => void
   /** Set a message as this chat's reply target (batch AM). */
   onReply?: (item: ChatItem) => void
+  /** The memory receipt's open-memory action (batch AS). */
+  onOpenMemory?: () => void
+  /** The tidy-up line's review action (batch AS). */
+  onOpenTidyReview?: () => void
   /** The find-in-chat current row (batch R), or null when no match is current. */
   findCurrentRow?: number | null
 }): React.JSX.Element {
@@ -7848,6 +8144,34 @@ function SideChatTranscript(props: {
               )}
             >
               {translate('ワーカーを派遣しました（カードはホーム会話とパネルに表示されます）')}</div>
+          )
+        }
+        if (item.memoryUpdated) {
+          return (
+            <div
+              key={index}
+              data-find-current={findCurrent || undefined}
+              className={findRowClass(findCurrent)}
+            >
+              <MemoryUpdatedRow
+                note={item.memoryUpdated}
+                onOpenMemory={() => props.onOpenMemory?.()}
+              />
+            </div>
+          )
+        }
+        if (item.tidyUp) {
+          return (
+            <div
+              key={index}
+              data-find-current={findCurrent || undefined}
+              className={findRowClass(findCurrent)}
+            >
+              <TidyUpLine
+                note={item.tidyUp}
+                onOpenReview={() => props.onOpenTidyReview?.()}
+              />
+            </div>
           )
         }
         if (item.hostTurn) {
@@ -8606,6 +8930,10 @@ function SideChatView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
   onToggleTool: (id: string) => void
+  /** The memory receipt's open-memory action (batch AS). */
+  onOpenMemory: () => void
+  /** The tidy-up line's review action (batch AS). */
+  onOpenTidyReview: () => void
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
@@ -8767,6 +9095,8 @@ function SideChatView(props: {
               items={props.items}
               busy={props.busy}
               onToggleTool={props.onToggleTool}
+              onOpenMemory={props.onOpenMemory}
+              onOpenTidyReview={props.onOpenTidyReview}
               onReply={(item) => {
                 if (item.kind !== 'message') return
                 setReplyTarget({
@@ -9383,6 +9713,8 @@ function GroupView(props: {
   onDismissQuestion: (botName: string, requestId: string) => void
   onReplyMode: (mode: CreateGroupInput['replyMode']) => void
   onDelete: () => void
+  /** A member receipt's open-memory action (batch AS). */
+  onOpenMemory?: (botName: string) => void
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
@@ -9645,6 +9977,26 @@ function GroupView(props: {
                   <div className="text-sm leading-relaxed text-chat-foreground select-text">
                     <MarkdownMessage text={line.text} />
                   </div>
+                </div>
+              ) : line.memoryUpdated ? (
+                <div
+                  key={index}
+                  data-find-current={find.currentRow === index || undefined}
+                  className={cn(
+                    'flex max-w-full flex-col gap-1',
+                    findRowClass(find.currentRow === index)
+                  )}
+                >
+                  <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
+                    <Bot className="size-3" />
+                    {line.botName ?? memberName(line.botId)}
+                  </span>
+                  <MemoryUpdatedRow
+                    note={line.memoryUpdated}
+                    onOpenMemory={() =>
+                      line.botName && props.onOpenMemory?.(line.botName)
+                    }
+                  />
                 </div>
               ) : (
                 <div
@@ -11655,6 +12007,8 @@ export default function App(): React.JSX.Element {
   }>({ bot: '', page: null })
   /** The memory page's tab (batch AL): what it knows, or its history. */
   const [memoryTab, setMemoryTab] = useState<'facts' | 'history'>('facts')
+  /** The bot whose tidy-up review dialog is open (batch AS), or null. */
+  const [tidyReviewBot, setTidyReviewBot] = useState<string | null>(null)
   /** Root scroll positions of the bot settings view, per host and bot (batch AL). */
   const botSettingsScrollRef = useRef(new Map<string, number>())
   /** The subpage last opened in the bot settings view, for focus return (batch AL). */
@@ -12071,6 +12425,8 @@ export default function App(): React.JSX.Element {
                     : {}),
                   ...(entry.autoContinue ? { autoContinue: true } : {}),
                   ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
+                  ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
+                  ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
                   ...(entry.steered ? { steered: true } : {}),
                   ...(entry.attachments ? { attachments: entry.attachments } : {}),
                   ...(entry.failureKind
@@ -12494,6 +12850,22 @@ export default function App(): React.JSX.Element {
             ...prev,
             [key]: appendSystem(prev[key] ?? [], event.message)
           }))
+        } else if (event.type === 'memory_updated') {
+          // A turn end's memory receipt (batch AS): its own system
+          // row in this chat, after the turn's text.
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: [
+              ...(prev[key] ?? []),
+              {
+                kind: 'message',
+                role: 'system',
+                text: botMemoryUpdatedSummary(event.note, translate),
+                at: new Date().toISOString(),
+                memoryUpdated: event.note
+              }
+            ]
+          }))
         } else if (event.type === 'approval_request') {
           setChatApprovals((prev) => {
             const list = prev[key] ?? []
@@ -12604,7 +12976,9 @@ export default function App(): React.JSX.Element {
         event.type === 'error' ||
         event.type === 'approval_request' ||
         event.type === 'question_request' ||
-        event.type === 'schedule_result'
+        event.type === 'schedule_result' ||
+        event.type === 'memory_updated' ||
+        event.type === 'tidy_up'
       if (notable && botName !== selectedRef.current) {
         setUnread((prev) => ({ ...prev, [botName]: true }))
       }
@@ -12667,6 +13041,39 @@ export default function App(): React.JSX.Element {
               scheduleName: event.scheduleName,
               scheduleResult: true,
               ...(event.failed ? { tone: 'error' as const } : {})
+            }
+          ]
+        }))
+      } else if (event.type === 'memory_updated') {
+        // A turn end's memory receipt (batch AS): its own system
+        // row, appended after the turn's text — never merged into
+        // the streaming bubble.
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [
+            ...(prev[botName] ?? []),
+            {
+              kind: 'message',
+              role: 'system',
+              text: botMemoryUpdatedSummary(event.note, translate),
+              at: new Date().toISOString(),
+              memoryUpdated: event.note
+            }
+          ]
+        }))
+      } else if (event.type === 'tidy_up') {
+        // An upkeep run's tidy-up line (batch AS): the Home Chat's
+        // quiet line, appended when the run settles.
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [
+            ...(prev[botName] ?? []),
+            {
+              kind: 'message',
+              role: 'system',
+              text: botTidyUpNoteText(event.note, translate),
+              at: new Date().toISOString(),
+              tidyUp: event.note
             }
           ]
         }))
@@ -16066,6 +16473,21 @@ export default function App(): React.JSX.Element {
     setPanelSettingsPlace({ bot: botName, page: page ?? null })
   }
 
+  /**
+   * The memory rows' landings (batch AS): the receipt's open-memory
+   * action goes to the settings memory page's facts tab; the tidy-up
+   * review's open-history action goes to the same page's history tab.
+   */
+  const openMemoryFacts = (botName: string): void => {
+    setMemoryTab('facts')
+    openBotSettings(botName, 'memory')
+  }
+
+  const openMemoryHistory = (botName: string): void => {
+    setMemoryTab('history')
+    openBotSettings(botName, 'memory')
+  }
+
   /** Leave the panel's settings place; focus returns to the gear (Orca's focusGearAfterClose). */
   const exitPanelSettings = (): void => {
     setPanelPlace('home')
@@ -19306,6 +19728,7 @@ export default function App(): React.JSX.Element {
                   })
                   .catch(() => {})
               }}
+              onOpenMemory={(botName) => openMemoryFacts(botName)}
             />
           </div>
         ) : current && currentWorkerId ? (
@@ -19467,6 +19890,8 @@ export default function App(): React.JSX.Element {
                   )
                 }))
               }}
+              onOpenMemory={() => openMemoryFacts(current.name)}
+              onOpenTidyReview={() => setTidyReviewBot(current.name)}
             />
           </div>
         ) : current ? (
@@ -19736,6 +20161,18 @@ export default function App(): React.JSX.Element {
                         >
                           {translate('ワーカーの記録を読み込んでいます…')}</div>
                       )
+                    ) : item.memoryUpdated ? (
+                      <MemoryUpdatedRow
+                        key={index}
+                        note={item.memoryUpdated}
+                        onOpenMemory={() => current && openMemoryFacts(current.name)}
+                      />
+                    ) : item.tidyUp ? (
+                      <TidyUpLine
+                        key={index}
+                        note={item.tidyUp}
+                        onOpenReview={() => current && setTidyReviewBot(current.name)}
+                      />
                     ) : item.hostTurn ? (
                       <div key={index} data-host-turn={item.hostTurn}>
                         <SystemRow
@@ -21523,6 +21960,14 @@ export default function App(): React.JSX.Element {
         </DialogContent>
       </Dialog>
       <AppUpdateCard />
+      <TidyUpReviewDialog
+        botName={tidyReviewBot}
+        onClose={() => setTidyReviewBot(null)}
+        onOpenHistory={(botName) => openMemoryHistory(botName)}
+        onUndoApplied={(botName, surface) =>
+          setMemory((prev) => ({ ...prev, [botName]: surface }))
+        }
+      />
       <Toaster position="bottom-right" />
     </div>
     </UsageDisplayContext.Provider>
