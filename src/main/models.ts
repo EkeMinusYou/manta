@@ -11,10 +11,11 @@
  * Agent SDK's `supportedModels()`). Manta takes the same shape: the
  * catalog rows below are the fallback for an account that has not
  * been probed yet, and model-resolution.ts replaces them with the
- * provider's own list wherever the provider offers one. Antigravity
- * has no host-side list: its models come from the session's ACP
- * `models` report (Orca's own Antigravity catalog is an empty list
- * for the same reason).
+ * provider's own list wherever the provider offers one. Antigravity's
+ * static catalog is empty (Orca's is too): its models come from the
+ * account's own `agy models` listing and from the session's ACP
+ * inventory (the `models` report, or the model config select's values
+ * when the report is absent) — the parsers below (batch BH).
  */
 
 export interface EffortOption {
@@ -213,6 +214,129 @@ export function parseClaudeModelInfo(info: ClaudeModelInfoLike): ModelOption | n
       : {}),
     ...(efforts.length > 0 ? { efforts } : {})
   }
+}
+
+/**
+ * One row of an ACP session's `models` report (a ModelInfo), in
+ * Manta's ModelOption shape: `modelId` + `name`, description when
+ * the agent offers one.
+ */
+export function parseAcpModelInfo(value: unknown): ModelOption | null {
+  const row = isRecordValue(value) ? value : null
+  if (!row) return null
+  const id = textValue(row['modelId']) ?? textValue(row['id'])
+  if (!id) return null
+  const description = textValue(row['description'])
+  return {
+    id,
+    label: textValue(row['name']) ?? id,
+    ...(description ? { description } : {})
+  }
+}
+
+/**
+ * The flattened rows of an ACP select config option's values: an
+ * entry carrying its own `options` is a group and contributes its
+ * children (Orca's modelSelectOptionIds flattens the same way); any
+ * other entry contributes itself. First occurrence of a value wins.
+ */
+export function acpSelectOptionRows(option: unknown): ModelOption[] {
+  const record = isRecordValue(option) ? option : null
+  const entries = Array.isArray(record?.['options']) ? (record['options'] as unknown[]) : []
+  const rows: ModelOption[] = []
+  const seen = new Set<string>()
+  const push = (entry: unknown): void => {
+    const row = isRecordValue(entry) ? entry : null
+    if (!row) return
+    const value = textValue(row['value'])
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    const description = textValue(row['description'])
+    rows.push({
+      id: value,
+      label: textValue(row['name']) ?? value,
+      ...(description ? { description } : {})
+    })
+  }
+  for (const entry of entries) {
+    const recordEntry = isRecordValue(entry) ? entry : null
+    if (recordEntry && Array.isArray(recordEntry['options'])) {
+      for (const child of recordEntry['options'] as unknown[]) push(child)
+    } else {
+      push(entry)
+    }
+  }
+  return rows
+}
+
+/**
+ * The model inventory a session-open result (session/new, session/load
+ * or session/resume) advertises, merged the way Orca's
+ * resumeModelInventory merges it (agy-conversation-backend.ts, MIT):
+ * the `models` report wins when it names any model; otherwise the
+ * 'model' config select's values are the inventory. The session's
+ * current model (`currentModelId`, else the select's `currentValue`)
+ * is marked isDefault — it is the row that runs when nothing is
+ * chosen, which is what the pickers' fallback notice names. Null
+ * when the result advertises no inventory at all.
+ */
+export function acpSessionModelInventory(result: unknown): ModelOption[] | null {
+  const record = isRecordValue(result) ? result : null
+  if (!record) return null
+  const markCurrent = (rows: ModelOption[], current: string | null): ModelOption[] =>
+    current
+      ? rows.map((row) => (row.id === current ? { ...row, isDefault: true } : row))
+      : rows
+  const models = isRecordValue(record['models']) ? record['models'] : null
+  const available = Array.isArray(models?.['availableModels'])
+    ? (models['availableModels'] as unknown[])
+    : []
+  const fromReport: ModelOption[] = []
+  for (const entry of available) {
+    const parsed = parseAcpModelInfo(entry)
+    if (parsed && !fromReport.some((row) => row.id === parsed.id)) fromReport.push(parsed)
+  }
+  if (fromReport.length > 0) {
+    return markCurrent(fromReport, textValue(models?.['currentModelId']))
+  }
+  const options = Array.isArray(record['configOptions'])
+    ? (record['configOptions'] as unknown[])
+    : []
+  const select = options.find(
+    (option) =>
+      isRecordValue(option) &&
+      option['category'] === 'model' &&
+      option['type'] === 'select'
+  )
+  if (!isRecordValue(select)) return null
+  const rows = acpSelectOptionRows(select)
+  if (rows.length === 0) return null
+  return markCurrent(rows, textValue(select['currentValue']))
+}
+
+/**
+ * `agy models` prints "<id>\t<name>" per model and level; only
+ * exactly-two-field lines are models (Orca's parseAgyModelListing in
+ * antigravity-model-listing.ts, MIT). The rows keep the listing's raw
+ * ids: Manta writes the chosen id back verbatim (session/set_model,
+ * or the model config option — whose values must be verbatim by
+ * construction), so every offered row is a directly writable id.
+ * Orca's chat menu additionally collapses leveled ids into family
+ * rows for its family+effort write algebra; Manta does not carry
+ * that algebra (BENCHMARK §60).
+ */
+export function parseAgyModelListing(stdout: string): ModelOption[] {
+  const rows: ModelOption[] = []
+  const seen = new Set<string>()
+  for (const line of stdout.split(/\r?\n/)) {
+    const fields = line.split('\t').map((field) => field.trim())
+    if (fields.length !== 2) continue
+    const [id, name] = fields as [string, string]
+    if (!id || !name || seen.has(id)) continue
+    seen.add(id)
+    rows.push({ id, label: name })
+  }
+  return rows
 }
 
 /**

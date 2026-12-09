@@ -101,6 +101,7 @@ import {
 } from './settings'
 import { peekResolvedModels } from './model-resolution'
 import {
+  acpSessionModelInventory,
   catalogModels,
   CLAUDE_EFFORT_VALUES,
   defaultModelOf,
@@ -5275,30 +5276,14 @@ class AgySession implements BotSession {
         .filter(Boolean)
     }
     this.modeSurface = surface
-    // The session's model report (ACP models state): what the
-    // composer picker offers for this account.
-    const models = result['models']
-    if (isRecord(models) && Array.isArray(models['availableModels'])) {
-      const list: ModelOption[] = []
-      for (const entry of models['availableModels']) {
-        if (!isRecord(entry)) continue
-        const id =
-          typeof entry['modelId'] === 'string'
-            ? entry['modelId']
-            : typeof entry['id'] === 'string'
-              ? entry['id']
-              : ''
-        if (!id) continue
-        list.push({
-          id,
-          label: typeof entry['name'] === 'string' && entry['name'] ? entry['name'] : id,
-          ...(typeof entry['description'] === 'string' && entry['description']
-            ? { description: entry['description'] }
-            : {})
-        })
-      }
-      if (list.length > 0) this.liveModels = list
-    }
+    // The session's model inventory: what the composer picker offers
+    // for this account. Merged the way Orca's resumeModelInventory
+    // merges it (batch BH): the ACP `models` report when it names
+    // any model, else the model config select's values — an agent
+    // that advertises only through the select (agy's shape) filled
+    // no list here before, so its picker stayed empty forever.
+    const inventory = acpSessionModelInventory(result)
+    if (inventory) this.liveModels = inventory
   }
 
   /**

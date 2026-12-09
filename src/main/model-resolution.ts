@@ -12,10 +12,14 @@
  *   — the SDK surface over the CLI's `list_models` control request
  *   (Orca's claude-model-list-probe.ts reads the same answer off the
  *   raw CLI). The probe query never receives a user message.
- * - Antigravity: no host-side list exists; the ACP session's own
- *   `models` report is the only source, so resolution reports
- *   `source: 'session'` with no rows and callers keep the live
- *   session's list (or an empty picker until one starts).
+ * - Antigravity: the account's own `agy models` listing, run under
+ *   the account's HOME (Orca catalogues agy the same way — its
+ *   parseAgyModelListing reads that command's output). A failed or
+ *   empty listing reports `source: 'session'` with no rows: the ACP
+ *   session's own inventory is then the only source, and callers
+ *   keep the live session's list (or an empty picker until one
+ *   starts). The static catalog stays empty either way — no list is
+ *   ever invented for this provider.
  *
  * Results are cached per provider+account for a minute: the creation
  * dialog, the settings page and the composer all ask, and a probe
@@ -29,10 +33,12 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { accountEnv } from './accounts'
 import { AcpPeer } from './acp'
 import { resolveAgentBinary, spawnPath } from './agents'
+import { ensureAgyKeychainSync } from './agy-keychain'
 import { mantaHome, type AgentKind } from './bots'
 import { loadClaudeAgentSdk } from './claude-sdk'
 import {
   catalogModels,
+  parseAgyModelListing,
   parseClaudeModelInfo,
   parseCodexModelRow,
   type ModelOption
@@ -192,8 +198,61 @@ async function probeClaudeModels(account: string): Promise<ModelOption[] | null>
   }
 }
 
+/**
+ * Ask the account's own `agy models` for its Antigravity models.
+ * The account's login keychain is prepared first, exactly as before
+ * a session spawn (batch Z): agy reads its credential from the
+ * keychain under the account's HOME, and an unprepared home surfaces
+ * a system dialog instead of a list. A preparation failure means no
+ * list yet, never a spawn into the unprepared home.
+ */
+async function probeAgyModels(account: string): Promise<ModelOption[] | null> {
+  const binary = resolveAgentBinary('antigravity')
+  if (!binary) return null
+  try {
+    ensureAgyKeychainSync(account)
+  } catch {
+    return null
+  }
+  return new Promise<ModelOption[] | null>((resolve) => {
+    const child = spawn(binary, ['models'], {
+      cwd: mantaHome(),
+      env: { ...process.env, ...accountEnv('antigravity', account), PATH: spawnPath() },
+      detached: true
+    })
+    let stdout = ''
+    let settled = false
+    const finish = (value: ModelOption[] | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      killTree(child)
+      finish(null)
+    }, PROBE_TIMEOUT_MS)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8')
+      if (stdout.length > 1_000_000) {
+        killTree(child)
+        finish(null)
+      }
+    })
+    child.stderr?.on('data', () => undefined)
+    child.on('error', () => finish(null))
+    child.on('close', (code) => {
+      if (code !== 0) return finish(null)
+      const models = parseAgyModelListing(stdout)
+      finish(models.length > 0 ? models : null)
+    })
+  })
+}
+
 async function probe(provider: AgentKind, account: string): Promise<ResolvedModels> {
   if (provider === 'antigravity') {
+    const live = await probeAgyModels(account)
+    if (live) return { models: live, source: 'live', probedAt: Date.now() }
     return { models: [], source: 'session', probedAt: Date.now() }
   }
   const live =

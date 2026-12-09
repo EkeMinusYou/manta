@@ -1441,10 +1441,6 @@ void app.whenReady().then(() => {
     if (live.models) {
       models = live.models
       liveList = true
-    } else if (bot.agent === 'antigravity') {
-      // No host-side list exists; until a session starts, the picker
-      // is empty rather than invented (models.ts).
-      models = []
     } else {
       const resolved = await resolveAccountModels(bot.agent, bot.account)
       models = resolved.models.length > 0 ? resolved.models : catalogModels(bot.agent)
