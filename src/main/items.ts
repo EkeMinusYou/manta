@@ -53,7 +53,10 @@ import {
  * text beside it; the owner answers from the panel's option buttons
  * (recorded on the answer comment as its picks) or in their own
  * words as a plain comment — both paths clear the question and wake
- * the assignee the same way. Asks written by builds before this one
+ * the assignee the same way. A Needs you with no question at all is
+ * handed back by an owner's comment the same way (Orca 2ff91cad4,
+ * daily watch 2026-12-09): there was nothing to answer, so the
+ * comment itself returns the item to In progress. Asks written by builds before this one
  * are plain strings in the log; the fold reads them as a question
  * with no decisions (a data read, not a second write shape: new
  * writes are always the object form).
@@ -430,8 +433,6 @@ export const BOT_ITEM_GROUPS_FOLDED_BY_DEFAULT: ReadonlySet<BotItemGroupId> = ne
 
 /** Orca's default stale window; a bot's own setting overrides it (batch R). */
 export const BOT_ITEM_DEFAULT_STALE_DAYS = 5
-/** Planned items wait this many times longer before they are stale. */
-export const BOT_ITEM_PLANNED_STALE_FACTOR = 3
 
 const DAY_MS = 24 * 60 * 60_000
 
@@ -454,13 +455,17 @@ export function botItemActivityAt(
 }
 
 /**
- * Stale is derived, never a status (Orca's isBotItemStale, with the
- * default window): working/waiting untouched for the window with no
- * live linked worker; planned for three windows; needs_you never.
- * `liveDispatchRefs` names the dispatch links currently live — the
- * caller resolves them from the worker records. A `staleDays` of
- * null is the bot's 'never' setting (Orca's botItemStaleDays
- * returning null): nothing goes stale.
+ * Stale is derived, never a status (Orca's isBotItemStale): planned,
+ * working and waiting share ONE window (Orca e3a5f929e unified the
+ * stale window and dropped the planned ×3 factor, daily watch
+ * 2026-12-09), and an item with a live linked worker is not stale.
+ * Needs you never goes stale. `liveDispatchRefs` names the dispatch
+ * links currently live — the caller resolves them from the worker
+ * records. (Orca's guard also exempts an open/draft PR link; Manta's
+ * links carry no live PR state — see the header — so the dispatch
+ * guard is the whole of it here.) A `staleDays` of null is the bot's
+ * 'never' setting (Orca's botItemStaleDays returning null): nothing
+ * goes stale.
  */
 export function isBotItemStale(
   item: BotItem,
@@ -470,19 +475,14 @@ export function isBotItemStale(
 ): boolean {
   if (staleDays === null) return false
   if (isBotItemSnoozed(item, now)) return false
-  const idle = now - botItemActivityAt(item, now)
-  switch (item.status) {
-    case 'working':
-    case 'waiting':
-      return (
-        idle >= staleDays * DAY_MS &&
-        !item.links.some((link) => link.kind === 'dispatch' && liveDispatchRefs.has(link.ref))
-      )
-    case 'planned':
-      return idle >= staleDays * BOT_ITEM_PLANNED_STALE_FACTOR * DAY_MS
-    default:
-      return false
+  if (item.status !== 'planned' && item.status !== 'working' && item.status !== 'waiting') {
+    return false
   }
+  const idle = now - botItemActivityAt(item, now)
+  return (
+    idle >= staleDays * DAY_MS &&
+    !item.links.some((link) => link.kind === 'dispatch' && liveDispatchRefs.has(link.ref))
+  )
 }
 
 export function botItemGroupOf(
@@ -1579,12 +1579,21 @@ export class ItemManager {
     }, at)
     let updated = this.getItem(storeBot, item.uid)
     const answered = actor.kind === 'owner' && item.status === 'needs_you' && item.question !== null
-    if (answered) {
+    // Orca 2ff91cad4 (daily watch 2026-12-09): a Needs you that asks
+    // nothing has no question for a comment to answer, so the owner's
+    // comment is itself the hand-back — the item returns to In
+    // progress instead of sitting in Needs you forever. Manta's
+    // comment box has no plain/answer distinction (a comment on an
+    // item WITH a standing question is the answer in the owner's own
+    // words, batch AH), so only the no-question case needed its move.
+    const handedBack =
+      actor.kind === 'owner' && item.status === 'needs_you' && item.question === null
+    if (answered || handedBack) {
       const read2 = readStore(storeBot)
       this.append(storeBot, read2, item.uid, 'status', actor, {
         from: 'needs_you',
         to: 'working',
-        answered: true
+        ...(answered ? { answered: true } : { handedBack: true })
       }, at)
       updated = this.getItem(storeBot, item.uid)
     }
@@ -1599,6 +1608,7 @@ export class ItemManager {
             updated,
             itemCommentWakeText(updated, {
               answered,
+              handedBack,
               text: body,
               images: admitted?.images
             })
@@ -1912,12 +1922,19 @@ export function itemHandoffText(
 /** The brief delivered to a bot when the owner comments on its item. */
 export function itemCommentWakeText(
   item: BotItem,
-  options: { answered: boolean; text: string; images?: readonly BotItemCommentImage[] }
+  options: {
+    answered: boolean
+    handedBack?: boolean
+    text: string
+    images?: readonly BotItemCommentImage[]
+  }
 ): string {
   const lines = [
     options.answered
       ? `[Manta: your owner answered item #${item.number} — "${item.title}". It is back In progress.]`
-      : `[Manta: your owner commented on item #${item.number} — "${item.title}".]`,
+      : options.handedBack
+        ? `[Manta: your owner commented on item #${item.number} — "${item.title}". Nothing was being asked, so it is back In progress.]`
+        : `[Manta: your owner commented on item #${item.number} — "${item.title}".]`,
     `Comment: ${options.text}`
   ]
   // The comment's files already ride in its text as `@path`

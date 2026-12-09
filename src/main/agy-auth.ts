@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { accountDir, getAccount, updateAccountRecord } from './accounts'
 import { t } from './i18n'
+import { stripBom } from '../shared/text-truncate'
 
 /**
  * Antigravity sign-in alternatives (batch L, docs finding F9). Orca
@@ -255,7 +256,9 @@ export function agentPlatformCredentialsFile(
 function readJsonObject(path: string): Record<string, unknown> | null {
   try {
     if (!existsSync(path)) return null
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    // agy settings.json / ADC files can carry a UTF-8 BOM; agy strips
+    // it, so this reader does too (Orca 3a2a21035, daily watch 2026-12-09).
+    const parsed = JSON.parse(stripBom(readFileSync(path, 'utf8'))) as unknown
     return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null

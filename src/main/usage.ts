@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { AcpPeer, AcpRpcError } from './acp'
 import { accountDir, accountEnv, writeJsonFileAtomic } from './accounts'
 import { readClaudeAccessToken } from './auth'
+import { stripBom } from '../shared/text-truncate'
 import { resolveAgentBinary } from './agents'
 import { mantaHome, type AgentKind } from './bots'
 
@@ -538,7 +539,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
   // (Orca answers this state with a dedicated error; Manta's honest
   // form of it is 'unavailable' — there is no read to fail).
   try {
-    const auth = JSON.parse(readFileSync(join(home, 'auth.json'), 'utf8')) as unknown
+    const auth = JSON.parse(stripBom(readFileSync(join(home, 'auth.json'), 'utf8'))) as unknown
     if (isRecord(auth)) {
       const tokens = isRecord(auth['tokens']) ? auth['tokens'] : null
       const hasToken =

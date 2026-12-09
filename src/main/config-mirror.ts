@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { accountDir, writeJsonFileAtomic, type AccountDefinition } from './accounts'
 import type { AgentKind } from './bots'
+import { stripBom } from '../shared/text-truncate'
 
 /**
  * Config inheritance (batch L, docs finding F3): a Manta account home
@@ -143,7 +144,9 @@ export function readConfigSyncState(
 function sourceLooksBroken(entry: MirrorEntry, raw: Buffer): string | null {
   if (entry.format === 'json') {
     try {
-      JSON.parse(raw.toString('utf8'))
+      // A BOM-prefixed settings.json is valid to the CLI that owns
+      // it, so it is not "broken" here either (Orca 3fd922cff).
+      JSON.parse(stripBom(raw.toString('utf8')))
       return null
     } catch {
       return t('JSON として読めません')

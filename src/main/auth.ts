@@ -5,6 +5,7 @@ import { agyMethodIdentityEmail, agyMethodLoggedIn } from './agy-auth'
 import { agyKeychainHoldsAgyItem, readAgyKeychainCredential } from './agy-keychain'
 import type { AgentKind } from './bots'
 import { probeClaudeKeychain } from './keychain'
+import { stripBom } from '../shared/text-truncate'
 
 export interface LoginStatus {
   loggedIn: boolean
@@ -69,7 +70,10 @@ const NOT_LOGGED_IN: LoginStatus = { loggedIn: false }
 function readJsonFile(path: string): unknown {
   try {
     if (!existsSync(path)) return null
-    return JSON.parse(readFileSync(path, 'utf8')) as unknown
+    // Provider-written files (.claude.json, auth.json, …) can carry a
+    // UTF-8 BOM from a Windows editor; the CLIs strip it, so readers
+    // here do too (Orca 3fd922cff, daily watch 2026-12-09).
+    return JSON.parse(stripBom(readFileSync(path, 'utf8'))) as unknown
   } catch {
     return null
   }
@@ -111,7 +115,7 @@ function jwtPayload(token: unknown): Record<string, unknown> | null {
 function claudeCredentialPresence(raw: string): { access: boolean; refresh: boolean } | null {
   let data: unknown
   try {
-    data = JSON.parse(raw) as unknown
+    data = JSON.parse(stripBom(raw)) as unknown
   } catch {
     return null
   }
@@ -162,7 +166,7 @@ async function claudeStatus(dir: string): Promise<LoginStatus> {
 function claudeAccessToken(raw: string): string | null {
   let data: unknown
   try {
-    data = JSON.parse(raw) as unknown
+    data = JSON.parse(stripBom(raw)) as unknown
   } catch {
     return null
   }
@@ -351,7 +355,7 @@ function agyCredentialIdentity(
   if (Buffer.byteLength(raw, 'utf8') > AGY_CREDENTIAL_MAX_BYTES) return null
   let data: unknown
   try {
-    data = JSON.parse(raw) as unknown
+    data = JSON.parse(stripBom(raw)) as unknown
   } catch {
     return null
   }
