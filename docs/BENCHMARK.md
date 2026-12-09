@@ -1459,3 +1459,65 @@ BB の最終回帰で capture-batchAU が6件失敗した件の切り分け。**
 - 修正（ハーネス）：capture-batchAU の事前 evaluate で panelClosed と並べて lastSelected='claude-main' もピン留める。アサーションの変更なし。修正後は 23/23 を2回連続で確認。永続ストアの値はドライバの kill ではフラッシュされないため、ピンは別プロセスの preset ではなくキャプチャ自身の事前 reload で行うこと。
 - 教訓：新しいキャプチャは「復元される選択・タブ・パネル状態」を前提にするなら、そのキーを自分でピン留める。userData はフィクスチャホームと独立にドリフトする。
 - AK-2（30/31）は従来どおりの既知残件として再確認：期待値が走査するグループスレッド（grp-*）は listBotChats に載らずアプリは読まない。in-place な base capture の追記（2026-12-09T10:02:43Z）が AK の seed（実行−52分）より新しい間だけずれる時刻依存で、アプリ側の変更は不要。
+
+## 55. ダーク/ライト テーマ対応（2026-12-09、バッチBA）
+
+所有者決定（2026-12-09）：テーマはダークとライトの2モードのみ。プラグイン/カタログテーマは持たない。Orca のテーマ機構（`GlobalSettings.theme: 'system'|'dark'|'light'`、既定 'system'）の形に寄せた。状態は **部分**：所有者の実機でのモード切替の目視で閉じる。
+
+### モード配線（端から端まで）
+
+- 共有解決：`src/shared/theme.ts`（`ThemeMode`、`normalizeThemeMode`、Orca `resolveDocumentTheme` 形の `resolveThemeDark(mode, systemPrefersDark)`、ウィンドウ地色の定数 light `#ffffff` / dark `#0a0a0a`）。テーマ設定が無い場合は Orca の既定 'system' に落ちる（後方互換シムは入れない）。
+- main：`HostAppearanceSettings.theme` を `ThemeMode` に型付けし正規化を共有関数へ。`applyNativeAppearance` は vibrancy が無いときに限り `window.setBackgroundColor(...)` を解決済みモードで連動させ、`nativeTheme.on('updated')` で全ウィンドウへ再適用する（OS のライブ切替を含む）。`createWindow` は `backgroundColor` を渡し、起動時の地色フラッシュを防ぐ。
+- renderer：`src/renderer/src/lib/document-theme.ts` の `applyDocumentTheme` が `.dark` と `.light` の両クラスを付け替え、切替時は Orca 逐語の `.theme-transition-disabled` 規則で2フレーム遷移を止める。解決結果は localStorage `manta.theme.resolved` にキャッシュし、`main.tsx` の `applyBootTheme()` が描画前にキャッシュ→OS の順で当てる。App の host-appearance 効果が正規の適用経路。
+- トークン基盤は AZ の監査どおり Orca 逐語（:root 共有173 / .dark 共有147、不一致0 — 本バッチで `--shell-frame` を追加し共有が172→173）。
+
+### 外観コントロール（設定 → 外観）
+
+- テーマ行は Orca の `SettingsSegmentedControl` 移植（radiogroup、roving tabindex、矢印/Home/End キー）で、選択肢の順序も Orca どおり **システム / ダーク / ライト**。
+- モード別スロット行（ライトテーマ / ダークテーマ、説明「このモードのアプリの配色です。」）を Orca の置き場に置くが、値は **組み込みのみ** — プラグイン/カタログの値は出さない。**DIFFERS-BY-DESIGN**（所有者決定 2026-12-09）。エディタ/ターミナル用テーマスロットは ADE 専用面のため未移植。
+- カタログは 1239 → **1243**（ライトテーマ / ダークテーマ / 組み込み / このモードのアプリの配色です、ja+en）。
+
+### 所有者スクショ発の是正：下端ストリップの容器面（2026-12-09 20:07）
+
+- 所有者の並置スクショを親が実測：Orca のステータスバー面は **(42,42,42) #2A2A2A**、Manta のストリップは **(10,10,10) #0A0A0A**（素のウィンドウ地）。バーの fill 自体は両側 (92,92,92) で一致しており、差は容器の面だけ。
+- 機構：Orca の `StatusBarSurface` は `bg-shell-frame` を塗る（`--shell-frame: var(--worktree-sidebar)`）。Manta の styles.css には `--shell-frame` トークン自体が無く、ストリップは `bg-background` だった。AZ のトークン監査は「両側に存在するトークン」しか比べないため、欠落トークンは不可視だった。修正：`--shell-frame` と `--color-shell-frame` を Orca 逐語で追加し、ストリップ容器を `bg-shell-frame` に変更。ライトでは両側 rgb(245,245,245) で一致。
+- 隣接バーの点検（同じ「容器が無地」級）：タイトルバー帯は Orca `.titlebar` の実効面 = `--card`（dark rgb(23,23,23)）で Manta の実測と一致、左セグメントは両側 `bg-worktree-sidebar` — 修正不要。パネルヘッダー帯は両側とも帯自体は透明で、実効面はパネル容器の `--sidebar`（両側 rgb(23,23,23) dark）— 修正不要。後者は実効面プローブ `panel.stripSurface` として台帳に登録し、再発を監視する。
+
+### スタイルプローブの体系化（所有者指示 2026-12-09 20:08「漏れがないように」）
+
+- `orca-rig/style-probe.mjs` の `STYLE_COVERAGE` 台帳（67キー：home 39 / panelChats 5 / botSettings 12 / automations 4 / usage 7）が、対向面ごとの可視容器と主要要素を両モードで検証する。compare.mjs は状態別に実測を突き合わせ、台帳キーの欠落を警告する。片側想定は4キー（理由を台帳に明記）。
+- ライトモードのリグ：`compare.mjs --light`（Orca はプロファイルの settings 文書の `theme:'light'` を content_hash 再計算つきで書き換え、Manta はフィクスチャ設定で切替）。最終ラン：dark `runs/2026-12-09-1241` / light `runs/2026-12-09-1244`。両モードともカバレッジ検証クリーン（light 1244 では Orca 側ホームのチェックリスト抽出がフィクスチャ状態で揺れた分のみ片側欠落として出た — 1239 では両側取得済み）。
+
+### Bot 設定ルート面の対向（所有者指示 2026-12-09 20:58）
+
+- Orca の BotSettingsRoot（clone の `BotSettingsRoot.tsx` / `BotSettingsRows.tsx`）と Manta のルートを、リグのフィクスチャ Bot 設定ルート同士で両モード対向させた（台帳 botSettings 12キー）。
+- 実測一致：グループ見出し（カード外、rgb(172,172,172) / 12px / 500）、インセットグループカード（`bg-foreground/[0.035]`、半径10px）、先頭行の寸法（高さ36px、padding 4/4/12/10 — 両側完全一致）、行ラベル（13px/500）、行の値（muted、sr-only の ", " 前置を含む最小要素で取得）、シェブロン（muted）、トグル（アクティブ行のスイッチ面・形状）、削除ボタン（rgb(255,101,104) / 14px / 500 / 半径8px — Orca の ghost-destructive と Manta の ghost+text-destructive で実測一致）。
+- **ALIGN 是正1件**：Bot カードの高さが Orca 56px に対し Manta 60px。原因は設定カードのアバターが `size-9`（36px）で、Orca は `size-8`（32px）。カード内の BotAvatar を `size-8 rounded-lg` に寄せ（トリガの角も rounded-full → rounded-lg）、両モードで 56px に一致。
+- 残差（分類済み・未修正）：settings.botCard / settings.header の fontSize（Orca は行要素 13px、Manta は容器 16px を拾うプローブ対象差 — 可視値は名前 14px 等で一致）、settings.root の backgroundColor（Orca の容器が塗り、Manta は透明で背後の同色面が実効面）。
+- 内容面の相違（表現ではなく構成、従来台帳のとおり）：Project グループは Orca がバインド行+セレクト、Manta はインライン編集（§37 系）。スケジュールグループの行構成、アクセスグループの行集合（コネクター/質問できる人は所有者決定で不採用 §36・§37）、セットアップ進捗ヘッダーは AX の移植分（§49）。
+
+### ライトモード走査で見つけた ALIGN 是正
+
+- アクティブタブピル（ライトのみ）：Orca srgb 0.86549 に対し Manta 0.824176。原因は AZ でタイトルバー作用域に再宣言した `--tab-active` の混色土台（foreground 5% はダーク専用の値で、Orca の帯作用域は `--tab-active-base: var(--tab-bar, var(--chat-pane))`）。土台を `var(--chat-pane)` に是正し、ライトで一致、ダーク不変。
+- 静的走査：残るハードコード字面はモード非依存と判定（彩色チップ上の白グリフ、`bg-status-warning text-black`、rgba のエレベーション影2件）。ライト固有の破綻は上記以外なし。
+
+### 分類済みの残差（両モード共通、§52 の集合の延長）
+
+- プローブ対象差：banner.pill / banner.avatar（容器 vs 葉のフォント実測）、panel.chatRow / panel.chatText、sidebar.homeRow の fontWeight（フィクスチャ状態）、button.primary、composer.action（先頭ボタン対象差）、usage.trigger / unitLabel / refresh / segment / popoverRow の fontSize（Orca は text-[11px] 系の葉、Manta は継承値）。
+- 実効面の等価：home.root / home.firstScreen / panel.body / settings.root（Orca は容器が塗り、Manta は透明で背後の同色面が見える）。
+- DIFFERS-BY-DESIGN：composer.input の color 透明（AM のバックドロップ方式 §38）。
+- 既存差（本バッチ外）：usage.popover の borderColor / boxShadow（Manta の汎用ポップオーバー面）、panel.chatSearch と automations.search の入力解剖学差、checklist.stepFailed の色（Orca フィクスチャの失敗段は赤、Manta フィクスチャでは未踏状態）。
+
+### ハーネス是正（アプリ側の回帰ではない）
+
+- capture-batchAM が全キャプチャマラソンで 5/22 だった件：BC（§54）と同じ機構 — 共有 userData の `manta.bots.lastSelected` が claude-main 以外を指し、AM の種まきジャーナル/グループ/サイドが別 Bot のものになっていた。capture-batchAU と同じピン留め（lastSelected='claude-main' + panelClosed）を AM の事前 evaluate に追加し **24/24**。アサーションの変更なし。
+- base capture.mjs のマラソン初回失敗（CDP "Inspected target navigated or closed"）は単独再走で green — 冷間開始時の対象レースと判断。
+- capture-batchAK 30/31 は §54 の既知の時刻依存残件（AK-2）のまま。
+
+### 検証
+
+- ドライバ：driver-batchBA **47 passed**（解決行列・正規化・地色定数・カタログ1243と新規4キー・配線ピン）。全ドライバ回帰 green（driver-codex.js は実セッション送信用のプローブスクリプトで、既存アカウント残存により対象外 — チェック系ではない）。
+- キャプチャ：capture-batchBA **19 passed**（BA-1 起動ライト+キャッシュ、BA-2 ストリップ面ライト = rgb(245,245,245)、BA-3 自動化、BA-4 セグメント順序/選択と両スロット行、BA-5 ダーク反転と永続化、BA-6 system の OS 追随ライブ切替）。capture-batchAL 52/52（アバター是正後）。全キャプチャマラソン：上記 AM/base の切り分け後、全数 green（AK-2 の既知残件を除く）。
+- リグ：dark `runs/2026-12-09-1241` / light `runs/2026-12-09-1244` — トークン監査 不一致0、使用量スイープは両モード全レベル一致、ポップオーバー容器の bg/半径は両モード一致。
+- QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1（恒常の journey (e)）/ explained 22。
+- strict tsc + electron-vite build green（リグ refresh 経路の `npm run build` で確認）。

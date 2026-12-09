@@ -1250,6 +1250,10 @@ export const ja: Record<string, string> = {
   "{chat}、ワーカー {count} 件が実行中、チャットを開く": "{chat}、ワーカー {count} 件が実行中、チャットを開く",
   "{name} · {title} を停止": "{name} · {title} を停止",
   "無題のチャット": "無題のチャット",
+  "ライトテーマ": "ライトテーマ",
+  "ダークテーマ": "ダークテーマ",
+  "組み込み": "組み込み",
+  "このモードのアプリの配色です": "このモードのアプリの配色です",
 }
 
 export const en: Record<string, string> = {
@@ -2493,4 +2497,8 @@ export const en: Record<string, string> = {
   "{chat}、ワーカー {count} 件が実行中、チャットを開く": "{chat}, {count} workers running, open chat",
   "{name} · {title} を停止": "Stop {name} · {title}",
   "無題のチャット": "Untitled chat",
+  "ライトテーマ": "Light theme",
+  "ダークテーマ": "Dark theme",
+  "組み込み": "Built-in",
+  "このモードのアプリの配色です": "App colors for this mode.",
 }

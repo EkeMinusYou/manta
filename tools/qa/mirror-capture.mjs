@@ -49,6 +49,9 @@ try {
 // usage-claude.json), so filled bars render for the style diff.
 const USAGE_MODE = process.env['MANTA_RIG_USAGE'] === '1'
 const STUB_BIN = process.env['MANTA_RIG_STUB_BIN'] ?? ''
+// Batch BA: light pass — the fixture home's theme follows the rig's
+// requested mode (default dark, the historical pin).
+const RIG_THEME = process.env['MANTA_RIG_THEME'] === 'light' ? 'light' : 'dark'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const log = (...a) => console.log('[mirror-capture]', ...a)
@@ -87,7 +90,7 @@ if (USAGE_MODE) {
     writeFileSync(join(dir, 'CLAUDE.md'), '@AGENTS.md\n')
     writeFileSync(join(dir, 'manta'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
   }
-  writeFileSync(join(HOME, 'settings.json'), JSON.stringify({ language: 'ja', appearance: { theme: 'dark' } }, null, 2) + '\n')
+  writeFileSync(join(HOME, 'settings.json'), JSON.stringify({ language: 'ja', appearance: { theme: RIG_THEME } }, null, 2) + '\n')
   writeFileSync(join(HOME, 'window-state.json'), JSON.stringify({ x: 0, y: 0, width: 1600, height: 1000, isMaximized: false }, null, 2) + '\n')
   // Claude: usage-claude.json is the app's own session-announcement
   // cache format (see ui-check/fixtures/manta-home/usage-claude.json).
@@ -124,7 +127,7 @@ if (!USAGE_MODE) {
   // omitted so the app's own defaults apply (defaults vs defaults).
   writeFileSync(join(HOME, 'settings.json'), JSON.stringify({
     language: 'ja',
-    appearance: { theme: 'dark' }
+    appearance: { theme: RIG_THEME }
   }, null, 2) + '\n')
   writeFileSync(join(HOME, 'window-state.json'), JSON.stringify({
     x: 0, y: 0, width: 1600, height: 1000, isMaximized: false
@@ -281,6 +284,14 @@ if (USAGE_MODE) {
     const stripBar = document.querySelector('.usage-strip-bar')
     const styles = {}
     if (stripBar) styles['usage.strip'] = __S(stripBar)
+    // Batch BA: the strip CONTAINER is registered under its
+    // status-bar key too (STYLE_COVERAGE) — the container is the
+    // element whose surface drifted, not the segments inside it.
+    if (stripBar) styles['usage.statusBar'] = __S(stripBar)
+    const trigger = document.querySelector('.usage-strip')
+    if (trigger) styles['usage.trigger'] = __S(trigger)
+    const refresh = __btn(document.body, '使用量を更新')
+    if (refresh) styles['usage.refresh'] = __S(refresh)
     const unit = stripBar ? __leaf(stripBar, '使用済み') ?? __leaf(stripBar, '残り') : null
     if (unit) styles['usage.unitLabel'] = __S(unit)
     // Batch AZ probe fix: record PER-ACCOUNT groups (each account's
@@ -289,6 +300,8 @@ if (USAGE_MODE) {
     // the same first bar (Claude 85%) for every level. Groups carry
     // the account name (lvl10/55/85/98) for exact matching.
     const strip = document.querySelector('.usage-strip')
+    const firstSeg = strip ? [...strip.querySelectorAll('span')].filter((el) => el.querySelector('[data-usage-bar]'))[0] ?? null : null
+    if (firstSeg) styles['usage.segment'] = __S(firstSeg)
     const segments = strip ? [...strip.querySelectorAll('span')].filter((el) => {
       const bars = el.querySelectorAll('[data-usage-bar]').length
       if (bars !== 1) return false
@@ -330,6 +343,7 @@ if (USAGE_MODE) {
     while (pop && (!paints(pop) || pop.getBoundingClientRect().width < 300)) pop = pop.parentElement
     const styles = {}
     if (pop) styles['usage.popover'] = __S(pop)
+    if (bars[0]) styles['usage.popoverRow'] = __S(__rowOf(bars[0], 200, 20, 64))
     return { styles, barCount: bars.length }
   })()`)
   await cdp.shot('u-usage-popover.png')
@@ -436,6 +450,10 @@ log('metrics ok:', JSON.stringify({ sidebar: metrics.sidebar, botCard: metrics.b
 
 // Batch AZ: computed-style probe (see orca-rig/style-probe.mjs).
 // Keys are the shared registry compare.mjs diffs against Orca's.
+// Batch BA: give the panel's async sections (items surface) a beat
+// to land before probing — a leaf search over a half-loaded panel
+// misses registered elements that are visibly on their way.
+await sleep(900)
 if (PROBE_PREAMBLE) {
   metrics.styles = await cdp.evaluate(`(() => {
     ${PROBE_PREAMBLE}
@@ -480,6 +498,35 @@ if (PROBE_PREAMBLE) {
     put('checklist.stepFailed', firstScreen ? __leaf(firstScreen, 'Claude Code を起動') : null)
     put('button.primary', [...document.querySelectorAll('button')].find((e) => e.textContent.includes('ログインする')) ?? null)
     put('titlebar.band', document.querySelector('.app-titlebar'))
+    // Batch BA coverage extension: containers and the elements the
+    // first registry missed (see STYLE_COVERAGE in style-probe.mjs).
+    put('titlebar.leftSegment', document.querySelector('.app-titlebar')?.firstElementChild ?? null)
+    put('titlebar.tabStrip', document.querySelector('.conversation-tabs'))
+    put('sidebar.header', aside ? aside.querySelector('[class*="sidebar-header"]') : null)
+    put('sidebar.tree', tree)
+    put('sidebar.automationsRow', aside ? __btn(aside, '自動化') : null)
+    put('sidebar.botCardAvatar', botItem ? botItem.querySelector('span, img') : null)
+    put('sidebar.botCardName', botItem ? __leaf(botItem, 'Fixture Fox') : null)
+    put('banner.avatar', chip ? chip.querySelector('span, img') : null)
+    let homeRoot = firstScreen
+    while (homeRoot && (__R(homeRoot).h < 500 || __R(homeRoot).w < 380)) homeRoot = homeRoot.parentElement
+    put('home.root', homeRoot)
+    put('home.firstScreen', firstScreen)
+    const stepDoneEl = firstScreen ? __leaf(firstScreen, 'ボットを作成') : null
+    let checklistEl = stepDoneEl
+    while (checklistEl && (__R(checklistEl).h < 70 || __R(checklistEl).w < 260)) checklistEl = checklistEl.parentElement
+    put('home.checklist', checklistEl)
+    put('checklist.stepPending', firstScreen ? __leaf(firstScreen, '最初のメッセージ') : null)
+    const stripEl = panel?.firstElementChild?.nextElementSibling ?? null
+    put('panel.stripSurface', __surfaceOf(stripEl))
+    put('panel.body', stripEl ? stripEl.nextElementSibling : null)
+    put('panel.close', panel ? __btn(panel, 'パネルを閉じる') : null)
+    put('panel.itemsHeading', panel ? __leaf(panel, '項目') : null)
+    const emptyLeaf = panel ? [...panel.querySelectorAll('*')].filter((e) => e.children.length === 0 && e.textContent.includes('項目はまだありません'))[0] ?? null : null
+    put('panel.emptyText', emptyLeaf)
+    put('composer.container', composer ? composer.parentElement : null)
+    put('composer.action', composerBtns[0])
+    put('usage.statusBar', document.querySelector('.usage-strip-bar'))
     return out
   })()`)
   log('styles probed:', Object.keys(metrics.styles).length)
@@ -519,6 +566,25 @@ if (chatsClicked) {
   metrics.panelChatsSearch = await cdp.evaluate(`document.querySelector('.bot-panel input')?.getAttribute('placeholder') ?? null`)
   metrics.panelChatsText = await cdp.evaluate(`document.querySelector('.bot-panel')?.innerText.slice(0, 600) ?? null`)
   await cdp.shot('d-panel-chats.png', { x: pn.x, y: 0, w: pn.w, h: metrics.viewport.h })
+  // Batch BA: per-state style probes (STYLE_COVERAGE registry).
+  if (PROBE_PREAMBLE) {
+    metrics.styleStates = metrics.styleStates ?? {}
+    metrics.styleStates.panelChats = await cdp.evaluate(`(() => {
+      ${PROBE_PREAMBLE}
+      const panel = document.querySelector('.bot-panel')
+      const stripEl = panel?.firstElementChild?.nextElementSibling ?? null
+      const out = {}
+      const put = (k, e) => { const s = __S(e); if (s) out[k] = s }
+      put('panel.root', panel)
+      put('panel.stripSurface', __surfaceOf(stripEl))
+      put('panel.chatSearch', panel ? panel.querySelector('input') : null)
+      const homeLeaf = panel ? __leaf(panel, 'Home Chat') : null
+      put('panel.chatRow', homeLeaf ? __rowOf(homeLeaf, 200, 20, 64) : null)
+      const desc = panel ? [...panel.querySelectorAll('*')].filter((e) => e.children.length === 0 && (e.textContent.includes('/side') || e.textContent.includes('サイド会話はまだありません'))).sort((a, b) => a.textContent.length - b.textContent.length)[0] ?? null : null
+      put('panel.chatText', desc)
+      return out
+    })()`)
+  }
 } else {
   log('WARN: panel chats tab not found')
 }
@@ -543,6 +609,57 @@ metrics.settingsSections = await cdp.evaluate(`[...document.querySelectorAll('[d
 metrics.settingsText = await cdp.evaluate(`document.querySelector('[data-panel-settings]')?.innerText.slice(0, 800) ?? null`)
 await cdp.shot('state-bot-settings.png')
 await cdp.shot('e-bot-settings.png', { x: pn.x, y: 0, w: pn.w, h: metrics.viewport.h })
+// Batch BA: per-state style probes (STYLE_COVERAGE registry).
+if (PROBE_PREAMBLE) {
+  metrics.styleStates = metrics.styleStates ?? {}
+  metrics.styleStates.botSettings = await cdp.evaluate(`(() => {
+    ${PROBE_PREAMBLE}
+    const root = document.querySelector('[data-panel-settings]')
+    const out = {}
+    const put = (k, e) => { const s = __S(e); if (s) out[k] = s }
+    put('settings.root', root)
+    const foxLeaf = root ? __leaf(root, 'Fixture Fox') : null
+    put('settings.botCard', foxLeaf ? __rowOf(foxLeaf, 240, 32, 90) : null)
+    put('settings.header', foxLeaf ? __rowOf(foxLeaf, 240, 16, 48) : null)
+    const row = root ? root.querySelector('[data-settings-screen="root"] [data-settings-page]') : null
+    put('settings.sectionRow', row)
+    // BA owner follow-up (2026-12-09 20:58): bot-settings ROOT
+    // anatomy — same probe contract as capture-orca.mjs (section
+    // label, group card, row label/value/chevron, toggle, delete,
+    // bot card surface; geometry on row/card entries).
+    const geo = (k, e) => {
+      if (!e) return
+      const s = __S(e); const r = __R(e); const cs = getComputedStyle(e)
+      if (s && r) { s._h = r.h + 'px'; s._pt = cs.paddingTop; s._pb = cs.paddingBottom; s._pl = cs.paddingLeft; s._pr = cs.paddingRight; out[k] = s }
+    }
+    const cardOf = (el) => {
+      let p = el ? el.parentElement : null
+      while (p && p !== root) {
+        const cs = getComputedStyle(p)
+        if (cs.borderRadius !== '0px' && __anyPaint(p)) return p
+        p = p.parentElement
+      }
+      return null
+    }
+    const agentRow = root ? (root.querySelector('[data-inset-row]') ?? row) : row
+    geo('settings.sectionRow', agentRow)
+    geo('settings.groupCard', cardOf(agentRow))
+    const h3 = root ? [...root.querySelectorAll('h3')].find((e) => e.textContent.trim() === 'Agent') ?? null : null
+    put('settings.sectionLabel', h3)
+    put('settings.rowLabel', agentRow ? __leaf(agentRow, 'Agent') : null)
+    put('settings.rowValue', agentRow ? [...agentRow.querySelectorAll('*')].filter((e) => e.textContent.includes('Claude Code')).sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height))[0] ?? null : null)
+    const rowSvgs = agentRow ? [...agentRow.querySelectorAll('svg')] : []
+    put('settings.rowChevron', rowSvgs[rowSvgs.length - 1] ?? null)
+    put('settings.toggle', root ? root.querySelector('[role="switch"]') : null)
+    const delLeaf = root ? (__label(root, 'ボットを削除…') ?? __label(root, 'Delete bot…')) : null
+    put('settings.delete', delLeaf ? (delLeaf.closest('button') ?? delLeaf) : null)
+    const nameLeaves = root ? [...root.querySelectorAll('*')].filter((e) => e.children.length === 0 && e.textContent.trim() === 'Fixture Fox') : []
+    let botCardSurface = null
+    for (const leaf of nameLeaves) { const c = cardOf(leaf); if (c && __R(c).h <= 110) { botCardSurface = c; break } }
+    geo('settings.botCardSurface', botCardSurface)
+    return out
+  })()`)
+}
 const drilled = await cdp.evaluate(`(() => {
   const row = document.querySelector('[data-panel-settings] [data-settings-screen="root"] [data-settings-page]')
   if (row) { row.click(); return true }
@@ -579,6 +696,21 @@ metrics.automations = await cdp.evaluate(`(() => {
   }
 })()`)
 await cdp.shot('h-automations.png')
+// Batch BA: per-state style probes (STYLE_COVERAGE registry).
+if (PROBE_PREAMBLE) {
+  metrics.styleStates = metrics.styleStates ?? {}
+  metrics.styleStates.automations = await cdp.evaluate(`(() => {
+    ${PROBE_PREAMBLE}
+    const view = document.querySelector('[data-automations-view]')
+    const out = {}
+    const put = (k, e) => { const s = __S(e); if (s) out[k] = s }
+    put('automations.root', view)
+    put('automations.create', view ? __btn(view, '新しい自動化') : null)
+    put('automations.runsTab', view ? view.querySelector('[data-automations-tab="runs"]') : null)
+    put('automations.search', view ? view.querySelector('[data-automations-search] input, [data-automations-search], input') : null)
+    return out
+  })()`)
+}
 
 writeFileSync(join(OUT, 'metrics.json'), JSON.stringify({ app: 'manta', version: 'ui-check snapshot (current scaffold)', capturedAt: new Date().toISOString(), ...metrics }, null, 2) + '\n')
 log('done')

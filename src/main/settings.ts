@@ -17,6 +17,7 @@ import {
   normalizeUsagePercentageDisplay,
   type UsagePercentageDisplay
 } from '../shared/usage-display'
+import { normalizeThemeMode, type ThemeMode } from '../shared/theme'
 
 /**
  * Host-level settings that are not any one bot's: a single JSON file
@@ -408,8 +409,12 @@ export function normalizeChatBehavior(raw: unknown): ChatBehaviorSettings {
 
 /** Orca's §2 appearance rows beyond the chat column. */
 export interface HostAppearanceSettings {
-  /** 'system' follows the OS; 'light'/'dark' pin the palette. */
-  theme: 'system' | 'light' | 'dark'
+  /**
+   * The theme mode (batch R; resolution wired end to end in batch
+   * BA): 'system' follows the OS; 'light'/'dark' pin the palette.
+   * The shape is Orca's GlobalSettings['theme'] (shared/theme.ts).
+   */
+  theme: ThemeMode
   /**
    * The left sidebar's appearance: 'default' is the plain sidebar
    * surface, 'tinted' lays the tint color over it at the tint
@@ -454,13 +459,12 @@ export const DEFAULT_HOST_APPEARANCE: HostAppearanceSettings = {
 
 export function normalizeHostAppearance(raw: unknown): HostAppearanceSettings {
   const record = isRecordValue(raw) ? raw : {}
-  const theme = record['theme']
   const sidebar = record['sidebarAppearance']
   const material = record['windowMaterial']
   const tint = record['sidebarTintColor']
   const font = record['appFontFamily']
   return {
-    theme: theme === 'light' || theme === 'dark' ? theme : 'system',
+    theme: normalizeThemeMode(record['theme']),
     sidebarAppearance:
       sidebar === 'tinted' || sidebar === 'translucent' ? sidebar : 'default',
     sidebarTintColor: typeof tint === 'string' && tint.trim() ? tint : null,

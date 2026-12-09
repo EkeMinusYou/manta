@@ -11,8 +11,9 @@
  *
  * Recorded trims relative to Orca's main.css (Manta has no plugin themes,
  * no per-chat color schemes, and no ADE surfaces):
- *  - the dark variant keys on the .dark class only (set from the OS scheme
- *    in main.tsx); Orca's [data-native-chat-scheme] branches are dropped.
+ *  - the dark variant keys on the .dark class only (set from the theme
+ *    setting, resolved in main.tsx / App.tsx — batch BA; Orca's
+ *    [data-native-chat-scheme] branches are dropped.
  *  - the status blocks' selectors are reduced from
  *    `:root, .native-chat-appearance[...]` to plain `:root` / `.dark`.
  *  - the base layer drops Orca's code-font-smoothing rule (Monaco/xterm
@@ -43,6 +44,16 @@
  * Ported verbatim from Orca (src/renderer/src/assets/main.css, MIT);
  * batch AW uses it for the Bots header's reveal-on-hover controls. */
 @custom-variant can-hover (@media (hover: hover));
+
+/* Ported verbatim from Orca (src/renderer/src/assets/main.css, MIT);
+ * batch BA's theme application sets the class while it swaps the
+ * palette so token-driven transitions cannot desynchronize it. */
+.theme-transition-disabled *,
+.theme-transition-disabled *::before,
+.theme-transition-disabled *::after {
+  /* Theme-variable transitions desynchronize the palette swap; retain spinner animations. */
+  transition: none !important;
+}
 
 /* Not inline: the chat root rescales these, so utilities must read the variables. */
 @theme {
@@ -129,6 +140,7 @@
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-worktree-sidebar: var(--worktree-sidebar);
+  --color-shell-frame: var(--shell-frame);
   --color-worktree-sidebar-foreground: var(--worktree-sidebar-foreground);
   --color-worktree-sidebar-accent: var(--worktree-sidebar-accent);
   --color-worktree-sidebar-accent-foreground: var(--worktree-sidebar-accent-foreground);
@@ -259,6 +271,9 @@
   --divider-grab-reach: 7px;
   --divider-hover-delay: 200ms;
   --app-header-height: 36px;
+  /* The app-rail shell: header row, rail, list, right sidebar, gutter and status bar share the sidebar color;
+     the workspace panel floats on it as a rounded card. */
+  --shell-frame: var(--worktree-sidebar);
   --app-font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-sans: var(--app-font-family);
   --font-mono:

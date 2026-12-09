@@ -104,6 +104,7 @@ import {
   ContextMenuTrigger
 } from '@renderer/components/ui/context-menu'
 import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
+import { applyDocumentTheme } from '@renderer/lib/document-theme'
 import {
   botGroupDraftAudience,
   botGroupMentionSegments
@@ -7413,6 +7414,83 @@ function FormSelect(props: {
 }
 
 /**
+ * The settings segmented control (batch BA) — ported from Orca's
+ * SettingsSegmentedControl (settings/form-controls, MIT): a
+ * radiogroup of roving-tabindex buttons with arrow/Home/End keys.
+ * Reduced to what Manta's settings use (text options, no tooltips
+ * or disabled entries); the anatomy and classes are Orca's.
+ */
+function SettingsSegmentedControl(props: {
+  value: string
+  onChange: (value: string) => void
+  options: { value: string; label: string }[]
+  ariaLabel: string
+}): React.JSX.Element {
+  const buttonRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const activeIndex = props.options.findIndex((option) => option.value === props.value)
+  const tabStopIndex = activeIndex === -1 ? 0 : activeIndex
+  const moveSelection = (startIndex: number, step: 1 | -1 | 'first' | 'last'): void => {
+    const count = props.options.length
+    const nextIndex =
+      step === 'first'
+        ? 0
+        : step === 'last'
+          ? count - 1
+          : (startIndex + step + count) % count
+    const next = props.options[nextIndex]
+    if (next && next.value !== props.value) props.onChange(next.value)
+    buttonRefs.current[nextIndex]?.focus()
+  }
+  return (
+    <div
+      role="radiogroup"
+      aria-label={props.ariaLabel}
+      className="inline-flex items-center rounded-md border border-border bg-background/50 p-0.5"
+    >
+      {props.options.map((option, index) => {
+        const active = option.value === props.value
+        return (
+          <button
+            key={option.value}
+            ref={(el) => {
+              buttonRefs.current[index] = el
+            }}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            tabIndex={index === tabStopIndex ? 0 : -1}
+            onClick={() => props.onChange(option.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                event.preventDefault()
+                moveSelection(index, 1)
+              } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                event.preventDefault()
+                moveSelection(index, -1)
+              } else if (event.key === 'Home') {
+                event.preventDefault()
+                moveSelection(index, 'first')
+              } else if (event.key === 'End') {
+                event.preventDefault()
+                moveSelection(index, 'last')
+              }
+            }}
+            className={cn(
+              'rounded-sm px-3 py-1 text-center text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50',
+              active
+                ? 'bg-accent font-medium text-accent-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            {option.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
  * The settings shell's section anatomy, copied from Orca's
  * SettingsSection: a ruled header (title + description) over a stack
  * of groups.
@@ -8890,7 +8968,7 @@ function UsageStrip(props: {
     (entry) => entry.account.provider === bot.agent && entry.account.name === bot.account
   )
   return (
-    <div className="usage-strip-bar flex h-8 shrink-0 items-center gap-3 overflow-hidden border-t border-border bg-background px-3 whitespace-nowrap">
+    <div className="usage-strip-bar flex h-8 shrink-0 items-center gap-3 overflow-hidden border-t border-border bg-shell-frame px-3 whitespace-nowrap">
       {entries === null || readable.length > 0 ? (
         <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
           <PopoverTrigger asChild>
@@ -9621,8 +9699,15 @@ function AppTitlebar(props: {
           // not just its base: a custom property's var() resolves where
           // the property is declared, so the root --tab-active would
           // keep the root base no matter what this scope sets.
+          // Batch BA (light rig): that 5%-mixed base is exactly
+          // --chat-pane (chat-canvas mixes fg by --chat-canvas-mix:
+          // 5% dark, 0% light) — Orca's strip scope sets
+          // --tab-active-base: var(--tab-bar, var(--chat-pane)).
+          // Naming the token matches both modes (light pill srgb
+          // 0.8655 over the white pane; the fg5%+bg spelling measured
+          // 0.8242 in light).
           '--tab-active':
-            'color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), color-mix(in srgb, var(--foreground) 5%, var(--background)))'
+            'color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), var(--chat-pane))'
         } as React.CSSProperties
       }
     >
@@ -15543,12 +15628,14 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     if (!hostAppearance) return
     const scheme = window.matchMedia('(prefers-color-scheme: dark)')
+    // Batch BA: the application itself is Orca's applyDocumentTheme
+    // (lib/document-theme.ts) — .dark + .light mirror, transitions
+    // held for the swap, the resolved palette cached for the next
+    // launch's boot seed. This effect is the single owner of the
+    // class after boot; the scheme listener keeps the 'system' mode
+    // live (a pinned mode resolves the same either way).
     const applyTheme = (): void => {
-      document.documentElement.classList.toggle(
-        'dark',
-        hostAppearance.theme === 'dark' ||
-          (hostAppearance.theme === 'system' && scheme.matches)
-      )
+      applyDocumentTheme(hostAppearance.theme)
     }
     applyTheme()
     scheme.addEventListener('change', applyTheme)
@@ -21097,14 +21184,14 @@ export default function App(): React.JSX.Element {
                 data-bot-settings-picture=""
                 aria-label={translate('ボットの画像')}
                 title={translate('ボットの画像')}
-                className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="shrink-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <BotAvatar
                   name={current.name}
                   avatar={current.avatar}
                   uploadSrc={avatarSrcFor(current)}
                   color={current.avatarColor}
-                  className="size-9"
+                  className="size-8 rounded-lg"
                 />
               </button>
             </PopoverTrigger>
@@ -22148,19 +22235,42 @@ export default function App(): React.JSX.Element {
                     description={translate('アプリ全体のテーマとウィンドウの見た目です。チャットの本文の見た目は上のグループで調整します。')}
                   >
                     <SettingsRow label={translate('テーマ')} description={translate('アプリ全体の明暗です')}>
-                      <FormSelect
-                        className="w-44"
+                      <SettingsSegmentedControl
+                        ariaLabel={translate('テーマ')}
                         value={hostAppearance?.theme ?? 'system'}
-                        onValueChange={(value) =>
+                        onChange={(value) =>
                           void handleHostAppearanceChange({
                             theme: value as HostAppearanceSettings['theme']
                           })
                         }
                         options={[
-                          { value: 'system', label: translate('システムに合わせる') },
-                          { value: 'light', label: translate('ライト') },
-                          { value: 'dark', label: translate('ダーク') }
+                          { value: 'system', label: translate('システム') },
+                          { value: 'dark', label: translate('ダーク') },
+                          { value: 'light', label: translate('ライト') }
                         ]}
+                      />
+                    </SettingsRow>
+                    {/* Batch BA: Orca's per-mode app-theme slots
+                        (AppearanceThemeSlotSelect). Orca's slot also
+                        offers plugin themes, catalog themes and
+                        "Match terminal"; Manta ships the built-in
+                        palette only (owner decision 2026-12-09 —
+                        BENCHMARK §55), so the select's single value
+                        is 組み込み and choosing it changes nothing. */}
+                    <SettingsRow label={translate('ライトテーマ')} description={translate('このモードのアプリの配色です')}>
+                      <FormSelect
+                        className="w-44"
+                        value="built-in"
+                        onValueChange={() => undefined}
+                        options={[{ value: 'built-in', label: translate('組み込み') }]}
+                      />
+                    </SettingsRow>
+                    <SettingsRow label={translate('ダークテーマ')} description={translate('このモードのアプリの配色です')}>
+                      <FormSelect
+                        className="w-44"
+                        value="built-in"
+                        onValueChange={() => undefined}
+                        options={[{ value: 'built-in', label: translate('組み込み') }]}
                       />
                     </SettingsRow>
                     <SettingsRow

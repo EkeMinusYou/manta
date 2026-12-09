@@ -163,6 +163,7 @@ import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { systemLocale, t } from './i18n'
 import { resolveLocale, type LanguageSetting, type Locale } from '../shared/locales'
 import type { UsagePercentageDisplay } from '../shared/usage-display'
+import { themeBackgroundColor } from '../shared/theme'
 import { BotNotificationService } from './notifications'
 import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
@@ -759,13 +760,33 @@ function applyNativeAppearance(window?: BrowserWindow): void {
       ? appearance.theme
       : 'system'
   if (window) {
-    window.setVibrancy(
+    const vibrancy =
       appearance.windowBackgroundBlur && appearance.windowMaterial !== 'off'
         ? appearance.windowMaterial
         : null
-    )
+    window.setVibrancy(vibrancy)
+    // The window's own paint under the page (batch BA): the resolved
+    // palette's --background token, so the frame the window first
+    // shows in is never the wrong color — at launch, on a settings
+    // change, and when the OS scheme flips under 'system'. While a
+    // vibrancy material is active the material IS the background;
+    // an opaque color would paint over it, so it is left alone.
+    if (!vibrancy) {
+      window.setBackgroundColor(themeBackgroundColor(nativeTheme.shouldUseDarkColors))
+    }
   }
 }
+
+// Live OS switching under the 'system' theme mode (batch BA): the
+// renderer hears the flip through matchMedia; the window's own
+// background follows it here. Subscribed once, at module scope.
+nativeTheme.on('updated', () => {
+  const appearance = getHostAppearance()
+  if (appearance.windowBackgroundBlur && appearance.windowMaterial !== 'off') return
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.setBackgroundColor(themeBackgroundColor(nativeTheme.shouldUseDarkColors))
+  }
+})
 
 /** The window title: the app name, or the selected bot's name (batch R). */
 function applyWindowTitle(window: BrowserWindow, selectedBotName?: string | null): void {
@@ -787,6 +808,10 @@ function createWindow(): void {
       : { width: 1100, height: 760 }),
     show: false,
     autoHideMenuBar: true,
+    // Batch BA: paint the window in the resolved theme's background
+    // from the first frame (themeSource was set just above, so
+    // shouldUseDarkColors already reflects the stored mode).
+    backgroundColor: themeBackgroundColor(nativeTheme.shouldUseDarkColors),
     // Batch AP (Orca createMainWindow.ts): the window chrome is the
     // renderer's own 36px titlebar; the macOS traffic lights float
     // inset at the same spot Orca pins them (x 16, y 12 = the 18px
