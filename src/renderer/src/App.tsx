@@ -147,6 +147,7 @@ import {
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { needsYouFold } from '@shared/needs-you-fold'
+import { botSetupFacts, botSetupProgress } from '@shared/bot-setup-progress'
 import {
   botGroupFaces,
   BOT_GROUP_FACE_GAP,
@@ -1779,11 +1780,11 @@ function BotsMasterGroup(): React.JSX.Element {
   }, [])
   return (
     <SettingsGroup
-      title={translate('Bot 全体')}
+      title={translate('ボット全体')}
       description={translate('すべての Bot に効く開閉と既定値です。')}
     >
       <SettingsRow
-        label={translate('Bot を有効にする')}
+        label={translate('ボットを有効にする')}
         description={translate('オフにすると、すべての Bot の会話・ワーカー・スケジュールが止まります（データは残ります）')}
       >
         <Switch
@@ -1792,11 +1793,11 @@ function BotsMasterGroup(): React.JSX.Element {
             setBotsEnabledState(checked)
             void window.manta.setBotsEnabled(checked).then(setBotsEnabledState)
           }}
-          aria-label={translate('Bot を有効にする')}
+          aria-label={translate('ボットを有効にする')}
         />
       </SettingsRow>
       <SettingsRow
-        label={translate('新規 Bot の既定のエージェント')}
+        label={translate('新規ボットの既定のエージェント')}
         description={translate('Bot の追加画面で最初に選ばれるエージェントです')}
       >
         <FormSelect
@@ -3299,7 +3300,7 @@ function placementLabel(placement: WorkerPlacement): string {
     case 'current':
       return translate('そのフォルダで実行')
     case 'new-child':
-      return translate('Bot ホーム配下にワークツリー')
+      return translate('ボットホーム配下にワークツリー')
     case 'new-top-level':
       return translate('ワークツリー（ホスト管理）')
   }
@@ -4418,7 +4419,7 @@ function itemAssigneeLabel(item: BotItemView, bot: BotSummary, allBots: BotSumma
   return (
     allBots.find((candidate) => candidate.id === assignee.botId)?.name ??
     assignee.name ??
-    translate('別の Bot')
+    translate('別のボット')
   )
 }
 
@@ -4456,7 +4457,7 @@ function itemEventLine(
     }
     case 'reassigned': {
       const to = data['to'] as { kind?: string; name?: string | null } | undefined
-      const target = to?.kind === 'owner' ? translate('あなた') : (to?.name ?? translate('別の Bot'))
+      const target = to?.kind === 'owner' ? translate('あなた') : (to?.name ?? translate('別のボット'))
       return translate('{actor} が担当を {target} に変更{value}', { actor: actor, target: target, value: note ? `: ${note}` : '' })
     }
     case 'snoozed':
@@ -4747,7 +4748,7 @@ function ItemsBoard(props: {
       )}
       {(surface?.corruptCount ?? 0) > 0 && (
         <div className="px-2 text-xs leading-4 text-destructive">
-          {translate('アイテムの記録に読み取れない行が')}{surface?.corruptCount} {translate("件あります（記録は保護のため\n          書き込みを停止しています）")}</div>
+          {translate('項目の記録に読み取れない行が')}{surface?.corruptCount} {translate("件あります（記録は保護のため\n          書き込みを停止しています）")}</div>
       )}
       <div className="flex items-center gap-1.5 px-2" data-items-filter="">
         {needsYouOnly && (
@@ -4951,7 +4952,7 @@ function ItemsBoard(props: {
       {items.length === 0 && props.asks.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
           {props.emptyText ??
-            translate('アイテムはまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
+            translate('項目はまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
       )}
     </div>
   )
@@ -6163,7 +6164,7 @@ function BotPanel(props: {
         // the row's right end.
         className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-sidebar-border pr-1 pl-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
-        aria-label={translate('Bot パネル')}
+        aria-label={translate('ボットパネル')}
       >
         {tabs.map(({ id, label, Icon, badge }) => (
           <button
@@ -8934,8 +8935,8 @@ function AppTitlebar(props: {
         <div className="flex shrink-0 items-center pr-2">
           <button
             type="button"
-            aria-label={translate('Bot パネル')}
-            title={translate('Bot パネル')}
+            aria-label={translate('ボットパネル')}
+            title={translate('ボットパネル')}
             aria-pressed={props.panelOpen}
             onClick={props.onTogglePanel}
             className={cn(
@@ -9653,7 +9654,7 @@ function ModelEffortChips(props: {
               <span className="flex flex-col">
                 <span>{translate('既定のモデル')}</span>
                 <span className="text-xs text-muted-foreground">
-                  {translate('Bot の設定')}{props.botModel ? translate('（{botModel}）', { botModel: props.botModel }) : translate('（エージェント標準）')}
+                  {translate('ボットの設定')}{props.botModel ? translate('（{botModel}）', { botModel: props.botModel }) : translate('（エージェント標準）')}
                   {translate('に従います')}</span>
               </span>
             </DropdownMenuRadioItem>
@@ -9708,7 +9709,7 @@ function ModelEffortChips(props: {
                 <span className="flex flex-col">
                   <span>{translate('既定のエフォート')}</span>
                   <span className="text-xs text-muted-foreground">
-                    {translate('Bot の設定')}{props.botEffort ? translate('（{botEffort}）', { botEffort: props.botEffort }) : translate('（モデルの標準）')}
+                    {translate('ボットの設定')}{props.botEffort ? translate('（{botEffort}）', { botEffort: props.botEffort }) : translate('（モデルの標準）')}
                     {translate('に従います')}</span>
                 </span>
               </DropdownMenuRadioItem>
@@ -11221,8 +11222,8 @@ function GroupMembersDialog(props: {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={translate('Bot を検索')}
-              aria-label={translate('Bot を検索')}
+              placeholder={translate('ボットを検索')}
+              aria-label={translate('ボットを検索')}
               className="h-8 text-[13px]"
             />
           )}
@@ -12693,7 +12694,7 @@ function BotSettingsNameEdit(props: {
           setEditing(false)
         }
       }}
-      aria-label={translate('Bot の名前')}
+      aria-label={translate('ボット名')}
       className="h-6 w-full min-w-0 px-1 text-[13px] font-medium"
     />
   )
@@ -12764,7 +12765,7 @@ function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
         label={agentLabel(props.kind)}
         description={
           settings.disabled
-            ? translate('無効です。新規 Bot の候補に出ません。')
+            ? translate('無効です。新規ボットの候補に出ません。')
             : (resolvedPath ?? translate('この Mac では見つかりません'))
         }
       >
@@ -12934,7 +12935,7 @@ function NotificationsPage(props: {
         </SettingsRow>
       </SettingsGroup>
       <SettingsGroup
-        title={translate('Bot ごとのミュート')}
+        title={translate('ボットごとのミュート')}
         description={translate('ミュートした Bot は、種類ごとの設定にかかわらず通知しません。サイドバーの行メニューと同じ設定です。')}
       >
         {props.bots.map((bot) => (
@@ -13241,7 +13242,7 @@ function ScheduleEditorDialog(props: {
         <div className="flex flex-col gap-3">
           {!editing && props.bots.length > 1 && (
             <div className="flex items-center gap-2">
-              <span className="text-[13px] text-foreground">{translate('対象の Bot')}</span>
+              <span className="text-[13px] text-foreground">{translate('対象のボット')}</span>
               <FormSelect
                 size="sm"
                 value={botName}
@@ -13454,7 +13455,7 @@ function AutomationsView(props: {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-56">
-                  <DropdownMenuLabel>{translate('対象の Bot')}</DropdownMenuLabel>
+                  <DropdownMenuLabel>{translate('対象のボット')}</DropdownMenuLabel>
                   <DropdownMenuRadioGroup
                     value={filter.botName ?? ''}
                     onValueChange={(value) =>
@@ -13462,7 +13463,7 @@ function AutomationsView(props: {
                     }
                   >
                     <DropdownMenuRadioItem value="">
-                      {translate('すべての Bot')}</DropdownMenuRadioItem>
+                      {translate('すべてのボット')}</DropdownMenuRadioItem>
                     {props.bots.map((bot) => (
                       <DropdownMenuRadioItem key={bot.name} value={bot.name}>
                         {bot.name}</DropdownMenuRadioItem>
@@ -14089,7 +14090,7 @@ export default function App(): React.JSX.Element {
   const [activeWorkerId, setActiveWorkerId] = useState<Record<string, string | null>>({})
   /** Which worker reads have been requested (live events refresh only those). */
   const workerReadLoadedRef = useRef<Set<string>>(new Set())
-  /** Bot item boards per bot, for the panel's アイテム tab. */
+  /** Bot item boards per bot, for the panel's item board. */
   const [items, setItems] = useState<Record<string, BotItemsSurface>>({})
   /** Pending and resolved bot proposals, for the Needs you rows (F10). */
   const [proposals, setProposals] = useState<BotProposal[]>([])
@@ -16266,7 +16267,7 @@ export default function App(): React.JSX.Element {
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
   const schedModelOptions = [
-    { value: '', label: translate('Bot のモデル') },
+    { value: '', label: translate('ボットのモデル') },
     ...(current ? (catalogs[current.name]?.models ?? []) : []).map((model) => ({
       value: model.id,
       label: model.label
@@ -18246,9 +18247,10 @@ export default function App(): React.JSX.Element {
     // Orca's activity-line fallback is the bot's purpose (G7). What it
     // never is: the account's email or the agent · account slug pair —
     // the owner saw his work email beside the bot's name and asked for
-    // it gone (batch W). A purposeless idle bot reads 待機中, a real
-    // status, instead of borrowed identity.
-    return bot.purpose ?? translate('待機中')
+    // it gone (batch W). A purposeless idle bot reads アイドル (Orca's
+    // bots.row.idle label; batch AX), a real status, instead of
+    // borrowed identity.
+    return bot.purpose ?? translate('アイドル')
   }
 
   /**
@@ -18298,7 +18300,7 @@ export default function App(): React.JSX.Element {
     if (line) return { text: line.text, at: line.at }
     if (busy[bot.name]) return { text: translate('作業中…'), at: null }
     if (!bot.loginStatus.loggedIn) return { text: translate('未ログイン'), at: null }
-    return { text: bot.purpose ?? translate('待機中'), at: null }
+    return { text: bot.purpose ?? translate('アイドル'), at: null }
   }
 
   /**
@@ -18424,7 +18426,7 @@ export default function App(): React.JSX.Element {
       key: `proposal:${proposal.id}`,
       botName: proposal.fromBotName,
       kind: 'proposal',
-      detail: translate('新しい Bot の提案：「{name}」{value}（{value2} · {value3}）', { name: proposal.name, value: proposal.purpose ? ` — ${proposal.purpose}` : '', value2: agentLabel(proposal.agent), value3: proposal.account ? translate('アカウント {account}', { account: accountLabel(proposal.agent, proposal.account) }) : translate('新規ログイン') }),
+      detail: translate('新規ボットの提案：「{name}」{value}（{value2} · {value3}）', { name: proposal.name, value: proposal.purpose ? ` — ${proposal.purpose}` : '', value2: agentLabel(proposal.agent), value3: proposal.account ? translate('アカウント {account}', { account: accountLabel(proposal.agent, proposal.account) }) : translate('新規ログイン') }),
       approval: false,
       proposalId: proposal.id
     })
@@ -19356,7 +19358,7 @@ export default function App(): React.JSX.Element {
             }
             options={[
               { value: 'new-top-level', label: translate('ワークツリー（ホスト管理）') },
-              { value: 'new-child', label: translate('Bot ホーム配下にワークツリー') },
+              { value: 'new-child', label: translate('ボットホーム配下にワークツリー') },
               { value: 'current', label: translate('そのフォルダで実行') }
             ]}
           />
@@ -20069,7 +20071,7 @@ export default function App(): React.JSX.Element {
           title={row.name}
           detail={
             row.source === 'bot'
-              ? translate('Bot のフォルダ · {folder}', { folder: row.folder })
+              ? translate('ボットのフォルダ · {folder}', { folder: row.folder })
               : translate('アカウント · {folder}', { folder: row.folder })
           }
           end={(<>
@@ -20136,8 +20138,8 @@ export default function App(): React.JSX.Element {
               <button
                 type="button"
                 data-bot-settings-picture=""
-                aria-label={translate('Bot の画像')}
-                title={translate('Bot の画像')}
+                aria-label={translate('ボットの画像')}
+                title={translate('ボットの画像')}
                 className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <BotAvatar
@@ -20304,9 +20306,68 @@ export default function App(): React.JSX.Element {
     const toolsCount = (current.tools ?? []).length
     const skillsCount = (skillSurface[current.name] ?? []).length
 
+    // Batch AX (SW-17): the setup-progress header — Orca's setup
+    // guide progress line, counted from the same facts the first
+    // screen's checklist derives from (shared/bot-setup-progress).
+    // Like Orca's guide entry, it shows only while setup is
+    // incomplete; a finished bot's root has no header.
+    const setupFacts = botSetupFacts({
+      cliInstalled: agentAvailability[current.agent]?.installed ?? null,
+      signedIn: current.loginStatus.loggedIn,
+      firstRun: current.firstRun
+    })
+    const setupProgress = botSetupProgress(setupFacts)
+    const setupProgressHeader = setupProgress.complete ? null : (
+      <div
+        data-bot-settings-setup-progress=""
+        className="flex items-center gap-2 text-[13px] text-muted-foreground"
+      >
+        <span
+          className="relative flex size-5 shrink-0 items-center justify-center"
+          role="img"
+          aria-label={translate('{done}/{total} のセットアップ手順が完了しました', {
+            done: setupProgress.done,
+            total: setupProgress.total
+          })}
+        >
+          <svg className="size-5 -rotate-90" viewBox="0 0 20 20" aria-hidden>
+            <circle
+              cx={10}
+              cy={10}
+              r={7}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              className="opacity-25"
+            />
+            <circle
+              cx={10}
+              cy={10}
+              r={7}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeDasharray={2 * Math.PI * 7}
+              strokeDashoffset={
+                2 * Math.PI * 7 * (1 - setupProgress.done / setupProgress.total)
+              }
+            />
+          </svg>
+        </span>
+        <span>
+          {translate('{done}/{total} のセットアップ手順が完了しました', {
+            done: setupProgress.done,
+            total: setupProgress.total
+          })}
+        </span>
+      </div>
+    )
+
     const root = (
       <div data-bot-settings-root="" className="flex flex-col gap-4">
         {card}
+        {setupProgressHeader}
         <SettingsInsetGroup title={translate('Agent')}>
           <SettingsInsetRow
             icon={<Bot />}
@@ -20796,7 +20857,7 @@ export default function App(): React.JSX.Element {
                       )
                     )}
                     {bots.length === 0 && (
-                      <p className="px-3 text-xs text-muted-foreground">{translate('Bot はまだありません')}</p>
+                      <p className="px-3 text-xs text-muted-foreground">{translate('ボットはまだありません')}</p>
                     )}
                   </div>
                 </div>
@@ -21454,8 +21515,8 @@ export default function App(): React.JSX.Element {
               aria-expanded={!botsSectionClosed}
               aria-label={
                 botsSectionClosed
-                  ? translate('Bot を展開')
-                  : translate('Bot を折りたたむ')
+                  ? translate('ボットを展開')
+                  : translate('ボットを折りたたむ')
               }
               onClick={() => setBotsSectionClosed((closed) => !closed)}
               className="flex flex-1 items-center text-left text-xs font-semibold text-muted-foreground/80 hover:text-foreground"
@@ -21466,13 +21527,13 @@ export default function App(): React.JSX.Element {
               type="button"
               aria-label={
                 anyBotTreeOpen
-                  ? translate('すべての Bot を折りたたむ')
-                  : translate('すべての Bot を展開')
+                  ? translate('すべてのボットを折りたたむ')
+                  : translate('すべてのボットを展開')
               }
               title={
                 anyBotTreeOpen
-                  ? translate('すべての Bot を折りたたむ')
-                  : translate('すべての Bot を展開')
+                  ? translate('すべてのボットを折りたたむ')
+                  : translate('すべてのボットを展開')
               }
               className={cn(
                 'flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground',
@@ -21502,8 +21563,8 @@ export default function App(): React.JSX.Element {
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  aria-label={translate('Bot のオプション')}
-                  title={translate('Bot のオプション')}
+                  aria-label={translate('ボットのオプション')}
+                  title={translate('ボットのオプション')}
                   className="relative flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
                 >
                   <SlidersHorizontal className="size-3.5" />
@@ -21535,7 +21596,7 @@ export default function App(): React.JSX.Element {
                     setSidebarView((view) => ({ ...view, hidePausedBots: checked }))
                   }
                 >
-                  {translate('一時停止中の Bot を隠す')}
+                  {translate('一時停止中のボットを隠す')}
                 </DropdownMenuCheckboxItem>
                 <DropdownMenuCheckboxItem
                   checked={sidebarView.hideSleepingBots}
@@ -21543,7 +21604,7 @@ export default function App(): React.JSX.Element {
                     setSidebarView((view) => ({ ...view, hideSleepingBots: checked }))
                   }
                 >
-                  {translate('スリープ中の Bot を隠す')}
+                  {translate('スリープ中のボットを隠す')}
                 </DropdownMenuCheckboxItem>
                 <DropdownMenuCheckboxItem
                   checked={sidebarView.hideSleepingWorkers}
@@ -21561,8 +21622,8 @@ export default function App(): React.JSX.Element {
             </div>
             <button
               type="button"
-              aria-label={translate('Bot を検索')}
-              title={translate('Bot を検索')}
+              aria-label={translate('ボットを検索')}
+              title={translate('ボットを検索')}
               className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
               onClick={() => setSidebarQuery((query) => (query === null ? '' : null))}
             >
@@ -21572,8 +21633,8 @@ export default function App(): React.JSX.Element {
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  aria-label={translate('新規 Bot またはグループ')}
-                  title={translate('新規 Bot またはグループ')}
+                  aria-label={translate('新規ボットまたはグループ')}
+                  title={translate('新規ボットまたはグループ')}
                   className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
                 >
                   <Plus className="size-3.5" />
@@ -21582,7 +21643,7 @@ export default function App(): React.JSX.Element {
               <DropdownMenuContent align="end" className="w-60">
                 <DropdownMenuItem onSelect={() => openNewBotDialog(false)}>
                   <Bot className="size-3.5" />
-                  {translate('新規 Bot')}
+                  {translate('新規ボット')}
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openNewBotDialog(true)}>
                   <Download className="size-3.5" />
@@ -21614,8 +21675,8 @@ export default function App(): React.JSX.Element {
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') setSidebarQuery(null)
                 }}
-                placeholder={translate('Bot を検索')}
-                aria-label={translate('Bot を検索')}
+                placeholder={translate('ボットを検索')}
+                aria-label={translate('ボットを検索')}
                 className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground/60"
               />
               <button
@@ -21783,7 +21844,7 @@ export default function App(): React.JSX.Element {
                   }}
                 >
                   <Settings className="size-3.5" />
-                  {translate('Bot の設定…')}</ContextMenuItem>
+                  {translate('ボットの設定…')}</ContextMenuItem>
                 <ContextMenuItem
                   onSelect={() => {
                     setSelected(bot.name)
@@ -21795,7 +21856,7 @@ export default function App(): React.JSX.Element {
                   ) : (
                     <Pause className="size-3.5" />
                   )}
-                  {bot.paused ? translate('Bot を再開') : translate('Bot を一時停止')}
+                  {bot.paused ? translate('ボットを再開') : translate('ボットを一時停止')}
                 </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem onSelect={() => void handleCopyBotPath(bot)}>
@@ -21810,7 +21871,7 @@ export default function App(): React.JSX.Element {
                   }}
                 >
                   <Trash2 className="size-3.5" />
-                  {translate('Bot を削除')}</ContextMenuItem>
+                  {translate('ボットを削除')}</ContextMenuItem>
               </ContextMenuContent>
             </ContextMenu>
             {sidebarQuery === null &&
@@ -21884,7 +21945,7 @@ export default function App(): React.JSX.Element {
           {botsLoaded && bots.length === 0 && !botsSectionClosed && (
             <>
               <div className="bot-list-empty px-2 py-2 text-xs leading-relaxed text-muted-foreground">
-                {translate('Bot はまだありません。下のボタンから最初の Bot を作成できます。')}</div>
+                {translate('ボットはまだありません。下のボタンから最初のボットを作成できます。')}</div>
               <Button
                 variant="ghost"
                 size="sm"
@@ -21892,7 +21953,7 @@ export default function App(): React.JSX.Element {
                 onClick={() => openNewBotDialog(false)}
               >
                 <Plus className="size-4" />
-                {translate('新規 Bot')}</Button>
+                {translate('新規ボット')}</Button>
             </>
           )}
           {sidebarQuery !== null && bots.length > 0 && sidebarBots.length === 0 && (
@@ -21997,7 +22058,7 @@ export default function App(): React.JSX.Element {
           <AutomationsView
             bots={bots}
             modelOptionsFor={(botName) => [
-              { value: '', label: translate('Bot のモデル') },
+              { value: '', label: translate('ボットのモデル') },
               ...(catalogs[botName]?.models ?? []).map((model) => ({
                 value: model.id,
                 label: model.label
@@ -22542,7 +22603,7 @@ export default function App(): React.JSX.Element {
                           {item.itemWakeNumber !== undefined && (
                             <div className="message-item-wake mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
                               <ListTodo className="size-3" />
-                              {translate('アイテム「#')}{item.itemWakeNumber}
+                              {translate('項目「#')}{item.itemWakeNumber}
                               {item.itemWakeTitle ? ` ${item.itemWakeTitle}` : ''}{translate('」')}</div>
                           )}
                           {item.autoContinue && (
@@ -23551,7 +23612,7 @@ export default function App(): React.JSX.Element {
                             <>
                               <DropdownMenuItem onSelect={() => void handleComposerReset()}>
                                 <span className="flex flex-col">
-                                  <span>{translate('Bot の設定に戻す')}</span>
+                                  <span>{translate('ボットの設定に戻す')}</span>
                                   <span className="text-xs text-muted-foreground">
                                     {translate('現在：')}{permissionChoiceLabel(current.permissionMode, current.agent)}
                                   </span>
@@ -23666,7 +23727,7 @@ export default function App(): React.JSX.Element {
               }}
             >
               <Plus />
-              {translate('新規 Bot')}</Button>
+              {translate('新規ボット')}</Button>
           </div>
         )}
       </main>
@@ -24067,7 +24128,7 @@ export default function App(): React.JSX.Element {
               }
             }}
             placeholder={translate('名前')}
-            aria-label={translate('Bot の名前')}
+            aria-label={translate('ボット名')}
             className="w-full bg-transparent text-xl font-semibold outline-none placeholder:text-muted-foreground/60"
           />
           <div className="flex h-4 items-center">

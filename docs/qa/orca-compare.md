@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-09T01:26:29.041Z
+生成: 2026-12-09T02:05:18.332Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー
@@ -8,7 +8,7 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|
 | Sidebar width is user-resizable and persisted | width held in the UI store with a setSidebarWidth action (drag-resizable, persisted in store) | SidebarResizeHandle + persisted sidebarWidth (batch M) | match |
-| Bot list can be searched | yes — a dedicated BotSidebarSearch component | yes — sidebar search (placeholder 「Bot を検索」) | match |
+| Bot list can be searched | yes — a dedicated BotSidebarSearch component | yes — sidebar search (placeholder 「ボットを検索」) | match |
 | What the sidebar lists | workspace/bot navigation with a bot chats tree (BotSidebarChats, BotSidebarOlderChats) | flat bot list + グループ section; conversations live in the bot panel 会話 tab | differs-by-design |
 
 - What the sidebar lists: Manta is a bot host only; Orca’s sidebar also carries the ADE workspace tree. Recorded in the panel-port batch. per-use: register#sidebar, register#tabs, register#panel
@@ -27,7 +27,7 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 
 - Bottom status bar with account usage: Orca’s bar is a general status bar with a provider roster; Manta’s strip is usage-only for the one selected bot (BENCHMARK §20). per-use: account usage = reflected (batch T), attention / notifications = reflected (dock badge + needs-you, batch E), source control = ADE-only, plugin segments = ADE-only, app status = not-adopted. per-use: register#badge
 
-## Bot パネル
+## ボットパネル
 
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|

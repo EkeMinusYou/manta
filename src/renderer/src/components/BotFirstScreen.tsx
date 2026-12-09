@@ -10,7 +10,15 @@ import { t } from '../lib/i18n'
  * once, this screen never shows again — the parent derives that
  * from the journal, as Orca derives its steps from the first turn's
  * rows (shared/bots/bot-setup-steps).
+ *
+ * Batch AX (SW-17): the checklist is Orca's three steps — create,
+ * start the agent, first message. Install and sign-in are not steps
+ * of their own; they fold into "start" (their strips below the list
+ * carry the actions, as Orca's notices do). The step states derive
+ * from the shared setup facts (shared/bot-setup-progress), the same
+ * facts the bot settings root's setup-progress header counts.
  */
+import { botSetupFacts } from '@shared/bot-setup-progress'
 import { Check, Circle, Loader2, RotateCcw, X } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import { BotAvatar } from '@renderer/components/bot-avatar'
@@ -54,18 +62,31 @@ export function BotFirstScreen(props: {
   const loggedIn = bot.loginStatus.loggedIn
   const failed = props.failure !== null && !props.busy
 
-  const installState: StepState =
-    installed === null ? 'running' : installed ? 'done' : 'failed'
-  const loginState: StepState = loggedIn
-    ? 'done'
-    : installed
+  // The shared setup facts (batch AX): "start" folds the CLI and the
+  // sign-in into one step — a missing CLI fails it (the install strip
+  // below carries the fix), waiting on sign-in keeps it running (the
+  // login strip carries the action), and once the kickoff is under
+  // way the agent has started.
+  const facts = botSetupFacts({
+    cliInstalled: installed,
+    signedIn: loggedIn,
+    firstRun: bot.firstRun
+  })
+  const startState: StepState =
+    facts.cliInstalled === null
       ? 'running'
-      : 'pending'
+      : !facts.cliInstalled
+        ? 'failed'
+        : !facts.signedIn
+          ? 'running'
+          : props.busy || failed
+            ? 'done'
+            : 'running'
   const replyState: StepState = props.busy
     ? 'running'
     : failed
       ? 'failed'
-      : loggedIn && installed
+      : facts.signedIn && facts.cliInstalled
         ? 'running'
         : 'pending'
 
@@ -75,24 +96,17 @@ export function BotFirstScreen(props: {
     label: string
     detail?: string
   }> = [
-    { id: 'create', state: 'done', label: t('Bot を作成') },
+    { id: 'create', state: 'done', label: t('ボットを作成') },
     {
-      id: 'install',
-      state: installState,
-      label: t('{agentLabel} を用意する', { agentLabel: props.agentLabel }),
+      id: 'start',
+      state: startState,
+      label: t('{agentLabel} を起動', { agentLabel: props.agentLabel }),
       detail:
         installed === false
           ? t('{agentLabel} の CLI がこの Mac に見つかりません。', { agentLabel: props.agentLabel })
-          : undefined
-    },
-    {
-      id: 'login',
-      state: loginState,
-      label: t('ログイン'),
-      detail:
-        installed && !loggedIn
-          ? t('アカウント「{account}」はまだログインしていません。', { account: bot.account })
-          : undefined
+          : installed && !loggedIn
+            ? t('アカウント「{account}」はまだログインしていません。', { account: bot.account })
+            : undefined
     },
     {
       id: 'reply',
@@ -116,7 +130,7 @@ export function BotFirstScreen(props: {
         {bot.name}
       </span>
       <span className="pt-1 text-sm text-chat-foreground-faint">
-        {t('新しい Bot · {agentLabel} を使います', { agentLabel: props.agentLabel })}</span>
+        {t('新規ボット · {agentLabel} で動作', { agentLabel: props.agentLabel })}</span>
       {bot.purpose && (
         <span className="max-w-md pt-1 text-center text-[13px] text-chat-foreground-faint">
           {bot.purpose}
@@ -140,7 +154,7 @@ export function BotFirstScreen(props: {
                   {step.label}
                 </span>
               </div>
-              {step.detail && !(step.id === 'install' && installed === false) && (
+              {step.detail && !(step.id === 'start' && installed === false) && (
                 <p className="ml-6 line-clamp-3 text-xs break-words text-muted-foreground">
                   {step.detail}
                 </p>
@@ -193,10 +207,10 @@ export function BotFirstScreen(props: {
         {failed && installed && loggedIn && (
           <div className="mt-1 flex items-center gap-2 border-t border-border pt-2">
             <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-              {t('セットアップを完了できませんでした')}</span>
+              {t('設定を完了できませんでした')}</span>
             <Button size="xs" variant="outline" onClick={props.onRetry}>
               <RotateCcw />
-              {t('もう一度試す')}</Button>
+              {t('再試行')}</Button>
           </div>
         )}
       </div>

@@ -200,7 +200,7 @@ await sleep(800)
   const open = await cdp.evaluate(`document.querySelectorAll('.bot-panel').length`)
   if (!open) {
     await cdp.evaluate(`(() => {
-      const b = document.querySelector('.app-titlebar button[aria-label="Bot パネル"]')
+      const b = document.querySelector('.app-titlebar button[aria-label="ボットパネル"]')
       if (b) b.click()
       return !!b
     })()`)
@@ -220,7 +220,7 @@ const metrics = await cdp.evaluate(`(() => {
   const panelTabs = [...document.querySelectorAll('[data-panel-tab]')].map((e) => e.textContent.trim())
   const header = document.querySelector('.chat-header')
   const firstScreen = document.querySelector('.bot-first-screen')
-  const checklist = firstScreen ? [...firstScreen.querySelectorAll('*')].filter((e) => e.children.length === 0 && ['Bot を作成', 'Claude Code を用意する', 'ログイン', '最初のメッセージ'].includes(e.textContent.trim())).map((e) => e.textContent.trim()) : []
+  const checklist = firstScreen ? [...firstScreen.querySelectorAll('*')].filter((e) => e.children.length === 0 && ['ボットを作成', 'Claude Code を起動', '最初のメッセージ'].includes(e.textContent.trim())).map((e) => e.textContent.trim()) : []
   const composerEl = document.querySelector('textarea, [contenteditable="true"]')
   let composer = composerEl
   while (composer && R(composer).h < 60) composer = composer.parentElement

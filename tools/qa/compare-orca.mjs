@@ -131,7 +131,7 @@ function mantaPanelTabs() {
 function mantaSidebarSearch() {
   // Batch S: the placeholder resolves through the catalog now, so the
   // extractor matches the translate('…') form of the same string.
-  const m = /placeholder=\{translate\('(Bot を検索)'\)\}/.exec(mantaApp)
+  const m = /placeholder=\{translate\('(ボットを検索)'\)\}/.exec(mantaApp)
   return m ? { value: `yes — sidebar search (placeholder 「${m[1]}」)`, evidence: 'src/renderer/src/App.tsx' } : { value: 'no sidebar search input found', evidence: 'src/renderer/src/App.tsx' }
 }
 
@@ -405,7 +405,7 @@ const surfaces = [
       : null
   },
   { id: 'chat', title: 'チャット画面', mantaShot: shot('02-chat-claude-logged-in.png'), orcaVisual: null },
-  { id: 'panel', title: 'Bot パネル', mantaShot: shot('34-panel-activity.png'), orcaVisual: null },
+  { id: 'panel', title: 'ボットパネル', mantaShot: shot('34-panel-activity.png'), orcaVisual: null },
   { id: 'settings', title: '設定シェル', mantaShot: shot('30-settings-accounts.png'), orcaVisual: null },
   { id: 'create', title: 'Bot 作成ダイアログ', mantaShot: shot('04-bot-create-dialog.png'), orcaVisual: null }
 ]

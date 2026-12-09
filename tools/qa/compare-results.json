@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T01:26:29.047Z",
+  "generatedAt": "2026-12-09T02:05:18.342Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -23,7 +23,7 @@
         "evidence": "components/bots/BotSidebarSearch.tsx"
       },
       "manta": {
-        "value": "yes — sidebar search (placeholder 「Bot を検索」)",
+        "value": "yes — sidebar search (placeholder 「ボットを検索」)",
         "evidence": "src/renderer/src/App.tsx"
       },
       "verdict": "match",

@@ -289,19 +289,19 @@ const journeys = [
         name: 'open the new-bot dialog',
         // Batch AK: the full-width new-bot button survives only in
         // the zero-bot state; with bots present the dialog opens from
-        // the Bots header's + menu （新規 Bot またはグループ → 新規 Bot),
+        // the Bots header's + menu （新規ボットまたはグループ → 新規 Bot),
         // the path ui-check/driver/capture.mjs takes.
-        find: q.exists('aside button[aria-label="新規 Bot またはグループ"]'),
-        labelOf: q.nameOf('aside button[aria-label="新規 Bot またはグループ"]'),
+        find: q.exists('aside button[aria-label="新規ボットまたはグループ"]'),
+        labelOf: q.nameOf('aside button[aria-label="新規ボットまたはグループ"]'),
         act: `(async () => {
-          const trigger = document.querySelector('aside button[aria-label="新規 Bot またはグループ"]')
+          const trigger = document.querySelector('aside button[aria-label="新規ボットまたはグループ"]')
           if (!trigger) return false
           trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
           trigger.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))
           trigger.click()
           await new Promise((r) => setTimeout(r, 600))
           const item = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')]
-            .find((e) => e.textContent.trim() === '新規 Bot')
+            .find((e) => e.textContent.trim() === '新規ボット')
           if (!item) return false
           item.click()
           return true
@@ -426,7 +426,7 @@ const journeys = [
         find: q.exists('.chat-header'),
         act: `(() => {
           if (document.querySelector('.bot-panel')) return true
-          const b = document.querySelector('.app-titlebar button[aria-label="Bot パネル"]')
+          const b = document.querySelector('.app-titlebar button[aria-label="ボットパネル"]')
           if (!b) return false
           b.click()
           return true

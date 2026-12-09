@@ -1337,3 +1337,4 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 
 - QA run-all（VM、scaffold）：small-fix 0 / needs-batch 0 / real-machine-only 1（従来からの journey (e)）/ explained 22 — 基準維持。
 - Mac での `npm run build`（typecheck 込み）を通し、コミット＋push、高速署名で /Applications 入れ替え、codesign --verify と asar grep で検証する（手順は orca-watch-state.md の前回記録と同じ）。
+- 出荷（2026-12-09）：Manta commit `e1f02b5`（push 済み）。Mac build 緑、electron-builder＋sign-local（herdr 経由）で /Applications 入れ替え、codesign --verify --deep --strict 通過、asar 展開 grep で新文言（handedBack の wake 文）を確認済み。状態は 部分のまま（実機の実アイテムでの往復は未確認）。
