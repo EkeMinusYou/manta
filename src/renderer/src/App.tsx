@@ -18,6 +18,7 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpDown,
+  ArrowUpRight,
   Bell,
   BellOff,
   BookOpen,
@@ -165,6 +166,15 @@ import {
   panelAutomationRows,
   visiblePanelAutomationRows
 } from '@shared/panel-automations'
+import {
+  SIDEBAR_HEADER_FOLD_REVEAL_CLASS,
+  SIDEBAR_HEADER_REVEAL_ON_HOVER_CLASS
+} from '@shared/sidebar-header-reveal'
+import {
+  panelChatWorkerHits,
+  panelWorkerConversationName,
+  panelWorkerLabel
+} from '@shared/panel-chat-search'
 import {
   EMPTY_AUTOMATION_FILTER,
   automationFilterCount,
@@ -6023,6 +6033,12 @@ function BotPanel(props: {
   onItemsSurface: (botName: string, surface: BotItemsSurface) => void
   /** Batch K: the conversation tree and decision gates. */
   chats: BotChatSummary[]
+  /** Batch AW (L-2 residual): the Chats tab's search also covers
+   * this bot's workers — the list, the groups for naming a hit's
+   * dispatching conversation, and the open action. */
+  workers: WorkerSummary[]
+  groups: BotGroupSummary[]
+  onOpenWorker: (workerId: string) => void
   activeChatId: string | null
   onOpenChat: (chatId: string | null) => void
   onCreateChat: () => void
@@ -6031,6 +6047,11 @@ function BotPanel(props: {
   gates: DecisionGate[]
   onResolveGate: (gateId: string, resolution: string) => void
   onTogglePaused: () => void
+  /** Batch AW (SW-09): the panel header menu's Copy Path — Orca's
+   * BotPanelHeader menu carries it under a separator; the sharing
+   * entries above it are relay/bot-package flows with no Manta
+   * counterpart (BENCHMARK §48). */
+  onCopyPath: () => void
   /** Batch Q: the panel's persisted width and its drag plumbing. */
   width: number
   onResizePanel: (width: number) => void
@@ -6066,13 +6087,35 @@ function BotPanel(props: {
   )
   const inSettings = props.place === 'settings'
   // The Chats tab's search field (batch AK extension; Orca's
-  // BotChatsPanel opens with one — Manta's list is this bot's chats,
-  // so the filter is local to them).
+  // BotChatsPanel opens with one). Batch AW (the L-2 residual):
+  // Orca's field searches chats AND workers — a worker matches on
+  // its name and its latest task's brief (Orca matches worker
+  // titles; Manta's worker row label is the brief's first line, so
+  // both are searched), and hits list flat under a ワーカー
+  // heading, each naming its dispatching conversation on a second
+  // line (Orca's showChat worker rows). Orca's per-chat cap of 8
+  // matching workers applies per dispatching conversation.
   const [chatsQuery, setChatsQuery] = useState('')
   const chatsNeedle = chatsQuery.trim().toLowerCase()
   const shownPanelChats = chatsNeedle
     ? props.chats.filter((chat) => chat.title.toLowerCase().includes(chatsNeedle))
     : props.chats
+  const workerLabelOf = panelWorkerLabel
+  const workerConversationName = (worker: WorkerSummary): string =>
+    panelWorkerConversationName(worker, {
+      chats: new Map(props.chats.map((chat) => [chat.id, chat.title])),
+      groups: new Map(props.groups.map((group) => [group.id, group.name])),
+      schedules: new Map(
+        props.schedules.map((schedule) => [schedule.id, schedule.name])
+      ),
+      workers: new Map(
+        props.workers.map((row) => [row.id, panelWorkerLabel(row)])
+      ),
+      homeLabel: translate('Home Chat')
+    })
+  const shownWorkerHits = panelChatWorkerHits(props.workers, chatsNeedle)
+  const homeMatchesSearch =
+    !chatsNeedle || translate('Home Chat').toLowerCase().includes(chatsNeedle)
   // Batch AT (SW-04): the open item's pane — the item, the walk it
   // opened with (the board's order under its filter at that
   // moment), and the route in (the row Cancel opens the pane with
@@ -6232,6 +6275,10 @@ function BotPanel(props: {
                   <DropdownMenuItem onSelect={props.onOpenSettings}>
                     <Settings />
                     {translate('設定を開く')}</DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={props.onCopyPath}>
+                    <Copy />
+                    {translate('パスをコピー')}</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
@@ -6321,13 +6368,14 @@ function BotPanel(props: {
                 className="h-7 flex-1 text-[13px]"
                 value={chatsQuery}
                 onChange={(event) => setChatsQuery(event.target.value)}
-                placeholder={translate('チャットを検索')}
-                aria-label={translate('チャットを検索')}
+                placeholder={translate('チャットとワーカーを検索')}
+                aria-label={translate('チャットとワーカーを検索')}
               />
               <Button size="xs" variant="outline" onClick={props.onCreateChat}>
                 <Plus className="size-3.5" />
                 {translate('サイド会話')}</Button>
             </div>
+            {homeMatchesSearch && (
             <button
               type="button"
               onClick={() => props.onOpenChat(null)}
@@ -6344,6 +6392,7 @@ function BotPanel(props: {
                 <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
               )}
             </button>
+            )}
             {shownPanelChats.map((chat) => (
               <div
                 key={chat.id}
@@ -6382,6 +6431,39 @@ function BotPanel(props: {
                 </Button>
               </div>
             ))}
+            {chatsNeedle && shownWorkerHits.length > 0 && (
+              <>
+                <p className="px-2 pt-2 text-xs font-medium text-muted-foreground">
+                  {translate('ワーカー')}
+                </p>
+                {shownWorkerHits.map((worker) => (
+                  <button
+                    key={worker.id}
+                    type="button"
+                    data-panel-worker-hit={worker.id}
+                    onClick={() => props.onOpenWorker(worker.id)}
+                    className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-sidebar-accent/50"
+                  >
+                    {workerInstanceGlyph(worker.status)}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] text-foreground">
+                        {workerLabelOf(worker)}
+                      </span>
+                      <span className="block truncate text-xs text-muted-foreground">
+                        {workerConversationName(worker)}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </>
+            )}
+            {chatsNeedle &&
+              !homeMatchesSearch &&
+              shownPanelChats.length === 0 &&
+              shownWorkerHits.length === 0 && (
+                <p className="px-2 pt-1 text-xs leading-relaxed text-muted-foreground">
+                  {translate('一致するチャットやワーカーはありません')}</p>
+              )}
             {props.chats.length === 0 && (
               <p className="px-2 pt-1 text-xs leading-relaxed text-muted-foreground">
                 {translate('サイド会話はまだありません。本題から離れた質問は /side でも開けます。')}</p>
@@ -8242,6 +8324,97 @@ function UsageStrip(props: {
  * dispatching-chat id, so Orca's per-chat nesting is an owner
  * decision, not an anatomy port (BENCHMARK §36).
  */
+/**
+ * One tree conversation row's menu items, the same from its "…"
+ * and its right-click (batch AW, SW-07; Orca's BotChatRowMenu):
+ * Open, then — when the row's conversation can go — a separator
+ * and its Delete. The live Home offers no Delete (Orca's
+ * botChatOffersDelete: the home a bot lives in cannot be deleted),
+ * so its menu is Open only.
+ */
+function TreeChatMenuItems(props: {
+  kind: 'dropdown' | 'context'
+  onOpen: () => void
+  onDelete?: () => void
+  deleteLabel?: string
+}): React.JSX.Element {
+  const Item = props.kind === 'context' ? ContextMenuItem : DropdownMenuItem
+  const Separator =
+    props.kind === 'context' ? ContextMenuSeparator : DropdownMenuSeparator
+  return (
+    <>
+      <Item onSelect={props.onOpen}>
+        <ArrowUpRight className="size-3.5" />
+        {translate('開く')}
+      </Item>
+      {props.onDelete ? (
+        <>
+          <Separator />
+          <Item variant="destructive" onSelect={props.onDelete}>
+            <Trash2 className="size-3.5" />
+            {props.deleteLabel}
+          </Item>
+        </>
+      ) : null}
+    </>
+  )
+}
+
+/**
+ * A tree row's "…", shown on hover, focus or while its menu is
+ * open (Orca's BotChatMoreButton). The trigger is a span inside
+ * the row's button — the BotRow fold strip's precedent — and every
+ * press is stopped so the row itself never activates underneath.
+ * Rows using it carry `group/bot-chat`; the end text it replaces
+ * hides under the same signals (TREE_MENU_TAKES_PLACE).
+ */
+function TreeChatMoreButton(props: {
+  onOpen: () => void
+  onDelete?: () => void
+  deleteLabel?: string
+}): React.JSX.Element {
+  return (
+    <DropdownMenu modal={false}>
+      <span
+        data-chat-menu=""
+        className="opacity-0 group-hover/bot-chat:opacity-100 focus-within:opacity-100 has-[[data-state=open]]:opacity-100"
+      >
+        <DropdownMenuTrigger asChild>
+          <span
+            role="button"
+            tabIndex={0}
+            aria-label={translate('チャットの操作')}
+            className="relative flex size-5 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+            onKeyDown={(event) => event.stopPropagation()}
+          >
+            <MoreHorizontal className="size-3.5" />
+          </span>
+        </DropdownMenuTrigger>
+      </span>
+      <DropdownMenuContent
+        align="end"
+        className="w-44"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        <TreeChatMenuItems
+          kind="dropdown"
+          onOpen={props.onOpen}
+          onDelete={props.onDelete}
+          deleteLabel={props.deleteLabel}
+        />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/** Hides a row's end text on exactly the hover, focus and open
+ * that show its "…" (Orca's MENU_TAKES_PLACE). */
+const TREE_MENU_TAKES_PLACE =
+  'group-hover/bot-chat:invisible group-has-[[data-chat-menu]:focus-within]/chat-end:invisible group-has-[[data-state=open]]/chat-end:invisible'
+
 function BotSidebarTree(props: {
   bot: BotSummary
   chats: BotChatSummary[]
@@ -8267,6 +8440,11 @@ function BotSidebarTree(props: {
   onShowFewerWorkers: (parentKey: string) => void
   onActivate: (tab: ConversationTabId) => void
   onOpenGroup: (groupId: string) => void
+  /** Batch AW (SW-07): the row menus' actions, bound to the same
+   * root paths the panel and the room header use. */
+  onDeleteChat: (chat: BotChatSummary) => void
+  onDeleteGroup: (groupId: string) => void
+  onStopWorker: (workerId: string) => void
 }): React.JSX.Element {
   const { bot } = props
   const now = Date.now()
@@ -8330,7 +8508,7 @@ function BotSidebarTree(props: {
     )
   const rowClass = (active: boolean): string =>
     cn(
-      'flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs',
+      'relative flex h-6 w-full items-center gap-1.5 rounded-md pr-2 pl-7 text-left text-xs',
       active
         ? 'bg-sidebar-accent font-medium text-foreground'
         : 'text-muted-foreground hover:text-foreground'
@@ -8400,23 +8578,57 @@ function BotSidebarTree(props: {
     const pad = { paddingLeft: `${28 + (depth + 1) * 12}px` }
     const out: React.JSX.Element[] = []
     for (const worker of workerWindow.shown) {
+      const workerLabel =
+        worker.lastTask?.task.split('\n')[0] || worker.workerName
       out.push(
         <button
           key={worker.id}
           type="button"
           style={pad}
-          className={rowClass(
-            props.activeTab !== 'main' &&
-              props.activeTab.kind === 'worker' &&
-              props.activeTab.id === worker.id
+          className={cn(
+            rowClass(
+              props.activeTab !== 'main' &&
+                props.activeTab.kind === 'worker' &&
+                props.activeTab.id === worker.id
+            ),
+            'group/worker'
           )}
           onClick={() => props.onActivate({ kind: 'worker', id: worker.id })}
         >
           {workerStateIcon(worker)}
-          <span className="min-w-0 flex-1 truncate">
-            {worker.lastTask?.task.split('\n')[0] || worker.workerName}
+          <span className="min-w-0 flex-1 truncate">{workerLabel}</span>
+          <span
+            className={cn(worker.status === 'running' && 'group-hover/worker:invisible')}
+          >
+            {workerMeta(worker)}
           </span>
-          {workerMeta(worker)}
+          {worker.status === 'running' && (
+            // Batch AW (SW-07): Orca's worker rows carry no menu;
+            // their one control is a hover Stop over the meta
+            // (WorkerActivityRow), wired to the same stopWorker
+            // path the worker panel uses.
+            <span className="absolute top-1/2 right-2 flex h-4 -translate-y-1/2 items-center opacity-0 transition-opacity group-hover/worker:opacity-100 focus-within:opacity-100">
+              <span
+                role="button"
+                tabIndex={0}
+                aria-label={translate('{name} を停止', { name: workerLabel })}
+                className="cursor-pointer px-1 text-3xs whitespace-nowrap text-muted-foreground hover:text-foreground"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  props.onStopWorker(worker.id)
+                }}
+                onKeyDown={(event) => {
+                  event.stopPropagation()
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    props.onStopWorker(worker.id)
+                  }
+                }}
+              >
+                {translate('停止')}
+              </span>
+            </span>
+          )}
         </button>
       )
       out.push(...renderWorkers(dispatchChatKey({ kind: 'worker', workerId: worker.id }), depth + 1))
@@ -8451,23 +8663,49 @@ function BotSidebarTree(props: {
     }
     return out
   }
-  const chatRow = (chat: BotChatSummary, withStatus = true): React.JSX.Element => (
-    <button
-      key={chat.id}
-      type="button"
-      className={rowClass(isActiveChat(chat))}
-      onClick={() => props.onActivate({ kind: 'chat', id: chat.id })}
-    >
-      <MessageSquare className="size-3.5 shrink-0" />
-      <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-      {withStatus &&
-        dot(
-          { kind: 'chat', id: chat.id },
-          props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
-        )}
-      {time(Date.parse(chat.updatedAt))}
-    </button>
-  )
+  const chatRow = (chat: BotChatSummary, withStatus = true): React.JSX.Element => {
+    const open = (): void => props.onActivate({ kind: 'chat', id: chat.id })
+    const remove = (): void => props.onDeleteChat(chat)
+    return (
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <button
+            type="button"
+            className={cn(rowClass(isActiveChat(chat)), 'group/bot-chat')}
+            onClick={open}
+          >
+            <MessageSquare className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+            <span className="group/chat-end relative flex shrink-0 items-center justify-end">
+              <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
+                {withStatus &&
+                  dot(
+                    { kind: 'chat', id: chat.id },
+                    props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
+                  )}
+                {time(Date.parse(chat.updatedAt))}
+              </span>
+              <span className="absolute top-1/2 right-0 -translate-y-1/2">
+                <TreeChatMoreButton
+                  onOpen={open}
+                  onDelete={remove}
+                  deleteLabel={translate('チャットを削除')}
+                />
+              </span>
+            </span>
+          </button>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-44">
+          <TreeChatMenuItems
+            kind="context"
+            onOpen={open}
+            onDelete={remove}
+            deleteLabel={translate('チャットを削除')}
+          />
+        </ContextMenuContent>
+      </ContextMenu>
+    )
+  }
   // Schedules with workers get a header row to hold them: a
   // schedule is not a sidebar conversation the owner opens, so the
   // row names it and its workers carry the navigation (each opens
@@ -8477,18 +8715,36 @@ function BotSidebarTree(props: {
   const schedulesWithWorkers = props.schedules.filter((schedule) =>
     childrenOf.has(`schedule:${schedule.id}`)
   )
+  const openHome = (): void => props.onActivate('main')
   return (
     <div className="bot-chat-tree pb-1">
-      <button
-        type="button"
-        className={rowClass(props.activeTab === 'main' && !props.activeGroupId)}
-        onClick={() => props.onActivate('main')}
-      >
-        <House className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate">{translate('Home Chat')}</span>
-        {dot('main', props.mainBusy)}
-        {props.homeAt !== null && time(props.homeAt)}
-      </button>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <button
+            type="button"
+            className={cn(
+              rowClass(props.activeTab === 'main' && !props.activeGroupId),
+              'group/bot-chat'
+            )}
+            onClick={openHome}
+          >
+            <House className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{translate('Home Chat')}</span>
+            <span className="group/chat-end relative flex shrink-0 items-center justify-end">
+              <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
+                {dot('main', props.mainBusy)}
+                {props.homeAt !== null && time(props.homeAt)}
+              </span>
+              <span className="absolute top-1/2 right-0 -translate-y-1/2">
+                <TreeChatMoreButton onOpen={openHome} />
+              </span>
+            </span>
+          </button>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-44">
+          <TreeChatMenuItems kind="context" onOpen={openHome} />
+        </ContextMenuContent>
+      </ContextMenu>
       {renderWorkers('home', 0)}
       {recentChats.map((chat) => (
         <Fragment key={chat.id}>
@@ -8526,22 +8782,52 @@ function BotSidebarTree(props: {
           {renderWorkers(`schedule:${schedule.id}`, 0)}
         </Fragment>
       ))}
-      {memberGroups.map((group) => (
-        <Fragment key={group.id}>
-          <button
-            type="button"
-            className={rowClass(props.activeGroupId === group.id)}
-            onClick={() => props.onOpenGroup(group.id)}
-          >
-            <Users className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{group.name}</span>
-            {group.busy && (
-              <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
-            )}
-          </button>
-          {renderWorkers(dispatchChatKey({ kind: 'group', groupId: group.id }), 0)}
-        </Fragment>
-      ))}
+      {memberGroups.map((group) => {
+        const open = (): void => props.onOpenGroup(group.id)
+        const remove = (): void => props.onDeleteGroup(group.id)
+        return (
+          <Fragment key={group.id}>
+            <ContextMenu>
+              <ContextMenuTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    rowClass(props.activeGroupId === group.id),
+                    'group/bot-chat'
+                  )}
+                  onClick={open}
+                >
+                  <Users className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                  <span className="group/chat-end relative flex shrink-0 items-center justify-end">
+                    <span className={cn('flex items-center', TREE_MENU_TAKES_PLACE)}>
+                      {group.busy && (
+                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+                      )}
+                    </span>
+                    <span className="absolute top-1/2 right-0 -translate-y-1/2">
+                      <TreeChatMoreButton
+                        onOpen={open}
+                        onDelete={remove}
+                        deleteLabel={translate('グループを削除')}
+                      />
+                    </span>
+                  </span>
+                </button>
+              </ContextMenuTrigger>
+              <ContextMenuContent className="w-44">
+                <TreeChatMenuItems
+                  kind="context"
+                  onOpen={open}
+                  onDelete={remove}
+                  deleteLabel={translate('グループを削除')}
+                />
+              </ContextMenuContent>
+            </ContextMenu>
+            {renderWorkers(dispatchChatKey({ kind: 'group', groupId: group.id }), 0)}
+          </Fragment>
+        )
+      })}
     </div>
   )
 }
@@ -14065,6 +14351,10 @@ export default function App(): React.JSX.Element {
   const [appearanceFontCustom, setAppearanceFontCustom] = useState('')
   /** The sidebar's in-place search text; null while search is closed (G7). */
   const [sidebarQuery, setSidebarQuery] = useState<string | null>(null)
+  /** Batch AW (SW-10): the Bots header's options menu pins its
+   * reveal-on-hover wrapper visible while the menu is open (Orca's
+   * BotSidebarHeaderTools). */
+  const [botsOptionsOpen, setBotsOptionsOpen] = useState(false)
   /**
    * Batch AK: the Bots section's sort/filter view (Orca's
    * bot-sidebar-view), persisted across runs like the tree folds.
@@ -15549,6 +15839,25 @@ export default function App(): React.JSX.Element {
    * its read loads on first open (worker events refresh it after).
    * Opening home/another conversation closes it via openChat.
    */
+  /**
+   * Stop a worker (batch AF's path): the worker panel's Stop, the
+   * panel activity rows and — batch AW — the tree row's hover Stop
+   * all land here, so the list update is written once.
+   */
+  const handleStopWorker = (botName: string, workerId: string): void => {
+    void window.manta
+      .stopWorker(botName, workerId)
+      .then((stopped) =>
+        setWorkersByBot((prev) => ({
+          ...prev,
+          [botName]: (prev[botName] ?? []).map((entry) =>
+            entry.id === stopped.id ? stopped : entry
+          )
+        }))
+      )
+      .catch(() => {})
+  }
+
   const openWorker = useCallback(
     (botName: string, workerId: string | null): void => {
       setActiveGroupId(null)
@@ -21139,7 +21448,7 @@ export default function App(): React.JSX.Element {
           </button>
         </div>
         <div className="bot-sidebar-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-2">
-          <div className="flex h-8 items-center px-2">
+          <div className="group/sidebar-header flex h-8 items-center px-2">
             <button
               type="button"
               aria-expanded={!botsSectionClosed}
@@ -21165,7 +21474,10 @@ export default function App(): React.JSX.Element {
                   ? translate('すべての Bot を折りたたむ')
                   : translate('すべての Bot を展開')
               }
-              className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+              className={cn(
+                'flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground',
+                SIDEBAR_HEADER_FOLD_REVEAL_CLASS
+              )}
               onClick={() => {
                 const closed = anyBotTreeOpen
                 setChatTreeClosed(
@@ -21179,7 +21491,14 @@ export default function App(): React.JSX.Element {
                 <ChevronsUpDown className="size-3.5" />
               )}
             </button>
-            <DropdownMenu>
+            <div
+              className={cn(
+                'flex shrink-0 items-center',
+                SIDEBAR_HEADER_REVEAL_ON_HOVER_CLASS,
+                botsOptionsOpen && 'can-hover:opacity-100'
+              )}
+            >
+            <DropdownMenu onOpenChange={setBotsOptionsOpen}>
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
@@ -21239,6 +21558,7 @@ export default function App(): React.JSX.Element {
                 </DropdownMenuCheckboxItem>
               </DropdownMenuContent>
             </DropdownMenu>
+            </div>
             <button
               type="button"
               aria-label={translate('Bot を検索')}
@@ -21551,6 +21871,11 @@ export default function App(): React.JSX.Element {
                   setView('chat')
                   openGroup(groupId)
                 }}
+                onDeleteChat={(chat) =>
+                  requestDeleteChat(bot.name, chat.id, chat.title)
+                }
+                onDeleteGroup={(groupId) => handleDeleteGroup(groupId)}
+                onStopWorker={(workerId) => handleStopWorker(bot.name, workerId)}
               />
             )}
             </Fragment>
@@ -23394,19 +23719,7 @@ export default function App(): React.JSX.Element {
               worker={currentWorker}
               workers={workersByBot[current.name] ?? []}
               onOpenWorker={(workerId) => openWorker(current.name, workerId)}
-              onStopWorker={(workerId) => {
-                void window.manta
-                  .stopWorker(current.name, workerId)
-                  .then((stopped) =>
-                    setWorkersByBot((prev) => ({
-                      ...prev,
-                      [current.name]: (prev[current.name] ?? []).map((entry) =>
-                        entry.id === stopped.id ? stopped : entry
-                      )
-                    }))
-                  )
-                  .catch(() => {})
-              }}
+              onStopWorker={(workerId) => handleStopWorker(current.name, workerId)}
               width={panelWidth}
               onResizePanel={setPanelWidth}
               onCommitPanelWidth={commitPanelWidth}
@@ -23472,7 +23785,11 @@ export default function App(): React.JSX.Element {
               setItems((prev) => ({ ...prev, [botName]: surface }))
             }
             onTogglePaused={() => void handleTogglePaused()}
+            onCopyPath={() => void handleCopyBotPath(current)}
             chats={chats[current.name] ?? []}
+            workers={workersByBot[current.name] ?? []}
+            groups={groups}
+            onOpenWorker={(workerId) => openWorker(current.name, workerId)}
             activeChatId={activeChatId[current.name] ?? null}
             onOpenChat={(chatId) => openChat(current.name, chatId)}
             onCreateChat={() => {

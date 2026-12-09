@@ -1163,7 +1163,6 @@ export const ja: Record<string, string> = {
   "すべての Bot を折りたたむ": "すべての Bot を折りたたむ",
   "すべての Bot を展開": "すべての Bot を展開",
   "Home Chat": "Home Chat",
-    "チャットを検索": "チャットを検索",
   "さらに {count} 件のワーカーを表示": "さらに {count} 件のワーカーを表示",
   "表示数を減らす": "表示数を減らす",
   "古い{count}件を表示": "古い{count}件を表示",
@@ -1223,6 +1222,11 @@ export const ja: Record<string, string> = {
   "まだ何もありません。グループで何か始まると、ここに並びます。": "まだ何もありません。グループで何か始まると、ここに並びます。",
   "その他の操作": "その他の操作",
   "{name} で開始": "{name} で開始",
+  "チャットを削除": "チャットを削除",
+  "チャットの操作": "チャットの操作",
+  "チャットとワーカーを検索": "チャットとワーカーを検索",
+  "一致するチャットやワーカーはありません": "一致するチャットやワーカーはありません",
+  "{name} を停止": "{name} を停止",
 }
 
 export const en: Record<string, string> = {
@@ -2379,7 +2383,6 @@ export const en: Record<string, string> = {
   "すべての Bot を折りたたむ": "Collapse all bots",
   "すべての Bot を展開": "Expand all bots",
   "Home Chat": "Home Chat",
-    "チャットを検索": "Search chats",
   "さらに {count} 件のワーカーを表示": "Show {count} more workers",
   "表示数を減らす": "Show fewer",
   "古い{count}件を表示": "Show {count} older",
@@ -2439,4 +2442,9 @@ export const en: Record<string, string> = {
   "まだ何もありません。グループで何か始まると、ここに並びます。": "Nothing here yet. When something starts in the group, it lands here.",
   "その他の操作": "More actions",
   "{name} で開始": "Started in {name}",
+  "チャットを削除": "Delete chat",
+  "チャットの操作": "Chat actions",
+  "チャットとワーカーを検索": "Search chats and workers",
+  "一致するチャットやワーカーはありません": "No chats or workers match.",
+  "{name} を停止": "Stop {name}",
 }

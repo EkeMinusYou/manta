@@ -24,6 +24,11 @@
  */
 @import 'tailwindcss';
 
+/* Shared modules carry class strings too (batch AW's
+ * sidebar-header-reveal constants); automatic content detection
+ * does not reach src/shared from the renderer entry, so name it. */
+@source '../../shared';
+
 @font-face {
   font-family: 'Geist';
   src: url('./assets/fonts/Geist-Variable.woff2') format('woff2');
@@ -33,6 +38,11 @@
 }
 
 @custom-variant dark (&:is(.dark *));
+
+/* Gate hover hiding behind can-hover so touch controls remain visible.
+ * Ported verbatim from Orca (src/renderer/src/assets/main.css, MIT);
+ * batch AW uses it for the Bots header's reveal-on-hover controls. */
+@custom-variant can-hover (@media (hover: hover));
 
 /* Not inline: the chat root rescales these, so utilities must read the variables. */
 @theme {
