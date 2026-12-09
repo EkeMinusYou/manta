@@ -45,6 +45,14 @@ import {
 } from './permission-modes'
 import { t } from './i18n'
 import { stripBom, truncateGraphemes } from '../shared/text-truncate'
+import {
+  LOOK_AROUND_EVERY_CHOICES,
+  LOOK_AROUND_FOCUS_MAX_LENGTH,
+  botLookAround as resolveLookAround,
+  patchLookAround,
+  type BotLookAround,
+  type LookAroundEvery
+} from '../shared/look-around'
 
 /**
  * Per-bot desktop-notification opt-ins, Orca's BotNotifications
@@ -232,6 +240,16 @@ export interface BotDefinition {
    * default. See botMemoryUpkeep() and memory-upkeep.ts.
    */
   memoryUpkeep?: { on: boolean; every: 'night' | 'week' }
+  /**
+   * The look-around setting (batch BG; Orca's BotLookAroundSetting on
+   * the bot record — `src/shared/bots/bot-look-around.ts`): whether
+   * the read-only patrol runs for this bot, its cadence, and the
+   * owner's focus text. Absent reads as Orca's defaults (on, every
+   * 4 hours, weekdays only — shared/look-around.ts LOOK_AROUND_DEFAULTS);
+   * readBotFolder normalizes a malformed value. See botLookAround()
+   * and look-around.ts. Only claude-code/codex bots ever run it.
+   */
+  lookAround?: BotLookAround
   /**
    * This bot's idle-stop override (batch R; Orca's
    * `nativeChatIdleStopMinutes`, which Orca keeps host-wide):
@@ -790,6 +808,30 @@ function readBotFolder(folder: string): BotDefinition | null {
         typeof upkeep === 'object' && upkeep !== null
           ? { on: upkeep.on !== false, every: upkeep.every === 'week' ? 'week' : 'night' }
           : { on: true, every: 'night' }
+    }
+    // The look-around setting (batch BG): absent stays absent (the
+    // defaults resolve at read time in shared/look-around.ts); a
+    // present-but-malformed one is rebuilt field by field, with the
+    // focus clamped to the prompt's budget.
+    if (parsed.lookAround !== undefined) {
+      const look = parsed.lookAround as Partial<BotLookAround> | null
+      parsed.lookAround =
+        typeof look === 'object' && look !== null
+          ? {
+              on: look.on !== false,
+              every: LOOK_AROUND_EVERY_CHOICES.includes(look.every as LookAroundEvery)
+                ? (look.every as LookAroundEvery)
+                : 'every-4h',
+              weekdaysOnly: look.weekdaysOnly !== false,
+              focus:
+                typeof look.focus === 'string'
+                  ? look.focus.slice(0, LOOK_AROUND_FOCUS_MAX_LENGTH)
+                  : '',
+              ...(typeof look.since === 'number' && Number.isFinite(look.since)
+                ? { since: look.since }
+                : {})
+            }
+          : { ...resolveLookAround({}) }
     }
     // The batch-R per-bot rows: a malformed value reads as its
     // default (absent), never as a lost record.
@@ -1630,6 +1672,40 @@ export function updateBotMemoryUpkeep(
     on: patch.on === undefined ? current.on : patch.on === true,
     every: patch.every === 'week' || patch.every === 'night' ? patch.every : current.every
   }
+  writeBot(bot)
+  return bot
+}
+
+/** The bot's look-around setting with Orca's defaults resolved (batch BG). */
+export function botLookAround(bot: BotDefinition): BotLookAround {
+  return resolveLookAround(bot)
+}
+
+/**
+ * Set the bot's look-around setting (the Settings 見回り page and the
+ * panel row's pause/resume; any subset, the rest keep their stored
+ * values). Turning it on stamps `since` so no slot from before the
+ * switch is ever caught up (shared/look-around.ts patchLookAround).
+ */
+export function updateBotLookAround(
+  name: string,
+  patch: Partial<BotLookAround>
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const clean: Partial<BotLookAround> = {}
+  if (patch.on !== undefined) clean.on = patch.on === true
+  if (patch.every !== undefined && LOOK_AROUND_EVERY_CHOICES.includes(patch.every)) {
+    clean.every = patch.every
+  }
+  if (patch.weekdaysOnly !== undefined) clean.weekdaysOnly = patch.weekdaysOnly === true
+  if (patch.focus !== undefined) {
+    clean.focus =
+      typeof patch.focus === 'string'
+        ? patch.focus.trim().slice(0, LOOK_AROUND_FOCUS_MAX_LENGTH)
+        : ''
+  }
+  bot.lookAround = patchLookAround(resolveLookAround(bot), clean, Date.now())
   writeBot(bot)
   return bot
 }

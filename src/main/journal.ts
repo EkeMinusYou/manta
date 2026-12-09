@@ -250,6 +250,13 @@ export interface JournalMessage {
 export interface ConversationScope {
   threadId?: string
   /**
+   * The look-around run this conversation is (batch BG): set only on
+   * a patrol thread's scope. The session launch turns it into the
+   * MANTA_LOOK_RUN env the bot's CLI forwards on `bot suggest`, so
+   * the host can tell a look's suggestions from any other call's.
+   */
+  lookRunId?: string
+  /**
    * The conversation's identity as a worker-dispatch origin (batch
    * AO): the session launch turns it into the MANTA_CHAT env the
    * bot's CLI forwards, so a worker dispatched from this

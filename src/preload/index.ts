@@ -19,6 +19,7 @@ import type {
   BotMemoryTopicView
 } from '../main/bot-memory'
 import type { MemoryUpkeepView } from '../main/memory-upkeep'
+import type { LookAroundView } from '../main/look-around'
 import type { AccountUsage, UsageWindow } from '../main/usage'
 import type {
   AgentKind,
@@ -121,6 +122,7 @@ export type {
   AccountUsage,
   UsageWindow,
   MemoryUpkeepView,
+  LookAroundView,
   AgentAvailability,
   AgentKind,
   ApprovalDecision,
@@ -283,6 +285,10 @@ export interface WorkerEventPayload {
 export interface ScheduleEventPayload {
   botName: string
   schedules: ScheduleSummary[]
+}
+
+export interface LookEventPayload {
+  botName: string
 }
 
 export interface LoginEventPayload {
@@ -529,6 +535,21 @@ export interface MantaApi {
     upkeep: MemoryUpkeepView
     memory: BotMemorySurface
   }>
+  getLookAround: (botName: string) => Promise<LookAroundView>
+  setLookAround: (
+    botName: string,
+    patch: {
+      on?: boolean
+      every?: 'every-4h' | 'every-2h' | 'twice-daily' | 'mornings'
+      weekdaysOnly?: boolean
+      focus?: string
+    }
+  ) => Promise<LookAroundView>
+  lookNow: (botName: string) => Promise<LookAroundView>
+  startSuggestion: (botName: string, suggestionId: string) => Promise<{ ask: string }>
+  dismissSuggestion: (botName: string, suggestionId: string) => Promise<LookAroundView>
+  markUpNextSeen: (botName: string) => Promise<LookAroundView>
+  onLookEvent: (callback: (payload: LookEventPayload) => void) => () => void
   getAccountUsage: (
     provider: AgentKind,
     account: string,
@@ -1008,6 +1029,24 @@ const api: MantaApi = {
       upkeep: MemoryUpkeepView
       memory: BotMemorySurface
     }>,
+  getLookAround: (botName) =>
+    ipcRenderer.invoke('bots:lookAround', botName) as Promise<LookAroundView>,
+  setLookAround: (botName, patch) =>
+    ipcRenderer.invoke('bots:setLookAround', botName, patch) as Promise<LookAroundView>,
+  lookNow: (botName) =>
+    ipcRenderer.invoke('bots:lookNow', botName) as Promise<LookAroundView>,
+  startSuggestion: (botName, suggestionId) =>
+    ipcRenderer.invoke('bots:startSuggestion', botName, suggestionId) as Promise<{ ask: string }>,
+  dismissSuggestion: (botName, suggestionId) =>
+    ipcRenderer.invoke('bots:dismissSuggestion', botName, suggestionId) as Promise<LookAroundView>,
+  markUpNextSeen: (botName) =>
+    ipcRenderer.invoke('bots:markUpNextSeen', botName) as Promise<LookAroundView>,
+  onLookEvent: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: LookEventPayload): void =>
+      callback(payload)
+    ipcRenderer.on('look:event', handler)
+    return () => ipcRenderer.removeListener('look:event', handler)
+  },
   getAccountUsage: (provider, account, force) =>
     ipcRenderer.invoke('accounts:usage', provider, account, force) as Promise<AccountUsage>,
   getModelCatalog: (agent, account) =>

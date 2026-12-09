@@ -1,9 +1,9 @@
 // The Bot panel's Upcoming rows (batch AR): the tidy-up built-in, the
-// bot's automations as actionable cards, and waits — Orca's
-// BotUpcomingSection model (bot-automation-card.ts) reduced to Manta's
-// schedule store. Structural types only: the renderer's
-// ScheduleSummary and the upkeep view satisfy them without imports
-// from the main process.
+// look-around built-in (batch BG), the bot's automations as
+// actionable cards, and waits — Orca's BotUpcomingSection model
+// (bot-automation-card.ts) reduced to Manta's schedule store.
+// Structural types only: the renderer's ScheduleSummary and the
+// upkeep view satisfy them without imports from the main process.
 
 /** How many automation rows the panel shows before its footer. */
 export const PANEL_AUTOMATION_CAP = 5
@@ -19,6 +19,7 @@ export interface PanelScheduleLike {
 
 export type PanelAutomationRow<S extends PanelScheduleLike> =
   | { kind: 'tidy-up'; key: 'tidy-up'; on: boolean }
+  | { kind: 'look-around'; key: 'look-around'; on: boolean }
   | { kind: 'automation'; key: string; schedule: S; nextAt: number | null }
   | { kind: 'wait'; key: string; schedule: S; nextAt: number }
 
@@ -32,7 +33,8 @@ function rankOf<S extends PanelScheduleLike>(schedule: S): number {
 
 /**
  * The panel's automation rows in display order: the tidy-up built-in
- * first (when the bot has the upkeep model), then automations ranked
+ * first (when the bot has the upkeep model), the look-around built-in
+ * next (when the bot's agent can look around), then automations ranked
  * trouble → running → next fire → on without a next → off (stable by
  * creation inside a rank), then waits by their moment. A `once`
  * schedule still ahead of its moment is a wait, not an automation.
@@ -40,7 +42,8 @@ function rankOf<S extends PanelScheduleLike>(schedule: S): number {
 export function panelAutomationRows<S extends PanelScheduleLike>(
   schedules: readonly S[],
   upkeepOn: boolean | null,
-  now: number
+  now: number,
+  lookAroundOn: boolean | null = null
 ): PanelAutomationRow<S>[] {
   const waits: { schedule: S; nextAt: number }[] = []
   const automations: S[] = []
@@ -68,6 +71,7 @@ export function panelAutomationRows<S extends PanelScheduleLike>(
   })
   const rows: PanelAutomationRow<S>[] = []
   if (upkeepOn !== null) rows.push({ kind: 'tidy-up', key: 'tidy-up', on: upkeepOn })
+  if (lookAroundOn !== null) rows.push({ kind: 'look-around', key: 'look-around', on: lookAroundOn })
   for (const schedule of ordered) {
     rows.push({
       kind: 'automation',

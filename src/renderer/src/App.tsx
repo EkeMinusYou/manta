@@ -42,6 +42,8 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  Github,
   FilePenLine,
   FileText,
   Folder,
@@ -192,6 +194,13 @@ import {
   visiblePanelAutomationRows
 } from '@shared/panel-automations'
 import {
+  LOOK_AROUND_EVERY_CHOICES,
+  SUGGESTION_LIMITS,
+  lookAroundSupported,
+  suggestionLinkLabel,
+  type LookAroundEvery
+} from '@shared/look-around'
+import {
   SIDEBAR_HEADER_FOLD_REVEAL_CLASS,
   SIDEBAR_HEADER_REVEAL_ON_HOVER_CLASS
 } from '@shared/sidebar-header-reveal'
@@ -310,6 +319,7 @@ import type {
   LoginTarget,
   McpServerConfig,
   MemoryUpkeepView,
+  LookAroundView,
   ModelOption,
   OrchestrationSettings,
   PermissionChoice,
@@ -6186,18 +6196,21 @@ function ItemPane(props: {
  * toast. There is no undo button in Orca's current source; the
  * hide/reappear cycle is the whole mechanism.
  *
- * Look around, Orca's other built-in row, stays not-adopted
- * (connector premise, owner decision 2026-12-07); the tidy-up row
- * stands because Manta's upkeep model exists (MemoryUpkeepView).
+ * Look around, Orca's other built-in row, joins the tidy-up row
+ * since batch BG (the BE audit reclassified its connector-premise
+ * exclusion as a leak; BENCHMARK §59).
  */
 function PanelAutomations(props: {
   bot: BotSummary
   schedules: ScheduleSummary[]
   upkeep: MemoryUpkeepView | undefined
+  lookAround: LookAroundView | undefined
   onToggleSchedule: (schedule: ScheduleSummary, enabled: boolean) => void
   onRunSchedule: (schedule: ScheduleSummary) => void
   onDeleteSchedule: (schedule: ScheduleSummary) => Promise<void>
   onToggleUpkeep: (on: boolean) => void
+  onToggleLookAround: (on: boolean) => void
+  onLookNow: () => void
   onOpenSettingsPage: (page: BotSettingsPageId) => void
   onOpenAllAutomations: () => void
 }): React.JSX.Element {
@@ -6243,7 +6256,8 @@ function PanelAutomations(props: {
   const rows = panelAutomationRows(
     props.schedules.filter((schedule) => !hiddenIds.has(schedule.id)),
     props.upkeep ? props.upkeep.setting.on : null,
-    Date.now()
+    Date.now(),
+    props.lookAround?.supported ? props.lookAround.setting.on : null
   )
   const { visible, automationTotal, folds } = visiblePanelAutomationRows(rows)
   const hoverActions =
@@ -6325,6 +6339,99 @@ function PanelAutomations(props: {
                       >
                         <Settings />
                         {translate('メモリーのメンテナンス')}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </span>
+              </div>
+            )
+          }
+          if (row.kind === 'look-around') {
+            const look = props.lookAround
+            const lookState = look?.state
+            const lookRunning = lookState?.running ?? false
+            const lookDetail = props.bot.paused
+              ? translate('一時停止中')
+              : !row.on
+                ? translate('一時停止中')
+                : lookRunning
+                  ? translate('見回り中')
+                  : lookState?.limited
+                    ? translate('停止中')
+                    : lookState?.failure
+                      ? translate('失敗')
+                      : lookState?.nextAt
+                        ? `${translate('次回')} ${formatTime(new Date(lookState.nextAt).toISOString())} · ${lookAroundEveryShortLabel(look?.setting.every ?? 'every-4h')}`
+                        : `${translate('最初の会話のあと')} · ${lookAroundEveryShortLabel(look?.setting.every ?? 'every-4h')}`
+            return (
+              <div
+                key={row.key}
+                data-automation-row="look-around"
+                className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+              >
+                <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+                  {lookRunning ? (
+                    <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                  ) : row.on ? (
+                    <Eye className="size-3.5 text-muted-foreground" />
+                  ) : (
+                    <Pause className="size-3.5 text-muted-foreground" />
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => props.onOpenSettingsPage('look-around')}
+                  className="min-w-0 flex-1 cursor-pointer text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <span className="block truncate text-[13px] leading-5 text-foreground">
+                    {translate('見回り')}
+                  </span>
+                  <span className="block truncate text-xs leading-4 text-muted-foreground">
+                    {lookDetail}
+                  </span>
+                </button>
+                <span className={hoverActions}>
+                  <button
+                    type="button"
+                    aria-label={translate('今すぐ見回り')}
+                    title={translate('今すぐ見回り')}
+                    disabled={lookRunning || props.bot.paused || !row.on}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      props.onLookNow()
+                    }}
+                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+                  >
+                    <RefreshCw className="size-3.5" />
+                  </button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={translate('その他')}
+                        title={translate('その他')}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                      >
+                        <MoreHorizontal className="size-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        disabled={lookRunning || props.bot.paused || !row.on}
+                        onSelect={() => props.onLookNow()}
+                      >
+                        <RefreshCw />
+                        {translate('今すぐ見回り')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => props.onToggleLookAround(!row.on)}>
+                        {row.on ? <Pause /> : <Play />}
+                        {row.on ? translate('一時停止する') : translate('再開する')}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() => props.onOpenSettingsPage('look-around')}
+                      >
+                        <Settings />
+                        {translate('見回りの設定')}
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -6513,8 +6620,8 @@ function PanelAutomations(props: {
  * item board in Orca's state sections (Needs you / In progress /
  * Waiting / Planned / Snoozed / Stale / Closed), the Automations
  * section (the bot's schedules as Upcoming rows), the Suggestions
- * section (the bot's pending proposals, in Orca's Up next place —
- * Look around itself stays unadopted, owner decision 2026-12-07),
+ * section (the bot's pending proposals and, since batch BG, its
+ * look-around suggestions, in Orca's Up next place),
  * and the worker dispatches. The cross-bot Needs you section the
  * first panel port hosted here (adaptation A4(b)) is gone: Orca
  * hosts that detail in the sidebar bot-row hover card, which Manta
@@ -6556,6 +6663,14 @@ function BotPanel(props: {
   asks: PanelAsk[]
   askActions: PanelAskActions
   upkeep: MemoryUpkeepView | undefined
+  /** Batch BG: the bot's look-around view (setting, pulse, open
+   * suggestions) for the Automations row and the 提案 section. */
+  lookAround: LookAroundView | undefined
+  onToggleLookAround: (on: boolean) => void
+  onLookNow: () => void
+  onStartSuggestion: (suggestionId: string) => void
+  onDismissSuggestion: (suggestionId: string) => void
+  onMarkUpNextSeen: () => void
   onToggleSchedule: (schedule: ScheduleSummary, enabled: boolean) => void
   onRunSchedule: (schedule: ScheduleSummary) => void
   onDeleteSchedule: (schedule: ScheduleSummary) => Promise<void>
@@ -6664,6 +6779,28 @@ function BotPanel(props: {
   useEffect(() => {
     setOpenItem(null)
   }, [bot.name])
+  // Batch BG: the 提案 section's suggestion fold, and the seen mark —
+  // while the section shows unseen suggestions, the owner has seen
+  // them (Orca's useNewSuggestions rule), so the dots and the badge
+  // clear. The mark is keyed by the newest unseen suggestion, so a
+  // fresh look's finds mark again.
+  const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
+  useEffect(() => {
+    setSuggestionsExpanded(false)
+  }, [bot.name])
+  const lookItems = props.lookAround?.items ?? []
+  const unseenLook = lookItems.filter(
+    (item) => item.createdAt > (props.lookAround?.state.seenAt ?? 0)
+  )
+  const newestUnseen = unseenLook.length > 0 ? unseenLook[unseenLook.length - 1]!.createdAt : 0
+  const seenMarkRef = useRef<string>('')
+  useEffect(() => {
+    if (props.place !== 'home' || newestUnseen === 0) return
+    const key = `${bot.name}:${newestUnseen}`
+    if (seenMarkRef.current === key) return
+    seenMarkRef.current = key
+    props.onMarkUpNextSeen()
+  }, [props.place, bot.name, newestUnseen, props])
   // The pane closes itself when its item leaves the surface.
   useEffect(() => {
     if (!openItem || !props.itemsSurface) return
@@ -6830,18 +6967,87 @@ function BotPanel(props: {
               bot={bot}
               schedules={props.schedules}
               upkeep={props.upkeep}
+              lookAround={props.lookAround}
               onToggleSchedule={props.onToggleSchedule}
               onRunSchedule={props.onRunSchedule}
               onDeleteSchedule={props.onDeleteSchedule}
               onToggleUpkeep={props.onToggleUpkeep}
+              onToggleLookAround={props.onToggleLookAround}
+              onLookNow={props.onLookNow}
               onOpenSettingsPage={props.onOpenSettingsPage}
               onOpenAllAutomations={props.onOpenAllAutomations}
             />
-            {props.proposalEntries.length > 0 && (
+            {(lookItems.length > 0 || props.proposalEntries.length > 0) && (
               <PanelSection
                 title={translate('提案')}
-                summary={props.proposalEntries.length}
+                summary={lookItems.length + props.proposalEntries.length}
               >
+                {(suggestionsExpanded
+                  ? lookItems
+                  : lookItems.slice(0, SUGGESTION_LIMITS.shown)
+                ).map((suggestion) => (
+                  <div
+                    key={suggestion.id}
+                    data-suggestion-row=""
+                    className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                  >
+                    <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+                      {suggestion.source === 'github' ? (
+                        <Github className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <Eye className="size-3.5 text-muted-foreground" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[13px] leading-5 text-foreground">
+                          {suggestion.title}
+                        </span>
+                        {suggestion.createdAt >
+                          (props.lookAround?.state.seenAt ?? 0) && (
+                          <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                        )}
+                      </span>
+                      <span className="block truncate text-xs leading-4 text-muted-foreground">
+                        {suggestion.why}
+                      </span>
+                      {suggestion.link && (
+                        <span className="block truncate text-xs leading-4 text-muted-foreground">
+                          {suggestionLinkLabel(suggestion.link)}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1 pt-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => props.onStartSuggestion(suggestion.id)}
+                      >
+                        {translate('開始')}
+                      </Button>
+                      <button
+                        type="button"
+                        aria-label={translate('提案を非表示')}
+                        title={translate('提案を非表示')}
+                        onClick={() => props.onDismissSuggestion(suggestion.id)}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+                {!suggestionsExpanded && lookItems.length > SUGGESTION_LIMITS.shown && (
+                  <button
+                    type="button"
+                    onClick={() => setSuggestionsExpanded(true)}
+                    className="px-2 py-1 text-left text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    {translate('他 {count} 件', {
+                      count: lookItems.length - SUGGESTION_LIMITS.shown
+                    })}
+                  </button>
+                )}
                 {props.proposalEntries.map((entry) => (
                   <div
                     key={entry.key}
@@ -7944,11 +8150,41 @@ type BotSettingsPageId =
   | 'computer'
   | 'schedules'
   | 'tidy-up'
+  | 'look-around'
   | 'soul'
   | 'memory'
   | 'tools'
   | 'skills'
   | 'workers'
+
+/** A look-around cadence as the settings page's select says it
+ *  (Orca's LOOK_AROUND_EVERY_LABELS, through the catalog). */
+function lookAroundEveryLabel(every: LookAroundEvery): string {
+  switch (every) {
+    case 'every-2h':
+      return translate('8:00〜20:00 の 2 時間ごと')
+    case 'twice-daily':
+      return translate('1 日 2 回、8:00 と 13:00')
+    case 'mornings':
+      return translate('毎朝 8:00')
+    case 'every-4h':
+      return translate('8:00〜20:00 の 4 時間ごと')
+  }
+}
+
+/** A look-around cadence as the settings root and panel rows say it. */
+function lookAroundEveryShortLabel(every: LookAroundEvery): string {
+  switch (every) {
+    case 'every-2h':
+      return translate('2時間')
+    case 'twice-daily':
+      return translate('1 日 2 回')
+    case 'mornings':
+      return translate('毎朝')
+    case 'every-4h':
+      return translate('4時間')
+  }
+}
 
 function botSettingsPageTitle(page: BotSettingsPageId): string {
   switch (page) {
@@ -7962,6 +8198,8 @@ function botSettingsPageTitle(page: BotSettingsPageId): string {
       return translate('スケジュール')
     case 'tidy-up':
       return translate('メモリーのメンテナンス')
+    case 'look-around':
+      return translate('見回り')
     case 'soul':
       return translate('ソウル')
     case 'memory':
@@ -13594,6 +13832,153 @@ function ProjectDisplayEditor(props: {
  * guard: leaving the page drops the draft, as the old dialog's
  * Cancel did (recorded in BENCHMARK §37).
  */
+/**
+ * The Look around settings page (batch BG; Orca's BotLookAroundSection
+ * in Manta's inset anatomy): the patrol's switch, cadence, weekdays
+ * toggle, the owner's focus text, and the last look with Look now.
+ * An antigravity bot never reaches it (the settings root row is
+ * gated), and the page itself renders nothing for one — Orca's
+ * section returns null the same way.
+ */
+function BotLookAroundSettingsPage(props: {
+  bot: BotSummary
+  view: LookAroundView | undefined
+  onSet: (patch: {
+    on?: boolean
+    every?: LookAroundEvery
+    weekdaysOnly?: boolean
+    focus?: string
+  }) => void
+  onLookNow: () => void
+}): React.JSX.Element | null {
+  const { bot, view } = props
+  const [focusDraft, setFocusDraft] = useState<string | null>(null)
+  if (!lookAroundSupported(bot.agent)) return null
+  const setting = view?.setting ?? {
+    on: true,
+    every: 'every-4h' as LookAroundEvery,
+    weekdaysOnly: true,
+    focus: ''
+  }
+  const state = view?.state
+  const running = state?.running ?? false
+  const focus = focusDraft ?? setting.focus
+  const saveFocus = (): void => {
+    if (focusDraft === null) return
+    setFocusDraft(null)
+    if (focusDraft.trim() !== setting.focus) props.onSet({ focus: focusDraft.trim() })
+  }
+  const lastLookedDetail = state?.failure && !state.limited && state.error
+    ? state.error
+    : state?.lastLookedAt
+      ? [
+          translate('前回の見回り：{value}', {
+            value: formatDateTime(new Date(state.lastLookedAt).toISOString())
+          }),
+          ...(state.tookMs !== null && state.tookMs !== undefined
+            ? [
+                translate('{value} 分かかりました', {
+                  value: Math.max(1, Math.round(state.tookMs / 60000))
+                })
+              ]
+            : []),
+          translate('提案 {count} 件', { count: view?.items.length ?? 0 })
+        ].join(' · ')
+      : translate('最初の見回りは、最初の会話の数時間後に行われます。')
+  return (
+    <SettingsInsetGroup>
+      <SettingsInsetRow
+        title={translate('見回り')}
+        detail={translate('項目・会話・ファイルを読み取り、次のステップを提案します。読み取り専用で、投稿やファイルの変更はできません。')}
+        wrapDetail
+        end={(
+          <>
+            <BotSettingsSwitch
+              checked={setting.on}
+              onCheckedChange={(value) => props.onSet({ on: value })}
+              aria-label={translate('見回り')}
+            />
+          </>
+        )}
+      />
+      {setting.on && (
+        <>
+          <SettingsInsetRow
+            title={translate('頻度')}
+            detail={translate('見回りのたびに、短いチャットと同じようにこの Bot のプランを使います。')}
+            wrapDetail
+            end={(
+              <>
+                <FormSelect
+                  size="sm"
+                  value={setting.every}
+                  onValueChange={(value) =>
+                    props.onSet({ every: value as LookAroundEvery })
+                  }
+                  options={LOOK_AROUND_EVERY_CHOICES.map((every) => ({
+                    value: every,
+                    label: lookAroundEveryLabel(every)
+                  }))}
+                />
+              </>
+            )}
+          />
+          <SettingsInsetRow
+            title={translate('平日のみ')}
+            end={(
+              <>
+                <BotSettingsSwitch
+                  checked={setting.weekdaysOnly}
+                  onCheckedChange={(value) => props.onSet({ weekdaysOnly: value })}
+                  aria-label={translate('平日のみ')}
+                />
+              </>
+            )}
+          />
+          <SettingsInsetRow
+            title={translate('確認する内容')}
+            detail={translate('任意です。空にすると、対応待ちのものすべてを確認します。')}
+            wrapDetail
+            end={(
+              <>
+                <Input
+                  className="h-8 w-64 text-[13px]"
+                  value={focus}
+                  maxLength={500}
+                  placeholder={translate('自分の対応待ちの PR、#eng での質問、今週が期限の Issue')}
+                  aria-label={translate('確認する内容')}
+                  onChange={(event) => setFocusDraft(event.target.value)}
+                  onBlur={saveFocus}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') (event.target as HTMLInputElement).blur()
+                  }}
+                />
+              </>
+            )}
+          />
+          <SettingsInsetRow
+            title={translate('前回の見回り')}
+            detail={`${lastLookedDetail} ${translate('このコンピュータで Manta が起動している必要があります。')}`}
+            wrapDetail
+            end={(
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={running || bot.paused}
+                  onClick={() => props.onLookNow()}
+                >
+                  {running ? translate('見回り中…') : translate('今すぐ見回り')}
+                </Button>
+              </>
+            )}
+          />
+        </>
+      )}
+    </SettingsInsetGroup>
+  )
+}
+
 function BotSoulSettingsPage(props: { bot: BotSummary }): React.JSX.Element {
   const { bot } = props
   const [soulText, setSoulText] = useState<string | null>(null)
@@ -15136,6 +15521,7 @@ export default function App(): React.JSX.Element {
   /** The memory surface (facts + history) per bot, for the settings 記憶 groups. */
   const [memory, setMemory] = useState<Record<string, BotMemorySurface>>({})
   const [upkeep, setUpkeep] = useState<Record<string, MemoryUpkeepView>>({})
+  const [lookAround, setLookAround] = useState<Record<string, LookAroundView>>({})
   /** Worker dispatch records per bot, for the chat's worker cards. */
   const [dispatches, setDispatches] = useState<Record<string, DispatchSummary[]>>({})
   /** Persistent worker instances per bot (batch AF): the dock strip,
@@ -15550,6 +15936,12 @@ export default function App(): React.JSX.Element {
         setUpkeep((prev) => ({ ...prev, [bot.name]: view }))
       } catch {
         // Same: the setting lives in main.
+      }
+      try {
+        const view = await window.manta.getLookAround(bot.name)
+        setLookAround((prev) => ({ ...prev, [bot.name]: view }))
+      } catch {
+        // Same: the patrol's record lives in main.
       }
     }
     // The bot's worker dispatch records, for the worker cards. Loaded
@@ -15989,6 +16381,18 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onScheduleEvent(({ botName, schedules: list }) => {
       setSchedules((prev) => ({ ...prev, [botName]: list }))
+    })
+    return off
+  }, [])
+
+  useEffect(() => {
+    const off = window.manta.onLookEvent(({ botName }) => {
+      void window.manta
+        .getLookAround(botName)
+        .then((view) => setLookAround((prev) => ({ ...prev, [botName]: view })))
+        .catch(() => {
+          // The next refresh reloads the view; the record is in main.
+        })
     })
     return off
   }, [])
@@ -18493,6 +18897,68 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const handleSetLookAround = async (patch: {
+    on?: boolean
+    every?: LookAroundEvery
+    weekdaysOnly?: boolean
+    focus?: string
+  }): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const view = await window.manta.setLookAround(botName, patch)
+      setLookAround((prev) => ({ ...prev, [botName]: view }))
+    } catch {
+      // The group keeps showing the last known view; the record is unchanged.
+    }
+  }
+
+  const handleLookNow = async (botName: string): Promise<void> => {
+    try {
+      const view = await window.manta.lookNow(botName)
+      setLookAround((prev) => ({ ...prev, [botName]: view }))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const handleStartSuggestion = async (
+    botName: string,
+    suggestionId: string
+  ): Promise<void> => {
+    try {
+      const { ask } = await window.manta.startSuggestion(botName, suggestionId)
+      // Start puts the ask in the bot's message box, unsent (Orca's
+      // rule): the home draft, which the composer shows as-is.
+      setDraftFor(botDraftKey(botName, 'main'), ask)
+      const view = await window.manta.getLookAround(botName)
+      setLookAround((prev) => ({ ...prev, [botName]: view }))
+    } catch {
+      // The section keeps showing the last known view.
+    }
+  }
+
+  const handleDismissSuggestion = async (
+    botName: string,
+    suggestionId: string
+  ): Promise<void> => {
+    try {
+      const view = await window.manta.dismissSuggestion(botName, suggestionId)
+      setLookAround((prev) => ({ ...prev, [botName]: view }))
+    } catch {
+      // The section keeps showing the last known view.
+    }
+  }
+
+  const handleMarkUpNextSeen = async (botName: string): Promise<void> => {
+    try {
+      const view = await window.manta.markUpNextSeen(botName)
+      setLookAround((prev) => ({ ...prev, [botName]: view }))
+    } catch {
+      // The dots stay until the next successful mark.
+    }
+  }
+
   const handleTidyNow = async (): Promise<void> => {
     if (!current) return
     const botName = current.name
@@ -20053,6 +20519,7 @@ export default function App(): React.JSX.Element {
 
   const currentMemory = current ? memory[current.name] : undefined
   const currentUpkeep = current ? upkeep[current.name] : undefined
+  const currentLook = current ? lookAround[current.name] : undefined
 
   const currentQuestion = currentQuestions[0] ?? null
 
@@ -21377,6 +21844,15 @@ export default function App(): React.JSX.Element {
       </SettingsInsetGroup>
     )
 
+    const lookAroundPage = (
+      <BotLookAroundSettingsPage
+        bot={current}
+        view={currentLook}
+        onSet={(patch) => void handleSetLookAround(patch)}
+        onLookNow={() => void handleLookNow(current.name)}
+      />
+    )
+
     const toolsPage = (
       <SettingsInsetGroup
         foot={translate('この Bot が使える MCP サーバーです。自分のサーバーは Bot のフォルダに保存され、セッション開始時にエージェントへ渡されます。変更は次のセッションから有効です（今のセッションは作り直されます）。')}
@@ -21666,6 +22142,9 @@ export default function App(): React.JSX.Element {
       : (currentUpkeep?.setting.every ?? 'night') === 'week'
         ? translate('毎週')
         : translate('毎晩')
+    const lookValue = !(currentLook?.setting.on ?? true)
+      ? null
+      : lookAroundEveryShortLabel(currentLook?.setting.every ?? 'every-4h')
     const toolsCount = (current.tools ?? []).length
     const skillsCount = (skillSurface[current.name] ?? []).length
 
@@ -21778,6 +22257,22 @@ export default function App(): React.JSX.Element {
             page="schedules"
             onOpen={() => open('schedules')}
           />
+          {lookAroundSupported(current.agent) && (
+            <SettingsInsetRow
+              icon={<Eye />}
+              title={translate('見回り')}
+              value={lookValue}
+              page="look-around"
+              onOpen={() => open('look-around')}
+              end={(<>
+                <BotSettingsSwitch
+                  checked={currentLook?.setting.on ?? true}
+                  onCheckedChange={(value) => void handleSetLookAround({ on: value })}
+                  aria-label={translate('見回り')}
+                />
+              </>)}
+            />
+          )}
           <SettingsInsetRow
             icon={<Brain />}
             title={translate('メモリーのメンテナンス')}
@@ -21917,7 +22412,9 @@ export default function App(): React.JSX.Element {
               ? schedulesPage
               : page === 'tidy-up'
                 ? tidyPage
-                : page === 'soul'
+                : page === 'look-around'
+                  ? lookAroundPage
+                  : page === 'soul'
                   ? soulPage
                   : page === 'memory'
                     ? memoryPage
@@ -25277,6 +25774,23 @@ export default function App(): React.JSX.Element {
               handlePanelDeleteSchedule(current.name, schedule)
             }
             onToggleUpkeep={(on) => handlePanelToggleUpkeep(current.name, on)}
+            lookAround={lookAround[current.name]}
+            onToggleLookAround={(on) => {
+              void window.manta
+                .setLookAround(current.name, { on })
+                .then((view) =>
+                  setLookAround((prev) => ({ ...prev, [current.name]: view }))
+                )
+                .catch(() => undefined)
+            }}
+            onLookNow={() => void handleLookNow(current.name)}
+            onStartSuggestion={(suggestionId) =>
+              void handleStartSuggestion(current.name, suggestionId)
+            }
+            onDismissSuggestion={(suggestionId) =>
+              void handleDismissSuggestion(current.name, suggestionId)
+            }
+            onMarkUpNextSeen={() => void handleMarkUpNextSeen(current.name)}
             onOpenSettingsPage={(page) => openBotSettings(current.name, page)}
             onOpenAllAutomations={() => {
               setView('automations')

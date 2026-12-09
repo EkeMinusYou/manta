@@ -1090,6 +1090,13 @@ export interface SchedulerDeps {
    */
   onUpkeepDue?: (bot: BotDefinition, now: Date) => void
   /**
+   * Look around's due pass (batch BG): called for every bot on every
+   * tick, like upkeep — the patrol module judges due-ness itself (its
+   * cadence slots, arming, and usage-limit hold); the scheduler only
+   * lends the timer.
+   */
+  onLookAroundDue?: (bot: BotDefinition, now: Date) => void
+  /**
    * Idle-session judgement (batch R): called for every bot on every
    * tick — the session manager disposes / compacts sessions idle
    * past their limits. Like upkeep, the scheduler only lends the
@@ -1121,6 +1128,7 @@ export class Scheduler {
   private onEvent?: (botName: string, schedules: ScheduleSummary[]) => void
   private onRunSettled?: (botName: string, outcome: 'done' | 'failed' | 'cancelled') => void
   private onUpkeepDue?: (bot: BotDefinition, now: Date) => void
+  private onLookAroundDue?: (bot: BotDefinition, now: Date) => void
   private onIdleDue?: (bot: BotDefinition, now: Date) => void
   private botsEnabledFn?: () => boolean
   private nowFn: () => Date
@@ -1141,6 +1149,7 @@ export class Scheduler {
     this.onEvent = deps.onEvent
     this.onRunSettled = deps.onRunSettled
     this.onUpkeepDue = deps.onUpkeepDue
+    this.onLookAroundDue = deps.onLookAroundDue
     this.onIdleDue = deps.onIdleDue
     this.botsEnabledFn = deps.botsEnabled
     this.nowFn = deps.now ?? (() => new Date())
@@ -1176,6 +1185,7 @@ export class Scheduler {
       // A night's upkeep missed while the app was closed catches up
       // once on wake, as Orca's does.
       this.judgeUpkeep(bot, now)
+      this.judgeLookAround(bot, now)
       const schedules = listSchedules(bot.name)
       if (schedules.length === 0) continue
       let changed = false
@@ -1233,6 +1243,7 @@ export class Scheduler {
     const now = this.nowFn()
     for (const bot of this.listBotsFn()) {
       this.judgeUpkeep(bot, now)
+      this.judgeLookAround(bot, now)
       this.judgeIdle(bot, now)
       const schedules = listSchedules(bot.name)
       if (schedules.length === 0) continue
@@ -1255,6 +1266,16 @@ export class Scheduler {
       this.onUpkeepDue(bot, now)
     } catch (error) {
       console.warn(`[schedules] memory upkeep pass failed for ${bot.name}`, error)
+    }
+  }
+
+  /** Hand one bot to the look-around due judgement, failure-isolated. */
+  private judgeLookAround(bot: BotDefinition, now: Date): void {
+    if (!this.onLookAroundDue) return
+    try {
+      this.onLookAroundDue(bot, now)
+    } catch (error) {
+      console.warn(`[schedules] look-around pass failed for ${bot.name}`, error)
     }
   }
 

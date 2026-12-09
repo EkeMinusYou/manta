@@ -200,6 +200,20 @@ import {
   runMemoryUpkeep,
   type MemoryUpkeepView
 } from './memory-upkeep'
+import {
+  closeAbandonedLooks,
+  defaultIdleItems,
+  dismissSuggestion,
+  lookAroundView,
+  lookNow,
+  markUpNextSeen,
+  maybeRunLookAround,
+  setLookAroundDeps,
+  startSuggestion,
+  unseenSuggestionCount,
+  type LookAroundView
+} from './look-around'
+import { updateBotLookAround } from './bots'
 import { getAccountUsage } from './usage'
 import { isValidThreadId, latestAssistantLine, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
@@ -440,6 +454,24 @@ const sessions = new SessionManager((botName, event) => {
   }
 })
 
+// Look around (batch BG): the patrol borrows the session manager's
+// thread machinery and the item store's idle facts; its state changes
+// broadcast to the renderer and feed the suggestion attention count,
+// like the item and proposal stores.
+setLookAroundDeps({
+  runLook: (bot, runId, prompt, onSettled) => {
+    sessions.runLookAround(bot, runId, prompt, onSettled)
+  },
+  cancelLook: (botName, runId) => sessions.cancelThread(botName, runId),
+  idleItems: (bot) => defaultIdleItems(bot),
+  onChange: (botId) => {
+    const bot = getBotById(botId)
+    if (!bot) return
+    broadcast('look:event', { botName: bot.name })
+    notifications.setSuggestionAttention(bot.name, unseenSuggestionCount(bot, Date.now()))
+  }
+})
+
 scheduler = new Scheduler({
   sessions,
   onEvent: (botName, schedules) => {
@@ -454,6 +486,14 @@ scheduler = new Scheduler({
     const result = maybeRunMemoryUpkeep(bot, now)
     if (result) sessions.noteTidyUp(bot, result.changes)
     kickMemoryUpkeepAgent(bot, now)
+  },
+  // Look around rides the same tick (batch BG): the patrol module
+  // judges due-ness itself (arming, cadence slots, the usage-limit
+  // hold). Runs a previous process left open are closed once, here,
+  // before the first judgement.
+  onLookAroundDue: (bot, now) => {
+    closeAbandonedLooks(listBots(), now.getTime())
+    maybeRunLookAround(bot, now.getTime())
   },
   onRunSettled: (botName, outcome) => {
     if (outcome === 'done') {
@@ -1907,6 +1947,65 @@ void app.whenReady().then(() => {
       return memoryUpkeepView(updateBotMemoryUpkeep(botName, patch))
     }
   )
+  // Look around (batch BG): the per-bot setting and Up next state,
+  // the settings write, Look now, and the owner's Start / Dismiss /
+  // seen acts on a suggestion.
+  ipcMain.handle(
+    'bots:lookAround',
+    (_event, botName: string): LookAroundView => lookAroundView(findBot(botName))
+  )
+  ipcMain.handle(
+    'bots:setLookAround',
+    (
+      _event,
+      botName: string,
+      patch: {
+        on?: boolean
+        every?: 'every-4h' | 'every-2h' | 'twice-daily' | 'mornings'
+        weekdaysOnly?: boolean
+        focus?: string
+      }
+    ): LookAroundView => {
+      findBot(botName)
+      return lookAroundView(updateBotLookAround(botName, patch))
+    }
+  )
+  ipcMain.handle('bots:lookNow', (_event, botName: string): LookAroundView => {
+    const bot = findBot(botName)
+    const outcome = lookNow(bot.id)
+    if ('refused' in outcome) {
+      throw new Error(
+        outcome.refused === 'paused'
+          ? t('「{name}」は一時停止中です。', { name: botName })
+          : outcome.refused === 'off'
+            ? t('見回りはオフになっています。')
+            : outcome.refused === 'running'
+              ? t('見回り中です。')
+              : t('このBotは見回りできません。')
+      )
+    }
+    return lookAroundView(bot)
+  })
+  ipcMain.handle(
+    'bots:startSuggestion',
+    (_event, botName: string, suggestionId: string): { ask: string } => {
+      const bot = findBot(botName)
+      const outcome = startSuggestion(bot.id, suggestionId)
+      if (!outcome.ok) throw new Error(`Suggestion ${outcome.refusal}`)
+      return { ask: outcome.ask }
+    }
+  )
+  ipcMain.handle('bots:dismissSuggestion', (_event, botName: string, suggestionId: string) => {
+    const bot = findBot(botName)
+    const outcome = dismissSuggestion(bot.id, suggestionId)
+    if (!outcome.ok) throw new Error(`Suggestion ${outcome.refusal}`)
+    return lookAroundView(bot)
+  })
+  ipcMain.handle('bots:markUpNextSeen', (_event, botName: string) => {
+    const bot = findBot(botName)
+    markUpNextSeen(bot.id)
+    return lookAroundView(bot)
+  })
   ipcMain.handle('bots:tidyNowMemory', (_event, botName: string) => {
     const bot = findBot(botName)
     if (bot.paused) throw new Error(`Bot "${botName}" is paused`)
@@ -2563,6 +2662,12 @@ void app.whenReady().then(() => {
   // badge the same way (silently).
   for (const [botName, count] of proposals.pendingCounts()) {
     notifications.seedProposalAttention(botName, count)
+  }
+
+  // The suggestion attention seed: unseen look-around suggestions
+  // join the badge the same way (silently).
+  for (const bot of listBots()) {
+    notifications.seedSuggestionAttention(bot.name, unseenSuggestionCount(bot, Date.now()))
   }
 
   // The bot-facing CLI: point the generated `./manta` launchers at

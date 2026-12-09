@@ -72,6 +72,11 @@ import {
 } from '../shared/memory-notes'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
+import {
+  LOOK_AROUND_DISALLOWED_TOOLS,
+  lookAroundShellDecision,
+  lookAroundToolDecision
+} from './look-around-policy'
 import { isOpenBotItemStatus, readBotItems } from './items'
 import { listSchedules, type ScheduleDefinition } from './schedules'
 import {
@@ -428,6 +433,13 @@ type Emit = (event: SessionEvent) => void
  */
 export interface SessionLaunchExtras {
   extraArgs?: string
+  /**
+   * The look-around run this session is (batch BG): a patrol thread
+   * carries its run id so the session layers hold it to reads —
+   * Claude's tool decisions and disallowed-tools list, Codex's
+   * read-only thread policy and approval answers (look-around.ts).
+   */
+  lookRunId?: string
 }
 
 /** Split an extra-args string the way a shell would: whitespace
@@ -528,7 +540,11 @@ function baseEnv(bot: BotDefinition, scope?: ConversationScope): NodeJS.ProcessE
     // recorded under the conversation that made it and the chats
     // tree nests the worker there. Set after the inherited sets —
     // a shell's stray value never reattributes a dispatch.
-    MANTA_CHAT: encodeDispatchChat(scope?.dispatchChat ?? HOME_DISPATCH_CHAT)
+    MANTA_CHAT: encodeDispatchChat(scope?.dispatchChat ?? HOME_DISPATCH_CHAT),
+    // A look-around thread names its run (batch BG): the CLI forwards
+    // it on `bot suggest`, and the host's suggest gate answers only a
+    // live look. Set after the inherited sets, like MANTA_CHAT.
+    ...(scope?.lookRunId ? { MANTA_LOOK_RUN: scope.lookRunId } : {})
   }
 }
 
@@ -1712,6 +1728,12 @@ class ClaudeSession implements BotSession {
           : {}),
         ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
         ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
+        // A look-around run never gets the write/web/subagent tools
+        // offered at all (batch BG; the canUseTool policy above is
+        // the enforcing layer, this is Orca's second guard).
+        ...(this.launch?.lookRunId
+          ? { disallowedTools: [...LOOK_AROUND_DISALLOWED_TOOLS] }
+          : {}),
         ...(mode === 'full-access' || mode === 'own'
           ? {}
           : {
@@ -2182,6 +2204,18 @@ class ClaudeSession implements BotSession {
    */
   private canUseTool: ClaudeCanUseTool = async (toolName, input, options) => {
     const toolUseId = options.toolUseID
+    // A look-around run (batch BG) is held to reads by the patrol
+    // policy, answered here at the tool layer — never by a prompt
+    // (nobody watches a look's thread) and never by the bot's
+    // permission mode or stored rules: a look reads even on a
+    // full-access bot, and writes nothing even where a rule would
+    // allow it in conversation.
+    if (this.launch?.lookRunId) {
+      const decision = lookAroundToolDecision(toolName, input)
+      return decision.decision === 'allow'
+        ? { behavior: 'allow', updatedInput: input, toolUseID: toolUseId }
+        : { behavior: 'deny', message: decision.reason, toolUseID: toolUseId }
+    }
     // Full access approves the call outright — except the tools whose
     // "call" is a question to the owner: those still park for an
     // answer (Orca's USER_ANSWERED_TOOLS carve-out).
@@ -3353,7 +3387,7 @@ class CodexSession implements BotSession {
         if (!this.threadId) {
           const threadParams = {
             cwd: botDir(this.bot.name),
-            ...codexThreadPolicy(this.bot, this.choice),
+            ...this.codexPolicy(),
             // The conversation's MCP servers (batch K, mcp.ts), as
             // flat dotted thread-config keys — Orca's Codex launch
             // passes them the same way.
@@ -3416,7 +3450,7 @@ class CodexSession implements BotSession {
         {
           threadId,
           cwd: botDir(this.bot.name),
-          ...codexThreadPolicy(this.bot, this.choice),
+          ...this.codexPolicy(),
           // MCP servers ride the resume too (batch K): the set is a
           // thread-config fact, so a resumed thread picks up the
           // bot's current set — revocation included.
@@ -4021,6 +4055,25 @@ class CodexSession implements BotSession {
   }
 
   /**
+   * The thread policy this session opens/resumes with: the bot's
+   * permission choice normally — but a look-around run (batch BG) is
+   * pinned to a read-only sandbox with on-request approvals, which
+   * promptApproval then answers from the patrol policy. The pin
+   * replaces the bot's mode wholesale: a look on a full-access bot
+   * still cannot write.
+   */
+  private codexPolicy(): Record<string, unknown> {
+    if (this.launch?.lookRunId) {
+      return {
+        approvalPolicy: 'on-request',
+        sandbox: 'read-only',
+        approvalsReviewer: 'user'
+      }
+    }
+    return codexThreadPolicy(this.bot, this.choice)
+  }
+
+  /**
    * The shared approval flow, in the other providers' shape: full mode
    * answers at once (a request that still arrives despite
    * approvalPolicy 'never'), a stored always-allow rule answers before
@@ -4037,6 +4090,18 @@ class CodexSession implements BotSession {
     replyFor: (decision: ApprovalDecision | 'dismissed') => unknown
     persistRules?: PermissionRule[]
   }): Promise<unknown> {
+    // A look-around run (batch BG) is held to reads at this choke
+    // point: a shell command is answered by the patrol policy, and
+    // every other approval (an MCP tool call, a file change) is
+    // denied outright — a look never parks a prompt nobody watches,
+    // and the bot's permission mode never widens it.
+    if (this.launch?.lookRunId) {
+      if (args.toolName === 'Bash' && args.input) {
+        const decision = lookAroundShellDecision(args.input['command'])
+        return Promise.resolve(args.replyFor(decision.decision === 'allow' ? 'allow' : 'deny'))
+      }
+      return Promise.resolve(args.replyFor('deny'))
+    }
     if (this.resolvedMode() === 'full-access') {
       return Promise.resolve(args.replyFor('allow'))
     }
@@ -4157,6 +4222,17 @@ class CodexSession implements BotSession {
    */
   private handleUserInput(params: unknown): Promise<unknown> {
     const p = isRecord(params) ? params : {}
+    // A look-around run (batch BG) never asks its owner: the request
+    // is answered with no answers, the dismissed shape, so the turn
+    // continues read-only instead of parking a question on a thread
+    // nobody watches.
+    if (this.launch?.lookRunId) {
+      const ids = (Array.isArray(p['questions']) ? p['questions'] : [])
+        .filter(isRecord)
+        .map((raw) => raw['id'])
+        .filter((id): id is string => typeof id === 'string' && id !== '')
+      return Promise.resolve(emptyUserInputReply(ids))
+    }
     const rawQuestions = Array.isArray(p['questions']) ? p['questions'] : []
     const questions: { id: string; prompt: QuestionPrompt }[] = []
     for (const raw of rawQuestions) {
@@ -7483,11 +7559,16 @@ export class SessionManager {
     // they overwrite the same flag) — the more specific setting wins.
     const defaults = agentDefaultArgs(bot.agent)
     const merged: SessionLaunchExtras | undefined =
-      defaults || launch?.extraArgs
+      defaults || launch?.extraArgs || launch?.lookRunId
         ? {
-            extraArgs: [defaults, launch?.extraArgs]
-              .filter((part): part is string => Boolean(part?.trim()))
-              .join(' ')
+            ...(defaults || launch?.extraArgs
+              ? {
+                  extraArgs: [defaults, launch?.extraArgs]
+                    .filter((part): part is string => Boolean(part?.trim()))
+                    .join(' ')
+                }
+              : {}),
+            ...(launch?.lookRunId ? { lookRunId: launch.lookRunId } : {})
           }
         : undefined
     return bot.agent === 'claude-code'
@@ -7836,6 +7917,97 @@ export class SessionManager {
     )
     session.send(prompt)
     return threadId
+  }
+
+  /**
+   * Run one look-around patrol turn (batch BG) in its own thread,
+   * runScheduled's shape, with the differences the patrol needs:
+   *
+   * - The thread id IS the run id: look-around.ts records the run in
+   *   its state file before this call, and the session carries the
+   *   id in its launch extras and its MANTA_LOOK_RUN env, so the
+   *   tool layers hold it to reads and the CLI's `bot suggest` is
+   *   answered only for this live run.
+   * - Nothing is forwarded to the main listener: a look's approvals
+   *   and questions are answered inside the session by the patrol
+   *   policy, so there is never a prompt to forward.
+   * - The settle reports the usage limit that ended the turn, when
+   *   one did: the patrol's schedule holds later looks until its
+   *   reset (look-around.ts). The memory guard runs with the
+   *   look-around source, as for the other host turns.
+   *
+   * `onSettled` fires exactly once: 'failed' when the turn errored
+   * or the session died mid-run, 'cancelled' through cancelThread
+   * (the patrol's run limit), 'done' otherwise.
+   */
+  runLookAround(
+    bot: BotDefinition,
+    runId: string,
+    prompt: string,
+    onSettled: (
+      outcome: 'done' | 'failed' | 'cancelled',
+      info: { usageLimited?: { resetsAt?: number } }
+    ) => void
+  ): string {
+    const scope: ConversationScope = {
+      threadId: runId,
+      dispatchChat: HOME_DISPATCH_CHAT,
+      lookRunId: runId
+    }
+    const convKey = this.threadKey(bot.name, runId)
+    seedBotMemoryRecord(bot)
+    let failed = false
+    let settled = false
+    let usageLimited: { resetsAt?: number } | undefined
+    const settle = (outcome: 'done' | 'failed' | 'cancelled'): void => {
+      if (settled) return
+      settled = true
+      this.threadSessions.delete(convKey)
+      this.threadCancels.delete(convKey)
+      this.turnText.delete(convKey)
+      this.noteMemoryGuard(bot, guardBotMemory(bot, 'look-around', convKey), scope, {
+        silent: true
+      })
+      try {
+        onSettled(outcome, { ...(usageLimited ? { usageLimited } : {}) })
+      } finally {
+        session.dispose()
+      }
+    }
+    const emit: Emit = (event) => {
+      this.journalEvent(bot, event, convKey, scope)
+      switch (event.type) {
+        case 'error':
+          failed = true
+          if (event.failure?.kind === 'usage_limit') {
+            usageLimited = {
+              ...(typeof event.failure.resetsAt === 'number'
+                ? { resetsAt: event.failure.resetsAt }
+                : {})
+            }
+          }
+          break
+        case 'exit':
+          settle('failed')
+          break
+        case 'turn_end':
+          settle(failed ? 'failed' : 'done')
+          break
+        default:
+          break
+      }
+    }
+    const session = this.createSession(bot, emit, scope, { lookRunId: runId })
+    session.applyPermissionChoice?.(bot.permissionMode)
+    this.threadSessions.set(convKey, session)
+    this.threadCancels.set(convKey, () => settle('cancelled'))
+    this.journalAppend(
+      bot.name,
+      { role: 'user', text: prompt, at: new Date().toISOString() },
+      scope
+    )
+    session.send(prompt)
+    return runId
   }
 
   // -----------------------------------------------------------------

@@ -57,6 +57,7 @@ export type {
   LoginEventPayload,
   LoginStatus,
   LoginTarget,
+  LookAroundView,
   MemoryUpkeepView,
   EffortOption,
   ModelOption,

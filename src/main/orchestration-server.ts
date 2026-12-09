@@ -25,7 +25,20 @@ import {
   validateBotImportDone,
   validateBotImportPlan
 } from './bot-import'
-import { getBotById, listBots, mantaHome, type BotDefinition } from './bots'
+import {
+  botLookAround,
+  getBotById,
+  listBots,
+  mantaHome,
+  updateBotLookAround,
+  type BotDefinition
+} from './bots'
+import { botOfLookRun, lookAroundView, suggestForRun } from './look-around'
+import {
+  LOOK_AROUND_EVERY_LABELS,
+  lookAroundSupported,
+  type BotLookAround
+} from '../shared/look-around'
 import { stageAttachmentFile } from './attachments'
 import type { SessionAttachment } from './sessions'
 import type { ProposalManager } from './proposals'
@@ -83,6 +96,24 @@ function optionalStringParam(
 ): string | undefined {
   const value = params[key]
   return typeof value === 'string' && value ? value : undefined
+}
+
+/** What a `bot look-around-set` changed, in the words the CLI prints
+ *  (Orca's lookAroundChangeText). */
+function lookAroundChangeText(before: BotLookAround, after: BotLookAround): string {
+  if (before.on !== after.on) {
+    return after.on ? 'Look around turned on' : 'Look around turned off'
+  }
+  const parts: string[] = []
+  if (before.focus !== after.focus) {
+    parts.push(after.focus ? `looks for: ${after.focus}` : 'looks for anything waiting on you')
+  }
+  if (before.every !== after.every || before.weekdaysOnly !== after.weekdaysOnly) {
+    parts.push(
+      `${LOOK_AROUND_EVERY_LABELS[after.every]}${after.weekdaysOnly ? ', weekdays' : ', every day'}`
+    )
+  }
+  return parts.length > 0 ? `Look around updated: ${parts.join('; ')}` : 'Look around unchanged'
 }
 
 /**
@@ -224,6 +255,59 @@ export class OrchestrationServer {
     switch (method) {
       case 'ping':
         return { app: 'manta', ok: true }
+      // Look around (batch BG): a look's `bot suggest` — answered
+      // only for the calling bot's own live look run, which the CLI
+      // names from its MANTA_LOOK_RUN env — and the bot reading or
+      // changing its own patrol setting when its owner asks in chat.
+      case 'bots.suggest': {
+        const bot = this.botFor(params)
+        const outcome = suggestForRun(bot.id, stringParam(params, 'lookRunId'), {
+          title: stringParam(params, 'title'),
+          why: stringParam(params, 'why'),
+          ask: stringParam(params, 'ask'),
+          ...(optionalStringParam(params, 'link')
+            ? { link: optionalStringParam(params, 'link') }
+            : {})
+        })
+        if (!outcome.ok) throw new Error(outcome.refusal)
+        return { suggestion: { id: outcome.suggestion.id, title: outcome.suggestion.title } }
+      }
+      case 'bots.lookAround.get': {
+        const bot = this.botFor(params)
+        const view = lookAroundView(bot)
+        return {
+          supported: view.supported,
+          setting: view.setting,
+          running: view.state.running,
+          lastLookedAt: view.state.lastLookedAt,
+          nextAt: view.state.nextAt,
+          suggestions: view.items.length
+        }
+      }
+      case 'bots.lookAround.set': {
+        const bot = this.botFor(params)
+        // A look itself only reads, so it can't widen or turn off what it is.
+        const runId = optionalStringParam(params, 'lookRunId')
+        if (runId && botOfLookRun(bot.id, runId)) {
+          throw new Error('Looking around can only read.')
+        }
+        if (!lookAroundSupported(bot.agent)) {
+          throw new Error('Look around needs a Claude Code or Codex bot.')
+        }
+        const before = botLookAround(bot)
+        const patch: Partial<BotLookAround> = {
+          ...(typeof params['on'] === 'boolean' ? { on: params['on'] } : {}),
+          ...(typeof params['every'] === 'string'
+            ? { every: params['every'] as BotLookAround['every'] }
+            : {}),
+          ...(typeof params['weekdaysOnly'] === 'boolean'
+            ? { weekdaysOnly: params['weekdaysOnly'] }
+            : {}),
+          ...(typeof params['focus'] === 'string' ? { focus: params['focus'] } : {})
+        }
+        const saved = updateBotLookAround(bot.name, patch)
+        return { bot: saved.name, change: lookAroundChangeText(before, botLookAround(saved)) }
+      }
       case 'worker.start': {
         const bot = this.botFor(params)
         return this.workers.startWorker(bot, {

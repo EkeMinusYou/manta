@@ -41,10 +41,11 @@ import { loadJournal, type JournalMessage } from './journal'
  * facts a newer line replaced are struck through in the archive,
  * details are filed into memory/<topic>.md, and genuinely new
  * owner facts are learned. Look-around, Orca's other
- * settings-bearing job, is scope-excluded: its inputs are
- * connector feeds (Slack, Linear, GitHub) and workspace awareness,
- * and Manta has neither by invariant (no relay, bots don't sit in
- * projects).
+ * settings-bearing job, was long recorded as scope-excluded on a
+ * connector premise; the BE audit (2026-12-10) reclassified that as
+ * a leak — the patrol reads the bot's own items, chats and files,
+ * which Manta has — and batch BG ported it (look-around.ts,
+ * BENCHMARK §59).
  *
  * Due judgement (Orca's, adapted): the job runs after 3 AM local,
  * only on nights after new memory activity, and a night missed
