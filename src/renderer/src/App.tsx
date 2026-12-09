@@ -168,6 +168,8 @@ import {
 } from '@shared/usage-display'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
+import { resolveNewBotAgent } from '@shared/bot-agent-default'
+import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { needsYouFold } from '@shared/needs-you-fold'
 import { botSetupFacts, botSetupProgress } from '@shared/bot-setup-progress'
 import {
@@ -1433,6 +1435,84 @@ const PERMISSION_MODE_ICONS: Record<
 function permissionChoiceLabel(choice: PermissionChoice, agent: AgentKind): string {
   void agent
   return choice === 'own' ? translate('チャットの既定と同じ') : PERMISSION_MODE_LABELS[choice]
+}
+
+/**
+ * The Bot settings root's Permissions row value (batch BD; Orca
+ * 5c503b493's useBotPermissionRowValue): a pinned mode shows its
+ * label; 'own' shows a Default badge plus the resolved mode — the
+ * chat default run through the agent's supported modes ('エージェント
+ * 自身の設定' when the chat default itself defers to the agent's own
+ * settings). Until the chat default has loaded, an 'own' bot keeps
+ * the old 'same as chats' label rather than a possibly wrong
+ * resolution. Orca's paired-host/offline branches have no Manta
+ * counterpart (single host, no offline host), and no Manta agent
+ * asks no approvals, so those rows are not shown. The badge classes
+ * are Orca's (MIT).
+ */
+function botPermissionRowValue(
+  bot: Pick<BotSummary, 'agent' | 'permissionMode'>,
+  chatDefault: PermissionChoice,
+  chatDefaultLoaded: boolean
+): React.ReactNode {
+  if (!chatDefaultLoaded && bot.permissionMode === 'own') {
+    return translate('チャットの既定と同じ')
+  }
+  const resolved = resolveBotDefaultPermission(
+    supportedPermissionModes(bot.agent),
+    bot.permissionMode,
+    chatDefault
+  )
+  if (bot.permissionMode !== 'own') {
+    return PERMISSION_MODE_LABELS[resolved.choice as PermissionMode]
+  }
+  const label =
+    resolved.choice === 'own'
+      ? translate('エージェント自身の設定')
+      : PERMISSION_MODE_LABELS[resolved.choice]
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="inline-flex h-4 shrink-0 items-center rounded border border-input px-[5px] text-[10.5px] font-medium leading-4 text-muted-foreground">
+        {translate('既定')}
+      </span>
+      <span>{label}</span>
+    </span>
+  )
+}
+
+/**
+ * The 'own' row's detail on the Permissions page (batch BD; Orca
+ * 5c503b493's Default row): the resolved mode the bot would start in,
+ * with the fallback spelled out when the agent lacks the configured
+ * mode. Orca links on to Settings → Agents here; Manta's chat
+ * default is edited on this same page, so there is no link to open.
+ */
+function botPermissionDefaultDetail(
+  agent: AgentKind,
+  chatDefault: PermissionChoice,
+  chatDefaultLoaded: boolean
+): string {
+  if (!chatDefaultLoaded) {
+    return translate('この Bot はチャットの既定（現在：{value}）に従います', {
+      value: permissionChoiceLabel(chatDefault, agent)
+    })
+  }
+  const resolved = resolveBotDefaultPermission(
+    supportedPermissionModes(agent),
+    'own',
+    chatDefault
+  )
+  const label =
+    resolved.choice === 'own'
+      ? translate('エージェント自身の設定')
+      : PERMISSION_MODE_LABELS[resolved.choice]
+  const base = translate('この Bot はチャットの既定（現在：{value}）に従います', {
+    value: label
+  })
+  if (!resolved.fellBackFrom) return base
+  // One line by design: QA R1 strips only a translate call whose key
+  // sits on the same line as the call (batch BB's lesson).
+  return `${base} ${translate('チャットの既定は {configured} ですが、{agent} にはそのモードがないため {mode} で始まります', { configured: PERMISSION_MODE_LABELS[resolved.fellBackFrom], agent: agentLabel(agent), mode: label })}`
 }
 
 /**
@@ -7624,7 +7704,8 @@ function InsetRowText(props: {
   title: React.ReactNode
   detail?: React.ReactNode
   wrapDetail?: boolean
-  value?: string | null
+  /** A short muted value at the row's end; shown only when it fits whole. A node for the Default badge (batch BD). */
+  value?: React.ReactNode
   muted?: boolean
 }): React.JSX.Element {
   return (
@@ -7682,7 +7763,7 @@ type SettingsInsetRowProps = {
   /** The second line wraps instead of truncating, for descriptions. */
   wrapDetail?: boolean
   /** A short muted value at the row's end; shown only when it fits whole. */
-  value?: string | null
+  value?: React.ReactNode
   /** A control at the row's end (a switch, a button). Without one, `onOpen` draws a chevron. */
   end?: React.ReactNode
   onOpen?: () => void
@@ -8283,7 +8364,7 @@ function UsageBlock(props: {
     <div className="flex flex-col gap-1 pt-1">
       {usage.source === 'unavailable' && (
         <span className="text-2xs leading-4 text-muted-foreground">
-          {translate('このプロバイダーには使用量の読み取りがありません')}</span>
+          {usage.error ?? translate('このプロバイダーには使用量の読み取りがありません')}</span>
       )}
       {usage.source === 'error' && (
         <span className="text-2xs leading-4 text-destructive">
@@ -8675,7 +8756,7 @@ function UsagePopoverRow(props: {
       )}
       {usage.source === 'unavailable' && (
         <span className="pl-[52px] text-[11px] text-muted-foreground">
-          {translate('このプロバイダーには使用量の読み取りがありません')}</span>
+          {usage.error ?? translate('このプロバイダーには使用量の読み取りがありません')}</span>
       )}
       {usage.source === 'error' && (
         <div className="flex items-center gap-2 pl-[52px]">
@@ -14652,6 +14733,8 @@ export default function App(): React.JSX.Element {
    * G5 sharpening): the agent of the last bot they created, kept in
    * localStorage — Orca starts on the owner's configured default;
    * Manta has no such setting, so the last choice is the default.
+   * The mount effect re-resolves this through resolveNewBotAgent
+   * (batch BD): an uninstalled default loses to an installed agent.
    */
   const [agent, setAgent] = useState<AgentKind>(() => {
     try {
@@ -14678,10 +14761,41 @@ export default function App(): React.JSX.Element {
       .catch(() => undefined)
     // The host's default agent wins over the last-used choice for a
     // fresh dialog (batch R); no host default keeps the last choice.
-    void window.manta
-      .getDefaultAgent()
-      .then((value) => {
-        if (value) setAgent(value)
+    // Batch BD (Orca dc751cf7d): a default that is not installed loses
+    // to an installed agent — a host with only Antigravity installed
+    // must not open New bot on uninstalled Claude. With nothing
+    // installed the order above stays, so the install-first offer
+    // survives. Availability is also cached for the first screen's
+    // setup steps, which otherwise only check the kinds bots use.
+    void Promise.all([
+      window.manta.getDefaultAgent().catch(() => null),
+      ...AGENT_KINDS.map((kind) =>
+        window.manta
+          .getAgentAvailability(kind)
+          .then((value) => ({ kind, value }))
+          .catch(() => null)
+      )
+    ])
+      .then(([hostDefault, ...avail]) => {
+        const installed = new Set(
+          avail.flatMap((row) =>
+            row !== null && row.value.installed ? [row.kind] : []
+          )
+        )
+        setAgentAvailability((prev) => {
+          const next = { ...prev }
+          for (const row of avail) {
+            if (row !== null) next[row.kind] = row.value
+          }
+          return next
+        })
+        setAgent((current) =>
+          resolveNewBotAgent({
+            installed,
+            hostDefault: hostDefault ?? undefined,
+            lastAgent: current
+          })
+        )
       })
       .catch(() => undefined)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -14929,6 +15043,12 @@ export default function App(): React.JSX.Element {
   >({})
   /** The host chat permission default (the record choice 'own' resolves through it). */
   const [chatPermission, setChatPermission] = useState<PermissionChoice>('ask')
+  /**
+   * Whether the host chat default above has answered (batch BD): the
+   * bot settings' resolved permission must not render from the 'ask'
+   * placeholder before the real default lands.
+   */
+  const [chatPermissionLoaded, setChatPermissionLoaded] = useState(false)
   /** Stored always-allow rules per bot, for the settings Permissions page. */
   const [rules, setRules] = useState<Record<string, PermissionRule[]>>({})
   /** The latest unresolved turn failure per bot, for the Needs you section. */
@@ -15398,6 +15518,7 @@ export default function App(): React.JSX.Element {
     }
     try {
       setChatPermission(await window.manta.getChatPermission())
+      setChatPermissionLoaded(true)
     } catch {
       // The settings row keeps its last known value.
     }
@@ -20792,7 +20913,7 @@ export default function App(): React.JSX.Element {
               }
               detail={
                 choice === 'own'
-                  ? translate('この Bot はチャットの既定（現在：{value}）に従います', { value: permissionChoiceLabel(chatPermission, current.agent) })
+                  ? botPermissionDefaultDetail(current.agent, chatPermission, chatPermissionLoaded)
                   : permissionModeDescriptions()[choice as PermissionMode]
               }
               wrapDetail
@@ -21423,7 +21544,7 @@ export default function App(): React.JSX.Element {
           <SettingsInsetRow
             icon={<Shield />}
             title={translate('権限')}
-            value={permissionChoiceLabel(current.permissionMode, current.agent)}
+            value={botPermissionRowValue(current, chatPermission, chatPermissionLoaded)}
             page="permissions"
             onOpen={() => open('permissions')}
           />

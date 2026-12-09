@@ -1521,3 +1521,54 @@ BB の最終回帰で capture-batchAU が6件失敗した件の切り分け。**
 - リグ：dark `runs/2026-12-09-1241` / light `runs/2026-12-09-1244` — トークン監査 不一致0、使用量スイープは両モード全レベル一致、ポップオーバー容器の bg/半径は両モード一致。
 - QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1（恒常の journey (e)）/ explained 22。
 - strict tsc + electron-vite build green（リグ refresh 経路の `npm run build` で確認）。
+
+## 56. Orca デイリーウォッチ run #2 の小さい2件（2026-12-10、バッチBD）
+
+出典：`~/workspace/manta/orca-watch-state.md`「次回以降の候補」。Orca クローン `606041d2d` で両コミットを実読し、Manta との差分を分類して ALIGN と判定したものだけ実装した。
+
+### (1) 新規 Bot の既定エージェントは導入済みを優先（Orca `dc751cf7d`、fix #61018）
+
+- Orca の挙動：`src/shared/bots/bot-agent-choices.ts` の `botAgentChoices(model, current, installedOnly)` は installedOnly のときセットアップ/導入優先行を落とす。`readyBotDefaultAgent(model, defaultAgent) = newBotAgent(botAgentChoices(model, undefined, true), defaultAgent)` は導入済みの中だけで優先順位（`BOT_NEW_AGENT_PRIORITY`＝カタログ順）で選ぶ。`newBotAgent(choices, defaultAgent)` は既定が選択肢内にあればそれ、無ければ優先順位の先頭。ready＝エージェントメニュー行があり導入なしで実行可能。
+- Manta の隙（ALIGN）：作成ダイアログの既定は前回選択（localStorage `manta.bots.lastAgent`）→ `'claude-code'` → ホスト既定（`getDefaultAgent()` IPC がマウント時に勝つ）の順で、導入状態を見ていなかった。ホスト既定が未設定/未導入の agy 専用ホストでは、未導入の Claude に新規 Bot が乗る。
+- 実装：新規 `src/shared/bot-agent-default.ts` — `NEW_BOT_AGENT_PRIORITY`（Manta の `AGENT_KINDS = ['claude-code','codex','antigravity']` と一致）、Orca 形の `newBotAgent(choices, defaultAgent)`、`readyBotDefaultAgent(installed, hostDefault, lastAgent)`、`resolveNewBotAgent({installed, hostDefault, lastAgent})`（導入済み既定 → ホスト既定 → 前回選択 → `'claude-code'`）。導入済み判定は既存の main `agentAvailability(kind)`（`resolveAgentBinary`：PATH＋`~/.local/bin`＋Homebrew 経路）を流用し、新規 IPC は無し。何も導入されていないときは旧来の順序を保ち、導入優先オファーが残る。
+- App.tsx のマウント効果を `getDefaultAgent()`＋全3種の `getAgentAvailability` の単一 `Promise.all` に置き換え、導入済み集合を作って `resolveNewBotAgent` で解決する。availability は既存の `agentAvailability` state へキャッシュする。
+- 実装時の罠：初版は `newBotAgent(ready, hostDefault) ?? newBotAgent(ready, lastAgent)` と組んだが、`newBotAgent` は選択肢が非空なら常に何かを返す（優先フォールバック）ため2段目が決して走らない。ドライバが検出。素直な membership find（`ready.find(a => a === hostDefault) ?? ready.find(a => a === lastAgent) ?? ready[0]`）に直し、理由をコメントに残した。
+
+### (2) Bot 設定での解決済み既定権限の表示（Orca `5c503b493`）
+
+- Orca の挙動：`use-bot-new-chat-permission.ts` の `useBotDefaultPermission(bot, {readWhenPinned})` は `resolveNewChatPermissionForSettings` で `{choice, fellBackFrom}` に解決する（未対応の設定モードは `ask` へフォールバック）。`BotSettingsRoot.tsx` の権限行は `useBotPermissionRowValue(bot, computer)` を使う。ピン留めモード → そのラベル。'own' → 「Default」バッジ＋解決済みモードのラベル（choice が 'own' なら「Own settings」、解決不能なら「Unknown」、ホストオフラインなら「{{host}} offline」）。`BotGeneralSettings.tsx` の Default 行は解決値＋フォールバック注記＋Settings → Agents へのリンクを示す。4モードは `ask, accept-edits, auto, full-access`。claude/agy は全4モード、codex は `accept-edits` が無い。`savedChatPermissionMode` はそれ以外を `ask` に落とす（「何でも ask、決して広い権限を与えない」）。
+- Manta の隙（ALIGN）：Bot 設定ルート行は 'own' を「チャットの既定と同じ」とだけ表示し、権限ページの 'own' 行もチャット既定を未解決のまま示していた。codex＋`accept-edits` 既定の組み合わせでは誤表示になる（main の `effectivePermissionMode` は `ask` に落とす）。
+- 実装：新規 `src/shared/bot-permission-default.ts` — `resolveBotDefaultPermission(supportedModes, botChoice, chatDefault)`（main の `resolvePermissionChoice`＋`effectivePermissionMode` と同じ規則を renderer 側で共有する。ピン留めモードは対応していれば適用、未対応なら `fellBackFrom` 付きで `ask` へ。'own' はチャット既定を継承する。チャット既定自体が 'own' の場合はエージェント自身の設定が起動時に決める）。
+- App.tsx：ルート権限行を `botPermissionRowValue(bot, chatDefault, chatDefaultLoaded)` に置き換え（ピン留め → モードラベル、'own' → Orca のバッジクラス付き「既定」バッジ＋解決済みラベル、choice が 'own' なら「エージェント自身の設定」、未読込時は旧表示）。権限ページの 'own' 行を `botPermissionDefaultDetail(agent, chatDefault, chatDefaultLoaded)` に置き換え（解決値を既存の文に埋め込み、`fellBackFrom` があるときだけフォールバック文を追加）。`chatPermissionLoaded` state を新設し、未読込の `'ask'` プレースホルダで未解決表示を出さない。`InsetRowText`／`SettingsInsetRowProps` の `value` を `string | null` から `React.ReactNode` に広げ（Default バッジのノード用）。
+- **DIFFERS-BY-DESIGN / 非適用**：Orca のペアードホスト／オフラインホスト分岐（Manta は単一ホストでオフライン概念なし）。`chatAsksNoApprovals`（null サポートのエージェントは Manta に無い）。Default バッジのクリックで Settings → Agents を開く動き（Manta に Agents 設定ページが無い。チャット既定は同じ権限ページの「チャットの既定」行で編集する）。コンポーザの権限メニュー表示は対象外（Orca コミットが触るのは BotSettingsRoot＋BotGeneralSettings のみ）。
+- カタログは 1256 → **1257**（フォールバック文1キー、ja+en）。「既定」バッジは既存キー（ja:910 / en:2170、「Default」）を再利用。フォールバック文の `translate(...)` 呼び出しは1行に書く（QA R1 は呼び出しと同行のキーしか剥がさない、BB の教訓）。同じ理由でコメント内に `translate('…')` の字面を残さないこと（R8 はコメントも走査し誤検出する — 本バッチで1件出て是正）。
+
+### 検証
+
+- ドライバ：driver-batchBD-watch **36/36**（エージェント既定行列、権限既定行列7件、main `permission-modes.js` との突き合わせ 75/75＝3エージェント×5 Bot 選択×5 チャット既定で renderer 表示＝起動時実効モード、`fellBackFrom` 一致 75/75、カタログ 1257 対・新規キー＋「既定」再利用、配線ピン）。全ドライバ回帰 **60本 green**（driver-codex.js・driver-test.js は対象外のプローブ。並行トラックの driver-batchBD.js＝agy 使用量も含み 23/23 green）。
+- キャプチャ：capture-batchBD-watch **7/7**（BD-1 導入済み Codex でダイアログが開く、BD-2 claude ルート「既定Accept edits」、BD-3 codex ルート「既定Ask for approval」、BD-4 codex 権限ページのフォールバック説明、BD-5 claude 権限ページの解決値表示・フォールバック注記なし）。種まきは `settings.json chatPermissionChoice='accept-edits'`＋`claude-main`/`codex-sub` の `permissionMode='own'`。
+- 近隣キャプチャ：capture-batchAM 24/24、base capture green。capture-first-run／AL／AK／AU は再走で green（AU は単独再走で ALL OK — 並行実行時の2回は同一6件のタイミング失敗で、BB 残件の既知の6件と同一。静かな窓での単独再走で解消）。
+- QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1（恒常の journey (e)）/ explained 22。strict tsc（node＋web）0エラー、electron-vite build green。
+
+### ハーネス注記（本バッチで出たもの）
+
+- 冷間開始の IPC 遅延：xvfb 下の冷間開始では availability の往復だけで約8秒かかることがあり、ダイアログがマウント効果の着地前のツリーで開く。capture-batchBD-watch は `Page.reload` 後の明示リマウント待ち（`performance.now()` がリロード前より下がるまでポーリング）＋ダイアログ読み取りのリトライループ（最大4回・3秒間隔）で対処。推測の遅延では対処しないこと。
+- 共有 userData の lastAgent ドリフト：capture-batchBD-watch は BD-1 のため `manta.bots.lastAgent='codex'` をピン留めするが、それが残ると capture-first-run が codex の Bot を作り「login panel names the auto-created account」（`includes('claude')`）で落ちる。アプリの回帰ではなくハーネスのドリフト。capture-first-run に lastAgent='claude-code' のピン留め＋リロードを追加して是正（BC の lastSelected ピン留めと同じ筋）。
+- 並行トラックとの競合：同 scaffold で別バッチ（BD＝Antigravity 使用量読み取り）が同時進行しており、キャプチャの同時実行で CPU 競合による起動 flake（「renderer page target never appeared」）とタイミング失敗が起きる。再走は静かな窓を待つこと。`remote-debugging-port=92[0-9][0-9]` のような広い pkill は他トラックの Electron も殺すため禁止。自分のポートだけを対象にすること。AK は既定 9262 で他トラックと衝突しうるため再走時は `CDP_PORT=9362` でずらす。
+- カタログ総数のピン留めは両トラックで 1257 に揃っている（内訳：BA 1243＋本件1＋agy 13。並行トラックの driver-batchBD.js コメント「1244 pre-BD」は本件キー込みの実測で正しい）。
+
+
+## 57. Antigravity 使用量読み取り（2026-12-10、バッチBD＝agy 使用量トラック）
+
+§39（バッチAN）で「Antigravity の使用量は取得手段なし」として DIFFERS-BY-DESIGN に分類していたのは誤りだった。Orca は読んでいる。§39 の当該分類を取り消し、本節の形に移植済みとして記録する（状態：**部分** — 実機で所有者の実 agy アカウント（antigravity / antigravity-2）に対する読み取りが通れば閉じる）。
+
+- 仕組み（Orca 実装の移植）：直接叩ける HTTP エンドポイントは存在しない。認証は agy 自身だけが OS キーリング内の Google 資格情報で行えるため、Orca はアカウントの HOME で `agy -p /usage --output-format json --print-timeout 20s` を実行し（プロセス制限 30 秒・出力上限 512KB・`AGY_CLI_DISABLE_AUTO_UPDATE=true`）、print 封筒 JSON をパースする。Manta も同じ形にした（`src/main/usage.ts` の `readAntigravityUsage`）。
+- 物理分離の不変条件：spawn 時の HOME は当該アカウント自身のフォルダ（`accountEnv('antigravity', account)`)。他アカウントの資格情報にも所有者のログインキーチェーンにも触れない。プレゼンスゲートはバッチABの規則（トークンファイル OR アカウントキーチェーンの "antigravity" 項目）を再利用し、未サインインでは絶対に spawn しない（spawn がブラウザ OAuth を開く可能性があるため）。
+- 安全弁（Orca から移植）：バージョンゲート ≥1.1.11（古い agy は /usage でモデルターンを消費する）、モデルターンラッチ（conversation_id / num_turns>0 を含み有効な読み取りが無い出力が一度でも返れば、そのランタイムには二度と聞かない）、サインインホールド（読み取り失敗時に stderr へ認証 URL 案内が出たら、手動更新か資格情報の変化まで保持）。
+- 変換規則：usedPercent = clamp(round((1 − remaining_fraction) × 100))。disabled バケットは除外。window は 'weekly'→10080 分・'5h'→300 分・不明は名前付きバケットとして保持。バケット名はグループ名（同一グループに有効バケットが複数あれば ` · ` でバケット名を付す。末尾の " limit remaining" は落とす）。セッション/週間ロールアップは primary（Gemini）バケット群の最窮屈、無ければ全バケットの最窮屈。Manta の UsageWindow へは [セッション（非スコープ）, 週間（非スコープ）, その他バケット（スコープ付き名前あり）] の順で写す。表示は既存の usage-display 変換（used/remaining・health トーンは raw usedPercent 基準）をそのまま通る。
+- 失敗の正直さ：未サインイン/資格情報なし → `unavailable`＋サインイン案内、旧版 → `unavailable`＋バージョン案内、クォータ無し（groups 空）→ `unavailable`、タイムアウト/spawn/パース/構造化 API エラー → `error`＋メッセージ。数値を捏造する経路はない。エラー封筒の文面は伏字化（メール→[email]、32文字以上のトークン→[redacted]、160文字上限）してからカタログ文 `{message}` に載せる。キャッシュは Claude OAuth 読み（AN）と同じ規律：共有 60 秒キャッシュに入るのは 'live' の読み取りだけ。
+- レンダラ：`unavailable` の2表示箇所（アカウント面の UsageBlock と使用量ポップオーバーの行）が `usage.error` を併記するようになった（従来は固定文のみ）。他プロバイダの unavailable は error が null なので表示不変。agy は Orca 同様「次に何をすべきか」が読める。
+- カタログ +13 キー（ja/en 対）。総数 1257/側（内訳は §56 末尾の記録どおり：BA 1243＋BD-watch 1＋本節 13）。
+- 検証：driver-batchBD 23/23（成功写像・枯渇バケット 100%・未サインインで spawn ゼロ・旧版で /usage 未実行・不正応答・エラー封筒の伏字・モデルターンラッチ・サインインホールド・分類・空クォータ・カタログ・配線）。capture-batchBD 10/10（帯に agy 25%/60%、ポップオーバー展開でスコープ付き Claude プール 95%＋赤バー、アカウント面）。フィクスチャの agy シムに `--version`（1.5.25）と `-p /usage` 封筒応答を追加。
+- リグ usage sweep は拡張しなかった：Orca 側の Linux プレゼンスゲートは Secret Service（secret-tool / gnome-keyring）の資格情報を要求し、リグの使い捨て HOME では用意できない。スタブ agy を置いても Orca 側は unavailable のままとなり、比較が成立しない。Manta 側の描画検証は capture-batchBD が担う。
+- 回帰の切り分け（本バッチのアプリ差分とは無関係の既存ドリフト3件）：(1) capture-batchAN の compact 前提は共有 userData の `manta.usage.popoverMode` ドリフトで落ちていた（本バッチのキャプチャが 'verbose' を残したのが最後の書き手）。AN 側に compact のピン留めを追加し、capture-batchBD は終了時に compact へ戻す。(2) capture-batchAD の AD-3 は items IPC 着地前の一回読みレース。内容待ち（'AD確認' を含むまで）を追加して 17/17。(3) capture-batchT / capture-batchY は「panel の会話リストに『サイド会話のテストです』を含む行」前提が現在のフィクスチャ＋フォーク後のタイトル付け（既定名『サイド会話 N』）と合わず、決定論的にタイムアウトする。本バッチの差分（使用量読み取り）とは無関係の既存ドリフトとして記録し、是正は別バッチ（タイトル付けの仕様判断を含む）に委ねる。

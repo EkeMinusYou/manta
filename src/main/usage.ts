@@ -1,12 +1,13 @@
 import { t } from './i18n'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { AcpPeer, AcpRpcError } from './acp'
 import { accountDir, accountEnv, writeJsonFileAtomic } from './accounts'
-import { readClaudeAccessToken } from './auth'
+import { getLoginStatus, readClaudeAccessToken } from './auth'
 import { stripBom } from '../shared/text-truncate'
-import { resolveAgentBinary } from './agents'
+import { resolveAgentBinary, spawnPath } from './agents'
+import { getProxyEnvironment } from './settings'
 import { mantaHome, type AgentKind } from './bots'
 
 /**
@@ -43,10 +44,23 @@ import { mantaHome, type AgentKind } from './bots'
  *   batch X/Y "Manta never polls" posture; Orca's opt-out toggle
  *   for the poll stays absent — the read is per-account, on the
  *   account's own credential, for the owner's own surfaces.)
- * - Antigravity: no usage read exists on its ACP surface that Manta
- *   speaks; the surface reports the source as unavailable rather than
- *   guessing (its quota notices still classify turn failures in
- *   failures.ts, as before).
+ * - Antigravity: a live read (batch BD, correcting the batch AN
+ *   posture below). Only `agy` itself can authenticate to Google's
+ *   quota backend with its stored credential, so — exactly Orca's
+ *   mechanism (rate-limits/providers/antigravity) — the read spawns
+ *   `agy -p /usage --output-format json` against the ACCOUNT's own
+ *   HOME (accountEnv's redirection; no other account's credential
+ *   is ever in reach) and parses the print envelope's quota groups.
+ *   Safety, also Orca's: the credential-presence gate runs first
+ *   (a signed-out account never spawns agy — a spawn would open a
+ *   browser sign-in), agy older than 1.1.11 is refused (its /usage
+ *   spends a model turn), output showing a billed model turn
+ *   latches the account off for the process lifetime, and an
+ *   interactive sign-in attempt holds further reads until a manual
+ *   refresh. Failures answer unavailable/error with the reason,
+ *   never with invented numbers; live reads cache for a minute
+ *   like Claude's. (Turn-failure quota notices still classify in
+ *   failures.ts, as before.)
  */
 
 export interface UsageWindow {
@@ -662,12 +676,519 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
 }
 
 // ---------------------------------------------------------------------------
+// Antigravity: the live `agy /usage` read (batch BD; Orca's
+// rate-limits/providers/antigravity ported — MIT, see THIRD-PARTY
+// notices in the repo docs. The parse and classification below keep
+// Orca's shapes and order; the account model is Manta's).
+
+/**
+ * Print-mode /usage: only agy can authenticate to the quota backend
+ * (daily-cloudcode-pa) using its stored Google credential. agy
+ * 1.2.11 verified zero quota/tokens/turns and an empty
+ * conversation_id; never add --disable-slash-commands (agy then
+ * sends /usage as a billed prompt).
+ */
+const AGY_USAGE_ARGS: readonly string[] = [
+  '-p',
+  '/usage',
+  '--output-format',
+  'json',
+  // agy's own deadline too, so a hung command can print diagnostics
+  // before the process timeout kills it mid-write.
+  '--print-timeout',
+  '20s'
+]
+/** Warm macOS reads take 2.1–2.6s; allow a cold binary self-check too. */
+const AGY_USAGE_TIMEOUT_MS = 30_000
+const AGY_VERSION_TIMEOUT_MS = 5_000
+/** The envelope is a single JSON line well under a kilobyte. */
+const AGY_USAGE_MAX_OUTPUT_BYTES = 512 * 1024
+/** Before agy 1.1.11, /usage in print mode spends a model turn. */
+const AGY_MIN_USAGE_VERSION = '1.1.11'
+
+/** Accounts whose agy answered /usage as a billed prompt: never asked again (process lifetime). */
+const agyUnsupportedAccounts = new Set<string>()
+/** Accounts whose read tried an interactive sign-in: held until a manual (force) refresh. */
+const agySignInHoldAccounts = new Set<string>()
+/** Version verdicts by binary fingerprint (Orca's verifyHostAntigravityVersion shape). */
+const agyVersionCache = new Map<
+  string,
+  { fingerprint: string; version: string | null; supported: boolean }
+>()
+
+interface AgyRunResult {
+  code: number | null
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  spawnError: string | null
+}
+
+/** Run agy once, capturing bounded output; a timeout kills the whole process group. */
+function runAgyProcess(
+  binary: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number
+): Promise<AgyRunResult> {
+  return new Promise((resolve) => {
+    const child = spawn(binary, [...args], { env, detached: true })
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let spawnError: string | null = null
+    const append = (current: string, chunk: Buffer): string =>
+      current.length >= AGY_USAGE_MAX_OUTPUT_BYTES
+        ? current
+        : (current + chunk.toString('utf8')).slice(0, AGY_USAGE_MAX_OUTPUT_BYTES)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout = append(stdout, chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = append(stderr, chunk)
+    })
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      }
+    }, timeoutMs)
+    child.on('error', (error) => {
+      spawnError = error.message
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ code, stdout, stderr, timedOut, spawnError })
+    })
+  })
+}
+
+function parseCliVersion(text: string): string | null {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(text)
+  return match ? `${match[1]}.${match[2]}.${match[3]}` : null
+}
+
+function versionAtLeast(version: string, minimum: string): boolean {
+  const parts = (value: string): number[] => value.split('.').map((part) => Number(part) || 0)
+  const [a, b] = [parts(version), parts(minimum)]
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
+  }
+  return true
+}
+
+/** `agy --version`, cached while the binary's stat fingerprint is unchanged. */
+async function agyVersionSupported(
+  binary: string,
+  env: NodeJS.ProcessEnv
+): Promise<{ supported: boolean; version: string | null }> {
+  let fingerprint: string | null = null
+  try {
+    const info = statSync(binary)
+    fingerprint = `${info.size}:${info.mtimeMs}`
+  } catch {
+    fingerprint = null
+  }
+  const cached = agyVersionCache.get(binary)
+  if (cached && fingerprint !== null && cached.fingerprint === fingerprint) {
+    return { supported: cached.supported, version: cached.version }
+  }
+  const run = await runAgyProcess(binary, ['--version'], env, AGY_VERSION_TIMEOUT_MS)
+  const version =
+    run.code === 0 && !run.timedOut
+      ? parseCliVersion(run.stdout.trim() ? run.stdout : run.stderr)
+      : null
+  const supported = version !== null && versionAtLeast(version, AGY_MIN_USAGE_VERSION)
+  if (fingerprint !== null) {
+    agyVersionCache.set(binary, { fingerprint, version, supported })
+  }
+  return { supported, version }
+}
+
+// --- the /usage envelope parse (Orca's antigravity-usage-response) ---------
+
+interface AgyUsageBucket {
+  id: string
+  name: string
+  group: string
+  usedPercent: number
+  /** 300 (5h) / 10080 (weekly) / 0 for a window agy names but Orca does not map. */
+  windowMinutes: number
+  resetsAt: number | null
+}
+
+const AGY_WEEKLY_WINDOW_MINUTES = 10_080
+const AGY_SESSION_WINDOW_MINUTES = 300
+
+function agyReadString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function agyWindowMinutesFor(window: string | null): number | null {
+  if (window === 'weekly') return AGY_WEEKLY_WINDOW_MINUTES
+  if (window === '5h') return AGY_SESSION_WINDOW_MINUTES
+  return null
+}
+
+function agyParseResetsAt(value: unknown): number | null {
+  const text = agyReadString(value)
+  if (!text) return null
+  const parsed = new Date(text).getTime()
+  // agy sends a zero-value timestamp (1970-01-01) for windows with no reset scheduled.
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+function stripPoolDirectionSuffix(windowName: string | null | undefined): string {
+  return (windowName ?? '').replace(/\s*limit remaining$/i, '').trim()
+}
+
+/** Group names distinguish identical quota labels; append bucket names only for multiple windows. */
+function agyBucketName(groupName: string, bucketName: string | null, siblings: number): string {
+  const label = stripPoolDirectionSuffix(bucketName)
+  if (siblings <= 1 || !label) return groupName
+  return `${groupName} · ${label}`
+}
+
+function parseAgyBucket(
+  raw: Record<string, unknown>,
+  groupName: string,
+  siblings: number
+): AgyUsageBucket | null {
+  const id = agyReadString(raw['id'])
+  const fraction = raw['remaining_fraction']
+  if (!id || typeof fraction !== 'number' || !Number.isFinite(fraction)) return null
+  // Disabled means unmetered; drawing it as unused could invent headroom beside an exhausted pool.
+  if (raw['disabled'] === true) return null
+  const usedPercent = Math.min(100, Math.max(0, Math.round((1 - fraction) * 100)))
+  const windowName = agyReadString(raw['name'])
+  return {
+    id,
+    name: agyBucketName(groupName, windowName, siblings),
+    group: groupName,
+    usedPercent,
+    // Unknown windows stay named buckets; the window requires a numeric duration, so 0.
+    windowMinutes: agyWindowMinutesFor(agyReadString(raw['window'])) ?? 0,
+    resetsAt: agyParseResetsAt(raw['reset_time'])
+  }
+}
+
+function parseAgyGroups(groups: unknown[]): AgyUsageBucket[] {
+  const parsed: AgyUsageBucket[] = []
+  for (const group of groups) {
+    if (!isRecord(group)) continue
+    const groupName = agyReadString(group['name'])
+    const buckets = Array.isArray(group['buckets']) ? group['buckets'] : []
+    if (!groupName) continue
+    const enabled = buckets.filter(
+      (bucket): bucket is Record<string, unknown> =>
+        isRecord(bucket) && bucket['disabled'] !== true
+    )
+    for (const bucket of enabled) {
+      const result = parseAgyBucket(bucket, groupName, enabled.length)
+      if (result) parsed.push(result)
+    }
+  }
+  return parsed
+}
+
+/** Null means no valid usage reply, distinct from a successful empty quota payload. */
+function parseAgyUsageEnvelope(value: unknown): { buckets: AgyUsageBucket[] } | null {
+  if (!isRecord(value)) return null
+  if (agyReadString(value['status']) !== 'SUCCESS') return null
+  const command = value['command']
+  if (!isRecord(command)) return null
+  // /quota aliases /usage; both answer as usage, proving this is a quota reply.
+  if (agyReadString(command['name']) !== 'usage') return null
+  const data = command['data']
+  if (!isRecord(data) || !Array.isArray(data['groups'])) return null
+  const buckets = parseAgyGroups(data['groups'])
+  if (data['groups'].length > 0 && buckets.length === 0) return null
+  return { buckets }
+}
+
+/** Allow CLI log noise around the JSON envelope. */
+function findInAgyStdoutEnvelopes<T>(
+  stdout: string,
+  read: (value: unknown) => T | null
+): T | null {
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const found = read(JSON.parse(trimmed))
+      if (found !== null) return found
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+function parseAgyUsageStdout(stdout: string): { buckets: AgyUsageBucket[] } | null {
+  return findInAgyStdoutEnvelopes(stdout, (value) => parseAgyUsageEnvelope(value))
+}
+
+/** agy's own error text from a `{"status":"ERROR","error":…}` print envelope. */
+function readAgyErrorEnvelope(stdout: string): string | null {
+  return findInAgyStdoutEnvelopes(stdout, (value) =>
+    isRecord(value) && agyReadString(value['status']) === 'ERROR'
+      ? agyReadString(value['error'])
+      : null
+  )
+}
+
+/** Unknown slash commands can become billed model prompts; conversation/turn evidence must stop future polling. */
+function agyStdoutShowsModelTurn(stdout: string): boolean {
+  return (
+    findInAgyStdoutEnvelopes(stdout, (value) => {
+      if (!isRecord(value)) return null
+      const turns = value['num_turns']
+      if (typeof turns === 'number' && turns > 0) return true
+      return agyReadString(value['conversation_id']) !== null ? true : null
+    }) !== null
+  )
+}
+
+// --- failure classification (Orca's antigravity-usage-error, condensed) ----
+
+const AGY_SIGNED_OUT_PHRASES = [
+  'not logged into antigravity',
+  'not logged in',
+  'not signed in',
+  'not authenticated',
+  'not-authenticated',
+  'unauthenticated',
+  'run agy login',
+  'please sign in',
+  'please log in',
+  'sign in to antigravity',
+  'no credentials',
+  'authentication required'
+] as const
+
+type AgyFailureKind = 'signed-out' | 'rate-limited' | 'no-subscription' | 'server'
+
+function classifyAgyFailure(output: string): AgyFailureKind | null {
+  // Structured `AGY_ERROR: {…}` diagnostics outrank prose.
+  for (const line of output.split('\n')) {
+    const index = line.indexOf('AGY_ERROR:')
+    if (index === -1) continue
+    const payload = line.slice(index + 'AGY_ERROR:'.length).trim()
+    if (!payload.startsWith('{')) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(payload)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const status =
+      typeof parsed['status'] === 'string' ? parsed['status'].toUpperCase() : ''
+    const code = typeof parsed['error_code'] === 'number' ? parsed['error_code'] : null
+    if (status === 'UNAUTHENTICATED' || code === 401) return 'signed-out'
+    if (status === 'PERMISSION_DENIED' || code === 403) return 'no-subscription'
+    if (status === 'RESOURCE_EXHAUSTED' || code === 429) return 'rate-limited'
+    if (code !== null && code >= 500 && code < 600) return 'server'
+  }
+  const lowered = output.toLowerCase()
+  if (AGY_SIGNED_OUT_PHRASES.some((phrase) => lowered.includes(phrase))) return 'signed-out'
+  return null
+}
+
+/** One bounded line of agy's error text, safe to show (Orca's formatAgyErrorForDisplay). */
+function formatAgyErrorForDisplay(text: string): string | null {
+  const line = text
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/(^|[\s@])[^\s@]+@[^\s@]+\.[^\s@]+/g, '$1[email]')
+    .replace(/[\w-]{32,}/g, '[redacted]')
+  if (!line) return null
+  const chars = Array.from(line)
+  if (chars.length <= 160) return line
+  return `${chars.slice(0, 159).join('').trimEnd()}…`
+}
+
+/** agy 1.4.2 prints this after opening a browser OAuth page, then waits up to 60s for it. */
+function agyStderrShowsInteractiveSignIn(stderr: string): boolean {
+  return stderr.includes('Authentication required. Please visit the URL')
+}
+
+// --- summary windows + the read ---------------------------------------------
+
+const AGY_GEMINI_BUCKET_ID_RE = /^gemini(?:-|$)/i
+const AGY_GEMINI_GROUP_NAME_RE = /^gemini\b/i
+
+function isAgyPrimaryBucket(bucket: AgyUsageBucket): boolean {
+  return bucket.id
+    ? AGY_GEMINI_BUCKET_ID_RE.test(bucket.id)
+    : AGY_GEMINI_GROUP_NAME_RE.test(bucket.group)
+}
+
+function mostConstrainedAgyBucket(buckets: AgyUsageBucket[]): AgyUsageBucket | null {
+  let best: AgyUsageBucket | null = null
+  for (const bucket of buckets) {
+    if (!best || bucket.usedPercent > best.usedPercent) best = bucket
+  }
+  return best
+}
+
+/**
+ * Buckets onto Manta's window list: the primary (Gemini) pool's most
+ * constrained 5h and weekly buckets stand as the headline windows
+ * (Orca's session/weekly rollups — a single-pool account rolls up
+ * over all its buckets), every other bucket follows as a scoped
+ * named window, so the details form lists each pool while the
+ * roster headline stays on the primary pool.
+ */
+function antigravityWindows(buckets: AgyUsageBucket[]): UsageWindow[] {
+  const primary = buckets.filter(isAgyPrimaryBucket)
+  const summaryPool = primary.length > 0 ? primary : buckets
+  const sessionPick = mostConstrainedAgyBucket(
+    summaryPool.filter((bucket) => bucket.windowMinutes === AGY_SESSION_WINDOW_MINUTES)
+  )
+  const weeklyPick = mostConstrainedAgyBucket(
+    summaryPool.filter((bucket) => bucket.windowMinutes === AGY_WEEKLY_WINDOW_MINUTES)
+  )
+  const toWindow = (bucket: AgyUsageBucket, label: string, scoped: boolean): UsageWindow => ({
+    label,
+    usedPercent: bucket.usedPercent,
+    resetsAt: bucket.resetsAt !== null ? new Date(bucket.resetsAt).toISOString() : null,
+    status: null,
+    scoped
+  })
+  const windows: UsageWindow[] = []
+  if (sessionPick) windows.push(toWindow(sessionPick, t('5時間'), false))
+  if (weeklyPick) windows.push(toWindow(weeklyPick, t('週間'), false))
+  for (const bucket of buckets) {
+    if (bucket === sessionPick || bucket === weeklyPick) continue
+    windows.push(toWindow(bucket, bucket.name, true))
+  }
+  return windows
+}
+
+async function readAntigravityUsage(account: string, force: boolean): Promise<AccountUsage> {
+  const base: Omit<AccountUsage, 'source' | 'windows' | 'error'> = {
+    provider: 'antigravity',
+    account,
+    readAt: new Date().toISOString(),
+    plan: null,
+    resetCredits: null,
+    resetCreditExpiresAt: null,
+    creditBalance: null
+  }
+  const unavailable = (error: string): AccountUsage => ({
+    ...base,
+    source: 'unavailable',
+    windows: [],
+    error
+  })
+  const failed = (error: string): AccountUsage => ({
+    ...base,
+    source: 'error',
+    windows: [],
+    error
+  })
+  const key = accountKey('antigravity', account)
+  if (agyUnsupportedAccounts.has(key)) {
+    return unavailable(t('この agy は /usage をコマンドとして扱えないため、クォータを消費しないよう読み取りを止めました。agy を更新して Manta を再起動してください。'))
+  }
+  if (agySignInHoldAccounts.has(key)) {
+    if (!force) {
+      return unavailable(t('agy でサインインしてから、使用量を更新してください。'))
+    }
+    agySignInHoldAccounts.delete(key)
+  }
+  // The presence gate (batch AB's stores, via the login status):
+  // a signed-out account never spawns agy — a spawn could open a
+  // browser sign-in or a keychain prompt.
+  const status = await getLoginStatus('antigravity', account)
+  if (!status.loggedIn) {
+    return unavailable(t('Antigravity の使用量は取得できません。agy でサインインすると、このアカウントのクォータを表示できます。'))
+  }
+  const binary = resolveAgentBinary('antigravity')
+  if (!binary) {
+    return failed(t('Antigravity CLI（agy）がこの Mac に見つかりません。'))
+  }
+  // The probe env: the host environment + configured proxy under
+  // the account pinning (HOME = the account folder), the same
+  // shape a session launch carries.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...getProxyEnvironment(),
+    PATH: spawnPath(),
+    ...accountEnv('antigravity', account)
+  }
+  const version = await agyVersionSupported(binary, env)
+  if (!version.supported) {
+    return unavailable(
+      version.version !== null
+        ? t('Antigravity の使用量には agy {minimum} 以降が必要です（検出：{found}）。agy を更新するとクォータを表示できます。', { minimum: AGY_MIN_USAGE_VERSION, found: version.version })
+        : t('Antigravity の使用量は取得できません。agy のバージョンを確認できませんでした。agy {minimum} 以降に更新してください。', { minimum: AGY_MIN_USAGE_VERSION })
+    )
+  }
+  const result = await runAgyProcess(binary, AGY_USAGE_ARGS, env, AGY_USAGE_TIMEOUT_MS)
+  if (result.spawnError) {
+    return failed(t('Antigravity の使用量は取得できません。agy を起動できませんでした：{error}', { error: result.spawnError }))
+  }
+  const reading = parseAgyUsageStdout(result.stdout)
+  // A valid reading wins over model-turn evidence; without one, a
+  // billed turn proves this agy treats /usage as a prompt — latch
+  // the account off rather than spend quota again.
+  if (!reading && agyStdoutShowsModelTurn(result.stdout)) {
+    agyUnsupportedAccounts.add(key)
+    return unavailable(t('この agy は /usage をコマンドとして扱えないため、クォータを消費しないよう読み取りを止めました。agy を更新して Manta を再起動してください。'))
+  }
+  if (!reading && (result.timedOut || result.code !== 0) && agyStderrShowsInteractiveSignIn(result.stderr)) {
+    agySignInHoldAccounts.add(key)
+    return unavailable(t('agy でサインインしてから、使用量を更新してください。'))
+  }
+  if (result.timedOut) {
+    return failed(t('Antigravity の使用量は取得できません。agy が時間内に応答しませんでした。'))
+  }
+  if (!reading) {
+    const failure = classifyAgyFailure(`${result.stdout}\n${result.stderr}`)
+    if (failure === 'signed-out') {
+      return unavailable(t('Antigravity の使用量は取得できません。agy でサインインすると、このアカウントのクォータを表示できます。'))
+    }
+    if (failure === 'rate-limited') {
+      return failed(t('Antigravity の使用量は今は取得できません。Antigravity の API がこのアカウントをレート制限しています。'))
+    }
+    if (failure === 'no-subscription') {
+      return failed(t('Antigravity の使用量は取得できません。このアカウントには Antigravity のクォータが割り当てられていません。'))
+    }
+    if (failure === 'server') {
+      return failed(t('Antigravity の使用量は今は取得できません。Antigravity の API がサーバーエラーを返しました。'))
+    }
+    const agyError = formatAgyErrorForDisplay(readAgyErrorEnvelope(result.stdout) ?? '')
+    if (agyError) {
+      return failed(t('Antigravity の使用量は取得できません。agy の報告：{message}', { message: agyError }))
+    }
+    return failed(t('Antigravity の使用量は取得できません。agy がクォータを報告しませんでした。'))
+  }
+  if (reading.buckets.length === 0) {
+    return unavailable(t('Antigravity の使用量は取得できません。agy がこのアカウントのクォータを報告しませんでした。'))
+  }
+  return {
+    ...base,
+    source: 'live',
+    windows: antigravityWindows(reading.buckets),
+    error: null
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 /**
  * The account's usage for the surfaces. Codex and Claude read live
  * (cached for a minute; `force` bypasses the cache); a Claude read
- * that cannot happen falls back to its recorded announcements,
- * Antigravity reports unavailable.
+ * that cannot happen falls back to its recorded announcements.
+ * Antigravity reads live through `agy /usage` (batch BD) with the
+ * same cache discipline: only live readings are cached.
  */
 export async function getAccountUsage(
   provider: AgentKind,
@@ -686,18 +1207,12 @@ export async function getAccountUsage(
     return claudeUsage(provider, account)
   }
   if (provider === 'antigravity') {
-    return {
-      provider,
-      account,
-      readAt: new Date().toISOString(),
-      source: 'unavailable',
-      windows: [],
-      plan: null,
-      resetCredits: null,
-      resetCreditExpiresAt: null,
-      creditBalance: null,
-      error: null
-    }
+    const key = accountKey(provider, account)
+    const hit = cache.get(key)
+    if (!force && hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.usage
+    const usage = await readAntigravityUsage(account, force)
+    if (usage.source === 'live') cache.set(key, { at: Date.now(), usage })
+    return usage
   }
   const key = accountKey(provider, account)
   const hit = cache.get(key)
@@ -707,7 +1222,10 @@ export async function getAccountUsage(
   return usage
 }
 
-/** Test seam: drop the Codex cache (drivers run many accounts in one process). */
+/** Test seam: drop the usage caches and the Antigravity latches (drivers run many accounts in one process). */
 export function clearUsageCache(): void {
   cache.clear()
+  agyUnsupportedAccounts.clear()
+  agySignInHoldAccounts.clear()
+  agyVersionCache.clear()
 }
