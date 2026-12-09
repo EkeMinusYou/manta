@@ -318,6 +318,12 @@ export type SessionEvent =
       type: 'queue'
       items: QueuedItemView[]
       held: boolean
+      /**
+       * Batch BB: the pending usage-limit auto-continue's fire time,
+       * when one is scheduled — the limit dock's clock tool renders
+       * from it. Null when no continuation is pending.
+       */
+      pendingContinue: { fireAt: string } | null
     }
   | {
       /** The running turn's current activity (batch F status line). */
@@ -7163,7 +7169,10 @@ export class SessionManager {
             }
           : {})
       })),
-      held: state.holdQueue
+      held: state.holdQueue,
+      pendingContinue: this.pendingContinues.get(botName)
+        ? { fireAt: this.pendingContinues.get(botName)!.fireAt }
+        : null
     })
   }
 
@@ -8874,6 +8883,7 @@ export class SessionManager {
     appendQueueEvent(bot.name, { kind: 'continue-scheduled', intent })
     this.pendingContinues.set(bot.name, intent)
     this.armContinueTimer(bot.name)
+    this.emitQueue(bot.name)
     const when = new Date(fireAtMs).toLocaleString()
     this.journalAppend(bot.name, {
       role: 'system',
@@ -8946,6 +8956,7 @@ export class SessionManager {
     }
     this.pendingContinues.delete(botName)
     appendQueueEvent(botName, { kind: 'continue-fired', id: intent.id })
+    this.emitQueue(botName)
     this.send(state.bot, intent.text, { autoContinue: true })
   }
 
@@ -8963,6 +8974,7 @@ export class SessionManager {
     if (timer) clearTimeout(timer)
     this.continueTimers.delete(botName)
     appendQueueEvent(botName, { kind: 'continue-cancelled', id: intent.id })
+    this.emitQueue(botName)
     if (announce) {
       this.journalAppend(botName, {
         role: 'system',
@@ -8970,6 +8982,56 @@ export class SessionManager {
         at: new Date().toISOString()
       })
     }
+  }
+
+  /**
+   * Batch BB: the limit dock's clock tool — cancel the pending
+   * auto-continue silently (the dock itself carries the state; no
+   * journal line, unlike the owner-sent-message cancellation).
+   */
+  cancelAutoContinue(botName: string): void {
+    this.cancelPendingContinue(botName, false)
+  }
+
+  /**
+   * Batch BB: the limit dock's clock tool, reversed — schedule the
+   * auto-continue again for a stop the owner cancelled it on. The
+   * intent is the same one scheduleAutoContinue builds; no journal
+   * line (the original stop already journaled its scheduling).
+   */
+  resumeAutoContinue(bot: BotDefinition, resetsAt: string): void {
+    if (this.pendingContinues.has(bot.name)) return
+    const state = this.runStates.get(bot.name)
+    if (!state?.lastDeliveredText) return
+    const fireAtMs = Date.parse(resetsAt)
+    if (Number.isNaN(fireAtMs)) return
+    const intent: PendingContinue = {
+      id: randomUUID(),
+      text: AUTO_CONTINUE_TEXT,
+      fireAt: new Date(fireAtMs).toISOString()
+    }
+    appendQueueEvent(bot.name, { kind: 'continue-scheduled', intent })
+    this.pendingContinues.set(bot.name, intent)
+    this.armContinueTimer(bot.name)
+    this.emitQueue(bot.name)
+  }
+
+  /**
+   * Batch BB: the limit dock's Continue button (ready phase) — fire
+   * the pending intent now, or deliver the same continuation text
+   * when no intent is pending (the stop never scheduled one).
+   */
+  continueAfterLimit(botName: string): void {
+    const state = this.runStates.get(botName)
+    if (!state || state.busy || state.bot.paused) return
+    if (this.pendingContinues.has(botName)) {
+      const timer = this.continueTimers.get(botName)
+      if (timer) clearTimeout(timer)
+      this.continueTimers.delete(botName)
+      this.fireContinue(botName)
+      return
+    }
+    this.send(state.bot, AUTO_CONTINUE_TEXT, { autoContinue: true })
   }
 
   /**
@@ -9079,7 +9141,12 @@ export class SessionManager {
       appendQueueEvent(botName, { kind: 'cleared' })
     }
     if (this.runStates.delete(botName)) {
-      this.listener(botName, { type: 'queue', items: [], held: false })
+      this.listener(botName, {
+        type: 'queue',
+        items: [],
+        held: false,
+        pendingContinue: null
+      })
     }
     this.dropSession(botName)
     // Scheduled runs in flight belong to the dropped bot too. Their

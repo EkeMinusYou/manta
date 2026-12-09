@@ -450,6 +450,9 @@ export interface MantaApi {
   ) => Promise<void>
   stopTurn: (botName: string) => Promise<void>
   removeQueued: (botName: string, id: string) => Promise<void>
+  cancelAutoContinue: (botName: string) => Promise<void>
+  resumeAutoContinue: (botName: string, resetsAt: string) => Promise<void>
+  continueAfterLimit: (botName: string) => Promise<void>
   steerQueued: (botName: string, id: string) => Promise<void>
   editQueued: (botName: string, id: string, text: string) => Promise<void>
   reorderQueued: (botName: string, ids: string[]) => Promise<void>
@@ -923,6 +926,12 @@ const api: MantaApi = {
   stopTurn: (botName) => ipcRenderer.invoke('session:stop', botName) as Promise<void>,
   removeQueued: (botName, id) =>
     ipcRenderer.invoke('session:removeQueued', botName, id) as Promise<void>,
+  cancelAutoContinue: (botName) =>
+    ipcRenderer.invoke('session:cancelAutoContinue', botName) as Promise<void>,
+  resumeAutoContinue: (botName, resetsAt) =>
+    ipcRenderer.invoke('session:resumeAutoContinue', botName, resetsAt) as Promise<void>,
+  continueAfterLimit: (botName) =>
+    ipcRenderer.invoke('session:continueAfterLimit', botName) as Promise<void>,
   steerQueued: (botName, id) =>
     ipcRenderer.invoke('session:steerQueued', botName, id) as Promise<void>,
   editQueued: (botName, id, text) =>

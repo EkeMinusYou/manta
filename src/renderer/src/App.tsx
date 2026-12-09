@@ -141,6 +141,23 @@ import {
 } from '@shared/dispatch-chat'
 import { formatElapsedDuration, formatShortTimeAgo } from '@shared/short-time-ago'
 import {
+  usageLimitCopyText,
+  usageLimitPhase,
+  usageLimitWords,
+  type UsageLimitAutoState
+} from '@shared/usage-limit'
+import {
+  workerDockChipLabel,
+  workerDockGlyphOf,
+  workerDockGroups,
+  workerDockRowState,
+  workerDockRowTitle,
+  workerDockSummaryOf,
+  workerDockWorstGlyph,
+  type WorkerDockGlyph,
+  type WorkerDockWorkerView
+} from '@shared/worker-dock'
+import {
   formatCreditCount,
   getDisplayedUsagePercentage,
   getUsageHealthTone,
@@ -719,6 +736,356 @@ function failureNotice(failure: FailureInfo): {
     default:
       return { Icon: AlertCircle, className: 'text-destructive' }
   }
+}
+
+/**
+ * Orca's gauge-max icon (its GaugeMaxIcon in the usage-limit card),
+ * reused verbatim (Orca is MIT): the dial whose needle is pinned.
+ */
+function GaugeMaxIcon(props: { className?: string }): React.JSX.Element {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={props.className}
+    >
+      <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+      <path d="m12 14 5-5" />
+      <path d="M19 6l1.5-1.5" />
+    </svg>
+  )
+}
+
+/**
+ * Batch BB (AZ-F1): the usage-limit dock card, Orca's
+ * NativeChatUsageLimitCard shape — a frame joined to the composer
+ * box below it, shown while the home conversation's latest turn
+ * stopped at the agent's usage limit (the failures record is the
+ * trigger; the transcript's own notice for that stop is suppressed
+ * while the card shows). The right slot swaps by phase: the
+ * auto-continue clock tool while waiting, the Continue button once
+ * the reset has passed. Orca's account-switch slot, hand-off and
+ * auto-continue settings have no Manta counterpart (BENCHMARK §53)
+ * and are not faked; the "…" menu carries details / copy-error /
+ * cancel.
+ */
+function UsageLimitDockCard(props: {
+  failure: FailureInfo
+  agent: AgentKind
+  message: string
+  pendingContinue: { fireAt: string } | null
+  continueCancelled: boolean
+  onCancelAutoContinue: () => void
+  onResumeAutoContinue: () => void
+  onContinueNow: () => void
+}): React.JSX.Element {
+  const [now, setNow] = useState(() => Date.now())
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const phase = usageLimitPhase(props.failure.resetsAt, now)
+  const autoState: UsageLimitAutoState = props.pendingContinue
+    ? 'scheduled'
+    : props.continueCancelled
+      ? 'cancelled'
+      : 'none'
+  const wordsInput = {
+    phase,
+    autoState,
+    agentLabel: agentLabel(props.agent),
+    resetsAt: props.failure.resetsAt,
+    autoAt: props.pendingContinue?.fireAt,
+    formatTime: formatResetAt,
+    isToday: (iso: string) =>
+      new Date(iso).toDateString() === new Date().toDateString(),
+    t: translate
+  }
+  const words = usageLimitWords(wordsInput)
+  const copyText = [usageLimitCopyText(wordsInput), props.message]
+    .filter((part) => part.trim() !== '')
+    .join('\n')
+  const copyError = (): void => {
+    try {
+      void navigator.clipboard.writeText(copyText).then(undefined, () => {
+        toast.error(translate('エラーをコピーできませんでした。'))
+      })
+    } catch {
+      toast.error(translate('エラーをコピーできませんでした。'))
+    }
+  }
+  return (
+    <div className="usage-limit-dock -mb-2">
+      <div className="rounded-t-xl border border-b-0 border-chat-composer-border bg-muted text-xs text-foreground">
+        <div className="flex min-h-8 items-center gap-2 py-[5px] pr-2.5 pl-3.5">
+          {phase === 'ready' ? (
+            <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-500" />
+          ) : (
+            <GaugeMaxIcon className="size-3.5 shrink-0 text-chat-warning" />
+          )}
+          <div className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate font-semibold">{words.title}</span>
+            {words.subline && (
+              <span className="truncate text-muted-foreground tabular-nums">
+                {words.subline}
+              </span>
+            )}
+          </div>
+          <span className="sr-only" role="status">
+            {words.summary}
+          </span>
+          {phase === 'ready' ? (
+            <button
+              type="button"
+              onClick={props.onContinueNow}
+              title={translate('中断したところから続けるよう Agent に依頼します。上限がリセットされてから使ってください。')}
+              className="shrink-0 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+            >
+              {translate('続行')}
+            </button>
+          ) : words.autoTool ? (
+            <button
+              type="button"
+              aria-pressed={words.autoTool.pressed}
+              aria-label={words.autoTool.label}
+              title={words.autoTool.label}
+              onClick={() =>
+                words.autoTool?.action === 'cancel'
+                  ? props.onCancelAutoContinue()
+                  : props.onResumeAutoContinue()
+              }
+              className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground aria-pressed:bg-foreground/10 aria-pressed:text-foreground"
+            >
+              <Clock className="size-3.5" />
+            </button>
+          ) : null}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label={translate('その他の操作')}
+                title={translate('その他の操作')}
+                className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+              >
+                <MoreHorizontal className="size-3.5" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {props.message && (
+                <DropdownMenuItem onSelect={() => setDetailsOpen((v) => !v)}>
+                  {detailsOpen
+                    ? translate('詳細を非表示')
+                    : translate('詳細を表示')}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onSelect={copyError}>
+                {translate('エラーをコピー')}
+              </DropdownMenuItem>
+              {words.menuCancelLabel && (
+                <DropdownMenuItem onSelect={props.onCancelAutoContinue}>
+                  {words.menuCancelLabel}
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        {detailsOpen && props.message && (
+          <div className="border-t border-chat-composer-border px-3.5 py-2 break-words whitespace-pre-wrap text-muted-foreground">
+            {props.message}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** The worker dock's state mark: Orca's worst-state dot, or the running spinner. */
+function WorkerDockGlyphMark(props: {
+  glyph: WorkerDockGlyph
+}): React.JSX.Element {
+  if (props.glyph === 'running') {
+    return (
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+    )
+  }
+  return (
+    <span
+      className={cn(
+        'size-2 shrink-0 rounded-full',
+        props.glyph === 'ask' || props.glyph === 'failed'
+          ? 'bg-destructive'
+          : props.glyph === 'queued'
+            ? 'bg-yellow-500'
+            : 'bg-emerald-500'
+      )}
+    />
+  )
+}
+
+/**
+ * Batch BB (AZ-F2): the worker dock, Orca's WorkerDockRoster shape —
+ * a collapsed chip floating at the transcript's end (worst-state dot,
+ * count label, chevron) that opens upward into the roster: the open
+ * conversation's workers in card order, then the other-chats group of
+ * conversations with workers running under them. A row opens its
+ * worker conversation (batch AF plumbing); a running row's hover
+ * action is Stop, where Orca puts it. Orca's Clear / Stop-all head
+ * actions have no Manta counterpart (BENCHMARK §53) and are absent.
+ */
+function WorkerDock(props: {
+  own: WorkerDockWorkerView[]
+  elsewhere: { key: string; running: number; title: string; openable: boolean }[]
+  open: boolean
+  onToggle: () => void
+  onClose: () => void
+  onOpenWorker: (workerId: string) => void
+  onStopWorker: (worker: WorkerDockWorkerView) => void
+  onOpenElsewhere: (key: string) => void
+}): React.JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!props.open) return
+    const onPointerDown = (event: PointerEvent): void => {
+      if (
+        rootRef.current &&
+        event.target instanceof Node &&
+        !rootRef.current.contains(event.target)
+      ) {
+        props.onClose()
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') props.onClose()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [props.open, props.onClose])
+  const elsewhereRunning = props.elsewhere.reduce(
+    (sum, group) => sum + group.running,
+    0
+  )
+  const label = workerDockChipLabel(
+    workerDockSummaryOf(props.own),
+    elsewhereRunning,
+    translate
+  )
+  const worst = workerDockWorstGlyph(props.own, elsewhereRunning)
+  return (
+    <div ref={rootRef} className="worker-dock relative flex flex-col items-center">
+      {props.open && (
+        <div className="worker-dock-roster absolute bottom-full left-1/2 z-20 mb-2 max-h-80 w-full max-w-[36.25rem] -translate-x-1/2 overflow-y-auto rounded-xl border border-border bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] p-1.5 shadow-lg">
+          <div role="list" aria-label={translate('ワーカー')}>
+            {props.own.map((view) => {
+              const glyph = workerDockGlyphOf(view)
+              const title = workerDockRowTitle(view)
+              const state = workerDockRowState(view, translate)
+              return (
+                <div key={view.id} className="group relative">
+                  <button
+                    type="button"
+                    className="worker-dock-row flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                    onClick={() => props.onOpenWorker(view.id)}
+                  >
+                    <span className="mt-px flex size-3.5 shrink-0 items-center justify-center">
+                      <WorkerDockGlyphMark glyph={glyph} />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-xs text-foreground">
+                        {title}
+                      </span>
+                      {state && (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          {state}
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                      {shortAge(Date.parse(view.updatedAt))}
+                    </span>
+                  </button>
+                  {glyph === 'running' && (
+                    <button
+                      type="button"
+                      aria-label={translate('{name} · {title} を停止', {
+                        name: view.workerName,
+                        title
+                      })}
+                      onClick={() => props.onStopWorker(view)}
+                      className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md bg-chat-canvas text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100"
+                    >
+                      <Square className="size-3" />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+            {props.elsewhere.length > 0 && (
+              <>
+                <div className="mt-1.5 border-t border-border px-2 pt-2 pb-1 text-[11px] font-medium text-muted-foreground">
+                  {translate('他のチャット')}
+                </div>
+                {props.elsewhere.map((group) => (
+                  <button
+                    key={group.key}
+                    type="button"
+                    disabled={!group.openable}
+                    aria-label={translate('{chat}、ワーカー {count} 件が実行中、チャットを開く', {
+                      chat: group.title,
+                      count: group.running
+                    })}
+                    onClick={() => props.onOpenElsewhere(group.key)}
+                    className="worker-dock-elsewhere-row flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left enabled:hover:bg-foreground/5 disabled:cursor-default focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-xs text-foreground">
+                        {group.title}
+                      </span>
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {translate('ワーカー {count} 件が実行中', {
+                          count: group.running
+                        })}
+                      </span>
+                    </span>
+                    {group.openable && (
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      <button
+        type="button"
+        data-worker-dock-pill=""
+        aria-expanded={props.open}
+        aria-label={label}
+        onClick={props.onToggle}
+        className="worker-dock-chip flex h-6 items-center gap-1.5 rounded-full border border-border bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] px-2.5 text-[11px] text-foreground shadow-xs hover:bg-foreground/5"
+      >
+        <WorkerDockGlyphMark glyph={worst} />
+        <span>{label}</span>
+        <ChevronUp
+          className={cn(
+            'size-3 text-muted-foreground transition-transform',
+            props.open && 'rotate-180'
+          )}
+        />
+      </button>
+    </div>
+  )
 }
 
 function appendSystem(list: ChatItem[], text: string, tone?: 'error'): ChatItem[] {
@@ -2520,6 +2887,8 @@ function MessageActions(props: {
  */
 function QuestionPanel(props: {
   pending: PendingQuestion
+  /** Batch BB: the usage-limit dock card sits directly above — square the top corners to join it. */
+  joinedTop?: boolean
   onAnswer: (requestId: string, answers: QuestionAnswers) => void
   onDismiss: (requestId: string) => void
 }): React.JSX.Element {
@@ -2602,7 +2971,10 @@ function QuestionPanel(props: {
 
   return (
     <div
-      className="question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm"
+      className={cn(
+        'question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm',
+        props.joinedTop && 'rounded-t-none'
+      )}
       onKeyDown={onPanelKeyDown}
     >
       <div className="flex min-h-9 items-start gap-1.5 bg-primary/9 py-2 pr-1.5 pl-3.5">
@@ -10599,6 +10971,21 @@ function SideChatView(props: {
   onOpenMemory: () => void
   /** The tidy-up line's review action (batch AS). */
   onOpenTidyReview: () => void
+  /**
+   * Batch BB: the worker dock for this chat (the same roster the
+   * home column floats), or null when neither this chat nor any
+   * other has workers to show.
+   */
+  dock: {
+    own: WorkerDockWorkerView[]
+    elsewhere: { key: string; running: number; title: string; openable: boolean }[]
+    open: boolean
+    onToggle: () => void
+    onClose: () => void
+    onOpenWorker: (workerId: string) => void
+    onStopWorker: (worker: WorkerDockWorkerView) => void
+    onOpenElsewhere: (key: string) => void
+  } | null
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
@@ -10783,6 +11170,22 @@ function SideChatView(props: {
           </div>
         </div>
       </div>
+      {props.dock && (
+        <div className="shrink-0 px-3 pb-2">
+          <div className="mx-auto w-full max-w-(--chat-content-max-width)">
+            <WorkerDock
+              own={props.dock.own}
+              elsewhere={props.dock.elsewhere}
+              open={props.dock.open}
+              onToggle={props.dock.onToggle}
+              onClose={props.dock.onClose}
+              onOpenWorker={props.dock.onOpenWorker}
+              onStopWorker={props.dock.onStopWorker}
+              onOpenElsewhere={props.dock.onOpenElsewhere}
+            />
+          </div>
+        </div>
+      )}
       {props.questions[0] && (
         <div className="shrink-0 px-3 pb-2">
           <QuestionPanel
@@ -14242,7 +14645,14 @@ export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   /** Send-queue snapshots from the main process, per bot. */
   const [queues, setQueues] = useState<
-    Record<string, { items: QueuedItemView[]; held: boolean }>
+    Record<
+      string,
+      {
+        items: QueuedItemView[]
+        held: boolean
+        pendingContinue?: { fireAt: string } | null
+      }
+    >
   >({})
   /**
    * The running turn's latest activity per bot (batch F status line),
@@ -14292,6 +14702,16 @@ export default function App(): React.JSX.Element {
    * refresh and kept current by worker:prompt broadcasts.
    */
   const [workerPrompts, setWorkerPrompts] = useState<Record<string, WorkerPrompt[]>>({})
+  /**
+   * Batch BB: the limit dock's per-bot state — the failure message
+   * the owner cancelled the auto-continue on (keyed by message so a
+   * later, different stop starts fresh), and the worker roster's
+   * open state per bot.
+   */
+  const [continueCancelledFor, setContinueCancelledFor] = useState<
+    Record<string, string>
+  >({})
+  const [workerDockOpen, setWorkerDockOpen] = useState<Record<string, boolean>>({})
   /**
    * The conversation tree (batch K, G10): each bot's side chats,
    * which one is open (absent/null = the home conversation), and the
@@ -15558,6 +15978,12 @@ export default function App(): React.JSX.Element {
           delete next[botName]
           return next
         })
+        setContinueCancelledFor((prev) => {
+          if (!(botName in prev)) return prev
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         // A message was dispatched to the agent (at once, or from the
         // queue): draw its bubble now, with the assistant placeholder the
         // streaming text fills in — the chat shows what the agent saw.
@@ -15646,7 +16072,11 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'queue') {
         setQueues((prev) => ({
           ...prev,
-          [botName]: { items: event.items, held: event.held }
+          [botName]: {
+            items: event.items,
+            held: event.held,
+            pendingContinue: event.pendingContinue
+          }
         }))
       } else if (event.type === 'text') {
         // The sidebar row's live line buffer (batch AK): the finished
@@ -15733,7 +16163,10 @@ export default function App(): React.JSX.Element {
           delete next[botName]
           return next
         })
-        setQueues((prev) => ({ ...prev, [botName]: { items: [], held: false } }))
+        setQueues((prev) => ({
+          ...prev,
+          [botName]: { items: [], held: false, pendingContinue: null }
+        }))
         setFailures((prev) => {
           const next = { ...prev }
           delete next[botName]
@@ -15747,6 +16180,12 @@ export default function App(): React.JSX.Element {
             ...(event.failure ? { failure: event.failure } : {})
           }
         }))
+        setContinueCancelledFor((prev) => {
+          if (!(botName in prev)) return prev
+          const next = { ...prev }
+          delete next[botName]
+          return next
+        })
         setActivities((prev) => {
           const next = { ...prev }
           delete next[botName]
@@ -16201,6 +16640,32 @@ export default function App(): React.JSX.Element {
    * panel activity rows and — batch AW — the tree row's hover Stop
    * all land here, so the list update is written once.
    */
+  /** Batch BB: the limit dock's clock tool cancels the scheduled auto-continue. */
+  const handleCancelAutoContinue = (botName: string): void => {
+    const entry = failures[botName]
+    if (entry) {
+      setContinueCancelledFor((prev) => ({ ...prev, [botName]: entry.message }))
+    }
+    void window.manta.cancelAutoContinue(botName)
+  }
+
+  /** Batch BB: the limit dock's clock tool resumes a cancelled auto-continue. */
+  const handleResumeAutoContinue = (botName: string): void => {
+    const resetsAt = failures[botName]?.failure?.resetsAt
+    setContinueCancelledFor((prev) => {
+      if (!(botName in prev)) return prev
+      const next = { ...prev }
+      delete next[botName]
+      return next
+    })
+    if (resetsAt) void window.manta.resumeAutoContinue(botName, resetsAt)
+  }
+
+  /** Batch BB: the limit dock's Continue button (ready phase). */
+  const handleContinueAfterLimit = (botName: string): void => {
+    void window.manta.continueAfterLimit(botName)
+  }
+
   const handleStopWorker = (botName: string, workerId: string): void => {
     void window.manta
       .stopWorker(botName, workerId)
@@ -19232,17 +19697,6 @@ export default function App(): React.JSX.Element {
           questions: currentWorkerQuestion.questions
         }
       : null
-  /**
-   * The worker dock's rows (batch AF; Orca's Worker Dock at the
-   * transcript's end): the current bot's workers with live status at
-   * the composer's edge. Discarded workers leave the strip — their
-   * records stay reachable from their dispatch cards.
-   */
-  const currentDockWorkers = current
-    ? (workersByBot[current.name] ?? []).filter(
-        (worker) => worker.status !== 'discarded'
-      )
-    : []
   /** The current conversation's permission choice (composer override, else the record). */
   const currentPermissionChoice: PermissionChoice = current
     ? (composerChoices[current.name] ?? current.permissionMode)
@@ -19391,6 +19845,153 @@ export default function App(): React.JSX.Element {
       }
     }
     flushRun()
+  }
+
+  /**
+   * Batch BB (AZ-F1): the usage-limit dock's trigger — the home
+   * conversation's live failure record is a usage-limit stop. While
+   * the dock shows, the transcript suppresses that stop's own notice
+   * row (the last system row carrying the same failure), Orca's rule;
+   * older stops keep their rows as history.
+   */
+  const limitDockEntry =
+    current && activeTab === 'main'
+      ? failures[current.name]
+      : undefined
+  const limitDockFailure =
+    limitDockEntry?.failure?.kind === 'usage_limit'
+      ? limitDockEntry
+      : undefined
+  let dockSuppressedIndex = -1
+  if (limitDockFailure) {
+    for (let i = transcriptItems.length - 1; i >= 0; i--) {
+      const item = transcriptItems[i]
+      if (
+        item.kind === 'message' &&
+        item.role === 'system' &&
+        item.failure?.kind === 'usage_limit' &&
+        item.text === limitDockFailure.message
+      ) {
+        dockSuppressedIndex = i
+        break
+      }
+    }
+  }
+
+  /**
+   * Batch BB (AZ-F2): the worker dock's data — the bot's workers as
+   * dock views (a parked prompt makes a worker ask), grouped into
+   * the open conversation's roster and the elsewhere rows.
+   */
+  const currentWorkerViews: WorkerDockWorkerView[] = current
+    ? (workersByBot[current.name] ?? [])
+        .filter((worker) => worker.status !== 'discarded')
+        .map((worker) => {
+          const prompts = (workerPrompts[current.name] ?? []).filter(
+            (prompt) => prompt.workerId === worker.id
+          )
+          const first = prompts[0]
+          return {
+            id: worker.id,
+            workerName: worker.workerName,
+            projectName: worker.projectName,
+            status: worker.status,
+            chat: worker.chat,
+            lastTaskStatus: worker.lastTask?.status,
+            lastTaskText: worker.lastTask?.task,
+            queuedBriefs: worker.queuedBriefs?.length ?? 0,
+            ask: prompts.length > 0,
+            askLabel: first
+              ? first.kind === 'approval'
+                ? first.summary
+                : first.questions[0]?.question
+              : undefined,
+            updatedAt: worker.updatedAt
+          }
+        })
+    : []
+  const currentDockKey =
+    activeTab === 'main'
+      ? 'home'
+      : activeTab.kind === 'chat'
+        ? `chat:${activeTab.id}`
+        : activeTab.kind === 'group'
+          ? `group:${activeTab.id}`
+          : `worker:${activeTab.id}`
+  const currentDockGroups = current
+    ? workerDockGroups(currentWorkerViews, currentDockKey, {
+        chatIds: new Set((chats[current.name] ?? []).map((chat) => chat.id)),
+        groupIds: new Set(
+          groups
+            .filter((group) => group.memberBotIds.includes(current.id))
+            .map((group) => group.id)
+        ),
+        scheduleIds: new Set(
+          (schedules[current.name] ?? []).map((schedule) => schedule.id)
+        ),
+        workerIds: new Set(
+          (workersByBot[current.name] ?? []).map((worker) => worker.id)
+        )
+      })
+    : { own: [], elsewhere: [] }
+  const elsewhereDockRows = current
+    ? currentDockGroups.elsewhere.map((group) => {
+        if (group.key === 'home') {
+          return { ...group, title: translate('ホーム会話'), openable: true }
+        }
+        if (group.key.startsWith('chat:')) {
+          const chat = (chats[current.name] ?? []).find(
+            (entry) => entry.id === group.key.slice('chat:'.length)
+          )
+          return {
+            ...group,
+            title: chat?.title ?? translate('無題のチャット'),
+            openable: true
+          }
+        }
+        if (group.key.startsWith('group:')) {
+          const entry = groups.find(
+            (candidate) => candidate.id === group.key.slice('group:'.length)
+          )
+          return { ...group, title: entry?.name ?? group.key, openable: !!entry }
+        }
+        if (group.key.startsWith('worker:')) {
+          const worker = (workersByBot[current.name] ?? []).find(
+            (entry) => entry.id === group.key.slice('worker:'.length)
+          )
+          return {
+            ...group,
+            title: worker
+              ? `${translate('ワーカー「')}${worker.workerName}${translate('」')}`
+              : group.key,
+            openable: !!worker
+          }
+        }
+        if (group.key.startsWith('schedule:')) {
+          const schedule = (schedules[current.name] ?? []).find(
+            (entry) => entry.id === group.key.slice('schedule:'.length)
+          )
+          return {
+            ...group,
+            title: schedule?.name ?? translate('スケジュール'),
+            openable: false
+          }
+        }
+        return { ...group, title: group.key, openable: false }
+      })
+    : []
+  const openElsewhereDockRow = (key: string): void => {
+    if (!current) return
+    if (key === 'home') {
+      openChat(current.name, null)
+    } else if (key.startsWith('chat:')) {
+      openChat(current.name, key.slice('chat:'.length))
+    } else if (key.startsWith('group:')) {
+      openGroup(key.slice('group:'.length))
+    } else if (key.startsWith('worker:')) {
+      openWorker(current.name, key.slice('worker:'.length))
+    }
+    setWorkerDockOpen((prev) => ({ ...prev, [current.name]: false }))
   }
 
   /**
@@ -22650,6 +23251,36 @@ export default function App(): React.JSX.Element {
               }}
               onOpenMemory={() => openMemoryFacts(current.name)}
               onOpenTidyReview={() => setTidyReviewBot(current.name)}
+              dock={
+                currentDockGroups.own.length > 0 ||
+                currentDockGroups.elsewhere.length > 0
+                  ? {
+                      own: currentDockGroups.own,
+                      elsewhere: elsewhereDockRows,
+                      open: workerDockOpen[current.name] ?? false,
+                      onToggle: () =>
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: !(prev[current.name] ?? false)
+                        })),
+                      onClose: () =>
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: false
+                        })),
+                      onOpenWorker: (workerId) => {
+                        openWorker(current.name, workerId)
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: false
+                        }))
+                      },
+                      onStopWorker: (worker) =>
+                        handleStopWorker(current.name, worker.id),
+                      onOpenElsewhere: openElsewhereDockRow
+                    }
+                  : null
+              }
             />
           </div>
         ) : current ? (
@@ -22872,6 +23503,9 @@ export default function App(): React.JSX.Element {
                     )
                   )}
                   {transcriptItems.map((item, index) => {
+                    // Batch BB: while the limit dock shows, the stop's
+                    // own transcript notice is suppressed (Orca's rule).
+                    if (index === dockSuppressedIndex) return null
                     const row =
                       item.kind === 'toolrun' ? (
                       <ToolRun
@@ -23363,56 +23997,38 @@ export default function App(): React.JSX.Element {
             </div>
             <div className="shrink-0 pb-3">
               <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
-                {currentDockWorkers.length > 0 && (
-                  <div className="worker-dock flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
-                    {currentDockWorkers.map((worker) => (
-                      <button
-                        key={worker.id}
-                        type="button"
-                        className="worker-dock-row flex items-center gap-2 rounded-lg px-2 py-1 text-left text-[13px] hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-                        title={translate('ワーカーとの会話を開く')}
-                        onClick={() =>
-                          current && openWorker(current.name, worker.id)
-                        }
-                      >
-                        {worker.status === 'running' ? (
-                          <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
-                        ) : (
-                          <Workflow className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {translate('ワーカー「')}{worker.workerName}{translate('」')}</span>
-                        <span className="min-w-0 flex-1 truncate text-foreground">
-                          {worker.projectName}
-                        </span>
-                        {(worker.queuedBriefs ?? []).length > 0 && (
-                          <span className="shrink-0 text-xs text-muted-foreground">
-                            {translate('送信待ち {count} 件', {
-                              count: (worker.queuedBriefs ?? []).length
-                            })}</span>
-                        )}
-                        <span
-                          className={cn(
-                            'shrink-0 text-xs',
-                            worker.lastTask?.status === 'failed'
-                              ? 'text-destructive'
-                              : 'text-muted-foreground'
-                          )}
-                        >
-                          {worker.status === 'running'
-                            ? translate('実行中')
-                            : worker.lastTask?.status === 'failed'
-                              ? translate('失敗')
-                              : worker.lastTask?.status === 'done'
-                                ? translate('完了')
-                                : worker.status === 'closed'
-                                  ? translate('終了')
-                                  : translate('待機中')}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                {current &&
+                  (currentDockGroups.own.length > 0 ||
+                    currentDockGroups.elsewhere.length > 0) && (
+                    <WorkerDock
+                      own={currentDockGroups.own}
+                      elsewhere={elsewhereDockRows}
+                      open={workerDockOpen[current.name] ?? false}
+                      onToggle={() =>
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: !(prev[current.name] ?? false)
+                        }))
+                      }
+                      onClose={() =>
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: false
+                        }))
+                      }
+                      onOpenWorker={(workerId) => {
+                        openWorker(current.name, workerId)
+                        setWorkerDockOpen((prev) => ({
+                          ...prev,
+                          [current.name]: false
+                        }))
+                      }}
+                      onStopWorker={(worker) =>
+                        handleStopWorker(current.name, worker.id)
+                      }
+                      onOpenElsewhere={openElsewhereDockRow}
+                    />
+                  )}
                 {runningDispatches.length > 0 && (
                   <div className="background-strip flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
                     {runningDispatches.map((dispatch) => (
@@ -23677,10 +24293,34 @@ export default function App(): React.JSX.Element {
                     )}
                   </div>
                 )}
+                {current && limitDockFailure?.failure && (
+                  <UsageLimitDockCard
+                    failure={limitDockFailure.failure}
+                    agent={current.agent}
+                    message={limitDockFailure.message}
+                    pendingContinue={
+                      queues[current.name]?.pendingContinue ?? null
+                    }
+                    continueCancelled={
+                      continueCancelledFor[current.name] ===
+                      limitDockFailure.message
+                    }
+                    onCancelAutoContinue={() =>
+                      handleCancelAutoContinue(current.name)
+                    }
+                    onResumeAutoContinue={() =>
+                      handleResumeAutoContinue(current.name)
+                    }
+                    onContinueNow={() =>
+                      handleContinueAfterLimit(current.name)
+                    }
+                  />
+                )}
                 {currentQuestion ? (
                   <QuestionPanel
                     key={currentQuestion.requestId}
                     pending={currentQuestion}
+                    joinedTop={!!limitDockFailure}
                     onAnswer={(requestId, answers) =>
                       void handleAnswerQuestion(requestId, answers)
                     }
@@ -23690,6 +24330,7 @@ export default function App(): React.JSX.Element {
                   <QuestionPanel
                     key={currentWorkerQuestionPending.requestId}
                     pending={currentWorkerQuestionPending}
+                    joinedTop={!!limitDockFailure}
                     onAnswer={(requestId, answers) =>
                       void handleWorkerAnswerQuestion(current.name, requestId, answers)
                     }
@@ -23698,7 +24339,12 @@ export default function App(): React.JSX.Element {
                     }
                   />
                 ) : (
-                  <div className="composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs">
+                  <div
+                    className={cn(
+                      'composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs',
+                      limitDockFailure && 'rounded-t-none'
+                    )}
+                  >
                     {slashOpen && (
                       <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
                         {slashItems.map((item, itemIndex) => (

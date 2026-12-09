@@ -1295,6 +1295,18 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:removeQueued', (_event, botName: string, id: string) => {
     sessions.removeQueuedById(findBot(botName), id)
   })
+  ipcMain.handle('session:cancelAutoContinue', (_event, botName: string) => {
+    sessions.cancelAutoContinue(botName)
+  })
+  ipcMain.handle(
+    'session:resumeAutoContinue',
+    (_event, botName: string, resetsAt: string) => {
+      sessions.resumeAutoContinue(findBot(botName), resetsAt)
+    }
+  )
+  ipcMain.handle('session:continueAfterLimit', (_event, botName: string) => {
+    sessions.continueAfterLimit(botName)
+  })
   ipcMain.handle('session:steerQueued', (_event, botName: string, id: string) => {
     sessions.steerQueued(findBot(botName), id)
   })

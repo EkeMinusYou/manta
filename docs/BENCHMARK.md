@@ -1413,3 +1413,40 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - リグ最終ラン（runs/2026-12-09-0724）：使用量スイープ 4水準すべて一致（fill oklab(0.744424…/0.4) / track rgb(38,38,38) / ratio 同値）、トークン監査 不一致 0（:root 共有172 / .dark 共有147）、ポップオーバー容器 完全一致、tab.pill.active と banner.name の差分は消滅。
 - QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1 / explained 22。strict tsc（node＋web）0 エラー、electron-vite build green。
 - 状態は 部分：compact 帯とポップオーバーの実アカウントでの実機目視で閉じる。
+
+## 53. 上限ドックカード＋ワーカー pill/roster（2026-12-09、バッチBB）
+
+§52 所見12（AZ-F1）・13（AZ-F2）の後続移植。どちらも「実アカウントでしか出ない面」で、フィクスチャに種をまけず Orca ソース＋所有者の実機スクリーンショット（2026-12-09 16:16）で分類されたもの。本バッチではスタブ CLI の上限失敗ターンと、起動時に再開されるワーカー実行で両面ともフィクスチャに種をまけるようにした（capture-batchBB）。
+
+### AZ-F1：使用量上限ドックカード（Orca `NativeChatUsageLimitDock` / `NativeChatUsageLimitCard`）
+
+- コンポーザ列の直上にドック接合するカード（`rounded-t-xl border border-b-0 bg-muted`、コンポーザ側は `rounded-t-none` に連動）。GaugeMax アイコンは Orca の SVG を逐語移植（MIT）。回復位相では Check（emerald）に切り替わる。
+- 見出しは Orca の titleLimitHit「{agent} が上限に達しました」。失敗文「{agent} が使用量の上限に達しました。」はカードの要約（sr-only の role=status）とコピー文に使う — Orca でも見出しと失敗文は別文字列。
+- トリガは既存の failures.ts の usage_limit 種別＋resetsAt のみ（並行検出は作らない）。ドック表示中はトランスクリプト側の当該 failure の上限通知行を描かない（Orca の抑制規則）。ただし過去の上限行は履歴として残る — Orca は過去の通知をどこにも描かない点とは異なる（記録のみ、履歴の書き換えはしない）。
+- 自動継続：queue イベントに `pendingContinue` を載せ、カードの時計ツールで予定（押下状態）／取消／再開を操作する。回復位相では Continue ボタン（`continueAfterLimit`）と「…」メニュー内の「自動で再開しない」。IPC は `session:cancelAutoContinue` / `session:resumeAutoContinue` / `session:continueAfterLimit` の3本を追加。
+- 「…」メニュー：詳細を表示／非表示（失敗メッセージの展開）、エラーをコピー（失敗時はトースト）。
+- **対応物の無い Orca 操作（fake せず未移植として記録）**：アカウント切替スロットと自動切替（グローバルなアクティブアカウント前提で、§2・AGENTS.md の物理分離不変条件と衝突するため不採用）、Hand off、Auto-continue settings…、titleCanContinueNow（回復前の早期継続の経路が Manta に無い）。Orca では取消状態で時計を押すと設定が開くが、Manta に対応する設定面が無いため「再開」に適応した。
+- failure-guidance の散文は、ドックが覆わない面（ホーム会話以外）のために usage_limit ケースを残置する。ホーム会話では上記の抑制で二重表示にならない。
+
+### AZ-F2：ワーカー pill/roster（Orca `WorkerDockPill` / `WorkerDockRoster`）
+
+- 常時展開の worker-dock カードを廃止し、トランスクリプト末尾に浮く折りたたみチップ（最悪状態ドット＋件数ラベル＋chevron）に置き換え。上方向に開く名簿は会話別グループ＋「他のチャット」の elsewhere 行で構成する。共有ロジックは `src/shared/worker-dock.ts`（グリフ優先順位 ask > failed > running > queued > done、行の状態語、チップラベルの行列）。
+- チップラベルは Orca の行列：失敗のみ＝「失敗 {count} 件」、対応待ちあり＝既存キー「{count} 件の対応待ち」（en: "{count} need you"）を件数と併記、実行中＝「実行中 {count} 件」、それ以外＝「{count} 件のワーカー」。他チャットの実行中は末尾に `· +N`、自チャットにワーカーが無く他チャットのみの場合は「ワーカー {count} 件が実行中」。
+- 行クリックでそのワーカーの会話を開く（AF の配管を再利用）。elsewhere 行は対象チャットを開く。Stop は実行中行のホバー操作のみ（Orca の置き場）。スケジュールの elsewhere 行は開けない（対応する会話が無い）。
+- **対応物の無い Orca 操作（未移植として記録）**：名簿の Clear / Clear-failed（Manta の `workers:discard` はワークツリー破棄を伴う解体であり、Orca の確認応答とは別物）、Stop-all ヘッド操作（ホスト側に一括停止の操作が無い）。
+- サイドチャットは独自のコンポーザ列（SideChatView）を持つため、ドックは prop 経由で同じデータ・ハンドラを配線した。**GroupView（複数 Bot のルーム）には配線していない** — ドックのデータが Bot 単位でありルームに対応しないための逸脱（記録）。グループのワーカーへはメンバー Bot のチャット／パネルから到達できる。
+
+### 文言まわりの是正（回帰で検出）
+
+- チップの対応待ちラベルで未登録キー「対応待ち {count} 件」を使っていたのを driver-batchS が検出。既存キー「{count} 件の対応待ち」に統一した（カタログ総数は 1239 のまま）。driver-batchAX の「待機中 2サイト」ピンは、行状態が共有ヘルパーへ移った新解剖学に合わせて再ピンした。
+- QA の静的ルール R1 が複数行に折った translate(…) 呼び出し2件（Continue の title、elsewhere 行の aria-label）を「カタログ外」と誤検出した（キーは両方とも登録済み）。呼び出しを1行形に整えて small-fix 0 に戻した。
+
+### 検証
+
+- ドライバ：driver-batchBB 100 passed（位相・文言・グリフ順序・グループ化・チップラベル・カタログ対・セッション実挙動）。全ドライバ回帰（56件）green（batchAX / batchS は上記の再ピン・是正後に green）。
+- キャプチャ：capture-batchBB 15/15（上限失敗ターン→ドック出現と通知抑制、ワーカー pill＋名簿、elsewhere 行→チャット遷移）。capture-batchAF は AF-4 を pill 解剖学へ再ピンして green。base capture はドック出現ログ付きで green。全キャプチャ回帰では AK と AU に残件がある（下記）。
+- リグ（runs/2026-12-09-1014）：トークン監査 不一致 0（:root 共有172 / .dark 共有147）。スタイル実測の差分は §52 で記録済みの集合（banner.pill の構造等価、button.primary / checklist / homeRow の rig-artifact、composer.input の differs-by-design）のみで、本バッチ由来の新規差分なし。
+- QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1（恒常の journey (e)）/ explained 22。
+- strict tsc（node＋web）0 エラー、electron-vite build green。
+- **残件（本バッチの面ではない）**：capture-batchAK が 30/31 — AK-2（Bot カードのサブタイトル＝最新ジャーナル行）は、他キャプチャのスレッド活動が先行すると期待値（journal＋全スレッド走査）とカード表示がずれる順序依存の期待値で、AZ の実行順では 31/31 だった。capture-batchAU が6件失敗（AU-2 の Esc、AU-5 のメンバーダイアログ系）— 本バッチのコードは GroupView／ダイアログの経路に触れておらず、AU は §46 以降 AZ の再走査対象にも入っていなかったため、回帰ウィンドウは AV〜AZ か環境要因。切り分けは Mac 側の履歴での二分探索が要る。
+- 状態は 部分：所有者の実アカウントで実際に上限へ達したときのドック表示と、実ワーカー実行中の pill の実機目視で閉じる。
