@@ -7988,13 +7988,13 @@ function usageUnitLabel(display: UsagePercentageDisplay): string {
 
 /**
  * One window's strip segment text (batch AY; Orca's WindowLabel):
- * the percent and the window's own reset duration (or its name
- * when the provider names no reset). The compact density renders
- * the value bright with its unit smaller and faded, the rest
- * muted; the verbose density renders the bare text. Neither form
- * colors the text — Orca's strip carries no amber at any level
- * (the ≥80% rule there drives chip retention under width
- * pressure, a layout Manta does not have).
+ * the percent and, in the verbose density, the window's own reset
+ * duration (or its name when the provider names no reset). The
+ * compact density renders the value alone, bright with its unit
+ * smaller and faded — Orca's compact headline label is empty
+ * (batch AZ). Neither form colors the text — Orca's strip carries
+ * no amber at any level (the ≥80% rule there drives chip
+ * retention under width pressure, a layout Manta does not have).
  */
 function UsageStripSegmentText(props: {
   window: UsageWindow
@@ -8017,13 +8017,16 @@ function UsageStripSegmentText(props: {
   if (!props.compact) {
     return <span className="tabular-nums">{`${shown}% ${rest}`}</span>
   }
+  // Batch AZ: Orca's compact headline section carries an EMPTY label
+  // for time windows ("Compact shows the percent only; reset
+  // countdowns live in the tooltip") — the compact strip segment is
+  // the percent alone, no duration, no window name.
   return (
     <span className="tabular-nums">
       <span className="text-foreground">
         {shown}
         <span className="text-[0.82em] opacity-70">%</span>
       </span>
-      <span className="text-muted-foreground">{` ${rest}`}</span>
     </span>
   )
 }
@@ -8038,12 +8041,13 @@ function UsageStripSegmentText(props: {
  * active account — and tells accounts apart by label in its
  * account rows; Manta's account-global strip keeps every account
  * and borrows that label for exactly the multi-account case).
- * Then ONE mini bar for the tightest window (48×6, PLAIN fill —
- * the strip is never colored, at any level) and every window's
- * own segment joined by '·'. The segment form follows the
- * popover's density mode, as Orca's StatusBarUsageMode drives
- * both surfaces. Batch AN/AQ's amber bar and amber text here are
- * superseded (BENCHMARK §51).
+ * Then, in the verbose density, ONE mini bar for the tightest
+ * window (48×6, PLAIN fill — the strip is never colored, at any
+ * level) and every window's own segment joined by '·'; the
+ * compact density keeps only the headline percent (batch AZ).
+ * The segment form follows the popover's density mode, as Orca's
+ * StatusBarUsageMode drives both surfaces. Batch AN/AQ's amber
+ * bar and amber text here are superseded (BENCHMARK §51).
  */
 function UsageAccountSegments(props: {
   entry: UsageRosterEntry
@@ -8055,6 +8059,17 @@ function UsageAccountSegments(props: {
   const { entry, now, display } = props
   const usage = entry.usage
   const tightest = usageTightestWindow(usage, false)
+  // Batch AZ: the strip form follows Orca's StatusBarUsageMode for
+  // real (getStatusBarUsageSections): VERBOSE renders the headline
+  // mini bar plus every window's section with its reset label;
+  // COMPACT (the default on both sides) renders NO bar and only the
+  // headline (tightest) window's percent. AY had ported the number
+  // transform and the compact percent typography but kept the
+  // verbose anatomy in both modes — the AZ rig's seeded-usage sweep
+  // caught it, because at matched defaults Orca's strip showed a
+  // bare percent where Manta showed bars and durations.
+  const compact = props.mode === 'compact'
+  const segmentWindows = compact ? (tightest ? [tightest] : []) : usage.windows
   return (
     <span className="flex shrink-0 items-center gap-1.5">
       <ProviderIcon provider={entry.account.provider} size={12} />
@@ -8063,7 +8078,7 @@ function UsageAccountSegments(props: {
           {entry.account.displayName ?? entry.account.name}
         </span>
       )}
-      {tightest && (
+      {!compact && tightest && (
         <UsageBar
           usedPercent={usageEffectivePercent(tightest) ?? 0}
           display={display}
@@ -8071,14 +8086,14 @@ function UsageAccountSegments(props: {
         />
       )}
       <span className="flex shrink-0 items-center gap-1.5">
-        {usage.windows.map((window, index) => (
+        {segmentWindows.map((window, index) => (
           <span key={window.label} className="flex shrink-0 items-center gap-1.5">
             {index > 0 && <span className="text-muted-foreground">·</span>}
             <UsageStripSegmentText
               window={window}
               now={now}
               display={display}
-              compact={props.mode === 'compact'}
+              compact={compact}
             />
           </span>
         ))}
@@ -8537,7 +8552,12 @@ function UsageStrip(props: {
             side="top"
             align="start"
             sideOffset={8}
-            className="w-[440px] max-w-[calc(100vw-1rem)] p-0"
+            // Batch AZ: Orca's usage popover is a dropdown "picker"
+            // surface — opaque --popover at rounded-xl (rig-measured
+            // rgb(23,23,23) / 12px) — not the generic popover's
+            // translucent floating surface at rounded-md. The class
+            // overrides ride twMerge over the tone variant.
+            className="w-[440px] max-w-[calc(100vw-1rem)] rounded-[12px] bg-popover p-0 backdrop-blur-none"
           >
             {entries !== null && (
               <UsagePopoverBody
@@ -9216,7 +9236,24 @@ function AppTitlebar(props: {
   children?: React.ReactNode
 }): React.JSX.Element {
   return (
-    <div className="app-titlebar flex h-9 shrink-0 items-stretch border-b border-border bg-tab-bar [-webkit-app-region:drag]">
+    <div
+      className="app-titlebar flex h-9 shrink-0 items-stretch border-b border-border bg-tab-bar [-webkit-app-region:drag]"
+      style={
+        {
+          // Batch AZ: in Orca the titlebar tab strip's active-pill base
+          // is the frame color — the background lightened by a 5%
+          // foreground mix (its document-theme paints --tab-active over
+          // color-mix(fg 5%, bg) in this strip's scope; measured on the
+          // rig: pill srgb 0.2557 vs the panel strip's 0.2196 over the
+          // plain --background base). The token is re-declared here,
+          // not just its base: a custom property's var() resolves where
+          // the property is declared, so the root --tab-active would
+          // keep the root base no matter what this scope sets.
+          '--tab-active':
+            'color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), color-mix(in srgb, var(--foreground) 5%, var(--background)))'
+        } as React.CSSProperties
+      }
+    >
       <div
         className="flex shrink-0 items-center bg-worktree-sidebar"
         style={{
@@ -22675,8 +22712,11 @@ export default function App(): React.JSX.Element {
                     the live activity text this pill used to show is
                     gone — activity lives in the sidebar card and the
                     panel, as Orca's does. The avatar's attention dot
-                    stays: the header rebuild's recorded design. */}
-                <span className="max-w-[200px] truncate text-sm font-medium text-foreground">
+                    stays: the header rebuild's recorded design. The
+                    name is a fixed 14px/20px (batch AZ): Orca's banner
+                    CSS sets it in px, while text-sm here would ride
+                    the chat appearance scope's --text-sm (13px). */}
+                <span className="max-w-[200px] truncate text-[14px] leading-5 font-medium text-foreground">
                   {current.name}
                 </span>
               </button>

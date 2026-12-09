@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-09T06:12:25.026Z
+生成: 2026-12-09T07:23:36.122Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー

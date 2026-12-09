@@ -1372,3 +1372,44 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - 再ピン：カタログ総数 1214→1215 を18ドライバ（AD/AF/AG/AH/AI/AL/AM/AN/AO/AQ/AR/AS/AT/AU/AV/AW/AX/Y）の主張箇所すべてに個別編集で反映。driver-batchAN はキー一覧と詳細解剖（UsageDetailsBody＋tone="health"、クラスは usage-display.ts）を、driver-batchAQ は共有行スライス（UsageDetailsBody＋shared トーンヘルパー）を、driver-batchT は帯ピン（usageWorstPercent 削除→ usageTightestWindow）を、それぞれ新しい実物へ再ピンした。capture-batchAQ はクレジット文の確認を展開済み詳細ボディへ再照準した。
 - 全回帰・キャプチャ・リグ・QA の集計は batchAY-result.md に残す。
 - 状態は 部分：実機での実アカウント（複数 Codex＋クレジット保有）のポップオーバー／帯の目視で閉じる。
+
+## 52. 食い違い検出リグの強化＋全ペア面の再走査（2026-12-09、バッチAZ）
+
+所有者の問い（「なんで使用量のバーについては見逃しちゃったの？」）への機構的な答えは3つあった。(a) リグの Orca には実アカウントが無く、使用量バーは常に空で比較不能だった。(b) AQ/AN の移植は Orca ソースから数値変換は写したがバーの色表は写していなかった。(c) キャプチャ比較は寸法と解剖学だけを見て、色の値を見ていなかった。本バッチはこの3つの穴を塞ぐ検出機構をリグ（`~/workspace/manta/orca-rig/`）に組み込み、全ペア面を再走査した。所有者承認 2026-12-09 13:39。
+
+### 検出機構（3つ）
+
+1. **計算済みスタイルの照合**（`style-probe.mjs`）：登録した要素（タブピル、バナーピル、サイドバー、パネル帯・タブ、コンポーザ、チェックリスト、プライマリボタン、使用量バー）について `getComputedStyle` の値（backgroundColor / color / fontSize / fontWeight / borderColor / borderRadius / opacity / boxShadow）を両アプリで読み、違う値を値の組として報告する。fontFamily はプラットフォーム差のため意図的に除外。使用量バーは `[data-usage-bar]` の markup 契約（AY で Orca の UsageBar を逐語移植した際に属性ごと写したもの）で fill / track / ratio を読む。
+2. **種まき済み使用量**：まず VM の実 Codex ログインをリグ Orca の環境に読ませる案を試したが、実トークンは失効済みだった（`codex login status` はローカルファイル上「Logged in using ChatGPT」だが、実プローブ `account/rateLimits/read` は 2026-12-09 実測で 401 token_revoked。再ログインは試みていない）。フォールバックとしてスタブ CLI（`stub-bin/codex`：app-server JSON-RPC に canned snapshot で応答）を両アプリのフィクスチャに配線し、使用率 10/55/85/98 の同一状態を両側に描かせた。Orca 側はプロファイルの `ui` 文書の `statusBarUsageMode` を verbose にパッチして撮る（注意：`profile_state_documents` の revision はプロファイル側カウンタを超えると文書破損扱いになる — revision は触らない）。Claude 側は両側ともスタブのみ（VM に Claude CLI は無い）。
+3. **トークン監査**（`token-audit.mjs`）：Orca のテーマ定義（ピン留め AppImage のバンドル CSS が正）と Manta の styles.css の CSS 変数を :root / .dark のブロック別に突き合わせ、両側が定義するトークンの値の不一致を表にする。
+
+### 再走査の所見（最終ラン runs/2026-12-09-0724）
+
+| # | 所見 | 分類 | 処置 |
+|---|---|---|---|
+| 1 | トークン不一致5群：`--tab-contrast-mix`（light 10%→14% / dark 14%→20%）、`--tab-active-base` が Manta に未定義で `--tab-active` の混色先が違った、`--pill-active-unfocused-mix`（light 65%→35% / dark 40%→30%）、`--strip-bg-unfocused-group` の参照先、terminal-pane-title の fg 2件 | ALIGN | 修正1（Orca main.css 逐語）。監査は不一致 0 に |
+| 2 | タイトルバーのタブピルの混色ベース：Orca は帯のスコープで文書テーマ（前景5%混色）を敷くため 0.255686、パネル帯は素の背景で 0.219608。Manta は両方 0.219608 だった | ALIGN | 修正2。カスタムプロパティは宣言された場所で var() が解決されるため、ベース変数の再宣言では効かず、タイトルバーのスコープで `--tab-active` 自体を再宣言する。実測で両面とも Orca と一致 |
+| 3 | **帯の compact 形**：Orca の compact は見出し窓のパーセントのみ（バーなし・他窓なし・リセット時間なし）。Manta は verbose の解剖学（見出しバー＋全窓＋時間）を両モードで描いていた — モードはパーセントの字組みだけを変えていた。AY §51 項目3は「帯の形はモードと連動」と記録したが実装が追いついていなかった（本バッチの headline 所見） | ALIGN | 修正3。compact = アイコン（＋複数アカウント時のみ名前）＋最もタイトな窓のパーセントのみ。verbose は従来どおり |
+| 4 | バナーの名前が 13px（Orca 14px）：チップが `.chat-appearance` スコープ内にあるため `--text-sm` がチャット文字サイズ（既定 13px）に差し替わっていた | ALIGN | 修正4（`text-[14px] leading-5`、Orca の banner CSS の px 指定に合わせる） |
+| 5 | 使用量ポップオーバーの容器：Orca は DropdownMenu の picker 面（不透明 rgb(23,23,23) / radius 12px）。Manta は汎用 Popover の浮遊面（rgba(0,0,0,0.72) / radius 8px）だった | ALIGN | 修正5（`bg-popover` + blur 解除） |
+| 6 | 同容器の radius が 14px（Orca 12px）：修正5の再実測で検出。Manta の `--radius-xl` は `--radius`（10px）の 1.4 倍 = 14px で、Orca の 12px とスケールが違う | ALIGN | 修正6（`rounded-[12px]` に固定）。再実測で bg・radius ともに完全一致 |
+| 7 | banner.pill 容器の行（fontSize 14 vs 16 等）：Orca はピル要素自体に banner CSS を当て、Manta は内側の名前 span に当てる。見えている描画（文字・背景・影の可視層）は同一 | 構造等価（記録のみ） | 修正しない。プローブは容器ではなく名前 span を読む形に是正済み（所見4がその実測） |
+| 8 | button.primary の fontSize 13 vs 12：フィクスチャ状態が違う別々の CTA（インストール / ログインする） | rig-artifact | — |
+| 9 | checklist.stepFailed の色：Orca のフィクスチャは CLI 不在で段が「失敗」、Manta は CLI あり未ログインで「保留」。Manta のコードは失敗段に `text-destructive` を当てる（BotFirstScreen） | rig-artifact | — |
+| 10 | composer.input の color 透明：Manta は AM の markdown backdrop が文字を描き、textarea 自体は透明（§38 の記録済み形）。opacity 差は無効/有効のフィクスチャ差 | DIFFERS-BY-DESIGN＋rig-artifact | — |
+| 11 | sidebar.homeRow の fontWeight 600 vs 500：Orca のフィクスチャはホームチャット未読、Manta は既読。両側とも未読→semibold を実装 | rig-artifact | — |
+| 12 | **上限カード**：Orca は `NativeChatUsageLimitDock`＋`NativeChatUsageLimitCard` — ドックの最後の箱に接合するカード（GaugeMax アイコン＋「{agent} が使用量の上限に達しました」＋リセット時刻のサブライン＋アカウント操作・自動継続ツール・Continue ボタン・「…」メニュー）。表示中はトランスクリプト側の上限通知行は抑制される。Manta はトランスクリプト内の `failure-guidance` 散文ブロックのみ（App.tsx ~656） | ALIGN（後続） | 構造物（ドックカード＋継続/自動継続の機構＋通知抑制）のため本バッチでは直さず後続バッチへ |
+| 13 | **ワーカー pill**：Orca は `WorkerDockRoster`＋`WorkerDockPill` — トランスクリプト末尾に浮く折りたたみチップ（ドット＝ワーカー最悪状態、「{{count}} 件のワーカー」等の件数ラベル、ChevronUp、上方向に開くグループ別名簿＋他チャットのワーカー行）。Manta はコンポーザ列に常時展開の `worker-dock` カード（全行表示、折りたたみなし） | ALIGN（後続） | 部品単位の移植（チップ＋展開＋グループ化）のため後続バッチへ |
+
+### リグの盲点の追加記録
+
+- 実行時にスコープで再宣言されるトークン（Orca の帯スコープの `--tab-active` 等）は :root/.dark のトークン監査では見えない。所見2は計算済みスタイル照合でしか捕まらなかった — 監査が 0 件でも「色が合っている」ことにはならない。
+- 種をまけないフィクスチャ状態は残る：チェックリストの失敗 vs 保留、ツリー行の未読、コンポーザの無効状態。同じ状態に揃えられない限り、その行のスタイル差は artifact として扱う。
+- 実アカウントでしか出ない面（上限カード、実行中ワーカーの pill）はフィクスチャに種をまけず、本バッチでは Orca ソース＋所有者の実機スクリーンショットで分類した（所見12・13）。リグで自動検出できるのは、状態を注入できる面まで。
+
+### 検証
+
+- ドライバ全56件 green。キャプチャ：base＋batchAM 24/24、AN/AQ/AY は compact の真実へ再ピンして green、T 12/12、AK 31/31、修正6後に capture-batchAQ 再走 all ok。
+- リグ最終ラン（runs/2026-12-09-0724）：使用量スイープ 4水準すべて一致（fill oklab(0.744424…/0.4) / track rgb(38,38,38) / ratio 同値）、トークン監査 不一致 0（:root 共有172 / .dark 共有147）、ポップオーバー容器 完全一致、tab.pill.active と banner.name の差分は消滅。
+- QA run-all：small-fix 0 / needs-batch 0 / real-machine-only 1 / explained 22。strict tsc（node＋web）0 エラー、electron-vite build green。
+- 状態は 部分：compact 帯とポップオーバーの実アカウントでの実機目視で閉じる。
