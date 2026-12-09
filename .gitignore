@@ -3,5 +3,7 @@ out/
 dist/
 .DS_Store
 *.log
-*.tsbuildinfo
-Manta起動.command
+
+# tsc emit must never land in src (driver bundles build to /tmp)
+src/**/*.js
+src/**/*.d.ts
