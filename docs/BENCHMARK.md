@@ -1450,3 +1450,12 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - strict tsc（node＋web）0 エラー、electron-vite build green。
 - **残件（本バッチの面ではない）**：capture-batchAK が 30/31 — AK-2（Bot カードのサブタイトル＝最新ジャーナル行）は、他キャプチャのスレッド活動が先行すると期待値（journal＋全スレッド走査）とカード表示がずれる順序依存の期待値で、AZ の実行順では 31/31 だった。capture-batchAU が6件失敗（AU-2 の Esc、AU-5 のメンバーダイアログ系）— 本バッチのコードは GroupView／ダイアログの経路に触れておらず、AU は §46 以降 AZ の再走査対象にも入っていなかったため、回帰ウィンドウは AV〜AZ か環境要因。切り分けは Mac 側の履歴での二分探索が要る。
 - 状態は 部分：所有者の実アカウントで実際に上限へ達したときのドック表示と、実ワーカー実行中の pill の実機目視で閉じる。
+
+## 54. capture-batchAU 回帰の切り分け（2026-12-09、バッチBC）
+
+BB の最終回帰で capture-batchAU が6件失敗した件の切り分け。**アプリ側の回帰ではなかった**（AV〜AZ の変更に原因は無い）。
+
+- 原因：capture-batchAU が開始時の選択 Bot を固定しておらず、レンダラが復元する localStorage `manta.bots.lastSelected`（Electron userData、`~/.config/manta`。MANTA_HOME とは別で**全キャプチャ実行が共有**する）が非メンバー Bot（agy-ask）を指す状態では、AU-1 の前提（選択中 Bot のツリーにグループ行がある）が崩れ、AU-1〜AU-5 が連鎖失敗する。AX/AY 期に green だったのは永続値が claude-main だったためで、BB 期までの他キャプチャの実行が agy-ask に書き換えた。
+- 修正（ハーネス）：capture-batchAU の事前 evaluate で panelClosed と並べて lastSelected='claude-main' もピン留める。アサーションの変更なし。修正後は 23/23 を2回連続で確認。永続ストアの値はドライバの kill ではフラッシュされないため、ピンは別プロセスの preset ではなくキャプチャ自身の事前 reload で行うこと。
+- 教訓：新しいキャプチャは「復元される選択・タブ・パネル状態」を前提にするなら、そのキーを自分でピン留める。userData はフィクスチャホームと独立にドリフトする。
+- AK-2（30/31）は従来どおりの既知残件として再確認：期待値が走査するグループスレッド（grp-*）は listBotChats に載らずアプリは読まない。in-place な base capture の追記（2026-12-09T10:02:43Z）が AK の seed（実行−52分）より新しい間だけずれる時刻依存で、アプリ側の変更は不要。
