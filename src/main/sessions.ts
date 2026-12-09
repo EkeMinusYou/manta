@@ -220,7 +220,17 @@ export type SessionEvent =
       message: string
       failure?: FailureInfo
     }
-  | { type: 'notice'; message: string }
+  | {
+      type: 'notice'
+      message: string
+      /**
+       * The notice is the creation kickoff's journal line (batch BF):
+       * the chat renders it under the kickoff rule (first = bare
+       * timestamp, later = labeled divider), not as a plain system
+       * line. Absent on every ordinary notice.
+       */
+      kickoff?: boolean
+    }
   | {
       /**
        * A scheduled run's result delivered into the main chat
@@ -9222,9 +9232,18 @@ export class SessionManager {
     this.journalAppend(bot.name, {
       role: 'system',
       text: journalLine,
-      at: new Date().toISOString()
+      at: new Date().toISOString(),
+      // The creation kickoff's line carries its kind (batch BF):
+      // the chat renders the first as a bare timestamp and a retry
+      // as a labeled divider (Orca's NativeChatBotCreatedRow). The
+      // import line keeps the plain system rendering.
+      ...(importing ? {} : { kickoff: true })
     })
-    this.listener(bot.name, { type: 'notice', message: journalLine })
+    this.listener(bot.name, {
+      type: 'notice',
+      message: journalLine,
+      ...(importing ? {} : { kickoff: true })
+    })
     state.busy = true
     this.getSession(updated).send(
       importing ? botImportKickoffText(updated) : BOT_CREATED_KICKOFF

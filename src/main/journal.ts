@@ -166,6 +166,15 @@ export interface JournalMessage {
    */
   questionOutcome?: string
   /**
+   * System entries only: this line stands where the bot's creation
+   * kickoff turn went (sessions.ts's kickoff). The chat renders the
+   * conversation's FIRST kickoff line as a bare timestamp and later
+   * ones as a labeled divider (Orca's NativeChatBotCreatedRow, batch
+   * BF). Lines journaled before the marker existed carry no flag and
+   * keep rendering as plain system lines. Optional and additive.
+   */
+  kickoff?: boolean
+  /**
    * User entries only: this message is the host's auto-continue after
    * a usage limit reset (sessions.ts), not something the owner typed.
    * Optional and additive.
@@ -401,6 +410,7 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
     message.questionOutcome = parsed.questionOutcome
   }
   if (typeof parsed.autoContinue === 'boolean') message.autoContinue = parsed.autoContinue
+  if (parsed.kickoff === true) message.kickoff = true
   if (typeof parsed.hostTurn === 'string' && parsed.hostTurn) {
     message.hostTurn = parsed.hostTurn
   }

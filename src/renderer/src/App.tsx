@@ -210,6 +210,8 @@ import {
 import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
+import { textFieldClaimsCtrlChord } from '@renderer/lib/keyboard/text-input-shortcut-policy'
+import { ImeInput } from '@renderer/lib/text-input/ime/ime-text-field'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
   DropdownMenu,
@@ -435,6 +437,13 @@ type ChatItem =
        * bubble, in every transcript surface.
        */
       hostTurn?: string
+      /**
+       * System lines that stand where the creation kickoff turn went
+       * (journal.ts's kickoff; batch BF): the conversation's first
+       * renders as a bare centered timestamp, later ones as a labeled
+       * divider (Orca's NativeChatBotCreatedRow).
+       */
+      kickoff?: boolean
       /** When the line was recorded (ISO), for the hover timestamp. */
       at?: string
       /** User lines: names of the files that rode along (batch F). */
@@ -1174,6 +1183,7 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
           : {}),
         ...(entry.autoContinue ? { autoContinue: true } : {}),
         ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
+        ...(entry.kickoff ? { kickoff: true } : {}),
         ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
         ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
         ...(entry.steered ? { steered: true } : {}),
@@ -1215,6 +1225,18 @@ interface LoginRun {
   target: LoginTarget
   active: boolean
   url: string | null
+  /**
+   * The bot whose chat started this run — its chat's sign-in action,
+   * or a creation flow's fresh-login auto-start for that bot — or
+   * null when the Accounts page started it (batch BF, BE §K3-2).
+   * Runs are keyed by account, and bots share accounts: without the
+   * scope, a finished run docked its card into EVERY bot on the
+   * account, so a brand-new bot opened with another context's
+   * completed sign-in card filling its first conversation. The
+   * chat-docked panel renders only in the bot that started the run;
+   * the Accounts page renders its runs regardless of scope.
+   */
+  startedByBot?: string | null
   /**
    * The finished run's outcome line (batch AA): the 'done' event's
    * message, kept on the run so the panel renders it persistently —
@@ -2580,10 +2602,14 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
   useEffect(() => {
     if (!enabled) return
     const onKey = (event: KeyboardEvent): void => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
-        event.preventDefault()
-        setOpen(true)
-      }
+      if (!((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f')) return
+      // Ctrl+F inside a text field is the field's own caret-forward
+      // on macOS (Orca's prompt-claim policy, text-input-shortcut-
+      // policy.ts): the field keeps the chord, find stays closed.
+      // ⌘F is never claimed and opens find as before.
+      if (textFieldClaimsCtrlChord(event)) return
+      event.preventDefault()
+      setOpen(true)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -2619,7 +2645,10 @@ function FindBar(props: { find: FindInChat }): React.JSX.Element {
   return (
     <div className="find-bar absolute top-12 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md">
       <Search className="size-3.5 text-muted-foreground" />
-      <input
+      {/* ImeInput (Orca's find bar input): an Enter that only
+          confirms an IME composition belongs to the IME and must not
+          walk the matches; a settled Enter still does. */}
+      <ImeInput
         autoFocus
         value={find.query}
         onChange={(event) => find.setQuery(event.target.value)}
@@ -3970,6 +3999,53 @@ function SystemRow(props: {
   }
   return (
     <div className="flex items-start gap-2 text-sm text-chat-foreground">{body}</div>
+  )
+}
+
+/**
+ * A creation kickoff's stand-in row (batch BF; Orca's
+ * NativeChatBotCreatedRow): the conversation's FIRST kickoff shows
+ * only the centered timestamp — when the chat started is the whole
+ * statement — while a later kickoff (the one retry) is a labeled
+ * divider naming the bot, the label Orca gives its subsequent setup
+ * turns.
+ */
+function KickoffRow(props: {
+  item: Extract<ChatItem, { kind: 'message' }>
+  first: boolean
+  botName: string
+}): React.JSX.Element {
+  const { item } = props
+  const stamp = item.at ? formatDateTime(item.at) : ''
+  if (props.first) {
+    return (
+      <time
+        dateTime={item.at}
+        data-kickoff-row="first"
+        className="mx-auto block w-fit pb-3 text-xs whitespace-nowrap text-chat-foreground-faint tabular-nums"
+      >
+        {stamp}
+      </time>
+    )
+  }
+  const label = translate('{name} がセットアップをもう一度始めました', {
+    name: props.botName
+  })
+  return (
+    <div
+      role="separator"
+      aria-label={label}
+      data-kickoff-row="again"
+      className="flex items-center gap-3 py-2 text-xs text-chat-foreground-faint"
+    >
+      <span className="h-px flex-1 bg-border" />
+      <span className="flex items-center gap-1">
+        {label}
+        {stamp ? <span aria-hidden>·</span> : null}
+        {stamp ? <time dateTime={item.at}>{stamp}</time> : null}
+      </span>
+      <span className="h-px flex-1 bg-border" />
+    </div>
   )
 }
 
@@ -14261,11 +14337,13 @@ function AutomationsView(props: {
   // ⌘F focuses the list search (Orca's search field carries the hint).
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
-        event.preventDefault()
-        searchRef.current?.focus()
-        searchRef.current?.select()
-      }
+      if (!((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f')) return
+      // Same prompt-claim arbitration as the chat find: Ctrl+F in a
+      // text field is the field's editing chord, not this shortcut.
+      if (textFieldClaimsCtrlChord(event)) return
+      event.preventDefault()
+      searchRef.current?.focus()
+      searchRef.current?.select()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -15408,6 +15486,17 @@ export default function App(): React.JSX.Element {
   const botsRef = useRef<BotSummary[]>([])
   /** Bots whose persisted history has already been loaded into memory. */
   const historyLoadedRef = useRef<Set<string>>(new Set())
+  /**
+   * Bots whose history load has SETTLED — applied, empty, or failed
+   * (batch BF). The creation kickoff waits for this: fired earlier,
+   * its live first line lands in memory before the journal load,
+   * and the loader (which never replaces a non-empty list) then
+   * discards the bot's whole journal from view until a reload.
+   * `historyEpoch` ticks on every settle so the kickoff effect
+   * re-runs as gates open.
+   */
+  const historyAppliedRef = useRef<Set<string>>(new Set())
+  const [historyEpoch, setHistoryEpoch] = useState(0)
 
   const refresh = useCallback(async () => {
     const [botList, accountList, proposalList] = await Promise.all([
@@ -15617,6 +15706,7 @@ export default function App(): React.JSX.Element {
                     : {}),
                   ...(entry.autoContinue ? { autoContinue: true } : {}),
                   ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
+                  ...(entry.kickoff ? { kickoff: true } : {}),
                   ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
                   ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
                   ...(entry.steered ? { steered: true } : {}),
@@ -15641,6 +15731,11 @@ export default function App(): React.JSX.Element {
         // History is a convenience; a failed load just starts the chat empty.
         historyLoadedRef.current.delete(bot.name)
       }
+      // Settled either way (batch BF): the kickoff gate opens — on a
+      // failed load the chat starts empty by design, so the kickoff
+      // may proceed against that empty history.
+      historyAppliedRef.current.add(bot.name)
+      setHistoryEpoch((epoch) => epoch + 1)
     }
   }, [])
 
@@ -16421,7 +16516,18 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'notice') {
         setMessages((prev) => ({
           ...prev,
-          [botName]: appendSystem(prev[botName] ?? [], event.message)
+          [botName]: event.kickoff
+            ? [
+                ...(prev[botName] ?? []),
+                {
+                  kind: 'message',
+                  role: 'system',
+                  text: event.message,
+                  at: new Date().toISOString(),
+                  kickoff: true
+                } as ChatItem
+              ]
+            : appendSystem(prev[botName] ?? [], event.message)
         }))
       } else if (event.type === 'approval_request') {
         setApprovals((prev) => {
@@ -16526,13 +16632,29 @@ export default function App(): React.JSX.Element {
       if (event.type === 'url') {
         setLoginRuns((prev) => {
           const run =
-            prev[key] ?? { target: account, active: true, url: null, message: null, ok: null }
+            prev[key] ??
+            {
+              target: account,
+              active: true,
+              url: null,
+              message: null,
+              ok: null,
+              startedByBot: null
+            }
           return { ...prev, [key]: { ...run, url: event.url } }
         })
       } else if (event.type === 'done') {
         setLoginRuns((prev) => {
           const run =
-            prev[key] ?? { target: account, active: false, url: null, message: null, ok: null }
+            prev[key] ??
+            {
+              target: account,
+              active: false,
+              url: null,
+              message: null,
+              ok: null,
+              startedByBot: null
+            }
           return {
             ...prev,
             [key]: { ...run, active: false, message: event.message, ok: event.ok }
@@ -17222,7 +17344,17 @@ export default function App(): React.JSX.Element {
   const currentTarget: LoginTarget | null = current
     ? { provider: current.agent, name: current.account }
     : null
-  const currentLogin = currentTarget ? (loginRuns[loginKeyOf(currentTarget)] ?? null) : null
+  // The chat-docked login panel belongs to the bot that started the
+  // run (batch BF, BE §K3-2): a run keyed to the shared account but
+  // begun by another bot — or from the Accounts page — never docks
+  // here. The Accounts page reads loginRuns directly and is unscoped.
+  const currentLoginRun = currentTarget
+    ? (loginRuns[loginKeyOf(currentTarget)] ?? null)
+    : null
+  const currentLogin =
+    current && currentLoginRun && currentLoginRun.startedByBot === current.name
+      ? currentLoginRun
+      : null
   const currentApprovals = current ? (approvals[current.name] ?? []) : []
   const currentQuestions = current ? (questions[current.name] ?? []) : []
   const currentRules = current ? (rules[current.name] ?? []) : []
@@ -17355,16 +17487,33 @@ export default function App(): React.JSX.Element {
   // until both are ready; when an install or a sign-in completes, the
   // changed inputs re-run this effect and the flow carries on by
   // itself (Orca's install strip behavior, v1.4.268).
+  //
+  // Batch BF: it also waits for the bot's journal history to settle
+  // (historyAppliedRef) — see that ref for the orphaning race.
   const selectedFirstRun = current?.firstRun ?? false
   const selectedName = current?.name ?? null
   const selectedAgentReady =
     current != null && agentAvailability[current.agent]?.installed === true
   const selectedLoggedIn = current?.loginStatus.loggedIn ?? false
   useEffect(() => {
-    if (selectedName && selectedFirstRun && selectedAgentReady && selectedLoggedIn) {
+    if (
+      selectedName &&
+      selectedFirstRun &&
+      selectedAgentReady &&
+      selectedLoggedIn &&
+      // The bot's journal history must be settled first (batch BF):
+      // the kickoff's live line may not beat the history load.
+      historyAppliedRef.current.has(selectedName)
+    ) {
       void window.manta.kickoffBot(selectedName)
     }
-  }, [selectedName, selectedFirstRun, selectedAgentReady, selectedLoggedIn])
+  }, [
+    selectedName,
+    selectedFirstRun,
+    selectedAgentReady,
+    selectedLoggedIn,
+    historyEpoch
+  ])
 
   // The settings shell edits the selected bot; switching bots re-seeds
   // its fields, so a half-typed rename never leaks across bots. (The
@@ -17604,7 +17753,7 @@ export default function App(): React.JSX.Element {
         // already running, the panel docked in its chat. The account
         // was created a moment ago, so it cannot be signed in yet.
         const target: LoginTarget = { provider: bot.agent, name: bot.account }
-        beginLoginRun(target)
+        beginLoginRun(target, bot.name)
         try {
           await window.manta.startLogin(bot.name)
         } catch (err) {
@@ -17838,10 +17987,17 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const beginLoginRun = (target: LoginTarget): void => {
+  const beginLoginRun = (target: LoginTarget, startedByBot: string | null): void => {
     setLoginRuns((prev) => ({
       ...prev,
-      [loginKeyOf(target)]: { target, active: true, url: null, message: null, ok: null }
+      [loginKeyOf(target)]: {
+        target,
+        active: true,
+        url: null,
+        message: null,
+        ok: null,
+        startedByBot
+      }
     }))
   }
 
@@ -17889,12 +18045,21 @@ export default function App(): React.JSX.Element {
   const handleLogin = async (): Promise<void> => {
     if (!current || !currentTarget) return
     // A live run for this account: the click focuses its open panel
-    // instead of silently doing nothing (batch AA).
-    if (loginRuns[loginKeyOf(currentTarget)]?.active) {
+    // instead of silently doing nothing (batch AA). A run another
+    // surface started is adopted first — the owner is here now, so
+    // the live card docks into this bot's chat (batch BF).
+    const liveRun = loginRuns[loginKeyOf(currentTarget)]
+    if (liveRun?.active) {
+      if (liveRun.startedByBot !== current.name) {
+        setLoginRuns((prev) => ({
+          ...prev,
+          [loginKeyOf(currentTarget)]: { ...liveRun, startedByBot: current.name }
+        }))
+      }
       focusLoginPanel(currentTarget)
       return
     }
-    beginLoginRun(currentTarget)
+    beginLoginRun(currentTarget, current.name)
     focusLoginPanel(currentTarget)
     try {
       await window.manta.startLogin(current.name)
@@ -17909,7 +18074,7 @@ export default function App(): React.JSX.Element {
       focusLoginPanel(target)
       return
     }
-    beginLoginRun(target)
+    beginLoginRun(target, null)
     focusLoginPanel(target)
     try {
       await window.manta.startAccountLogin(target)
@@ -17986,6 +18151,7 @@ export default function App(): React.JSX.Element {
       // the folder, so dropping the old key and letting the new name's
       // history load restores the same conversation.
       historyLoadedRef.current.delete(newName)
+      historyAppliedRef.current.delete(newName)
       setMessages((prev) => {
         const next = { ...prev }
         delete next[oldName]
@@ -18052,6 +18218,7 @@ export default function App(): React.JSX.Element {
       setView('chat')
       setDeleteConfirm(false)
       historyLoadedRef.current.delete(botName)
+      historyAppliedRef.current.delete(botName)
       setMessages((prev) => {
         const next = { ...prev }
         delete next[botName]
@@ -19770,7 +19937,7 @@ export default function App(): React.JSX.Element {
       toast.success(translate('Bot「{name}」を作成しました', { name: bot.name }))
       if (proposal && proposal.account === null) {
         const target: LoginTarget = { provider: bot.agent, name: bot.account }
-        beginLoginRun(target)
+        beginLoginRun(target, bot.name)
         try {
           await window.manta.startLogin(bot.name)
         } catch (err) {
@@ -20222,6 +20389,28 @@ export default function App(): React.JSX.Element {
   )
 
   /**
+   * The main find's scope (batch BF, BE §K3-1): the hook is a single
+   * App-level instance, so without a reset an open bar — focused by
+   * the FindBar's autoFocus, carrying its old query — followed the
+   * owner into the next bot's first conversation. Orca keeps find
+   * state per chat surface, closed by default; the single hook gets
+   * the same scoping by resetting whenever the surface it serves
+   * changes: another bot, a side chat opening or closing, a group
+   * opening or closing.
+   */
+  const mainFindScope = `${selectedName ?? ''}\n${currentChatId ?? ''}\n${activeGroupId ?? ''}`
+  const mainFindScopeRef = useRef(mainFindScope)
+  useEffect(() => {
+    if (mainFindScopeRef.current === mainFindScope) return
+    mainFindScopeRef.current = mainFindScope
+    mainFind.setOpen(false)
+    mainFind.setQuery('')
+    // The reset is keyed on the scope alone; the hook's setters are
+    // re-created every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mainFindScope])
+
+  /**
    * The 新着 divider (batch R): the first transcript row past the
    * point the owner last saw this bot. The seen point is recorded
    * in transcript rows when the owner leaves the bot (the switch
@@ -20237,6 +20426,15 @@ export default function App(): React.JSX.Element {
     if (seen === undefined || seen <= 0 || seen >= transcriptItems.length) return -1
     return seen
   })()
+
+  /**
+   * The conversation's first kickoff row (batch BF): it renders as a
+   * bare timestamp, later kickoffs as labeled dividers (KickoffRow).
+   * -1 while the journal holds no kickoff line.
+   */
+  const firstKickoffIndex = transcriptItems.findIndex(
+    (item) => item.kind === 'message' && item.kickoff === true
+  )
 
   /**
    * The selected bot's settings, one implementation for two hosts
@@ -23798,6 +23996,13 @@ export default function App(): React.JSX.Element {
                         key={index}
                         note={item.tidyUp}
                         onOpenReview={() => current && setTidyReviewBot(current.name)}
+                      />
+                    ) : item.kickoff ? (
+                      <KickoffRow
+                        key={index}
+                        item={item}
+                        first={index === firstKickoffIndex}
+                        botName={current.name}
                       />
                     ) : item.hostTurn ? (
                       <div key={index} data-host-turn={item.hostTurn}>
