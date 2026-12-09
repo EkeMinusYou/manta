@@ -1338,3 +1338,37 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 - QA run-all（VM、scaffold）：small-fix 0 / needs-batch 0 / real-machine-only 1（従来からの journey (e)）/ explained 22 — 基準維持。
 - Mac での `npm run build`（typecheck 込み）を通し、コミット＋push、高速署名で /Applications 入れ替え、codesign --verify と asar grep で検証する（手順は orca-watch-state.md の前回記録と同じ）。
 - 出荷（2026-12-09）：Manta commit `e1f02b5`（push 済み）。Mac build 緑、electron-builder＋sign-local（herdr 経由）で /Applications 入れ替え、codesign --verify --deep --strict 通過、asar 展開 grep で新文言（handedBack の wake 文）を確認済み。状態は 部分のまま（実機の実アイテムでの往復は未確認）。
+## 51. 使用量ポップオーバー／帯の収束ラウンド2（2026-12-09、バッチAY）
+
+所有者の左右スクリーンショット（Manta ポップオーバー vs Orca ポップオーバー、2026-12-09）への応答。AQ（§42）で寄せたはずの使用量面に、実アカウントの形でしか見えない乖離が残っていた：詳細タブの行解剖学、クレジットの置き場と整形、帯の先行要素、そしてバーの色。いずれも Orca ソース（clone 606041d2d）で検証してから写した。対象外は従来どおり UI 言語と使用済み／残りの既定（どちらも設定であってデザインではない）。
+
+### ALIGN — 実装
+
+- **項目1 ポップオーバー行の解剖学**：Orca の UsageRow はアカウント1行（アイコンチップ＋名前・プラン＋最速リセット caption）で、モードが本文を切り替える。verbose（詳細）は名前の下に DetailMetric 行（窓ごと：10px ラベル＋28×5 の小バー＋11px の値）、compact はヘッダー右に1行要約（見出し窓のリセットラベル or 緊急 scoped フラグ＋30×5 バー＋値）。Manta の AQ 形（全窓を全幅バーで常時展開）は廃し、行クリックでその場に展開する形にした。展開先は項目2の詳細ボディ（Orca の ProviderPanel 相当）で、設定→アカウントの UsageBlock と同じ部品を共有する。
+- **項目2 リセットクレジットの置き場と整形**：app-server の credits は extra usage として詳細ボディ内の「クレジット」節でのみ「利用可能 {整形済み} クレジット」と出る。整形は formatCreditCount（Intl・小数0桁）で、所有者の実残高 61554.562883 は「61,555」になる — 生の小数はどの面にも出ない（旧キー「クレジット残高：{amount}」はカタログから除去し、新キー「クレジット」「利用可能 {amount} クレジット」に置換、カタログは 1214→1215/側）。リセットクレジットは詳細ボディのヘッダーブロック（名前の下）に文形「{count} 回のリセットが利用可能」＋「次は {duration} 後に期限切れ」。消費ボタンは従来どおり移植しない（OWNER-DECISION、§42）。帯では extra usage が有効（いずれかの窓 ≥99.5%）なときだけ整形済みクレジットが付く。
+- **項目3 帯の解剖学**：Orca の StatusBarProviderSegment はプロバイダーアイコン（12px）先行で名前テキストを持たない。Manta の帯はアカウント全件を並べる形（§42 の記録済み適応）を保ちつつ、アイコン先行に寄せ、アカウント名は同プロバイダーの2件目以降を区別するときだけ出す。見出しは最もタイトな窓（usageTightestWindow）のミニバー（48×6）＋窓ごとのセクションを「·」連結。帯の形はポップオーバーの密度モードと連動する（Orca の StatusBarUsageMode と同じ駆動）。
+- **項目6 バーの色**：色表は下記に固定する。plain が既定で、health を渡すのは詳細カード内（詳細ボディ＋設定→アカウントのブロック）だけ。幅は表示モード（使用済み／残り）に従い、トーンは決して反転しない（生の used% が決める、§42 の AQ 規則を色にも拡張）。
+
+### 色表（Orca usage-health-tone.ts／usage-meter.tsx の逐語移植）
+
+| 面 | fill | track |
+|---|---|---|
+| 詳細カード以外すべて（帯・ポップオーバー行・メトリクス・要約） | plain：`bg-muted-foreground/40` | `bg-muted` |
+| 詳細カード内（tone="health"）healthy（生 used <80） | `bg-emerald-600 dark:bg-emerald-500` | 面による（ポップオーバーは `bg-muted`、埋め込みカードは `bg-foreground/10`） |
+| 詳細カード内 warning（生 used ≥80） | `bg-yellow-600 dark:bg-yellow-500` | 同上 |
+| 詳細カード内 urgent（生 used ≥90） | `bg-red-500` | 同上 |
+
+- AN/AQ が帯に置いた琥珀色のバーと琥珀色のテキスト（「最も悪い窓が帯の色を決める」形）は Orca に存在しない適応だったため、本バッチで superseded とする。帯はどの水準でも無彩色（plain）で、色づくのは詳細カード内のバーだけ。
+
+### 記録（実装なし）
+
+- **項目4 Codex 窓の完全性 — データであってデザインではない**：所有者の Manta で Codex アカウントに週間窓しか出なかった件。読み取り経路（getAccountUsage → app-server → codexClassifiedWindows）を全形状で追跡し、300分 primary は session 窓として落ちないことをフィクスチャで証明した（300＋10080 の両順序、300のみ、10080のみ）。分類規則（300→session／10080→weekly、±1 許容、不明な長さは位置スロット）は Orca の codex-rate-limit-window-classification.ts と同一。つまり所有者の実アカウントは単一窓のペイロードを返しており、1窓入れば1窓出る — 落としてもいないし作ってもいない。
+- **項目5 「使用量の詳細と履歴」の遷移先**：Orca の handleUsageDetails は設定の 'stats' ペイン（転写ログ走査で作る使用量統計／履歴ビュー）を開く。Manta には使用量履歴ストアが無いため、フッター行を持たない differs を維持する（履歴ストアの新設は本バッチの範囲外）。
+- **Antigravity アイコン**：帯とポップオーバーのプロバイダーアイコンで、Antigravity はブランドグリフではなく汎用の4点スパークル（`M12 1l2.5 8.5L23 12l-8.5 2.5L12 23l-2.5-8.5L1 12l8.5-2.5L12 1z`）で代用している（Claude はブランド色付きグリフ、Codex は OpenAI グリフを保持）。実グリフの入手が別途必要で、形の代用であることをここに記録する。
+
+### 検証
+
+- driver-batchAY（新規）45/45：項目4の読み取り経路（偽 app-server 全形状）、項目2＋6 の共有トーン／整形（生% 80/90 の境界、plain は全水準で無彩色、formatCreditCount が 61554.562883 を「61,555」にし生小数を出さない）、Claude OAuth の scoped フラグ、配線ピン（行解剖学・帯のアイコン先行と複数アカウント規則・旧キー不在・消費ボタンの不在）。
+- 再ピン：カタログ総数 1214→1215 を18ドライバ（AD/AF/AG/AH/AI/AL/AM/AN/AO/AQ/AR/AS/AT/AU/AV/AW/AX/Y）の主張箇所すべてに個別編集で反映。driver-batchAN はキー一覧と詳細解剖（UsageDetailsBody＋tone="health"、クラスは usage-display.ts）を、driver-batchAQ は共有行スライス（UsageDetailsBody＋shared トーンヘルパー）を、driver-batchT は帯ピン（usageWorstPercent 削除→ usageTightestWindow）を、それぞれ新しい実物へ再ピンした。capture-batchAQ はクレジット文の確認を展開済み詳細ボディへ再照準した。
+- 全回帰・キャプチャ・リグ・QA の集計は batchAY-result.md に残す。
+- 状態は 部分：実機での実アカウント（複数 Codex＋クレジット保有）のポップオーバー／帯の目視で閉じる。

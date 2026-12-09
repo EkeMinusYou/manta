@@ -58,6 +58,14 @@ export interface UsageWindow {
   resetsAt: string | null
   /** The provider's own status word for the window, when it has one. */
   status: string | null
+  /**
+   * A window that limits one model (Claude's scoped weeklies,
+   * the overage announcement), never the provider's primary pool
+   * (batch AY; Orca's isScopedUsageWindow). Headline selection on
+   * the compact surfaces skips scoped windows; the details form
+   * lists every window regardless.
+   */
+  scoped: boolean
 }
 
 export interface AccountUsage {
@@ -205,7 +213,11 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
         label: claudeWindowLabels()[type] ?? type,
         usedPercent: window.usedPercent,
         resetsAt: window.resetsAt,
-        status: window.status
+        status: window.status,
+        // The session and weekly announcements are the primary
+        // pools; every other announced type scopes to a model or
+        // to overage (batch AY).
+        scoped: type !== 'five_hour' && type !== 'seven_day'
       })),
     plan: null,
     resetCredits: null,
@@ -251,7 +263,11 @@ function usageResetIso(value: unknown): string | null {
 }
 
 /** One window of the OAuth usage response (`utilization` is already a percent). */
-function claudeOAuthWindow(raw: unknown, label: string): UsageWindow | null {
+function claudeOAuthWindow(
+  raw: unknown,
+  label: string,
+  scoped = false
+): UsageWindow | null {
   if (!isRecord(raw)) return null
   const percent =
     typeof raw['utilization'] === 'number'
@@ -264,7 +280,8 @@ function claudeOAuthWindow(raw: unknown, label: string): UsageWindow | null {
     label,
     usedPercent: Math.min(100, Math.max(0, Math.round(percent))),
     resetsAt: usageResetIso(raw['resets_at']),
-    status: null
+    status: null,
+    scoped
   }
 }
 
@@ -321,7 +338,8 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
       if (name === '') continue
       const window = claudeOAuthWindow(
         { utilization: limit['percent'], resets_at: limit['resets_at'] },
-        t('週間（{model}）', { model: name })
+        t('週間（{model}）', { model: name }),
+        true
       )
       if (window) {
         windows.push(window)
@@ -338,7 +356,7 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
   ]
   for (const [field, model, label] of topLevelScoped) {
     if (scopedModels.has(model)) continue
-    const window = claudeOAuthWindow(data[field], label)
+    const window = claudeOAuthWindow(data[field], label, true)
     if (window) {
       windows.push(window)
       scopedModels.add(model)
@@ -390,7 +408,8 @@ function codexWindow(
         typeof resetsAt === 'number' && resetsAt > 0
           ? new Date(resetsAt * 1000).toISOString()
           : null,
-      status: null
+      status: null,
+      scoped: false
     },
     durationMins: typeof duration === 'number' && Number.isFinite(duration) ? duration : null
   }
@@ -470,7 +489,8 @@ function codexIndividualLimitWindow(raw: unknown): UsageWindow | null {
       typeof resetsAt === 'number' && resetsAt > 0
         ? new Date(resetsAt * 1000).toISOString()
         : null,
-    status: null
+    status: null,
+    scoped: false
   }
 }
 

@@ -141,7 +141,11 @@ import {
 } from '@shared/dispatch-chat'
 import { formatElapsedDuration, formatShortTimeAgo } from '@shared/short-time-ago'
 import {
+  formatCreditCount,
   getDisplayedUsagePercentage,
+  getUsageHealthTone,
+  usageBarClass,
+  type UsageBarTone,
   type UsagePercentageDisplay
 } from '@shared/usage-display'
 import type { UpdateSnapshot } from '@shared/update-status'
@@ -7436,43 +7440,269 @@ function usageWindowSegment(
   return [window.label, status, ahead].filter(Boolean).join(' ')
 }
 
-/** The credit-balance line the usage surfaces append (batch AN). */
-function usageCreditBalanceText(balance: { amount: number; unlimited: boolean }): string {
-  return translate('クレジット残高：{amount}', {
-    amount: balance.unlimited ? translate('無制限') : String(balance.amount)
-  })
-}
-
-/** A usage reading's worst window: the highest known percentage. */
-function usageWorstPercent(usage: AccountUsage): number | null {
-  let worst: number | null = null
-  for (const window of usage.windows) {
-    if (window.usedPercent !== null) {
-      worst = worst === null ? window.usedPercent : Math.max(worst, window.usedPercent)
-    }
-    if (window.status === 'rejected') worst = 100
+/**
+ * The provider glyphs (batch AY; Orca's ProviderIcon — the Claude
+ * and OpenAI marks ported verbatim from provider-icons.tsx, MIT).
+ * Orca's Antigravity mark is a raster favicon; Manta draws the
+ * Gemini sparkle as a vector in its place.
+ */
+function ProviderIcon(props: {
+  provider: AgentKind
+  size?: number
+}): React.JSX.Element {
+  const size = props.size ?? 13
+  if (props.provider === 'codex') {
+    return (
+      <svg
+        fill="currentColor"
+        fillRule="evenodd"
+        height={size}
+        width={size}
+        viewBox="0 0 24 24"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+        className="shrink-0"
+      >
+        <path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z" />
+      </svg>
+    )
   }
-  return worst
+  if (props.provider === 'antigravity') {
+    return (
+      <svg
+        fill="currentColor"
+        height={size}
+        width={size}
+        viewBox="0 0 24 24"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+        className="shrink-0"
+      >
+        <path d="M12 1l2.5 8.5L23 12l-8.5 2.5L12 23l-2.5-8.5L1 12l8.5-2.5L12 1z" />
+      </svg>
+    )
+  }
+  return (
+    <svg
+      height={size}
+      width={size}
+      viewBox="0 0 24 24"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path
+        d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"
+        fill="#D97757"
+        fillRule="nonzero"
+      />
+    </svg>
+  )
 }
 
 /**
- * One account's window rows in the details form (batch AN; shared
- * by Settings → Accounts' UsageBlock and the strip popover's
- * verbose rows since batch AQ — one usage system, not two): each
- * window's label, a full-width bar and its percent. Health tones
- * always follow consumption (the raw used percent: emerald under
- * 80, yellow from 80, red from 90 or on rejection); the fill WIDTH
- * and the number follow the owner's display mode (batch AQ; Orca's
- * split, exactly). Below the windows, the reset-credit block —
- * the available count and the next expiry, Orca's roster wording —
- * and the credit balance. The consume action Orca puts next to
- * the credits is NOT here: spending a reset credit is the owner's
- * call, never a surface default (BENCHMARK §42, OWNER-DECISION).
+ * One usage bar (batch AY; Orca's UsageBar). The track stays
+ * neutral; the fill is the DISPLAYED percent, while its COLOR is
+ * the tone's business: 'plain' (the default — muted grey) on every
+ * surface except a provider's details card, which passes 'health'
+ * and colors the fill by the RAW used percent. The saturated
+ * green/amber fills Manta used to give the strip and the popover
+ * at every level were never Orca's (BENCHMARK §51).
  */
-function UsageWindowRows(props: {
+function UsageBar(props: {
+  usedPercent: number
+  display: UsagePercentageDisplay
+  tone?: UsageBarTone
+  className?: string
+  trackClassName?: string
+}): React.JSX.Element {
+  return (
+    <span
+      data-usage-bar
+      className={cn(
+        'block overflow-hidden rounded-full',
+        props.trackClassName ?? 'bg-muted',
+        props.className
+      )}
+    >
+      <span
+        className={cn(
+          'block h-full rounded-full transition-all duration-300',
+          usageBarClass(props.usedPercent, props.tone ?? 'plain')
+        )}
+        style={{
+          width: `${getDisplayedUsagePercentage(props.usedPercent, props.display)}%`
+        }}
+      />
+    </span>
+  )
+}
+
+/** A window's consumption as surfaces rank it: a rejection reads as spent. */
+function usageEffectivePercent(window: UsageWindow): number | null {
+  if (window.status === 'rejected') return 100
+  return window.usedPercent
+}
+
+/**
+ * The tightest window of a reading (batch AY; Orca's
+ * getTightestUsageSection): the most-consumed window, ranked by
+ * the RAW used percent even when the display reads remaining.
+ * `primaryOnly` skips scoped (per-model) windows — the roster
+ * headline's scope; the strip's mini bar ranks every window.
+ */
+function usageTightestWindow(
+  usage: AccountUsage,
+  primaryOnly: boolean
+): UsageWindow | null {
+  let best: UsageWindow | null = null
+  let bestPercent = -1
+  for (const window of usage.windows) {
+    if (primaryOnly && window.scoped) continue
+    const percent = usageEffectivePercent(window)
+    if (percent === null) continue
+    if (percent > bestPercent) {
+      best = window
+      bestPercent = percent
+    }
+  }
+  return best
+}
+
+/** The most-consumed scoped window at or above 90% (Orca's urgent scoped flag). */
+function usageUrgentScopedWindow(usage: AccountUsage): UsageWindow | null {
+  let best: UsageWindow | null = null
+  let bestPercent = -1
+  for (const window of usage.windows) {
+    if (!window.scoped) continue
+    const percent = usageEffectivePercent(window)
+    if (percent === null || percent < 90) continue
+    if (percent > bestPercent) {
+      best = window
+      bestPercent = percent
+    }
+  }
+  return best
+}
+
+/**
+ * The collapsed verbose row's metric line (batch AY; Orca's
+ * DetailMetric row in UsageRosterPanel): one inline mini segment
+ * per window — a small label, a 28×5 PLAIN bar, the value — never
+ * the full-width labeled bars batch AQ rendered here. What the
+ * 詳細/コンパクト tabs switch is exactly this: verbose carries
+ * these metrics under the name; compact carries the one-line
+ * summary at the header's right (UsageRowSummary).
+ */
+function UsageDetailMetrics(props: {
+  usage: AccountUsage
+  display: UsagePercentageDisplay
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+      {props.usage.windows.map((window) => {
+        // Only a REPORTED percent becomes a metric: a rejection
+        // announcement that carried none must not fabricate a
+        // number here (its state reads in the details body).
+        if (window.usedPercent === null) return null
+        const percent = window.usedPercent
+        return (
+          <span key={window.label} className="flex shrink-0 items-center gap-1.5">
+            <span className="text-[10px] text-muted-foreground">{window.label}</span>
+            <UsageBar
+              usedPercent={percent}
+              display={props.display}
+              className="h-[5px] w-7"
+            />
+            <span className="text-[11px] tabular-nums">
+              {getDisplayedUsagePercentage(percent, props.display)}%
+            </span>
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * The compact row's right-aligned summary (batch AY; Orca's
+ * UsageRosterRowSummary): the headline window's reset label — or,
+ * while the headline is not itself urgent, the urgent scoped
+ * window's flag — then the headline's PLAIN bar and value. The
+ * headline is the tightest PRIMARY window; scoped windows never
+ * stand in for it.
+ */
+function UsageRowSummary(props: {
   usage: AccountUsage
   now: number
   display: UsagePercentageDisplay
+}): React.JSX.Element | null {
+  const { usage, now, display } = props
+  const headline = usageTightestWindow(usage, true)
+  if (!headline) return null
+  if (headline.usedPercent === null) {
+    // A rejection that reported no percent: the summary carries
+    // the state, never an invented number.
+    return (
+      <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
+        {headline.status === 'rejected'
+          ? translate('上限に達しています')
+          : (headline.status ?? '')}
+      </span>
+    )
+  }
+  const headlinePercent = usageEffectivePercent(headline) ?? 0
+  const scoped =
+    getUsageHealthTone(headlinePercent) !== 'urgent'
+      ? usageUrgentScopedWindow(usage)
+      : null
+  const resetDuration =
+    !scoped && headline.resetsAt !== null && Date.parse(headline.resetsAt) > now
+      ? usageResetDuration(headline.resetsAt, now)
+      : null
+  return (
+    <span className="ml-auto flex shrink-0 items-center gap-2">
+      {scoped ? (
+        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+          {scoped.label}{' '}
+          {getDisplayedUsagePercentage(usageEffectivePercent(scoped) ?? 0, display)}%
+        </span>
+      ) : resetDuration ? (
+        <span className="shrink-0 text-2xs text-muted-foreground">{resetDuration}</span>
+      ) : null}
+      <UsageBar
+        usedPercent={headlinePercent}
+        display={display}
+        className="h-[5px] w-[30px]"
+      />
+      <span className="w-9 shrink-0 text-right text-[12px] font-medium tabular-nums">
+        {getDisplayedUsagePercentage(headlinePercent, display)}%
+      </span>
+    </span>
+  )
+}
+
+/**
+ * One account's details form (batch AY; Orca's ProviderPanel —
+ * the provider details card the roster row drills into, and the
+ * shape Settings → Accounts' UsageBlock shares): the reset-credit
+ * block under the identity (the available count and the next
+ * expiry, Orca's sentence form), then one section per window —
+ * the label with its own reset caption, the value, and a
+ * full-width HEALTH bar under it (this card is the one surface
+ * whose fills are colored, by the raw used percent) — then the
+ * pay-as-you-go credits section, whose balance renders through
+ * formatCreditCount ("61,555"), never as the raw decimal the
+ * app-server sent. The consume action Orca puts next to the
+ * credits is NOT here: spending a reset credit is the owner's
+ * call, never a surface default (BENCHMARK §42, OWNER-DECISION).
+ */
+function UsageDetailsBody(props: {
+  usage: AccountUsage
+  now: number
+  display: UsagePercentageDisplay
+  /** The bar track: the popover's panel takes Orca's bg-muted; a card-embedded block takes bg-foreground/10. */
+  trackClassName?: string
 }): React.JSX.Element {
   const { usage, now, display } = props
   const creditExpiry =
@@ -7480,72 +7710,74 @@ function UsageWindowRows(props: {
       ? usageResetDuration(usage.resetCreditExpiresAt, now)
       : null
   return (
-    <>
+    <div className="flex flex-col gap-3">
+      {(usage.resetCredits !== null || creditExpiry !== null) && (
+        <div className="text-[11px] leading-4 text-muted-foreground">
+          {usage.resetCredits !== null && (
+            <div>
+              {translate('レート制限リセットが{count}回利用可能', {
+                count: usage.resetCredits
+              })}
+            </div>
+          )}
+          {creditExpiry !== null && (
+            <div className="text-muted-foreground/80">
+              {translate('次は {duration} 後に期限切れ', { duration: creditExpiry })}
+            </div>
+          )}
+        </div>
+      )}
       {usage.windows.map((window) => {
-        const effective =
-          window.status === 'rejected' ? 100 : (window.usedPercent ?? 0)
-        const warn = effective >= 80
-        const urgent = effective >= 90
-        const shownPercent =
-          window.usedPercent !== null
-            ? getDisplayedUsagePercentage(window.usedPercent, display)
-            : effective
-        const duration = usageResetDuration(window.resetsAt, now)
+        const percent = usageEffectivePercent(window)
+        const caption =
+          window.resetsAt !== null && Date.parse(window.resetsAt) > now
+            ? usageResetDuration(window.resetsAt, now)
+            : null
         return (
-          <div key={window.label} className="flex items-center gap-2">
-            <span className="w-14 shrink-0 text-2xs leading-4 text-muted-foreground">
-              {window.label}
-            </span>
-            <span className="h-1.5 min-w-10 flex-1 overflow-hidden rounded-full bg-foreground/10">
-              <span
-                className={cn(
-                  'block h-full rounded-full',
-                  urgent
-                    ? 'bg-red-500'
-                    : warn
-                      ? 'bg-yellow-600 dark:bg-yellow-500'
-                      : 'bg-emerald-600 dark:bg-emerald-500'
-                )}
-                style={{
-                  width: `${Math.min(100, Math.max(0, shownPercent))}%`
-                }}
+          <div key={window.label} className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="min-w-0 truncate">
+                <span className="font-semibold text-foreground">{window.label}</span>
+                {caption ? (
+                  <span className="text-muted-foreground">
+                    {' · '}
+                    {translate('{duration}後にリセット', { duration: caption })}
+                  </span>
+                ) : null}
+              </span>
+              <span className="shrink-0 font-semibold text-foreground tabular-nums">
+                {window.status === 'rejected'
+                  ? translate('上限に達しています')
+                  : percent !== null
+                    ? `${getDisplayedUsagePercentage(percent, display)}%`
+                    : (window.status ?? '')}
+              </span>
+            </div>
+            {percent !== null && (
+              <UsageBar
+                usedPercent={percent}
+                display={display}
+                tone="health"
+                className="h-[6px] w-full"
+                trackClassName={props.trackClassName}
               />
-            </span>
-            <span
-              className={cn(
-                'shrink-0 text-2xs leading-4',
-                urgent
-                  ? 'font-medium text-red-600 dark:text-red-400'
-                  : warn
-                    ? 'font-medium text-amber-600 dark:text-amber-400'
-                    : 'text-muted-foreground'
-              )}
-            >
-              {window.status === 'rejected'
-                ? translate('上限に達しています')
-                : window.usedPercent !== null
-                  ? `${shownPercent}%`
-                  : (window.status ?? '')}
-              {duration ? ` · ${duration}` : ''}
-            </span>
+            )}
           </div>
         )
       })}
-      {usage.resetCredits !== null && (
-        <span className="text-2xs leading-4 text-muted-foreground">
-          {translate('レート制限リセットが{count}回利用可能', {
-            count: usage.resetCredits
-          })}</span>
-      )}
-      {creditExpiry !== null && (
-        <span className="text-2xs leading-4 text-muted-foreground">
-          {translate('次は {duration} 後に期限切れ', { duration: creditExpiry })}</span>
-      )}
       {usage.creditBalance !== null && (
-        <span className="text-2xs leading-4 text-muted-foreground">
-          {usageCreditBalanceText(usage.creditBalance)}</span>
+        <div className="space-y-1">
+          <div className="font-medium text-foreground">{translate('クレジット')}</div>
+          <div className="text-muted-foreground">
+            {usage.creditBalance.unlimited
+              ? translate('無制限')
+              : translate('利用可能 {amount} クレジット', {
+                  amount: formatCreditCount(usage.creditBalance.amount)
+                })}
+          </div>
+        </div>
       )}
-    </>
+    </div>
   )
 }
 
@@ -7588,16 +7820,11 @@ function UsageBlock(props: {
     // Batch AN: the menu's one line carries every window's own
     // segment (percent + its reset duration), the strip's form —
     // not the worst percent with some other window's reset.
+    // Batch AY: the text itself stays uncolored at every level —
+    // Orca colors no usage text outside the details card's bars.
     if (usage.windows.length === 0) return null
-    const worst = usageWorstPercent(usage)
     return (
-      <span
-        className={
-          worst !== null && worst >= 80
-            ? 'text-amber-600 dark:text-amber-400'
-            : undefined
-        }
-      >
+      <span>
         {usage.windows.map((window) => usageWindowSegment(window, now, display)).join(' · ')}
       </span>
     )
@@ -7617,7 +7844,12 @@ function UsageBlock(props: {
         <span className="text-2xs leading-4 text-muted-foreground">
           {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
       )}
-      <UsageWindowRows usage={usage} now={now} display={display} />
+      <UsageDetailsBody
+        usage={usage}
+        now={now}
+        display={display}
+        trackClassName="bg-foreground/10"
+      />
       <button
         type="button"
         className="self-start text-2xs leading-4 text-muted-foreground underline-offset-2 hover:underline"
@@ -7755,69 +7987,101 @@ function usageUnitLabel(display: UsagePercentageDisplay): string {
 }
 
 /**
- * One account's strip segment group (batch AQ; Orca's
- * ProviderSegment anatomy): the account's identity, ONE mini bar
- * for its tightest window, then every window's own segment
- * (percent + its own reset duration). The bar's fill follows the
- * display mode; its ≥80% amber warning (batch AN's recorded
- * adaptation) and the segment emphasis keep following consumption.
+ * One window's strip segment text (batch AY; Orca's WindowLabel):
+ * the percent and the window's own reset duration (or its name
+ * when the provider names no reset). The compact density renders
+ * the value bright with its unit smaller and faded, the rest
+ * muted; the verbose density renders the bare text. Neither form
+ * colors the text — Orca's strip carries no amber at any level
+ * (the ≥80% rule there drives chip retention under width
+ * pressure, a layout Manta does not have).
+ */
+function UsageStripSegmentText(props: {
+  window: UsageWindow
+  now: number
+  display: UsagePercentageDisplay
+  compact: boolean
+}): React.JSX.Element {
+  const { window, now, display } = props
+  // The percent form needs a REPORTED percent; a percent-less
+  // window (a bare status announcement) keeps the text form.
+  const percent = window.usedPercent
+  if (percent === null) {
+    return (
+      <span className="tabular-nums">{usageWindowSegment(window, now, display)}</span>
+    )
+  }
+  const duration = usageResetDuration(window.resetsAt, now)
+  const rest = duration ?? window.label
+  const shown = getDisplayedUsagePercentage(percent, display)
+  if (!props.compact) {
+    return <span className="tabular-nums">{`${shown}% ${rest}`}</span>
+  }
+  return (
+    <span className="tabular-nums">
+      <span className="text-foreground">
+        {shown}
+        <span className="text-[0.82em] opacity-70">%</span>
+      </span>
+      <span className="text-muted-foreground">{` ${rest}`}</span>
+    </span>
+  )
+}
+
+/**
+ * One account's strip segment group (batch AY; Orca's
+ * ProviderSegment anatomy): the PROVIDER ICON leads (12px) — no
+ * provider or account name text at all when the provider has a
+ * single account in the roster; the account's own label joins
+ * only when a second account of the same provider must be told
+ * apart (Orca's strip carries one segment per provider — its
+ * active account — and tells accounts apart by label in its
+ * account rows; Manta's account-global strip keeps every account
+ * and borrows that label for exactly the multi-account case).
+ * Then ONE mini bar for the tightest window (48×6, PLAIN fill —
+ * the strip is never colored, at any level) and every window's
+ * own segment joined by '·'. The segment form follows the
+ * popover's density mode, as Orca's StatusBarUsageMode drives
+ * both surfaces. Batch AN/AQ's amber bar and amber text here are
+ * superseded (BENCHMARK §51).
  */
 function UsageAccountSegments(props: {
   entry: UsageRosterEntry
   now: number
   display: UsagePercentageDisplay
+  mode: UsagePopoverMode
+  showAccountName: boolean
 }): React.JSX.Element {
   const { entry, now, display } = props
   const usage = entry.usage
-  const worst = usageWorstPercent(usage)
-  const worstWindow =
-    usage.windows.find(
-      (window) => window.usedPercent !== null && window.usedPercent === worst
-    ) ??
-    usage.windows.find((window) => window.status === 'rejected') ??
-    null
-  const fill =
-    worstWindow?.usedPercent != null
-      ? getDisplayedUsagePercentage(worstWindow.usedPercent, display)
-      : (worst ?? 0)
+  const tightest = usageTightestWindow(usage, false)
   return (
     <span className="flex shrink-0 items-center gap-1.5">
-      <span className="text-muted-foreground">
-        {agentLabel(entry.account.provider)} ·{' '}
-        {entry.account.displayName ?? entry.account.name}
-      </span>
-      <span className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-foreground/10">
-        <span
-          className={cn(
-            'block h-full rounded-full',
-            worst !== null && worst >= 80 ? 'bg-amber-500' : 'bg-primary/60'
-          )}
-          style={{ width: `${Math.min(100, Math.max(0, fill))}%` }}
+      <ProviderIcon provider={entry.account.provider} size={12} />
+      {props.showAccountName && (
+        <span className="text-muted-foreground">
+          {entry.account.displayName ?? entry.account.name}
+        </span>
+      )}
+      {tightest && (
+        <UsageBar
+          usedPercent={usageEffectivePercent(tightest) ?? 0}
+          display={display}
+          className="h-[6px] w-[48px] shrink-0"
         />
-      </span>
+      )}
       <span className="flex shrink-0 items-center gap-1.5">
-        {usage.windows.map((window, index) => {
-          const warn =
-            (window.usedPercent !== null && window.usedPercent >= 80) ||
-            window.status === 'rejected'
-          const isWorst = worstWindow === window
-          return (
-            <span key={window.label} className="flex shrink-0 items-center gap-1.5">
-              {index > 0 && <span className="text-muted-foreground">·</span>}
-              <span
-                className={cn(
-                  warn
-                    ? 'font-medium text-amber-600 dark:text-amber-400'
-                    : isWorst
-                      ? 'font-medium text-foreground'
-                      : 'text-muted-foreground'
-                )}
-              >
-                {usageWindowSegment(window, now, display)}
-              </span>
-            </span>
-          )
-        })}
+        {usage.windows.map((window, index) => (
+          <span key={window.label} className="flex shrink-0 items-center gap-1.5">
+            {index > 0 && <span className="text-muted-foreground">·</span>}
+            <UsageStripSegmentText
+              window={window}
+              now={now}
+              display={display}
+              compact={props.mode === 'compact'}
+            />
+          </span>
+        ))}
       </span>
     </span>
   )
@@ -7857,14 +8121,21 @@ function usageSoonestResetCaption(usage: AccountUsage, now: number): string | nu
 }
 
 /**
- * One account's row in the usage popover (batch AQ; Orca's
- * UsageRow converged onto Manta's account-first shape): identity
- * (agent · plan · account, the selected bot's account checked —
- * Orca's active-account mark, mapped to the bot whose chat the
- * strip sits under), then the state or the windows. Verbose lists
- * every window through UsageWindowRows; compact carries the
- * strip's own segment summary. An account whose read failed shows
- * Orca's unfetchable row: the plain fact plus a sign-in action.
+ * One account's row in the usage popover (batch AY; Orca's
+ * UsageRow, converged onto Manta's account-first roster): the
+ * provider icon in its bordered chip, the name (agent · plan,
+ * plus the account's own label only when the provider has a
+ * second account to tell apart — the strip's rule), the current
+ * bot's account checked (batch AQ's mapping of Orca's
+ * active-account mark), then the mode's own body: verbose carries
+ * the soonest-reset caption in the header and the inline metric
+ * line under the name; compact carries the one-line summary at
+ * the header's right. A row with details EXPANDS in place on
+ * click — Orca drills into the provider details submenu; the
+ * popover's in-place form shows the same ProviderPanel body
+ * (UsageDetailsBody) under the row, chevron turned down. An
+ * account whose read failed shows Orca's unfetchable row: the
+ * plain fact plus a sign-in action.
  */
 function UsagePopoverRow(props: {
   entry: UsageRosterEntry
@@ -7872,49 +8143,77 @@ function UsagePopoverRow(props: {
   now: number
   display: UsagePercentageDisplay
   mode: UsagePopoverMode
+  showAccountName: boolean
   onSignInAccount: (account: AccountSummary) => void
 }): React.JSX.Element {
   const { entry, now, display, mode } = props
   const usage = entry.usage
+  const [expanded, setExpanded] = useState(false)
   const isCurrent =
     entry.account.provider === props.bot.agent &&
     entry.account.name === props.bot.account
-  const soonest = mode === 'verbose' ? usageSoonestResetCaption(usage, now) : null
-  return (
-    <div className="flex flex-col gap-1 px-3.5 py-2.5">
-      <div className="flex items-center gap-2">
-        {isCurrent ? (
-          <Check className="size-3.5 shrink-0 text-foreground" />
-        ) : (
-          <span className="size-3.5 shrink-0" />
-        )}
-        <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
-          {agentLabel(entry.account.provider)}
-          {usage.plan ? (
-            <span className="font-normal text-muted-foreground"> · {usage.plan}</span>
-          ) : null}
+  const expandable =
+    usage.windows.length > 0 || usage.resetCredits !== null || usage.creditBalance !== null
+  const soonest =
+    mode === 'verbose' && !expanded ? usageSoonestResetCaption(usage, now) : null
+  const header = (
+    <>
+      {isCurrent ? (
+        <Check className="size-3.5 shrink-0 text-foreground" />
+      ) : (
+        <span className="size-3.5 shrink-0" />
+      )}
+      <span className="flex size-5 shrink-0 items-center justify-center rounded-md border border-border bg-secondary">
+        <ProviderIcon provider={entry.account.provider} size={13} />
+      </span>
+      <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+        {agentLabel(entry.account.provider)}
+        {usage.plan ? (
+          <span className="font-normal text-muted-foreground"> · {usage.plan}</span>
+        ) : null}
+        {props.showAccountName && (
           <span className="font-normal text-muted-foreground">
             {' '}
             · {entry.account.displayName ?? entry.account.name}
           </span>
-        </span>
-        {soonest && (
-          <span className="shrink-0 text-[11px] text-muted-foreground">{soonest}</span>
         )}
-        {mode === 'compact' && usage.windows.length > 0 && (
-          <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
-            {usage.windows
-              .map((window) => usageWindowSegment(window, now, display))
-              .join(' · ')}
-          </span>
-        )}
-      </div>
+      </span>
+      {soonest && (
+        <span className="shrink-0 text-[11px] text-muted-foreground">{soonest}</span>
+      )}
+      {mode === 'compact' && usage.windows.length > 0 && (
+        <UsageRowSummary usage={usage} now={now} display={display} />
+      )}
+      {expandable && (
+        <ChevronRight
+          className={cn(
+            'size-3.5 shrink-0 text-muted-foreground transition-transform',
+            expanded && 'rotate-90'
+          )}
+        />
+      )}
+    </>
+  )
+  return (
+    <div className="flex flex-col gap-1 px-3.5 py-2.5">
+      {expandable ? (
+        <button
+          type="button"
+          className="flex w-full items-center gap-2.5 text-left"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {header}
+        </button>
+      ) : (
+        <div className="flex items-center gap-2.5">{header}</div>
+      )}
       {usage.source === 'unavailable' && (
-        <span className="pl-6 text-[11px] text-muted-foreground">
+        <span className="pl-[52px] text-[11px] text-muted-foreground">
           {translate('このプロバイダーには使用量の読み取りがありません')}</span>
       )}
       {usage.source === 'error' && (
-        <div className="flex items-center gap-2 pl-6">
+        <div className="flex items-center gap-2 pl-[52px]">
           <span className="min-w-0 text-[11px] break-words text-muted-foreground">
             {translate('使用量を取得できません')}</span>
           <button
@@ -7926,19 +8225,18 @@ function UsagePopoverRow(props: {
         </div>
       )}
       {usage.source === 'session' && usage.windows.length === 0 && (
-        <span className="pl-6 text-[11px] text-muted-foreground">
+        <span className="pl-[52px] text-[11px] text-muted-foreground">
           {translate('使用量はまだ取得できていません（会話すると更新されます）')}</span>
       )}
-      {mode === 'verbose' && usage.windows.length > 0 && (
-        <div className="flex flex-col gap-1 pl-6">
-          <UsageWindowRows usage={usage} now={now} display={display} />
+      {mode === 'verbose' && !expanded && usage.windows.length > 0 && (
+        <div className="pl-[52px]">
+          <UsageDetailMetrics usage={usage} display={display} />
         </div>
       )}
-      {mode === 'compact' && usage.resetCredits !== null && (
-        <span className="pl-6 text-[11px] text-muted-foreground">
-          {translate('レート制限リセットが{count}回利用可能', {
-            count: usage.resetCredits
-          })}</span>
+      {expanded && (
+        <div className="pt-1.5 pl-[52px]">
+          <UsageDetailsBody usage={usage} now={now} display={display} />
+        </div>
       )}
     </div>
   )
@@ -7960,20 +8258,16 @@ function UsagePopoverBody(props: {
   bot: BotSummary
   now: number
   refreshing: boolean
+  mode: UsagePopoverMode
+  onModeChange: (mode: UsagePopoverMode) => void
+  providerCounts: Map<AgentKind, number>
   onRefresh: () => void
   onOpenAccounts: () => void
   onSignInAccount: (account: AccountSummary) => void
 }): React.JSX.Element {
   const { display, onChangeDisplay } = useContext(UsageDisplayContext)
-  const [mode, setMode] = useState<UsagePopoverMode>(storedUsagePopoverMode)
-  const changeMode = (next: UsagePopoverMode): void => {
-    setMode(next)
-    try {
-      window.localStorage.setItem(USAGE_POPOVER_MODE_KEY, next)
-    } catch {
-      // The density lives for the run only.
-    }
-  }
+  const mode = props.mode
+  const changeMode = props.onModeChange
   return (
     <div className="usage-popover w-full text-xs">
       <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
@@ -8043,6 +8337,7 @@ function UsagePopoverBody(props: {
             now={props.now}
             display={display}
             mode={mode}
+            showAccountName={(props.providerCounts.get(entry.account.provider) ?? 0) > 1}
             onSignInAccount={props.onSignInAccount}
           />
         ))}
@@ -8177,6 +8472,25 @@ function UsageStrip(props: {
   const { entries, refreshing, refresh, now } = useUsageRoster(
     `${bot.agent}/${bot.account}/${props.accountLabel}`
   )
+  // The density is one choice for both surfaces (batch AY; Orca's
+  // StatusBarUsageMode drives the popover rows and the strip's
+  // segment form alike), persisted where batch AQ put it.
+  const [mode, setMode] = useState<UsagePopoverMode>(storedUsagePopoverMode)
+  const changeMode = (next: UsagePopoverMode): void => {
+    setMode(next)
+    try {
+      window.localStorage.setItem(USAGE_POPOVER_MODE_KEY, next)
+    } catch {
+      // The density lives for the run only.
+    }
+  }
+  const providerCounts = new Map<AgentKind, number>()
+  for (const entry of entries ?? []) {
+    providerCounts.set(
+      entry.account.provider,
+      (providerCounts.get(entry.account.provider) ?? 0) + 1
+    )
+  }
   const [popoverOpen, setPopoverOpen] = useState(false)
   // Opening the popover re-reads the roster (Orca refreshes on
   // open too) — renames and fresh windows are never a cadence
@@ -8211,6 +8525,8 @@ function UsageStrip(props: {
                       entry={entry}
                       now={now}
                       display={display}
+                      mode={mode}
+                      showAccountName={(providerCounts.get(entry.account.provider) ?? 0) > 1}
                     />
                   ))}
                 </>
@@ -8229,6 +8545,9 @@ function UsageStrip(props: {
                 bot={bot}
                 now={now}
                 refreshing={refreshing}
+                mode={mode}
+                onModeChange={changeMode}
+                providerCounts={providerCounts}
                 onRefresh={() => refresh(true)}
                 onOpenAccounts={() => {
                   setPopoverOpen(false)
@@ -8250,7 +8569,7 @@ function UsageStrip(props: {
           title={translate('使用量の詳細を開く')}
           onClick={props.onOpenUsage}
         >
-          <Gauge className="size-3.5 shrink-0" />
+          <ProviderIcon provider={bot.agent} size={12} />
           <span className="shrink-0">
             {agentLabel(bot.agent)} · {props.accountLabel}
           </span>
