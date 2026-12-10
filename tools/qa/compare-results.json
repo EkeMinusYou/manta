@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T20:25:18.622Z",
+  "generatedAt": "2026-12-10T02:26:39.619Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -62,7 +62,7 @@
       "fact": "Effort (reasoning depth) picker",
       "orca": {
         "value": "yes — reasoning effort is part of the agent-session options",
-        "evidence": "src/shared/agent-session/options/codex-message-compiler.ts"
+        "evidence": "src/shared/agent-session/options/claude-agent-teams-option-catalog.test.ts"
       },
       "manta": {
         "value": "yes — effort chip next to the model chip (batch M)",

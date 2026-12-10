@@ -1299,6 +1299,10 @@
    and quotes take the chat token family. */
 .markdown {
   overflow-wrap: anywhere;
+  /* Chat prose line height (batch BI): Orca's transcript prose
+     measures a fixed 20px; the row's leading-relaxed ratio read
+     21.125px on the same text in the paired rig. */
+  line-height: 20px;
 }
 
 .markdown > :first-child {
@@ -1426,6 +1430,7 @@
 
 .markdown a {
   color: var(--chat-link);
+  text-decoration: underline;
   text-underline-offset: 2px;
 }
 

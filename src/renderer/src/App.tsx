@@ -56,6 +56,7 @@ import {
   Info,
   KeyRound,
   Laptop,
+  ListChecks,
   ListFilter,
   ListTodo,
   Loader2,
@@ -173,6 +174,7 @@ import { truncateGraphemes } from '@shared/text-truncate'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { needsYouFold } from '@shared/needs-you-fold'
+import { visibleWithOverflow } from '@shared/list-overflow'
 import { botSetupFacts, botSetupProgress } from '@shared/bot-setup-progress'
 import {
   botGroupFaces,
@@ -191,12 +193,14 @@ import {
 } from '@shared/item-comment'
 import {
   panelAutomationRows,
+  upcomingShort,
   visiblePanelAutomationRows
 } from '@shared/panel-automations'
 import {
   LOOK_AROUND_EVERY_CHOICES,
   SUGGESTION_LIMITS,
   lookAroundSupported,
+  lookedDay,
   suggestionLinkLabel,
   type LookAroundEvery
 } from '@shared/look-around'
@@ -261,7 +265,7 @@ import {
   DialogTitle
 } from '@renderer/components/ui/dialog'
 import { cn } from '@renderer/lib/class-names'
-import { isDefaultSideChatTitle, setLocale, t as translate, useLocale } from '@renderer/lib/i18n'
+import { getLocale, isDefaultSideChatTitle, setLocale, t as translate, useLocale } from '@renderer/lib/i18n'
 import {
   addOpenTab,
   cycleConversationTab,
@@ -2956,6 +2960,11 @@ function MessageActions(props: {
   at?: string
   /** Set this message as the composer's reply target (batch AM). */
   onReply?: () => void
+  /** Batch BI: the latest assistant response keeps its controls in
+   * flow (Orca's NativeChatAgentControls); earlier rows stay hover-only. */
+  alwaysVisible?: boolean
+  /** Batch BI: Orca's agent controls carry a scroll-this-message-to-top button. */
+  scrollToTop?: boolean
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = (): void => {
@@ -2968,15 +2977,22 @@ function MessageActions(props: {
       .catch(() => undefined)
   }
   return (
-    <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+    <div
+      className={cn(
+        'flex h-5 items-center gap-1 -ml-[5px]',
+        props.alwaysVisible
+          ? 'opacity-100'
+          : 'opacity-0 transition-opacity group-hover:opacity-100'
+      )}
+    >
       <button
         type="button"
         aria-label={translate('メッセージをコピー')}
         title={translate('コピー')}
         onClick={copy}
-        className="flex size-5 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+        className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
       >
-        {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+        {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
       </button>
       {props.onReply && (
         <button
@@ -2984,13 +3000,27 @@ function MessageActions(props: {
           aria-label={translate('返信')}
           title={translate('返信')}
           onClick={props.onReply}
-          className="flex size-5 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+          className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
         >
-          <Reply className="size-3" />
+          <Reply className="size-3.5" />
+        </button>
+      )}
+      {props.scrollToTop && (
+        <button
+          type="button"
+          aria-label={translate('このメッセージを一番上までスクロールします')}
+          title={translate('このメッセージを一番上までスクロールします')}
+          onClick={(event) => {
+            const row = event.currentTarget.closest('.group')
+            if (row instanceof HTMLElement) row.scrollIntoView({ block: 'start' })
+          }}
+          className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+        >
+          <ArrowUp className="size-3.5" />
         </button>
       )}
       {props.at && (
-        <span className="text-xs text-chat-foreground-faint">{formatTime(props.at)}</span>
+        <span className="text-xs text-chat-foreground-faint tabular-nums">{formatTime(props.at)}</span>
       )}
     </div>
   )
@@ -4363,6 +4393,19 @@ function shortAge(at: number): string {
   return formatShortTimeAgo(at, Date.now(), translate('今'))
 }
 
+/** A snoozed item's wake time, in Orca's row form. */
+function snoozeTimeLabel(until: number): string {
+  const now = Date.now()
+  const locale = getLocale() === 'ja' ? 'ja-JP' : 'en-US'
+  const sameDay = new Date(until).toDateString() === new Date(now).toDateString()
+  const options: Intl.DateTimeFormatOptions = sameDay
+    ? { hour: 'numeric', minute: '2-digit' }
+    : until - now < 6 * 24 * 60 * 60_000
+      ? { weekday: 'short', hour: 'numeric', minute: '2-digit' }
+      : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+  return new Intl.DateTimeFormat(locale, options).format(until)
+}
+
 type BotAttention =
   | 'approval'
   | 'question'
@@ -4730,22 +4773,48 @@ type PanelTab = 'activity' | 'chats'
  */
 function PanelSection(props: {
   title: string
-  summary?: number
+  summary?: React.ReactNode
+  folded?: boolean
+  onToggleFold?: () => void
+  actions?: React.ReactNode
   children: React.ReactNode
 }): React.JSX.Element {
+  const heading = (
+    <>
+      <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
+        {props.title}
+      </h3>
+      {props.summary !== undefined && (!props.onToggleFold || props.folded) && (
+        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+          {props.summary}
+        </span>
+      )}
+      {props.onToggleFold &&
+        (props.folded ? (
+          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+        ) : (
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+        ))}
+    </>
+  )
   return (
     <section className="flex flex-col gap-0.5" aria-label={props.title}>
       <div className="flex h-7 min-w-0 items-center gap-1 pr-2 pl-2">
-        <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
-          {props.title}
-        </h3>
-        {props.summary !== undefined && (
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-            {props.summary}
-          </span>
+        {props.onToggleFold ? (
+          <button
+            type="button"
+            aria-expanded={!props.folded}
+            onClick={props.onToggleFold}
+            className="flex min-w-0 items-center gap-1 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            {heading}
+          </button>
+        ) : (
+          heading
         )}
+        {props.actions && <span className="ml-auto flex shrink-0 items-center gap-1">{props.actions}</span>}
       </div>
-      <div className="flex flex-col">{props.children}</div>
+      {!props.folded && <div className="flex flex-col">{props.children}</div>}
     </section>
   )
 }
@@ -4757,9 +4826,12 @@ function PanelSection(props: {
  */
 function PanelRow(props: {
   glyph: React.ReactNode
+  number?: string
   title: string
+  titleMuted?: boolean
   detail?: string
   trailing?: string
+  unseen?: boolean
   onClick?: () => void
   /**
    * Quick actions overlaid at the row's top right on hover or
@@ -4775,8 +4847,23 @@ function PanelRow(props: {
       <span className="flex h-5 w-4 shrink-0 items-center justify-center">
         {props.glyph}
       </span>
+      {props.number && (
+        <span
+          className="shrink-0 pr-1.5 text-[13px] leading-5 text-muted-foreground tabular-nums"
+          style={{
+            minWidth: `calc(${Math.max(1, props.number.replace(/^#/, '').length)}ch + 0.375rem)`
+          }}
+        >
+          {props.number}
+        </span>
+      )}
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] leading-5 text-foreground">
+        <span
+          className={cn(
+            'block truncate text-[13px] leading-5',
+            props.titleMuted ? 'text-muted-foreground' : 'text-foreground'
+          )}
+        >
           {props.title}
         </span>
         {props.detail && (
@@ -4785,21 +4872,22 @@ function PanelRow(props: {
           </span>
         )}
       </span>
-      {props.trailing && (
+      {(props.unseen || props.trailing) && (
         <span
           className={cn(
-            'shrink-0 text-xs text-muted-foreground tabular-nums',
+            'flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums',
             props.hoverActions &&
               'group-hover/item:invisible group-has-[:focus-visible]/item:invisible'
           )}
         >
+          {props.unseen && <span data-unseen="" className="size-1.5 rounded-full bg-foreground" />}
           {props.trailing}
         </span>
       )}
     </>
   )
   const className =
-    'group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent'
+    'group/item flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent'
   if (!props.onClick) {
     return <div className={className}>{body}</div>
   }
@@ -4877,10 +4965,10 @@ function itemStatusLabels(): Record<BotItemStatus, string> {
   return {
     planned: translate('予定'),
     working: translate('進行中'),
-    waiting: translate('待ち'),
-    needs_you: translate('対応待ち'),
+    waiting: translate('待機中'),
+    needs_you: translate('対応が必要'),
     done: translate('完了'),
-    canceled: translate('キャンセル')
+    canceled: translate('キャンセル済み')
   }
 }
 
@@ -4892,13 +4980,13 @@ function itemGroups(): {
   foldedByDefault: boolean
 }[] {
   return [
-    { id: 'needs_you', label: translate('対応待ち'), foldedByDefault: false },
+    { id: 'needs_you', label: translate('対応が必要'), foldedByDefault: false },
     { id: 'working', label: translate('進行中'), foldedByDefault: false },
-    { id: 'waiting', label: translate('待ち'), foldedByDefault: false },
+    { id: 'waiting', label: translate('待機中'), foldedByDefault: false },
     { id: 'planned', label: translate('予定'), foldedByDefault: true },
     { id: 'snoozed', label: translate('スヌーズ中'), foldedByDefault: true },
-    { id: 'stale', label: translate('停滞'), foldedByDefault: true },
-    { id: 'closed', label: translate('完了・終了'), foldedByDefault: true }
+    { id: 'stale', label: translate('停滞中'), foldedByDefault: true },
+    { id: 'closed', label: translate('クローズ'), foldedByDefault: true }
   ]
 }
 
@@ -5169,6 +5257,10 @@ function ItemsBoard(props: {
   seenNames?: string[]
   boardKey?: string
   emptyText?: string
+  /** Batch BI: the single-bot panel owns the filter in its header;
+   * when these are supplied the board renders no filter row. */
+  needsYouOnly?: boolean
+  onNeedsYouOnlyChange?: (value: boolean) => void
   /** Rows name their owning bot (a merged board's #numbers repeat across stores). */
   showOwnerName?: boolean
 }): React.JSX.Element {
@@ -5183,7 +5275,13 @@ function ItemsBoard(props: {
   const [needsYouExpanded, setNeedsYouExpanded] = useState(false)
   /** Batch AR (SW-03): the panel items filter — Orca's BotItemFilter
    * reduced to its single-owner part, the Needs you only toggle. */
-  const [needsYouOnly, setNeedsYouOnly] = useState(false)
+  const [localNeedsYouOnly, setLocalNeedsYouOnly] = useState(false)
+  const needsYouOnly = props.needsYouOnly ?? localNeedsYouOnly
+  const setNeedsYouOnly = (value: boolean): void => {
+    props.onNeedsYouOnlyChange?.(value)
+    if (props.needsYouOnly === undefined) setLocalNeedsYouOnly(value)
+  }
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set())
   const [folded, setFolded] = useState<ReadonlySet<string>>(
     () => new Set(itemGroups().filter((group) => group.foldedByDefault).map((g) => g.id))
   )
@@ -5194,6 +5292,11 @@ function ItemsBoard(props: {
     ? items.filter((item) => item.group === 'needs_you')
     : items
   const needsYouItemCount = items.filter((item) => item.group === 'needs_you').length
+  const allClear =
+    items.length > 0 &&
+    props.asks.length === 0 &&
+    !needsYouOnly &&
+    !items.some((item) => item.group === 'needs_you' || item.group === 'working')
 
   /** The walk an open takes: board order under the current filter. */
   const walkOf = (): string[] =>
@@ -5269,6 +5372,7 @@ function ItemsBoard(props: {
     setExpandedAskKey(null)
     setNeedsYouExpanded(false)
     setNeedsYouOnly(false)
+    setExpandedGroups(new Set())
   }, [props.boardKey ?? bot.name])
 
   // Opening the board marks the bot's items seen (batch AH, AE #12;
@@ -5293,13 +5397,14 @@ function ItemsBoard(props: {
         <div className="px-2 text-xs leading-4 text-destructive">
           {translate('項目の記録に読み取れない行が')}{surface?.corruptCount} {translate("件あります（記録は保護のため\n          書き込みを停止しています）")}</div>
       )}
+      {props.onNeedsYouOnlyChange === undefined && (
       <div className="flex items-center gap-1.5 px-2" data-items-filter="">
         {needsYouOnly && (
           <span className="flex h-6 items-center gap-1 rounded-md border border-input bg-background pr-1 pl-2 text-xs text-foreground">
-            {translate('対応待ちのみ')}
+            {translate('対応が必要なもののみ')}
             <button
               type="button"
-              aria-label={translate('対応待ちのみ')}
+              aria-label={translate('対応が必要なもののみ')}
               onClick={() => setNeedsYouOnly(false)}
               className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
             >
@@ -5329,7 +5434,7 @@ function ItemsBoard(props: {
               checked={needsYouOnly}
               onCheckedChange={(checked) => setNeedsYouOnly(checked === true)}
             >
-              {translate('対応待ちのみ')}
+              {translate('対応が必要なもののみ')}
               <span className="ml-auto pl-4 text-xs text-muted-foreground tabular-nums">
                 {needsYouItemCount + props.asks.length}
               </span>
@@ -5337,6 +5442,17 @@ function ItemsBoard(props: {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
+      )}
+      {allClear && (
+        <div className="px-2 py-1.5 text-xs leading-4 text-muted-foreground">
+          {translate('対応が必要な項目はありません')}
+        </div>
+      )}
+      {needsYouOnly && items.length > 0 && shownItems.length === 0 && props.asks.length === 0 && (
+        <div className="px-2 py-1.5 text-xs leading-4 text-muted-foreground">
+          {translate('対応が必要な項目はありません。')}
+        </div>
+      )}
       {itemGroups().map((group) => {
         const groupItems = shownItems.filter((item) => item.group === group.id)
         const groupAsks = group.id === 'needs_you' ? props.asks : []
@@ -5372,9 +5488,23 @@ function ItemsBoard(props: {
               .filter((row) => row.ask && askFold.visible.has(row.key))
               .map((row) => row.ask!)
           : []
+        const groupOverflow = askFold ? null : visibleWithOverflow(groupItems, 5)
         const shownGroupItems = askFold
           ? groupItems.filter((item) => askFold.visible.has(`item:${item.uid}`))
-          : groupItems
+          : expandedGroups.has(group.id)
+            ? groupItems
+            : (groupOverflow?.visible ?? groupItems)
+        const groupHidden = askFold
+          ? 0
+          : expandedGroups.has(group.id)
+            ? 0
+            : (groupOverflow?.hiddenCount ?? 0)
+        const groupTotal = groupItems.length + groupAsks.length
+        const groupUnseen = groupItems.filter((item) => item.unseen).length
+        const groupSummary =
+          group.id === 'closed' && groupUnseen > 0
+            ? `${groupTotal} · ${translate('新着 {count} 件', { count: groupUnseen })}`
+            : `${groupTotal}`
         const isFolded = folded.has(group.id)
         return (
           <section key={group.id} className="flex flex-col gap-0.5" aria-label={group.label}>
@@ -5390,17 +5520,19 @@ function ItemsBoard(props: {
               }
               className="flex h-7 min-w-0 items-center gap-1 px-2 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
             >
+              <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
+                {group.label}
+              </h3>
+              {isFolded && (
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {groupSummary}
+                </span>
+              )}
               {isFolded ? (
                 <ChevronRight className="size-3.5 text-muted-foreground" />
               ) : (
                 <ChevronDown className="size-3.5 text-muted-foreground" />
               )}
-              <h3 className="min-w-0 truncate text-xs font-semibold text-muted-foreground/80 select-none">
-                {group.label}
-              </h3>
-              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                {groupItems.length + groupAsks.length}
-              </span>
             </button>
             {!isFolded &&
               shownAsks.map((ask) => (
@@ -5416,40 +5548,28 @@ function ItemsBoard(props: {
               ))}
             {!isFolded &&
               shownGroupItems.map((item) => {
-                const rawDetailLine =
-                  item.status === 'needs_you' && item.question
-                    ? item.question.text
-                    : item.status === 'waiting' && item.wait
-                      ? item.wait.text
-                      : translate('担当: {value}', { value: itemAssigneeLabel(item, bot, props.allBots) })
-                const detailLine = props.showOwnerName
-                  ? `${storeOf(item)} · ${rawDetailLine}`
-                  : rawDetailLine
                 const open = item.status !== 'done' && item.status !== 'canceled'
                 return (
                   <div
                     key={item.uid}
                     className={
                       focusedUid === item.uid
-                        ? 'flex flex-col rounded-sm ring-2 ring-primary/60'
-                        : 'flex flex-col'
+                        ? 'flex flex-col rounded-md ring-2 ring-primary/60'
+                        : 'flex flex-col rounded-md'
                     }
                   >
                     <PanelRow
-                      glyph={
-                        <span className="relative flex">
-                          {itemGlyph(item)}
-                          {item.unseen && (
-                            <span
-                              data-unseen=""
-                              className="absolute -top-0.5 -right-1 size-1.5 rounded-full bg-primary"
-                            />
-                          )}
-                        </span>
+                      glyph={itemGlyph(item)}
+                      number={`#${item.number}`}
+                      title={item.title}
+                      titleMuted={item.group === 'closed'}
+                      detail={props.showOwnerName ? storeOf(item) : undefined}
+                      trailing={
+                        item.snoozed && item.snoozedUntil !== null
+                          ? translate('{when} まで', { when: snoozeTimeLabel(item.snoozedUntil) })
+                          : shortAge(item.lastActivityAt)
                       }
-                      title={`#${item.number} ${item.title}`}
-                      detail={detailLine}
-                      trailing={relativeAge(item.lastActivityAt)}
+                      unseen={item.unseen}
                       onClick={() => openItem(item.uid)}
                       hoverActions={
                         open ? (
@@ -5486,16 +5606,41 @@ function ItemsBoard(props: {
                 data-needs-you-more=""
                 className="self-start py-0.5 pr-2 pl-8 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
               >
-                {translate('あと {count} 件を表示', { count: askFold.hidden })}
+                {translate('さらに {count} 件を表示', { count: askFold.hidden })}
+              </button>
+            )}
+            {!isFolded && groupHidden > 0 && (
+              <button
+                type="button"
+                aria-expanded={false}
+                onClick={() =>
+                  setExpandedGroups((prev) => new Set(prev).add(group.id))
+                }
+                data-group-more={group.id}
+                className="self-start py-0.5 pr-2 pl-8 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                {translate('さらに {count} 件を表示', { count: groupHidden })}
               </button>
             )}
           </section>
         )
       })}
       {items.length === 0 && props.asks.length === 0 && (
-        <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
-          {props.emptyText ??
-            translate('項目はまだありません。{name} が何かを引き受けると、ここに表示されます。', { name: bot.name })}</div>
+        props.emptyText ? (
+          <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+            {props.emptyText}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-2 px-2 py-12 text-center">
+            <ListChecks className="size-4 text-muted-foreground" />
+            <span className="text-[13px] leading-5 font-medium text-foreground">
+              {translate('項目はまだありません')}
+            </span>
+            <span className="text-xs leading-4 text-muted-foreground">
+              {translate('{name} があなたのために何かを引き受けると、ここに表示されます。ボットが何をしているか、あなたに何をしてほしいかがわかります。', { name: bot.name })}
+            </span>
+          </div>
+        )
       )}
     </div>
   )
@@ -6213,9 +6358,11 @@ function PanelAutomations(props: {
   onLookNow: () => void
   onOpenSettingsPage: (page: BotSettingsPageId) => void
   onOpenAllAutomations: () => void
+  onNewAutomation: () => void
 }): React.JSX.Element {
   const behavior = useContext(ChatBehaviorContext)
   const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string>>(new Set())
+  const [folded, setFolded] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<ScheduleSummary | null>(null)
 
   // A hide lives only while the store still lists the row (Orca's
@@ -6259,7 +6406,8 @@ function PanelAutomations(props: {
     Date.now(),
     props.lookAround?.supported ? props.lookAround.setting.on : null
   )
-  const { visible, automationTotal, folds } = visiblePanelAutomationRows(rows)
+  const { visible, automationTotal, pausedCount, folds } = visiblePanelAutomationRows(rows)
+  const upcomingLocale = getLocale() === 'ja' ? 'ja-JP' : 'en-US'
   const hoverActions =
     'flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100'
 
@@ -6279,7 +6427,23 @@ function PanelAutomations(props: {
   )
 
   return (
-    <PanelSection title={translate('自動化')} summary={automationTotal}>
+    <PanelSection
+      title={translate('オートメーション')}
+      summary={automationTotal}
+      folded={folded}
+      onToggleFold={() => setFolded((value) => !value)}
+      actions={
+        <button
+          type="button"
+          aria-label={translate('新規オートメーション')}
+          title={translate('新規オートメーション')}
+          onClick={props.onNewAutomation}
+          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <Plus className="size-3.5" />
+        </button>
+      }
+    >
       <div data-panel-automations="">
         {visible.map((row) => {
           if (row.kind === 'tidy-up') {
@@ -6287,7 +6451,7 @@ function PanelAutomations(props: {
               <div
                 key={row.key}
                 data-automation-row="tidy-up"
-                className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                className="group flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent"
               >
                 <span className="flex h-5 w-4 shrink-0 items-center justify-center">
                   {row.on ? (
@@ -6303,13 +6467,6 @@ function PanelAutomations(props: {
                 >
                   <span className="block truncate text-[13px] leading-5 text-foreground">
                     {translate('メモリーを整理')}
-                  </span>
-                  <span className="block truncate text-xs leading-4 text-muted-foreground">
-                    {row.on
-                      ? props.upkeep?.setting.every === 'week'
-                        ? translate('毎週')
-                        : translate('毎晩')
-                      : translate('一時停止中')}
                   </span>
                 </button>
                 <span className={hoverActions}>
@@ -6350,24 +6507,15 @@ function PanelAutomations(props: {
             const look = props.lookAround
             const lookState = look?.state
             const lookRunning = lookState?.running ?? false
-            const lookDetail = props.bot.paused
-              ? translate('一時停止中')
-              : !row.on
-                ? translate('一時停止中')
-                : lookRunning
-                  ? translate('見回り中')
-                  : lookState?.limited
-                    ? translate('停止中')
-                    : lookState?.failure
-                      ? translate('失敗')
-                      : lookState?.nextAt
-                        ? `${translate('次回')} ${formatTime(new Date(lookState.nextAt).toISOString())} · ${lookAroundEveryShortLabel(look?.setting.every ?? 'every-4h')}`
-                        : `${translate('最初の会話のあと')} · ${lookAroundEveryShortLabel(look?.setting.every ?? 'every-4h')}`
+            const lookTrailing =
+              row.on && !props.bot.paused && lookState?.nextAt
+                ? upcomingShort(lookState.nextAt, Date.now(), upcomingLocale)
+                : undefined
             return (
               <div
                 key={row.key}
                 data-automation-row="look-around"
-                className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                className="group flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent"
               >
                 <span className="flex h-5 w-4 shrink-0 items-center justify-center">
                   {lookRunning ? (
@@ -6386,10 +6534,12 @@ function PanelAutomations(props: {
                   <span className="block truncate text-[13px] leading-5 text-foreground">
                     {translate('見回り')}
                   </span>
-                  <span className="block truncate text-xs leading-4 text-muted-foreground">
-                    {lookDetail}
-                  </span>
                 </button>
+                {lookTrailing && (
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                    {lookTrailing}
+                  </span>
+                )}
                 <span className={hoverActions}>
                   <button
                     type="button"
@@ -6441,24 +6591,12 @@ function PanelAutomations(props: {
           }
           const schedule = row.schedule
           const running = schedule.lastRunStatus === 'running'
-          const failed = schedule.lastRunStatus === 'failed'
-          const detail = [
-            scheduleTriggerLabel(schedule.trigger),
-            scheduleOriginLabel(schedule),
-            !schedule.enabled
-              ? translate('一時停止中')
-              : failed
-                ? translate('失敗')
-                : null
-          ]
-            .filter(Boolean)
-            .join(' · ')
           return (
             <div
               key={row.key}
               data-automation-row={row.kind}
               data-schedule-id={schedule.id}
-              className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+              className="group flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent"
             >
               <span className="flex h-5 w-4 shrink-0 items-center justify-center">
                 {row.kind === 'wait' ? (
@@ -6475,13 +6613,10 @@ function PanelAutomations(props: {
                 <span className="block truncate text-[13px] leading-5 text-foreground">
                   {schedule.name}
                 </span>
-                <span className="block truncate text-xs leading-4 text-muted-foreground">
-                  {detail}
-                </span>
               </button>
-              {schedule.enabled && schedule.nextRunAt && (
+              {schedule.enabled && row.nextAt !== null && (
                 <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                  {nextRunShort(schedule.nextRunAt)}
+                  {upcomingShort(row.nextAt, Date.now(), upcomingLocale)}
                 </span>
               )}
               {row.kind === 'wait' ? (
@@ -6561,9 +6696,14 @@ function PanelAutomations(props: {
             type="button"
             onClick={props.onOpenAllAutomations}
             data-automations-all=""
-            className="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-[13px] leading-5 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex min-h-7 w-full items-center justify-between gap-2 rounded-sm pr-2 pl-8 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
           >
-            {translate('すべての自動化（{count}）', { count: automationTotal })}
+            <span>
+              {translate('全 {count} 件のオートメーション', { count: automationTotal })}
+              {pausedCount > 0 &&
+                translate(' · {count} 件が一時停止中', { count: pausedCount })}
+            </span>
+            <ChevronRight className="size-3.5 shrink-0" />
           </button>
         )}
       </div>
@@ -6677,6 +6817,7 @@ function BotPanel(props: {
   onToggleUpkeep: (on: boolean) => void
   onOpenSettingsPage: (page: BotSettingsPageId) => void
   onOpenAllAutomations: () => void
+  onNewAutomation: () => void
   itemsSurface: BotItemsSurface | undefined
   allBots: BotSummary[]
   onItemsSurface: (botName: string, surface: BotItemsSurface) => void
@@ -6784,11 +6925,32 @@ function BotPanel(props: {
   // them (Orca's useNewSuggestions rule), so the dots and the badge
   // clear. The mark is keyed by the newest unseen suggestion, so a
   // fresh look's finds mark again.
-  const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
+  const [suggestionsFolded, setSuggestionsFolded] = useState(false)
   useEffect(() => {
-    setSuggestionsExpanded(false)
+    setSuggestionsFolded(false)
+  }, [bot.name])
+  const [panelNeedsYouOnly, setPanelNeedsYouOnly] = useState(false)
+  useEffect(() => {
+    setPanelNeedsYouOnly(false)
   }, [bot.name])
   const lookItems = props.lookAround?.items ?? []
+  const lastLookedAt = props.lookAround?.state.lastLookedAt ?? null
+  const lookedText = lastLookedAt
+    ? lookedDay(lastLookedAt, Date.now()) === 'today'
+      ? translate('{time} に見回り済み', {
+          time: formatTime(new Date(lastLookedAt).toISOString())
+        })
+      : lookedDay(lastLookedAt, Date.now()) === 'yesterday'
+        ? translate('昨日 {time} に見回り済み', {
+            time: formatTime(new Date(lastLookedAt).toISOString())
+          })
+        : translate('{time} に見回り済み', {
+            time: new Intl.DateTimeFormat(getLocale() === 'ja' ? 'ja-JP' : 'en-US', {
+              month: 'short',
+              day: 'numeric'
+            }).format(lastLookedAt)
+          })
+    : null
   const unseenLook = lookItems.filter(
     (item) => item.createdAt > (props.lookAround?.state.seenAt ?? 0)
   )
@@ -6879,21 +7041,7 @@ function BotPanel(props: {
         <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
         {props.tab === 'activity' && (
           <>
-            {props.gates.some((gate) => gate.status === 'pending') && (
-              <div className="flex flex-col gap-1.5">
-                <span className="px-2 text-xs font-medium text-muted-foreground">
-                  {translate('判断ゲート')}</span>
-                {props.gates
-                  .filter((gate) => gate.status === 'pending')
-                  .map((gate) => (
-                    <GateCard
-                      key={gate.id}
-                      gate={gate}
-                      onResolve={props.onResolveGate}
-                    />
-                  ))}
-              </div>
-            )}
+            <div className="sticky -top-3 z-10 bg-sidebar">
             <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
               <span className="relative shrink-0">
                 <BotAvatar
@@ -6922,11 +7070,39 @@ function BotPanel(props: {
                   {props.activity}
                 </span>
               </span>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={translate('絞り込み')}
+                    title={translate('絞り込み')}
+                    data-items-filter-button=""
+                    className="relative text-foreground"
+                  >
+                    <ListFilter />
+                    {panelNeedsYouOnly && (
+                      <span className="absolute top-1 right-1 size-1.5 rounded-full bg-foreground" />
+                    )}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuCheckboxItem
+                    checked={panelNeedsYouOnly}
+                    onCheckedChange={(checked) => setPanelNeedsYouOnly(checked === true)}
+                  >
+                    {translate('対応が必要なもののみ')}
+                    <span className="ml-auto pl-4 text-xs text-muted-foreground tabular-nums">
+                      {needsYouItems + props.asks.length}
+                    </span>
+                  </DropdownMenuCheckboxItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 variant="ghost"
                 size="icon-sm"
-                aria-label={translate('設定')}
-                title={translate('設定')}
+                aria-label={translate('ボットの設定…')}
+                title={translate('ボットの設定…')}
                 data-bot-panel-gear=""
                 onClick={props.onOpenSettings}
               >
@@ -6953,6 +7129,37 @@ function BotPanel(props: {
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
+            {panelNeedsYouOnly && (
+              <div className="flex items-center gap-1.5 px-2 pb-1" data-items-filter="">
+                <span className="flex h-6 items-center gap-1 rounded-md border border-input bg-background pr-1 pl-2 text-xs text-foreground">
+                  {translate('対応が必要なもののみ')}
+                  <button
+                    type="button"
+                    aria-label={translate('対応が必要なもののみ')}
+                    onClick={() => setPanelNeedsYouOnly(false)}
+                    className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              </div>
+            )}
+            </div>
+            {props.gates.some((gate) => gate.status === 'pending') && (
+              <div className="flex flex-col gap-1.5">
+                <span className="px-2 text-xs font-medium text-muted-foreground">
+                  {translate('判断ゲート')}</span>
+                {props.gates
+                  .filter((gate) => gate.status === 'pending')
+                  .map((gate) => (
+                    <GateCard
+                      key={gate.id}
+                      gate={gate}
+                      onResolve={props.onResolveGate}
+                    />
+                  ))}
+              </div>
+            )}
             <ItemsBoard
               bot={bot}
               surface={props.itemsSurface}
@@ -6962,6 +7169,8 @@ function BotPanel(props: {
               askActions={props.askActions}
               onOpenItem={(uid, walk, action) => setOpenItem({ uid, walk, action })}
               suspended={openItem !== null}
+              needsYouOnly={panelNeedsYouOnly}
+              onNeedsYouOnlyChange={setPanelNeedsYouOnly}
             />
             <PanelAutomations
               bot={bot}
@@ -6976,20 +7185,42 @@ function BotPanel(props: {
               onLookNow={props.onLookNow}
               onOpenSettingsPage={props.onOpenSettingsPage}
               onOpenAllAutomations={props.onOpenAllAutomations}
+              onNewAutomation={props.onNewAutomation}
             />
             {(lookItems.length > 0 || props.proposalEntries.length > 0) && (
               <PanelSection
                 title={translate('提案')}
                 summary={lookItems.length + props.proposalEntries.length}
+                folded={suggestionsFolded}
+                onToggleFold={() => setSuggestionsFolded((value) => !value)}
+                actions={
+                  props.lookAround?.supported ? (
+                    <span className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={translate('今すぐ見回り')}
+                        title={
+                          lookedText
+                            ? `${translate('今すぐ見回り')} — ${lookedText}`
+                            : translate('今すぐ見回り')
+                        }
+                        disabled={
+                          props.lookAround.state.running || bot.paused || !props.lookAround.setting.on
+                        }
+                        onClick={props.onLookNow}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+                      >
+                        <RefreshCw className="size-3.5" />
+                      </button>
+                    </span>
+                  ) : undefined
+                }
               >
-                {(suggestionsExpanded
-                  ? lookItems
-                  : lookItems.slice(0, SUGGESTION_LIMITS.shown)
-                ).map((suggestion) => (
+                {lookItems.map((suggestion) => (
                   <div
                     key={suggestion.id}
                     data-suggestion-row=""
-                    className="group flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                    className="group flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent"
                   >
                     <span className="flex h-5 w-4 shrink-0 items-center justify-center">
                       {suggestion.source === 'github' ? (
@@ -7005,22 +7236,14 @@ function BotPanel(props: {
                         </span>
                         {suggestion.createdAt >
                           (props.lookAround?.state.seenAt ?? 0) && (
-                          <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                          <span className="size-1.5 shrink-0 rounded-full bg-foreground" />
                         )}
                       </span>
-                      <span className="block truncate text-xs leading-4 text-muted-foreground">
-                        {suggestion.why}
-                      </span>
-                      {suggestion.link && (
-                        <span className="block truncate text-xs leading-4 text-muted-foreground">
-                          {suggestionLinkLabel(suggestion.link)}
-                        </span>
-                      )}
                     </span>
                     <span className="flex shrink-0 items-center gap-1 pt-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
                       <Button
                         size="xs"
-                        variant="outline"
+                        variant="ghost-on-accent"
                         onClick={() => props.onStartSuggestion(suggestion.id)}
                       >
                         {translate('開始')}
@@ -7037,21 +7260,10 @@ function BotPanel(props: {
                     </span>
                   </div>
                 ))}
-                {!suggestionsExpanded && lookItems.length > SUGGESTION_LIMITS.shown && (
-                  <button
-                    type="button"
-                    onClick={() => setSuggestionsExpanded(true)}
-                    className="px-2 py-1 text-left text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    {translate('他 {count} 件', {
-                      count: lookItems.length - SUGGESTION_LIMITS.shown
-                    })}
-                  </button>
-                )}
                 {props.proposalEntries.map((entry) => (
                   <div
                     key={entry.key}
-                    className="flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
+                    className="flex min-w-0 items-start gap-2 rounded-md px-2 py-1 hover:bg-accent"
                   >
                     <span className="flex h-5 w-4 shrink-0 items-center justify-center">
                       <NeedGlyph kind={entry.kind} />
@@ -10632,6 +10844,11 @@ function SideChatTranscript(props: {
   /** The find-in-chat current row (batch R), or null when no match is current. */
   findCurrentRow?: number | null
 }): React.JSX.Element {
+  const lastAssistantIndex = props.items.reduce(
+    (acc, item, index) =>
+      item.kind === 'message' && item.role === 'assistant' && item.text ? index : acc,
+    -1
+  )
   return (
     <>
       {props.items.map((item, index) => {
@@ -10739,11 +10956,7 @@ function SideChatTranscript(props: {
                   </div>
                 )}
               </div>
-              <MessageActions
-                text={item.text}
-                at={item.at}
-                onReply={props.onReply ? () => props.onReply?.(item) : undefined}
-              />
+              <MessageActions text={item.text} at={item.at} />
             </div>
           )
         }
@@ -10765,6 +10978,8 @@ function SideChatTranscript(props: {
                     text={item.text}
                     at={item.at}
                     onReply={props.onReply ? () => props.onReply?.(item) : undefined}
+                    alwaysVisible={index === lastAssistantIndex}
+                    scrollToTop
                   />
                 </>
               ) : props.busy ? (
@@ -12705,6 +12920,10 @@ function GroupView(props: {
   }, [props.lines, props.approvals, props.questions])
   const memberName = (botId?: string): string =>
     props.bots.find((bot) => bot.id === botId)?.name ?? 'Bot'
+  const lastAssistantLineIndex = props.lines.reduce(
+    (acc, line, index) => (line.role === 'assistant' && line.text ? index : acc),
+    -1
+  )
   // The room's members and the mention shapes the parser reads
   // (batch AI): draft, send and display all read mentions through
   // the one parser in shared/group-mentions.ts — the same reading
@@ -12965,17 +13184,7 @@ function GroupView(props: {
                       </div>
                     )}
                   </div>
-                  <MessageActions
-                    text={line.text}
-                    at={line.at}
-                    onReply={() =>
-                      setReplyTarget({
-                        author: 'user',
-                        label: null,
-                        excerpt: replyExcerpt(line.text)
-                      })
-                    }
-                  />
+                  <MessageActions text={line.text} at={line.at} />
                 </div>
                   )
                 })()
@@ -13001,6 +13210,8 @@ function GroupView(props: {
                   <MessageActions
                     text={line.text}
                     at={line.at}
+                    alwaysVisible={index === lastAssistantLineIndex}
+                    scrollToTop
                     onReply={() =>
                       setReplyTarget({
                         author: 'agent',
@@ -20903,6 +21114,14 @@ export default function App(): React.JSX.Element {
     (item) => item.kind === 'message' && item.kickoff === true
   )
 
+  /** Batch BI: the latest assistant response keeps its message
+   * controls in flow (Orca's NativeChatAgentControls rule). */
+  const lastAssistantIndex = transcriptItems.reduce(
+    (acc, item, index) =>
+      item.kind === 'message' && item.role === 'assistant' && item.text ? index : acc,
+    -1
+  )
+
   /**
    * The selected bot's settings, one implementation for two hosts
    * (batch AD; Orca's BotSettingsView in bot-settings-open.ts): the
@@ -24559,11 +24778,7 @@ export default function App(): React.JSX.Element {
                             </div>
                           )}
                         </div>
-                        <MessageActions
-                          text={item.text}
-                          at={item.at}
-                          onReply={() => beginReply(item)}
-                        />
+                        <MessageActions text={item.text} at={item.at} />
                       </div>
                     ) : item.role === 'assistant' ? (
                       <div
@@ -24583,6 +24798,8 @@ export default function App(): React.JSX.Element {
                               text={item.text}
                               at={item.at}
                               onReply={() => beginReply(item)}
+                              alwaysVisible={index === lastAssistantIndex}
+                              scrollToTop
                             />
                           </>
                         ) : currentBusy ? (
@@ -25471,7 +25688,7 @@ export default function App(): React.JSX.Element {
                             ? translate('一時停止中です')
                             : currentBusy
                               ? translate('応答中… Enter でキュー、⌘Enter で割り込み')
-                              : translate('{name} へのメッセージ', { name: current.name })
+                              : translate('何でも聞いてください、@ または /')
                       }
                       rows={2}
                       disabled={current.paused}
@@ -25511,13 +25728,13 @@ export default function App(): React.JSX.Element {
                       </button>
                       <button
                         type="button"
-                        className="attach-button flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+                        className="attach-button flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
                         aria-label={translate('ファイルを添付')}
                         title={translate('ファイルを添付')}
                         disabled={current.paused}
                         onClick={() => void handlePickAttachments()}
                       >
-                        <Paperclip className="size-4" />
+                        <Plus className="size-4" />
                       </button>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
@@ -25794,6 +26011,12 @@ export default function App(): React.JSX.Element {
             onOpenSettingsPage={(page) => openBotSettings(current.name, page)}
             onOpenAllAutomations={() => {
               setView('automations')
+            }}
+            onNewAutomation={() => {
+              setDraftFor(
+                botDraftKey(current.name, 'main'),
+                translate('次の内容のオートメーションを設定してください： ')
+              )
             }}
             itemsSurface={items[current.name]}
             allBots={bots}

@@ -94,10 +94,17 @@ export function panelAutomationRows<S extends PanelScheduleLike>(
  */
 export function visiblePanelAutomationRows<S extends PanelScheduleLike>(
   rows: readonly PanelAutomationRow<S>[]
-): { visible: PanelAutomationRow<S>[]; automationTotal: number; folds: boolean } {
-  const automationTotal = rows.filter((row) => row.kind === 'automation').length
+): {
+  visible: PanelAutomationRow<S>[]
+  automationTotal: number
+  pausedCount: number
+  folds: boolean
+} {
+  const automationRows = rows.filter((row) => row.kind === 'automation')
+  const automationTotal = automationRows.length
+  const pausedCount = automationRows.filter((row) => !row.schedule.enabled).length
   if (automationTotal <= PANEL_AUTOMATION_CAP) {
-    return { visible: [...rows], automationTotal, folds: false }
+    return { visible: [...rows], automationTotal, pausedCount, folds: false }
   }
   let kept = 0
   const visible = rows.filter((row) => {
@@ -105,5 +112,45 @@ export function visiblePanelAutomationRows<S extends PanelScheduleLike>(
     kept += 1
     return kept <= PANEL_AUTOMATION_CAP
   })
-  return { visible, automationTotal, folds: true }
+  return { visible, automationTotal, pausedCount, folds: true }
+}
+
+const MINUTE_MS = 60_000
+
+function daysAhead(at: number, now: number): number {
+  const from = new Date(now)
+  from.setHours(0, 0, 0, 0)
+  const to = new Date(at)
+  to.setHours(0, 0, 0, 0)
+  return Math.round((to.getTime() - from.getTime()) / 86_400_000)
+}
+
+/**
+ * A panel automation row's next run in Orca's short form: a narrow
+ * relative time under an hour, an hour-only or clock time today, a
+ * weekday plus time tomorrow, a weekday within the week, then a date.
+ */
+export function upcomingShort(at: number, now = Date.now(), locale = 'ja-JP'): string {
+  const ahead = at - now
+  if (ahead < 60 * MINUTE_MS) {
+    return new Intl.RelativeTimeFormat(locale, {
+      numeric: 'always',
+      style: 'narrow'
+    }).format(Math.min(59, Math.max(1, Math.ceil(ahead / MINUTE_MS))), 'minute')
+  }
+  const onTheHour = new Date(at).getMinutes() === 0
+  const days = daysAhead(at, now)
+  const options: Intl.DateTimeFormatOptions =
+    days === 0
+      ? onTheHour
+        ? { hour: 'numeric' }
+        : { hour: 'numeric', minute: '2-digit' }
+      : days === 1
+        ? onTheHour
+          ? { weekday: 'short', hour: 'numeric' }
+          : { weekday: 'short', hour: 'numeric', minute: '2-digit' }
+        : days <= 6
+          ? { weekday: 'short' }
+          : { month: 'short', day: 'numeric' }
+  return new Intl.DateTimeFormat(locale, options).format(at)
 }
