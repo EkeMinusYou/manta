@@ -45,6 +45,7 @@ import {
 } from './permission-modes'
 import { t } from './i18n'
 import { stripBom, truncateGraphemes } from '../shared/text-truncate'
+import { normalizeSkillProjects } from '../shared/bot-skill-projects'
 import {
   LOOK_AROUND_EVERY_CHOICES,
   LOOK_AROUND_FOCUS_MAX_LENGTH,
@@ -359,6 +360,15 @@ export interface BotDefinition {
    * says which kind each row is.
    */
   disabledSkills: string[]
+  /**
+   * Projects linked for their skills (batch BN-4 — Orca's
+   * `skillProjects`): paths of this bot's registered projects whose
+   * `.agents/skills` / `.claude/skills` folders the bot may use.
+   * Orca links host repo ids; Manta's projects are the bot's own
+   * path records, so the list stores paths (BENCHMARK §73). Capped
+   * at BOT_MAX_SKILL_PROJECTS.
+   */
+  skillProjects: string[]
   createdAt: string
 }
 
@@ -902,6 +912,7 @@ function readBotFolder(folder: string): BotDefinition | null {
           )
         ]
       : []
+    parsed.skillProjects = normalizeSkillProjects(parsed.skillProjects)
     parsed.projects = normalizeProjects(parsed.projects)
     parsed.workers = normalizeWorkers(parsed, parsed.workers)
     if (
@@ -1143,6 +1154,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     tools: [],
     hostMcpServers: false,
     disabledSkills: [],
+    skillProjects: [],
     createdAt: new Date().toISOString()
   }
 
@@ -1522,6 +1534,18 @@ export function updateBotHostMcpServers(
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
   bot.hostMcpServers = enabled === true
+  writeBot(bot)
+  return bot
+}
+
+/** Set the bot's linked skill projects (batch BN-4; see skills.ts). */
+export function updateBotSkillProjects(
+  name: string,
+  projects: string[]
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  bot.skillProjects = normalizeSkillProjects(projects)
   writeBot(bot)
   return bot
 }

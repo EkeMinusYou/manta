@@ -68,6 +68,7 @@ import type {
 } from '../main/sessions'
 import type { EffortOption, ModelOption } from '../main/models'
 import type { SkillInfo, SkillSurfaceRow } from '../main/skills'
+import type { BotSkillProjectView } from '../shared/bot-skill-projects'
 import type { AgyAuthSettings, AgyAuthSummary } from '../main/agy-auth'
 import type { CliUpdateRunResult, CliUpdateStatus } from '../main/cli-updates'
 import type { ComputerAwakeMode } from '../main/keep-awake'
@@ -162,6 +163,7 @@ export type {
   GroupJournalLine,
   HostMcpServer,
   McpServerConfig,
+  BotSkillProjectView,
   OrchestrationSettings,
   AgentHostSettings,
   BotScheduleListing,
@@ -773,6 +775,14 @@ export interface MantaApi {
     botName: string,
     disabled: string[]
   ) => Promise<BotSummary>
+  getSkillProjectViews: (
+    botName: string,
+    extraPaths?: string[]
+  ) => Promise<BotSkillProjectView[]>
+  setBotSkillProjects: (
+    botName: string,
+    projects: string[]
+  ) => Promise<BotSummary>
   listGates: (botName: string) => Promise<DecisionGate[]>
   resolveGate: (
     botName: string,
@@ -1332,6 +1342,12 @@ const api: MantaApi = {
     ) as Promise<SkillSurfaceRow[]>,
   setBotDisabledSkills: (botName, disabled) =>
     ipcRenderer.invoke('bots:setDisabledSkills', botName, disabled) as Promise<BotSummary>,
+  getSkillProjectViews: (botName, extraPaths) =>
+    ipcRenderer.invoke('bots:skillProjectViews', botName, extraPaths) as Promise<
+      BotSkillProjectView[]
+    >,
+  setBotSkillProjects: (botName, projects) =>
+    ipcRenderer.invoke('bots:setSkillProjects', botName, projects) as Promise<BotSummary>,
   listGates: (botName) =>
     ipcRenderer.invoke('gates:list', botName) as Promise<DecisionGate[]>,
   resolveGate: (botName, gateId, resolution) =>

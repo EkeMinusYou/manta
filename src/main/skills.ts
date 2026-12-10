@@ -8,6 +8,10 @@ import {
 import { join } from 'node:path'
 import { accountDir } from './accounts'
 import { botDir, type BotDefinition } from './bots'
+import type {
+  BotSkillProjectSkill,
+  BotSkillProjectView
+} from '../shared/bot-skill-projects'
 
 /**
  * Skill discovery for the composer's skills picker (batch F, Orca's
@@ -176,6 +180,100 @@ export function setBotSkillEnabled(
     renameSync(row.folder, join(disabledDir, folderName))
   }
   return discoverSkillRows(bot)
+}
+
+/**
+ * Linked skill projects (batch BN-4 — Orca's bot-skill-projects.ts):
+ * a linked project's skills live in `.agents/skills`, else
+ * `.claude/skills`, one folder per skill with a SKILL.md. Orca loads
+ * them into a per-bot symlink folder its session launches add as a
+ * skills root; Manta's launches expose no additional skills-root
+ * parameter, so linked skills travel the way Orca's listed agents
+ * (BOT_AGENTS_LISTING_LINKED_SKILLS — antigravity among them) get
+ * them: the bot's instructions carry the list, and the bot reads a
+ * SKILL.md when it fits. They never enter the composer picker
+ * (listSkills below is unchanged), exactly as in Orca's listed mode.
+ */
+const SKILL_PROJECT_FOLDERS = ['.agents', '.claude'] as const
+
+/** One linked project's admitted skills, scanned in place. */
+export function scanSkillProject(projectPath: string): {
+  skillsDir: string
+  skills: BotSkillProjectSkill[]
+} | null {
+  for (const folder of SKILL_PROJECT_FOLDERS) {
+    const skillsDir = join(projectPath, folder, 'skills')
+    if (!existsSync(skillsDir)) continue
+    let entries: string[]
+    try {
+      entries = readdirSync(skillsDir)
+    } catch {
+      continue
+    }
+    const skills: BotSkillProjectSkill[] = []
+    const seen = new Set<string>()
+    for (const entry of entries.sort()) {
+      const skillFile = join(skillsDir, entry, 'SKILL.md')
+      if (!existsSync(skillFile)) continue
+      const parsed = parseSkillFile(skillFile, entry)
+      if (!parsed || seen.has(parsed.name)) continue
+      seen.add(parsed.name)
+      skills.push({
+        name: parsed.name,
+        ...(parsed.description ? { description: parsed.description } : {}),
+        skillFile
+      })
+    }
+    if (skills.length > 0) return { skillsDir, skills }
+  }
+  return null
+}
+
+/**
+ * The Skills page's linked-project rows, from the same scan the
+ * instructions use. Extra paths (the link picker's candidates) are
+ * appended after the linked ones so the picker can show each
+ * candidate's skill count from the same scan.
+ */
+export function listSkillProjectViews(
+  bot: BotDefinition,
+  extraPaths: string[] = []
+): BotSkillProjectView[] {
+  const viewFor = (path: string): BotSkillProjectView => {
+    const registered = (bot.projects ?? []).find((project) => project.path === path)
+    const scanned = registered ? scanSkillProject(path) : null
+    return {
+      path,
+      name: registered?.name ?? path.split('/').pop() ?? path,
+      status: registered ? ('local' as const) : ('missing' as const),
+      skillsDir: scanned?.skillsDir ?? null,
+      skills: scanned?.skills ?? []
+    }
+  }
+  const linked = bot.skillProjects ?? []
+  const views = linked.map(viewFor)
+  for (const path of extraPaths) {
+    if (!linked.includes(path)) views.push(viewFor(path))
+  }
+  return views
+}
+
+/**
+ * The linked projects' skills as the bot's instructions list them:
+ * scanned in place, the bot's disabled names filtered out (Orca's
+ * scanLinkedProjects takes the same set).
+ */
+export function linkedProjectSkillListing(
+  bot: BotDefinition
+): { project: string; skills: BotSkillProjectSkill[] }[] {
+  const disabled = new Set(bot.disabledSkills ?? [])
+  const out: { project: string; skills: BotSkillProjectSkill[] }[] = []
+  for (const view of listSkillProjectViews(bot)) {
+    if (view.status !== 'local') continue
+    const skills = view.skills.filter((skill) => !disabled.has(skill.name))
+    if (skills.length > 0) out.push({ project: view.name, skills })
+  }
+  return out
 }
 
 export function listSkills(bot: BotDefinition): SkillInfo[] {

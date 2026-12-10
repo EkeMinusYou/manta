@@ -65,6 +65,7 @@ import {
   updateBotItemsStaleDays,
   writeBotSoul,
   updateBotDisabledSkills,
+  updateBotSkillProjects,
   updateBotHostMcpServers,
   updateBotMemoryUpkeep,
   updateBotEffort,
@@ -117,10 +118,12 @@ import {
   type McpServerConfig
 } from './mcp'
 import {
+  listSkillProjectViews,
   listSkillSurface,
   setBotSkillEnabled,
   type SkillSurfaceRow
 } from './skills'
+import type { BotSkillProjectView } from '../shared/bot-skill-projects'
 import {
   getAgentHostSettings,
   getBotsEnabled,
@@ -2798,6 +2801,18 @@ void app.whenReady().then(() => {
     'bots:setDisabledSkills',
     async (_event, botName: string, disabled: string[]): Promise<BotSummary> => {
       const bot = updateBotDisabledSkills(botName, disabled)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle(
+    'bots:skillProjectViews',
+    (_event, botName: string, extraPaths?: string[]): BotSkillProjectView[] =>
+      listSkillProjectViews(findBot(botName), extraPaths ?? [])
+  )
+  ipcMain.handle(
+    'bots:setSkillProjects',
+    async (_event, botName: string, projects: string[]): Promise<BotSummary> => {
+      const bot = updateBotSkillProjects(botName, projects)
       return botSummary(bot)
     }
   )

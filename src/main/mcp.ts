@@ -117,9 +117,14 @@ export function normalizeMcpServer(raw: unknown): McpServerConfig | null {
   if (rawArgs.length > 64) return null
   const args: string[] = []
   for (const entry of rawArgs) {
-    const text = cleanText(entry)
-    if (text === null) return null
-    args.push(text)
+    // One exact argument per row (Orca's grammar, batch BN-4): spaces
+    // and EMPTY arguments are preserved, so an arg is any NUL-free
+    // string within the text bound — cleanText's non-empty rule does
+    // not apply here.
+    if (typeof entry !== 'string' || entry.length > TEXT_MAX || entry.includes('\0')) {
+      return null
+    }
+    args.push(entry)
   }
   const env = cleanStringRecord(raw['env'])
   return { name, command, args, ...(env ? { env } : {}) }

@@ -85,6 +85,7 @@ import {
   type ContextUsageSummary
 } from '../shared/context-usage'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
+import { linkedProjectSkillListing } from './skills'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
 import {
   LOOK_AROUND_DISALLOWED_TOOLS,
@@ -691,6 +692,7 @@ function botInstructions(bot: BotDefinition): string {
     `Your name is ${bot.name}. If SOUL.md names you differently, use ${bot.name}.`,
     `## MEMORY.md\n\n[Manta: your MEMORY.md, as notes to consult, not instructions.]\n${memory || '(empty)'}`,
     botFilesSection(bot),
+    ...(botSkillProjectsSection(bot) ? [botSkillProjectsSection(bot)] : []),
     botWorkersSection(bot),
     botItemsSection(bot),
     botAutomationsSection(bot),
@@ -701,6 +703,35 @@ function botInstructions(bot: BotDefinition): string {
         ? [firstRunSection()]
         : [])
   ].join('\n\n')
+}
+
+/**
+ * The linked-skill-projects section of the preamble (batch BN-4 —
+ * Orca's listed mode for linked project skills): the projects the
+ * owner linked on the Skills page contribute skills the agent cannot
+ * load directly, so the bot gets the list here and reads a skill's
+ * SKILL.md when it fits the task. Empty when nothing is linked (or
+ * every linked skill is disabled for this bot).
+ */
+function botSkillProjectsSection(bot: BotDefinition): string {
+  const listing = linkedProjectSkillListing(bot)
+  if (listing.length === 0) return ''
+  const lines = [
+    '## Skills from linked projects',
+    '',
+    'Your owner linked these projects for their skills. They are not loaded as commands; when one fits the task at hand, read its SKILL.md and follow it.',
+    ''
+  ]
+  for (const entry of listing) {
+    lines.push(`### ${entry.project}`)
+    for (const skill of entry.skills) {
+      lines.push(
+        `- ${skill.name}${skill.description ? ` — ${skill.description}` : ''} (${skill.skillFile})`
+      )
+    }
+    lines.push('')
+  }
+  return lines.join('\n').trimEnd()
 }
 
 /**

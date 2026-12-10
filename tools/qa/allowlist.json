@@ -1,143 +1,149 @@
 {
- "comment": "Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.",
- "entries": [
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"font-family\"",
-   "reason": "CSS property-name example in the appearance font field — a technical literal the user types verbatim, not UI copy.",
-   "rule": "R1"
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "github.com/EkeMinusYou/manta",
-   "reason": "The repository URL displayed on the About page. A URL is an identifier, not copy.",
-   "rule": "R1"
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "THIRD-PARTY-NOTICES.md",
-   "reason": "A file name shown on the About page (proper noun / file format class), not copy.",
-   "rule": "R1"
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"/Users/you/src/project\"",
-   "reason": "Example filesystem path in the project-path field. Paths are identifiers, not copy.",
-   "rule": "R1"
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "title=\"Enter\"",
-   "reason": "Keyboard key name on the approval/question key hint (Orca's ButtonKeyHint pattern). Key names are conventionally shown in English; the button's action label itself is Japanese (許可).",
-   "rule": "R1"
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"http://proxy.example:8080\"",
-   "reason": "Example proxy URL in the proxy field — a format example the user replaces, not UI copy."
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"localhost, 127.0.0.1\"",
-   "reason": "Example host list in the proxy-bypass field — identifiers, not copy."
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"#7c6cf0\"",
-   "reason": "Example hex color in the sidebar-tint field (BN-2) — a format example the user replaces, not UI copy."
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/App.tsx",
-   "match": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
-   "reason": "Example filesystem path in the custom-sound field. Paths are identifiers, not copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/acp.ts",
-   "match": "ACP frame too large",
-   "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/acp.ts",
-   "match": "ACP incoming request capacity exceeded",
-   "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/orchestration-server.ts",
-   "match": "Plan posted in your chat",
-   "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/orchestration-server.ts",
-   "match": "Import summary posted in your chat",
-   "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
-  },
-  {
-   "rule": "R1",
-   "file": "src/renderer/src/lib/i18n.ts",
-   "match": "dict['サイド会話 {count}']",
-   "reason": "The catalog KEY itself, used as a dictionary lookup in isDefaultSideChatTitle to build the default-title pattern for both languages. A key reference, not rendered copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/orchestration-server.ts",
-   "match": "Coordinator approve is off",
-   "reason": "Error text returned to the orchestrating agent when it tries to answer a worker prompt with coordinator-approve disabled (the agent is the reader; its protocol language is English). Never rendered in the UI."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/workers.ts",
-   "match": "Workers may nest at most",
-   "reason": "Error text returned to the orchestrating agent when a worker start would exceed the nesting depth (the agent is the reader; its protocol language is English). Never rendered in the UI."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/workers.ts",
-   "match": "[アプリの再起動で中断されたタスクの継続]",
-   "reason": "Restart-continuation brief sent TO the agent whose task was interrupted (batch L D7). The reader is the agent resuming its own work, and the brief stays in the language the run was conducted in; it is prompt text, not UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/workers.ts",
-   "match": "前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります",
-   "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/workers.ts",
-   "match": "まず現在の状態を確認し、残りの作業を続けてください",
-   "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/schedules.ts",
-   "match": "[アプリの再起動で中断された実行の継続]",
-   "reason": "Restart-continuation prompt sent TO the agent for an interrupted scheduled run (batch L D7). Prompt text for the resuming agent, not UI copy."
-  },
-  {
-   "rule": "R7",
-   "file": "src/main/schedules.ts",
-   "match": "前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください",
-   "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
-  },
-  {
-   "file": "src/renderer/src/App.tsx",
-   "match": "boardKey={props.group.id}",
-   "reason": "boardKey is ItemsBoard's internal reset/identity key prop (batch AU) — it keys the board's effects and is never rendered as text.",
-   "rule": "R5"
-  },
-  {
-   "file": "src/main/journal.ts",
-   "match": "translate(locale, 'Manta: 初回セットアップを開始します。')",
-   "reason": "Batch BO: the journal read-side upcast's match set. The string is a catalog KEY resolved through the catalog in both locales (shared/locales translate(locale, key)) to recognise stored kickoff lines — it is never emitted as copy; the line is written by sessions.ts through t('…').",
-   "rule": "R7"
-  }
- ]
+  "comment": "Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.",
+  "entries": [
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"font-family\"",
+      "reason": "CSS property-name example in the appearance font field — a technical literal the user types verbatim, not UI copy.",
+      "rule": "R1"
+    },
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "github.com/EkeMinusYou/manta",
+      "reason": "The repository URL displayed on the About page. A URL is an identifier, not copy.",
+      "rule": "R1"
+    },
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "THIRD-PARTY-NOTICES.md",
+      "reason": "A file name shown on the About page (proper noun / file format class), not copy.",
+      "rule": "R1"
+    },
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"/Users/you/src/project\"",
+      "reason": "Example filesystem path in the project-path field. Paths are identifiers, not copy.",
+      "rule": "R1"
+    },
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "title=\"Enter\"",
+      "reason": "Keyboard key name on the approval/question key hint (Orca's ButtonKeyHint pattern). Key names are conventionally shown in English; the button's action label itself is Japanese (許可).",
+      "rule": "R1"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"http://proxy.example:8080\"",
+      "reason": "Example proxy URL in the proxy field — a format example the user replaces, not UI copy."
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"localhost, 127.0.0.1\"",
+      "reason": "Example host list in the proxy-bypass field — identifiers, not copy."
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"#7c6cf0\"",
+      "reason": "Example hex color in the sidebar-tint field (BN-2) — a format example the user replaces, not UI copy."
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "match": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
+      "reason": "Example filesystem path in the custom-sound field. Paths are identifiers, not copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/acp.ts",
+      "match": "ACP frame too large",
+      "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/acp.ts",
+      "match": "ACP incoming request capacity exceeded",
+      "reason": "JSON-RPC protocol error string sent to the agent peer, not rendered as UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "match": "Plan posted in your chat",
+      "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "match": "Import summary posted in your chat",
+      "reason": "Tool-result text returned to the orchestrating agent (the agent is the reader; its protocol language is English). Never rendered in the UI."
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/lib/i18n.ts",
+      "match": "dict['サイド会話 {count}']",
+      "reason": "The catalog KEY itself, used as a dictionary lookup in isDefaultSideChatTitle to build the default-title pattern for both languages. A key reference, not rendered copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/orchestration-server.ts",
+      "match": "Coordinator approve is off",
+      "reason": "Error text returned to the orchestrating agent when it tries to answer a worker prompt with coordinator-approve disabled (the agent is the reader; its protocol language is English). Never rendered in the UI."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "match": "Workers may nest at most",
+      "reason": "Error text returned to the orchestrating agent when a worker start would exceed the nesting depth (the agent is the reader; its protocol language is English). Never rendered in the UI."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "match": "[アプリの再起動で中断されたタスクの継続]",
+      "reason": "Restart-continuation brief sent TO the agent whose task was interrupted (batch L D7). The reader is the agent resuming its own work, and the brief stays in the language the run was conducted in; it is prompt text, not UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "match": "前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります",
+      "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/workers.ts",
+      "match": "まず現在の状態を確認し、残りの作業を続けてください",
+      "reason": "Same restart-continuation brief as above (workers.ts) — prompt text for the resuming agent, not UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/schedules.ts",
+      "match": "[アプリの再起動で中断された実行の継続]",
+      "reason": "Restart-continuation prompt sent TO the agent for an interrupted scheduled run (batch L D7). Prompt text for the resuming agent, not UI copy."
+    },
+    {
+      "rule": "R7",
+      "file": "src/main/schedules.ts",
+      "match": "前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください",
+      "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
+    },
+    {
+      "file": "src/renderer/src/App.tsx",
+      "match": "boardKey={props.group.id}",
+      "reason": "boardKey is ItemsBoard's internal reset/identity key prop (batch AU) — it keys the board's effects and is never rendered as text.",
+      "rule": "R5"
+    },
+    {
+      "file": "src/main/journal.ts",
+      "match": "translate(locale, 'Manta: 初回セットアップを開始します。')",
+      "reason": "Batch BO: the journal read-side upcast's match set. The string is a catalog KEY resolved through the catalog in both locales (shared/locales translate(locale, key)) to recognise stored kickoff lines — it is never emitted as copy; the line is written by sessions.ts through t('…').",
+      "rule": "R7"
+    },
+    {
+      "file": "src/renderer/src/components/BotToolEditor.tsx",
+      "match": "placeholder=\"https://example.com/mcp\"",
+      "reason": "A URL example in the server-URL field — a technical literal the user types verbatim, not UI copy (same class as the proxy placeholder in App.tsx).",
+      "rule": "R1"
+    }
+  ]
 }

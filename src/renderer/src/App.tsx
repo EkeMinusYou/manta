@@ -340,6 +340,13 @@ import {
   type KeybindingActionId
 } from '@shared/keybindings'
 import { ShortcutsPage } from '@renderer/components/ShortcutsPage'
+import { BotToolEditorDialog } from '@renderer/components/BotToolEditor'
+import {
+  LinkedSkillsNote,
+  SkillProjectLinkRow,
+  SkillProjectLinkedBlock
+} from '@renderer/components/BotSkillProjects'
+import type { BotSkillProjectView } from '@shared/bot-skill-projects'
 import { ImeInput } from '@renderer/lib/text-input/ime/ime-text-field'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
@@ -16011,26 +16018,16 @@ function GateCard(props: {
  * found before adding.
  */
 function McpServersEditor(props: {
+  botName: string
   servers: McpServerConfig[]
   onChange: (servers: McpServerConfig[]) => void
 }): React.JSX.Element {
-  const [paste, setPaste] = useState('')
-  const [pasteError, setPasteError] = useState<string | null>(null)
-  const [name, setName] = useState('')
-  const [endpoint, setEndpoint] = useState('')
-  const addServers = (found: McpServerConfig[]): void => {
-    const next = [...props.servers]
-    for (const server of found) {
-      if (next.some((entry) => entry.name === server.name)) {
-        setPasteError(translate('「{name}」は既にあります。', { name: server.name }))
-        return
-      }
-      next.push(server)
-    }
-    setPasteError(null)
-    setPaste('')
-    props.onChange(next)
-  }
+  // Batch BN-4: the rows edit through the full tool editor dialog
+  // (Orca's BotToolEditor grammar); the old paste box + two-field
+  // quick add are gone — the dialog's source field IS the paste
+  // entry, with the multi-server checkbox list for big pastes.
+  const [adding, setAdding] = useState(false)
+  const [editingName, setEditingName] = useState<string | null>(null)
   return (
     <div className="flex flex-col gap-2">
       {props.servers.map((server) => (
@@ -16043,6 +16040,12 @@ function McpServersEditor(props: {
               : [server.command, ...server.args].join(' ')
           }
         >
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => setEditingName(server.name)}
+          >
+            {translate('編集')}</Button>
           <Button
             size="xs"
             variant="ghost"
@@ -16059,67 +16062,36 @@ function McpServersEditor(props: {
           <span />
         </SettingsRow>
       )}
-      <div className="flex flex-col gap-1.5 px-3 py-1">
-        <Textarea
-          value={paste}
-          onChange={(e) => setPaste(e.target.value)}
-          placeholder={translate('貼り付けで追加：URL / コマンド行 / mcpServers JSON / claude mcp add …')}
-          aria-label={translate('MCP サーバーを貼り付けで追加')}
-          className="min-h-16 text-[13px]"
-        />
-        <div className="flex items-center gap-1.5">
-          <Button
-            size="xs"
-            disabled={!paste.trim()}
-            onClick={() => {
-              void window.manta.parseMcpPaste(paste).then((found) => {
-                if (found.length === 0) {
-                  setPasteError(translate('読み取れる MCP サーバーがありませんでした。'))
-                  return
-                }
-                addServers(found)
-              })
-            }}
-          >
-            {translate('貼り付けから追加')}</Button>
-          {pasteError && <span className="text-xs text-destructive">{pasteError}</span>}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Input
-            className="h-7 w-36 text-[13px]"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={translate('名前')}
-            aria-label={translate('MCP サーバー名')}
-          />
-          <Input
-            className="h-7 flex-1 text-[13px]"
-            value={endpoint}
-            onChange={(e) => setEndpoint(e.target.value)}
-            placeholder={translate('URL、またはコマンド（引数は空白区切り）')}
-            aria-label={translate('MCP サーバーの URL またはコマンド')}
-          />
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={!name.trim() || !endpoint.trim()}
-            onClick={() => {
-              const value = endpoint.trim()
-              const server: McpServerConfig = /^https?:\/\//.test(value)
-                ? { name: name.trim(), url: value }
-                : {
-                    name: name.trim(),
-                    command: value.split(/\s+/)[0]!,
-                    args: value.split(/\s+/).slice(1)
-                  }
-              setName('')
-              setEndpoint('')
-              addServers([server])
-            }}
-          >
-            {translate('追加')}</Button>
-        </div>
+      <div className="px-3 py-1">
+        <button
+          type="button"
+          onClick={() => setAdding(true)}
+          className="flex w-full items-center gap-3 py-1.5 text-left outline-none"
+        >
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-dashed border-muted-foreground/50 text-muted-foreground">
+            <Plus className="size-4" />
+          </span>
+          <span className="text-sm font-medium">{translate('ツールを追加')}</span>
+        </button>
       </div>
+      <BotToolEditorDialog
+        open={adding}
+        onOpenChange={setAdding}
+        botName={props.botName}
+        servers={props.servers}
+        savedName={null}
+        onCommit={(servers) => props.onChange(servers as McpServerConfig[])}
+      />
+      <BotToolEditorDialog
+        open={editingName !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingName(null)
+        }}
+        botName={props.botName}
+        servers={props.servers}
+        savedName={editingName}
+        onCommit={(servers) => props.onChange(servers as McpServerConfig[])}
+      />
     </div>
   )
 }
@@ -18510,6 +18482,10 @@ export default function App(): React.JSX.Element {
   const [skillSurface, setSkillSurface] = useState<
     Record<string, SkillSurfaceRow[]>
   >({})
+  /** Linked skill-project views per bot (batch BN-4), keyed by project path. */
+  const [skillProjectViews, setSkillProjectViews] = useState<
+    Record<string, Record<string, BotSkillProjectView>>
+  >({})
   /** Host orchestration settings (settings page). */
   const [orchestration, setOrchestration] = useState<OrchestrationSettings | null>(
     null
@@ -20756,6 +20732,35 @@ export default function App(): React.JSX.Element {
       .then((rows) => setSkillSurface((prev) => ({ ...prev, [botName]: rows })))
       .catch(() => {})
   }, [view, settingsBotName])
+
+  /** The settings bot page's linked skill-project views, loaded with its bot. */
+  const settingsBotForViews = settingsBotName
+    ? bots.find((entry) => entry.name === settingsBotName)
+    : undefined
+  const skillViewsKey = settingsBotForViews
+    ? JSON.stringify([
+        (settingsBotForViews.projects ?? []).map((project) => project.path),
+        settingsBotForViews.skillProjects ?? []
+      ])
+    : null
+  useEffect(() => {
+    if (view !== 'settings' || !settingsBotName || !settingsBotForViews) return
+    const botName = settingsBotName
+    void window.manta
+      .getSkillProjectViews(
+        botName,
+        (settingsBotForViews.projects ?? []).map((project) => project.path)
+      )
+      .then((views) =>
+        setSkillProjectViews((prev) => ({
+          ...prev,
+          [botName]: Object.fromEntries(views.map((entry) => [entry.path, entry]))
+        }))
+      )
+      .catch(() => {})
+    // skillViewsKey carries the project/link changes; the bot object itself is read fresh above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, settingsBotName, skillViewsKey])
 
   const prevBusyRef = useRef<Record<string, boolean>>({})
   useEffect(() => {
@@ -25574,6 +25579,7 @@ export default function App(): React.JSX.Element {
       />
         <div className={blockPad}>
       <McpServersEditor
+        botName={current.name}
         servers={current.tools ?? []}
         onChange={(servers) => {
           void window.manta
@@ -25594,7 +25600,7 @@ export default function App(): React.JSX.Element {
 
     const skillsPage = (
       <SettingsInsetGroup
-        foot={translate('この Bot が使えるスキルです。Bot のフォルダのスキルは無効にすると .disabled へ退避されます。アカウント側のスキルは消せないため、この Bot で使わない指定だけができます。')}
+        foot={translate('この Bot が使えるスキルです。Bot のフォルダのスキルは無効にすると .disabled へ退避されます。アカウント側のスキルは消せないため、この Bot で使わない指定だけができます。プロジェクトをリンクすると、そのプロジェクトのスキルが指示の中の一覧として渡されます。')}
       >
       {(skillSurface[current.name] ?? []).map((row) => (
         <SettingsInsetRow
@@ -25659,6 +25665,49 @@ export default function App(): React.JSX.Element {
           muted
         />
       )}
+      {(() => {
+        // Batch BN-4: linked skill projects (Orca's BotSkillsSection
+        // project rows + LinkProjectRow), below the bot's own skills.
+        const linkedPaths = current.skillProjects ?? []
+        const viewsByPath = skillProjectViews[current.name] ?? {}
+        const linkedViews = linkedPaths
+          .map((path) => viewsByPath[path])
+          .filter((view): view is BotSkillProjectView => Boolean(view))
+        const anyLinkedSkills = linkedViews.some((view) => view.skills.length > 0)
+        const setLinked = (next: string[]): void => {
+          void window.manta
+            .setBotSkillProjects(current.name, next)
+            .then((updated) =>
+              setBots((prev) =>
+                prev.map((bot) => (bot.name === updated.name ? updated : bot))
+              )
+            )
+            .catch(() => {})
+        }
+        return (
+          <>
+            {anyLinkedSkills ? (
+              <LinkedSkillsNote agentLabel={agentLabel(current.agent)} botName={current.name} />
+            ) : null}
+            {linkedViews.map((view) => (
+              <SkillProjectLinkedBlock
+                key={view.path}
+                view={view}
+                onRemove={() => setLinked(linkedPaths.filter((path) => path !== view.path))}
+              />
+            ))}
+            <SkillProjectLinkRow
+              candidates={(current.projects ?? []).map((project) => ({
+                path: project.path,
+                name: project.name
+              }))}
+              linked={linkedPaths}
+              views={viewsByPath}
+              onChange={setLinked}
+            />
+          </>
+        )
+      })()}
       </SettingsInsetGroup>
     )
     const card = (
