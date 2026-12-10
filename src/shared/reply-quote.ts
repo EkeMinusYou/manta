@@ -21,6 +21,8 @@
  * (`appendSelectionQuote`).
  */
 
+import { truncateGraphemes } from './text-truncate'
+
 /** How much of the replied-to message is quoted (Orca: 500). */
 export const REPLY_EXCERPT_MAX_CHARS = 500
 
@@ -75,7 +77,9 @@ export function replyExcerpt(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
   if (joined.length <= REPLY_EXCERPT_MAX_CHARS) return joined
-  return `${joined.slice(0, REPLY_EXCERPT_MAX_CHARS - 1).trimEnd()}…`
+  // Grapheme-safe cut (Orca 957c47801, daily watch 2026-12-10): a raw
+  // slice can split an emoji's surrogate pair and render U+FFFD.
+  return `${truncateGraphemes(joined, REPLY_EXCERPT_MAX_CHARS - 1).trimEnd()}…`
 }
 
 function quoteBlockLines(excerpt: string): string[] {
