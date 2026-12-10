@@ -179,6 +179,13 @@ import {
   type UsageBarTone,
   type UsagePercentageDisplay
 } from '@shared/usage-display'
+import {
+  usagePoolWindowHot,
+  usageStripCompactLabel,
+  usageStripHeadline,
+  usageStripVerboseSections,
+  usageWindowSections
+} from '@shared/usage-strip'
 import type { UpdateSnapshot } from '@shared/update-status'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
@@ -8873,7 +8880,7 @@ function UsageDetailMetrics(props: {
 }): React.JSX.Element {
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-      {props.usage.windows.map((window) => {
+      {usageWindowSections(props.usage.windows).map((window) => {
         // Only a REPORTED percent becomes a metric: a rejection
         // announcement that carried none must not fabricate a
         // number here (its state reads in the details body).
@@ -9000,7 +9007,7 @@ function UsageDetailsBody(props: {
           )}
         </div>
       )}
-      {usage.windows.map((window) => {
+      {usageWindowSections(usage.windows).map((window) => {
         const percent = usageEffectivePercent(window)
         const caption =
           window.resetsAt !== null && Date.parse(window.resetsAt) > now
@@ -9098,7 +9105,9 @@ function UsageBlock(props: {
     if (usage.windows.length === 0) return null
     return (
       <span>
-        {usage.windows.map((window) => usageWindowSegment(window, now, display)).join(' · ')}
+        {usageWindowSections(usage.windows)
+          .map((window) => usageWindowSegment(window, now, display))
+          .join(' · ')}
       </span>
     )
   }
@@ -9274,6 +9283,8 @@ function UsageStripSegmentText(props: {
   now: number
   display: UsagePercentageDisplay
   compact: boolean
+  /** The compact headline's standing label (batch BK; Orca's named-bucket rule). */
+  compactLabel?: string
 }): React.JSX.Element {
   const { window, now, display } = props
   // The percent form needs a REPORTED percent; a percent-less
@@ -9293,9 +9304,14 @@ function UsageStripSegmentText(props: {
   // Batch AZ: Orca's compact headline section carries an EMPTY label
   // for time windows ("Compact shows the percent only; reset
   // countdowns live in the tooltip") — the compact strip segment is
-  // the percent alone, no duration, no window name.
+  // the percent alone, no duration, no window name. Batch BK: a
+  // pool-bucket headline is the one exception — Orca names it by
+  // its roster label ("Gemini wk"), standing first in muted text.
   return (
     <span className="tabular-nums">
+      {props.compactLabel ? (
+        <span className="text-muted-foreground">{`${props.compactLabel} `}</span>
+      ) : null}
       <span className="text-foreground">
         {shown}
         <span className="text-[0.82em] opacity-70">%</span>
@@ -9314,13 +9330,17 @@ function UsageStripSegmentText(props: {
  * active account — and tells accounts apart by label in its
  * account rows; Manta's account-global strip keeps every account
  * and borrows that label for exactly the multi-account case).
- * Then, in the verbose density, ONE mini bar for the tightest
+ * Then, in the verbose density, ONE mini bar for the headline
  * window (48×6, PLAIN fill — the strip is never colored, at any
  * level) and every window's own segment joined by '·'; the
  * compact density keeps only the headline percent (batch AZ).
  * The segment form follows the popover's density mode, as Orca's
  * StatusBarUsageMode drives both surfaces. Batch AN/AQ's amber
  * bar and amber text here are superseded (BENCHMARK §51).
+ * Batch BK: an account with pool buckets (Antigravity) breaks
+ * the "every window's segment" rule exactly where Orca does —
+ * its verbose form is the grouped pools (shared/usage-strip),
+ * and its headline prefers the primary pool (BENCHMARK §63).
  */
 function UsageAccountSegments(props: {
   entry: UsageRosterEntry
@@ -9331,18 +9351,28 @@ function UsageAccountSegments(props: {
 }): React.JSX.Element {
   const { entry, now, display } = props
   const usage = entry.usage
-  const tightest = usageTightestWindow(usage, false)
+  // Batch BK: the headline is Orca's status-bar pick
+  // (usageStripHeadline): Antigravity prefers its primary pool —
+  // the tightest NON-scoped window — so an exhausted third-party
+  // pool never headlines over Gemini; other providers rank every
+  // window. AZ/AY ranked all windows for every provider, which
+  // only stayed invisible while Antigravity reported nothing.
+  const headline = usageStripHeadline(entry.account.provider, usage.windows)
   // Batch AZ: the strip form follows Orca's StatusBarUsageMode for
   // real (getStatusBarUsageSections): VERBOSE renders the headline
   // mini bar plus every window's section with its reset label;
   // COMPACT (the default on both sides) renders NO bar and only the
-  // headline (tightest) window's percent. AY had ported the number
+  // headline window's percent. AY had ported the number
   // transform and the compact percent typography but kept the
   // verbose anatomy in both modes — the AZ rig's seeded-usage sweep
   // caught it, because at matched defaults Orca's strip showed a
   // bare percent where Manta showed bars and durations.
   const compact = props.mode === 'compact'
-  const segmentWindows = compact ? (tightest ? [tightest] : []) : usage.windows
+  // Batch BK: an account with pool buckets (Antigravity) renders,
+  // in verbose, ONLY its pools in Orca's grouped form — the
+  // rollup windows do not stand beside them, and no family name
+  // repeats per window (BENCHMARK §63).
+  const verbose = compact ? null : usageStripVerboseSections(usage.windows)
   return (
     <span className="flex shrink-0 items-center gap-1.5">
       <ProviderIcon provider={entry.account.provider} size={12} />
@@ -9351,26 +9381,71 @@ function UsageAccountSegments(props: {
           {entry.account.displayName ?? entry.account.name}
         </span>
       )}
-      {!compact && tightest && (
+      {!compact && headline && (
         <UsageBar
-          usedPercent={usageEffectivePercent(tightest) ?? 0}
+          usedPercent={usageEffectivePercent(headline) ?? 0}
           display={display}
           className="h-[6px] w-[48px] shrink-0"
         />
       )}
-      <span className="flex shrink-0 items-center gap-1.5">
-        {segmentWindows.map((window, index) => (
-          <span key={window.label} className="flex shrink-0 items-center gap-1.5">
-            {index > 0 && <span className="text-muted-foreground">·</span>}
-            <UsageStripSegmentText
-              window={window}
-              now={now}
-              display={display}
-              compact={compact}
-            />
-          </span>
-        ))}
-      </span>
+      {compact ? (
+        headline && (
+          <UsageStripSegmentText
+            window={headline}
+            now={now}
+            display={display}
+            compact
+            compactLabel={usageStripCompactLabel(usage.windows, headline)}
+          />
+        )
+      ) : verbose && verbose.pools.length > 0 ? (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {verbose.pools.map((pool, groupIndex) => (
+            <Fragment key={pool.group}>
+              {groupIndex > 0 && (
+                <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border" />
+              )}
+              <span className="max-w-[120px] truncate" title={pool.group}>
+                {pool.groupLabel}
+              </span>
+              {pool.windows.map((poolWindow, windowIndex) => {
+                const percent = poolWindow.window.usedPercent
+                if (percent === null) return null
+                const duration = usagePoolWindowHot(poolWindow.window, now)
+                  ? usageResetDuration(poolWindow.window.resetsAt, now)
+                  : null
+                const name = duration
+                  ? `${poolWindow.windowName} (${duration})`
+                  : poolWindow.windowName
+                return (
+                  <Fragment
+                    key={`${poolWindow.window.label}:${poolWindow.window.windowMinutes ?? 0}`}
+                  >
+                    {windowIndex > 0 && <span className="text-muted-foreground">·</span>}
+                    <span className="tabular-nums">
+                      {`${getDisplayedUsagePercentage(percent, display)}% ${name}`.trim()}
+                    </span>
+                  </Fragment>
+                )
+              })}
+            </Fragment>
+          ))}
+        </span>
+      ) : (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {usage.windows.map((window, index) => (
+            <span key={window.label} className="flex shrink-0 items-center gap-1.5">
+              {index > 0 && <span className="text-muted-foreground">·</span>}
+              <UsageStripSegmentText
+                window={window}
+                now={now}
+                display={display}
+                compact={compact}
+              />
+            </span>
+          ))}
+        </span>
+      )}
     </span>
   )
 }

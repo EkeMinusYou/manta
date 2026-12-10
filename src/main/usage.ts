@@ -80,6 +80,16 @@ export interface UsageWindow {
    * lists every window regardless.
    */
   scoped: boolean
+  /**
+   * The pool group a bucket window belongs to (Antigravity's
+   * model pools; batch BK, Orca's RateLimitBucket.group). Only
+   * bucket windows carry one — the strip renders grouped pools in
+   * Orca's grouped form, which needs the group and the length the
+   * flat label used to bury (BENCHMARK §63).
+   */
+  group?: string | null
+  /** A bucket window's length in minutes (0 = the provider names none). */
+  windowMinutes?: number | null
 }
 
 export interface AccountUsage {
@@ -1041,13 +1051,18 @@ function mostConstrainedAgyBucket(buckets: AgyUsageBucket[]): AgyUsageBucket | n
  * Buckets onto Manta's window list: the primary (Gemini) pool's most
  * constrained 5h and weekly buckets stand as the headline windows
  * (Orca's session/weekly rollups — a single-pool account rolls up
- * over all its buckets), every other bucket follows as a scoped
- * named window, so the details form lists each pool while the
- * roster headline stays on the primary pool.
+ * over all its buckets), and every bucket follows as a named
+ * bucket window carrying its pool group and window length, so the
+ * details form lists each pool while the roster headline stays on
+ * the primary pool. A bucket is SCOPED only while a primary pool
+ * exists beside it (batch BK; Orca's isAntigravitySecondaryBucket):
+ * a third-party-only account's buckets are its primary pool, and
+ * marking them scoped would exile them from every headline.
  */
 function antigravityWindows(buckets: AgyUsageBucket[]): UsageWindow[] {
   const primary = buckets.filter(isAgyPrimaryBucket)
-  const summaryPool = primary.length > 0 ? primary : buckets
+  const hasPrimary = primary.length > 0
+  const summaryPool = hasPrimary ? primary : buckets
   const sessionPick = mostConstrainedAgyBucket(
     summaryPool.filter((bucket) => bucket.windowMinutes === AGY_SESSION_WINDOW_MINUTES)
   )
@@ -1062,11 +1077,26 @@ function antigravityWindows(buckets: AgyUsageBucket[]): UsageWindow[] {
     scoped
   })
   const windows: UsageWindow[] = []
-  if (sessionPick) windows.push(toWindow(sessionPick, t('5時間'), false))
-  if (weeklyPick) windows.push(toWindow(weeklyPick, t('週間'), false))
+  if (sessionPick) {
+    windows.push({ ...toWindow(sessionPick, t('5時間'), false), windowMinutes: sessionPick.windowMinutes })
+  }
+  if (weeklyPick) {
+    windows.push({ ...toWindow(weeklyPick, t('週間'), false), windowMinutes: weeklyPick.windowMinutes })
+  }
+  // EVERY bucket rides as its own window (batch BK): Orca keeps
+  // buckets first-class beside the rollups — the strip's grouped
+  // form and the compact headline's pool label both read them, and
+  // the surfaces that list sections drop the rollups the buckets
+  // duplicate (shared/usage-strip's usageWindowSections, Orca's
+  // getUsageWindowSections rule). Folding the picks away (the
+  // batch BD shape) left the strip's headline on a nameless
+  // rollup where Orca's stands on the bucket itself.
   for (const bucket of buckets) {
-    if (bucket === sessionPick || bucket === weeklyPick) continue
-    windows.push(toWindow(bucket, bucket.name, true))
+    windows.push({
+      ...toWindow(bucket, bucket.name, hasPrimary && !isAgyPrimaryBucket(bucket)),
+      group: bucket.group,
+      windowMinutes: bucket.windowMinutes
+    })
   }
   return windows
 }

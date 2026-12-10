@@ -129,6 +129,47 @@ if (USAGE_MODE) {
     }, null, 2) + '\n')
     writeBot(`codex-${name}`, `11111111-2222-4333-8444-55555555551${i}`, `Codex ${level}`, 'codex', name)
   }
+  // Antigravity (batch BK): two accounts fed by the rig stub agy
+  // (stub-bin/agy prints $HOME/fixture-usage-agy.json — the read
+  // points HOME at the account folder). agy-pools mirrors the
+  // owner's 2026-12-10 screenshot (Gemini pool + a Claude/GPT pool
+  // at 0%); agy-3p has NO Gemini pool, so its buckets are primary.
+  // Single-line, as real agy prints it — the reader scans stdout
+  // line by line for the envelope, so a pretty-printed fixture
+  // would never parse (batch BK's first run proved it).
+  const agyEnvelope = (groups) => JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { groups, description: 'rig fixture' } }
+  }) + '\n'
+  const agyBucket = (id, name, window, fraction, resetInMs) => ({
+    id, name, window, remaining_fraction: fraction,
+    reset_time: new Date(now + resetInMs).toISOString()
+  })
+  const writeAgy = (name, idSuffix, botName, groups) => {
+    const dir = join(HOME, 'accounts', 'antigravity', name)
+    mkdirSync(join(dir, '.gemini', 'antigravity-cli'), { recursive: true })
+    writeFileSync(join(dir, 'account.json'), JSON.stringify({ provider: 'antigravity', name, createdAt: '2026-12-10T00:00:00.000Z' }, null, 2) + '\n')
+    writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"fixture":true}\n')
+    writeFileSync(join(dir, 'fixture-usage-agy.json'), agyEnvelope(groups))
+    writeBot(`agy-${name}`, `11111111-2222-4333-8444-55555555552${idSuffix}`, botName, 'antigravity', name)
+  }
+  const HOUR = 3600e3
+  writeAgy('agy-pools', '0', 'Agy Pools', [
+    { name: 'Gemini Models', buckets: [
+      agyBucket('gemini-5h', 'Five Hour limit remaining', '5h', 0.75, 2 * HOUR),
+      agyBucket('gemini-weekly', 'Weekly limit remaining', 'weekly', 0.62, (4 * 24 + 6) * HOUR)
+    ]},
+    { name: 'Claude and GPT models', buckets: [
+      agyBucket('3p-5h', 'Five Hour limit remaining', '5h', 1, (4 * 60 + 41) * 60e3),
+      agyBucket('3p-weekly', 'Weekly limit remaining', 'weekly', 1, 3 * 24 * HOUR)
+    ]}
+  ])
+  writeAgy('agy-3p', '1', 'Agy 3P', [
+    { name: 'Claude and GPT models', buckets: [
+      agyBucket('3p-5h', 'Five Hour limit remaining', '5h', 0.55, 2 * HOUR),
+      agyBucket('3p-weekly', 'Weekly limit remaining', 'weekly', 0.4, 3 * 24 * HOUR)
+    ]}
+  ])
 }
 if (!USAGE_MODE) {
   // Settings: language + theme pinned; layout widths deliberately
@@ -374,6 +415,21 @@ if (USAGE_MODE) {
   // Wait until the strip has read every seeded account (the 98%
   // codex account is the last alphabetically-independent read).
   await waitFor('usage strip 98%', `document.body.innerText.includes('98%')`, 45000)
+  // Batch BK: record the strip's COMPACT text before the verbose
+  // pin below — the segment-anatomy comparison needs both
+  // densities' words. The density is pinned explicitly: the
+  // shared Electron profile's localStorage can carry a previous
+  // run's verbose choice (the batch BC drift), so the first paint
+  // is not necessarily compact. Waiting for the 'Gemini wk' pool
+  // label proves both the compact form AND the agy reads (they
+  // spawn processes and land after the codex ones).
+  await cdp.evaluate(`(() => { try { localStorage.setItem('manta.usage.popoverMode', 'compact') } catch {} location.reload(); return true })()`)
+  await sleep(2500)
+  await waitFor('usage strip compact pool label', `document.body.innerText.includes('Gemini wk')`, 45000)
+  await sleep(800)
+  const compactStripText = await cdp.evaluate(
+    `(() => document.querySelector('.usage-strip-bar')?.innerText ?? null)()`
+  )
   // Batch AZ: bars render only in the strip's VERBOSE density (the
   // compact default is percent-only, as in Orca) — pin the popover
   // mode to verbose in localStorage and reload so the sweep measures
@@ -448,7 +504,10 @@ if (USAGE_MODE) {
     const styles = {}
     if (pop) styles['usage.popover'] = __S(pop)
     if (bars[0]) styles['usage.popoverRow'] = __S(__rowOf(bars[0], 200, 20, 64))
-    return { styles, barCount: bars.length }
+    // Batch BK: the popover's own words (every row's metric line) —
+    // family names belong HERE, not in the strip.
+    const popText = document.querySelector('.usage-popover')?.innerText ?? null
+    return { styles, barCount: bars.length, popText }
   })()`)
   await cdp.shot('u-usage-popover.png')
   const expanded = await cdp.evaluate(`(() => {
@@ -472,6 +531,7 @@ if (USAGE_MODE) {
   const { readFileSync } = await import('node:fs')
   let stubLog = null
   try { stubLog = readFileSync(join(OUT, 'stub-codex.log'), 'utf8') } catch { /* none */ }
+  usage.compactStripText = compactStripText
   writeFileSync(join(OUT, 'metrics.json'), JSON.stringify({
     app: 'manta', mode: 'usage', capturedAt: new Date().toISOString(),
     usage, popover: pop1, expanded: pop2, stubLog
