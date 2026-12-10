@@ -17,6 +17,7 @@ import {
   type BotMemoryUpdatedNote,
   type BotTidyUpNote
 } from '../shared/memory-notes'
+import { readTurnRecord, type TurnRecord } from '../shared/turns'
 import { t } from './i18n'
 
 /**
@@ -239,6 +240,26 @@ export interface JournalMessage {
    * additive.
    */
   tidyUp?: BotTidyUpNote
+  /**
+   * User entries only (batch BJ): the id of the turn this message
+   * opened (or, for a steered entry, the turn it joined). Written by
+   * the session layer at delivery; the matching turn record line
+   * (below) carries the same id, so the chat can attach the settled
+   * header and the per-message operations to the right messages.
+   * Entries written before turn records existed carry no id and
+   * render exactly as before. Optional and additive.
+   */
+  turnId?: string
+  /**
+   * System entries only (batch BJ): the turn record — written once,
+   * when the turn settles, by the session layer (shared/turns.ts).
+   * The line's `text` is the settled status label as the plain
+   * fallback rendering; the chat renders the record itself as the
+   * turn's completion header. A turn that never settles (crash
+   * mid-turn) leaves no record: absence is data, and no duration is
+   * ever fabricated at display time. Optional and additive.
+   */
+  turn?: TurnRecord
 }
 
 /**
@@ -304,6 +325,98 @@ export function copyJournalToThread(botName: string, threadId: string): boolean 
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, readFileSync(source))
   return true
+}
+
+/**
+ * Copy a conversation's journal into a thread's journal, truncated
+ * THROUGH the end of one turn (batch BJ per-message fork): the lines
+ * move byte for byte, up to and including the target turn's record
+ * line — the branch reads exactly as the parent did at that turn's
+ * end. When the turn has no record line (a journal written before
+ * records existed), the copy runs through the turn's last own line.
+ * The target is a fresh thread journal (it must not exist yet); the
+ * copy never overwrites. Returns false when the source is missing or
+ * the turn cannot be found in it.
+ */
+export function copyJournalPrefixToThread(
+  botName: string,
+  sourceScope: ConversationScope | undefined,
+  threadId: string,
+  throughTurnId: string
+): boolean {
+  const source = journalPath(botName, sourceScope)
+  if (!existsSync(source)) return false
+  const target = journalPath(botName, { threadId })
+  if (existsSync(target)) return false
+  const lines = readFileSync(source, 'utf8').split('\n')
+  let through = -1
+  let lastOwn = -1
+  lines.forEach((line, index) => {
+    if (!line.trim()) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    const message = toJournalMessage(parsed)
+    if (!message) return
+    if (message.turn?.turnId === throughTurnId) through = index
+    if (message.turnId === throughTurnId) lastOwn = index
+  })
+  const end = through >= 0 ? through : lastOwn
+  if (end < 0) return false
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, lines.slice(0, end + 1).join('\n') + '\n')
+  return true
+}
+
+/**
+ * Truncate a conversation's journal at a user turn (batch BJ rewind):
+ * the current file is renamed aside with a stamp — never deleted,
+ * the /clear archive posture — and a fresh journal is written from
+ * the raw lines BEFORE the target turn's opener line, byte for byte.
+ * The caller cuts the provider session FIRST (a refused provider cut
+ * leaves the journal untouched) and drops the live session after.
+ * Returns the target line's text and attachment names (what returns
+ * to the composer), or null when the turn is not in the journal.
+ */
+export function rewindJournal(
+  botName: string,
+  scope: ConversationScope | undefined,
+  targetTurnId: string
+): { text: string; attachments?: string[] } | null {
+  const path = journalPath(botName, scope)
+  if (!existsSync(path)) return null
+  const lines = readFileSync(path, 'utf8').split('\n')
+  let targetIndex = -1
+  let target: JournalMessage | null = null
+  lines.forEach((line, index) => {
+    if (targetIndex >= 0 || !line.trim()) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    const message = toJournalMessage(parsed)
+    if (message && message.role === 'user' && message.turnId === targetTurnId) {
+      targetIndex = index
+      target = message
+    }
+  })
+  if (targetIndex < 0 || !target) return null
+  const found: JournalMessage = target
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const aside = path.replace(/\.jsonl$/, `-before-rewind-${stamp}.jsonl`)
+  renameSync(path, aside)
+  integrityVerdicts.delete(path)
+  const prefix = lines.slice(0, targetIndex)
+  writeFileSync(path, prefix.length > 0 ? prefix.join('\n') + '\n' : '')
+  return {
+    text: found.text,
+    ...(found.attachments ? { attachments: found.attachments } : {})
+  }
 }
 
 /** Thrown by appendJournal when the journal on disk is unreadable (see header). */
@@ -466,6 +579,11 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   if (memoryUpdated) message.memoryUpdated = memoryUpdated
   const tidyUp = readBotTidyUpNote(parsed.tidyUp)
   if (tidyUp) message.tidyUp = tidyUp
+  if (typeof parsed.turnId === 'string' && parsed.turnId) {
+    message.turnId = parsed.turnId
+  }
+  const turn = readTurnRecord(parsed.turn)
+  if (turn) message.turn = turn
   if (typeof parsed.itemWakeUid === 'string' && parsed.itemWakeUid) {
     message.itemWakeUid = parsed.itemWakeUid
   }

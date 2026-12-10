@@ -53,11 +53,13 @@ import type {
 } from '../main/schedules'
 import type {
   ApprovalDecision,
+  ForkAtTurnResult,
   PermissionRule,
   PlanEntry,
   QuestionAnswers,
   QuestionPrompt,
   QueuedItemView,
+  RewindConversationResult,
   SessionAttachment,
   SessionEvent,
   SlashCommandInfo,
@@ -499,6 +501,18 @@ export interface MantaApi {
   stageTempFile: (name: string, data: ArrayBuffer) => Promise<string>
   clearConversation: (botName: string) => Promise<boolean>
   forkConversation: (botName: string) => Promise<boolean>
+  /** Rewind a conversation to just before a turn (batch BJ). */
+  rewindConversation: (
+    botName: string,
+    turnId: string,
+    chatId?: string
+  ) => Promise<RewindConversationResult>
+  /** Fork a conversation at a settled turn into a new side chat (batch BJ). */
+  forkConversationAt: (
+    botName: string,
+    turnId: string,
+    chatId?: string
+  ) => Promise<ForkAtTurnResult>
   compactConversation: (botName: string) => Promise<boolean>
   setPlanMode: (botName: string, on: boolean) => Promise<boolean>
   respondApproval: (
@@ -990,6 +1004,20 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:clearConversation', botName) as Promise<boolean>,
   forkConversation: (botName) =>
     ipcRenderer.invoke('session:forkConversation', botName) as Promise<boolean>,
+  rewindConversation: (botName, turnId, chatId) =>
+    ipcRenderer.invoke(
+      'session:rewindConversation',
+      botName,
+      turnId,
+      chatId
+    ) as Promise<RewindConversationResult>,
+  forkConversationAt: (botName, turnId, chatId) =>
+    ipcRenderer.invoke(
+      'session:forkConversationAt',
+      botName,
+      turnId,
+      chatId
+    ) as Promise<ForkAtTurnResult>,
   compactConversation: (botName) =>
     ipcRenderer.invoke('session:compactConversation', botName) as Promise<boolean>,
   setPlanMode: (botName, on) =>

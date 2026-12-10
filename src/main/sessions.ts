@@ -49,17 +49,27 @@ import {
   appendJournal,
   appendQueueEvent,
   archiveConversation,
+  copyJournalPrefixToThread,
   copyJournalToThread,
   JournalIntegrityError,
   loadJournal,
   loadPendingContinue,
   loadProviderSession,
   loadSendQueue,
+  rewindJournal,
   saveProviderSession,
   type ConversationScope,
   type JournalMessage,
   type PendingContinue
 } from './journal'
+import {
+  formatTurnDuration,
+  settledTurnSeconds,
+  turnRewindOffered,
+  turnStatusKey,
+  type TurnRecord
+} from '../shared/turns'
+import { claudeForkCut, claudeRewindCut } from './claude-transcripts'
 import {
   encodeDispatchChat,
   HOME_DISPATCH_CHAT
@@ -121,6 +131,7 @@ import {
 } from './mcp'
 import {
   createBotChat,
+  deleteBotChat,
   getBotChat,
   listBotChats,
   touchBotChat,
@@ -213,7 +224,26 @@ export type TurnActivity =
 
 export type SessionEvent =
   | { type: 'text'; text: string }
-  | { type: 'turn_end' }
+  | {
+      type: 'turn_end'
+      /**
+       * The provider's own id for the turn that just ended, when the
+       * provider exposes one (batch BJ; Codex's turn id). The session
+       * layer stamps it onto the turn record — rewind's
+       * thread/revert and fork's thread/fork address the turn by it.
+       */
+      providerTurnId?: string
+    }
+  | {
+      /**
+       * A turn settled and its record was written to the journal
+       * (batch BJ): the open surface attaches the completion header
+       * to the turn's rows now. Emitted by SessionManager, never by
+       * a session. Thread runs with no live surface never forward it.
+       */
+      type: 'turn_record'
+      record: TurnRecord
+    }
   | {
       /**
        * A failed turn (or a process that failed trying). `failure` is
@@ -281,6 +311,13 @@ export type SessionEvent =
        */
       type: 'user_message'
       text: string
+      /**
+       * The turn this message opened — or, for a steered message, the
+       * turn it joined (batch BJ). The journal line carries the same
+       * id; the renderer groups the turn's rows by it and attaches
+       * the settled turn record when it lands.
+       */
+      turnId?: string
       /**
        * Present when the message is the host's auto-continue after a
        * usage limit reset: the renderer tags the bubble as automatic
@@ -923,6 +960,28 @@ interface BotSession {
    * when the provider has no fork on this transport.
    */
   forkConversation?: () => Promise<boolean>
+  /**
+   * Rewind the provider session to just before a turn (batch BJ):
+   * the provider cuts its own history at the named provider turn id
+   * (Codex's thread/revert). The result vocabulary is Orca's rewind
+   * outcome shape: 'ok' when the cut landed, 'unsupported' when the
+   * transport has no rewind (or the server no longer offers it),
+   * 'not-paginated' when the thread's history shape refuses the
+   * cut, 'refused' for any other provider refusal. The caller
+   * truncates the journal only on 'ok' — a refusal changes nothing.
+   */
+  rewindToTurn?: (
+    beforeProviderTurnId: string
+  ) => Promise<'ok' | 'unsupported' | 'not-paginated' | 'refused'>
+  /**
+   * Fork the provider session AT a turn (batch BJ): branch the
+   * thread so the branch ends with the named provider turn (Codex's
+   * thread/fork with lastTurnId + excludeTurns). Returns the branch's
+   * provider id — the new conversation adopts it as its own — or
+   * null when the provider refuses or has no such fork. This session
+   * keeps its own thread; the branch is a copy, not a move.
+   */
+  forkAtTurn?: (lastProviderTurnId: string) => Promise<string | null>
   /**
    * Compact the conversation (`/compact`) through the provider's own
    * mechanism. Returns false when there is none on this transport.
@@ -2935,6 +2994,18 @@ class CodexSession implements BotSession {
     private launch?: SessionLaunchExtras
   ) {
     this.choice = bot.permissionMode
+    // Batch BJ: a turn_end carries the provider turn id while the
+    // session still knows it, so the turn record can address the
+    // turn for rewind (thread/revert) and fork (thread/fork). The
+    // wrap is installed once here; every emit site stays as it was.
+    const baseEmit = this.emit
+    this.emit = (event) => {
+      if (event.type === 'turn_end' && this.turnId && !event.providerTurnId) {
+        baseEmit({ ...event, providerTurnId: this.turnId })
+      } else {
+        baseEmit(event)
+      }
+    }
   }
 
   /** The mode this conversation runs under for its current choice. */
@@ -3164,6 +3235,83 @@ class CodexSession implements BotSession {
       return true
     } catch {
       return false
+    }
+  }
+
+  /**
+   * Make sure the app-server child is up and its thread is open
+   * (batch BJ): the rewind/fork verbs can be asked for before any
+   * turn has run in this process (a rewind straight after a
+   * restart), so they open the session the way a send would.
+   */
+  private async ensureThreadReady(): Promise<boolean> {
+    if (this.disposed) return false
+    const child = this.ensure()
+    if (!child || !this.peer) return false
+    return this.handshake(child, this.peer)
+  }
+
+  /**
+   * Rewind to just before a turn (BotSession, batch BJ): Orca's
+   * preflight (codex-structured-rewind.ts) — thread/read must name
+   * this thread, its history must be paginated (a legacy-history
+   * thread refuses the cut), and it must be idle — then
+   * thread/revert cuts at the named turn. A -32601 from either call
+   * is the server not offering the verb at all: unsupported.
+   */
+  async rewindToTurn(
+    beforeProviderTurnId: string
+  ): Promise<'ok' | 'unsupported' | 'not-paginated' | 'refused'> {
+    if (this.disposed || this.turnActive) return 'refused'
+    if (!(await this.ensureThreadReady())) return 'refused'
+    const peer = this.peer
+    const threadId = this.threadId
+    if (!peer || !threadId) return 'refused'
+    try {
+      const read = await peer.call('thread/read', { threadId, includeTurns: false })
+      const thread = isRecord(read) && isRecord(read['thread']) ? read['thread'] : null
+      if (!thread || thread['id'] !== threadId) return 'refused'
+      if (thread['historyMode'] === 'legacy') return 'not-paginated'
+      const status = isRecord(thread['status']) ? thread['status'] : null
+      if (!status || status['type'] !== 'idle') return 'refused'
+    } catch (error) {
+      return error instanceof AcpRpcError && error.code === -32601
+        ? 'unsupported'
+        : 'refused'
+    }
+    try {
+      await peer.call('thread/revert', { threadId, beforeTurnId: beforeProviderTurnId })
+      return 'ok'
+    } catch (error) {
+      if (error instanceof AcpRpcError && error.code === -32601) return 'unsupported'
+      const words = error instanceof Error ? error.message : String(error)
+      return words.includes('paginated') ? 'not-paginated' : 'refused'
+    }
+  }
+
+  /**
+   * Fork AT a turn (BotSession, batch BJ): thread/fork with the
+   * turn as the branch's last (excludeTurns drops the synthetic
+   * post-fork turn the server appends — Orca's
+   * codex-conversation-copy.ts shape). This session keeps its own
+   * thread; the returned id is the branch's, adopted by the new
+   * conversation the manager creates.
+   */
+  async forkAtTurn(lastProviderTurnId: string): Promise<string | null> {
+    if (this.disposed || this.turnActive) return null
+    if (!(await this.ensureThreadReady())) return null
+    const peer = this.peer
+    const threadId = this.threadId
+    if (!peer || !threadId) return null
+    try {
+      const result = await peer.call('thread/fork', {
+        threadId,
+        lastTurnId: lastProviderTurnId,
+        excludeTurns: true
+      })
+      return readCodexThreadId(result)
+    } catch {
+      return null
     }
   }
 
@@ -6759,10 +6907,41 @@ const CONTINUE_MAX_TIMER_MS = 2_147_483_647
 /** How long a due auto-continue waits when the bot is busy or its queue is held. */
 const CONTINUE_RETRY_MS = 60_000
 
+/** The outcome of a per-message rewind (batch BJ), Orca's reason vocabulary. */
+export type RewindConversationResult =
+  | { ok: true; text: string; attachments?: string[] }
+  | {
+      ok: false
+      reason: 'busy' | 'unsupported' | 'invalid-target' | 'provider-refused' | 'not-paginated'
+    }
+
+/** The outcome of a per-message fork (batch BJ). */
+export type ForkAtTurnResult =
+  | { ok: true; chat: import('./chats').BotChatRecord }
+  | { ok: false; reason: 'busy' | 'unsupported' | 'invalid-target' | 'provider-refused' }
+
 export class SessionManager {
   private sessions = new Map<string, BotSession>()
   /** Assistant text accumulated per bot during the turn in flight. */
   private turnText = new Map<string, string>()
+  /**
+   * Turns currently open, per conversation key (batch BJ): begun by
+   * beginTurn at every delivery site, closed by journalEvent when the
+   * turn settles (turn_end) or its session dies (exit) — the close
+   * writes the turn's record line into the journal. `failed` is set
+   * by the error case of journalEvent; `steered` when a native steer
+   * joined the turn; `providerTurnId` rides the closing turn_end.
+   */
+  private openTurns = new Map<
+    string,
+    {
+      turnId: string
+      startedAtMs: number
+      failed: boolean
+      steered: boolean
+      providerTurnId?: string
+    }
+  >()
   private runStates = new Map<string, BotRunState>()
   /**
    * Tool-call inputs seen at `start`, held until the call's `end`
@@ -7248,18 +7427,111 @@ export class SessionManager {
   }
 
   /**
+   * Open a turn record for a conversation (batch BJ): called by every
+   * delivery site right where it journals the turn's user line, which
+   * carries the returned id. One open turn per conversation — a
+   * delivery while a turn is somehow still open (a host path that
+   * bypassed the queue) closes the previous one as interrupted
+   * first, so no turn is ever left recordless by overlap.
+   */
+  private beginTurn(
+    bot: BotDefinition,
+    convKey: string,
+    scope?: ConversationScope
+  ): string {
+    if (this.openTurns.has(convKey)) {
+      this.closeTurn(bot, convKey, scope, 'interrupted', undefined)
+    }
+    const turnId = randomUUID()
+    this.openTurns.set(convKey, {
+      turnId,
+      startedAtMs: Date.now(),
+      failed: false,
+      steered: false
+    })
+    return turnId
+  }
+
+  /** The open turn's id for a conversation, when one is running. */
+  private openTurnId(convKey: string): string | undefined {
+    return this.openTurns.get(convKey)?.turnId
+  }
+
+  /** Mark the open turn as joined by a native steer (batch BJ). */
+  private noteTurnSteered(convKey: string): void {
+    const open = this.openTurns.get(convKey)
+    if (open) open.steered = true
+  }
+
+  /**
+   * Close the conversation's open turn (batch BJ): write its record
+   * line into the journal and return the record so the emit wrapper
+   * can forward it to the open surface. The record's text is the
+   * settled status label (the plain fallback rendering; the chat
+   * renders the record itself as the completion header). A stop the
+   * owner requested reads as interrupted; an error the turn carried
+   * reads as failure. No open turn → no record (null).
+   */
+  private closeTurn(
+    bot: BotDefinition,
+    convKey: string,
+    scope: ConversationScope | undefined,
+    forcedOutcome?: 'interrupted',
+    providerTurnId?: string
+  ): TurnRecord | null {
+    const open = this.openTurns.get(convKey)
+    if (!open) return null
+    this.openTurns.delete(convKey)
+    const stopped =
+      scope === undefined && this.runStates.get(bot.name)?.stopRequested === true
+    const outcome: TurnRecord['outcome'] =
+      forcedOutcome ?? (stopped ? 'interrupted' : open.failed ? 'failure' : 'success')
+    const completedAtMs = Date.now()
+    const record: TurnRecord = {
+      turnId: open.turnId,
+      startedAt: new Date(open.startedAtMs).toISOString(),
+      completedAt: new Date(completedAtMs).toISOString(),
+      durationMs: Math.max(0, completedAtMs - open.startedAtMs),
+      outcome,
+      ...(providerTurnId ?? open.providerTurnId
+        ? { providerTurnId: providerTurnId ?? open.providerTurnId }
+        : {}),
+      ...(open.steered ? { steered: true } : {})
+    }
+    const seconds = settledTurnSeconds(record)
+    const label =
+      seconds === null
+        ? record.outcome === 'failure'
+          ? t('失敗')
+          : record.outcome === 'interrupted'
+            ? t('中断')
+            : t('完了')
+        : t(turnStatusKey(record.outcome), { value: formatTurnDuration(seconds) })
+    this.journalAppend(
+      bot.name,
+      { role: 'system', text: label, turn: record, at: record.completedAt },
+      scope
+    )
+    return record
+  }
+
+  /**
    * Mirror a session event into the bot's conversation journal. User
    * messages are recorded in send(); here the assistant's final text is
    * written once per turn (at turn_end, or just before an error line that
    * ends the turn), and error/notice lines become system entries — the
    * same lines the chat shows, in the same order.
+   *
+   * Batch BJ: returns the turn record when this event settled a turn
+   * (turn_end, or exit with a turn open), so the emit wrappers can
+   * forward it to the open surface; null otherwise.
    */
   private journalEvent(
     bot: BotDefinition,
     event: SessionEvent,
     convKey: string = bot.name,
     scope?: ConversationScope
-  ): void {
+  ): TurnRecord | null {
     // Activity stamps for the idle judgements (batch R): a turn's
     // end is the conversation's last-work moment. An idle-compaction
     // turn's end is NOT activity — the idle period it belongs to
@@ -7407,15 +7679,31 @@ export class SessionManager {
         // entry and keep going (no turn end, no state change).
         flushAssistant()
         break
-      case 'turn_end':
+      case 'turn_end': {
         flushAssistant()
         // Tool starts whose end never arrived leave their stash here.
         for (const key of [...this.toolInputs.keys()]) {
           if (key.startsWith(`${convKey}|`)) this.toolInputs.delete(key)
         }
+        return this.closeTurn(bot, convKey, scope, undefined, event.providerTurnId)
+      }
+      case 'exit': {
+        // A session that dies mid-turn settles the turn as
+        // interrupted (batch BJ): its partial text flushes the way
+        // an error's would, and the record closes the turn the
+        // journal would otherwise leave open forever.
+        if (this.openTurns.has(convKey)) {
+          flushAssistant()
+          return this.closeTurn(bot, convKey, scope, 'interrupted', undefined)
+        }
         break
+      }
       case 'error':
       case 'notice':
+        if (event.type === 'error') {
+          const open = this.openTurns.get(convKey)
+          if (open) open.failed = true
+        }
         flushAssistant()
         this.journalAppend(
           bot.name,
@@ -7445,6 +7733,7 @@ export class SessionManager {
       default:
         break
     }
+    return null
   }
 
   /**
@@ -7567,8 +7856,11 @@ export class SessionManager {
     let session = this.sessions.get(bot.name)
     if (!session) {
       const emit: Emit = (event) => {
-        this.journalEvent(bot, event)
+        const turnRecord = this.journalEvent(bot, event)
         this.listener(bot.name, event)
+        if (turnRecord) {
+          this.listener(bot.name, { type: 'turn_record', record: turnRecord })
+        }
         if (
           event.type === 'error' &&
           event.failure?.kind === 'usage_limit' &&
@@ -7751,11 +8043,13 @@ export class SessionManager {
     }
     this.threadSessions.set(convKey, session)
     this.threadCancels.set(convKey, () => settle('cancelled'))
+    const turnId = this.beginTurn(bot, convKey, scope)
     this.journalAppend(
       bot.name,
       {
         role: 'user',
         text: prompt,
+        turnId,
         scheduleId: schedule.id,
         scheduleName: schedule.name,
         at: new Date().toISOString()
@@ -7895,9 +8189,10 @@ export class SessionManager {
     session.applyPermissionChoice?.(bot.permissionMode)
     this.threadSessions.set(convKey, session)
     this.threadCancels.set(convKey, () => settle(''))
+    const turnId = this.beginTurn(bot, convKey, scope)
     this.journalAppend(
       bot.name,
-      { role: 'user', text: prompt, at: new Date().toISOString() },
+      { role: 'user', text: prompt, turnId, at: new Date().toISOString() },
       scope
     )
     session.send(prompt)
@@ -7986,9 +8281,10 @@ export class SessionManager {
     session.applyPermissionChoice?.(bot.permissionMode)
     this.threadSessions.set(convKey, session)
     this.threadCancels.set(convKey, () => settle('cancelled'))
+    const turnId = this.beginTurn(bot, convKey, scope)
     this.journalAppend(
       bot.name,
-      { role: 'user', text: prompt, at: new Date().toISOString() },
+      { role: 'user', text: prompt, turnId, at: new Date().toISOString() },
       scope
     )
     session.send(prompt)
@@ -8061,8 +8357,11 @@ export class SessionManager {
         dispatchChat: { kind: 'chat', chatId }
       }
       const emit: Emit = (event) => {
-        this.journalEvent(bot, event, key, scope)
+        const turnRecord = this.journalEvent(bot, event, key, scope)
         this.listener(bot.name, { ...event, chatId })
+        if (turnRecord) {
+          this.listener(bot.name, { type: 'turn_record', record: turnRecord, chatId })
+        }
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.chatStates.get(key)
           if (state) {
@@ -8100,11 +8399,13 @@ export class SessionManager {
     if (!next) return
     state.busy = true
     seedBotMemoryRecord(bot)
+    const turnId = this.beginTurn(bot, key, { threadId: chatId })
     this.journalAppend(
       bot.name,
       {
         role: 'user',
         text: next.text,
+        turnId,
         ...(next.hostTurn ? { hostTurn: next.hostTurn } : {}),
         ...(next.attachments
           ? { attachments: next.attachments.map((attachment) => attachment.name) }
@@ -8116,6 +8417,7 @@ export class SessionManager {
     this.listener(bot.name, {
       type: 'user_message',
       text: next.text,
+      turnId,
       ...(next.hostTurn ? { hostTurn: next.hostTurn } : {}),
       ...(next.attachments
         ? { attachments: next.attachments.map((attachment) => attachment.name) }
@@ -8284,11 +8586,13 @@ export class SessionManager {
     state.failed = false
     state.current = next
     seedBotMemoryRecord(bot)
+    const turnId = this.beginTurn(bot, key, { threadId: groupThreadId(group.id) })
     this.journalAppend(
       bot.name,
       {
         role: 'user',
         text: next.prompt,
+        turnId,
         // The prompt is the host's construction (the room's framing
         // around the owner's line and the other members' replies),
         // never something this bot's owner typed into this thread:
@@ -8388,6 +8692,7 @@ export class SessionManager {
     state.busy = true
     state.lastDeliveredText = item.text
     seedBotMemoryRecord(state.bot)
+    const turnId = this.beginTurn(state.bot, state.bot.name, undefined)
     state.memorySource = item.schedule
       ? `schedule "${item.schedule.name}"`
       : item.worker
@@ -8400,6 +8705,7 @@ export class SessionManager {
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
+      turnId,
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
         : {}),
@@ -8424,6 +8730,7 @@ export class SessionManager {
     this.listener(state.bot.name, {
       type: 'user_message',
       text: item.text,
+      turnId,
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
         : {}),
@@ -8545,12 +8852,17 @@ export class SessionManager {
     if (session?.steer?.(text, staged)) {
       // The message joined the running turn: it is part of the work
       // now (an auto-continue would continue IT), and the record
-      // shows it where it landed — mid-turn, marked steered.
+      // shows it where it landed — mid-turn, marked steered. The
+      // line carries the running turn's id (batch BJ): it belongs
+      // to that turn's group, and the turn's record notes the join.
       state.lastDeliveredText = text
+      const joinedTurnId = this.openTurnId(bot.name)
+      this.noteTurnSteered(bot.name)
       this.journalAppend(bot.name, {
         role: 'user',
         text,
         steered: true,
+        ...(joinedTurnId ? { turnId: joinedTurnId } : {}),
         ...(hostTurn ? { hostTurn } : {}),
         ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {}),
         at: new Date().toISOString()
@@ -8559,6 +8871,7 @@ export class SessionManager {
         type: 'user_message',
         text,
         steered: true,
+        ...(joinedTurnId ? { turnId: joinedTurnId } : {}),
         ...(hostTurn ? { hostTurn } : {}),
         ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {})
       })
@@ -8803,6 +9116,277 @@ export class SessionManager {
       message: t('会話を分岐しました。ここからは分岐先の会話です。')
     })
     return true
+  }
+
+  /**
+   * Rewind a conversation to just before one of its turns (batch BJ;
+   * Orca's native-chat rewind): the provider session is cut FIRST —
+   * Codex by thread/revert at the turn's provider id, Claude by
+   * materializing a truncated transcript copy under a new session
+   * id — and only a landed cut truncates the journal (its file is
+   * archived aside, never deleted) and returns the target message's
+   * text for the composer. A refusal at any step changes nothing
+   * and is reported with Orca's rewind copy. Antigravity offers no
+   * rewind: its ACP transport advertises no session rewind, the
+   * same honest absence as its fork refusal in createSideChat.
+   *
+   * The conversation must be idle (Orca's gate): no turn running
+   * and nothing queued — a queued message would be delivered into
+   * the rewound history.
+   */
+  async rewindConversation(
+    bot: BotDefinition,
+    turnId: string,
+    chatId?: string
+  ): Promise<RewindConversationResult> {
+    const scope: ConversationScope | undefined = chatId ? { threadId: chatId } : undefined
+    const convKey = chatId ? this.threadKey(bot.name, chatId) : bot.name
+    const route = chatId ? { chatId } : {}
+    const refuse = (
+      reason: 'busy' | 'unsupported' | 'invalid-target' | 'provider-refused' | 'not-paginated',
+      copy: string
+    ): RewindConversationResult => {
+      this.listener(bot.name, { type: 'notice', message: t(copy), ...route })
+      return { ok: false, reason }
+    }
+    const state = chatId ? this.chatStates.get(convKey) : this.runStates.get(bot.name)
+    if ((state?.busy ?? false) || (state?.queue.length ?? 0) > 0 || this.openTurns.has(convKey)) {
+      return refuse('busy', t('チャットがアイドル状態のときに利用できます'))
+    }
+    const journal = loadJournal(bot.name, scope)
+    const targetIndex = journal.findIndex(
+      (message) => message.role === 'user' && message.turnId === turnId
+    )
+    if (targetIndex < 0) {
+      return refuse(
+        'invalid-target',
+        t('会話をこのメッセージに戻すことはできません。何も変更されていません。')
+      )
+    }
+    const target = journal[targetIndex]!
+    const record = journal.find((message) => message.turn?.turnId === turnId)?.turn
+    const offered = turnRewindOffered(
+      {
+        role: target.role,
+        turnId: target.turnId,
+        steered: target.steered,
+        hostTurn: target.hostTurn,
+        scheduleId: target.scheduleId,
+        workerWake: target.workerWakeId,
+        itemWake: target.itemWakeNumber,
+        autoContinue: target.autoContinue
+      },
+      record !== undefined
+    )
+    if (!offered || !record) {
+      return refuse(
+        'invalid-target',
+        t('会話をこのメッセージに戻すことはできません。何も変更されていません。')
+      )
+    }
+    let claudeCut: { sessionId: string } | { empty: true } | null = null
+    if (bot.agent === 'antigravity') {
+      return refuse('unsupported', t('このチャットは以前のメッセージに戻れません。'))
+    }
+    if (bot.agent === 'codex') {
+      if (!record.providerTurnId) {
+        return refuse(
+          'invalid-target',
+          t('会話をこのメッセージに戻すことはできません。何も変更されていません。')
+        )
+      }
+      const session = chatId ? this.getChatSession(bot, chatId) : this.getSession(bot)
+      if (!session.rewindToTurn) {
+        return refuse('unsupported', t('このチャットは以前のメッセージに戻れません。'))
+      }
+      const cut = await session.rewindToTurn(record.providerTurnId)
+      if (cut === 'unsupported') {
+        return refuse('unsupported', t('このチャットは以前のメッセージに戻れません。'))
+      }
+      if (cut === 'not-paginated') {
+        return refuse(
+          'not-paginated',
+          t('この古い Codex チャットは以前のメッセージに戻れません。「ここに巻き戻す」を使用するには、新規チャットを開始してください。')
+        )
+      }
+      if (cut !== 'ok') {
+        return refuse('provider-refused', t('Agent はこのメッセージに戻れませんでした。'))
+      }
+    } else {
+      const stored = loadProviderSession(bot.name, scope)
+      if (!stored.claudeSessionId) {
+        return refuse(
+          'invalid-target',
+          t('会話をこのメッセージに戻すことはできません。何も変更されていません。')
+        )
+      }
+      const configDir = agentEnv(bot)['CLAUDE_CONFIG_DIR']
+      if (!configDir) {
+        return refuse('provider-refused', t('Agent はこのメッセージに戻れませんでした。'))
+      }
+      const userTexts = journal
+        .filter((message) => message.role === 'user')
+        .map((message) => message.text)
+      const journalIndex =
+        journal.slice(0, targetIndex + 1).filter((message) => message.role === 'user').length - 1
+      const cut = claudeRewindCut(configDir, stored.claudeSessionId, userTexts, journalIndex)
+      if (cut.kind === 'refused') {
+        return refuse('provider-refused', t('Agent はこのメッセージに戻れませんでした。'))
+      }
+      claudeCut = cut.kind === 'cut' ? { sessionId: cut.sessionId } : { empty: true }
+    }
+    const restored = rewindJournal(bot.name, scope, turnId)
+    if (!restored) {
+      return refuse(
+        'invalid-target',
+        t('会話をこのメッセージに戻すことはできません。何も変更されていません。')
+      )
+    }
+    if (claudeCut) {
+      saveProviderSession(
+        bot.name,
+        {
+          claudeSessionId: 'sessionId' in claudeCut ? claudeCut.sessionId : undefined,
+          forkFromClaudeSessionId: undefined
+        },
+        scope
+      )
+      // The live query holds the un-cut transcript: drop it so the
+      // next send relaunches on the materialized copy (Codex keeps
+      // its session — thread/revert mutated the thread it holds).
+      if (chatId) {
+        const session = this.chatSessions.get(convKey)
+        if (session) {
+          session.dispose()
+          this.chatSessions.delete(convKey)
+        }
+        this.turnText.delete(convKey)
+      } else {
+        this.dropSession(bot.name)
+      }
+    }
+    return {
+      ok: true,
+      text: restored.text,
+      ...(restored.attachments ? { attachments: restored.attachments } : {})
+    }
+  }
+
+  /**
+   * Fork a conversation AT one of its settled turns (batch BJ;
+   * Orca's per-message fork): a new side chat whose journal is the
+   * parent's through the end of that turn and whose provider state
+   * is the CUT session — Codex's thread/fork branch id or Claude's
+   * materialized transcript — adopted directly as the chat's own,
+   * never as a tip seed, so the branch's context ends exactly where
+   * the journal does. The provider cut lands first; a refusal
+   * creates no chat. Antigravity is refused honestly, as in
+   * createSideChat.
+   */
+  async forkConversationAt(
+    bot: BotDefinition,
+    turnId: string,
+    chatId?: string
+  ): Promise<ForkAtTurnResult> {
+    const scope: ConversationScope | undefined = chatId ? { threadId: chatId } : undefined
+    const convKey = chatId ? this.threadKey(bot.name, chatId) : bot.name
+    const route = chatId ? { chatId } : {}
+    const refuse = (
+      reason: 'busy' | 'unsupported' | 'invalid-target' | 'provider-refused',
+      copy: string
+    ): ForkAtTurnResult => {
+      this.listener(bot.name, { type: 'notice', message: t(copy), ...route })
+      return { ok: false, reason }
+    }
+    const state = chatId ? this.chatStates.get(convKey) : this.runStates.get(bot.name)
+    if ((state?.busy ?? false) || (state?.queue.length ?? 0) > 0 || this.openTurns.has(convKey)) {
+      return refuse('busy', t('チャットがアイドル状態のときに利用できます'))
+    }
+    const journal = loadJournal(bot.name, scope)
+    const record = journal.find((message) => message.turn?.turnId === turnId)?.turn
+    const openerIndex = journal.findIndex(
+      (message) => message.role === 'user' && message.turnId === turnId
+    )
+    if (!record || openerIndex < 0) {
+      return refuse(
+        'invalid-target',
+        t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+      )
+    }
+    if (bot.agent === 'antigravity') {
+      return refuse('unsupported', t('このエージェントでは会話の分岐は使えません。'))
+    }
+    let providerState: { codexThreadId?: string; claudeSessionId?: string } | null = null
+    if (bot.agent === 'codex') {
+      if (!record.providerTurnId) {
+        return refuse(
+          'invalid-target',
+          t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+        )
+      }
+      const session = chatId ? this.getChatSession(bot, chatId) : this.getSession(bot)
+      if (!session.forkAtTurn) {
+        return refuse('unsupported', t('このエージェントでは会話の分岐は使えません。'))
+      }
+      const branchId = await session.forkAtTurn(record.providerTurnId)
+      if (!branchId) {
+        return refuse(
+          'provider-refused',
+          t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+        )
+      }
+      providerState = { codexThreadId: branchId }
+    } else {
+      const stored = loadProviderSession(bot.name, scope)
+      if (!stored.claudeSessionId) {
+        return refuse(
+          'invalid-target',
+          t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+        )
+      }
+      const configDir = agentEnv(bot)['CLAUDE_CONFIG_DIR']
+      if (!configDir) {
+        return refuse(
+          'provider-refused',
+          t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+        )
+      }
+      const userTexts = journal
+        .filter((message) => message.role === 'user')
+        .map((message) => message.text)
+      const journalIndex =
+        journal.slice(0, openerIndex + 1).filter((message) => message.role === 'user').length - 1
+      const cut = claudeForkCut(configDir, stored.claudeSessionId, userTexts, journalIndex)
+      if (cut.kind !== 'cut') {
+        return refuse(
+          'provider-refused',
+          t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+        )
+      }
+      providerState = { claudeSessionId: cut.sessionId }
+    }
+    const chat = createBotChat(bot.name)
+    if (!copyJournalPrefixToThread(bot.name, scope, chat.id, turnId)) {
+      deleteBotChat(bot.name, chat.id)
+      return refuse(
+        'invalid-target',
+        t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
+      )
+    }
+    const parentTitle = chatId ? getBotChat(bot.name, chatId)?.title : undefined
+    this.journalAppend(
+      bot.name,
+      {
+        role: 'system',
+        text: chatId
+          ? t('「{title}」から分岐した会話です。', { title: parentTitle ?? t('サイド会話') })
+          : t('ホーム会話から分岐した会話です。'),
+        at: new Date().toISOString()
+      },
+      { threadId: chat.id }
+    )
+    saveProviderSession(bot.name, providerState, { threadId: chat.id })
+    return { ok: true, chat }
   }
 
   /**

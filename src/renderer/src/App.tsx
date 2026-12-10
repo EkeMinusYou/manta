@@ -48,9 +48,11 @@ import {
   FileText,
   Folder,
   Gauge,
+  GitFork,
   Globe,
   GripVertical,
   Hand,
+  History,
   Hourglass,
   House,
   Info,
@@ -129,6 +131,14 @@ import {
   type BotTidyUpNote
 } from '@shared/memory-notes'
 import { isLongPaste, PASTED_TEXT_FILE_NAME } from '@shared/composer-paste'
+import {
+  formatTurnDuration,
+  settledTurnSeconds,
+  turnForkOffered,
+  turnRewindOffered,
+  turnStatusKey,
+  type TurnRecord
+} from '@shared/turns'
 import {
   arrangeBotSidebarEntries,
   botTreeWorkerWindow,
@@ -464,6 +474,20 @@ type ChatItem =
       attachments?: string[]
       /** User lines steered into the turn already running (batch F). */
       steered?: boolean
+      /**
+       * User lines: the turn this message opened — or, for a steered
+       * line, the turn it joined (batch BJ; journal.ts's turnId). The
+       * transcript groups the turn's rows by it and attaches the
+       * settled turn record to the group.
+       */
+      turnId?: string
+      /**
+       * System lines that are a turn record (batch BJ; journal.ts's
+       * turn): never rendered as a row — the transcript folds the
+       * record into its turn group and renders the completion header
+       * from it.
+       */
+      turnRecord?: TurnRecord
     }
   | {
       kind: 'tool'
@@ -1202,6 +1226,8 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
         ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
         ...(entry.steered ? { steered: true } : {}),
         ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        ...(entry.turnId ? { turnId: entry.turnId } : {}),
+        ...(entry.turn ? { turnRecord: entry.turn } : {}),
         ...(entry.failureKind
           ? {
               failure: {
@@ -1214,6 +1240,162 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
     }
   })
   return items
+}
+
+/**
+ * Turn grouping over a transcript's rows (batch BJ): a group starts
+ * at a user row whose turnId differs from the running group's (a
+ * steered row carries the running turn's id and stays inside it; an
+ * interrupt-steer's opener carries a fresh id and starts its own).
+ * The group's record row never renders — it settles the group. When
+ * a settled group is collapsed, its detail rows hide (Orca's rule:
+ * intermediate work folds away, the final answer stays): tool rows
+ * and runs, non-final assistant segments, and mid-turn record lines
+ * are detail; the opener, steered rows, worker cards, failure
+ * guidance, memory receipts, and the final assistant message stay.
+ * Host-opened groups render no header (Manta draws host turns as
+ * notices, batch AC) and never collapse.
+ */
+interface TurnGroup {
+  turnId: string
+  openerIndex: number
+  record?: TurnRecord
+  finalAssistantIndex: number
+  hostOpened: boolean
+}
+
+interface TurnGrouping {
+  /** The group each row belongs to, by row index (groupless rows absent). */
+  groupByRow: Map<number, TurnGroup>
+  /** Rows hidden while their group is collapsed. */
+  detailRows: Set<number>
+  /** The record rows themselves: folded into their group, never rendered. */
+  recordRows: Set<number>
+}
+
+function groupTurnRows(
+  rows: readonly {
+    kind: string
+    role?: string
+    turnId?: string
+    turnRecord?: TurnRecord
+    hostTurn?: string
+    failure?: unknown
+    memoryUpdated?: unknown
+    tidyUp?: unknown
+    scheduleResult?: boolean
+  }[]
+): TurnGrouping {
+  const groupByRow = new Map<number, TurnGroup>()
+  const detailRows = new Set<number>()
+  const recordRows = new Set<number>()
+  let current: TurnGroup | null = null
+  rows.forEach((row, index) => {
+    if (row.kind === 'message' && row.turnRecord) {
+      recordRows.add(index)
+      if (current && row.turnRecord.turnId === current.turnId) {
+        current.record = row.turnRecord
+        groupByRow.set(index, current)
+        // The record settles the group: rows after it (a fork
+        // divider, a compaction seam, a memory receipt) belong to
+        // no turn and always render.
+        current = null
+      }
+      return
+    }
+    if (
+      row.kind === 'message' &&
+      row.role === 'user' &&
+      row.turnId &&
+      row.turnId !== current?.turnId
+    ) {
+      current = {
+        turnId: row.turnId,
+        openerIndex: index,
+        finalAssistantIndex: -1,
+        hostOpened: row.hostTurn !== undefined
+      }
+    }
+    if (!current) return
+    groupByRow.set(index, current)
+    if (index === current.openerIndex) return
+    if (row.kind === 'tool' || row.kind === 'toolrun') {
+      detailRows.add(index)
+      return
+    }
+    if (row.kind === 'message') {
+      if (row.role === 'assistant' && !row.scheduleResult) {
+        current.finalAssistantIndex = index
+        return
+      }
+      if (row.role === 'system' && !row.failure && !row.memoryUpdated && !row.tidyUp) {
+        detailRows.add(index)
+      }
+    }
+  })
+  // Second pass: a group's non-final assistant rows are detail.
+  groupByRow.forEach((group, index) => {
+    if (index === group.openerIndex || recordRows.has(index)) return
+    const row = rows[index]
+    if (
+      row &&
+      row.kind === 'message' &&
+      row.role === 'assistant' &&
+      !row.scheduleResult &&
+      index !== group.finalAssistantIndex
+    ) {
+      detailRows.add(index)
+    }
+  })
+  return { groupByRow, detailRows, recordRows }
+}
+
+/**
+ * A settled turn's completion header (batch BJ; Orca's
+ * NativeChatWorkingStatus settled bar): the bot's face, the
+ * 「{duration} で完了」 label, and the chevron that folds the turn's
+ * detail rows. Heads the block below its opener row.
+ */
+function TurnHeader(props: {
+  botName: string
+  avatar: string | null
+  avatarSrc?: string | null
+  color?: string | null
+  record: TurnRecord
+  expanded: boolean
+  onToggle: () => void
+}): React.JSX.Element {
+  const seconds = settledTurnSeconds(props.record)
+  const label =
+    seconds === null
+      ? ''
+      : translate(turnStatusKey(props.record.outcome), {
+          value: formatTurnDuration(seconds)
+        })
+  return (
+    <button
+      type="button"
+      data-turn-header={props.record.turnId}
+      aria-expanded={props.expanded}
+      aria-label={`${props.botName}, ${label}, ${translate('ターンの詳細を切り替えます')}`}
+      onClick={props.onToggle}
+      className="flex min-h-6 w-full items-center gap-1 text-left font-sans text-sm text-chat-foreground-faint tabular-nums"
+    >
+      <span className="mr-1 inline-flex">
+        <BotAvatar
+          name={props.botName}
+          avatar={props.avatar}
+          uploadSrc={props.avatarSrc}
+          color={props.color}
+          className="size-6 text-[10px]"
+        />
+      </span>
+      <span>{label}</span>
+      <ChevronRight
+        className={cn('size-3.5 shrink-0', props.expanded && 'rotate-90')}
+      />
+    </button>
+  )
 }
 
 interface PendingApproval {
@@ -2965,6 +3147,18 @@ function MessageActions(props: {
   alwaysVisible?: boolean
   /** Batch BI: Orca's agent controls carry a scroll-this-message-to-top button. */
   scrollToTop?: boolean
+  /**
+   * Fork the conversation from this response (batch BJ; Orca's
+   * NativeChatForkAction): offered on a settled turn's final
+   * assistant row, it branches a new side chat ending at this turn.
+   */
+  onFork?: () => void
+  /**
+   * Rewind the conversation to this message (batch BJ; Orca's
+   * NativeChatRewindAction): offered on a settled turn's own user
+   * opener row.
+   */
+  onRewind?: () => void
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = (): void => {
@@ -3017,6 +3211,28 @@ function MessageActions(props: {
           className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
         >
           <ArrowUp className="size-3.5" />
+        </button>
+      )}
+      {props.onFork && (
+        <button
+          type="button"
+          aria-label={translate('この応答から分岐')}
+          title={translate('この応答から分岐します。新しいチャットには、このターンの終わりまでの応答全体が含まれます。')}
+          onClick={props.onFork}
+          className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+        >
+          <GitFork className="size-3.5" />
+        </button>
+      )}
+      {props.onRewind && (
+        <button
+          type="button"
+          aria-label={translate('ここに巻き戻す')}
+          title={translate('ここに巻き戻す')}
+          onClick={props.onRewind}
+          className="flex size-6 items-center justify-center rounded-md text-chat-foreground-faint hover:bg-foreground/5 hover:text-chat-foreground"
+        >
+          <History className="size-3.5" />
         </button>
       )}
       {props.at && (
@@ -10843,16 +11059,50 @@ function SideChatTranscript(props: {
   onOpenTidyReview?: () => void
   /** The find-in-chat current row (batch R), or null when no match is current. */
   findCurrentRow?: number | null
+  /**
+   * The bot whose chat this is (batch BJ): the completion header's
+   * face and the fork/rewind support gate (the agent kind).
+   */
+  turnBot?: {
+    name: string
+    avatar: string | null
+    avatarSrc?: string | null
+    color?: string | null
+    agent: string
+  }
+  /** Settled turns the owner opened (batch BJ), shared with the home view. */
+  expandedTurns?: Set<string>
+  onToggleTurn?: (turnId: string) => void
+  /** Find is open: every turn group unfolds (batch BJ, unfoldedForFind). */
+  findOpen?: boolean
+  onForkTurn?: (turnId: string) => void
+  onRewindTurn?: (turnId: string) => void
 }): React.JSX.Element {
   const lastAssistantIndex = props.items.reduce(
     (acc, item, index) =>
       item.kind === 'message' && item.role === 'assistant' && item.text ? index : acc,
     -1
   )
+  // Batch BJ: this chat's turn grouping (see the home transcript).
+  const turnGrouping = groupTurnRows(props.items)
+  const turnExpanded = (group: TurnGroup): boolean =>
+    props.findOpen === true || (props.expandedTurns?.has(group.turnId) ?? false)
   return (
     <>
       {props.items.map((item, index) => {
         const findCurrent = props.findCurrentRow === index
+        // Batch BJ: record rows never render; a collapsed settled
+        // turn's detail rows hide behind its header.
+        if (turnGrouping.recordRows.has(index)) return null
+        const turnGroup = turnGrouping.groupByRow.get(index)
+        if (
+          turnGroup?.record &&
+          !turnGroup.hostOpened &&
+          turnGrouping.detailRows.has(index) &&
+          !turnExpanded(turnGroup)
+        ) {
+          return null
+        }
         if (item.kind === 'tool') {
           return (
             <div
@@ -10930,34 +11180,75 @@ function SideChatTranscript(props: {
         }
         if (item.role === 'user') {
           return (
-            <div
-              key={index}
-              data-find-current={findCurrent || undefined}
-              className={cn(
-                'group flex w-full flex-col items-end',
-                findRowClass(findCurrent)
-              )}
-            >
-              <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                <div className="break-words">
-                  <UserMessageText text={item.text} />
-                </div>
-                {item.attachments && item.attachments.length > 0 && (
-                  <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
-                    {item.attachments.map((name) => (
-                      <span
-                        key={name}
-                        className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
-                      >
-                        <Paperclip className="size-3" />
-                        {name}
-                      </span>
-                    ))}
-                  </div>
+            <Fragment key={index}>
+              <div
+                data-find-current={findCurrent || undefined}
+                className={cn(
+                  'group flex w-full flex-col items-end',
+                  findRowClass(findCurrent)
                 )}
+              >
+                <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
+                  <div className="break-words">
+                    <UserMessageText text={item.text} />
+                  </div>
+                  {item.attachments && item.attachments.length > 0 && (
+                    <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
+                      {item.attachments.map((name) => (
+                        <span
+                          key={name}
+                          className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
+                        >
+                          <Paperclip className="size-3" />
+                          {name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <MessageActions
+                  text={item.text}
+                  at={item.at}
+                  onRewind={
+                    props.turnBot &&
+                    props.onRewindTurn &&
+                    turnGroup?.record &&
+                    turnGroup.openerIndex === index &&
+                    props.turnBot.agent !== 'antigravity' &&
+                    turnRewindOffered(
+                      {
+                        role: item.role,
+                        turnId: item.turnId,
+                        steered: item.steered,
+                        hostTurn: item.hostTurn,
+                        scheduleId: item.scheduleName,
+                        workerWake: item.workerWakeName,
+                        itemWake: item.itemWakeNumber,
+                        autoContinue: item.autoContinue
+                      },
+                      true
+                    )
+                      ? () => props.onRewindTurn?.(turnGroup.turnId)
+                      : undefined
+                  }
+                />
               </div>
-              <MessageActions text={item.text} at={item.at} />
-            </div>
+              {props.turnBot &&
+                turnGroup &&
+                turnGroup.openerIndex === index &&
+                turnGroup.record &&
+                !turnGroup.hostOpened && (
+                  <TurnHeader
+                    botName={props.turnBot.name}
+                    avatar={props.turnBot.avatar}
+                    avatarSrc={props.turnBot.avatarSrc}
+                    color={props.turnBot.color}
+                    record={turnGroup.record}
+                    expanded={turnExpanded(turnGroup)}
+                    onToggle={() => props.onToggleTurn?.(turnGroup.turnId)}
+                  />
+                )}
+            </Fragment>
           )
         }
         if (item.role === 'assistant') {
@@ -10980,6 +11271,16 @@ function SideChatTranscript(props: {
                     onReply={props.onReply ? () => props.onReply?.(item) : undefined}
                     alwaysVisible={index === lastAssistantIndex}
                     scrollToTop
+                    onFork={
+                      props.turnBot &&
+                      props.onForkTurn &&
+                      turnGroup?.record &&
+                      turnGroup.finalAssistantIndex === index &&
+                      props.turnBot.agent !== 'antigravity' &&
+                      turnForkOffered(true, item.scheduleResult === true)
+                        ? () => props.onForkTurn?.(turnGroup.turnId)
+                        : undefined
+                    }
                   />
                 </>
               ) : props.busy ? (
@@ -11681,6 +11982,13 @@ function SideChatView(props: {
     onStopWorker: (worker: WorkerDockWorkerView) => void
     onOpenElsewhere: (key: string) => void
   } | null
+  /** The bot face's upload data URL (batch BJ: the turn header's tile). */
+  botAvatarSrc?: string | null
+  /** Settled turns the owner opened (batch BJ), shared with the home view. */
+  expandedTurns?: Set<string>
+  onToggleTurn?: (turnId: string) => void
+  onForkTurn?: (turnId: string) => void
+  onRewindTurn?: (turnId: string) => void
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
@@ -11844,6 +12152,18 @@ function SideChatView(props: {
               onToggleTool={props.onToggleTool}
               onOpenMemory={props.onOpenMemory}
               onOpenTidyReview={props.onOpenTidyReview}
+              turnBot={{
+                name: props.bot.name,
+                avatar: props.bot.avatar,
+                avatarSrc: props.botAvatarSrc,
+                color: props.bot.avatarColor,
+                agent: props.bot.agent
+              }}
+              expandedTurns={props.expandedTurns}
+              onToggleTurn={props.onToggleTurn}
+              findOpen={find.open}
+              onForkTurn={props.onForkTurn}
+              onRewindTurn={props.onRewindTurn}
               onReply={(item) => {
                 if (item.kind !== 'message') return
                 setReplyTarget({
@@ -15561,6 +15881,21 @@ export default function App(): React.JSX.Element {
   const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
   /** Grouped tool runs the owner toggled, by first item id. */
   const [toolRunOpen, setToolRunOpen] = useState<Record<string, boolean>>({})
+  /**
+   * Settled turns the owner opened (batch BJ): turn ids whose detail
+   * rows show. Absence is the default — a settled turn starts
+   * collapsed under its completion header.
+   */
+  const [expandedTurns, setExpandedTurns] = useState<Set<string>>(new Set())
+  /**
+   * The rewind awaiting its confirmation (batch BJ): the bot, the
+   * turn, and the side chat when the ask came from one.
+   */
+  const [rewindConfirm, setRewindConfirm] = useState<{
+    botName: string
+    turnId: string
+    chatId?: string
+  } | null>(null)
   /** The slash picker's highlighted row. */
   const [slashIndex, setSlashIndex] = useState(0)
   /** A one-second tick while a turn runs, for the status line's clock. */
@@ -16314,6 +16649,8 @@ export default function App(): React.JSX.Element {
                   ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
                   ...(entry.steered ? { steered: true } : {}),
                   ...(entry.attachments ? { attachments: entry.attachments } : {}),
+                  ...(entry.turnId ? { turnId: entry.turnId } : {}),
+                  ...(entry.turn ? { turnRecord: entry.turn } : {}),
                   ...(entry.failureKind
                     ? {
                         failure: {
@@ -16678,6 +17015,7 @@ export default function App(): React.JSX.Element {
                 role: 'user',
                 text: event.text,
                 at: new Date().toISOString(),
+                ...(event.turnId ? { turnId: event.turnId } : {}),
                 ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
                 ...(event.attachments ? { attachments: event.attachments } : {})
               },
@@ -16685,6 +17023,23 @@ export default function App(): React.JSX.Element {
             ]
           }))
           setChatBusy((prev) => ({ ...prev, [key]: true }))
+        } else if (event.type === 'turn_record') {
+          // A settled turn's record (batch BJ): appended as a record
+          // item; the transcript folds it into its turn group and
+          // renders the completion header from it.
+          setChatMessages((prev) => ({
+            ...prev,
+            [key]: [
+              ...(prev[key] ?? []),
+              {
+                kind: 'message',
+                role: 'system',
+                text: '',
+                at: event.record.completedAt,
+                turnRecord: event.record
+              }
+            ]
+          }))
         } else if (event.type === 'text') {
           setChatMessages((prev) => {
             const list = [...(prev[key] ?? [])]
@@ -16925,6 +17280,7 @@ export default function App(): React.JSX.Element {
               ...(event.autoContinue ? { autoContinue: true } : {}),
               ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
               ...(event.steered ? { steered: true } : {}),
+              ...(event.turnId ? { turnId: event.turnId } : {}),
               ...(event.attachments ? { attachments: event.attachments } : {})
             },
             { kind: 'message', role: 'assistant', text: '' }
@@ -16934,6 +17290,23 @@ export default function App(): React.JSX.Element {
         setTurnStartedAt((prev) =>
           prev[botName] ? prev : { ...prev, [botName]: Date.now() }
         )
+      } else if (event.type === 'turn_record') {
+        // A settled turn's record (batch BJ): appended as a record
+        // item; the transcript folds it into its turn group and
+        // renders the completion header from it.
+        setMessages((prev) => ({
+          ...prev,
+          [botName]: [
+            ...(prev[botName] ?? []),
+            {
+              kind: 'message',
+              role: 'system',
+              text: '',
+              at: event.record.completedAt,
+              turnRecord: event.record
+            }
+          ]
+        }))
       } else if (event.type === 'schedule_result') {
         // A schedule run's delivered result (batch AH): an assistant
         // row with the run's final text, or a system row for a
@@ -17585,6 +17958,56 @@ export default function App(): React.JSX.Element {
    * panel activity rows and — batch AW — the tree row's hover Stop
    * all land here, so the list update is written once.
    */
+  /**
+   * Fork a conversation at a settled turn (batch BJ): the manager
+   * cuts the provider session and creates the branch chat; here the
+   * chat list refreshes and the branch opens. A refusal already
+   * landed as a notice in the conversation the ask came from.
+   */
+  const handleForkAtTurn = (botName: string, turnId: string, chatId?: string): void => {
+    void window.manta
+      .forkConversationAt(botName, turnId, chatId)
+      .then(async (result) => {
+        if (!result.ok) return
+        await loadChatsAndGates(botName)
+        openChat(botName, result.chat.id)
+      })
+      .catch(() => {})
+  }
+
+  /** Ask for a rewind's confirmation (batch BJ; Orca's dialog gate). */
+  const handleRewindRequest = (botName: string, turnId: string, chatId?: string): void => {
+    setRewindConfirm({ botName, turnId, ...(chatId ? { chatId } : {}) })
+  }
+
+  /**
+   * Run the confirmed rewind (batch BJ): on success the conversation
+   * reloads from its truncated journal and the rewound message's
+   * text returns to that conversation's composer draft, ready to
+   * edit and resend. A refusal already landed as a notice.
+   */
+  const handleRewindConfirmed = (): void => {
+    const ask = rewindConfirm
+    if (!ask) return
+    setRewindConfirm(null)
+    void window.manta
+      .rewindConversation(ask.botName, ask.turnId, ask.chatId)
+      .then(async (result) => {
+        if (!result.ok) return
+        if (ask.chatId) {
+          const key = `${ask.botName}\n${ask.chatId}`
+          const history = await window.manta.getThreadHistory(ask.botName, ask.chatId)
+          setChatMessages((prev) => ({ ...prev, [key]: journalToChatItems(history) }))
+          setDraftFor(botDraftKey(ask.botName, { kind: 'chat', id: ask.chatId }), result.text)
+        } else {
+          const history = await window.manta.getHistory(ask.botName)
+          setMessages((prev) => ({ ...prev, [ask.botName]: journalToChatItems(history) }))
+          setDraftFor(botDraftKey(ask.botName, 'main'), result.text)
+        }
+      })
+      .catch(() => {})
+  }
+
   /** Batch BB: the limit dock's clock tool cancels the scheduled auto-continue. */
   const handleCancelAutoContinue = (botName: string): void => {
     const entry = failures[botName]
@@ -20932,6 +21355,25 @@ export default function App(): React.JSX.Element {
   }
 
   /**
+   * Batch BJ: the transcript's turn grouping — which rows belong to
+   * which settled turn, which rows its collapse hides, and where
+   * each turn's completion header lands. A group only collapses
+   * once it has a record (a live turn keeps the current in-progress
+   * presentation); find opens every group, Orca's unfoldedForFind.
+   */
+  const turnGrouping = groupTurnRows(transcriptItems)
+  const turnGroupExpanded = (group: TurnGroup): boolean =>
+    mainFind.open || expandedTurns.has(group.turnId)
+  const toggleTurn = (turnId: string): void => {
+    setExpandedTurns((prev) => {
+      const next = new Set(prev)
+      if (next.has(turnId)) next.delete(turnId)
+      else next.add(turnId)
+      return next
+    })
+  }
+
+  /**
    * Batch BB (AZ-F2): the worker dock's data — the bot's workers as
    * dock views (a parked prompt makes a worker ask), grouped into
    * the open conversation's roster and the elsewhere rows.
@@ -24099,6 +24541,20 @@ export default function App(): React.JSX.Element {
           const bot = bots.find((entry) => entry.name === hoverCard.name)
           if (!bot) return null
           const needs = needEntries.filter((entry) => entry.botName === bot.name)
+          // The card's second line is a STATE line (Orca's
+          // BotHoverDetails: Paused / Idle / the working action —
+          // never the description, which Orca keeps in the name
+          // tooltip). Manta's card prints the purpose as its own
+          // paragraph, so when botActivity's idle fallback borrows
+          // the purpose, the card would stack the same text twice;
+          // the fallback case reads アイドル here instead. The row's
+          // own line (botRowLine) keeps the purpose fallback, as
+          // Orca's row does — no purpose paragraph sits beside it.
+          const activityLine = botActivity(bot)
+          const hoverLine =
+            bot.purpose && activityLine === bot.purpose
+              ? translate('アイドル')
+              : activityLine
           return (
             <div
               className="bot-hover-card pointer-events-none fixed z-50 w-72 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
@@ -24134,7 +24590,7 @@ export default function App(): React.JSX.Element {
                 </p>
               )}
               <p className="pt-1.5 text-xs text-muted-foreground">
-                {botActivity(bot)}
+                {hoverLine}
               </p>
               {needs.length > 0 && (
                 <div className="flex flex-col gap-1 pt-2">
@@ -24396,6 +24852,15 @@ export default function App(): React.JSX.Element {
               }}
               onOpenMemory={() => openMemoryFacts(current.name)}
               onOpenTidyReview={() => setTidyReviewBot(current.name)}
+              botAvatarSrc={avatarSrcFor(current)}
+              expandedTurns={expandedTurns}
+              onToggleTurn={toggleTurn}
+              onForkTurn={(turnId) =>
+                handleForkAtTurn(current.name, turnId, currentChat.id)
+              }
+              onRewindTurn={(turnId) =>
+                handleRewindRequest(current.name, turnId, currentChat.id)
+              }
               dock={
                 currentDockGroups.own.length > 0 ||
                 currentDockGroups.elsewhere.length > 0
@@ -24651,6 +25116,19 @@ export default function App(): React.JSX.Element {
                     // Batch BB: while the limit dock shows, the stop's
                     // own transcript notice is suppressed (Orca's rule).
                     if (index === dockSuppressedIndex) return null
+                    // Batch BJ: a turn's record row never renders (it
+                    // settles its group), and a collapsed settled
+                    // turn's detail rows hide behind its header.
+                    if (turnGrouping.recordRows.has(index)) return null
+                    const turnGroup = turnGrouping.groupByRow.get(index)
+                    if (
+                      turnGroup?.record &&
+                      !turnGroup.hostOpened &&
+                      turnGrouping.detailRows.has(index) &&
+                      !turnGroupExpanded(turnGroup)
+                    ) {
+                      return null
+                    }
                     const row =
                       item.kind === 'toolrun' ? (
                       <ToolRun
@@ -24778,7 +25256,32 @@ export default function App(): React.JSX.Element {
                             </div>
                           )}
                         </div>
-                        <MessageActions text={item.text} at={item.at} />
+                        <MessageActions
+                          text={item.text}
+                          at={item.at}
+                          onRewind={
+                            current &&
+                            turnGroup?.record &&
+                            turnGroup.openerIndex === index &&
+                            current.agent !== 'antigravity' &&
+                            turnRewindOffered(
+                              {
+                                role: item.role,
+                                turnId: item.turnId,
+                                steered: item.steered,
+                                hostTurn: item.hostTurn,
+                                scheduleId: item.scheduleName,
+                                workerWake: item.workerWakeName,
+                                itemWake: item.itemWakeNumber,
+                                autoContinue: item.autoContinue
+                              },
+                              true
+                            )
+                              ? () =>
+                                  handleRewindRequest(current.name, turnGroup.turnId)
+                              : undefined
+                          }
+                        />
                       </div>
                     ) : item.role === 'assistant' ? (
                       <div
@@ -24800,6 +25303,16 @@ export default function App(): React.JSX.Element {
                               onReply={() => beginReply(item)}
                               alwaysVisible={index === lastAssistantIndex}
                               scrollToTop
+                              onFork={
+                                current &&
+                                turnGroup?.record &&
+                                turnGroup.finalAssistantIndex === index &&
+                                current.agent !== 'antigravity' &&
+                                turnForkOffered(true, item.scheduleResult === true)
+                                  ? () =>
+                                      handleForkAtTurn(current.name, turnGroup.turnId)
+                                  : undefined
+                              }
                             />
                           </>
                         ) : currentBusy ? (
@@ -24849,6 +25362,21 @@ export default function App(): React.JSX.Element {
                         >
                           {row}
                         </div>
+                        {current &&
+                          turnGroup &&
+                          turnGroup.openerIndex === index &&
+                          turnGroup.record &&
+                          !turnGroup.hostOpened && (
+                            <TurnHeader
+                              botName={current.name}
+                              avatar={current.avatar}
+                              avatarSrc={avatarSrcFor(current)}
+                              color={current.avatarColor}
+                              record={turnGroup.record}
+                              expanded={turnGroupExpanded(turnGroup)}
+                              onToggle={() => toggleTurn(turnGroup.turnId)}
+                            />
+                          )}
                       </Fragment>
                     )
                   })}
@@ -26597,6 +27125,35 @@ export default function App(): React.JSX.Element {
               }}
             >
               {translate('削除する')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={rewindConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setRewindConfirm(null)
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>{translate('ここに巻き戻しますか?')}</DialogTitle>
+            <DialogDescription>
+              {translate('このメッセージとそれ以降をすべて破棄しますか? メッセージは入力欄に戻り、編集して再送信できます。ディスク上のファイルの変更は保持されます。')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" size="sm">
+                {translate('キャンセル')}
+              </Button>
+            </DialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => handleRewindConfirmed()}
+            >
+              {translate('巻き戻す')}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

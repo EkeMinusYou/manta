@@ -1547,6 +1547,26 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:forkConversation', (_event, botName: string) => {
     return sessions.forkConversation(findBot(botName))
   })
+  ipcMain.handle(
+    'session:rewindConversation',
+    (_event, botName: string, turnId: string, chatId?: string) => {
+      return sessions.rewindConversation(
+        findBot(botName),
+        String(turnId ?? ''),
+        typeof chatId === 'string' && chatId ? chatId : undefined
+      )
+    }
+  )
+  ipcMain.handle(
+    'session:forkConversationAt',
+    (_event, botName: string, turnId: string, chatId?: string) => {
+      return sessions.forkConversationAt(
+        findBot(botName),
+        String(turnId ?? ''),
+        typeof chatId === 'string' && chatId ? chatId : undefined
+      )
+    }
+  )
   ipcMain.handle('session:compactConversation', (_event, botName: string) => {
     return sessions.compactConversation(findBot(botName))
   })
