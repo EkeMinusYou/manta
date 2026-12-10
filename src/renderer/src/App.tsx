@@ -271,6 +271,12 @@ import {
 } from '@renderer/components/ui/select'
 import { Input } from '@renderer/components/ui/input'
 import { Label } from '@renderer/components/ui/label'
+import { NumberField } from '@renderer/components/ui/number-field'
+import { SettingsSearchableSelect } from '@renderer/components/ui/settings-searchable-select'
+import {
+  useDebouncedSettingsTextDraft,
+  type DebouncedSettingsTextDraft
+} from '@renderer/components/ui/use-debounced-settings-text-draft'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { Switch } from '@renderer/components/ui/switch'
 import { Badge } from '@renderer/components/ui/badge'
@@ -2529,20 +2535,41 @@ function BotsMasterGroup(): React.JSX.Element {
  * the HTTP proxy the agent processes inherit, and the HTTP/1.1
  * compatibility mode for networks whose HTTP/2 path misbehaves.
  */
+/**
+ * One proxy text field (batch BN-1): the debounced settings draft
+ * grammar — commits 700ms after typing stops or on blur, through
+ * the same setProxySettings call the Save button used; there is no
+ * Save button anymore (Orca's settings text fields have none).
+ */
+function ProxyTextField(props: {
+  label: string
+  description: string
+  value: string
+  placeholder: string
+  commit: (next: string) => void
+}): React.JSX.Element {
+  const draft: DebouncedSettingsTextDraft = useDebouncedSettingsTextDraft({
+    value: props.value,
+    commit: props.commit
+  })
+  return (
+    <SettingsRow label={props.label} description={props.description}>
+      <Input
+        className="w-64"
+        value={draft.value}
+        onChange={(e) => draft.onChange(e.target.value)}
+        onBlur={draft.onBlur}
+        placeholder={props.placeholder}
+      />
+    </SettingsRow>
+  )
+}
+
 function ProxySettingsGroup(): React.JSX.Element {
   const [proxy, setProxyState] = useState<ProxySettings | null>(null)
-  const [url, setUrl] = useState('')
-  const [bypass, setBypass] = useState('')
   const [http1, setHttp1] = useState(false)
   useEffect(() => {
-    void window.manta
-      .getProxySettings()
-      .then((value) => {
-        setProxyState(value)
-        setUrl(value.url)
-        setBypass(value.bypass)
-      })
-      .catch(() => undefined)
+    void window.manta.getProxySettings().then(setProxyState).catch(() => undefined)
     void window.manta.getHttp1Compatibility().then(setHttp1).catch(() => undefined)
   }, [])
   return (
@@ -2550,40 +2577,24 @@ function ProxySettingsGroup(): React.JSX.Element {
       title={translate('接続')}
       description={translate('エージェントのプロセスが使うネットワーク設定です。')}
     >
-      <SettingsRow label={translate('HTTP プロキシ')} description={translate('http_proxy / https_proxy として渡されます（空欄 = なし）')}>
-        <Input
-          className="w-64"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="http://proxy.example:8080"
-        />
-        <Button
-          size="xs"
-          variant="secondary"
-          disabled={proxy === null || url.trim() === proxy.url}
-          onClick={() =>
-            void window.manta.setProxySettings({ url: url.trim() }).then(setProxyState)
-          }
-        >
-          {translate('保存')}</Button>
-      </SettingsRow>
-      <SettingsRow label={translate('プロキシを使わないホスト')} description={translate('no_proxy として渡されます（カンマ区切り）')}>
-        <Input
-          className="w-64"
-          value={bypass}
-          onChange={(e) => setBypass(e.target.value)}
-          placeholder="localhost, 127.0.0.1"
-        />
-        <Button
-          size="xs"
-          variant="secondary"
-          disabled={proxy === null || bypass.trim() === proxy.bypass}
-          onClick={() =>
-            void window.manta.setProxySettings({ bypass: bypass.trim() }).then(setProxyState)
-          }
-        >
-          {translate('保存')}</Button>
-      </SettingsRow>
+      <ProxyTextField
+        label={translate('HTTP プロキシ')}
+        description={translate('http_proxy / https_proxy として渡されます（空欄 = なし）')}
+        value={proxy?.url ?? ''}
+        placeholder="http://proxy.example:8080"
+        commit={(next) =>
+          void window.manta.setProxySettings({ url: next.trim() }).then(setProxyState)
+        }
+      />
+      <ProxyTextField
+        label={translate('プロキシを使わないホスト')}
+        description={translate('no_proxy として渡されます（カンマ区切り）')}
+        value={proxy?.bypass ?? ''}
+        placeholder="localhost, 127.0.0.1"
+        commit={(next) =>
+          void window.manta.setProxySettings({ bypass: next.trim() }).then(setProxyState)
+        }
+      />
       <SettingsRow
         label={translate('HTTP/1.1 互換モード')}
         description={translate('HTTP/2 を無効にします。変更はアプリの再起動後に効きます')}
@@ -14196,19 +14207,14 @@ function OrchestrationPage(props: {
           label={translate('ワーカーの最大の深さ')}
           description={translate('Bot → ワーカー → ヘルパー…と委任できる段数。これを超える開始は拒否されます。')}
         >
-          <Input
-            type="number"
+          <NumberField
+            value={settings.maxWorkerDepth}
             min={1}
             max={8}
+            integer
             className="h-7 w-20 text-[13px]"
-            value={settings.maxWorkerDepth}
             aria-label={translate('ワーカーの最大の深さ')}
-            onChange={(e) => {
-              const value = Number(e.target.value)
-              if (Number.isInteger(value) && value >= 1 && value <= 8) {
-                props.onChange({ ...settings, maxWorkerDepth: value })
-              }
-            }}
+            onChange={(value) => props.onChange({ ...settings, maxWorkerDepth: value })}
           />
         </SettingsRow>
         <SettingsRow
@@ -14703,19 +14709,44 @@ function BotSettingsNameEdit(props: {
 }
 
 /**
+ * One free-text field of the agent host block (batch BN-1): the
+ * debounced settings draft grammar — commits 700ms after typing
+ * stops or on blur, through the same setAgentSettings patch the
+ * Save button used; the button is gone (Orca has none).
+ */
+function AgentHostTextField(props: {
+  value: string
+  commit: (next: string) => void
+  placeholder: string
+  ariaLabel: string
+}): React.JSX.Element {
+  const draft = useDebouncedSettingsTextDraft({ value: props.value, commit: props.commit })
+  return (
+    <Input
+      className="h-7 flex-1 text-[13px]"
+      value={draft.value}
+      onChange={(e) => draft.onChange(e.target.value)}
+      onBlur={draft.onBlur}
+      placeholder={props.placeholder}
+      aria-label={props.ariaLabel}
+    />
+  )
+}
+
+/**
  * One provider's host rows (batch R; Orca's §7 agent rows): the CLI
  * command override with the path it resolves to, the default CLI
  * arguments, the default environment, and the provider's disabled
- * flag. Each field saves on its own button, the settings page's
- * shape for free-text values.
+ * flag. The two text fields commit debounced (batch BN-1); the
+ * environment editor keeps its validating save button because its
+ * commit can reject a line, which the debounced grammar cannot
+ * surface mid-typing.
  */
 function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
   const [loaded, setLoaded] = useState<{
     settings: AgentHostSettings
     resolvedPath: string | null
   } | null>(null)
-  const [override, setOverride] = useState('')
-  const [args, setArgs] = useState('')
   const [envText, setEnvText] = useState('')
   const [envError, setEnvError] = useState<string | null>(null)
   useEffect(() => {
@@ -14723,8 +14754,6 @@ function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
       .getAgentSettings(props.kind)
       .then((value) => {
         setLoaded(value)
-        setOverride(value.settings.commandOverride ?? '')
-        setArgs(value.settings.defaultArgs)
         setEnvText(
           Object.entries(value.settings.defaultEnv)
             .map(([key, val]) => `${key}=${val}`)
@@ -14779,36 +14808,20 @@ function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
       </SettingsRow>
       <div className="flex flex-col gap-1.5 px-3 py-1">
         <div className="flex items-center gap-1.5">
-          <Input
-            className="h-7 flex-1 text-[13px]"
-            value={override}
-            onChange={(e) => setOverride(e.target.value)}
+          <AgentHostTextField
+            value={settings.commandOverride ?? ''}
+            commit={(next) => void save({ commandOverride: next.trim() || null })}
             placeholder={translate('コマンドの上書き（パス、またはコマンド名。空欄 = 自動検出）')}
-            aria-label={translate('{value} のコマンド上書き', { value: agentLabel(props.kind) })}
+            ariaLabel={translate('{value} のコマンド上書き', { value: agentLabel(props.kind) })}
           />
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={(override.trim() || null) === settings.commandOverride}
-            onClick={() => void save({ commandOverride: override.trim() || null })}
-          >
-            {translate('保存')}</Button>
         </div>
         <div className="flex items-center gap-1.5">
-          <Input
-            className="h-7 flex-1 text-[13px]"
-            value={args}
-            onChange={(e) => setArgs(e.target.value)}
+          <AgentHostTextField
+            value={settings.defaultArgs}
+            commit={(next) => void save({ defaultArgs: next })}
             placeholder={translate('既定の CLI 引数（セッションとワーカーの起動に付きます）')}
-            aria-label={translate('{value} の既定の引数', { value: agentLabel(props.kind) })}
+            ariaLabel={translate('{value} の既定の引数', { value: agentLabel(props.kind) })}
           />
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={args === settings.defaultArgs}
-            onClick={() => void save({ defaultArgs: args })}
-          >
-            {translate('保存')}</Button>
         </div>
         <Textarea
           value={envText}
@@ -14894,29 +14907,35 @@ function NotificationsPage(props: {
       </SettingsGroup>
       <SettingsGroup title={translate('音')} description={translate('通知の音です。カスタムの音ファイルを指定すると、名前の選択より優先されます。')}>
         <SettingsRow label={translate('通知音')}>
-          <FormSelect
-            className="w-44"
+          <SettingsSearchableSelect
+            ariaLabel={translate('通知音')}
             value={settings?.soundId ?? 'default'}
             onValueChange={(value) => void patch({ soundId: value })}
-            options={[
-              { value: 'default', label: translate('既定') },
-              { value: 'none', label: translate('なし') },
-              ...[
-                'Basso',
-                'Blow',
-                'Bottle',
-                'Frog',
-                'Funk',
-                'Glass',
-                'Hero',
-                'Morse',
-                'Ping',
-                'Pop',
-                'Purr',
-                'Sosumi',
-                'Submarine',
-                'Tink'
-              ].map((name) => ({ value: name, label: name }))
+            searchPlaceholder={translate('検索…')}
+            groups={[
+              {
+                key: 'sounds',
+                options: [
+                  { value: 'default', label: translate('既定') },
+                  { value: 'none', label: translate('なし') },
+                  ...[
+                    'Basso',
+                    'Blow',
+                    'Bottle',
+                    'Frog',
+                    'Funk',
+                    'Glass',
+                    'Hero',
+                    'Morse',
+                    'Ping',
+                    'Pop',
+                    'Purr',
+                    'Sosumi',
+                    'Submarine',
+                    'Tink'
+                  ].map((name) => ({ value: name, label: name }))
+                ]
+              }
             ]}
           />
         </SettingsRow>
@@ -14976,8 +14995,20 @@ function ChatBehaviorPage(props: {
   onPromptCacheChange: (patch: Partial<PromptCacheSettings>) => void
 }): React.JSX.Element {
   const { behavior } = props
-  const [allowlistText, setAllowlistText] = useState<string | null>(null)
-  const allowlist = allowlistText ?? behavior.shellEnvAllowlist.join('\n')
+  // Batch BN-1: the allowlist commits through the debounced settings
+  // draft grammar (700ms / blur), parsed exactly as the Save button
+  // parsed it; the button is gone (Orca has none for text fields).
+  const allowlistDraft = useDebouncedSettingsTextDraft({
+    value: behavior.shellEnvAllowlist.join('\n'),
+    commit: (next) => {
+      props.onChange({
+        shellEnvAllowlist: next
+          .split('\n')
+          .map((name) => name.trim())
+          .filter(Boolean)
+      })
+    }
+  })
   return (
     <SettingsSection
       title={translate('チャット')}
@@ -15079,29 +15110,13 @@ function ChatBehaviorPage(props: {
         </SettingsRow>
         <div className="flex flex-col gap-1.5 px-3 py-1">
           <Textarea
-            value={allowlist}
-            onChange={(e) => setAllowlistText(e.target.value)}
+            value={allowlistDraft.value}
+            onChange={(e) => allowlistDraft.onChange(e.target.value)}
+            onBlur={allowlistDraft.onBlur}
             placeholder={translate('引き継がない場合に通す変数名（1行に1つ）')}
             aria-label={translate('環境変数の許可リスト')}
             className="min-h-14 text-[13px]"
           />
-          <div>
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={allowlistText === null}
-              onClick={() => {
-                props.onChange({
-                  shellEnvAllowlist: allowlist
-                    .split('\n')
-                    .map((name) => name.trim())
-                    .filter(Boolean)
-                })
-                setAllowlistText(null)
-              }}
-            >
-              {translate('許可リストを保存')}</Button>
-          </div>
         </div>
       </SettingsGroup>
       <SettingsGroup
@@ -23122,21 +23137,18 @@ export default function App(): React.JSX.Element {
                 title={translate('停滞とみなすまで')}
               />
               {current.itemsStaleDays !== 'never' && (
-                <Input
-                  type="number"
+                <NumberField
+                  value={current.itemsStaleDays ?? 5}
                   min={1}
                   max={90}
+                  integer
                   className="h-7 w-16 text-[13px]"
-                  value={current.itemsStaleDays ?? 5}
                   aria-label={translate('停滞とみなすまで（日）')}
-                  onChange={(e) => {
-                    const value = Number(e.target.value)
-                    if (Number.isInteger(value) && value >= 1 && value <= 90) {
-                      void window.manta
-                        .setBotItemsStaleDays(current.name, value)
-                        .then(applyUpdated)
-                        .catch(() => undefined)
-                    }
+                  onChange={(value) => {
+                    void window.manta
+                      .setBotItemsStaleDays(current.name, value)
+                      .then(applyUpdated)
+                      .catch(() => undefined)
                   }}
                 />
               )}
@@ -23754,49 +23766,34 @@ export default function App(): React.JSX.Element {
                           {translate('保存')}</Button>
                       </SettingsRow>
                       <SettingsRow label={translate('文字サイズ')} description={translate('12〜28 px')}>
-                        <Input
-                          className="w-24"
-                          type="number"
+                        <NumberField
+                          value={appearance.fontSize}
                           min={12}
                           max={28}
-                          value={appearance.fontSize}
-                          onChange={(e) => {
-                            const value = Number(e.target.value)
-                            if (Number.isFinite(value)) {
-                              void handleAppearanceChange({ fontSize: value })
-                            }
-                          }}
+                          integer
+                          suffix="px"
+                          onChange={(fontSize) => void handleAppearanceChange({ fontSize })}
                         />
                       </SettingsRow>
                       <SettingsRow label={translate('コードの文字サイズ')} description={translate('10〜24 px')}>
-                        <Input
-                          className="w-24"
-                          type="number"
+                        <NumberField
+                          value={appearance.codeFontSize}
                           min={10}
                           max={24}
-                          value={appearance.codeFontSize}
-                          onChange={(e) => {
-                            const value = Number(e.target.value)
-                            if (Number.isFinite(value)) {
-                              void handleAppearanceChange({ codeFontSize: value })
-                            }
-                          }}
+                          integer
+                          suffix="px"
+                          onChange={(codeFontSize) =>
+                            void handleAppearanceChange({ codeFontSize })
+                          }
                         />
                       </SettingsRow>
                       <SettingsRow label={translate('行間')} description={translate('1.2〜2.2')}>
-                        <Input
-                          className="w-24"
-                          type="number"
+                        <NumberField
+                          value={appearance.lineHeight}
                           min={1.2}
                           max={2.2}
                           step={0.1}
-                          value={appearance.lineHeight}
-                          onChange={(e) => {
-                            const value = Number(e.target.value)
-                            if (Number.isFinite(value)) {
-                              void handleAppearanceChange({ lineHeight: value })
-                            }
-                          }}
+                          onChange={(lineHeight) => void handleAppearanceChange({ lineHeight })}
                         />
                       </SettingsRow>
                       <SettingsRow label={translate('読み幅')} description={translate('会話カラムの最大幅')}>
@@ -23959,19 +23956,17 @@ export default function App(): React.JSX.Element {
                         }
                         aria-label={translate('サイドバーの色')}
                       />
-                      <Input
-                        type="number"
+                      <NumberField
+                        value={hostAppearance?.sidebarTintOpacity ?? 8}
                         min={0}
                         max={100}
+                        integer
+                        suffix="%"
                         className="h-7 w-20 text-[13px]"
-                        value={hostAppearance?.sidebarTintOpacity ?? 8}
                         aria-label={translate('サイドバーの色の濃さ')}
-                        onChange={(e) => {
-                          const value = Number(e.target.value)
-                          if (Number.isInteger(value) && value >= 0 && value <= 100) {
-                            void handleHostAppearanceChange({ sidebarTintOpacity: value })
-                          }
-                        }}
+                        onChange={(value) =>
+                          void handleHostAppearanceChange({ sidebarTintOpacity: value })
+                        }
                       />
                     </SettingsRow>
                     <SettingsRow label={translate('アプリのフォント')} description={translate('インターフェースで使用されるフォントを選択します')}>

@@ -1351,6 +1351,7 @@ export const ja: Record<string, string> = {
   "{when} まで": "{when} まで",
   "対応が必要なもののみ": "対応が必要なもののみ",
   "このメッセージを一番上までスクロールします": "このメッセージを一番上までスクロールします",
+  "一致するものがありません": "一致するものがありません",
 }
 
 export const en: Record<string, string> = {
@@ -2695,5 +2696,6 @@ export const en: Record<string, string> = {
   "{when} まで": "until {when}",
   "対応が必要なもののみ": "Needs you only",
   "このメッセージを一番上までスクロールします": "Scroll this message to top",
+  "一致するものがありません": "No matches.",
 
 }

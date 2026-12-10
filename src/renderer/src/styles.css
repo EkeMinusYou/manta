@@ -1527,3 +1527,15 @@
   animation: none !important;
   transition: none !important;
 }
+
+/* NumberField (batch BN-1): Orca's .number-input-clean — the settings
+   number fields carry no native steppers (main.css, verbatim). */
+.number-input-clean {
+  appearance: textfield;
+}
+
+.number-input-clean::-webkit-outer-spin-button,
+.number-input-clean::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
