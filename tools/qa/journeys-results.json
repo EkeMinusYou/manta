@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-10T15:22:43.231Z",
+  "generatedAt": "2026-12-10T17:01:01.268Z",
   "harnessError": null,
   "journeys": [
     {
@@ -62,7 +62,7 @@
         },
         {
           "journey": "b",
-          "step": "open the effort chip menu",
+          "step": "open the pill menu for the effort section",
           "ok": true,
           "notes": []
         },
@@ -105,18 +105,14 @@
         {
           "journey": "c",
           "step": "open the fact editor",
-          "ok": false,
-          "notes": [
-            "no-visible-change: expected state never appeared: editor dialog with a text field opens"
-          ]
+          "ok": true,
+          "notes": []
         },
         {
           "journey": "c",
           "step": "save an edited fact",
-          "ok": false,
-          "notes": [
-            "missing-control: control not found: !!document.querySelector('[data-slot=\"dialog-content\"] textarea, [data-slot=\"dialog-content\"] input')"
-          ]
+          "ok": true,
+          "notes": []
         }
       ]
     },
@@ -233,22 +229,6 @@
     }
   ],
   "holes": [
-    {
-      "source": "journey",
-      "journey": "c",
-      "step": "open the fact editor",
-      "kind": "no-visible-change",
-      "detail": "expected state never appeared: editor dialog with a text field opens",
-      "capture": "j-c2-editor"
-    },
-    {
-      "source": "journey",
-      "journey": "c",
-      "step": "save an edited fact",
-      "kind": "missing-control",
-      "detail": "control not found: !!document.querySelector('[data-slot=\"dialog-content\"] textarea, [data-slot=\"dialog-content\"] input')",
-      "capture": "j-c3-saved"
-    },
     {
       "source": "journey",
       "journey": "e",

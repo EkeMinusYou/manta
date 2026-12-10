@@ -164,7 +164,7 @@ facts.push(F('chat', 'Model picker in the composer',
   const o = orcaEffort()
   facts.push(F('chat', 'Effort (reasoning depth) picker',
     o ?? { value: 'unknown', evidence: '' },
-    { value: 'yes — effort chip next to the model chip (batch M)', evidence: 'src/renderer/src/App.tsx .effort-chip' },
+    { value: 'yes — one combined pill: model + effort (+ mode while on) in a single chip menu (batch BO)', evidence: 'src/renderer/src/App.tsx .model-chip' },
     o && o.value.startsWith('yes') ? 'match' : 'unknown'))
 }
 facts.push(F('chat', 'Permission mode is changeable per conversation',

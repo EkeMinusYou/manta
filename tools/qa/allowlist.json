@@ -132,6 +132,12 @@
    "match": "boardKey={props.group.id}",
    "reason": "boardKey is ItemsBoard's internal reset/identity key prop (batch AU) — it keys the board's effects and is never rendered as text.",
    "rule": "R5"
+  },
+  {
+   "file": "src/main/journal.ts",
+   "match": "translate(locale, 'Manta: 初回セットアップを開始します。')",
+   "reason": "Batch BO: the journal read-side upcast's match set. The string is a catalog KEY resolved through the catalog in both locales (shared/locales translate(locale, key)) to recognise stored kickoff lines — it is never emitted as copy; the line is written by sessions.ts through t('…').",
+   "rule": "R7"
   }
  ]
 }

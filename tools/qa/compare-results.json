@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-10T15:20:15.648Z",
+  "generatedAt": "2026-12-10T17:01:01.642Z",
   "facts": [
     {
       "surface": "sidebar",
@@ -65,8 +65,8 @@
         "evidence": "src/shared/agent-session/options/claude-agent-teams-option-catalog.test.ts"
       },
       "manta": {
-        "value": "yes — effort chip next to the model chip (batch M)",
-        "evidence": "src/renderer/src/App.tsx .effort-chip"
+        "value": "yes — one combined pill: model + effort (+ mode while on) in a single chip menu (batch BO)",
+        "evidence": "src/renderer/src/App.tsx .model-chip"
       },
       "verdict": "match",
       "note": ""

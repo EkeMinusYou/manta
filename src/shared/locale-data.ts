@@ -1464,6 +1464,16 @@ export const ja: Record<string, string> = {
   "）でログインし直してください。": "）でログインし直してください。",
   "：": "：",
   "：{error}": "：{error}",
+  "チャット既定": "チャット既定",
+  "チャットと同じ": "チャットと同じ",
+  "推論レベル": "推論レベル",
+  "すべてのエージェントとモデルを検索…": "すべてのエージェントとモデルを検索…",
+  "チャット設定": "チャット設定",
+  "テキストサイズ": "テキストサイズ",
+  "フォントサイズを大きくする": "フォントサイズを大きくする",
+  "フォントサイズを小さくする": "フォントサイズを小さくする",
+  "標準": "標準",
+  "幅": "幅",
 }
 
 export const en: Record<string, string> = {
@@ -2921,4 +2931,14 @@ export const en: Record<string, string> = {
   "）でログインし直してください。": ") — please sign in again.",
   "：": ":",
   "：{error}": ": {error}",
+  "チャット既定": "Chat default",
+  "チャットと同じ": "Same as chat",
+  "推論レベル": "Reasoning level",
+  "すべてのエージェントとモデルを検索…": "Search all agents & models...",
+  "チャット設定": "Chat settings",
+  "テキストサイズ": "Text size",
+  "フォントサイズを大きくする": "Increase font size",
+  "フォントサイズを小さくする": "Decrease font size",
+  "標準": "Standard",
+  "幅": "Width",
 }

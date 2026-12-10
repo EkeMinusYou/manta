@@ -18,6 +18,7 @@ import {
   type BotTidyUpNote
 } from '../shared/memory-notes'
 import { readTurnRecord, type TurnRecord } from '../shared/turns'
+import { translate } from '../shared/locales'
 import { t } from './i18n'
 
 /**
@@ -171,8 +172,10 @@ export interface JournalMessage {
    * kickoff turn went (sessions.ts's kickoff). The chat renders the
    * conversation's FIRST kickoff line as a bare timestamp and later
    * ones as a labeled divider (Orca's NativeChatBotCreatedRow, batch
-   * BF). Lines journaled before the marker existed carry no flag and
-   * keep rendering as plain system lines. Optional and additive.
+   * BF). Lines journaled before the marker existed carry no flag in
+   * the file; the read path recognises them by their exact text
+   * instead (see KICKOFF_LINE_TEXTS — the journal's upcast-on-read
+   * rule, batch BO). Optional and additive.
    */
   kickoff?: boolean
   /**
@@ -501,6 +504,20 @@ function isJournalMessage(value: unknown): value is JournalMessage {
   )
 }
 
+/**
+ * The stored texts of the creation kickoff's system line
+ * (sessions.ts's kickoffJournalLine), in every locale form the line
+ * has ever been written in: a journal row stores the rendering of
+ * the write-time locale, so the match set is the catalog key
+ * resolved in both locales. The kickoff is the only writer of these
+ * exact system lines, which is what makes recognising them safe.
+ */
+const KICKOFF_LINE_TEXTS: ReadonlySet<string> = new Set(
+  (['ja', 'en'] as const).map((locale) =>
+    translate(locale, 'Manta: 初回セットアップを開始します。')
+  )
+)
+
 /** Normalise one parsed line into a JournalMessage, or null when it is not one. */
 function toJournalMessage(parsed: unknown): JournalMessage | null {
   if (!isJournalMessage(parsed)) return null
@@ -531,6 +548,20 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   }
   if (typeof parsed.autoContinue === 'boolean') message.autoContinue = parsed.autoContinue
   if (parsed.kickoff === true) message.kickoff = true
+  // Upcast on read (batch BO): a creation kickoff line journaled
+  // before the kickoff marker existed (batch BF) carries no flag in
+  // the file. The journal's rows are never rewritten (see the header
+  // contract), so the marker is restored here instead — an unflagged
+  // system line whose text is exactly a kickoff line is a kickoff
+  // line, both the first send and the retry. The import kickoff's
+  // line is a different text and stays unflagged by design.
+  if (
+    message.kickoff !== true &&
+    message.role === 'system' &&
+    KICKOFF_LINE_TEXTS.has(message.text)
+  ) {
+    message.kickoff = true
+  }
   if (typeof parsed.hostTurn === 'string' && parsed.hostTurn) {
     message.hostTurn = parsed.hostTurn
   }

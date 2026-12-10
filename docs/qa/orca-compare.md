@@ -1,6 +1,6 @@
 # Orca 対照チェックリスト（batch P, layer 3）
 
-生成: 2026-12-10T15:20:15.638Z
+生成: 2026-12-10T17:01:01.638Z
 Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていない。事実はソースからの抽出）
 
 ## サイドバー
@@ -18,7 +18,7 @@ Orca clone: `/home/hatch/src/github.com/stablyai/orca`（起動はしていな�
 | 事実 | Orca | Manta | 判定 |
 |---|---|---|---|
 | Model picker in the composer | yes — structured chats offer a picker fed by per-provider catalogs | yes — model chip fed by live resolution (batch M) | match |
-| Effort (reasoning depth) picker | yes — reasoning effort is part of the agent-session options | yes — effort chip next to the model chip (batch M) | match |
+| Effort (reasoning depth) picker | yes — reasoning effort is part of the agent-session options | yes — one combined pill: model + effort (+ mode while on) in a single chip menu (batch BO) | match |
 | Permission mode is changeable per conversation | yes — four modes with per-conversation stickiness | yes — permission chip with four modes (batch E) | match |
 | Conversation tabs above the chat area | a workspace tab bar (components/tab-bar) whose strip also carries bot home / conversation tabs, the bot Home pinned in a fixed left slot (model/pinned-home-tab.ts) | yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot | differs-by-design |
 | Bottom status bar with account usage | a bottom status bar (h-6, one line) whose left usage area shows per-provider segments — mini bar + percent per window, the tightest window driving the tone, warning at 80% | yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by " · ", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts | differs-by-design |

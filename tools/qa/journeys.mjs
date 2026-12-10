@@ -392,27 +392,31 @@ const journeys = [
         shot: 'j-b2-model-picked'
       },
       {
-        name: 'open the effort chip menu',
-        find: q.exists('.effort-chip'),
-        findDesc: '.effort-chip (effort picker next to the model chip)',
-        labelOf: q.nameOf('.effort-chip'),
-        act: radixOpen('.effort-chip'),
+        // Batch BO: the effort picker lives inside the one pill's
+        // menu now (Orca's combined chip) — there is no separate
+        // effort chip anymore.
+        name: 'open the pill menu for the effort section',
+        find: q.exists('.model-chip'),
+        findDesc: '.model-chip (the combined launch pill)',
+        labelOf: q.nameOf('.model-chip'),
+        act: radixOpen('.model-chip'),
         expect: q.exists('[data-slot="dropdown-menu-content"]'),
-        expectDesc: 'effort menu opens',
+        expectDesc: 'pill menu opens with the effort section inside',
         shot: 'j-b3-effort-menu'
       },
       {
         name: 'pick an effort level',
-        find: q.exists('[data-slot="dropdown-menu-radio-item"]'),
+        find: `[...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].some((e) => ['Low', 'Medium', 'High', 'Extra high', 'Max'].includes(e.textContent.trim()))`,
+        findDesc: 'an effort stop row inside the pill menu',
         act: `(() => {
-          const items = [...document.querySelectorAll('[data-slot="dropdown-menu-radio-item"]')]
-          const el = items.find((e) => e.textContent.trim() && !e.textContent.includes('既定'))
+          const items = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')]
+          const el = items.find((e) => ['Low', 'Medium', 'High', 'Extra high', 'Max'].includes(e.textContent.trim()))
           if (!el) return false
           el.click()
           return true
         })()`,
-        expect: `!document.querySelector('[data-slot="dropdown-menu-content"]')`,
-        expectDesc: 'menu closes after picking an effort'
+        expect: `!!document.querySelector('[data-slot="dropdown-menu-content"]') && document.querySelector('.model-chip').textContent.includes(' · ')`,
+        expectDesc: 'menu stays open (Orca keep-open) and the pill label carries the effort'
       }
     ]
   },
@@ -455,6 +459,8 @@ const journeys = [
         shot: 'j-c1b-memory-page'
       },
       {
+        // Batch BN-3: the fact editor is inline (the modal was
+        // replaced) — the row swaps for a textarea in place.
         name: 'open the fact editor',
         find: `(() => {
           const screen = document.querySelector('[data-settings-screen="memory"]')
@@ -468,26 +474,26 @@ const journeys = [
           el.click()
           return true
         })()`,
-        expect: `!!document.querySelector('[data-slot="dialog-content"] textarea, [data-slot="dialog-content"] input')`,
-        expectDesc: 'editor dialog with a text field opens',
+        expect: `!!document.querySelector('[data-settings-screen="memory"] textarea[aria-label="事実を編集"]')`,
+        expectDesc: 'the inline editor opens in the fact row',
         shot: 'j-c2-editor'
       },
       {
         name: 'save an edited fact',
-        find: `!!document.querySelector('[data-slot="dialog-content"] textarea, [data-slot="dialog-content"] input')`,
+        find: `!!document.querySelector('[data-settings-screen="memory"] textarea[aria-label="事実を編集"]')`,
         act: `(() => {
-          const el = document.querySelector('[data-slot="dialog-content"] textarea') || document.querySelector('[data-slot="dialog-content"] input')
+          const el = document.querySelector('[data-settings-screen="memory"] textarea[aria-label="事実を編集"]')
           if (!el) return false
-          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
-          Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, el.value + '（QA確認）')
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value + '（QA確認）')
           el.dispatchEvent(new Event('input', { bubbles: true }))
-          const btn = [...document.querySelectorAll('[data-slot="dialog-content"] button')].find((e) => /保存|更新/.test(e.textContent) && !e.disabled)
+          const screen = document.querySelector('[data-settings-screen="memory"]')
+          const btn = [...screen.querySelectorAll('button')].find((e) => e.textContent.trim() === '保存' && !e.disabled)
           if (!btn) return false
           btn.click()
           return true
         })()`,
-        expect: `!document.querySelector('[data-slot="dialog-content"]') && document.querySelector('.bot-panel').textContent.includes('QA確認')`,
-        expectDesc: 'dialog closes and the edited fact shows in the panel',
+        expect: `!document.querySelector('[data-settings-screen="memory"] textarea[aria-label="事実を編集"]') && document.querySelector('.bot-panel').textContent.includes('QA確認')`,
+        expectDesc: 'the editor closes and the edited fact shows in the panel',
         expectTimeout: 8000,
         shot: 'j-c3-saved'
       }
@@ -653,39 +659,29 @@ const journeys = [
     steps: () => [
       selectBot('codex-sub'),
       {
+        // Batch BO: the header account menu is gone; a signed-out
+        // bot shows the sign-in notice above the composer, and its
+        // button is the login start.
         name: 'a login path is visible or one click away',
-        find: `!!(document.querySelector('.login-panel') || document.querySelector('.account-menu-trigger'))`,
-        findDesc: 'login panel, or the header account menu that carries the login actions',
+        find: `!!(document.querySelector('.login-panel') || document.querySelector('.sign-in-notice'))`,
+        findDesc: 'login panel, or the sign-in notice above the composer',
         act: `(() => {
           if (document.querySelector('.login-panel')) return true
-          const t = document.querySelector('.account-menu-trigger')
-          if (!t) return false
-          t.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))
-          t.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))
+          const b = document.querySelector('.sign-in-notice button')
+          if (!b) return false
+          b.click()
           return true
         })()`,
-        expect: `!!(document.querySelector('.login-panel') || [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].some((e) => e.textContent.includes('ログイン')))`,
-        expectDesc: 'login panel, or a menu item offering ログイン',
+        expect: `!!document.querySelector('.login-panel')`,
+        expectDesc: 'the login panel opens from the notice',
         shot: 'j-f1-login-path'
       },
       {
-        // The action item is ログインする / ログインし直す — a finder
-        // matching bare ログイン also matches the account switcher's
-        // （未ログイン） badge and clicks the wrong row (run 3 did).
         name: 'open the login panel',
-        find: `!!(document.querySelector('.login-panel') || [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].some((e) => /ログイン(する|し直す)/.test(e.textContent)))`,
-        findDesc: 'ログインする menu item (or the panel already open)',
-        labelOf: `(() => {
-          const el = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].find((e) => /ログイン(する|し直す)/.test(e.textContent))
-          return el ? el.textContent.trim() : (document.querySelector('.login-panel') ? 'ログインパネル表示中' : null)
-        })()`,
-        act: `(() => {
-          if (document.querySelector('.login-panel')) return true
-          const el = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].find((e) => /ログイン(する|し直す)/.test(e.textContent))
-          if (!el) return false
-          el.click()
-          return true
-        })()`,
+        find: `!!document.querySelector('.login-panel')`,
+        findDesc: 'the login panel (opened by the notice button)',
+        labelOf: `(() => document.querySelector('.login-panel') ? 'ログインパネル表示中' : null)()`,
+        act: `(() => !!document.querySelector('.login-panel'))()`,
         expect: q.exists('.login-panel'),
         expectDesc: 'the login panel opens (sign-in URL / code entry)',
         shot: 'j-f2-login-panel'

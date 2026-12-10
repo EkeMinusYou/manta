@@ -331,6 +331,8 @@ import {
 } from '@renderer/lib/keyboard/keybindings-store'
 import {
   ModifierDoubleTapDetector,
+  formatKeybindingList,
+  getEffectiveKeybindings,
   hasDoubleTapBinding,
   matchDoubleTapAction,
   matchKeybindingAction,
@@ -349,6 +351,7 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
   DropdownMenuTrigger
 } from '@renderer/components/ui/dropdown-menu'
 import {
@@ -3064,6 +3067,20 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
         matchKeybindingAction(event, ['chat.find'], keybindingOverridesRef.current, true) !==
         'chat.find'
       ) {
+        // Batch BF fallthrough, restored at the batch BO ship: a plain
+        // Ctrl+F on a NON-editable target still opens find (the
+        // editable case returned above under the prompt-claim policy).
+        // The catalog binding governs the primary chord; Ctrl+F stays
+        // as the long-standing extra alias from before the catalog.
+        if (
+          event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          (event.key === 'f' || event.key === 'F')
+        ) {
+          event.preventDefault()
+          openFind()
+        }
         return
       }
       event.preventDefault()
@@ -12694,6 +12711,431 @@ function modelDisplayLabel(
  * are in the labels (この会話 / the member bot's name in a group),
  * so a group chip never reads as a room-wide setting.
  */
+/**
+ * The creation dialog's agent field (batch BO; Orca's
+ * BotAgentLaunchPicker over AgentLaunchPickerDropdown): one field
+ * whose popover carries the whole launch setup — the leading
+ * チャット既定 choice, a search across agents & models, the provider
+ * icon rail, the pane agent's model list, the 推論レベル column
+ * (radio stops + the Ultracode toggle), and the 権限 footer. Picks
+ * commit to the form at once, as Orca's do: a model pick closes the
+ * popover, effort/permission edits apply live and keep it open.
+ *
+ * Manta's differences from Orca's surface, all recorded in
+ * BENCHMARK §72: the pane follows the form's agent (a rail click is
+ * the agent switch — Orca keeps a separate pane draft); the 高速
+ * row is absent because a bot record stores no mode (mode is a
+ * per-conversation choice since BN-6); other agents' panes read the
+ * static catalog (the account field below has not picked an account
+ * for them yet — the current agent's pane is the dialog's
+ * account-resolved list); the permission footer expands inline
+ * instead of opening a nested menu.
+ */
+function CreateAgentLaunchPicker(props: {
+  agents: AgentKind[]
+  agent: AgentKind
+  defaultAgent: AgentKind
+  model: string
+  effort: string
+  models: ModelOption[]
+  effortOptions: EffortOption[]
+  permissionMode: PermissionChoice
+  chatPermission: PermissionChoice
+  chatPermissionLoaded: boolean
+  onAgent: (kind: AgentKind) => void
+  onModel: (model: string) => void
+  onEffort: (effort: string) => void
+  onPermission: (choice: PermissionChoice) => void
+  onChatDefault: () => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [legacyExpanded, setLegacyExpanded] = useState(false)
+  const [permOpen, setPermOpen] = useState(false)
+  const [otherCatalogs, setOtherCatalogs] = useState<
+    Partial<Record<AgentKind, ModelOption[]>>
+  >({})
+  const searching = query.trim().length > 0
+  const chatDefaultChosen =
+    props.agent === props.defaultAgent &&
+    props.model === '' &&
+    props.effort === '' &&
+    props.permissionMode === 'own'
+  const ultracodeOption = props.effortOptions.find(
+    (option) => option.value === 'ultracode'
+  )
+  const effortStops = props.effortOptions.filter(
+    (option) => option.value !== 'ultracode'
+  )
+  const ultracodeOn = props.effort === 'ultracode'
+  const sections = modelPickerSections({
+    agent: props.agent,
+    models: props.models,
+    current: props.model,
+    query: '',
+    expanded: legacyExpanded
+  })
+  const matcher = modelSearchMatcher(query)
+  const matchesModel = (model: ModelOption): boolean =>
+    !matcher ||
+    matcher(modelSearchText([model.id, model.label, model.description ?? '']))
+  const catalogFor = (kind: AgentKind): ModelOption[] =>
+    kind === props.agent ? props.models : (otherCatalogs[kind] ?? [])
+
+  // Other agents' model lists come from the static catalog (no
+  // account picked for them in this form yet); fetched once per open.
+  useEffect(() => {
+    if (!open) return
+    let live = true
+    for (const kind of props.agents) {
+      if (kind === props.agent || otherCatalogs[kind]) continue
+      window.manta
+        .getModelCatalog(kind, null)
+        .then(({ models }) => {
+          if (live) {
+            setOtherCatalogs((prev) => ({ ...prev, [kind]: models }))
+          }
+        })
+        .catch(() => undefined)
+    }
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open ])
+
+  const resolvedPermission = resolveBotDefaultPermission(
+    supportedPermissionModes(props.agent),
+    'own',
+    props.chatPermission
+  )
+  const resolvedPermissionLabel =
+    resolvedPermission.choice === 'own'
+      ? translate('エージェント自身の設定')
+      : PERMISSION_MODE_LABELS[resolvedPermission.choice]
+  const PermissionIcon =
+    props.permissionMode === 'own'
+      ? resolvedPermission.choice === 'own'
+        ? null
+        : PERMISSION_MODE_ICONS[resolvedPermission.choice as PermissionMode]
+      : PERMISSION_MODE_ICONS[props.permissionMode as PermissionMode]
+  const modelLabel =
+    props.models.find((model) => model.id === props.model)?.label ??
+    (props.model || translate('既定のモデル'))
+
+  const modelRow = (
+    kind: AgentKind,
+    model: ModelOption
+  ): React.JSX.Element => {
+    const checked = kind === props.agent && props.model === model.id
+    return (
+      <button
+        key={`${kind}:${model.id}`}
+        type="button"
+        data-create-model-row={model.id}
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+        onClick={() => {
+          if (kind !== props.agent) props.onAgent(kind)
+          props.onModel(model.id)
+          setOpen(false)
+        }}
+      >
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate">{model.label}</span>
+          {model.description && (
+            <span className="truncate text-xs text-muted-foreground">
+              {model.description}
+            </span>
+          )}
+        </span>
+        {checked && <Check className="size-4 shrink-0" />}
+      </button>
+    )
+  }
+  const effortRow = (value: string, label: string): React.JSX.Element => {
+    const checked = !ultracodeOn && props.effort === value
+    return (
+      <button
+        key={value || 'default'}
+        type="button"
+        role="radio"
+        aria-checked={checked}
+        data-create-effort-row={value}
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+        onClick={() => props.onEffort(value)}
+      >
+        <span
+          className={cn(
+            'flex size-3.5 shrink-0 items-center justify-center rounded-full border',
+            checked ? 'border-primary' : 'border-input'
+          )}
+        >
+          {checked && <span className="size-1.5 rounded-full bg-primary" />}
+        </span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+      </button>
+    )
+  }
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (!next) {
+          setQuery('')
+          setLegacyExpanded(false)
+          setPermOpen(false)
+        }
+      }}
+    >
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="create-agent-picker-trigger flex h-9 w-full items-center gap-2 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs hover:bg-accent/50 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          aria-label={translate('エージェント')}
+        >
+          {chatDefaultChosen ? (
+            <>
+              <span className="size-2.5 shrink-0 rounded-full bg-muted-foreground/60" />
+              <span className="min-w-0 flex-1 truncate text-left">
+                {translate('チャット既定')}
+              </span>
+            </>
+          ) : (
+            <>
+              <ProviderIcon provider={props.agent} size={14} />
+              <span className="shrink-0">{agentLabel(props.agent)}</span>
+              <span className="min-w-0 flex-1 truncate text-left text-muted-foreground">
+                {modelLabel}
+              </span>
+            </>
+          )}
+          <ChevronDown className="size-4 shrink-0 opacity-50" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        className="create-agent-picker w-[36rem] max-w-[90vw] p-0"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          const input = document.querySelector<HTMLInputElement>(
+            '.create-agent-picker input'
+          )
+          input?.focus()
+        }}
+      >
+        <button
+          type="button"
+          data-create-chat-default=""
+          className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent"
+          onClick={() => {
+            props.onChatDefault()
+            setOpen(false)
+          }}
+        >
+          <span className="size-2.5 shrink-0 rounded-full bg-muted-foreground/60" />
+          <span className="min-w-0 flex-1 truncate">{translate('チャット既定')}</span>
+          {chatDefaultChosen && <Check className="size-4 shrink-0" />}
+        </button>
+        <div className="flex items-center gap-2 border-y border-border px-3">
+          <Search className="size-4 shrink-0 text-muted-foreground" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={translate('すべてのエージェントとモデルを検索…')}
+            aria-label={translate('すべてのエージェントとモデルを検索…')}
+            className="flex h-9 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+          />
+        </div>
+        {searching ? (
+          <div className="max-h-80 overflow-y-auto p-1">
+            {props.agents.map((kind) => {
+              const matches = catalogFor(kind).filter(matchesModel)
+              if (matches.length === 0) return null
+              return (
+                <div key={kind}>
+                  <div className="flex items-center gap-2 px-2 py-1.5 text-xs font-medium text-muted-foreground">
+                    <ProviderIcon provider={kind} size={12} />
+                    {agentLabel(kind)}
+                  </div>
+                  {matches.map((model) => modelRow(kind, model))}
+                </div>
+              )
+            })}
+            {props.agents.every(
+              (kind) => catalogFor(kind).filter(matchesModel).length === 0
+            ) && (
+              <div className="py-6 text-center text-sm text-muted-foreground">
+                {translate('一致するものがありません')}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex min-h-0">
+            <div className="flex flex-col gap-1 border-r border-border p-1.5">
+              {props.agents.map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  title={agentLabel(kind)}
+                  aria-label={agentLabel(kind)}
+                  data-create-agent-tab={kind}
+                  className={cn(
+                    'flex size-8 items-center justify-center rounded-md hover:bg-accent',
+                    kind === props.agent && 'bg-accent'
+                  )}
+                  onClick={() => props.onAgent(kind)}
+                >
+                  <ProviderIcon provider={kind} size={16} />
+                </button>
+              ))}
+            </div>
+            <div className="max-h-80 min-w-0 flex-1 overflow-y-auto p-1">
+              <button
+                type="button"
+                data-create-model-row=""
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+                onClick={() => {
+                  props.onModel('')
+                  setOpen(false)
+                }}
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {translate('既定のモデル')}
+                </span>
+                {props.model === '' && <Check className="size-4 shrink-0" />}
+              </button>
+              {sections.rows.map((model) => modelRow(props.agent, model))}
+              {sections.legacy && !legacyExpanded && (
+                <button
+                  type="button"
+                  className="w-full rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground hover:bg-accent"
+                  onClick={() => setLegacyExpanded(true)}
+                >
+                  {translate('その他のモデル')} ({sections.legacy.count})
+                </button>
+              )}
+              {sections.legacy &&
+                legacyExpanded &&
+                sections.legacy.rows.map((model) =>
+                  modelRow(props.agent, model)
+                )}
+            </div>
+            <div className="w-44 shrink-0 border-l border-border p-1.5">
+              <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                {translate('推論レベル')}
+              </div>
+              <div role="radiogroup" aria-label={translate('推論レベル')}>
+                {effortRow('', translate('既定'))}
+                {effortStops.map((option) =>
+                  effortRow(option.value, option.label)
+                )}
+              </div>
+              {ultracodeOption && (
+                <div className="mt-1 flex items-center gap-2 border-t border-border px-2 pt-2">
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm">
+                      {ultracodeOption.label}
+                    </span>
+                    {ultracodeOption.description && (
+                      <span className="block truncate text-xs text-muted-foreground">
+                        {ultracodeOption.description}
+                      </span>
+                    )}
+                  </span>
+                  <Switch
+                    checked={ultracodeOn}
+                    onCheckedChange={(checked) =>
+                      props.onEffort(checked ? 'ultracode' : '')
+                    }
+                    aria-label={ultracodeOption.label}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        {permOpen && (
+          <div className="border-t border-border p-1">
+            <button
+              type="button"
+              data-create-permission-row="own"
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+              onClick={() => props.onPermission('own')}
+            >
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate">{translate('チャットの既定と同じ')}</span>
+                <span className="truncate text-xs text-muted-foreground">
+                  {props.chatPermissionLoaded
+                    ? resolvedPermissionLabel
+                    : translate('チャットの既定')}
+                </span>
+              </span>
+              {props.permissionMode === 'own' && (
+                <Check className="size-4 shrink-0" />
+              )}
+            </button>
+            {supportedPermissionModes(props.agent).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                data-create-permission-row={mode}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+                onClick={() => props.onPermission(mode)}
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {PERMISSION_MODE_LABELS[mode]}
+                </span>
+                {props.permissionMode === mode && (
+                  <Check className="size-4 shrink-0" />
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 border-t border-border px-3 py-2 text-left text-sm hover:bg-accent"
+          aria-expanded={permOpen}
+          onClick={() => setPermOpen((value) => !value)}
+        >
+          <span className="text-muted-foreground">{translate('権限')}</span>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
+            {PermissionIcon && <PermissionIcon className="size-3.5 shrink-0" />}
+            {props.permissionMode === 'own'
+              ? props.chatPermissionLoaded
+                ? `${translate('チャットと同じ')} · ${resolvedPermissionLabel}`
+                : translate('チャットの既定と同じ')
+              : PERMISSION_MODE_LABELS[props.permissionMode]}
+          </span>
+          <ChevronDown
+            className={cn('size-4 shrink-0 opacity-50', permOpen && 'rotate-180')}
+          />
+        </button>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/**
+ * The composer's launch pill (batch BO; Orca's
+ * NativeChatSessionOptionPickers): ONE resting pill — provider
+ * icon + model label + the option values (effort, then the mode
+ * value) joined with " · " — opening one menu that stacks the
+ * model list, the effort stops with the Ultracode toggle, and the
+ * mode rows. Batches M/N/BN-6 built this surface as separate
+ * model/effort/mode chips; the resting form was never classified
+ * against Orca's pill until the owner's side-by-side (BO addendum
+ * 1), and §70's fixes were per-descriptor, so the chips stayed.
+ * The permission chip and the plan chip are separate controls in
+ * Orca too and keep their own forms (§38/§70 records stand).
+ *
+ * Menu behavior keeps the house grammar: a model pick applies and
+ * closes; effort/ultracode/mode edits apply and keep the menu open.
+ * The default service tier adds nothing to the pill (Orca's
+ * isDefaultServiceTier rule); fast mode appears only while on.
+ */
 function ModelEffortChips(props: {
   catalog: ComposerCatalog | null
   botModel: string | null
@@ -12739,140 +13181,167 @@ function ModelEffortChips(props: {
       </span>
     </DropdownMenuRadioItem>
   )
+  // The pill's resting label: the model, then the option values in
+  // Orca's order (effort first, then speed). At the inherit choice
+  // the effort segment names what will actually run — the bot's
+  // pinned effort, else the effective model's own default — rather
+  // than a bare "default".
+  const effectiveModelRow = catalog
+    ? (catalog.models.find((model) => model.id === catalog.modelChoice) ??
+      catalog.models.find((model) => model.isDefault) ??
+      catalog.models[0])
+    : undefined
+  const effortLabelOf = (value: string): string =>
+    catalog?.efforts.find((entry) => entry.value === value)?.label ?? value
+  const modelLabel = catalog?.modelFallback
+    ? (catalog.modelFallback.using ?? translate('既定のモデル'))
+    : catalog?.modelChoice
+      ? (catalog.models.find((model) => model.id === catalog.modelChoice)
+          ?.label ?? translate('既定のモデル'))
+      : translate('既定のモデル')
+  const effortLabel = !catalog?.effortAvailable
+    ? null
+    : ultracodeOn && catalog.ultracode
+      ? catalog.ultracode.label
+      : catalog.effortChoice
+        ? effortLabelOf(catalog.effortChoice)
+        : props.botEffort
+          ? effortLabelOf(props.botEffort)
+          : effectiveModelRow?.defaultEffort
+            ? effortLabelOf(effectiveModelRow.defaultEffort)
+            : translate('エフォート既定')
+  const modeLabel =
+    mode?.kind === 'fast' && mode.on
+      ? translate('高速モード')
+      : mode?.kind === 'tier' && mode.choice
+        ? (mode.tiers.find((tier) => tier.value === mode.choice)?.label ??
+          null)
+        : null
+  const pillLabel = [modelLabel, effortLabel, modeLabel]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
+  const keepOpen = (event: Event): void => event.preventDefault()
   return (
-    <>
-      <DropdownMenu
-        onOpenChange={(open) => {
-          if (!open) {
-            setModelQuery('')
-            setLegacyExpanded(false)
-          }
-        }}
-      >
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            aria-label={translate('{subject}のモデル', { subject: props.subject })}
-            title={translate('{subject}のモデル', { subject: props.subject })}
-            className="model-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            <span className="truncate">
-              {catalog?.modelFallback
-                ? (catalog.modelFallback.using ?? translate('既定のモデル'))
-                : catalog?.modelChoice
-                  ? (catalog.models.find(
-                      (model) => model.id === catalog.modelChoice
-                    )?.label ?? translate('既定のモデル'))
-                  : translate('既定のモデル')}
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open) {
+          setModelQuery('')
+          setLegacyExpanded(false)
+        }
+      }}
+    >
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={translate('{subject}のモデル', { subject: props.subject })}
+          title={translate('{subject}のモデル', { subject: props.subject })}
+          className="model-chip flex max-w-64 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {props.agent === 'claude-code' ||
+          props.agent === 'codex' ||
+          props.agent === 'antigravity' ? (
+            <ProviderIcon provider={props.agent} size={12} />
+          ) : null}
+          <span className="truncate">{pillLabel}</span>
+          <ChevronDown className="size-3 shrink-0" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-80">
+        <DropdownMenuLabel>{props.subject}{translate('のモデル')}</DropdownMenuLabel>
+        {(catalog?.models.length ?? 0) > 4 && (
+          <div className="px-1 pb-1">
+            <input
+              value={modelQuery}
+              onChange={(event) => {
+                setModelQuery(event.target.value)
+                setLegacyExpanded(false)
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+              placeholder={translate('モデルを検索…')}
+              aria-label={translate('モデルを検索…')}
+              autoFocus
+              className="w-full rounded-md bg-foreground/5 px-2 py-1.5 text-xs outline-none placeholder:text-muted-foreground"
+            />
+          </div>
+        )}
+        {catalog?.modelFallback && (
+          <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
+            {translate('「')}{catalog.modelFallback.stored}
+            {translate('」はこのアカウントでは使えないため、既定のモデル')}{catalog.modelFallback.using
+              ? translate('（{using}）', { using: catalog.modelFallback.using })
+              : ''}
+            {translate('で実行します')}</div>
+        )}
+        <DropdownMenuRadioGroup
+          value={catalog?.modelChoice ?? ''}
+          onValueChange={(value) => props.onModel(value)}
+        >
+          <DropdownMenuRadioItem value="">
+            <span className="flex flex-col">
+              <span>{translate('既定のモデル')}</span>
+              <span className="text-xs text-muted-foreground">
+                {translate('ボットの設定')}{props.botModel ? translate('（{botModel}）', { botModel: props.botModel }) : translate('（エージェント標準）')}
+                {translate('に従います')}</span>
             </span>
-            <ChevronDown className="size-3 shrink-0" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-72">
-          <DropdownMenuLabel>{props.subject}{translate('のモデル')}</DropdownMenuLabel>
-          {(catalog?.models.length ?? 0) > 4 && (
-            <div className="px-1 pb-1">
-              <input
-                value={modelQuery}
-                onChange={(event) => {
-                  setModelQuery(event.target.value)
-                  setLegacyExpanded(false)
-                }}
-                onKeyDown={(event) => event.stopPropagation()}
-                placeholder={translate('モデルを検索…')}
-                aria-label={translate('モデルを検索…')}
-                autoFocus
-                className="w-full rounded-md bg-foreground/5 px-2 py-1.5 text-xs outline-none placeholder:text-muted-foreground"
-              />
-            </div>
-          )}
-          {catalog?.modelFallback && (
-            <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
-              {translate('「')}{catalog.modelFallback.stored}
-              {translate('」はこのアカウントでは使えないため、既定のモデル')}{catalog.modelFallback.using
-                ? translate('（{using}）', { using: catalog.modelFallback.using })
-                : ''}
-              {translate('で実行します')}</div>
-          )}
-          <DropdownMenuRadioGroup
-            value={catalog?.modelChoice ?? ''}
-            onValueChange={(value) => props.onModel(value)}
+          </DropdownMenuRadioItem>
+          {visibleRows.map(modelRow)}
+          {(searching || legacyExpanded) && visibleLegacy.map(modelRow)}
+          {catalog?.modelChoice &&
+            !catalog.models.some((model) => model.id === catalog.modelChoice) && (
+              <DropdownMenuRadioItem value={catalog.modelChoice}>
+                {catalog.modelChoice}
+              </DropdownMenuRadioItem>
+            )}
+        </DropdownMenuRadioGroup>
+        {searching && visibleRows.length === 0 && visibleLegacy.length === 0 && (
+          <div className="px-2 py-1.5 text-xs text-muted-foreground">
+            {translate('一致するものがありません')}
+          </div>
+        )}
+        {sections?.legacy && !legacyExpanded && !searching && (
+          <DropdownMenuItem
+            onSelect={(event) => {
+              event.preventDefault()
+              setLegacyExpanded(true)
+            }}
           >
-            <DropdownMenuRadioItem value="">
-              <span className="flex flex-col">
-                <span>{translate('既定のモデル')}</span>
-                <span className="text-xs text-muted-foreground">
-                  {translate('ボットの設定')}{props.botModel ? translate('（{botModel}）', { botModel: props.botModel }) : translate('（エージェント標準）')}
-                  {translate('に従います')}</span>
-              </span>
-            </DropdownMenuRadioItem>
-            {visibleRows.map(modelRow)}
-            {(searching || legacyExpanded) && visibleLegacy.map(modelRow)}
-            {catalog?.modelChoice &&
-              !catalog.models.some((model) => model.id === catalog.modelChoice) && (
-                <DropdownMenuRadioItem value={catalog.modelChoice}>
-                  {catalog.modelChoice}
-                </DropdownMenuRadioItem>
-              )}
-          </DropdownMenuRadioGroup>
-          {searching && visibleRows.length === 0 && visibleLegacy.length === 0 && (
-            <div className="px-2 py-1.5 text-xs text-muted-foreground">
-              {translate('一致するものがありません')}
-            </div>
-          )}
-          {sections?.legacy && !legacyExpanded && !searching && (
+            <span className="text-muted-foreground">
+              {translate('その他のモデル')} ({sections.legacy.count})
+            </span>
+          </DropdownMenuItem>
+        )}
+        {catalog?.effortAvailable && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>{props.subject}{translate('のエフォート')}</DropdownMenuLabel>
             <DropdownMenuItem
               onSelect={(event) => {
-                event.preventDefault()
-                setLegacyExpanded(true)
+                keepOpen(event)
+                props.onEffort('')
               }}
             >
-              <span className="text-muted-foreground">
-                {translate('その他のモデル')} ({sections.legacy.count})
-              </span>
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {catalog?.effortAvailable && (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label={translate('{subject}のエフォート', { subject: props.subject })}
-              title={translate('{subject}のエフォート（推論の深さ）', { subject: props.subject })}
-              className="effort-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <Brain className="size-3 shrink-0" />
-              <span className="truncate">
-                {ultracodeOn && catalog.ultracode
-                  ? catalog.ultracode.label
-                  : catalog.effortChoice
-                    ? (catalog.efforts.find(
-                        (entry) => entry.value === catalog.effortChoice
-                      )?.label ?? translate('エフォート既定'))
-                    : translate('エフォート既定')}
-              </span>
-              <ChevronDown className="size-3 shrink-0" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-72">
-            <DropdownMenuLabel>{props.subject}{translate('のエフォート')}</DropdownMenuLabel>
-            <DropdownMenuRadioGroup
-              value={catalog.effortChoice ?? ''}
-              onValueChange={(value) => props.onEffort(value)}
-            >
-              <DropdownMenuRadioItem value="">
-                <span className="flex flex-col">
+              <span className="flex w-full items-center gap-2">
+                <span className="flex flex-1 flex-col">
                   <span>{translate('既定のエフォート')}</span>
                   <span className="text-xs text-muted-foreground">
                     {translate('ボットの設定')}{props.botEffort ? translate('（{botEffort}）', { botEffort: props.botEffort }) : translate('（モデルの標準）')}
                     {translate('に従います')}</span>
                 </span>
-              </DropdownMenuRadioItem>
-              {catalog.efforts.map((effort) => (
-                <DropdownMenuRadioItem key={effort.value} value={effort.value}>
-                  <span className="flex flex-col">
+                {!ultracodeOn && !catalog.effortChoice && (
+                  <Check className="size-3.5 shrink-0" />
+                )}
+              </span>
+            </DropdownMenuItem>
+            {catalog.efforts.map((effort) => (
+              <DropdownMenuItem
+                key={effort.value}
+                onSelect={(event) => {
+                  keepOpen(event)
+                  props.onEffort(effort.value)
+                }}
+              >
+                <span className="flex w-full items-center gap-2">
+                  <span className="flex flex-1 flex-col">
                     <span>{effort.label}</span>
                     {effort.description && (
                       <span className="text-xs text-muted-foreground">
@@ -12880,85 +13349,81 @@ function ModelEffortChips(props: {
                       </span>
                     )}
                   </span>
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
+                  {!ultracodeOn && catalog.effortChoice === effort.value && (
+                    <Check className="size-3.5 shrink-0" />
+                  )}
+                </span>
+              </DropdownMenuItem>
+            ))}
             {catalog.ultracode && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onSelect={() => props.onEffort(ultracodeOn ? '' : 'ultracode')}
-                >
-                  <span className="flex w-full items-center gap-2">
-                    <span className="flex flex-1 flex-col">
-                      <span>{catalog.ultracode.label}</span>
-                      {catalog.ultracode.description && (
-                        <span className="text-xs text-muted-foreground">
-                          {catalog.ultracode.description}
-                        </span>
-                      )}
-                    </span>
-                    {ultracodeOn && <Check className="size-3.5 shrink-0" />}
+              <DropdownMenuItem
+                onSelect={(event) => {
+                  keepOpen(event)
+                  props.onEffort(ultracodeOn ? '' : 'ultracode')
+                }}
+              >
+                <span className="flex w-full items-center gap-2">
+                  <span className="flex flex-1 flex-col">
+                    <span>{catalog.ultracode.label}</span>
+                    {catalog.ultracode.description && (
+                      <span className="text-xs text-muted-foreground">
+                        {catalog.ultracode.description}
+                      </span>
+                    )}
                   </span>
-                </DropdownMenuItem>
-              </>
+                  {ultracodeOn && <Check className="size-3.5 shrink-0" />}
+                </span>
+              </DropdownMenuItem>
             )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-      {mode?.kind === 'fast' && props.onMode && (
-        <button
-          type="button"
-          aria-pressed={mode.on}
-          aria-label={translate('高速モード')}
-          title={translate('高速モード')}
-          onClick={() => props.onMode?.(mode.on ? null : 'fast')}
-          className={`mode-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none ${
-            mode.on
-              ? 'bg-primary text-primary-foreground hover:bg-primary/90'
-              : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
-          }`}
-        >
-          <Zap className="size-3 shrink-0" />
-          <span>{translate('高速モード')}</span>
-        </button>
-      )}
-      {mode?.kind === 'tier' && props.onMode && (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label={translate('{subject}の速度', { subject: props.subject })}
-              title={translate('{subject}の速度', { subject: props.subject })}
-              className="mode-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          </>
+        )}
+        {mode?.kind === 'fast' && props.onMode && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onSelect={(event) => {
+                keepOpen(event)
+                props.onMode?.(mode.on ? null : 'fast')
+              }}
             >
-              <Zap className="size-3 shrink-0" />
-              <span className="truncate">
-                {mode.choice
-                  ? (mode.tiers.find((tier) => tier.value === mode.choice)?.label ??
-                    translate('速度'))
-                  : translate('速度')}
+              <span className="flex w-full items-center gap-2">
+                <Zap className="size-3.5 shrink-0" />
+                <span className="flex-1">{translate('高速モード')}</span>
+                {mode.on && <Check className="size-3.5 shrink-0" />}
               </span>
-              <ChevronDown className="size-3 shrink-0" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-72">
+            </DropdownMenuItem>
+          </>
+        )}
+        {mode?.kind === 'tier' && props.onMode && (
+          <>
+            <DropdownMenuSeparator />
             <DropdownMenuLabel>{props.subject}{translate('の速度')}</DropdownMenuLabel>
-            <DropdownMenuRadioGroup
-              value={mode.choice ?? ''}
-              onValueChange={(value) => props.onMode?.(value === '' ? null : value)}
+            <DropdownMenuItem
+              onSelect={(event) => {
+                keepOpen(event)
+                props.onMode?.(null)
+              }}
             >
-              <DropdownMenuRadioItem value="">
-                <span className="flex flex-col">
+              <span className="flex w-full items-center gap-2">
+                <span className="flex flex-1 flex-col">
                   <span>{translate('既定の速度')}</span>
                   <span className="text-xs text-muted-foreground">
                     {translate('モデルの標準の速度で実行します')}
                   </span>
                 </span>
-              </DropdownMenuRadioItem>
-              {mode.tiers.map((tier) => (
-                <DropdownMenuRadioItem key={tier.value} value={tier.value}>
-                  <span className="flex flex-col">
+                {!mode.choice && <Check className="size-3.5 shrink-0" />}
+              </span>
+            </DropdownMenuItem>
+            {mode.tiers.map((tier) => (
+              <DropdownMenuItem
+                key={tier.value}
+                onSelect={(event) => {
+                  keepOpen(event)
+                  props.onMode?.(tier.value)
+                }}
+              >
+                <span className="flex w-full items-center gap-2">
+                  <span className="flex flex-1 flex-col">
                     <span>{tier.label}</span>
                     {tier.description && (
                       <span className="text-xs text-muted-foreground">
@@ -12966,13 +13431,16 @@ function ModelEffortChips(props: {
                       </span>
                     )}
                   </span>
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-    </>
+                  {mode.choice === tier.value && (
+                    <Check className="size-3.5 shrink-0" />
+                  )}
+                </span>
+              </DropdownMenuItem>
+            ))}
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
@@ -17774,11 +18242,21 @@ export default function App(): React.JSX.Element {
     }
   }, [disabledAgents, agent])
   const [purpose, setPurpose] = useState('')
+  /**
+   * The agent the creation dialog opened with (batch BO): the
+   * launch picker's チャット既定 choice returns the form to exactly
+   * this agent with no model/effort/permission overrides. Captured
+   * when the dialog opens, because the agent state itself is what
+   * the picker edits.
+   */
+  const [createDefaultAgent, setCreateDefaultAgent] =
+    useState<AgentKind>('claude-code')
+  useEffect(() => {
+    if (showForm) setCreateDefaultAgent(agent)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showForm])
   /** The creation dialog's model choice (G14); '' is the agent default. */
   const [createModel, setCreateModel] = useState('')
-  const [createModelOptions, setCreateModelOptions] = useState<
-    { value: string; label: string }[]
-  >([])
   /** The dialog's resolved model rows, kept whole for their effort lists (batch N). */
   const [createModelRows, setCreateModelRows] = useState<ModelOption[]>([])
   /** The provider's effort ladder from the catalog call (batch N). */
@@ -18278,6 +18756,12 @@ export default function App(): React.JSX.Element {
   const [installError, setInstallError] = useState<string | null>(null)
   /** The host chat appearance (batch G, F7), from settings.json via main. */
   const [appearance, setAppearance] = useState<ChatAppearance | null>(null)
+  /** The appearance as the window key handler reads it (batch BO):
+   *  the zoom chords step the chat text size in chat context, and
+   *  the handler's effect does not re-register on appearance
+   *  changes. */
+  const appearanceRef = useRef(appearance)
+  appearanceRef.current = appearance
   /** The app-wide appearance rows (batch R): theme, sidebar, window material. */
   const [hostAppearance, setHostAppearance] = useState<HostAppearanceSettings | null>(
     null
@@ -20768,10 +21252,6 @@ export default function App(): React.JSX.Element {
       .getModelCatalog(agent, createAccountName)
       .then(({ models, efforts }) => {
         if (live) {
-          setCreateModelOptions([
-            { value: '', label: translate('既定のモデル') },
-            ...models.map((model) => ({ value: model.id, label: model.label }))
-          ])
           setCreateModelRows(models)
           setCreateEffortLadder(efforts)
           // A pick the new list does not offer is not silently kept:
@@ -20783,7 +21263,6 @@ export default function App(): React.JSX.Element {
       })
       .catch(() => {
         if (live) {
-          setCreateModelOptions([{ value: '', label: translate('既定のモデル') }])
           setCreateModelRows([])
           setCreateEffortLadder([])
         }
@@ -20986,6 +21465,21 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  /**
+   * Step the chat text size (batch BO; Orca's
+   * writeNativeChatFontSize over chatFontSizeForAction): ±1,
+   * reset returns to the 13px default, and the store's 12–28
+   * clamp applies on write. The zoom chords reach this in chat
+   * context; the header gear's menu items call it too.
+   */
+  const stepChatFontSize = (action: 'increase' | 'decrease' | 'reset'): void => {
+    const currentSize = appearanceRef.current?.fontSize ?? 13
+    void handleAppearanceChange({
+      fontSize:
+        action === 'reset' ? 13 : currentSize + (action === 'increase' ? 1 : -1)
+    })
   }
 
   /** Set a bot's picture to a mascot or back to the initial tile. */
@@ -23575,7 +24069,9 @@ export default function App(): React.JSX.Element {
    * shortcuts settings page; this handler only dispatches. The
    * defaults are the batch R set — Mod+, opens Settings, Mod+B
    * toggles the left sidebar, bare `a` toggles the right Bot panel,
-   * Mod+= / Mod+- / Mod+0 step the window zoom, and Ctrl+Tab /
+   * Mod+= / Mod+- / Mod+0 step the window zoom (in chat context
+   * they step the chat text size instead — Orca's routing, batch
+   * BO), and Ctrl+Tab /
    * Ctrl+Shift+Tab cycle the conversation tabs. Bare bindings never
    * fire while the owner is typing, and nothing fires while the
    * shortcuts page is recording a chord.
@@ -23619,17 +24115,34 @@ export default function App(): React.JSX.Element {
           setSidebarHidden((hidden) => !hidden)
           return
         case 'zoom.in':
-          event.preventDefault()
-          stepUiZoom('in')
-          return
         case 'zoom.out':
+        case 'zoom.reset': {
           event.preventDefault()
-          stepUiZoom('out')
+          // Orca's routing (batch BO): the zoom chords are the
+          // chat text size's chords too — inside a chat column
+          // they step the text size (chatFontSizeActionForEvent
+          // matches the same zoom.* bindings); anywhere else
+          // they step the window zoom, as batch BN-7 wired them.
+          const target = event.target as HTMLElement | null
+          const inChatColumn =
+            view === 'chat' &&
+            target instanceof HTMLElement &&
+            target.closest('.chat-appearance') !== null
+          if (inChatColumn) {
+            stepChatFontSize(
+              action === 'zoom.in'
+                ? 'increase'
+                : action === 'zoom.out'
+                  ? 'decrease'
+                  : 'reset'
+            )
+          } else {
+            stepUiZoom(
+              action === 'zoom.in' ? 'in' : action === 'zoom.out' ? 'out' : 'reset'
+            )
+          }
           return
-        case 'zoom.reset':
-          event.preventDefault()
-          stepUiZoom('reset')
-          return
+        }
         case 'sidebar.right.toggle':
           if (current) {
             setPanelOpen(current.name, panelClosed.includes(current.name))
@@ -27530,10 +28043,12 @@ export default function App(): React.JSX.Element {
                   a 24px avatar, and the pill sits 8px below the pane
                   top (the 48px strip centers it there), hiding when
                   the pane narrows to Orca's 264px cutoff. The strip
-                  no longer carries a settings gear or a panel toggle:
-                  Orca's pane header has neither — bot settings open
-                  from the panel's own header gear, and the panel
-                  toggle lives in the titlebar (BENCHMARK §41). */}
+                  carries no panel toggle (it lives in the titlebar)
+                  and, since batch BO, Orca's chat-settings gear at
+                  its right — AP's claim that Orca's pane header has
+                  no gear was wrong about NativeChatSettingsButton;
+                  bot settings still open from the panel's own
+                  header gear (BENCHMARK §41, §72). */}
               <button
                 type="button"
                 className="bot-home-chip pointer-events-auto absolute top-1/2 left-1/2 flex h-8 max-w-[55%] min-w-0 -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full bg-(--notice-surface) pr-3 pl-1 shadow-(--bot-home-banner-shadow) @max-[264px]:hidden focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
@@ -27585,100 +28100,110 @@ export default function App(): React.JSX.Element {
                 </span>
               )}
               <span className="flex-1" />
-              {/* The account menu: the bot's account, its identity and
-                  sign-in state, account switching, and the login actions.
-                  ログインする/ログインし直す and 再確認 live here and
-                  nowhere else they can be lost — always reachable, the
-                  auth-fix invariant — replacing the old account dropdown,
-                  the inline login text, and the text-button row. */}
+              {/* The chat settings gear (batch BO; Orca's
+                  NativeChatPaneHeader right side — its
+                  NativeChatSettingsButton): text size and width
+                  over the same host chat appearance the
+                  Settings → チャット page edits. Orca's other
+                  right-side actions have no Manta counterpart:
+                  Split Right is a split-pane action (Manta is
+                  single-pane) and Hand off is the ADE continuation
+                  surface. The account menu that sat here until BO
+                  is gone (owner addendum 2): Orca's header carries
+                  no selector — account switching lives in the Bot
+                  settings agent page, and the login actions keep
+                  always-reachable homes in Settings → Accounts,
+                  the first screen, failure guidance, and the
+                  sign-in notice above the composer. BENCHMARK §72
+                  supersedes §41's note that kept the menu here. */}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant="ghost"
-                    size="xs"
-                    className="account-menu-trigger pointer-events-auto shrink-0 text-muted-foreground"
-                    aria-label={translate('アカウント')}
-                    title={translate('アカウント')}
+                    size="icon-xs"
+                    className="chat-settings-trigger pointer-events-auto shrink-0 text-muted-foreground"
+                    aria-label={translate('チャット設定')}
+                    title={translate('チャット設定')}
                   >
-                    {/* Name + chevron only (batch W): the shield-check
-                        that used to ride here read as decoration —
-                        the owner couldn't tell what it meant. Login
-                        state lives inside the menu (label + usage)
-                        and in Settings → Accounts. */}
-                    <span className="max-w-32 truncate">
-                      {accountLabel(current.agent, current.account)}
-                    </span>
-                    <ChevronDown className="size-3.5" />
+                    <Settings className="size-4" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="min-w-60">
+                <DropdownMenuContent align="end" className="min-w-52">
                   <DropdownMenuLabel>
-                    {current.identity?.email ?? accountLabel(current.agent, current.account)}
-                    <span className="block text-xs font-normal text-muted-foreground">
-                      {agentLabel(current.agent)} ·{' '}
-                      {current.loginStatus.loggedIn ? translate('ログイン済み') : translate('未ログイン')}
+                    <span className="flex items-center justify-between gap-4">
+                      <span>{translate('テキストサイズ')}</span>
+                      <span className="font-normal tabular-nums text-muted-foreground">
+                        {appearance?.fontSize ?? 13} px
+                      </span>
                     </span>
-                    {current.loginStatus.loggedIn && (
-                      <span className="block text-xs font-normal">
-                        <UsageBlock
-                          provider={current.agent}
-                          account={current.account}
-                          compact
-                        />
-                      </span>
-                    )}
                   </DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  {currentAccounts.map((account) => (
-                    <DropdownMenuItem
-                      key={account.name}
-                      onSelect={() => void handleSetAccount(account.name)}
-                    >
-                      {account.name === current.account ? (
-                        <Check />
-                      ) : (
-                        <span className="size-4 shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {accountLabel(account.provider, account.name)}
-                      </span>
-                      {!account.loginStatus.loggedIn && (
-                        <span className="text-muted-foreground">{translate('（未ログイン）')}</span>
-                      )}
-                    </DropdownMenuItem>
-                  ))}
-                  <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    onSelect={() => void handleLogin()}
-                    disabled={currentLogin?.active ?? false}
-                  >
-                    <KeyRound />
-                    {currentLogin?.active
-                      ? translate('ログイン中…')
-                      : current.loginStatus.loggedIn
-                        ? translate('ログインし直す')
-                        : translate('ログインする')}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => void refresh()}>
-                    <RefreshCw />
-                    {translate('ログイン状態を再確認')}</DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      setSettingsPage('accounts')
-                      setView('settings')
+                    disabled={!appearance || appearance.fontSize >= 28}
+                    onSelect={(event) => {
+                      event.preventDefault()
+                      stepChatFontSize('increase')
                     }}
                   >
-                    <Settings />
-                    {translate('アカウント管理…')}</DropdownMenuItem>
+                    <Plus />
+                    {translate('フォントサイズを大きくする')}
+                    <DropdownMenuShortcut>
+                      {formatKeybindingList([
+                        getEffectiveKeybindings('zoom.in', keybindingOverrides)[0] ?? ''
+                      ])}
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!appearance || appearance.fontSize <= 12}
+                    onSelect={(event) => {
+                      event.preventDefault()
+                      stepChatFontSize('decrease')
+                    }}
+                  >
+                    <Minus />
+                    {translate('フォントサイズを小さくする')}
+                    <DropdownMenuShortcut>
+                      {formatKeybindingList([
+                        getEffectiveKeybindings('zoom.out', keybindingOverrides)[0] ?? ''
+                      ])}
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!appearance || appearance.fontSize === 13}
+                    onSelect={(event) => {
+                      event.preventDefault()
+                      stepChatFontSize('reset')
+                    }}
+                  >
+                    <RotateCcw />
+                    {translate('リセット')}
+                    <DropdownMenuShortcut>
+                      {formatKeybindingList([
+                        getEffectiveKeybindings('zoom.reset', keybindingOverrides)[0] ?? ''
+                      ])}
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{translate('幅')}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={appearance?.width ?? 'comfortable'}
+                    onValueChange={(value) =>
+                      void handleAppearanceChange({
+                        width: value as ChatAppearance['width']
+                      })
+                    }
+                  >
+                    <DropdownMenuRadioItem value="comfortable">
+                      {translate('標準')}
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="wide">
+                      {translate('広い')}
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="full">
+                      {translate('全幅')}
+                    </DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
-              {/* Batch AP: no settings gear and no panel toggle in
-                  this strip (see the pill's note above). The account
-                  menu above stays — it is the one place the login
-                  actions always live (the auth-fix invariant), a
-                  recorded Manta-side need Orca meets elsewhere;
-                  BENCHMARK §41. */}
             </div>
             <div className="relative min-h-0 flex-1">
               {mainFind.open && <FindBar find={mainFind} />}
@@ -28510,6 +29035,26 @@ export default function App(): React.JSX.Element {
                       onClick={() => void handleTogglePaused()}
                     >
                       {translate('再開する')}</Button>
+                  </div>
+                )}
+                {/* The sign-in notice (batch BO): while the bot's
+                    account is signed out, the chat itself offers the
+                    sign-in — the always-reachable login path the
+                    header account menu used to carry, in the
+                    in-chat offer placement Orca uses for its offer
+                    cards. The first screen and failure guidance
+                    keep their own offers; this one covers a healthy
+                    signed-out bot mid-life. */}
+                {!current.loginStatus.loggedIn && !currentLogin && !showFirstScreen && (
+                  <div className="sign-in-notice flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-[13px] text-foreground">
+                    <span className="min-w-0 flex-1">
+                      {translate('未ログイン — ログインすると Bot が使えるようになります')}</span>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => void handleLogin()}
+                    >
+                      {translate('ログインする')}</Button>
                   </div>
                 )}
                 {currentLogin && currentTarget && (
@@ -29826,79 +30371,49 @@ export default function App(): React.JSX.Element {
               </div>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">{translate('エージェント')}</span>
-              <FormSelect
-                className="w-full"
-                value={agent}
-                onValueChange={(value) => {
-                  const next = value as AgentKind
-                  setAgent(next)
-                  setAccountChoice(NEW_ACCOUNT)
-                  // A mode the new agent does not offer falls back to
-                  // the inherit choice rather than a hidden fallback.
-                  if (
-                    permissionMode !== 'own' &&
-                    !supportedPermissionModes(next).includes(
-                      permissionMode as PermissionMode
-                    )
-                  ) {
-                    setPermissionMode('own')
-                  }
-                }}
-                options={AGENT_KINDS.filter(
-                  (kind) => !disabledAgents.includes(kind)
-                ).map((kind) => ({
-                  value: kind,
-                  label: agentLabel(kind)
-                }))}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">{translate('権限')}</span>
-              <FormSelect
-                className="w-full"
-                value={permissionMode}
-                onValueChange={(value) => setPermissionMode(value as PermissionChoice)}
-                options={[
-                  { value: 'own', label: translate('チャットの既定と同じ') },
-                  ...supportedPermissionModes(agent).map((mode) => ({
-                    value: mode,
-                    label: PERMISSION_MODE_LABELS[mode]
-                  }))
-                ]}
-              />
-            </div>
-          </div>
           <div className="flex flex-col gap-1.5">
-            <span className="text-[13px] font-medium text-foreground">{translate('モデル')}</span>
-            <FormSelect
-              className="w-full"
-              value={createModel}
-              onValueChange={setCreateModel}
-              options={createModelOptions}
+            <span className="text-[13px] font-medium text-foreground">{translate('エージェント')}</span>
+            <CreateAgentLaunchPicker
+              agents={AGENT_KINDS.filter((kind) => !disabledAgents.includes(kind))}
+              agent={agent}
+              defaultAgent={createDefaultAgent}
+              model={createModel}
+              effort={createEffort}
+              models={createModelRows}
+              effortOptions={createEffortOptions}
+              permissionMode={permissionMode}
+              chatPermission={chatPermission}
+              chatPermissionLoaded={chatPermissionLoaded}
+              onAgent={(next) => {
+                setAgent(next)
+                setAccountChoice(NEW_ACCOUNT)
+                // A mode the new agent does not offer falls back to
+                // the inherit choice rather than a hidden fallback.
+                if (
+                  permissionMode !== 'own' &&
+                  !supportedPermissionModes(next).includes(
+                    permissionMode as PermissionMode
+                  )
+                ) {
+                  setPermissionMode('own')
+                }
+              }}
+              onModel={setCreateModel}
+              onEffort={setCreateEffort}
+              onPermission={(choice) => setPermissionMode(choice)}
+              onChatDefault={() => {
+                if (agent !== createDefaultAgent) {
+                  setAgent(createDefaultAgent)
+                  setAccountChoice(NEW_ACCOUNT)
+                }
+                setCreateModel('')
+                setCreateEffort('')
+                setPermissionMode('own')
+              }}
             />
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {translate('推論の深さです。あとから Bot の設定や会話のチップでも変えられます。')}</p>
           </div>
-          {createEffortOptions.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">{translate('エフォート')}</span>
-              <FormSelect
-                className="w-full"
-                value={createEffort}
-                onValueChange={setCreateEffort}
-                options={[
-                  { value: '', label: translate('既定のエフォート') },
-                  ...createEffortOptions.map((option) => ({
-                    value: option.value,
-                    label: option.label
-                  }))
-                ]}
-              />
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {translate('推論の深さです。あとから Bot の設定や会話のチップでも変えられます。')}</p>
-            </div>
-          )}
           <div className="flex flex-col gap-1.5">
             <span className="text-[13px] font-medium text-foreground">{translate('アカウント')}</span>
             <FormSelect
