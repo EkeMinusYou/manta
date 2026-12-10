@@ -46,6 +46,12 @@
   {
    "rule": "R1",
    "file": "src/renderer/src/App.tsx",
+   "match": "placeholder=\"#7c6cf0\"",
+   "reason": "Example hex color in the sidebar-tint field (BN-2) — a format example the user replaces, not UI copy."
+  },
+  {
+   "rule": "R1",
+   "file": "src/renderer/src/App.tsx",
    "match": "placeholder=\"/Users/you/Sounds/notice.aiff\"",
    "reason": "Example filesystem path in the custom-sound field. Paths are identifiers, not copy."
   },

@@ -10,6 +10,14 @@
  * The control commits on blur: typing only edits the draft, Enter or
  * blur commits it, Escape restores the committed value, and an empty
  * commit falls back to Geist — the app font cannot be empty.
+ *
+ * Batch BN-2 extends the port with Orca's remaining props for the
+ * CHAT font row (ChatFontFamilySetting): `defaultOptionLabel` adds
+ * the empty value as a labelled first row (the chat font CAN be
+ * empty — empty means "same as the app font"), `fallbackValue`
+ * overrides what an empty commit lands on, and `placeholder`
+ * overrides the input's placeholder. The app font row passes none
+ * of them and keeps the behavior above, verbatim.
  */
 import type React from 'react'
 import { useCallback, useId, useMemo, useRef, useState } from 'react'
@@ -55,6 +63,12 @@ type FontAutocompleteProps = {
   disabled?: boolean
   ariaLabel?: string
   className?: string
+  /** Input placeholder; defaults to the Geist default's name. */
+  placeholder?: string
+  /** What an empty commit lands on; defaults to Geist (the app font cannot be empty). */
+  fallbackValue?: string
+  /** When set, the empty value appears as a first list row under this label, and typing the label commits empty. */
+  defaultOptionLabel?: string
 }
 
 export function FontAutocomplete({
@@ -65,7 +79,10 @@ export function FontAutocomplete({
   fontsUnavailable = false,
   disabled = false,
   ariaLabel,
-  className
+  className,
+  placeholder,
+  fallbackValue = DEFAULT_APP_FONT_FAMILY,
+  defaultOptionLabel
 }: FontAutocompleteProps): React.JSX.Element {
   const [query, setQuery] = useState(value)
   const [prevValue, setPrevValue] = useState(value)
@@ -107,14 +124,35 @@ export function FontAutocomplete({
 
   const normalizedQuery = query.trim().toLowerCase()
   const normalizedValue = value.trim().toLowerCase()
-  const filteredSuggestions = useMemo(
-    () => filterFontSuggestions(suggestions, query),
-    [suggestions, query]
-  )
+  // Orca's default-option shape: with a default label, the empty
+  // value rides the list as a first row of its own, and a committed
+  // value missing from the suggestions joins the list.
+  const allSuggestions = useMemo(() => {
+    if (!defaultOptionLabel) {
+      return suggestions
+    }
+    const fonts = suggestions.filter(Boolean)
+    if (value && !fonts.includes(value)) {
+      fonts.push(value)
+    }
+    return ['', ...fonts]
+  }, [defaultOptionLabel, suggestions, value])
+  const filteredSuggestions = useMemo(() => {
+    if (!defaultOptionLabel) {
+      return filterFontSuggestions(allSuggestions, query)
+    }
+    // The shared filter matches on the row's text; the default
+    // row's text is its label, so filter over the labelled list and
+    // map the label back to the empty value.
+    const labelled = allSuggestions.map((font) => font || defaultOptionLabel)
+    return filterFontSuggestions(labelled, query).map((font) =>
+      font === defaultOptionLabel ? '' : font
+    )
+  }, [allSuggestions, defaultOptionLabel, query])
   // Opening with the committed font must still show all fonts rather than filter by its name.
   const visibleSuggestions =
     !isFilteringQuery && normalizedQuery === normalizedValue
-      ? suggestions
+      ? allSuggestions
       : filteredSuggestions
   const renderedSuggestions = useMemo(
     () => getRenderedFontSuggestions(visibleSuggestions, highlightedIndex),
@@ -148,7 +186,14 @@ export function FontAutocomplete({
   }
 
   const commitValue = (nextValue: string): void => {
-    const committed = nextValue.trim() || DEFAULT_APP_FONT_FAMILY
+    const trimmed = nextValue.trim()
+    // Orca's commit rule: typing the default label commits the
+    // empty value; an empty commit lands on the fallback.
+    const committed =
+      (defaultOptionLabel &&
+      trimmed.toLowerCase() === defaultOptionLabel.toLowerCase()
+        ? ''
+        : trimmed) || fallbackValue
     setQuery(committed)
     setIsFilteringQuery(false)
     if (committed !== lastCommittedValueRef.current) {
@@ -245,7 +290,7 @@ export function FontAutocomplete({
                   commitValue(query)
                 }
               }}
-              placeholder={DEFAULT_APP_FONT_FAMILY}
+              placeholder={placeholder ?? DEFAULT_APP_FONT_FAMILY}
               className="pr-18"
               role="combobox"
               aria-autocomplete="list"
@@ -347,7 +392,7 @@ export function FontAutocomplete({
                     }`}
                   >
                     <span className="truncate" style={fontPreviewStyle(font)}>
-                      {font}
+                      {font || defaultOptionLabel}
                     </span>
                     {font === value ? <Check className="ml-3 size-4 shrink-0" /> : null}
                   </button>

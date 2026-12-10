@@ -80,6 +80,10 @@ import {
   type BotMemoryUpdatedNote,
   type BotTidyUpNote
 } from '../shared/memory-notes'
+import {
+  summarizeContextUsage,
+  type ContextUsageSummary
+} from '../shared/context-usage'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
 import {
@@ -119,6 +123,7 @@ import {
   isUnknownModelError,
   modelKnownInList,
   parseCodexModelRow,
+  ULTRACODE_EFFORT,
   type EffortOption,
   type ModelOption
 } from './models'
@@ -164,6 +169,8 @@ export type ApprovalDecision = 'allow' | 'deny' | 'allow_always'
 export interface QuestionOption {
   label: string
   description?: string
+  /** A preview the card shows for the picked option (batch BN-5 §3). */
+  preview?: string
 }
 
 /** One question of an AskUserQuestion call, as shown in the chat. */
@@ -172,6 +179,13 @@ export interface QuestionPrompt {
   header?: string
   multiSelect: boolean
   options: QuestionOption[]
+  /**
+   * The question must be answered before the card can finish
+   * (batch BN-5 §3; Orca's ask-card required grammar). Producers
+   * that know the obligation stamp it: an elicitation form's
+   * schema `required` list. AskUserQuestion carries none.
+   */
+  required?: boolean
 }
 
 /** The owner's answers to a question request: question text → chosen label(s). */
@@ -390,6 +404,17 @@ export type SessionEvent =
     }
   | {
       /**
+       * The session's context-window usage after a turn (batch
+       * BN-6): emitted by SessionManager, never by a session — it
+       * asks the session that just settled (readContextUsage) and
+       * forwards the summary; a session that reports none stays
+       * silent and the composer ring hides, as Orca's does.
+       */
+      type: 'context_usage'
+      usage: ContextUsageSummary
+    }
+  | {
+      /**
        * Host-internal: a steered message's own result boundary inside
        * a Claude turn (the injection settles as its own CLI result).
        * SessionManager folds it into the journal; renderers ignore it —
@@ -458,6 +483,19 @@ export type SessionEvent =
 export type ToolSessionEvent = Extract<SessionEvent, { type: 'tool' }>
 
 type Emit = (event: SessionEvent) => void
+
+/**
+ * The flag-settings keys a live Claude query accepts through
+ * applyFlagSettings (batch BN-6): effort level, fast mode and the
+ * Ultracode mode. A null value clears the key back to the
+ * settings-file value; an effortLevel sent without an ultracode key
+ * also turns Ultracode off (the SDK's own rule).
+ */
+type ClaudeFlagSettings = {
+  effortLevel?: string | null
+  fastMode?: boolean | null
+  ultracode?: boolean | null
+}
 
 /**
  * Launch-time extras one conversation carries that the bot record
@@ -949,6 +987,26 @@ interface BotSession {
    */
   dynamicEfforts?: () => EffortOption[] | null
   /**
+   * Apply the conversation's mode choice (batch BN-6) — the
+   * mode-category descriptor beside model and effort in Orca's
+   * picker stack. The value vocabulary is the provider's own:
+   * Claude takes 'fast' for fast mode on (null = off), Codex takes
+   * a service-tier id (null = the default tier, which adds nothing).
+   * A session whose transport has no mode knob does not implement
+   * this — the catalog then offers no mode control for it.
+   */
+  setModeChoice?: (choice: string | null) => void
+  /**
+   * The session's current context-window usage (batch BN-6), read
+   * by SessionManager after a turn settles and forwarded as a
+   * context_usage event. Null/absent: the provider reports none on
+   * this transport and the composer ring hides.
+   */
+  readContextUsage?: () =>
+    | Promise<ContextUsageSummary | null>
+    | ContextUsageSummary
+    | null
+  /**
    * Turn plan mode on or off for this conversation (`/plan`). Returns
    * false when the provider cannot plan in this conversation's
    * current shape — the caller surfaces that instead of pretending.
@@ -1148,6 +1206,9 @@ export function parseQuestions(input: Record<string, unknown>): QuestionPrompt[]
           label: option['label'],
           ...(typeof option['description'] === 'string'
             ? { description: option['description'] }
+            : {}),
+          ...(typeof option['preview'] === 'string' && option['preview']
+            ? { preview: option['preview'] }
             : {})
         })
       }
@@ -1158,6 +1219,7 @@ export function parseQuestions(input: Record<string, unknown>): QuestionPrompt[]
         ? { header: raw['header'] }
         : {}),
       multiSelect: raw['multiSelect'] === true,
+      ...(raw['required'] === true ? { required: true } : {}),
       options
     })
   }
@@ -1394,6 +1456,13 @@ class ClaudeSession implements BotSession {
   private effortChoice: string | null = null
   private effortChoiceSet = false
   /**
+   * This conversation's mode choice from the composer picker (batch
+   * BN-6): 'fast' is fast mode on, null is off — Claude's only mode
+   * descriptor. Live state like the effort choice.
+   */
+  private modeChoice: string | null = null
+  private modeChoiceSet = false
+  /**
    * Models this session has learned the account cannot use (batch M):
    * named by a live list that lacks them, or refused by the CLI
    * itself. A dropped model is never launched with again in this
@@ -1516,9 +1585,18 @@ class ClaudeSession implements BotSession {
     this.effortChoice = effort
     this.effortChoiceSet = true
     const query = this.sdkQuery as (ClaudeSdkQuery & {
-      applyFlagSettings?: (settings: { effortLevel?: string | null }) => Promise<void>
+      applyFlagSettings?: (settings: ClaudeFlagSettings) => Promise<void>
     }) | null
     if (query?.applyFlagSettings) {
+      if (effort === ULTRACODE_EFFORT) {
+        // Ultracode is its own flag-settings key (batch BN-6): on,
+        // with the effort level left alone — the SDK pairs the two
+        // independently, and an effortLevel sent without the key
+        // turns it back off, which is exactly what picking a level
+        // below does.
+        void query.applyFlagSettings({ ultracode: true }).catch(() => undefined)
+        return
+      }
       const level =
         effort && CLAUDE_EFFORT_VALUES.includes(effort) ? effort : null
       void query.applyFlagSettings({ effortLevel: level }).catch(() => undefined)
@@ -1529,6 +1607,68 @@ class ClaudeSession implements BotSession {
   private launchEffort(): string | null {
     const wanted = this.effortChoiceSet ? this.effortChoice : (this.bot.effort ?? null)
     return wanted && CLAUDE_EFFORT_VALUES.includes(wanted) ? wanted : null
+  }
+
+  /** Whether the conversation's effort choice is the Ultracode mode (batch BN-6). */
+  private ultracodeChosen(): boolean {
+    const wanted = this.effortChoiceSet ? this.effortChoice : (this.bot.effort ?? null)
+    return wanted === ULTRACODE_EFFORT
+  }
+
+  /**
+   * Apply the conversation's mode choice (BotSession, batch BN-6):
+   * fast mode is a flag-settings key on the live query, like the
+   * effort level; clearing the choice clears the key, which returns
+   * the session to the settings-file value (off unless the account
+   * turned it on itself). A query launched later starts with it.
+   */
+  setModeChoice(choice: string | null): void {
+    this.modeChoice = choice
+    this.modeChoiceSet = true
+    const query = this.sdkQuery as (ClaudeSdkQuery & {
+      applyFlagSettings?: (settings: ClaudeFlagSettings) => Promise<void>
+    }) | null
+    if (query?.applyFlagSettings) {
+      void query
+        .applyFlagSettings({ fastMode: choice === 'fast' ? true : null })
+        .catch(() => undefined)
+    }
+  }
+
+  /** Whether the next launch starts with fast mode on (batch BN-6). */
+  private launchFastMode(): boolean {
+    return this.modeChoiceSet && this.modeChoice === 'fast'
+  }
+
+  /**
+   * The session's context usage (BotSession, batch BN-6): the SDK's
+   * getContextUsage control request — the structured twin of the
+   * CLI's /context report. Free-space rows are not usage and drop
+   * out; deferred rows ride marked, outside the used total.
+   */
+  async readContextUsage(): Promise<ContextUsageSummary | null> {
+    const query = this.sdkQuery
+    if (!query?.getContextUsage) return null
+    try {
+      const report = await query.getContextUsage()
+      if (!report || typeof report.percentage !== 'number') return null
+      return summarizeContextUsage({
+        usedTokens: typeof report.totalTokens === 'number' ? report.totalTokens : null,
+        windowTokens:
+          typeof report.rawMaxTokens === 'number' ? report.rawMaxTokens : null,
+        percentage: Math.round(report.percentage),
+        estimated: false,
+        categories: (report.categories ?? [])
+          .filter((row) => row.kind !== 'free')
+          .map((row) => ({
+            name: row.name,
+            tokens: row.tokens,
+            ...(row.kind === 'deferred' || row.isDeferred ? { deferred: true } : {})
+          }))
+      })
+    } catch {
+      return null
+    }
   }
 
   /** Note a model as unusable on this account, with its notice. */
@@ -1785,6 +1925,19 @@ class ClaudeSession implements BotSession {
         ...(launchModel ? { model: launchModel } : {}),
         ...(launchEffort
           ? { effort: launchEffort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
+          : {}),
+        // The mode layer (batch BN-6): fast mode and Ultracode ride
+        // as launch settings keys, the same keys applyFlagSettings
+        // writes live later; an untouched mode layer omits the key
+        // entirely, so a bot that never picked a mode launches
+        // exactly as before.
+        ...(this.launchFastMode() || this.ultracodeChosen()
+          ? {
+              settings: {
+                ...(this.launchFastMode() ? { fastMode: true } : {}),
+                ...(this.ultracodeChosen() ? { ultracode: true } : {})
+              }
+            }
           : {}),
         ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
         ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
@@ -2953,6 +3106,23 @@ class CodexSession implements BotSession {
   private effortChoice: string | null = null
   private effortChoiceSet = false
   /**
+   * This conversation's mode choice from the composer picker (batch
+   * BN-6): a Codex service-tier id, applied per turn on turn/start;
+   * null is the default tier, which adds nothing to the request.
+   */
+  private modeChoice: string | null = null
+  private modeChoiceSet = false
+  /**
+   * The latest thread/tokenUsage/updated frame's numbers (batch
+   * BN-6): the context ring's source. The last turn's total is the
+   * window's current occupancy.
+   */
+  private tokenUsage: {
+    lastTotal: number | null
+    totalTotal: number | null
+    window: number | null
+  } | null = null
+  /**
    * Models this session has learned the account cannot use (batch M):
    * named by a live list that lacks them, or refused by the server
    * itself. A dropped model is never sent again in this session —
@@ -3064,6 +3234,44 @@ class CodexSession implements BotSession {
   setEffortChoice(effort: string | null): void {
     this.effortChoice = effort
     this.effortChoiceSet = true
+  }
+
+  /**
+   * Apply the conversation's mode choice (BotSession, batch BN-6):
+   * the service tier rides per turn on turn/start, from the next
+   * turn; the default tier (or no choice) adds nothing, as Orca's
+   * compiler does.
+   */
+  setModeChoice(choice: string | null): void {
+    this.modeChoice = choice
+    this.modeChoiceSet = true
+  }
+
+  /** The service tier the next turn/start carries, if a non-default one is chosen. */
+  private turnServiceTier(): string | null {
+    if (!this.modeChoiceSet) return null
+    const tier = this.modeChoice
+    return tier && tier !== 'default' ? tier : null
+  }
+
+  /**
+   * The session's context usage (BotSession, batch BN-6): built from
+   * the latest tokenUsage frame — the last turn's total tokens over
+   * the model's context window. No frame yet: no report, and the
+   * composer ring hides.
+   */
+  readContextUsage(): ContextUsageSummary | null {
+    const usage = this.tokenUsage
+    if (!usage) return null
+    const used = usage.lastTotal ?? usage.totalTotal
+    if (used === null || !usage.window || usage.window <= 0) return null
+    return summarizeContextUsage({
+      usedTokens: used,
+      windowTokens: usage.window,
+      percentage: Math.round((used / usage.window) * 100),
+      estimated: false,
+      categories: []
+    })
   }
 
   /**
@@ -3828,11 +4036,17 @@ class CodexSession implements BotSession {
         // be determined at all is the collaborationMode omitted
         // rather than sent model-less.
         const effectiveModel = withModel ?? this.defaultModelId()
+        // The conversation's service tier (batch BN-6): a top-level
+        // turn/start key, sent only when a non-default tier is
+        // chosen — the default tier adds nothing, as Orca's compiler
+        // does.
+        const serviceTier = this.turnServiceTier()
         return peer.call('turn/start', {
           threadId,
           clientUserMessageId: `manta-${randomUUID()}`,
           input: codexTurnInput(text, attachments),
           ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(serviceTier ? { serviceTier } : {}),
           // Orca sends the collaboration mode on every turn: 'plan'
           // while plan mode is on for this conversation, 'default'
           // otherwise, with the turn's model and effort in its settings.
@@ -3941,6 +4155,26 @@ class CodexSession implements BotSession {
         // the thread's history with a summary: mark the seam.
         this.emit({ type: 'notice', message: t('会話をコンパクトしました。') })
         return
+      case 'thread/tokenUsage/updated': {
+        // The context ring's source (batch BN-6): keep the frame's
+        // numbers; SessionManager reads them back after the turn
+        // settles. The frame's shape is {tokenUsage: {total, last,
+        // modelContextWindow}}; a frame without usable numbers keeps
+        // the previous reading.
+        const usage = isRecord(p['tokenUsage']) ? p['tokenUsage'] : null
+        if (usage) {
+          const total = isRecord(usage['total']) ? usage['total'] : {}
+          const last = isRecord(usage['last']) ? usage['last'] : {}
+          const number = (value: unknown): number | null =>
+            typeof value === 'number' && Number.isFinite(value) ? value : null
+          this.tokenUsage = {
+            lastTotal: number(last['totalTokens']),
+            totalTotal: number(total['totalTokens']),
+            window: number(usage['modelContextWindow'])
+          }
+        }
+        return
+      }
       case 'error': {
         // A retrying error is progress (the app-server's form of the
         // exec transport's "Reconnecting..." lines); a terminal one is
@@ -5066,6 +5300,7 @@ export function parseAcpFormFields(
         question: [...new Set([...shared, ...own])].join('\n\n') || key,
         ...(title ? { header: title } : {}),
         multiSelect: type === 'array',
+        ...(required.has(key) ? { required: true } : {}),
         options: (choices ?? []).map((choice) => ({
           label: choice.label,
           ...(choice.description ? { description: choice.description } : {})
@@ -6998,6 +7233,14 @@ export class SessionManager {
    * per-conversation stickiness as the model choice.
    */
   private effortChoices = new Map<string, string | null>()
+  /**
+   * Each main conversation's mode choice from the composer picker
+   * (batch BN-6): the mode descriptor beside model and effort —
+   * Claude's fast mode, Codex's service tier. The bot record has no
+   * mode field, so an unpicked conversation simply has none; live
+   * state only, like the model/effort choices.
+   */
+  private modeChoices = new Map<string, string | null>()
   /** Each main conversation's plan-mode state (`/plan`, batch F). */
   private planModes = new Map<string, boolean>()
 
@@ -7036,6 +7279,49 @@ export class SessionManager {
     this.sessions.get(bot.name)?.setEffortChoice?.(effort)
   }
 
+  /** A main conversation's current mode choice (null = no mode picked). */
+  modeChoiceFor(bot: BotDefinition): string | null {
+    return this.modeChoices.get(bot.name) ?? null
+  }
+
+  /**
+   * Set a conversation's mode from the composer picker (batch BN-6).
+   * The live session applies it through its provider verb; a session
+   * created later starts with it.
+   */
+  setModeChoice(bot: BotDefinition, choice: string | null): void {
+    this.modeChoices.set(bot.name, choice)
+    this.sessions.get(bot.name)?.setModeChoice?.(choice)
+  }
+
+  /**
+   * Forward a session's context usage after a turn settles (batch
+   * BN-6): the session that just finished is asked for its reading
+   * and a summary goes to the listener as a context_usage event,
+   * tagged for the conversation it belongs to. A session that
+   * reports none stays silent — the composer ring hides.
+   */
+  private forwardContextUsage(
+    bot: BotDefinition,
+    session: BotSession | undefined,
+    tag?: { chatId?: string }
+  ): void {
+    const read = session?.readContextUsage
+    if (!session || !read) return
+    void Promise.resolve()
+      .then(() => read.call(session))
+      .then((usage) => {
+        if (usage) {
+          this.listener(bot.name, {
+            type: 'context_usage',
+            usage,
+            ...(tag?.chatId ? { chatId: tag.chatId } : {})
+          })
+        }
+      })
+      .catch(() => undefined)
+  }
+
   // -----------------------------------------------------------------
   // Scoped conversations' model/effort choices (batch N).
   //
@@ -7061,6 +7347,16 @@ export class SessionManager {
   private groupModelChoices = new Map<string, string | null>()
   /** A group thread's effort choices from its composer, by conversation key. */
   private groupEffortChoices = new Map<string, string | null>()
+  /** A group thread's mode choices from its composer, by conversation key (batch BN-6). */
+  private groupModeChoices = new Map<string, string | null>()
+  /**
+   * A side chat's mode choices from its composer (batch BN-6), by
+   * conversation key. Unlike model/effort these are live state only:
+   * the mode is a per-session transport knob (a flag-settings key, a
+   * per-turn tier), and the chat record's durable fields stay the
+   * starting model/effort pair.
+   */
+  private chatModeChoices = new Map<string, string | null>()
 
   /** A side chat's current model choice (null = provider default). */
   chatModelChoiceFor(bot: BotDefinition, chatId: string): string | null {
@@ -7096,6 +7392,18 @@ export class SessionManager {
       ?.setEffortChoice?.(effort)
   }
 
+  /** A side chat's current mode choice (null = no mode picked). */
+  chatModeChoiceFor(bot: BotDefinition, chatId: string): string | null {
+    return this.chatModeChoices.get(this.threadKey(bot.name, chatId)) ?? null
+  }
+
+  /** Set a side chat's mode from its composer picker (batch BN-6). */
+  setChatModeChoice(bot: BotDefinition, chatId: string, choice: string | null): void {
+    const key = this.threadKey(bot.name, chatId)
+    this.chatModeChoices.set(key, choice)
+    this.chatSessions.get(key)?.setModeChoice?.(choice)
+  }
+
   /** A group thread's current model choice for one member bot. */
   groupModelChoiceFor(bot: BotDefinition, groupId: string): string | null {
     const key = this.threadKey(bot.name, groupThreadId(groupId))
@@ -7128,6 +7436,19 @@ export class SessionManager {
     const key = this.threadKey(bot.name, groupThreadId(groupId))
     this.groupEffortChoices.set(key, effort)
     this.groupSessions.get(key)?.setEffortChoice?.(effort)
+  }
+
+  /** A group thread's current mode choice for one member bot. */
+  groupModeChoiceFor(bot: BotDefinition, groupId: string): string | null {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    return this.groupModeChoices.get(key) ?? null
+  }
+
+  /** Set one member's group-thread mode from the group composer. */
+  setGroupModeChoice(bot: BotDefinition, groupId: string, choice: string | null): void {
+    const key = this.threadKey(bot.name, groupThreadId(groupId))
+    this.groupModeChoices.set(key, choice)
+    this.groupSessions.get(key)?.setModeChoice?.(choice)
   }
 
   /** A main conversation's plan-mode state. */
@@ -7861,6 +8182,9 @@ export class SessionManager {
         if (turnRecord) {
           this.listener(bot.name, { type: 'turn_record', record: turnRecord })
         }
+        if (event.type === 'turn_end') {
+          this.forwardContextUsage(bot, session)
+        }
         if (
           event.type === 'error' &&
           event.failure?.kind === 'usage_limit' &&
@@ -7892,6 +8216,9 @@ export class SessionManager {
       }
       if (this.effortChoices.has(bot.name)) {
         session.setEffortChoice?.(this.effortChoices.get(bot.name) ?? null)
+      }
+      if (this.modeChoices.has(bot.name)) {
+        session.setModeChoice?.(this.modeChoices.get(bot.name) ?? null)
       }
       if (this.planModes.get(bot.name)) session.applyPlanMode?.(true)
       this.sessions.set(bot.name, session)
@@ -8362,6 +8689,9 @@ export class SessionManager {
         if (turnRecord) {
           this.listener(bot.name, { type: 'turn_record', record: turnRecord, chatId })
         }
+        if (event.type === 'turn_end') {
+          this.forwardContextUsage(bot, session, { chatId })
+        }
         if (event.type === 'turn_end' || event.type === 'exit') {
           const state = this.chatStates.get(key)
           if (state) {
@@ -8385,6 +8715,9 @@ export class SessionManager {
       const chat = getBotChat(bot.name, chatId)
       if (chat && 'model' in chat) session.setModelChoice?.(chat.model ?? null)
       if (chat && 'effort' in chat) session.setEffortChoice?.(chat.effort ?? null)
+      if (this.chatModeChoices.has(key)) {
+        session.setModeChoice?.(this.chatModeChoices.get(key) ?? null)
+      }
       this.chatSessions.set(key, session)
     }
     return session
@@ -8538,6 +8871,9 @@ export class SessionManager {
       if (this.groupEffortChoices.has(key)) {
         session.setEffortChoice?.(this.groupEffortChoices.get(key) ?? null)
       }
+      if (this.groupModeChoices.has(key)) {
+        session.setModeChoice?.(this.groupModeChoices.get(key) ?? null)
+      }
       this.groupSessions.set(key, session)
     }
     return session
@@ -8635,6 +8971,7 @@ export class SessionManager {
     // The thread's composer choices die with the room (batch N).
     this.groupModelChoices.delete(key)
     this.groupEffortChoices.delete(key)
+    this.groupModeChoices.delete(key)
     const session = this.groupSessions.get(key)
     if (session) {
       session.dispose()

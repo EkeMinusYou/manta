@@ -8,6 +8,7 @@ import {
 
 /** The window's current zoom level, stepped by the zoom bridge methods. */
 let zoomLevel = 0
+import type { ItemAskAnswerEntry } from '../shared/item-ask'
 import type { AccountSummary, CreateAccountInput } from '../main/accounts'
 import type { AgentAvailability } from '../main/agents'
 import type { AccountIdentity, LoginStatus } from '../main/auth'
@@ -105,6 +106,7 @@ import type {
   ProxySettings
 } from '../main/settings'
 import type { LanguageSetting, Locale } from '../shared/locales'
+import type { KeybindingActionId, KeybindingOverrides } from '../shared/keybindings'
 import type { UsagePercentageDisplay } from '../shared/usage-display'
 export type { UsagePercentageDisplay } from '../shared/usage-display'
 
@@ -273,6 +275,23 @@ export interface ComposerCatalog {
   efforts: EffortOption[]
   effortChoice: string | null
   effortAvailable: boolean
+  /**
+   * The Ultracode mode the effective model's surface advertises
+   * (batch BN-6), split out of the effort stops: the picker renders
+   * it as a toggle beside them, and the effort choice carries its
+   * value while it is on. Null when the surface names none.
+   */
+  ultracode: EffortOption | null
+  /**
+   * The mode descriptor the effective model advertises (batch
+   * BN-6): Claude's fast-mode flag, or Codex's service tiers as a
+   * select whose `choice` is the conversation's current tier (null
+   * = the default tier). Null when the model names no mode surface.
+   */
+  mode:
+    | { kind: 'fast'; on: boolean }
+    | { kind: 'tier'; tiers: EffortOption[]; choice: string | null }
+    | null
   skills: SkillInfo[]
   commands: SlashCommandInfo[]
   planAvailable: boolean
@@ -352,6 +371,12 @@ export interface MantaApi {
   sendTestNotification: () => Promise<void>
   getChatBehavior: () => Promise<ChatBehaviorSettings>
   setChatBehavior: (patch: Partial<ChatBehaviorSettings>) => Promise<ChatBehaviorSettings>
+  /** Batch BN-7: keybinding overrides (Orca's overrides shape). */
+  getKeybindings: () => Promise<KeybindingOverrides>
+  setKeybindingBindings: (
+    actionId: KeybindingActionId,
+    bindings: string[] | null
+  ) => Promise<KeybindingOverrides>
   getHostAppearance: () => Promise<HostAppearanceSettings>
   setHostAppearance: (
     patch: Partial<HostAppearanceSettings>
@@ -429,7 +454,10 @@ export interface MantaApi {
   listAccounts: () => Promise<AccountSummary[]>
   createAccount: (input: CreateAccountInput) => Promise<AccountSummary>
   deleteAccount: (target: LoginTarget) => Promise<void>
-  startAccountLogin: (target: LoginTarget) => Promise<void>
+  startAccountLogin: (
+    target: LoginTarget,
+    options?: { linkOnly?: boolean }
+  ) => Promise<void>
   sendAccountLoginInput: (target: LoginTarget, text: string) => Promise<void>
   cancelAccountLogin: (target: LoginTarget) => Promise<void>
   refreshAccountConfig: (target: LoginTarget) => Promise<AccountSummary>
@@ -478,10 +506,17 @@ export interface MantaApi {
     effort: string | null,
     scope?: ComposerScope
   ) => Promise<void>
+  setSessionMode: (
+    botName: string,
+    choice: string | null,
+    scope?: ComposerScope
+  ) => Promise<void>
   getComposerCatalog: (
     botName: string,
     scope?: ComposerScope
   ) => Promise<ComposerCatalog>
+  /** The bot folder's file paths for the composer's @ references (batch BN-6). */
+  listBotFiles: (botName: string) => Promise<string[]>
   pickAttachments: (botName: string) => Promise<SessionAttachment[]>
   /**
    * Resolve a dropped File to its local path (batch Y; Electron's
@@ -541,6 +576,8 @@ export interface MantaApi {
     fact: { text: string },
     newText: string
   ) => Promise<BotMemorySurface>
+  addBotMemoryFact: (botName: string, text: string) => Promise<BotMemorySurface>
+  pickFolder: () => Promise<string | null>
   undoBotMemoryHistoryRow: (botName: string, rowId: string) => Promise<BotMemorySurface>
   getMemoryUpkeep: (botName: string) => Promise<MemoryUpkeepView>
   setMemoryUpkeep: (
@@ -634,7 +671,11 @@ export interface MantaApi {
   ) => Promise<BotItemsSurface>
   /** A comment image's data URL for the item pane's thumbnails. */
   itemAttachmentDataUrl: (botName: string, path: string) => Promise<string | null>
-  answerItem: (botName: string, uid: string, picks: number[][]) => Promise<BotItemsSurface>
+  answerItem: (
+    botName: string,
+    uid: string,
+    answers: ItemAskAnswerEntry[]
+  ) => Promise<BotItemsSurface>
   markItemsSeen: (botName: string) => Promise<void>
   setItem: (
     botName: string,
@@ -700,6 +741,10 @@ export interface MantaApi {
   getUpdateStatus: () => Promise<UpdateSnapshot>
   checkForAppUpdate: () => Promise<UpdateSnapshot>
   installAppUpdate: () => Promise<void>
+  getUpdateDelayDays: () => Promise<number>
+  setUpdateDelayDays: (days: number) => Promise<number>
+  pickSoundFile: () => Promise<string | null>
+  previewNotificationSound: () => Promise<boolean>
   onUpdateStatus: (callback: (snapshot: UpdateSnapshot) => void) => () => void
   listHostMcpServers: () => Promise<HostMcpServer[]>
   addHostMcpServer: (server: McpServerConfig) => Promise<HostMcpServer[]>
@@ -802,6 +847,14 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:getChatBehavior') as Promise<ChatBehaviorSettings>,
   setChatBehavior: (patch) =>
     ipcRenderer.invoke('app:setChatBehavior', patch) as Promise<ChatBehaviorSettings>,
+  getKeybindings: () =>
+    ipcRenderer.invoke('app:getKeybindings') as Promise<KeybindingOverrides>,
+  setKeybindingBindings: (actionId, bindings) =>
+    ipcRenderer.invoke(
+      'app:setKeybindingBindings',
+      actionId,
+      bindings
+    ) as Promise<KeybindingOverrides>,
   getHostAppearance: () =>
     ipcRenderer.invoke('app:getHostAppearance') as Promise<HostAppearanceSettings>,
   setHostAppearance: (patch) =>
@@ -931,8 +984,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:create', input) as Promise<AccountSummary>,
   deleteAccount: (target) =>
     ipcRenderer.invoke('accounts:delete', target) as Promise<void>,
-  startAccountLogin: (target) =>
-    ipcRenderer.invoke('accounts:login', target) as Promise<void>,
+  startAccountLogin: (target, options) =>
+    ipcRenderer.invoke('accounts:login', target, options) as Promise<void>,
   sendAccountLoginInput: (target, text) =>
     ipcRenderer.invoke('accounts:loginInput', target, text) as Promise<void>,
   cancelAccountLogin: (target) =>
@@ -984,12 +1037,16 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:setModel', botName, model, scope ?? null) as Promise<void>,
   setSessionEffort: (botName, effort, scope) =>
     ipcRenderer.invoke('session:setEffort', botName, effort, scope ?? null) as Promise<void>,
+  setSessionMode: (botName, choice, scope) =>
+    ipcRenderer.invoke('session:setMode', botName, choice, scope ?? null) as Promise<void>,
   getComposerCatalog: (botName, scope) =>
     ipcRenderer.invoke(
       'session:composerCatalog',
       botName,
       scope ?? null
     ) as Promise<ComposerCatalog>,
+  listBotFiles: (botName) =>
+    ipcRenderer.invoke('session:listBotFiles', botName) as Promise<string[]>,
   pickAttachments: (botName) =>
     ipcRenderer.invoke('session:pickAttachments', botName) as Promise<SessionAttachment[]>,
   getPathForFile: (file) => webUtils.getPathForFile(file),
@@ -1049,6 +1106,9 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:memoryForget', botName, fact) as Promise<BotMemorySurface>,
   editBotMemoryFact: (botName, fact, newText) =>
     ipcRenderer.invoke('bots:memoryEdit', botName, fact, newText) as Promise<BotMemorySurface>,
+  addBotMemoryFact: (botName, text) =>
+    ipcRenderer.invoke('bots:memoryAdd', botName, text) as Promise<BotMemorySurface>,
+  pickFolder: () => ipcRenderer.invoke('app:pickFolder') as Promise<string | null>,
   undoBotMemoryHistoryRow: (botName, rowId) =>
     ipcRenderer.invoke('bots:memoryUndo', botName, rowId) as Promise<BotMemorySurface>,
   getMemoryUpkeep: (botName) =>
@@ -1146,8 +1206,8 @@ const api: MantaApi = {
     ) as Promise<BotItemsSurface>,
   itemAttachmentDataUrl: (botName, path) =>
     ipcRenderer.invoke('items:attachmentDataUrl', botName, path) as Promise<string | null>,
-  answerItem: (botName, uid, picks) =>
-    ipcRenderer.invoke('items:answer', botName, uid, picks) as Promise<BotItemsSurface>,
+  answerItem: (botName, uid, answers) =>
+    ipcRenderer.invoke('items:answer', botName, uid, answers) as Promise<BotItemsSurface>,
   markItemsSeen: (botName) =>
     ipcRenderer.invoke('items:markSeen', botName) as Promise<void>,
   setItem: (botName, uid, patch) =>
@@ -1227,6 +1287,12 @@ const api: MantaApi = {
   getUpdateStatus: () => ipcRenderer.invoke('updates:getStatus') as Promise<UpdateSnapshot>,
   checkForAppUpdate: () => ipcRenderer.invoke('updates:check') as Promise<UpdateSnapshot>,
   installAppUpdate: () => ipcRenderer.invoke('updates:install') as Promise<void>,
+  getUpdateDelayDays: () => ipcRenderer.invoke('updates:getDelayDays') as Promise<number>,
+  setUpdateDelayDays: (days) =>
+    ipcRenderer.invoke('updates:setDelayDays', days) as Promise<number>,
+  pickSoundFile: () => ipcRenderer.invoke('app:pickSoundFile') as Promise<string | null>,
+  previewNotificationSound: () =>
+    ipcRenderer.invoke('app:previewNotificationSound') as Promise<boolean>,
   onUpdateStatus: (callback) => {
     const listener = (_event: IpcRendererEvent, snapshot: UpdateSnapshot): void =>
       callback(snapshot)

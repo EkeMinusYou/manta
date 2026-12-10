@@ -18,6 +18,7 @@ import type { AgentKind, BotDefinition } from './bots'
 export type LoginEvent =
   | { type: 'output'; text: string }
   | { type: 'url'; url: string }
+  | { type: 'userCode'; code: string }
   | { type: 'done'; ok: boolean; status: LoginStatus; message: string }
 
 /**
@@ -140,6 +141,37 @@ export function isSignInUrl(provider: AgentKind, url: string): boolean {
   }
 }
 
+const CODEX_DEVICE_CODE_MARKER = 'one-time code'
+
+/**
+ * A Codex device-auth prompt in a login run's output (batch BN-3):
+ * a port of Orca's parseCodexDeviceAuthPrompt
+ * (main/codex-accounts/login/codex-device-auth-prompt.ts, MIT).
+ * Wait for a complete OpenAI device link and a code following its
+ * marker. Manta's adaptation: the pipe flow strips ANSI escapes
+ * before this sees the text, so no second strip; the URL is
+ * validated by this module's own isSignInUrl. The code counts as
+ * complete only when trailing whitespace follows it in the stream.
+ */
+export function parseCodexDeviceAuthPrompt(
+  output: string
+): { url: string; userCode: string } | null {
+  const markerIndex = output.toLowerCase().indexOf(CODEX_DEVICE_CODE_MARKER)
+  if (markerIndex === -1) {
+    return null
+  }
+  const url = [...output.slice(0, markerIndex).matchAll(/https:\/\/\S+/g)]
+    .map((match) => match[0].replace(/[.,;]+$/, ''))
+    .find((candidate) => isSignInUrl('codex', candidate))
+  const afterMarkerLine = output.slice(markerIndex).replace(/^[^\n]*\n/, '')
+  // Trailing whitespace proves the streamed code is complete.
+  const code = /^\s*([A-Z0-9]{4,}(?:-[A-Z0-9]{4,})+)\s/.exec(afterMarkerLine)
+  if (!url || !code || afterMarkerLine === output.slice(markerIndex)) {
+    return null
+  }
+  return { url: new URL(url).toString(), userCode: code[1] }
+}
+
 /**
  * Finds sign-in URLs in a login run's output. Feed it ANSI-stripped text
  * (the pipe flow strips escapes up front). A rolling tail keeps
@@ -226,6 +258,12 @@ export class LoginManager {
   private processes = new Map<string, ChildProcess>()
   private cancelled = new Set<string>()
   /**
+   * Runs whose sign-in URL is published but NOT opened in the
+   * browser (batch BN-3): the "copy a sign-in link" flow starts a
+   * run only to harvest its URL for the clipboard.
+   */
+  private linkOnly = new Set<string>()
+  /**
    * Antigravity targets whose keychain preparation is still running
    * (batch Z): the login process spawns only once the account's own
    * keychain exists and is unlocked, so a start during preparation is
@@ -241,9 +279,10 @@ export class LoginManager {
     return this.processes.has(key) || this.preparing.has(key)
   }
 
-  start(target: LoginTarget): void {
+  start(target: LoginTarget, options?: { linkOnly?: boolean }): void {
     const key = loginKey(target)
     if (this.processes.has(key) || this.preparing.has(key)) return
+    if (options?.linkOnly) this.linkOnly.add(key)
     // An agy account on an alternative sign-in method (batch L, F9)
     // has no browser flow to run: the API key is pasted in the panel
     // (saved sealed), and Agent Platform reads this Mac's ADC file.
@@ -347,13 +386,26 @@ export class LoginManager {
 
     const scanner = new UrlScanner(target.provider, (url) => {
       this.emit(target, { type: 'url', url })
-      void shell.openExternal(url)
+      if (!this.linkOnly.has(key)) void shell.openExternal(url)
     })
+    // A device-auth prompt's user code is published once per run
+    // (batch BN-3): the scan accumulates the run's output because
+    // the marker, the URL and the code can span chunks.
+    let deviceText = ''
+    let deviceCodeSent = false
     const onData = (chunk: Buffer): void => {
       const text = chunk.toString('utf8').replace(ANSI_RE, '')
       if (!text) return
       this.emit(target, { type: 'output', text })
       scanner.feed(text)
+      if (target.provider === 'codex' && !deviceCodeSent) {
+        deviceText = (deviceText + text).slice(-8192)
+        const prompt = parseCodexDeviceAuthPrompt(deviceText)
+        if (prompt) {
+          deviceCodeSent = true
+          this.emit(target, { type: 'userCode', code: prompt.userCode })
+        }
+      }
     }
     proc.stdout?.on('data', onData)
     proc.stderr?.on('data', onData)
@@ -376,6 +428,7 @@ export class LoginManager {
       settled = true
       clearTimeout(deadline)
       this.processes.delete(key)
+      this.linkOnly.delete(key)
       const wasCancelled = this.cancelled.delete(key)
       // The judgement is async (the Claude snapshot may probe the
       // Keychain); the 'done' event simply lands when it resolves.

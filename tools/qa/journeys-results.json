@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-10T10:06:30.081Z",
+  "generatedAt": "2026-12-10T15:22:43.231Z",
   "harnessError": null,
   "journeys": [
     {
@@ -105,14 +105,18 @@
         {
           "journey": "c",
           "step": "open the fact editor",
-          "ok": true,
-          "notes": []
+          "ok": false,
+          "notes": [
+            "no-visible-change: expected state never appeared: editor dialog with a text field opens"
+          ]
         },
         {
           "journey": "c",
           "step": "save an edited fact",
-          "ok": true,
-          "notes": []
+          "ok": false,
+          "notes": [
+            "missing-control: control not found: !!document.querySelector('[data-slot=\"dialog-content\"] textarea, [data-slot=\"dialog-content\"] input')"
+          ]
         }
       ]
     },
@@ -229,6 +233,22 @@
     }
   ],
   "holes": [
+    {
+      "source": "journey",
+      "journey": "c",
+      "step": "open the fact editor",
+      "kind": "no-visible-change",
+      "detail": "expected state never appeared: editor dialog with a text field opens",
+      "capture": "j-c2-editor"
+    },
+    {
+      "source": "journey",
+      "journey": "c",
+      "step": "save an edited fact",
+      "kind": "missing-control",
+      "detail": "control not found: !!document.querySelector('[data-slot=\"dialog-content\"] textarea, [data-slot=\"dialog-content\"] input')",
+      "capture": "j-c3-saved"
+    },
     {
       "source": "journey",
       "journey": "e",

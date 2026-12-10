@@ -11,6 +11,11 @@
  *   failed check retries with backoff (1h → 2h → 4h → 6h cap)
  *   instead of hammering the feed. A manual check is always
  *   available from Settings and the menu.
+ * - The owner's update delay (batch BN-2; Orca's updateDelayDays)
+ *   withholds the OFFER of a release younger than the chosen days:
+ *   the status reads as no update and a re-check is armed for when
+ *   the delay lapses. The bits themselves still download in the
+ *   background; nothing surfaces early.
  * - Downloads happen in the background (autoDownload). Installing
  *   NEVER happens on its own: `autoInstallOnAppQuit` is false and
  *   `quitAndInstall` runs only from the owner's explicit click on
@@ -28,9 +33,15 @@
  * through electron-updater-loader.ts.
  */
 import type { UpdateSnapshot, UpdateStatus } from '../shared/update-status'
+import {
+  normalizeUpdateDelayDays,
+  updateDelayDaysToMs
+} from '../shared/update-delay'
 
 export interface UpdateInfoLike {
   version: string
+  /** The release's publish timestamp (electron-updater's UpdateInfo carries it); the update delay reads it. */
+  releaseDate?: string
 }
 
 export interface DownloadProgressLike {
@@ -81,6 +92,14 @@ export class UpdateService {
       packaged: boolean
       onStatus: (snapshot: UpdateSnapshot) => void
       timers?: TimerDeps
+      /**
+       * The owner's update delay in days (batch BN-2; Orca's
+       * `updateDelayDays`). Read fresh at every event so a settings
+       * change applies to the next check without a restart.
+       */
+      getUpdateDelayDays?: () => number
+      /** Clock override for drivers; defaults to Date.now. */
+      now?: () => number
     }
   ) {
     this.supported = deps.packaged && deps.updater !== null
@@ -90,6 +109,11 @@ export class UpdateService {
       updater.autoInstallOnAppQuit = false
       updater.allowPrerelease = false
       updater.on('update-available', (info) => {
+        const until = this.delayedOfferUntil(info)
+        if (until > 0) {
+          this.withholdOffer(until)
+          return
+        }
         this.setStatus({ state: 'available', version: info.version })
       })
       updater.on('update-not-available', () => {
@@ -108,6 +132,16 @@ export class UpdateService {
         }
       })
       updater.on('update-downloaded', (info) => {
+        // The bits may land during the delay (autoDownload is not
+        // gated); the OFFER is what the delay withholds, so a
+        // downloaded-but-young release still reads as no update
+        // until its day comes (the armed re-check then replays the
+        // events and the offer surfaces).
+        const until = this.delayedOfferUntil(info)
+        if (until > 0) {
+          this.withholdOffer(until)
+          return
+        }
         this.setStatus({ state: 'downloaded', version: info.version })
       })
       updater.on('error', () => this.handleFailure())
@@ -153,6 +187,38 @@ export class UpdateService {
       this.checkInFlight = false
       this.pendingUserInitiated = false
     }
+  }
+
+  /**
+   * When the update delay withholds this release, the epoch ms at
+   * which it may be offered; 0 when the release may be offered now
+   * (no delay set, no readable publish date, or the delay has
+   * already lapsed).
+   */
+  private delayedOfferUntil(info: UpdateInfoLike): number {
+    const days = normalizeUpdateDelayDays(this.deps.getUpdateDelayDays?.() ?? 0)
+    if (days <= 0 || !info.releaseDate) {
+      return 0
+    }
+    const publishedAt = Date.parse(info.releaseDate)
+    if (!Number.isFinite(publishedAt)) {
+      return 0
+    }
+    const until = publishedAt + updateDelayDaysToMs(days)
+    return until > (this.deps.now?.() ?? Date.now()) ? until : 0
+  }
+
+  /** Read a withheld release as "no update" and arm the next check for when its delay lapses. */
+  private withholdOffer(until: number): void {
+    this.failures = 0
+    this.setStatus({
+      state: 'not-available',
+      userInitiated: this.pendingUserInitiated || undefined
+    })
+    const remaining = until - (this.deps.now?.() ?? Date.now())
+    this.scheduleNext(
+      Math.min(UPDATE_CHECK_INTERVAL_MS, Math.max(60_000, remaining))
+    )
   }
 
   /** Install a downloaded update — owner-consented call sites only. */

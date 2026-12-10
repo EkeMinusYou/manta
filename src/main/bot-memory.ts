@@ -859,6 +859,37 @@ export function editBotMemoryFact(
   return hostBotMemoryRecord.edit(bot, fact, newText)
 }
 
+/**
+ * The owner's quick-add (batch BN-3): a new fact typed on the
+ * memory page, recorded as an owner change. It lands where the
+ * edit path's "gone from both" branch lands a fact — after the
+ * last non-blank line above the first fact, or at the file's end
+ * when it has none — so a quick-added fact sits at the top of the
+ * list like every other new fact.
+ */
+export function addBotMemoryFact(
+  bot: Pick<BotDefinition, 'id' | 'name'>,
+  text: string
+): BotMemoryChange | null {
+  const words = oneLine(defusedSeparators(text))
+  if (!words) return null
+  const made = hostBotMemoryRecord.change(bot, { kind: 'owner' }, (file) => {
+    const { lines } = splitLines(file)
+    const facts = lineFacts(lines)
+    const firstFact = facts.findIndex((parts) => parts !== null)
+    let after: string | null = null
+    const scanFrom = firstFact === -1 ? lines.length - 1 : firstFact - 1
+    for (let index = scanFrom; index >= 0; index -= 1) {
+      if (lines[index]!.trim() !== '') {
+        after = lines[index]!
+        break
+      }
+    }
+    return { added: [{ line: factLine('- ', null, words), after }], removed: [] }
+  })
+  return made && !isEmptyBotMemoryChange(made.change) ? made.change : null
+}
+
 /** One topic file in a bot's memory/ folder, as the surfaces list it. */
 export interface BotMemoryTopicView {
   /** The topic's name (the file name without `.md`). */

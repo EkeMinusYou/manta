@@ -57,6 +57,7 @@ import {
   House,
   Info,
   KeyRound,
+  Keyboard,
   Laptop,
   ListChecks,
   ListFilter,
@@ -65,6 +66,7 @@ import {
   MessageCircleQuestionMark,
   MessageSquare,
   MessagesSquare,
+  Minus,
   Moon,
   MoreHorizontal,
   PanelRight,
@@ -88,12 +90,16 @@ import {
   Sparkles,
   Square,
   SquareTerminal,
+  Star,
   Trash2,
+  Upload,
   UserRound,
   Users,
+  Volume2,
   Workflow,
   Wrench,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import { toast, Toaster } from 'sonner'
 import { CodeBlock } from '@renderer/components/CodeBlock'
@@ -109,7 +115,10 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@renderer/components/ui/context-menu'
-import { useImeEnterGestureOwnership } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
+import {
+  isImeCompositionKeyDown,
+  useImeEnterGestureOwnership
+} from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
 import { applyDocumentTheme } from '@renderer/lib/document-theme'
 import {
   botGroupDraftAudience,
@@ -162,6 +171,32 @@ import {
   type UsageLimitAutoState
 } from '@shared/usage-limit'
 import {
+  applyMentionSuggestion,
+  applySlashSuggestion,
+  formatFileReference,
+  LEADING_SLASH_TRIGGER,
+  matchMentionTrigger,
+  MID_PROMPT_SLASH_TRIGGER,
+  modelSearchMatcher,
+  modelSearchText,
+  pickerMatchRank,
+  preferredPickerIndex,
+  rankPickerItems
+} from '@shared/composer-autocomplete'
+import { createSteerChordPreviewHook } from '@shared/steer-chord-preview'
+import { modelPickerSections } from '@shared/model-picker-sections'
+import {
+  nativeChatRoomNameMatches,
+  rankNativeChatRoomMembers,
+  type NativeChatMentionHit
+} from '@shared/room-mentions'
+import {
+  contextUsageRingReadout,
+  formatContextTokenCount,
+  keyContextUsageRows,
+  type ContextUsageSummary
+} from '@shared/context-usage'
+import {
   workerDockChipLabel,
   workerDockGlyphOf,
   workerDockGroups,
@@ -177,6 +212,7 @@ import {
   getDisplayedUsagePercentage,
   getUsageHealthTone,
   usageBarClass,
+  usageNeedsRefresh,
   type UsageBarTone,
   type UsagePercentageDisplay
 } from '@shared/usage-display'
@@ -198,6 +234,46 @@ import { truncateGraphemes } from '@shared/text-truncate'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { DEFAULT_WORKER_NAME } from '@shared/worker-default'
+import {
+  isExpressionPrecheckError,
+  scheduleExpressionShape
+} from '@shared/schedule-expression'
+import { AutomationTimeField } from '@renderer/components/AutomationTimeField'
+import { foldSearchText } from '@shared/find-fold'
+import {
+  TYPED_ANSWER,
+  askConfirmAction,
+  askConfirmLabel,
+  askQuestionShowsPreviews,
+  askSelectionAnswered,
+  askTypedText,
+  toggleAskOption
+} from '@shared/ask-card-rules'
+import {
+  itemAskAnsweredCount,
+  itemAskDigitAction,
+  itemAskEntryAnswered,
+  itemAskFirstOpenIndex,
+  itemAskOptionOrder,
+  itemAskTogglePick,
+  type ItemAskAnswerEntry
+} from '@shared/item-ask'
+import {
+  botItemSnoozeAt,
+  botItemSnoozeDayRange,
+  botItemSnoozePickerPresets,
+  botItemSnoozePresetName,
+  botItemSnoozePresetTime,
+  botItemSnoozeSlotOn,
+  botItemSnoozeSlots,
+  botItemSnoozeTimeFormat,
+  BOT_ITEM_SNOOZE_DEFAULT_MINUTES
+} from '@shared/item-snooze'
+import {
+  BOT_GROUP_FILTER_FROM,
+  BOT_GROUP_NAME_MAX_LENGTH,
+  botGroupNameSuggestion
+} from '@shared/group-pick'
 import { needsYouFold } from '@shared/needs-you-fold'
 import { visibleWithOverflow } from '@shared/list-overflow'
 import { botSetupFacts, botSetupProgress } from '@shared/bot-setup-progress'
@@ -249,6 +325,19 @@ import { Button } from '@renderer/components/ui/button'
 import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
 import { textFieldClaimsCtrlChord } from '@renderer/lib/keyboard/text-input-shortcut-policy'
+import {
+  isShortcutRecordingActive,
+  useKeybindingOverrides
+} from '@renderer/lib/keyboard/keybindings-store'
+import {
+  ModifierDoubleTapDetector,
+  hasDoubleTapBinding,
+  matchDoubleTapAction,
+  matchKeybindingAction,
+  toModifierDoubleTapEvent,
+  type KeybindingActionId
+} from '@shared/keybindings'
+import { ShortcutsPage } from '@renderer/components/ShortcutsPage'
 import { ImeInput } from '@renderer/lib/text-input/ime/ime-text-field'
 import { SecuritySurface } from '@renderer/components/ui/security-surface'
 import {
@@ -273,6 +362,13 @@ import { Input } from '@renderer/components/ui/input'
 import { Label } from '@renderer/components/ui/label'
 import { NumberField } from '@renderer/components/ui/number-field'
 import { SettingsSearchableSelect } from '@renderer/components/ui/settings-searchable-select'
+import { DebouncedSettingsTextInput } from '@renderer/components/ui/debounced-settings-text-input'
+import { Slider } from '@renderer/components/ui/slider'
+import {
+  UPDATE_DELAY_DAY_OPTIONS,
+  normalizeUpdateDelayDays
+} from '@shared/update-delay'
+import { zoomLevelToPercent } from '@shared/ui-zoom'
 import {
   useDebouncedSettingsTextDraft,
   type DebouncedSettingsTextDraft
@@ -607,6 +703,8 @@ const AGENT_SLASH_COMMANDS: Record<
 /** One row of the composer's slash picker. */
 interface SlashPickerItem {
   key: string
+  /** The bare name the picker ranks on (no sigil). */
+  name: string
   label: string
   description?: string
   section: string
@@ -1455,6 +1553,14 @@ interface LoginRun {
    */
   startedByBot?: string | null
   /**
+   * A device-auth user code the run's output carried (batch BN-3):
+   * rendered as a copyable chip beside the sign-in URL, in Orca's
+   * HostAccountSignInPrompt shape. No Manta login flow asks for
+   * device auth today, so the producer is dormant unless a CLI
+   * prints a device prompt.
+   */
+  userCode?: string | null
+  /**
    * The finished run's outcome line (batch AA): the 'done' event's
    * message, kept on the run so the panel renders it persistently —
    * a gate failure (e.g. the Antigravity keychain refusal) used to
@@ -2267,6 +2373,7 @@ function AppUpdateCard(): React.JSX.Element | null {
  */
 function AppUpdateSettingsGroup(): React.JSX.Element {
   const [snapshot, setSnapshot] = useState<UpdateSnapshot | null>(null)
+  const [delayDays, setDelayDays] = useState(0)
   useEffect(() => {
     void window.manta
       .getUpdateStatus()
@@ -2274,6 +2381,27 @@ function AppUpdateSettingsGroup(): React.JSX.Element {
       .catch(() => undefined)
     return window.manta.onUpdateStatus(setSnapshot)
   }, [])
+  useEffect(() => {
+    void window.manta
+      .getUpdateDelayDays()
+      .then((days) => setDelayDays(normalizeUpdateDelayDays(days)))
+      .catch(() => undefined)
+  }, [])
+  // Orca's UpdateDelaySetting: the option list is the shared
+  // constant, with an off-list current value injected and sorted
+  // in; 0 reads "No delay" and the rest are Intl-formatted day
+  // units, so no per-locale catalog entries are needed.
+  const delayOptions = UPDATE_DELAY_DAY_OPTIONS.includes(delayDays)
+    ? [...UPDATE_DELAY_DAY_OPTIONS]
+    : [...UPDATE_DELAY_DAY_OPTIONS, delayDays].sort((a, b) => a - b)
+  const formatDelayDays = (days: number): string =>
+    days === 0
+      ? translate('遅延なし')
+      : new Intl.NumberFormat(undefined, {
+          style: 'unit',
+          unit: 'day',
+          unitDisplay: 'long'
+        }).format(days)
   const status = snapshot?.status
   const statusText = !snapshot?.supported
     ? translate('このビルドではアップデートは有効ではありません')
@@ -2316,6 +2444,24 @@ function AppUpdateSettingsGroup(): React.JSX.Element {
               {translate('アップデートを確認')}</Button>
           )}
         </span>
+      </SettingsRow>
+      <SettingsRow
+        label={translate('アップデートの遅延')}
+        description={translate('リリースが公開されてから、アップデートを提示するまで待つ日数です')}
+      >
+        <FormSelect
+          className="w-44"
+          value={String(delayDays)}
+          onValueChange={(value) => {
+            const next = Number(value)
+            setDelayDays(next)
+            void window.manta.setUpdateDelayDays(next).then(setDelayDays)
+          }}
+          options={delayOptions.map((days) => ({
+            value: String(days),
+            label: formatDelayDays(days)
+          }))}
+        />
       </SettingsRow>
     </SettingsGroup>
   )
@@ -2623,6 +2769,20 @@ function LoginPanel(props: {
   const { run } = props
   const target = run.target
   const [copied, setCopied] = useState(false)
+  const [codeCopied, setCodeCopied] = useState(false)
+
+  const copyUserCode = (): void => {
+    if (!run.userCode) return
+    void navigator.clipboard
+      .writeText(run.userCode)
+      .then(() => {
+        setCodeCopied(true)
+        window.setTimeout(() => setCodeCopied(false), 2000)
+      })
+      .catch(() => {
+        // The code stays visible in the chip for a manual copy.
+      })
+  }
 
   const copyUrl = (): void => {
     if (!run.url) return
@@ -2688,6 +2848,17 @@ function LoginPanel(props: {
           {run.message}
         </p>
       )}
+      {run.url && run.userCode && (
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-1 font-mono text-[11px] text-foreground/80">
+            {run.userCode}
+          </span>
+          <Button size="xs" variant="outline" className="shrink-0" onClick={copyUserCode}>
+            {codeCopied ? <Check /> : <Copy />}
+            {codeCopied ? translate('コピーしました') : translate('コードをコピー')}
+          </Button>
+        </div>
+      )}
       {run.url && (
         <div className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-1 font-mono text-[11px] text-foreground/80">
@@ -2704,7 +2875,7 @@ function LoginPanel(props: {
           </Button>
         </div>
       )}
-      {run.active && (
+      {run.active && target.provider !== 'codex' && (
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -2719,6 +2890,7 @@ function LoginPanel(props: {
               value={props.code}
               onChange={(e) => props.onCodeChange(e.target.value)}
               placeholder={translate('コードを貼り付け')}
+              maxLength={4096}
               autoComplete="off"
               spellCheck={false}
             />
@@ -2770,6 +2942,17 @@ const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
 const ChatBehaviorContext = createContext<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
 
 /**
+ * The write side of the chat behavior (batch BN-5, cluster C §4):
+ * surfaces far from the settings page — the automation
+ * delete-confirm's "don't ask again" — flip a flag through the
+ * same handler the settings page uses. A no-op outside the App
+ * provider.
+ */
+const ChatBehaviorChangeContext = createContext<
+  (patch: Partial<ChatBehaviorSettings>) => void
+>(() => {})
+
+/**
  * The usage percentage display mode (batch AQ; Orca's
  * `usagePercentageDisplay`): every usage surface — the bottom
  * strip, its popover, the header account menu's line, Settings →
@@ -2797,6 +2980,14 @@ const UsageDisplayContext = createContext<{
 interface FindInChat {
   open: boolean
   setOpen: (open: boolean) => void
+  /** Close and return focus to the element that held it at open
+   * (batch BN-5, cluster C §2; Orca's find close). `setOpen` stays
+   * the raw setter — the batch BF scope reset closes without a
+   * focus restore. */
+  close: () => void
+  /** The bar's root element, registered by FindBar: the close's
+   * focus test and the Escape reach read it. */
+  barRef: React.RefObject<HTMLDivElement | null>
   query: string
   setQuery: (query: string) => void
   matchCount: number
@@ -2812,11 +3003,50 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
-  const needle = query.trim().toLowerCase()
+  const barRef = useRef<HTMLDivElement | null>(null)
+  const openRef = useRef(false)
+  openRef.current = open
+  /** The element that held focus when the bar opened (BN-5 §2). */
+  const focusBeforeOpenRef = useRef<HTMLElement | null>(null)
+  const openFind = (): void => {
+    if (!openRef.current) {
+      const active = document.activeElement
+      focusBeforeOpenRef.current =
+        active instanceof HTMLElement ? active : null
+    }
+    setOpen(true)
+  }
+  const close = (): void => {
+    setOpen(false)
+    // Orca's restore: only while focus sits in the bar or on the
+    // body (a close from elsewhere leaves the owner's place alone),
+    // and only to a recorded element still in the document.
+    const active = document.activeElement
+    const inBar =
+      barRef.current !== null && active !== null && barRef.current.contains(active)
+    if (!inBar && active !== document.body) return
+    const recorded = focusBeforeOpenRef.current
+    focusBeforeOpenRef.current = null
+    if (recorded && recorded.isConnected) recorded.focus()
+  }
+  // The find chord is the catalog's chat.find action (batch BN-7);
+  // the overrides store keeps every find bar on the same binding.
+  const keybindingOverrides = useKeybindingOverrides()
+  const keybindingOverridesRef = useRef(keybindingOverrides)
+  keybindingOverridesRef.current = keybindingOverrides
+  const findDoubleTapRef = useRef<ModifierDoubleTapDetector | null>(null)
+  if (!findDoubleTapRef.current) {
+    findDoubleTapRef.current = new ModifierDoubleTapDetector()
+  }
+  // Matching folds both sides (batch BN-5, cluster C §2; Orca's
+  // foldSearchText): curly quotes read as straight, a final sigma
+  // as sigma, case by locale lowercase — a search for a straight
+  // quote finds the curly one a model typed.
+  const needle = foldSearchText(query.trim())
   const matches: number[] = []
   if (needle) {
     texts.forEach((text, row) => {
-      if (text.toLowerCase().includes(needle)) matches.push(row)
+      if (foldSearchText(text).includes(needle)) matches.push(row)
     })
   }
   const current = matches.length === 0 ? -1 : Math.min(index, matches.length - 1)
@@ -2824,17 +3054,53 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
   useEffect(() => {
     if (!enabled) return
     const onKey = (event: KeyboardEvent): void => {
-      if (!((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f')) return
+      if (isShortcutRecordingActive()) return
       // Ctrl+F inside a text field is the field's own caret-forward
       // on macOS (Orca's prompt-claim policy, text-input-shortcut-
       // policy.ts): the field keeps the chord, find stays closed.
       // ⌘F is never claimed and opens find as before.
       if (textFieldClaimsCtrlChord(event)) return
+      if (
+        matchKeybindingAction(event, ['chat.find'], keybindingOverridesRef.current, true) !==
+        'chat.find'
+      ) {
+        return
+      }
       event.preventDefault()
-      setOpen(true)
+      openFind()
     }
+    const detector = findDoubleTapRef.current
+    const onTapKey =
+      (type: 'keyDown' | 'keyUp') =>
+      (event: KeyboardEvent): void => {
+        if (!detector) return
+        if (isShortcutRecordingActive()) {
+          detector.reset()
+          return
+        }
+        const overridesNow = keybindingOverridesRef.current
+        if (!hasDoubleTapBinding(['chat.find'], overridesNow)) {
+          detector.reset()
+          return
+        }
+        const detected = detector.process(toModifierDoubleTapEvent(type, event), Date.now())
+        if (
+          detected &&
+          matchDoubleTapAction(detected, ['chat.find'], overridesNow) === 'chat.find'
+        ) {
+          openFind()
+        }
+      }
+    const onKeyDownTap = onTapKey('keyDown')
+    const onKeyUpTap = onTapKey('keyUp')
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKeyDownTap)
+    window.addEventListener('keyup', onKeyUpTap)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKeyDownTap)
+      window.removeEventListener('keyup', onKeyUpTap)
+    }
   }, [enabled])
   useEffect(() => {
     if (!open || currentRow === null) return
@@ -2848,6 +3114,8 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
   return {
     open,
     setOpen,
+    close,
+    barRef,
     query,
     setQuery: (value) => {
       setQuery(value)
@@ -2861,17 +3129,71 @@ function useFindInChat(texts: readonly string[], enabled: boolean): FindInChat {
   }
 }
 
+/** Whether a key event's target keeps Escape for itself (Orca's
+ * ownsEscape): an editable element whose popup is expanded — a
+ * select, a combobox — closes its own layer first. */
+function findTargetOwnsEscape(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const editable =
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target.isContentEditable
+  return editable && target.getAttribute('aria-expanded') === 'true'
+}
+
 /** The find bar itself, pinned over a transcript's top-right. */
 function FindBar(props: { find: FindInChat }): React.JSX.Element {
   const { find } = props
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  // Opening focuses the input AND selects the retained query
+  // (batch BN-5, cluster C §2; Orca's find open), so re-opening
+  // with ⌘F starts from the whole previous text, ready to replace.
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.focus()
+    el.select()
+  }, [])
+  // Escape reaches the bar from anywhere in the window while it is
+  // open (BN-5 §2; Orca's chat-root capture): the chat root's own
+  // Escape targets are the bar's concern, while a menu, dialog or
+  // expanded field keeps its Escape for its own layer.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (event.defaultPrevented || event.isComposing) return
+      const target = event.target
+      const bar = find.barRef.current
+      const inBar = bar !== null && target instanceof Node && bar.contains(target)
+      if (!inBar) {
+        if (findTargetOwnsEscape(target)) return
+        if (
+          target instanceof Element &&
+          target.closest(
+            '[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"]'
+          )
+        ) {
+          return
+        }
+      }
+      event.preventDefault()
+      find.close()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [find])
   return (
-    <div className="find-bar absolute top-12 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md">
+    <div
+      ref={find.barRef}
+      className="find-bar absolute top-12 right-3 z-20 flex items-center gap-1.5 rounded-lg border border-border bg-popover px-2 py-1.5 shadow-md"
+    >
       <Search className="size-3.5 text-muted-foreground" />
       {/* ImeInput (Orca's find bar input): an Enter that only
           confirms an IME composition belongs to the IME and must not
           walk the matches; a settled Enter still does. */}
       <ImeInput
-        autoFocus
+        ref={inputRef}
         value={find.query}
         onChange={(event) => find.setQuery(event.target.value)}
         onKeyDown={(event) => {
@@ -2879,10 +3201,6 @@ function FindBar(props: { find: FindInChat }): React.JSX.Element {
             event.preventDefault()
             if (event.shiftKey) find.prev()
             else find.next()
-          }
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            find.setOpen(false)
           }
         }}
         placeholder={translate('会話内を検索')}
@@ -2917,7 +3235,7 @@ function FindBar(props: { find: FindInChat }): React.JSX.Element {
       <Button
         size="icon-xs"
         variant="ghost"
-        onClick={() => find.setOpen(false)}
+        onClick={() => find.close()}
         aria-label={translate('検索を閉じる')}
       >
         <X />
@@ -3270,12 +3588,15 @@ function MessageActions(props: {
 
 /**
  * An AskUserQuestion prompt in the composer slot, in Orca's question
- * card anatomy: one question at a time — a single-select choice
- * advances to the next question, multi-select and free text move with
- * the footer button. The answers payload is unchanged (answers keyed
- * by question text; a question left untouched is absent, the
- * protocol's own convention); スキップ sends whatever is answered so
- * far, or dismisses the prompt when nothing is.
+ * card anatomy and grammar (batch BN-5, cluster C §3;
+ * shared/ask-card-rules): one question at a time — a single-select
+ * pick briefly shows, then advances (on the last question, with
+ * everything answered, it submits); a typed answer is a selection
+ * of its own that an option pick replaces; the one confirm button
+ * reads Skip / Skip and submit / Next / Submit by the rules, and a
+ * required question holds the card until answered. The answers
+ * payload is unchanged (answers keyed by question text; a question
+ * left untouched is absent, the protocol's own convention).
  */
 function QuestionPanel(props: {
   pending: PendingQuestion
@@ -3290,43 +3611,89 @@ function QuestionPanel(props: {
   const [texts, setTexts] = useState<Record<number, string>>({})
   const question = pending.questions[index]
   const isLast = index >= pending.questions.length - 1
+  const advanceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (advanceTimer.current) clearTimeout(advanceTimer.current)
+    },
+    []
+  )
 
-  const isAnswered = (i: number): boolean =>
-    (selected[i] ?? []).length > 0 || (texts[i] ?? '').trim() !== ''
+  // The card's grammar is Orca's ask-card rules (batch BN-5,
+  // cluster C §3; shared/ask-card-rules): a typed answer is a
+  // selection of its own, a single-select pick advances (or, on
+  // the last question with everything answered, submits), and a
+  // required question holds the card until it is answered.
+  const isAnswered = (i: number): boolean => {
+    const q = pending.questions[i]
+    if (!q) return false
+    return askSelectionAnswered(q, selected[i], texts[i], true)
+  }
 
   const answeredCount = pending.questions.filter((_, i) => isAnswered(i)).length
+  const currentAnswered = question ? isAnswered(index) : false
+  const confirmAction = question
+    ? askConfirmAction({
+        currentAnswered,
+        currentRequired: question.required === true,
+        isLastStep: isLast,
+        anyAnswered: answeredCount > 0
+      })
+    : 'stay'
+  const confirmLabel = askConfirmLabel({
+    isLastStep: isLast,
+    currentAnswered
+  })
 
   const toggle = (label: string): void => {
     if (!question) return
-    setSelected((prev) => {
-      const current = prev[index] ?? []
-      const next = question.multiSelect
-        ? current.includes(label)
-          ? current.filter((value) => value !== label)
-          : [...current, label]
-        : current.includes(label)
-          ? []
-          : [label]
-      return { ...prev, [index]: next }
-    })
-    if (!question.multiSelect && !isLast) {
-      setIndex((current) => Math.min(current + 1, pending.questions.length - 1))
+    // A new pick inside the auto-advance beat cancels the pending
+    // step (the click may be a retraction).
+    if (advanceTimer.current) {
+      clearTimeout(advanceTimer.current)
+      advanceTimer.current = null
     }
+    const next = toggleAskOption(question, selected[index], label)
+    setSelected((prev) => ({ ...prev, [index]: next }))
+    // Preview questions never advance on a pick: the pick only
+    // selects, and the card shows what it would mean (Orca's rule).
+    if (question.multiSelect || askQuestionShowsPreviews(question)) return
+    const nowAnswered = askSelectionAnswered(question, next, texts[index], true)
+    if (!nowAnswered) return
+    if (!isLast) {
+      // The pick shows briefly, then the card steps on (Orca's
+      // auto-advance); a further click inside the beat retracts
+      // instead, through the same toggle.
+      if (advanceTimer.current) clearTimeout(advanceTimer.current)
+      const from = index
+      advanceTimer.current = setTimeout(() => {
+        setIndex((current) => (current === from ? from + 1 : current))
+      }, 250)
+      return
+    }
+    // The last question, with every question answered, submits.
+    const allAnswered = pending.questions.every((q, i) =>
+      i === index ? nowAnswered : isAnswered(i)
+    )
+    if (allAnswered) submitWith({ ...selected, [index]: next })
   }
 
-  const submit = (): void => {
+  const submitWith = (held: Record<number, string[]>): void => {
     const answers: QuestionAnswers = {}
     pending.questions.forEach((q, i) => {
-      const chosen = (selected[i] ?? []).filter((label) =>
+      const chosen = (held[i] ?? []).filter((label) =>
         q.options.some((option) => option.label === label)
       )
-      const other = (texts[i] ?? '').trim()
+      const typed = askTypedText(held[i], texts[i], true)
       if (q.multiSelect) {
-        const values = [...chosen, ...(other ? [other] : [])]
+        const values = [...chosen, ...(typed ? [typed] : [])]
         if (values.length > 0) answers[q.question] = values
-      } else {
-        const value = other || chosen[0]
-        if (value) answers[q.question] = value
+      } else if (typed !== null) {
+        answers[q.question] = typed
+      } else if (chosen[0]) {
+        answers[q.question] = chosen[0]
+      } else if (q.options.length === 0 && isAnswered(i)) {
+        answers[q.question] = ''
       }
     })
     if (Object.keys(answers).length === 0) {
@@ -3336,12 +3703,39 @@ function QuestionPanel(props: {
     props.onAnswer(pending.requestId, answers)
   }
 
+  const submit = (): void => submitWith(selected)
+
   const confirm = (): void => {
+    if (confirmAction === 'stay') return
+    if (confirmAction === 'cancel') {
+      props.onDismiss(pending.requestId)
+      return
+    }
     if (!isLast) {
       setIndex((current) => Math.min(current + 1, pending.questions.length - 1))
       return
     }
     submit()
+  }
+
+  /** Typing in the free-text field holds the typed answer as the
+   * question's selection (BN-5 §3); clearing it retracts it. The
+   * text itself is kept either way, so re-focusing restores it. */
+  const onTextChange = (value: string): void => {
+    if (!question) return
+    setTexts((prev) => ({ ...prev, [index]: value }))
+    setSelected((prev) => {
+      const held = prev[index] ?? []
+      if (value.trim() !== '') {
+        if (held.includes(TYPED_ANSWER)) return prev
+        return {
+          ...prev,
+          [index]: question.multiSelect ? [...held, TYPED_ANSWER] : [TYPED_ANSWER]
+        }
+      }
+      if (!held.includes(TYPED_ANSWER)) return prev
+      return { ...prev, [index]: held.filter((entry) => entry !== TYPED_ANSWER) }
+    })
   }
 
   // Digit keys pick the numbered options (Orca's
@@ -3360,6 +3754,13 @@ function QuestionPanel(props: {
   }
 
   if (!question) return <></>
+
+  const showsPreviews = askQuestionShowsPreviews(question)
+  const heldPreview = showsPreviews
+    ? (selected[index] ?? [])
+        .map((label) => question.options.find((option) => option.label === label)?.preview)
+        .find((preview) => preview !== undefined && preview !== '')
+    : undefined
 
   return (
     <div
@@ -3433,20 +3834,34 @@ function QuestionPanel(props: {
           )
         })}
       </div>
-      <div className="px-3.5 pt-1.5">
-        <Input
-          className="question-other h-8 w-full rounded-lg"
-          value={texts[index] ?? ''}
-          onChange={(e) => setTexts((prev) => ({ ...prev, [index]: e.target.value }))}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && isAnswered(index)) {
-              e.preventDefault()
-              confirm()
-            }
-          }}
-          placeholder={translate('その他の回答（自由入力）')}
-        />
-      </div>
+      {heldPreview !== undefined && (
+        <div className="px-3.5 pt-1.5">
+          <div className="question-preview max-h-48 overflow-y-auto rounded-lg bg-foreground/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-foreground">
+            {heldPreview}
+          </div>
+        </div>
+      )}
+      {!showsPreviews && (
+        <div className="px-3.5 pt-1.5">
+          <Input
+            className="question-other h-8 w-full rounded-lg"
+            value={texts[index] ?? ''}
+            onChange={(e) => onTextChange(e.target.value)}
+            onFocus={() => {
+              // Re-focusing the field with text in it re-holds the
+              // typed answer (a pick may have replaced it since).
+              if ((texts[index] ?? '').trim() !== '') onTextChange(texts[index] ?? '')
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && isAnswered(index)) {
+                e.preventDefault()
+                confirm()
+              }
+            }}
+            placeholder={translate('その他の回答（自由入力）')}
+          />
+        </div>
+      )}
       <div className="flex items-center gap-2 px-3.5 pt-3 pb-3.5">
         {index > 0 ? (
           <button
@@ -3463,11 +3878,14 @@ function QuestionPanel(props: {
         <span className="text-xs text-muted-foreground">
           {index + 1} / {pending.questions.length}
         </span>
-        <Button size="sm" variant="outline" onClick={submit}>
-          {answeredCount === 0 ? translate('スキップ') : translate('回答を送信')}
-        </Button>
-        <Button size="sm" onClick={confirm} disabled={!isAnswered(index)}>
-          {isLast ? translate('確認') : translate('次へ')}
+        <Button size="sm" onClick={confirm} disabled={confirmAction === 'stay'}>
+          {confirmLabel === 'submit'
+            ? translate('送信')
+            : confirmLabel === 'next'
+              ? translate('次へ')
+              : answeredCount > 0
+                ? translate('スキップして送信')
+                : translate('スキップ')}
         </Button>
       </div>
     </div>
@@ -3518,6 +3936,7 @@ function ScheduleFormFields(props: {
     props.kind === 'weekdays' ||
     props.kind === 'weekly' ||
     props.kind === 'custom'
+  const expressionShape = scheduleExpressionShape(props.expression)
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -3552,20 +3971,63 @@ function ScheduleFormFields(props: {
           </>
         )}
         {(props.kind === 'daily' || props.kind === 'weekdays' || props.kind === 'weekly') && (
-          <Input
-            className="w-28"
-            type="time"
-            value={props.time}
-            onChange={(e) => props.onTime(e.target.value)}
+          <AutomationTimeField
+            className="w-44"
+            time={props.time}
+            onTimeChange={props.onTime}
           />
         )}
         {props.kind === 'custom' && (
-          <Input
-            className="w-64"
-            value={props.expression}
-            onChange={(e) => props.onExpression(e.target.value)}
-            placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
-          />
+          <div className="flex min-w-0 flex-col gap-1">
+            <Input
+              className="w-64"
+              value={props.expression}
+              onChange={(e) => props.onExpression(e.target.value)}
+              placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
+              spellCheck={false}
+              aria-invalid={
+                props.precheck !== null &&
+                !props.precheck.ok &&
+                isExpressionPrecheckError(props.precheck.error)
+              }
+            />
+            {/* The expression's live reading (batch BN-5, cluster
+                C §6; the settings form's BN-3 shape): five field
+                chips echo the cron shape as typed, and the status
+                line carries the scheduler's own verdict from the
+                precheck — the chips alone never claim validity. */}
+            {expressionShape.kind === 'cron' && (
+              <div className="flex flex-wrap gap-1">
+                {expressionShape.fields.map((field, index) => (
+                  <span
+                    key={index}
+                    className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                  >
+                    {
+                      [
+                        translate('分'),
+                        translate('時'),
+                        translate('日'),
+                        translate('月'),
+                        translate('曜日')
+                      ][index]
+                    }
+                    {': '}
+                    <span className="font-mono text-foreground">{field}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div aria-live="polite" className="text-xs text-muted-foreground">
+              {expressionShape.kind === 'empty'
+                ? translate('5 項目の cron 式を入力してください')
+                : props.precheck && !props.precheck.ok && isExpressionPrecheckError(props.precheck.error)
+                  ? props.precheck.error
+                  : props.precheck?.ok
+                    ? translate('次回：{value}', { value: props.precheck.nextRunAt ? formatDateTime(props.precheck.nextRunAt) : translate('（なし）') })
+                    : null}
+            </div>
+          </div>
         )}
         {zoned && (
           <Input
@@ -3594,12 +4056,14 @@ function ScheduleFormFields(props: {
           />
         )}
       </div>
-      <div className="flex items-center gap-2">
-        <Input
-          className="flex-1"
+      <div className="flex items-start gap-2">
+        <Textarea
+          className="min-w-0 flex-1 resize-none"
+          rows={3}
           value={props.prompt}
           onChange={(e) => props.onPrompt(e.target.value)}
           placeholder={translate('実行するプロンプト')}
+          aria-label={translate('実行するプロンプト')}
         />
         <Button
           size="xs"
@@ -3636,16 +4100,33 @@ function ScheduleFormFields(props: {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[13px] text-foreground">{translate('取りこぼしの猶予')}</span>
-        <Input
-          className="w-24"
-          value={props.grace}
-          onChange={(e) => props.onGrace(e.target.value)}
-          placeholder="720"
-          inputMode="numeric"
+        <FormSelect
+          size="sm"
+          value={props.grace || '720'}
+          onValueChange={props.onGrace}
+          options={[
+            { value: '0', label: translate('猶予なし') },
+            { value: '30', label: translate('30 分') },
+            { value: '60', label: translate('1 時間') },
+            { value: '180', label: translate('3 時間') },
+            { value: '720', label: translate('12 時間') },
+            { value: '1440', label: translate('24 時間') },
+            { value: '2880', label: translate('48 時間') },
+            // A stored value the fixed list does not carry (written
+            // before the select, or by the CLI) stays selectable so
+            // opening the form never silently rewrites it.
+            ...(props.grace &&
+            !['0', '30', '60', '180', '720', '1440', '2880'].includes(props.grace)
+              ? [
+                  {
+                    value: props.grace,
+                    label: translate('{value} 分', { value: props.grace })
+                  }
+                ]
+              : [])
+          ]}
           aria-label={translate('取りこぼしの猶予（分）')}
         />
-        <span className="text-[13px] text-muted-foreground">
-          {translate('分（アプリが閉じていた間に過ぎた実行を、どれだけ遡って実行するか。空欄 = 720 分）')}</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[13px] text-foreground">{translate('結果の届け先')}</span>
@@ -4914,7 +5395,9 @@ interface PanelAsk {
 
 /** The panel ask callbacks, all bound in the App root to the shared handlers. */
 interface PanelAskActions {
-  onApproval: (ask: PanelAsk, decision: ApprovalDecision) => void
+  /** Returns the respond's promise so the card's submitting state
+   * can re-enable on a failure (batch BN-5 §3). */
+  onApproval: (ask: PanelAsk, decision: ApprovalDecision) => void | Promise<void>
   onAnswer: (ask: PanelAsk, answers: QuestionAnswers) => void
   onDismiss: (ask: PanelAsk) => void
   onLogin: () => void
@@ -5256,32 +5739,30 @@ function itemGlyph(item: BotItemView): React.JSX.Element {
 }
 
 /**
- * Snooze presets (Orca's bot-item-snooze picker): later today, tomorrow,
- * Monday, next week — 9:00 local, "later" at 18:00 or three hours out.
- * The main process holds the same math for the store (items.ts); the
- * panel computes the instant it asks for.
+ * The pane comment box's per-item draft store (batch BN-5,
+ * cluster C §4): the text survives closing the pane and switching
+ * items, keyed by bot + item; attachments are not part of it.
  */
-function itemSnoozeOptions(now = new Date()): { id: string; label: string; until: number }[] {
-  const at = (day: Date, hour: number): number => {
-    const value = new Date(day)
-    value.setHours(hour, 0, 0, 0)
-    return value.getTime()
+function itemCommentDraftKey(botName: string, uid: string): string {
+  return `manta.itemCommentDraft.${botName}.${uid}`
+}
+
+function readItemCommentDraft(botName: string, uid: string): string {
+  try {
+    return window.localStorage.getItem(itemCommentDraftKey(botName, uid)) ?? ''
+  } catch {
+    return ''
   }
-  const options: { id: string; label: string; until: number }[] = []
-  const later = new Date(now)
-  if (now.getHours() >= 17) later.setHours(now.getHours() + 3)
-  else later.setHours(18, 0, 0, 0)
-  options.push({ id: 'later', label: translate('あとで'), until: later.getTime() })
-  const tomorrow = new Date(now)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-  options.push({ id: 'tomorrow', label: translate('明日'), until: at(tomorrow, 9) })
-  const monday = new Date(now)
-  monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7 || 7))
-  options.push({ id: 'monday', label: translate('月曜'), until: at(monday, 9) })
-  const week = new Date(now)
-  week.setDate(week.getDate() + 7)
-  options.push({ id: 'week', label: translate('来週'), until: at(week, 9) })
-  return options
+}
+
+function writeItemCommentDraft(botName: string, uid: string, text: string): void {
+  try {
+    if (text) window.localStorage.setItem(itemCommentDraftKey(botName, uid), text)
+    else window.localStorage.removeItem(itemCommentDraftKey(botName, uid))
+  } catch {
+    // Storage unavailable (private mode, quota) — the draft just
+    // stays session-local.
+  }
 }
 
 /** Who an item sits with, as the board names it. */
@@ -5343,63 +5824,154 @@ function itemEventLine(
 }
 
 /**
- * A Needs you ask's decisions (batch AH, AE #4; Orca's bot-item
- * quick replies): each question's options are buttons — a
- * single-select answer to a lone question posts in one tap; a
- * multi-select or several questions collect picks and post together
- * with the send button. The recommended option is badged. Answering
- * goes through main (items:answer), which records the picks on the
- * answer comment and wakes the bot like any other answer.
+ * A Needs you ask's decisions (batch AH, AE #4; the grammar
+ * completed in batch BN-5, cluster C §3 — Orca's BotItemQuickReplyRows
+ * + BotItemQuestionStep, shared/item-ask): the recommended option
+ * leads its list with a star; digit keys pick in display order and
+ * n+1 focuses the Other… row; a lone single-select question still
+ * posts in one tap. Everything else runs the step model — only the
+ * first open line is expanded, answered lines fold to a summary
+ * with a Change reopening, each line may be skipped, and Send posts
+ * the PARTIAL set (held + skipped) as one comment. A typed Other…
+ * answer is held by Enter in its field (an empty Enter picks the
+ * recommended option); Shift/Alt+Enter — or Alt/Shift-click on an
+ * option — routes the words to the pane's comment box instead.
+ * Answering goes through main (items:answer), which records the
+ * entries on the answer comment and wakes the bot.
  */
 function ItemAskDecisions(props: {
   bot: BotSummary
   item: BotItemView
   onSurface: (surface: BotItemsSurface) => void
   onError: (message: string) => void
+  /** Words routed out of the ask into the pane's comment box. */
+  onRouteToComment?: (text: string) => void
 }): React.JSX.Element {
   const ask = props.item.question?.ask
-  const [picks, setPicks] = useState<number[][]>([])
+  const total = ask?.questions.length ?? 0
+  const [entries, setEntries] = useState<ItemAskAnswerEntry[]>([])
+  const [skipped, setSkipped] = useState<boolean[]>([])
+  const [otherDrafts, setOtherDrafts] = useState<string[]>([])
+  const [openOverride, setOpenOverride] = useState<number | null>(null)
   const [sending, setSending] = useState(false)
+  const otherRefs = useRef<(HTMLTextAreaElement | null)[]>([])
   if (!ask) return <></>
-  const single = ask.questions.length === 1 && ask.questions[0]?.multi !== true
-  const answer = async (next: number[][]): Promise<void> => {
+  const entryOf = (i: number): ItemAskAnswerEntry => entries[i] ?? { picks: [] }
+  const answeredCount = itemAskAnsweredCount(
+    ask.questions.map((_, i) => entryOf(i))
+  )
+  const skippedCount = skipped.filter(Boolean).length
+  const firstOpen = itemAskFirstOpenIndex(total, entries, skipped)
+  const openIndex = openOverride ?? firstOpen
+  const immediate =
+    total === 1 && ask.questions[0]?.multi !== true && (otherDrafts[0] ?? '') === ''
+
+  const post = async (answers: ItemAskAnswerEntry[]): Promise<void> => {
     setSending(true)
     try {
-      props.onSurface(await window.manta.answerItem(props.bot.name, props.item.uid, next))
+      props.onSurface(await window.manta.answerItem(props.bot.name, props.item.uid, answers))
     } catch (cause) {
       props.onError(cause instanceof Error ? cause.message : String(cause))
       setSending(false)
     }
   }
-  const choose = (qIndex: number, optionIndex: number, multi: boolean): void => {
-    if (sending) return
-    const next = ask.questions.map((_, i) => {
-      const current = picks[i] ?? []
-      if (i !== qIndex) return current
-      return multi
-        ? current.includes(optionIndex)
-          ? current.filter((at) => at !== optionIndex)
-          : [...current, optionIndex].sort((a, b) => a - b)
-        : [optionIndex]
+
+  /** The positional answer set Send posts: held entries, with the
+   * open line's un-held Other… words folded in (the owner's intent
+   * is on the screen; Orca holds them by Enter, Manta's previous
+   * grammar counted typed text the same way). */
+  const buildAnswers = (): ItemAskAnswerEntry[] =>
+    ask.questions.map((_, i) => {
+      const entry = entryOf(i)
+      const draft = i === openIndex ? (otherDrafts[i] ?? '').trim() : ''
+      const other = entry.other ?? (draft !== '' ? draft : undefined)
+      return { picks: entry.picks, ...(other ? { other } : {}) }
     })
-    setPicks(next)
-    if (single) void answer(next)
+
+  const choose = (qIndex: number, optionIndex: number): void => {
+    if (sending) return
+    const question = ask.questions[qIndex]
+    if (!question) return
+    const next = itemAskTogglePick(question, entryOf(qIndex), optionIndex)
+    const nextEntries = ask.questions.map((_, i) => (i === qIndex ? next : entryOf(i)))
+    setEntries(nextEntries)
+    setSkipped((prev) => prev.map((value, i) => (i === qIndex ? false : value)))
+    if (immediate) {
+      void post(nextEntries.map((entry) => ({ picks: entry.picks })))
+      return
+    }
+    // A multi keeps collecting on the same line; a single-select
+    // pick folds the line (the step model moves to the next open).
+    if (question.multi !== true && itemAskEntryAnswered(next)) setOpenOverride(null)
   }
-  const complete = ask.questions.every(
-    (question, i) => question.options.length === 0 || (picks[i] ?? []).length > 0
-  )
-  const answerable = ask.questions.every((question) => question.options.length > 0)
+
+  const holdOther = (qIndex: number): void => {
+    const draft = (otherDrafts[qIndex] ?? '').trim()
+    const question = ask.questions[qIndex]
+    if (!question) return
+    if (draft === '') {
+      // An empty Enter picks the recommended reply (Orca's rule).
+      if (question.recommended !== undefined) choose(qIndex, question.recommended)
+      return
+    }
+    setEntries((prev) =>
+      ask.questions.map((_, i) =>
+        i === qIndex ? { picks: entryOf(i).picks, other: draft } : entryOf(i)
+      )
+    )
+    setSkipped((prev) => prev.map((value, i) => (i === qIndex ? false : value)))
+    setOpenOverride(null)
+  }
+
+  const skip = (qIndex: number): void => {
+    setSkipped((prev) => ask.questions.map((_, i) => (i === qIndex ? true : (prev[i] ?? false))))
+    setOpenOverride(null)
+  }
+
+  const onDigitKey = (event: React.KeyboardEvent): void => {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+    if (event.nativeEvent.isComposing) return
+    if (isEditableTarget(event.target)) return
+    if (!/^[1-9]$/.test(event.key)) return
+    const qIndex = openIndex >= 0 ? openIndex : 0
+    const question = ask.questions[qIndex]
+    if (!question) return
+    const action = itemAskDigitAction(question, Number(event.key))
+    if (!action) return
+    event.preventDefault()
+    if (action.kind === 'option') choose(qIndex, action.index)
+    else otherRefs.current[qIndex]?.focus()
+  }
+
+  const summaryOf = (i: number): string => {
+    const question = ask.questions[i]
+    const entry = entryOf(i)
+    if (!question) return ''
+    const parts = entry.picks
+      .map((at) => question.options[at]?.label)
+      .filter((label): label is string => typeof label === 'string')
+    if (entry.other) parts.push(entry.other)
+    return parts.join(', ')
+  }
+
   return (
-    <div className="flex flex-col gap-2" data-item-ask={props.item.number}>
+    <div
+      className="flex flex-col gap-2"
+      data-item-ask={props.item.number}
+      onKeyDown={onDigitKey}
+    >
       {ask.context && (
         <p className="text-[13px] leading-5 whitespace-pre-wrap text-foreground">
           {ask.context}
         </p>
       )}
-      {ask.questions.map((question, qIndex) => (
-        <div key={qIndex} className="flex flex-col gap-1">
+      {ask.questions.map((question, qIndex) => {
+        const answered = itemAskEntryAnswered(entryOf(qIndex))
+        const isSkipped = skipped[qIndex] === true && !answered
+        const expanded = !immediate && !answered && !isSkipped && qIndex === openIndex
+        const head = (
           <div className="text-[13px] leading-5 text-foreground">
-            {ask.questions.length > 1 ? `${qIndex + 1}. ` : ''}
+            {total > 1 ? `${qIndex + 1}. ` : ''}
             {question.prompt}
             {question.multi && (
               <span className="ml-1 text-xs text-muted-foreground">
@@ -5407,49 +5979,144 @@ function ItemAskDecisions(props: {
               </span>
             )}
           </div>
-          <div className="flex flex-col gap-1">
-            {question.options.map((option, optionIndex) => {
-              const chosen = (picks[qIndex] ?? []).includes(optionIndex)
-              return (
+        )
+        if (!immediate && (answered || isSkipped)) {
+          // A settled line folds to its summary; Change reopens it.
+          return (
+            <div key={qIndex} className="flex flex-col gap-1">
+              {head}
+              <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
+                <span className="min-w-0 flex-1 truncate">
+                  {answered
+                    ? `✓ ${summaryOf(qIndex)}`
+                    : translate('スキップ済み')}
+                </span>
                 <button
-                  key={optionIndex}
                   type="button"
-                  disabled={sending}
-                  data-ask-option={`${qIndex}:${optionIndex}`}
-                  aria-pressed={chosen}
-                  onClick={() => choose(qIndex, optionIndex, question.multi === true)}
-                  className={
-                    chosen
-                      ? 'rounded-md bg-primary/15 px-2 py-1.5 text-left ring-1 ring-primary/50 ring-inset'
-                      : 'rounded-md bg-background/60 px-2 py-1.5 text-left ring-1 ring-border ring-inset hover:bg-accent'
-                  }
+                  className="shrink-0 rounded px-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => {
+                    setSkipped((prev) =>
+                      prev.map((value, i) => (i === qIndex ? false : value))
+                    )
+                    setOpenOverride(qIndex)
+                  }}
                 >
-                  <span className="flex items-center gap-1.5 text-[13px] text-foreground">
-                    {option.label}
-                    {question.recommended === optionIndex && (
-                      <span className="rounded bg-primary/15 px-1 text-[11px] text-primary">
-                        {translate('おすすめ')}
-                      </span>
-                    )}
-                  </span>
-                  {option.detail && (
-                    <span className="block text-xs text-muted-foreground">{option.detail}</span>
-                  )}
+                  {translate('変更')}
                 </button>
-              )
-            })}
+              </div>
+            </div>
+          )
+        }
+        if (!immediate && !expanded) return <div key={qIndex}>{head}</div>
+        return (
+          <div key={qIndex} className="flex flex-col gap-1">
+            {head}
+            <div className="flex flex-col gap-1">
+              {itemAskOptionOrder(question).map((optionIndex) => {
+                const option = question.options[optionIndex]
+                if (!option) return null
+                const chosen = entryOf(qIndex).picks.includes(optionIndex)
+                return (
+                  <button
+                    key={optionIndex}
+                    type="button"
+                    disabled={sending}
+                    data-ask-option={`${qIndex}:${optionIndex}`}
+                    aria-pressed={chosen}
+                    onClick={(event) => {
+                      if ((event.altKey || event.shiftKey) && props.onRouteToComment) {
+                        props.onRouteToComment(option.label)
+                        return
+                      }
+                      choose(qIndex, optionIndex)
+                    }}
+                    className={
+                      chosen
+                        ? 'rounded-md bg-primary/15 px-2 py-1.5 text-left ring-1 ring-primary/50 ring-inset'
+                        : 'rounded-md bg-background/60 px-2 py-1.5 text-left ring-1 ring-border ring-inset hover:bg-accent'
+                    }
+                  >
+                    <span className="flex items-center gap-1.5 text-[13px] text-foreground">
+                      {option.label}
+                      {question.recommended === optionIndex && (
+                        <Star className="size-3.5 shrink-0 fill-primary text-primary" />
+                      )}
+                    </span>
+                    {option.detail && (
+                      <span className="block text-xs text-muted-foreground">{option.detail}</span>
+                    )}
+                  </button>
+                )
+              })}
+              <Textarea
+                ref={(el) => {
+                  otherRefs.current[qIndex] = el
+                }}
+                value={otherDrafts[qIndex] ?? ''}
+                rows={1}
+                disabled={sending}
+                data-ask-other={qIndex}
+                placeholder={
+                  question.options.length === 0
+                    ? translate('あなたの回答…')
+                    : translate('その他…')
+                }
+                aria-label={translate('その他の回答')}
+                className="resize-none text-[13px]"
+                onChange={(event) => {
+                  const value = event.target.value
+                  setOtherDrafts((prev) =>
+                    ask.questions.map((_, i) => (i === qIndex ? value : (prev[i] ?? '')))
+                  )
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+                  if (event.shiftKey || event.altKey) {
+                    // The words go to the comment box instead.
+                    event.preventDefault()
+                    const words = (otherDrafts[qIndex] ?? '').replace(/\n/g, ' ').trim()
+                    if (words) props.onRouteToComment?.(words)
+                    return
+                  }
+                  event.preventDefault()
+                  holdOther(qIndex)
+                }}
+              />
+            </div>
+            {!immediate && total > 1 && (
+              <div>
+                <button
+                  type="button"
+                  className="rounded px-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => skip(qIndex)}
+                >
+                  {translate('この質問をスキップ')}
+                </button>
+              </div>
+            )}
           </div>
-        </div>
-      ))}
-      {!single && answerable && (
-        <div>
+        )
+      })}
+      {!immediate && (
+        <div className="flex items-center gap-2">
           <Button
             size="sm"
-            disabled={!complete || sending}
-            onClick={() => void answer(picks)}
+            disabled={answeredCount === 0 || sending}
+            onClick={() => void post(buildAnswers())}
           >
-            {translate('回答を送信')}
+            {translate('送信')}
           </Button>
+          <span className="text-xs text-muted-foreground">
+            {skippedCount > 0
+              ? translate('{answered} 件回答、{skipped} 件スキップ', {
+                  answered: answeredCount,
+                  skipped: skippedCount
+                })
+              : translate('{answered} / {total} 件回答', {
+                  answered: answeredCount,
+                  total: total
+                })}
+          </span>
         </div>
       )}
     </div>
@@ -5523,6 +6190,14 @@ function ItemsBoard(props: {
     props.onNeedsYouOnlyChange?.(value)
     if (props.needsYouOnly === undefined) setLocalNeedsYouOnly(value)
   }
+  /**
+   * Batch BN-5 (cluster C §4): the Bot dimension of Orca's
+   * BotItemFilter, live only on the merged (group) board — a set
+   * of owner bot names; an empty set shows every bot. The
+   * single-bot board has one owner, so the dimension stays hidden
+   * there (the §43 reduction stands).
+   */
+  const [botFilter, setBotFilter] = useState<ReadonlySet<string>>(new Set())
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set())
   const [folded, setFolded] = useState<ReadonlySet<string>>(
     () => new Set(itemGroups().filter((group) => group.foldedByDefault).map((g) => g.id))
@@ -5530,14 +6205,18 @@ function ItemsBoard(props: {
   const [error, setError] = useState<string | null>(null)
 
   const items = surface?.items ?? []
-  const shownItems = needsYouOnly
+  const shownItems = (needsYouOnly
     ? items.filter((item) => item.group === 'needs_you')
     : items
+  ).filter((item) => botFilter.size === 0 || botFilter.has(storeOf(item)))
   const needsYouItemCount = items.filter((item) => item.group === 'needs_you').length
+  /** The merged board's filterable owners, in board order. */
+  const filterOwners = props.showOwnerName ? (props.seenNames ?? []) : []
   const allClear =
     items.length > 0 &&
     props.asks.length === 0 &&
     !needsYouOnly &&
+    botFilter.size === 0 &&
     !items.some((item) => item.group === 'needs_you' || item.group === 'working')
 
   /** The walk an open takes: board order under the current filter. */
@@ -5614,6 +6293,7 @@ function ItemsBoard(props: {
     setExpandedAskKey(null)
     setNeedsYouExpanded(false)
     setNeedsYouOnly(false)
+    setBotFilter(new Set())
     setExpandedGroups(new Set())
   }, [props.boardKey ?? bot.name])
 
@@ -5640,7 +6320,7 @@ function ItemsBoard(props: {
           {translate('項目の記録に読み取れない行が')}{surface?.corruptCount} {translate("件あります（記録は保護のため\n          書き込みを停止しています）")}</div>
       )}
       {props.onNeedsYouOnlyChange === undefined && (
-      <div className="flex items-center gap-1.5 px-2" data-items-filter="">
+      <div className="flex flex-wrap items-center gap-1.5 px-2" data-items-filter="">
         {needsYouOnly && (
           <span className="flex h-6 items-center gap-1 rounded-md border border-input bg-background pr-1 pl-2 text-xs text-foreground">
             {translate('対応が必要なもののみ')}
@@ -5654,6 +6334,29 @@ function ItemsBoard(props: {
             </button>
           </span>
         )}
+        {[...botFilter].map((name) => (
+          <span
+            key={name}
+            className="flex h-6 items-center gap-1 rounded-md border border-input bg-background pr-1 pl-2 text-xs text-foreground"
+            data-items-filter-bot={name}
+          >
+            {name}
+            <button
+              type="button"
+              aria-label={name}
+              onClick={() =>
+                setBotFilter((prev) => {
+                  const next = new Set(prev)
+                  next.delete(name)
+                  return next
+                })
+              }
+              className="flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        ))}
         <span className="flex-1" />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -5666,7 +6369,7 @@ function ItemsBoard(props: {
               className="relative text-muted-foreground"
             >
               <ListFilter />
-              {needsYouOnly && (
+              {(needsYouOnly || botFilter.size > 0) && (
                 <span className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
               )}
             </Button>
@@ -5681,6 +6384,32 @@ function ItemsBoard(props: {
                 {needsYouItemCount + props.asks.length}
               </span>
             </DropdownMenuCheckboxItem>
+            {filterOwners.length > 0 && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>{translate('Bot')}</DropdownMenuLabel>
+                {filterOwners.map((name) => (
+                  <DropdownMenuCheckboxItem
+                    key={name}
+                    checked={botFilter.has(name)}
+                    data-items-filter-owner={name}
+                    onCheckedChange={(checked) =>
+                      setBotFilter((prev) => {
+                        const next = new Set(prev)
+                        if (checked === true) next.add(name)
+                        else next.delete(name)
+                        return next
+                      })
+                    }
+                  >
+                    {name}
+                    <span className="ml-auto pl-4 text-xs text-muted-foreground tabular-nums">
+                      {items.filter((item) => storeOf(item) === name).length}
+                    </span>
+                  </DropdownMenuCheckboxItem>
+                ))}
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -5889,6 +6618,244 @@ function ItemsBoard(props: {
 }
 
 /**
+ * The snooze menu's items (batch BN-5, cluster C §4; the math is
+ * shared/item-snooze, Orca's bot-item-snooze): each preset shows
+ * its name AND the resolved wake time beside it, then the custom
+ * entry that opens the calendar dialog, then Unsnooze while the
+ * item is snoozed. One list for the row hover menu and the pane's
+ * menu alike.
+ */
+function ItemSnoozeMenuItems(props: {
+  item: BotItemView
+  onSnooze: (until: number) => void
+  onUnsnooze: () => void
+  onCustom: () => void
+}): React.JSX.Element {
+  const now = Date.now()
+  const locale = getLocale() === 'ja' ? 'ja-JP' : 'en-US'
+  return (
+    <>
+      {botItemSnoozePickerPresets(now).map((preset) => (
+        <DropdownMenuItem
+          key={preset.id}
+          data-snooze-preset={preset.id}
+          onSelect={() => props.onSnooze(preset.at)}
+        >
+          <span className="flex-1">{botItemSnoozePresetName(preset, translate)}</span>
+          <span className="ml-4 text-xs text-muted-foreground">
+            {botItemSnoozePresetTime(preset, now, locale)}
+          </span>
+        </DropdownMenuItem>
+      ))}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem data-snooze-custom="" onSelect={props.onCustom}>
+        {translate('カスタム…')}
+      </DropdownMenuItem>
+      {props.item.snoozedUntil !== null && (
+        <DropdownMenuItem onSelect={props.onUnsnooze}>
+          {translate('スヌーズを解除')}
+        </DropdownMenuItem>
+      )}
+    </>
+  )
+}
+
+/**
+ * The custom snooze dialog (batch BN-5, cluster C §4; Orca's
+ * BotItemSnoozeDialog): preset rows first — a click commits at
+ * once — then "Custom time": a month calendar bounded by the
+ * snooze day range and a quarter-hour select of the chosen day's
+ * still-open slots (a passed time rolls to the next open slot; the
+ * default is 09:00). The Snooze button disables when no slot
+ * remains, over a summary of the resolved time.
+ */
+function ItemSnoozeDialog(props: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onSnooze: (until: number) => void
+}): React.JSX.Element {
+  const now = Date.now()
+  const locale = getLocale() === 'ja' ? 'ja-JP' : 'en-US'
+  const range = botItemSnoozeDayRange(now)
+  const [cursor, setCursor] = useState(() => {
+    const first = botItemSnoozeDayRange(Date.now()).first
+    return { year: first.getFullYear(), month: first.getMonth() }
+  })
+  const [day, setDay] = useState<Date>(() => botItemSnoozeDayRange(Date.now()).first)
+  const [slot, setSlot] = useState<number | null>(() =>
+    botItemSnoozeSlotOn(
+      botItemSnoozeDayRange(Date.now()).first,
+      BOT_ITEM_SNOOZE_DEFAULT_MINUTES,
+      Date.now()
+    )
+  )
+  // Re-seed on each open: "now" moves, and yesterday's pick is past.
+  useEffect(() => {
+    if (!props.open) return
+    const at = Date.now()
+    const first = botItemSnoozeDayRange(at).first
+    setCursor({ year: first.getFullYear(), month: first.getMonth() })
+    setDay(first)
+    setSlot(botItemSnoozeSlotOn(first, BOT_ITEM_SNOOZE_DEFAULT_MINUTES, at))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.open])
+  const slots = botItemSnoozeSlots(day, now)
+  const resolved = slot !== null ? botItemSnoozeAt(day, slot) : null
+  const monthStart = new Date(cursor.year, cursor.month, 1)
+  const monthLabel = monthStart.toLocaleDateString(locale, {
+    year: 'numeric',
+    month: 'long'
+  })
+  const canPrev =
+    cursor.year > range.first.getFullYear() ||
+    (cursor.year === range.first.getFullYear() && cursor.month > range.first.getMonth())
+  const canNext =
+    cursor.year < range.last.getFullYear() ||
+    (cursor.year === range.last.getFullYear() && cursor.month < range.last.getMonth())
+  const stepMonth = (delta: number): void => {
+    const next = new Date(cursor.year, cursor.month + delta, 1)
+    setCursor({ year: next.getFullYear(), month: next.getMonth() })
+  }
+  const pickDay = (picked: Date): void => {
+    setDay(picked)
+    setSlot(botItemSnoozeSlotOn(picked, BOT_ITEM_SNOOZE_DEFAULT_MINUTES, Date.now()))
+  }
+  const firstWeekday = new Date(cursor.year, cursor.month, 1).getDay()
+  const daysInMonth = new Date(cursor.year, cursor.month + 1, 0).getDate()
+  const cells: (Date | null)[] = [
+    ...Array.from({ length: firstWeekday }, () => null),
+    ...Array.from({ length: daysInMonth }, (_, i) => new Date(cursor.year, cursor.month, i + 1))
+  ]
+  const commit = (until: number): void => {
+    props.onSnooze(until)
+    props.onOpenChange(false)
+  }
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      <DialogContent className="snooze-dialog sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{translate('スヌーズ')}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-1">
+          {botItemSnoozePickerPresets(now).map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              data-snooze-preset={preset.id}
+              className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent"
+              onClick={() => commit(preset.at)}
+            >
+              <span className="flex-1">{botItemSnoozePresetName(preset, translate)}</span>
+              <span className="text-xs text-muted-foreground">
+                {botItemSnoozePresetTime(preset, now, locale)}
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-col gap-2 border-t border-border pt-3">
+          <div className="text-[13px] font-medium text-foreground">
+            {translate('カスタムの日時')}
+          </div>
+          <div className="flex items-center gap-1">
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              disabled={!canPrev}
+              aria-label={translate('前の月')}
+              onClick={() => stepMonth(-1)}
+            >
+              <ChevronLeft />
+            </Button>
+            <span className="flex-1 text-center text-[13px] text-foreground">{monthLabel}</span>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              disabled={!canNext}
+              aria-label={translate('次の月')}
+              onClick={() => stepMonth(1)}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
+          <div className="grid grid-cols-7 gap-0.5">
+            {[0, 1, 2, 3, 4, 5, 6].map((weekday) => (
+              <span
+                key={weekday}
+                className="py-0.5 text-center text-[11px] text-muted-foreground"
+              >
+                {new Date(2023, 0, 1 + weekday).toLocaleDateString(locale, {
+                  weekday: 'short'
+                })}
+              </span>
+            ))}
+            {cells.map((cell, i) => {
+              if (!cell) return <span key={`pad-${i}`} />
+              const inRange =
+                cell.getTime() >= range.first.getTime() &&
+                cell.getTime() <= range.last.getTime()
+              const hasSlots = inRange && botItemSnoozeSlots(cell, now).length > 0
+              const isPicked = cell.toDateString() === day.toDateString()
+              return (
+                <button
+                  key={cell.toISOString()}
+                  type="button"
+                  disabled={!hasSlots}
+                  aria-pressed={isPicked}
+                  data-snooze-day={cell.getDate()}
+                  className={cn(
+                    'rounded-md py-1 text-center text-[13px] tabular-nums',
+                    isPicked
+                      ? 'bg-primary text-primary-foreground'
+                      : 'hover:bg-accent',
+                    !hasSlots && 'text-muted-foreground/40 hover:bg-transparent'
+                  )}
+                  onClick={() => pickDay(cell)}
+                >
+                  {cell.getDate()}
+                </button>
+              )
+            })}
+          </div>
+          <FormSelect
+            value={slot !== null ? String(slot) : ''}
+            onValueChange={(value) => setSlot(Number(value))}
+            placeholder={translate('時刻')}
+            options={slots.map((minutes) => ({
+              value: String(minutes),
+              label: `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`
+            }))}
+          />
+          <div className="text-xs text-muted-foreground" aria-live="polite">
+            {resolved !== null
+              ? translate('{when} までスヌーズ', {
+                  when: new Date(resolved).toLocaleString(
+                    locale,
+                    botItemSnoozeTimeFormat(resolved, now)
+                  )
+                })
+              : translate('選べる時刻がありません')}
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" size="sm" onClick={() => props.onOpenChange(false)}>
+            {translate('キャンセル')}
+          </Button>
+          <Button
+            size="sm"
+            disabled={resolved === null}
+            onClick={() => {
+              if (resolved !== null) commit(resolved)
+            }}
+          >
+            {translate('スヌーズ')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/**
  * An open item row's hover quick actions (batch AT, SW-05; Orca's
  * BotItemRow hover set, the same three in kind): Done closes the
  * item at once, Snooze opens its menu, Cancel routes into the pane
@@ -5903,6 +6870,7 @@ function ItemRowHoverActions(props: {
   onCancel: () => void
 }): React.JSX.Element {
   const { item } = props
+  const [customOpen, setCustomOpen] = useState(false)
   return (
     <>
       <Button
@@ -5928,21 +6896,19 @@ function ItemRowHoverActions(props: {
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          {itemSnoozeOptions().map((option) => (
-            <DropdownMenuItem
-              key={option.id}
-              onSelect={() => props.onSnooze(option.until)}
-            >
-              {option.label}
-            </DropdownMenuItem>
-          ))}
-          {item.snoozedUntil !== null && (
-            <DropdownMenuItem onSelect={props.onUnsnooze}>
-              {translate('スヌーズを解除')}
-            </DropdownMenuItem>
-          )}
+          <ItemSnoozeMenuItems
+            item={item}
+            onSnooze={props.onSnooze}
+            onUnsnooze={props.onUnsnooze}
+            onCustom={() => setCustomOpen(true)}
+          />
         </DropdownMenuContent>
       </DropdownMenu>
+      <ItemSnoozeDialog
+        open={customOpen}
+        onOpenChange={setCustomOpen}
+        onSnooze={props.onSnooze}
+      />
       <Button
         variant="ghost"
         size="icon-xs"
@@ -6038,18 +7004,36 @@ function ItemPane(props: {
     null
   )
   const [pendingText, setPendingText] = useState('')
+  const [snoozeCustomOpen, setSnoozeCustomOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
 
   // Stepping onto another item starts its drafts clean, as the
-  // board's row click did for the inline expansion.
+  // board's row click did for the inline expansion — except the
+  // comment text, which persists per item across closes (batch
+  // BN-5, cluster C §4; Orca keeps the item comment draft). Text
+  // only: attachments stay session state.
   useEffect(() => {
-    setCommentDraft('')
+    setCommentDraft(readItemCommentDraft(bot.name, item.uid))
     setCommentAttachments([])
     setLinkDraft('')
     setPendingAction(props.initialAction ?? null)
     setPendingText('')
     setError(null)
   }, [item.uid])
+
+  const updateCommentDraft = (text: string): void => {
+    setCommentDraft(text)
+    writeItemCommentDraft(bot.name, item.uid, text)
+  }
+
+  /** Engaging a status form pre-fills it: the waiting note starts
+   * from the item's current note (batch BN-5, cluster C §4). */
+  const openPendingAction = (
+    action: 'waiting' | 'needs_you' | 'cancel'
+  ): void => {
+    setPendingAction(action)
+    setPendingText(action === 'waiting' ? (item.wait?.text ?? '') : '')
+  }
 
   useEffect(() => {
     let live = true
@@ -6166,7 +7150,7 @@ function ItemPane(props: {
     const text = commentDraft.trim()
     const attachments = commentAttachments
     if (!text && attachments.length === 0) return
-    setCommentDraft('')
+    updateCommentDraft('')
     setCommentAttachments([])
     void run(() =>
       window.manta.commentItem(
@@ -6230,14 +7214,17 @@ function ItemPane(props: {
         )}
         {item.status === 'needs_you' && item.question && (
           <div className="rounded-md bg-foreground/5 px-2 py-1.5">
-            {item.question.ask?.questions.some(
-              (question) => question.options.length > 0
-            ) ? (
+            {item.question.ask ? (
               <ItemAskDecisions
                 bot={bot}
                 item={item}
                 onSurface={props.onSurface}
                 onError={setError}
+                onRouteToComment={(words) =>
+                  updateCommentDraft(
+                    commentDraft.trim() ? `${commentDraft.trim()} ${words}` : words
+                  )
+                }
               />
             ) : (
               <>
@@ -6341,13 +7328,27 @@ function ItemPane(props: {
             </button>
             <Textarea
               value={commentDraft}
-              onChange={(event) => setCommentDraft(event.target.value)}
+              onChange={(event) => updateCommentDraft(event.target.value)}
               onPaste={(event) => {
                 void handleComposerPaste(event, {
                   botName: bot.name,
                   onAttachments: (staged) =>
                     setCommentAttachments((prev) => [...prev, ...staged])
                 })
+              }}
+              onKeyDown={(event) => {
+                // The pane's comment grammar (batch BN-5, cluster C
+                // §4; Orca's item comment box): plain Enter sends,
+                // Shift+Enter keeps the newline, an IME composition
+                // Enter confirms the conversion instead.
+                if (
+                  event.key === 'Enter' &&
+                  !event.shiftKey &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault()
+                  void sendComment()
+                }
               }}
               placeholder={translate('コメント（Bot に届きます）')}
               aria-label={translate('コメント')}
@@ -6410,11 +7411,11 @@ function ItemPane(props: {
                 >
                   {translate('予定にする')}</DropdownMenuItem>
                 <DropdownMenuItem
-                  onSelect={() => setPendingAction('waiting')}
+                  onSelect={() => openPendingAction('waiting')}
                 >
                   {translate('待ちにする（理由つき）')}</DropdownMenuItem>
                 <DropdownMenuItem
-                  onSelect={() => setPendingAction('needs_you')}
+                  onSelect={() => openPendingAction('needs_you')}
                 >
                   {translate('対応待ちにする（質問つき）')}</DropdownMenuItem>
               </DropdownMenuContent>
@@ -6426,32 +7427,25 @@ function ItemPane(props: {
                   {translate('スヌーズ')}</Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start">
-                {itemSnoozeOptions().map((option) => (
-                  <DropdownMenuItem
-                    key={option.id}
-                    onSelect={() =>
-                      void run(() =>
-                        window.manta.snoozeItem(
-                          bot.name,
-                          item.uid,
-                          option.until
-                        )
-                      )
-                    }
-                  >
-                    {option.label}
-                  </DropdownMenuItem>
-                ))}
-                {item.snoozedUntil !== null && (
-                  <DropdownMenuItem
-                    onSelect={() =>
-                      void run(() => window.manta.unsnoozeItem(bot.name, item.uid))
-                    }
-                  >
-                    {translate('スヌーズを解除')}</DropdownMenuItem>
-                )}
+                <ItemSnoozeMenuItems
+                  item={item}
+                  onSnooze={(until) =>
+                    void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
+                  }
+                  onUnsnooze={() =>
+                    void run(() => window.manta.unsnoozeItem(bot.name, item.uid))
+                  }
+                  onCustom={() => setSnoozeCustomOpen(true)}
+                />
               </DropdownMenuContent>
             </DropdownMenu>
+            <ItemSnoozeDialog
+              open={snoozeCustomOpen}
+              onOpenChange={setSnoozeCustomOpen}
+              onSnooze={(until) =>
+                void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
+              }
+            />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button size="sm" variant="secondary">
@@ -6497,26 +7491,44 @@ function ItemPane(props: {
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => setPendingAction('cancel')}
+              onClick={() => openPendingAction('cancel')}
             >
               {translate('キャンセル')}</Button>
           </div>
           {pendingAction && (
             <div className="flex items-start gap-1.5">
-              <Textarea
-                value={pendingText}
-                onChange={(event) => setPendingText(event.target.value)}
-                placeholder={
-                  pendingAction === 'waiting'
-                    ? translate('何を待っているか')
-                    : pendingAction === 'needs_you'
+              {pendingAction === 'waiting' ? (
+                // The waiting note is a single-line field capped at
+                // the store's wait limit (batch BN-5, cluster C §4;
+                // items.ts BOT_ITEM_LIMITS.wait), Enter commits.
+                <Input
+                  value={pendingText}
+                  onChange={(event) => setPendingText(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                      event.preventDefault()
+                      void applyPendingAction()
+                    }
+                  }}
+                  maxLength={200}
+                  placeholder={translate('何を待っているか')}
+                  aria-label={translate('何を待っているか')}
+                  className="h-8 flex-1 text-[13px]"
+                />
+              ) : (
+                <Textarea
+                  value={pendingText}
+                  onChange={(event) => setPendingText(event.target.value)}
+                  placeholder={
+                    pendingAction === 'needs_you'
                       ? translate('質問（空でも可）')
                       : translate('キャンセルの理由')
-                }
-                aria-label={translate('理由や質問')}
-                rows={2}
-                className="flex-1 resize-none text-[13px]"
-              />
+                  }
+                  aria-label={translate('理由や質問')}
+                  rows={2}
+                  className="flex-1 resize-none text-[13px]"
+                />
+              )}
               <Button
                 size="sm"
                 disabled={
@@ -6603,9 +7615,12 @@ function PanelAutomations(props: {
   onNewAutomation: () => void
 }): React.JSX.Element {
   const behavior = useContext(ChatBehaviorContext)
+  const changeBehavior = useContext(ChatBehaviorChangeContext)
   const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string>>(new Set())
   const [folded, setFolded] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<ScheduleSummary | null>(null)
+  /** The delete-confirm's don't-ask-again (batch BN-5, cluster C §4). */
+  const [dontAskAgain, setDontAskAgain] = useState(false)
 
   // A hide lives only while the store still lists the row (Orca's
   // prune-on-read): once a read drops the id, the hide is done.
@@ -6967,6 +7982,15 @@ function PanelAutomations(props: {
               {translate('の自動実行を削除します。実行履歴は残ります。')}
             </DialogDescription>
           </DialogHeader>
+          <label className="flex items-center gap-2 text-[13px] text-foreground">
+            <input
+              type="checkbox"
+              checked={dontAskAgain}
+              onChange={(event) => setDontAskAgain(event.target.checked)}
+              className="size-4 accent-primary"
+            />
+            {translate('今後表示しない')}
+          </label>
           <DialogFooter>
             <DialogClose asChild>
               <Button variant="outline" size="sm">
@@ -6979,6 +8003,10 @@ function PanelAutomations(props: {
               onClick={() => {
                 if (!confirmDelete) return
                 const schedule = confirmDelete
+                if (dontAskAgain) {
+                  changeBehavior({ confirmDeleteAutomation: false })
+                  setDontAskAgain(false)
+                }
                 setConfirmDelete(null)
                 void commitDelete(schedule)
               }}
@@ -8069,18 +9097,68 @@ function MemoryFactsList(props: {
   surface: BotMemorySurface | undefined
   onForget: (fact: BotMemoryFactView) => void
   onEdit: (fact: BotMemoryFactView, newText: string) => void
+  onAdd: (text: string) => void
 }): React.JSX.Element {
   const [query, setQuery] = useState('')
   const [editingFact, setEditingFact] = useState<BotMemoryFactView | null>(null)
   const [draft, setDraft] = useState('')
+  const [newFact, setNewFact] = useState('')
   const facts = props.surface?.facts ?? []
   const needle = query.trim().toLowerCase()
   const shown = needle
     ? facts.filter((fact) => fact.text.toLowerCase().includes(needle))
     : facts
   const topics = props.surface?.topics ?? []
+  // The quick-add's known-fact check mirrors the record's fact key
+  // (oneLine): whitespace-collapsed words.
+  const knownFact = (text: string): boolean => {
+    const key = text.replace(/\s+/g, ' ').trim()
+    return facts.some((fact) => fact.text.replace(/\s+/g, ' ').trim() === key)
+  }
+  const submitNewFact = (): void => {
+    const text = newFact.trim()
+    if (!text) return
+    if (knownFact(text)) {
+      toast(translate('すでに覚えています'))
+      return
+    }
+    props.onAdd(text)
+    setNewFact('')
+  }
+  const submitEdit = (): void => {
+    if (editingFact && draft.trim()) {
+      props.onEdit(editingFact, draft)
+      setEditingFact(null)
+    }
+  }
   return (
     <div className="flex min-w-0 flex-col">
+      {/* The quick-add (batch BN-3, Orca's BotMemoryList): a fact
+          typed here lands at the top of MEMORY.md as an owner
+          change; the Save button appears once the input holds
+          words. */}
+      <div className="flex items-center gap-2 px-2 pt-1 pb-1.5">
+        <ImeInput
+          className="h-7 min-w-0 flex-1 text-[13px]"
+          value={newFact}
+          onChange={(e) => setNewFact(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !isImeCompositionKeyDown(e)) {
+              e.preventDefault()
+              submitNewFact()
+            } else if (e.key === 'Escape') {
+              setNewFact('')
+              e.currentTarget.blur()
+            }
+          }}
+          placeholder={translate('新しいことを覚えさせる')}
+          aria-label={translate('新しいことを覚えさせる')}
+        />
+        {newFact.trim() && (
+          <Button size="xs" variant="secondary" onClick={submitNewFact}>
+            {translate('保存')}</Button>
+        )}
+      </div>
       {facts.length > 3 && (
         <div className="px-2 pt-1 pb-1.5">
           <Input
@@ -8097,72 +9175,72 @@ function MemoryFactsList(props: {
           key={fact.line}
           className="group/item flex min-w-0 items-start gap-2 rounded-sm px-2 py-1 hover:bg-accent"
         >
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13px] leading-5 text-foreground">
-              {fact.text}
+          {editingFact?.line === fact.line ? (
+            <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+              <Textarea
+                autoFocus
+                rows={2}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter submits, Shift+Enter breaks the line,
+                  // Escape cancels — all IME-guarded (batch BN-3).
+                  if (e.key === 'Enter' && !e.shiftKey && !isImeCompositionKeyDown(e)) {
+                    e.preventDefault()
+                    submitEdit()
+                  } else if (e.key === 'Escape' && !isImeCompositionKeyDown(e)) {
+                    e.preventDefault()
+                    setEditingFact(null)
+                  }
+                }}
+                aria-label={translate('事実を編集')}
+                className="text-[13px] leading-5"
+              />
+              <span className="flex justify-end gap-1.5">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="text-muted-foreground"
+                  onClick={() => setEditingFact(null)}
+                >
+                  {translate('キャンセル')}</Button>
+                <Button size="xs" disabled={!draft.trim()} onClick={submitEdit}>
+                  {translate('保存')}</Button>
+              </span>
             </span>
-            <span className="block truncate text-xs leading-4 text-muted-foreground">
-              {[fact.date, fact.source ? `from: ${fact.source}` : null]
-                .filter(Boolean)
-                .join(' · ')}
-            </span>
-          </span>
-          <Button
-            size="xs"
-            variant="ghost"
-            className="shrink-0 text-muted-foreground"
-            onClick={() => {
-              setDraft(fact.text)
-              setEditingFact(fact)
-            }}
-          >
-            {translate('編集')}</Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            className="shrink-0 text-muted-foreground"
-            onClick={() => props.onForget(fact)}
-          >
-            {translate('忘れる')}</Button>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] leading-5 text-foreground">
+                  {fact.text}
+                </span>
+                <span className="block truncate text-xs leading-4 text-muted-foreground">
+                  {[fact.date, fact.source ? `from: ${fact.source}` : null]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="shrink-0 text-muted-foreground"
+                onClick={() => {
+                  setDraft(fact.text)
+                  setEditingFact(fact)
+                }}
+              >
+                {translate('編集')}</Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="shrink-0 text-muted-foreground"
+                onClick={() => props.onForget(fact)}
+              >
+                {translate('忘れる')}</Button>
+            </>
+          )}
         </div>
       ))}
-      <Dialog
-        open={editingFact !== null}
-        onOpenChange={(open) => {
-          if (!open) setEditingFact(null)
-        }}
-      >
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{translate('記憶を編集')}</DialogTitle>
-            <DialogDescription>
-              {translate('この Bot が覚えている事実を書き直します。元の文は「記憶の履歴」に残るので、あとから元に戻せます。')}</DialogDescription>
-          </DialogHeader>
-          <Textarea
-            autoFocus
-            rows={6}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            aria-label={translate('事実を編集')}
-            className="text-[13px] leading-6"
-          />
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setEditingFact(null)}>
-              {translate('キャンセル')}</Button>
-            <Button
-              size="sm"
-              disabled={!draft.trim() || draft.trim() === editingFact?.text}
-              onClick={() => {
-                if (editingFact && draft.trim()) {
-                  props.onEdit(editingFact, draft)
-                  setEditingFact(null)
-                }
-              }}
-            >
-              {translate('保存')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
       {facts.length === 0 && (
         <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
           {translate('まだありません。会話の中で Bot が覚えた事実がここに並びます')}</div>
@@ -8214,11 +9292,28 @@ function FormSelect(props: {
   title?: string
   /** Shown in the trigger while no option is selected (batch BM). */
   placeholder?: string
+  'aria-label'?: string
+  /**
+   * The trigger's closed label when it is not the selected option's
+   * own (batch BN-5, cluster C §5: the group reply-mode select
+   * reads the draft-derived audience while the stored mode stays
+   * the value). The menu still lists the options' own labels.
+   */
+  displayLabel?: string
 }): React.JSX.Element {
   return (
     <Select value={props.value} onValueChange={props.onValueChange} disabled={props.disabled}>
-      <SelectTrigger size={props.size ?? 'sm'} className={props.className} title={props.title}>
-        <SelectValue placeholder={props.placeholder} />
+      <SelectTrigger
+        size={props.size ?? 'sm'}
+        className={props.className}
+        title={props.title}
+        aria-label={props['aria-label']}
+      >
+        {props.displayLabel !== undefined ? (
+          <span className="flex flex-1 text-left">{props.displayLabel}</span>
+        ) : (
+          <SelectValue placeholder={props.placeholder} />
+        )}
       </SelectTrigger>
       <SelectContent>
         {props.options.map((option) => (
@@ -8304,6 +9399,50 @@ function SettingsSegmentedControl(props: {
           </button>
         )
       })}
+    </div>
+  )
+}
+
+/**
+ * The chat contrast slider (batch BN-2; Orca's ChatContrastSlider
+ * in AppearanceChatContrastControls): the thumb moves a local
+ * draft, the numeric readout follows the draft, and the setting
+ * commits only when the drag or key step settles (onValueCommit).
+ * Orca's disabled-with-tooltip state rides its matchTerminal
+ * setting, which Manta does not have, so the port is the slider
+ * alone.
+ */
+function ChatContrastSlider(props: {
+  value: number
+  onCommit: (value: number) => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState({ saved: props.value, value: props.value })
+  // Keep the thumb mounted so committed keyboard changes retain focus.
+  if (draft.saved !== props.value) {
+    setDraft({ saved: props.value, value: props.value })
+  }
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-xs text-muted-foreground">{translate('柔らかく')}</span>
+      <div className="w-40">
+        <Slider
+          min={50}
+          max={150}
+          step={1}
+          value={[draft.value]}
+          thumbLabels={[translate('コントラスト')]}
+          onValueChange={([value]) => {
+            if (value !== undefined) setDraft({ saved: props.value, value })
+          }}
+          onValueCommit={([value]) => {
+            if (value !== undefined) props.onCommit(value)
+          }}
+        />
+      </div>
+      <span className="text-xs text-muted-foreground">{translate('シャープに')}</span>
+      <span className="w-8 text-right text-xs text-muted-foreground tabular-nums">
+        {draft.value}
+      </span>
     </div>
   )
 }
@@ -9187,6 +10326,8 @@ function useUsageRoster(refreshKey: string): {
   entries: UsageRosterEntry[] | null
   refreshing: boolean
   refresh: (force: boolean) => void
+  /** Force-read ONE account and patch its entry (batch BN-5 §1). */
+  refreshAccount: (provider: AgentKind, name: string) => Promise<void>
   now: number
 } {
   const [entries, setEntries] = useState<UsageRosterEntry[] | null>(null)
@@ -9280,7 +10421,35 @@ function useUsageRoster(refreshKey: string): {
     const timer = setInterval(() => setNow(Date.now()), 30_000)
     return () => clearInterval(timer)
   }, [])
-  return { entries, refreshing, refresh: load, now }
+  const refreshAccount = useCallback(
+    async (provider: AgentKind, name: string): Promise<void> => {
+      const usage = await window.manta
+        .getAccountUsage(provider, name, true)
+        .catch(
+          (): AccountUsage => ({
+            provider,
+            account: name,
+            readAt: new Date().toISOString(),
+            source: 'error',
+            windows: [],
+            plan: null,
+            resetCredits: null,
+            resetCreditExpiresAt: null,
+            creditBalance: null,
+            error: null
+          })
+        )
+      setEntries((current) =>
+        (current ?? []).map((entry) =>
+          entry.account.provider === provider && entry.account.name === name
+            ? { account: entry.account, usage }
+            : entry
+        )
+      )
+    },
+    []
+  )
+  return { entries, refreshing, refresh: load, refreshAccount, now }
 }
 
 /** The unit label at the strip's left edge (Orca's UsageUnitLabel):
@@ -9529,10 +10698,23 @@ function UsagePopoverRow(props: {
   mode: UsagePopoverMode
   showAccountName: boolean
   onSignInAccount: (account: AccountSummary) => void
+  onRefreshAccount: (provider: AgentKind, name: string) => Promise<void>
 }): React.JSX.Element {
   const { entry, now, display, mode } = props
   const usage = entry.usage
   const [expanded, setExpanded] = useState(false)
+  const [rowRefreshing, setRowRefreshing] = useState(false)
+  // A stale reading carries its own refresh (batch BN-5, cluster
+  // C §1; Orca's per-row refresh): a window at its limit, or past
+  // the reset it names. It force-reads this account alone.
+  const stale = usageNeedsRefresh(usage, now)
+  const refreshRow = (): void => {
+    if (rowRefreshing) return
+    setRowRefreshing(true)
+    void props
+      .onRefreshAccount(entry.account.provider, entry.account.name)
+      .finally(() => setRowRefreshing(false))
+  }
   const isCurrent =
     entry.account.provider === props.bot.agent &&
     entry.account.name === props.bot.account
@@ -9568,30 +10750,41 @@ function UsagePopoverRow(props: {
       {mode === 'compact' && usage.windows.length > 0 && (
         <UsageRowSummary usage={usage} now={now} display={display} />
       )}
-      {expandable && (
-        <ChevronRight
-          className={cn(
-            'size-3.5 shrink-0 text-muted-foreground transition-transform',
-            expanded && 'rotate-90'
-          )}
-        />
-      )}
     </>
   )
   return (
     <div className="flex flex-col gap-1 px-3.5 py-2.5">
-      {expandable ? (
-        <button
-          type="button"
-          className="flex w-full items-center gap-2.5 text-left"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {header}
-        </button>
-      ) : (
-        <div className="flex items-center gap-2.5">{header}</div>
-      )}
+      <div className="flex w-full items-center gap-2.5">
+        {expandable ? (
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {header}
+            <ChevronRight
+              className={cn(
+                'size-3.5 shrink-0 text-muted-foreground transition-transform',
+                expanded && 'rotate-90'
+              )}
+            />
+          </button>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">{header}</div>
+        )}
+        {stale && (
+          <button
+            type="button"
+            aria-label={translate('使用量を更新')}
+            title={translate('使用量を更新')}
+            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={refreshRow}
+          >
+            <RefreshCw size={12} className={rowRefreshing ? 'animate-spin' : ''} />
+          </button>
+        )}
+      </div>
       {usage.source === 'unavailable' && (
         <span className="pl-[52px] text-[11px] text-muted-foreground">
           {usage.error ?? translate('このプロバイダーには使用量の読み取りがありません')}</span>
@@ -9646,6 +10839,7 @@ function UsagePopoverBody(props: {
   onModeChange: (mode: UsagePopoverMode) => void
   providerCounts: Map<AgentKind, number>
   onRefresh: () => void
+  onRefreshAccount: (provider: AgentKind, name: string) => Promise<void>
   onOpenAccounts: () => void
   onSignInAccount: (account: AccountSummary) => void
 }): React.JSX.Element {
@@ -9723,6 +10917,7 @@ function UsagePopoverBody(props: {
             mode={mode}
             showAccountName={(props.providerCounts.get(entry.account.provider) ?? 0) > 1}
             onSignInAccount={props.onSignInAccount}
+            onRefreshAccount={props.onRefreshAccount}
           />
         ))}
       </div>
@@ -9853,7 +11048,7 @@ function UsageStrip(props: {
 }): React.JSX.Element {
   const { bot } = props
   const { display } = useContext(UsageDisplayContext)
-  const { entries, refreshing, refresh, now } = useUsageRoster(
+  const { entries, refreshing, refresh, refreshAccount, now } = useUsageRoster(
     `${bot.agent}/${bot.account}/${props.accountLabel}`
   )
   // The density is one choice for both surfaces (batch AY; Orca's
@@ -9938,6 +11133,7 @@ function UsageStrip(props: {
                 onModeChange={changeMode}
                 providerCounts={providerCounts}
                 onRefresh={() => refresh(true)}
+                onRefreshAccount={refreshAccount}
                 onOpenAccounts={() => {
                   setPopoverOpen(false)
                   props.onOpenUsage()
@@ -10927,6 +12123,8 @@ function AccountCard(props: {
   onDelete: (account: AccountSummary) => void
   /** Set or clear (null) the account's display label (batch W). */
   onRename: (account: AccountSummary, label: string | null) => void
+  /** Copy a sign-in link instead of starting the flow here (batch BN-3, claude-code only). */
+  onCopyLink?: (account: AccountSummary) => void
   onRefreshConfig?: (account: AccountSummary) => void
   /** Provider-order moves (batch R); absent at the list's edges. */
   onMoveUp?: () => void
@@ -10953,9 +12151,23 @@ function AccountCard(props: {
                 className="h-7 w-44"
                 value={labelDraft}
                 onChange={(e) => setLabelDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter saves, Escape cancels (batch BN-3, Orca's
+                  // ManagedAccountDisplayNameEditor).
+                  if (e.key === 'Enter' && !isImeCompositionKeyDown(e)) {
+                    e.preventDefault()
+                    props.onRename(account, labelDraft.trim() ? labelDraft : null)
+                    setEditingLabel(false)
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setEditingLabel(false)
+                  }
+                }}
                 placeholder={translate('表示名')}
                 aria-label={translate('表示名')}
+                maxLength={120}
                 autoFocus
+                onFocus={(e) => e.target.select()}
               />
               <Button
                 size="xs"
@@ -11062,6 +12274,17 @@ function AccountCard(props: {
             <ChevronDown className="size-3.5" />
           </button>
         )}
+        {props.onCopyLink && account.provider === 'claude-code' && (
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground"
+            onClick={() => props.onCopyLink?.(account)}
+            disabled={props.loginActive}
+          >
+            {translate('サインインリンクをコピー')}
+          </Button>
+        )}
         <Button
           size="xs"
           variant="secondary"
@@ -11093,16 +12316,44 @@ function AccountCard(props: {
  * (batch K): the same decision as the main chat's card — allow,
  * always-allow when offered, deny — without the feedback field and
  * detail expander those transcripts carry.
+ *
+ * Batch BN-5 (cluster C §3): the first click parks the card in a
+ * submitting state — every action disabled, the clicked one
+ * reading as sending — until the prompt leaves or the respond
+ * fails and the card re-enables (Orca's approval submitting state).
+ * The cancel affordance follows Orca's condition: an X and an
+ * Escape appear only when the surface hands the card an onCancel;
+ * Manta has no approval-cancel verb today (approvals settle only
+ * through a decision), so no call site passes one, and Escape
+ * without one collapses the card body instead, as Orca's does.
  */
 function ApprovalCardLite(props: {
   approval: PendingApproval
   botName?: string
-  onRespond: (requestId: string, decision: ApprovalDecision) => void
+  onRespond: (requestId: string, decision: ApprovalDecision) => void | Promise<void>
+  onCancel?: () => void
 }): React.JSX.Element {
   const { approval } = props
+  const [responding, setResponding] = useState<ApprovalDecision | null>(null)
+  const [collapsed, setCollapsed] = useState(false)
+  const respond = (decision: ApprovalDecision): void => {
+    if (responding) return
+    setResponding(decision)
+    void Promise.resolve(props.onRespond(approval.requestId, decision)).catch(() => {
+      setResponding(null)
+    })
+  }
   return (
     <SecuritySurface>
-      <div className="approval-panel rounded-lg border border-border bg-card px-2.5 pt-1.5 pb-2 dark:border-foreground/10">
+      <div
+        className="approval-panel rounded-lg border border-border bg-card px-2.5 pt-1.5 pb-2 dark:border-foreground/10"
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          if (props.onCancel) props.onCancel()
+          else setCollapsed((value) => !value)
+        }}
+      >
         <div className="flex flex-col gap-1.5">
           <div className="flex items-start gap-1.5">
             <ShieldQuestion className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -11110,32 +12361,50 @@ function ApprovalCardLite(props: {
               {translate('ツールの使用許可：')}{approval.toolName}
               {props.botName ? translate('（{botName}）', { botName: props.botName }) : ''}
             </span>
-          </div>
-          <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
-            {approval.summary}
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
-            <Button
-              size="xs"
-              onClick={() => props.onRespond(approval.requestId, 'allow')}
-            >
-              {translate('許可')}</Button>
-            {approval.alwaysAllowLabel && (
-              <Button
-                size="xs"
-                className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
-                onClick={() => props.onRespond(approval.requestId, 'allow_always')}
+            {props.onCancel && (
+              <button
+                type="button"
+                aria-label={translate('キャンセル')}
+                title={translate('キャンセル')}
+                onClick={props.onCancel}
+                className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
               >
-                {translate('常に許可')}</Button>
+                <X className="size-3.5" />
+              </button>
             )}
-            <Button
-              size="xs"
-              variant="ghost"
-              className="text-muted-foreground"
-              onClick={() => props.onRespond(approval.requestId, 'deny')}
-            >
-              {translate('拒否')}</Button>
           </div>
+          {!collapsed && (
+            <>
+              <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
+                {approval.summary}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
+                <Button
+                  size="xs"
+                  disabled={responding !== null}
+                  onClick={() => respond('allow')}
+                >
+                  {responding === 'allow' ? translate('許可中…') : translate('許可')}</Button>
+                {approval.alwaysAllowLabel && (
+                  <Button
+                    size="xs"
+                    disabled={responding !== null}
+                    className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
+                    onClick={() => respond('allow_always')}
+                  >
+                    {responding === 'allow_always' ? translate('許可中…') : translate('常に許可')}</Button>
+                )}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={responding !== null}
+                  className="text-muted-foreground"
+                  onClick={() => respond('deny')}
+                >
+                  {responding === 'deny' ? translate('拒否中…') : translate('拒否')}</Button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </SecuritySurface>
@@ -11430,13 +12699,56 @@ function ModelEffortChips(props: {
   botModel: string | null
   botEffort: string | null
   subject: string
+  agent?: string
   onModel: (model: string) => void
   onEffort: (effort: string) => void
+  onMode?: (choice: string | null) => void
 }): React.JSX.Element {
   const catalog = props.catalog
+  // The model menu's search + legacy fold (batch BN-6): the search
+  // matches on Orca's separator-normalised multi-term rule over
+  // id+label+description, and superseded models fold behind one
+  // expander until the owner opens it or a search reaches them.
+  const [modelQuery, setModelQuery] = useState('')
+  const [legacyExpanded, setLegacyExpanded] = useState(false)
+  const matcher = modelSearchMatcher(modelQuery)
+  const sections = catalog
+    ? modelPickerSections({
+        agent: props.agent,
+        models: catalog.models,
+        current: catalog.modelChoice,
+        query: modelQuery,
+        expanded: legacyExpanded
+      })
+    : null
+  const matchesModel = (model: ComposerCatalog['models'][number]): boolean =>
+    !matcher ||
+    matcher(modelSearchText([model.id, model.label, model.description ?? '']))
+  const visibleRows = (sections?.rows ?? []).filter(matchesModel)
+  const visibleLegacy = (sections?.legacy?.rows ?? []).filter(matchesModel)
+  const searching = modelQuery.trim().length > 0
+  const ultracodeOn = catalog?.effortChoice === 'ultracode'
+  const mode = catalog?.mode ?? null
+  const modelRow = (model: ComposerCatalog['models'][number]): React.JSX.Element => (
+    <DropdownMenuRadioItem key={model.id} value={model.id}>
+      <span className="flex flex-col">
+        <span>{model.label}</span>
+        {model.description && (
+          <span className="text-xs text-muted-foreground">{model.description}</span>
+        )}
+      </span>
+    </DropdownMenuRadioItem>
+  )
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu
+        onOpenChange={(open) => {
+          if (!open) {
+            setModelQuery('')
+            setLegacyExpanded(false)
+          }
+        }}
+      >
         <DropdownMenuTrigger asChild>
           <button
             type="button"
@@ -11458,6 +12770,22 @@ function ModelEffortChips(props: {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-72">
           <DropdownMenuLabel>{props.subject}{translate('のモデル')}</DropdownMenuLabel>
+          {(catalog?.models.length ?? 0) > 4 && (
+            <div className="px-1 pb-1">
+              <input
+                value={modelQuery}
+                onChange={(event) => {
+                  setModelQuery(event.target.value)
+                  setLegacyExpanded(false)
+                }}
+                onKeyDown={(event) => event.stopPropagation()}
+                placeholder={translate('モデルを検索…')}
+                aria-label={translate('モデルを検索…')}
+                autoFocus
+                className="w-full rounded-md bg-foreground/5 px-2 py-1.5 text-xs outline-none placeholder:text-muted-foreground"
+              />
+            </div>
+          )}
           {catalog?.modelFallback && (
             <div className="mx-1 mb-1 rounded-md bg-destructive/10 px-2 py-1.5 text-xs leading-relaxed text-destructive">
               {translate('「')}{catalog.modelFallback.stored}
@@ -11478,18 +12806,8 @@ function ModelEffortChips(props: {
                   {translate('に従います')}</span>
               </span>
             </DropdownMenuRadioItem>
-            {(catalog?.models ?? []).map((model) => (
-              <DropdownMenuRadioItem key={model.id} value={model.id}>
-                <span className="flex flex-col">
-                  <span>{model.label}</span>
-                  {model.description && (
-                    <span className="text-xs text-muted-foreground">
-                      {model.description}
-                    </span>
-                  )}
-                </span>
-              </DropdownMenuRadioItem>
-            ))}
+            {visibleRows.map(modelRow)}
+            {(searching || legacyExpanded) && visibleLegacy.map(modelRow)}
             {catalog?.modelChoice &&
               !catalog.models.some((model) => model.id === catalog.modelChoice) && (
                 <DropdownMenuRadioItem value={catalog.modelChoice}>
@@ -11497,6 +12815,23 @@ function ModelEffortChips(props: {
                 </DropdownMenuRadioItem>
               )}
           </DropdownMenuRadioGroup>
+          {searching && visibleRows.length === 0 && visibleLegacy.length === 0 && (
+            <div className="px-2 py-1.5 text-xs text-muted-foreground">
+              {translate('一致するものがありません')}
+            </div>
+          )}
+          {sections?.legacy && !legacyExpanded && !searching && (
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                setLegacyExpanded(true)
+              }}
+            >
+              <span className="text-muted-foreground">
+                {translate('その他のモデル')} ({sections.legacy.count})
+              </span>
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       {catalog?.effortAvailable && (
@@ -11510,11 +12845,13 @@ function ModelEffortChips(props: {
             >
               <Brain className="size-3 shrink-0" />
               <span className="truncate">
-                {catalog.effortChoice
-                  ? (catalog.efforts.find(
-                      (entry) => entry.value === catalog.effortChoice
-                    )?.label ?? translate('エフォート既定'))
-                  : translate('エフォート既定')}
+                {ultracodeOn && catalog.ultracode
+                  ? catalog.ultracode.label
+                  : catalog.effortChoice
+                    ? (catalog.efforts.find(
+                        (entry) => entry.value === catalog.effortChoice
+                      )?.label ?? translate('エフォート既定'))
+                    : translate('エフォート既定')}
               </span>
               <ChevronDown className="size-3 shrink-0" />
             </button>
@@ -11546,10 +12883,192 @@ function ModelEffortChips(props: {
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuRadioGroup>
+            {catalog.ultracode && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => props.onEffort(ultracodeOn ? '' : 'ultracode')}
+                >
+                  <span className="flex w-full items-center gap-2">
+                    <span className="flex flex-1 flex-col">
+                      <span>{catalog.ultracode.label}</span>
+                      {catalog.ultracode.description && (
+                        <span className="text-xs text-muted-foreground">
+                          {catalog.ultracode.description}
+                        </span>
+                      )}
+                    </span>
+                    {ultracodeOn && <Check className="size-3.5 shrink-0" />}
+                  </span>
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      {mode?.kind === 'fast' && props.onMode && (
+        <button
+          type="button"
+          aria-pressed={mode.on}
+          aria-label={translate('高速モード')}
+          title={translate('高速モード')}
+          onClick={() => props.onMode?.(mode.on ? null : 'fast')}
+          className={`mode-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none ${
+            mode.on
+              ? 'bg-primary text-primary-foreground hover:bg-primary/90'
+              : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
+          }`}
+        >
+          <Zap className="size-3 shrink-0" />
+          <span>{translate('高速モード')}</span>
+        </button>
+      )}
+      {mode?.kind === 'tier' && props.onMode && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={translate('{subject}の速度', { subject: props.subject })}
+              title={translate('{subject}の速度', { subject: props.subject })}
+              className="mode-chip flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <Zap className="size-3 shrink-0" />
+              <span className="truncate">
+                {mode.choice
+                  ? (mode.tiers.find((tier) => tier.value === mode.choice)?.label ??
+                    translate('速度'))
+                  : translate('速度')}
+              </span>
+              <ChevronDown className="size-3 shrink-0" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-72">
+            <DropdownMenuLabel>{props.subject}{translate('の速度')}</DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={mode.choice ?? ''}
+              onValueChange={(value) => props.onMode?.(value === '' ? null : value)}
+            >
+              <DropdownMenuRadioItem value="">
+                <span className="flex flex-col">
+                  <span>{translate('既定の速度')}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {translate('モデルの標準の速度で実行します')}
+                  </span>
+                </span>
+              </DropdownMenuRadioItem>
+              {mode.tiers.map((tier) => (
+                <DropdownMenuRadioItem key={tier.value} value={tier.value}>
+                  <span className="flex flex-col">
+                    <span>{tier.label}</span>
+                    {tier.description && (
+                      <span className="text-xs text-muted-foreground">
+                        {tier.description}
+                      </span>
+                    )}
+                  </span>
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       )}
     </>
+  )
+}
+
+/**
+ * The context-usage ring (batch BN-6; Orca's
+ * NativeChatContextUsageRing at Manta's scale): a 16px ring at the
+ * composer toolbar's right edge, drawn only while the conversation's
+ * session reports usage — a provider that reports none hides it.
+ * The hover card breaks the window down by category; deferred rows
+ * sit outside the window and show tokens, not a percentage.
+ */
+function ContextUsageRing(props: {
+  usage: ContextUsageSummary
+}): React.JSX.Element {
+  const readout = contextUsageRingReadout(props.usage)
+  const radius = 7
+  const circumference = 2 * Math.PI * radius
+  const rows = keyContextUsageRows(props.usage.rows)
+  const counted = rows.filter(({ row }) => !row.deferred)
+  const deferred = rows.filter(({ row }) => row.deferred)
+  return (
+    <div
+      className="context-usage-ring group relative flex shrink-0 items-center"
+      onMouseDown={(event) => event.preventDefault()}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        role="img"
+        aria-label={translate('コンテキスト使用率 {pct}%', {
+          pct: String(Math.round(props.usage.percentage))
+        })}
+        className={readout.critical ? 'text-destructive' : 'text-muted-foreground'}
+      >
+        <circle
+          cx="8"
+          cy="8"
+          r={radius}
+          fill="none"
+          strokeWidth="2"
+          className="stroke-foreground/15"
+        />
+        <circle
+          cx="8"
+          cy="8"
+          r={radius}
+          fill="none"
+          strokeWidth="2"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={circumference * (1 - readout.filled / 100)}
+          transform="rotate(-90 8 8)"
+        />
+      </svg>
+      <div className="pointer-events-none absolute right-0 bottom-full z-40 mb-2 hidden w-64 rounded-lg border border-border bg-popover p-3 text-xs shadow-md group-hover:block">
+        <div className="mb-1 flex items-baseline justify-between">
+          <span className="font-medium text-foreground">{translate('コンテキスト')}</span>
+          <span className="text-muted-foreground">
+            {readout.tokens
+              ? `${readout.tokens.used} / ${readout.tokens.window}`
+              : `${Math.round(props.usage.percentage)}%`}
+          </span>
+        </div>
+        {props.usage.estimated && (
+          <div className="mb-1 text-muted-foreground">
+            {translate('推定（直前の応答から）')}
+          </div>
+        )}
+        {counted.map(({ key, row }) => (
+          <div key={key} className="flex items-baseline justify-between gap-2 py-0.5">
+            <span className="truncate text-muted-foreground">{row.name}</span>
+            <span className="shrink-0 text-foreground">
+              {formatContextTokenCount(row.tokens)}
+              {row.percentage !== null ? ` (${Math.round(row.percentage)}%)` : ''}
+            </span>
+          </div>
+        ))}
+        {deferred.length > 0 && (
+          <>
+            <div className="mt-1.5 border-t border-border pt-1.5 text-muted-foreground">
+              {translate('遅延読み込み（ウィンドウ外）')}
+            </div>
+            {deferred.map(({ key, row }) => (
+              <div key={key} className="flex items-baseline justify-between gap-2 py-0.5">
+                <span className="truncate text-muted-foreground">{row.name}</span>
+                <span className="shrink-0 text-foreground">
+                  {formatContextTokenCount(row.tokens)}
+                </span>
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -12045,11 +13564,14 @@ function SideChatView(props: {
   approvals: PendingApproval[]
   questions: PendingQuestion[]
   catalog: ComposerCatalog | null
+  /** This chat's latest context usage (batch BN-6); absent hides the ring. */
+  contextUsage?: ContextUsageSummary | null
   /** This chat's own composer draft (batch AG: per conversation). */
   draft: string
   onDraftChange: (value: string) => void
   onModel: (model: string) => void
   onEffort: (effort: string) => void
+  onMode: (choice: string | null) => void
   onBack: () => void
   onSend: (text: string, attachments: SessionAttachment[]) => void
   onStop: () => void
@@ -12446,9 +13968,15 @@ function SideChatView(props: {
                 botModel={props.bot.model}
                 botEffort={props.bot.effort}
                 subject={translate('この会話')}
+                agent={props.bot.agent}
                 onModel={props.onModel}
                 onEffort={props.onEffort}
+                onMode={props.onMode}
               />
+              <span className="flex-1" />
+              {props.contextUsage && (
+                <ContextUsageRing usage={props.contextUsage} />
+              )}
             </div>
           )}
         </div>
@@ -13072,6 +14600,7 @@ function GroupMembersDialog(props: {
             value={name}
             autoComplete="off"
             spellCheck={false}
+            maxLength={BOT_GROUP_NAME_MAX_LENGTH}
             placeholder={translate('グループ名を入力')}
             onChange={(event) => setName(event.target.value)}
             onKeyDown={(event) => {
@@ -13088,7 +14617,7 @@ function GroupMembersDialog(props: {
                 : null}
             </span>
           </div>
-          {props.bots.length > 6 && (
+          {props.bots.length > BOT_GROUP_FILTER_FROM && (
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -13265,6 +14794,30 @@ function GroupApprovalDock(props: {
  * here, and the room's composer. Each member answers in its own
  * session on its own account; the room is the shared context.
  */
+/**
+ * A mention candidate's name with its matched ranges strong (batch
+ * BN-6; Orca's room-mention hit highlighting).
+ */
+function highlightMentionName(
+  name: string,
+  hits: readonly NativeChatMentionHit[]
+): React.ReactNode {
+  if (hits.length === 0) return name
+  const parts: React.ReactNode[] = []
+  let cursor = 0
+  hits.forEach((hit, index) => {
+    if (hit.start > cursor) parts.push(name.slice(cursor, hit.start))
+    parts.push(
+      <strong key={index} className="font-semibold">
+        {name.slice(hit.start, hit.start + hit.length)}
+      </strong>
+    )
+    cursor = hit.start + hit.length
+  })
+  if (cursor < name.length) parts.push(name.slice(cursor))
+  return parts
+}
+
 function GroupView(props: {
   group: BotGroupSummary
   bots: BotSummary[]
@@ -13277,6 +14830,7 @@ function GroupView(props: {
   onDraftChange: (value: string) => void
   onMemberModel: (botName: string, model: string) => void
   onMemberEffort: (botName: string, effort: string) => void
+  onMemberMode: (botName: string, choice: string | null) => void
   onSend: (text: string, sourcePaths: string[]) => void
   onApproval: (
     botName: string,
@@ -13409,38 +14963,72 @@ function GroupView(props: {
           .map((id) => memberBots.find((bot) => bot.id === id))
           .filter((bot): bot is BotSummary => bot !== undefined)
   const recipient = audience.length === 1 ? audience[0]! : null
+  // The reply-mode trigger's label is draft-derived (batch BN-5,
+  // cluster C §5; Orca's group reply-mode picker): while the
+  // draft names a different audience than the stored mode would
+  // wake, the trigger shows who the draft would actually wake.
+  // The stored mode and the commit behavior stay untouched.
+  const modeAudienceIds =
+    mode.kind === 'all'
+      ? props.group.memberBotIds
+      : mode.kind === 'bot'
+        ? [mode.botId]
+        : []
+  const draftAudienceIds =
+    draft.trim() !== '' && draftAudience !== 'invalid' ? draftAudience.ids : null
+  const replyModeDisplayLabel =
+    draftAudienceIds === null ||
+    (draftAudienceIds.length === modeAudienceIds.length &&
+      draftAudienceIds.every((id) => modeAudienceIds.includes(id)))
+      ? undefined
+      : draftAudienceIds.length === 0
+        ? translate('メンションのみ')
+        : draftAudienceIds.length === props.group.memberBotIds.length
+          ? translate('全員が応答')
+          : draftAudienceIds.length === 1
+            ? translate('{value} のみ', { value: memberName(draftAudienceIds[0]) })
+            : draftAudienceIds.map((id) => memberName(id)).join('、')
   const recipientCatalog = recipient
     ? (props.catalogs[recipient.name] ?? null)
     : null
-  // The mention being typed at the caret (batch AM): an `@` at the
-  // parser's own boundary (shared/group-mentions' MENTION_START —
-  // not preceded by a letter, number, `_`, `.` or `@`), with no
-  // whitespace between it and the caret. Completing inserts the
-  // full name, which the parser always reads unambiguously.
+  // The mention being typed at the caret (batch AM; the trigger and
+  // ranking are Orca's room-mention grammar since batch BN-6): an
+  // `@` token ending at the caret — one word, or several while a
+  // member's name still matches them — ranked by tier (exact, name
+  // start, later word start, detail-only), with paused members
+  // listed last, muted and unpickable. Completing inserts the full
+  // name, which the parser always reads unambiguously.
+  const rankableMembers = memberBots.map((bot) => ({
+    name: bot.name,
+    key: bot.id,
+    detail: bot.purpose ?? undefined,
+    unavailable: bot.paused ? 'paused' : undefined
+  }))
   const mentionQuery = ((): { start: number; query: string } | null => {
     if (caret === null) return null
     const before = draft.slice(0, caret)
-    const at = before.lastIndexOf('@')
-    if (at < 0) return null
-    const query = before.slice(at + 1)
-    if (/\s/.test(query) || query.includes('@')) return null
-    const prev = at > 0 ? (before[at - 1] ?? '') : ''
-    if (prev !== '' && /[\p{L}\p{N}_.@]/u.test(prev)) return null
-    return { start: at, query }
+    return matchMentionTrigger(before, (query) =>
+      nativeChatRoomNameMatches(rankableMembers, query)
+    )
   })()
-  const mentionCandidates: { name: string; bot: BotSummary | null }[] = (() => {
+  const mentionCandidates: {
+    name: string
+    bot: BotSummary | null
+    hits: readonly NativeChatMentionHit[]
+    unavailable: boolean
+  }[] = (() => {
     if (!mentionQuery) return []
-    const query = mentionQuery.query.toLowerCase()
-    const members = memberBots
-      .filter((bot) => bot.name.toLowerCase().includes(query))
-      .sort((a, b) => {
-        const aPrefix = a.name.toLowerCase().startsWith(query) ? 0 : 1
-        const bPrefix = b.name.toLowerCase().startsWith(query) ? 0 : 1
-        return aPrefix - bPrefix
-      })
-      .map((bot) => ({ name: bot.name, bot: bot as BotSummary | null }))
-    if ('everyone'.startsWith(query)) {
-      members.push({ name: 'everyone', bot: null })
+    const members = rankNativeChatRoomMembers(
+      rankableMembers,
+      mentionQuery.query
+    ).matches.map((match) => ({
+      name: match.name,
+      bot: memberBots.find((bot) => bot.id === match.value) ?? null,
+      hits: match.nameHits,
+      unavailable: match.unavailable
+    }))
+    if ('everyone'.startsWith(mentionQuery.query.toLowerCase())) {
+      members.push({ name: 'everyone', bot: null, hits: [], unavailable: false })
     }
     return members
   })()
@@ -13448,7 +15036,8 @@ function GroupView(props: {
     mentionQuery !== null &&
     mentionCandidates.length > 0 &&
     mentionDismissed !== draft.slice(0, caret ?? 0)
-  const pickMention = (candidate: { name: string }): void => {
+  const pickMention = (candidate: { name: string; unavailable?: boolean }): void => {
+    if (candidate.unavailable) return
     if (!mentionQuery || caret === null) return
     const insert = `@${candidate.name} `
     const next = draft.slice(0, mentionQuery.start) + insert + draft.slice(caret)
@@ -13495,6 +15084,7 @@ function GroupView(props: {
         <FormSelect
           size="sm"
           value={mode.kind === 'bot' ? `bot:${mode.botId}` : mode.kind}
+          displayLabel={replyModeDisplayLabel}
           onValueChange={(value) => {
             if (value === 'all') props.onReplyMode({ kind: 'all' })
             else if (value === 'mentions') props.onReplyMode({ kind: 'mentions' })
@@ -13707,9 +15297,11 @@ function GroupView(props: {
                 <button
                   key={candidate.name}
                   type="button"
+                  aria-disabled={candidate.unavailable}
                   className={cn(
                     'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
-                    candidateIndex === mentionIndex && 'bg-accent'
+                    candidateIndex === mentionIndex && 'bg-accent',
+                    candidate.unavailable && 'opacity-50'
                   )}
                   onMouseEnter={() => setMentionIndex(candidateIndex)}
                   onMouseDown={(e) => {
@@ -13730,11 +15322,17 @@ function GroupView(props: {
                     </span>
                   )}
                   <span className="shrink-0 font-medium text-popover-foreground">
-                    @{candidate.name}
+                    @
+                    {highlightMentionName(candidate.name, candidate.hits)}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
                     {candidate.bot ? candidate.bot.purpose : translate('部屋の全員')}
                   </span>
+                  {candidate.unavailable && (
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {translate('一時停止中')}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -13801,13 +15399,20 @@ function GroupView(props: {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
                       setMentionIndex((index) =>
-                        Math.min(index + 1, mentionCandidates.length - 1)
+                        mentionCandidates.length === 0
+                          ? 0
+                          : (index + 1) % mentionCandidates.length
                       )
                       return
                     }
                     if (e.key === 'ArrowUp') {
                       e.preventDefault()
-                      setMentionIndex((index) => Math.max(index - 1, 0))
+                      setMentionIndex((index) =>
+                        mentionCandidates.length === 0
+                          ? 0
+                          : (index - 1 + mentionCandidates.length) %
+                            mentionCandidates.length
+                      )
                       return
                     }
                     if (e.key === 'Enter' || e.key === 'Tab') {
@@ -13863,8 +15468,10 @@ function GroupView(props: {
                 botModel={recipient.model}
                 botEffort={recipient.effort}
                 subject={recipient.name}
+                agent={recipient.agent}
                 onModel={(model) => props.onMemberModel(recipient.name, model)}
                 onEffort={(effort) => props.onMemberEffort(recipient.name, effort)}
+                onMode={(choice) => props.onMemberMode(recipient.name, choice)}
               />
               <span className="truncate text-2xs text-muted-foreground">
                 {recipient.name} {translate('が応答します')}</span>
@@ -14475,6 +16082,25 @@ function BotLookAroundSettingsPage(props: {
 }): React.JSX.Element | null {
   const { bot, view } = props
   const [focusDraft, setFocusDraft] = useState<string | null>(null)
+  // Save-on-close (batch BN-3): leaving the page with an unsaved
+  // focus draft saves it — the blur commit alone lost the draft
+  // whenever the page unmounted without a blur (a page switch).
+  // The refs carry the latest values into the unmount cleanup,
+  // which must be registered before the early return below.
+  const focusDraftRef = useRef<string | null>(null)
+  focusDraftRef.current = focusDraft
+  const savedFocusRef = useRef('')
+  const onSetRef = useRef(props.onSet)
+  onSetRef.current = props.onSet
+  useEffect(
+    () => () => {
+      const draft = focusDraftRef.current
+      if (draft !== null && draft.trim() !== savedFocusRef.current) {
+        onSetRef.current({ focus: draft.trim() })
+      }
+    },
+    []
+  )
   if (!lookAroundSupported(bot.agent)) return null
   const setting = view?.setting ?? {
     on: true,
@@ -14484,6 +16110,7 @@ function BotLookAroundSettingsPage(props: {
   }
   const state = view?.state
   const running = state?.running ?? false
+  savedFocusRef.current = setting.focus
   const focus = focusDraft ?? setting.focus
   const saveFocus = (): void => {
     if (focusDraft === null) return
@@ -14572,7 +16199,9 @@ function BotLookAroundSettingsPage(props: {
                   onChange={(event) => setFocusDraft(event.target.value)}
                   onBlur={saveFocus}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') (event.target as HTMLInputElement).blur()
+                    if (event.key === 'Enter' && !isImeCompositionKeyDown(event)) {
+                      ;(event.target as HTMLInputElement).blur()
+                    }
                   }}
                 />
               </>
@@ -14606,6 +16235,13 @@ function BotSoulSettingsPage(props: { bot: BotSummary }): React.JSX.Element {
   const [soulText, setSoulText] = useState<string | null>(null)
   const [soulDraft, setSoulDraft] = useState('')
   const [soulRevisions, setSoulRevisions] = useState(0)
+  // The Read/Edit editor (batch BN-3, Orca's BotSoulEditor): the
+  // soul reads as prose until Edit (or a double-click) opens the
+  // textarea; leaving the textarea saves, Escape returns to Read,
+  // and a file that changed on disk since the load blocks both
+  // the save and the Read tab until it is re-read.
+  const [soulMode, setSoulMode] = useState<'read' | 'edit'>('read')
+  const [soulDiskChanged, setSoulDiskChanged] = useState(false)
   useEffect(() => {
     let cancelled = false
     void window.manta.getBotSoul(bot.name).then((soul) => {
@@ -14613,6 +16249,8 @@ function BotSoulSettingsPage(props: { bot: BotSummary }): React.JSX.Element {
       setSoulText(soul.text)
       setSoulDraft(soul.text)
       setSoulRevisions(soul.revisions)
+      setSoulMode('read')
+      setSoulDiskChanged(false)
     })
     return () => {
       cancelled = true
@@ -14624,23 +16262,101 @@ function BotSoulSettingsPage(props: { bot: BotSummary }): React.JSX.Element {
     setSoulDraft(soul.text)
     setSoulRevisions(soul.revisions)
   }
+  const blurSaveSoul = async (): Promise<void> => {
+    if (soulText === null || soulDraft === soulText) {
+      setSoulMode('read')
+      return
+    }
+    // Re-read before writing: a file that moved on disk since the
+    // load is never overwritten blind.
+    const fresh = await window.manta.getBotSoul(bot.name)
+    if (fresh.text !== soulText) {
+      setSoulDiskChanged(true)
+      return
+    }
+    await saveSoul()
+    setSoulMode('read')
+  }
+  const reloadSoul = async (): Promise<void> => {
+    const soul = await window.manta.getBotSoul(bot.name)
+    setSoulText(soul.text)
+    setSoulDraft(soul.text)
+    setSoulRevisions(soul.revisions)
+    setSoulDiskChanged(false)
+    setSoulMode('read')
+  }
+  const lineCount = soulDraft === '' ? 0 : soulDraft.split('\n').length
+  const wordCount = soulDraft.trim() === '' ? 0 : soulDraft.trim().split(/\s+/).length
   return (
     <div className="flex flex-col gap-4">
       <p className="text-xs leading-[17px] text-muted-foreground">
         {translate('この Bot の人格・口調を決めるファイルです。ディスク上のファイルが正で、保存のたびに履歴が残ります')}
         {translate('（これまでの保存 {count} 件）', { count: soulRevisions })}
       </p>
-      <Textarea
-        rows={14}
-        value={soulDraft}
-        disabled={soulText === null}
-        onChange={(e) => setSoulDraft(e.target.value)}
-        aria-label={translate('SOUL.md を編集')}
-        className="text-[13px] leading-6"
-      />
-      <div className="flex justify-end">
-        <Button size="sm" disabled={soulText === null || soulDraft === soulText} onClick={() => void saveSoul()}>
-          {translate('保存')}</Button>
+      <div className="flex items-center gap-1" role="tablist" aria-label={translate('ソウル')}>
+        {(['read', 'edit'] as const).map((mode) => (
+          <button
+            key={mode}
+            type="button"
+            role="tab"
+            aria-selected={soulMode === mode}
+            data-soul-mode={mode}
+            disabled={mode === 'read' && soulDiskChanged}
+            onClick={() => setSoulMode(mode)}
+            className={cn(
+              'rounded-md px-2.5 py-1 text-[13px] outline-none transition-colors',
+              soulMode === mode
+                ? 'bg-accent font-medium text-foreground'
+                : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+              mode === 'read' && soulDiskChanged && 'cursor-not-allowed opacity-50'
+            )}
+          >
+            {mode === 'read' ? translate('読み取り') : translate('編集')}
+          </button>
+        ))}
+      </div>
+      {soulDiskChanged && (
+        <div className="flex items-center gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+          <span className="min-w-0 flex-1">
+            {translate('ファイルがディスク上で変更されました')}</span>
+          <Button size="xs" variant="secondary" onClick={() => void reloadSoul()}>
+            {translate('読み直す')}</Button>
+        </div>
+      )}
+      {soulMode === 'read' ? (
+        <div
+          data-soul-read=""
+          onDoubleClick={() => setSoulMode('edit')}
+          className="min-h-40 whitespace-pre-wrap rounded-md bg-foreground/[0.035] px-3 py-2 text-[13px] leading-6"
+        >
+          {soulText ?? ''}
+        </div>
+      ) : (
+        <Textarea
+          rows={14}
+          value={soulDraft}
+          disabled={soulText === null}
+          onChange={(e) => setSoulDraft(e.target.value)}
+          onBlur={() => void blurSaveSoul()}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !isImeCompositionKeyDown(e)) {
+              e.preventDefault()
+              setSoulDraft(soulText ?? '')
+              setSoulMode('read')
+            }
+          }}
+          aria-label={translate('SOUL.md を編集')}
+          className="text-[13px] leading-6"
+        />
+      )}
+      <div className="flex items-center justify-between">
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {translate('{value} 行 · {value2} 語', { value: lineCount, value2: wordCount })}
+        </span>
+        {soulMode === 'edit' && (
+          <span className="text-xs text-muted-foreground">
+            {translate('欄を離れると保存されます')}</span>
+        )}
       </div>
     </div>
   )
@@ -14693,7 +16409,10 @@ function BotSettingsNameEdit(props: {
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') {
+        // An IME-confirmed Enter is the composition's, not a commit
+        // (batch BN-3) — the same guard the name field carries
+        // everywhere else.
+        if (e.key === 'Enter' && !isImeCompositionKeyDown(e)) {
           e.preventDefault()
           commit()
         } else if (e.key === 'Escape') {
@@ -14702,6 +16421,7 @@ function BotSettingsNameEdit(props: {
           setEditing(false)
         }
       }}
+      maxLength={64}
       aria-label={translate('ボット名')}
       className="h-6 w-full min-w-0 px-1 text-[13px] font-medium"
     />
@@ -14853,19 +16573,60 @@ function NotificationsPage(props: {
   onToggleMuted: (botName: string, muted: boolean) => void
 }): React.JSX.Element {
   const [settings, setSettings] = useState<GlobalNotificationSettings | null>(null)
-  const [customSound, setCustomSound] = useState('')
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null)
+  const [pickingSound, setPickingSound] = useState(false)
   useEffect(() => {
     void window.manta
       .getNotificationSettings()
-      .then((value) => {
-        setSettings(value)
-        setCustomSound(value.customSoundPath ?? '')
-      })
+      .then(setSettings)
       .catch(() => undefined)
   }, [])
   const patch = async (next: Partial<GlobalNotificationSettings>): Promise<void> => {
     setSettings(await window.manta.setNotificationSettings(next))
   }
+  /**
+   * Orca's NotificationSoundSection flow (batch BN-2): picking a
+   * sound previews it, and the custom file is chosen through the
+   * OS picker — its path is never typed. The preview plays the
+   * settings as just stored, at the stored volume; the OS default
+   * and silence have no preview (Orca's player never plays its
+   * 'system' row either).
+   */
+  const previewSound = async (): Promise<void> => {
+    const played = await window.manta.previewNotificationSound().catch(() => false)
+    if (!played) {
+      toast.error(translate('通知音を再生できませんでした'))
+    }
+  }
+  const chooseCustomSound = async (): Promise<void> => {
+    setPickingSound(true)
+    try {
+      const path = await window.manta.pickSoundFile()
+      if (path) {
+        await patch({ customSoundPath: path })
+        await previewSound()
+      }
+    } finally {
+      setPickingSound(false)
+    }
+  }
+  const pickSound = async (value: string): Promise<void> => {
+    // Picking a named sound is also how the owner leaves a custom
+    // file behind: the pick clears the override (allowReselect
+    // makes re-picking the current sound fire too).
+    await patch({
+      soundId: value,
+      ...(settings?.customSoundPath ? { customSoundPath: null } : {})
+    })
+    if (value !== 'default' && value !== 'none') {
+      await previewSound()
+    }
+  }
+  const soundVolume = volumeDraft ?? settings?.soundVolume ?? 100
+  const volumeVisible =
+    settings !== null &&
+    (settings.customSoundPath !== null ||
+      (settings.soundId !== 'default' && settings.soundId !== 'none'))
   return (
     <SettingsSection
       title={translate('通知')}
@@ -14910,8 +16671,10 @@ function NotificationsPage(props: {
           <SettingsSearchableSelect
             ariaLabel={translate('通知音')}
             value={settings?.soundId ?? 'default'}
-            onValueChange={(value) => void patch({ soundId: value })}
+            onValueChange={(value) => void pickSound(value)}
             searchPlaceholder={translate('検索…')}
+            allowReselect
+            disabled={pickingSound}
             groups={[
               {
                 key: 'sounds',
@@ -14937,23 +16700,52 @@ function NotificationsPage(props: {
                 ]
               }
             ]}
+            actions={[
+              {
+                key: 'choose-custom-sound',
+                label: settings?.customSoundPath
+                  ? translate('カスタムの音ファイルを変更')
+                  : translate('カスタムの音ファイルを選ぶ'),
+                icon: <Upload className="size-4" />,
+                onSelect: () => void chooseCustomSound()
+              }
+            ]}
+            navigableActions
           />
         </SettingsRow>
-        <SettingsRow label={translate('カスタムの音ファイル')} description={translate('音ファイルへのパス（任意）')}>
-          <Input
-            className="w-64"
-            value={customSound}
-            onChange={(e) => setCustomSound(e.target.value)}
-            placeholder="/Users/you/Sounds/notice.aiff"
-          />
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={(customSound.trim() || null) === (settings?.customSoundPath ?? null)}
-            onClick={() => void patch({ customSoundPath: customSound.trim() || null })}
+        {settings?.customSoundPath ? (
+          <p
+            className="truncate px-3 font-mono text-[11px] text-muted-foreground"
+            title={settings.customSoundPath}
           >
-            {translate('保存')}</Button>
-        </SettingsRow>
+            {translate('カスタム')}: {settings.customSoundPath}
+          </p>
+        ) : null}
+        {volumeVisible ? (
+          <SettingsRow label={translate('音量')} description={translate('通知音の音量です')}>
+            <div className="flex items-center gap-3">
+              <Volume2 className="size-4 text-muted-foreground" />
+              <Slider
+                value={[soundVolume]}
+                min={0}
+                max={100}
+                step={5}
+                onValueChange={([value]) => {
+                  if (value !== undefined) setVolumeDraft(value)
+                }}
+                onValueCommit={([value]) => {
+                  setVolumeDraft(null)
+                  if (value !== undefined) void patch({ soundVolume: value })
+                }}
+                className="w-44"
+                aria-label={translate('通知音の音量')}
+              />
+              <span className="w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
+                {soundVolume}%
+              </span>
+            </div>
+          </SettingsRow>
+        ) : null}
       </SettingsGroup>
       <SettingsGroup
         title={translate('ボットごとのミュート')}
@@ -15323,6 +17115,8 @@ function AutomationsView(props: {
   modelOptionsFor: (botName: string) => { value: string; label: string }[]
 }): React.JSX.Element {
   const behavior = useContext(ChatBehaviorContext)
+  const changeBehavior = useContext(ChatBehaviorChangeContext)
+  const [dontAskAgain, setDontAskAgain] = useState(false)
   const [tab, setTab] = useState<'automations' | 'runs'>('automations')
   const [listings, setListings] = useState<BotScheduleListing[] | null>(null)
   const [runListings, setRunListings] = useState<BotScheduleRunListing[] | null>(null)
@@ -15339,6 +17133,15 @@ function AutomationsView(props: {
     schedule: ScheduleSummary
   } | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+  // The search chord is the catalog's automations.search action
+  // (batch BN-7), read from the same overrides store as every site.
+  const keybindingOverrides = useKeybindingOverrides()
+  const keybindingOverridesRef = useRef(keybindingOverrides)
+  keybindingOverridesRef.current = keybindingOverrides
+  const searchDoubleTapRef = useRef<ModifierDoubleTapDetector | null>(null)
+  if (!searchDoubleTapRef.current) {
+    searchDoubleTapRef.current = new ModifierDoubleTapDetector()
+  }
   const load = useCallback(async (): Promise<void> => {
     const [schedules, runs] = await Promise.all([
       window.manta.listAllSchedules(),
@@ -15350,19 +17153,64 @@ function AutomationsView(props: {
   useEffect(() => {
     void load().catch(() => undefined)
   }, [load])
-  // ⌘F focuses the list search (Orca's search field carries the hint).
+  // The search chord focuses the list search (Orca's search field
+  // carries the hint).
   useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (!((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f')) return
-      // Same prompt-claim arbitration as the chat find: Ctrl+F in a
-      // text field is the field's editing chord, not this shortcut.
-      if (textFieldClaimsCtrlChord(event)) return
-      event.preventDefault()
+    const focusSearch = (): void => {
       searchRef.current?.focus()
       searchRef.current?.select()
     }
+    const onKey = (event: KeyboardEvent): void => {
+      if (isShortcutRecordingActive()) return
+      // Same prompt-claim arbitration as the chat find: Ctrl+F in a
+      // text field is the field's editing chord, not this shortcut.
+      if (textFieldClaimsCtrlChord(event)) return
+      if (
+        matchKeybindingAction(
+          event,
+          ['automations.search'],
+          keybindingOverridesRef.current,
+          true
+        ) !== 'automations.search'
+      ) {
+        return
+      }
+      event.preventDefault()
+      focusSearch()
+    }
+    const detector = searchDoubleTapRef.current
+    const onTapKey =
+      (type: 'keyDown' | 'keyUp') =>
+      (event: KeyboardEvent): void => {
+        if (!detector) return
+        if (isShortcutRecordingActive()) {
+          detector.reset()
+          return
+        }
+        const overridesNow = keybindingOverridesRef.current
+        if (!hasDoubleTapBinding(['automations.search'], overridesNow)) {
+          detector.reset()
+          return
+        }
+        const detected = detector.process(toModifierDoubleTapEvent(type, event), Date.now())
+        if (
+          detected &&
+          matchDoubleTapAction(detected, ['automations.search'], overridesNow) ===
+            'automations.search'
+        ) {
+          focusSearch()
+        }
+      }
+    const onKeyDownTap = onTapKey('keyDown')
+    const onKeyUpTap = onTapKey('keyUp')
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKeyDownTap)
+    window.addEventListener('keyup', onKeyUpTap)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKeyDownTap)
+      window.removeEventListener('keyup', onKeyUpTap)
+    }
   }, [])
   const mutate = async (
     botName: string,
@@ -15728,6 +17576,15 @@ function AutomationsView(props: {
             <DialogDescription>
               {confirmDelete?.botName} {translate('の自動実行を削除します。実行履歴は残ります。')}</DialogDescription>
           </DialogHeader>
+          <label className="flex items-center gap-2 text-[13px] text-foreground">
+            <input
+              type="checkbox"
+              checked={dontAskAgain}
+              onChange={(event) => setDontAskAgain(event.target.checked)}
+              className="size-4 accent-primary"
+            />
+            {translate('今後表示しない')}
+          </label>
           <DialogFooter>
             <DialogClose asChild>
               <Button variant="outline" size="sm">
@@ -15739,6 +17596,10 @@ function AutomationsView(props: {
               onClick={() => {
                 if (!confirmDelete) return
                 const { botName, schedule } = confirmDelete
+                if (dontAskAgain) {
+                  changeBehavior({ confirmDeleteAutomation: false })
+                  setDontAskAgain(false)
+                }
                 setConfirmDelete(null)
                 void mutate(botName, (schedules) =>
                   schedules
@@ -15811,6 +17672,9 @@ function PromptCacheCountdown(props: {
   )
 }
 
+/** The steer-chord preview hook, built with this bundle's React (batch BN-6). */
+const useSteerChordPreview = createSteerChordPreviewHook({ useEffect, useState })
+
 export default function App(): React.JSX.Element {
   /**
    * Batch S (i18n): subscribing the root re-renders the whole tree
@@ -15822,6 +17686,15 @@ export default function App(): React.JSX.Element {
   const [selected, setSelected] = useState<string | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [name, setName] = useState('')
+  // The creation dialog's submit grammar (batch BN-3, Orca's
+  // NewBotDialog): an empty name is submitted into an invalid
+  // alert that focuses the field, not a silently disabled button;
+  // a create in flight shows its spinner on the button.
+  const [nameInvalid, setNameInvalid] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [createProjectPath, setCreateProjectPath] = useState('')
+  const createNameRef = useRef<HTMLInputElement | null>(null)
+  const createPurposeRef = useRef<HTMLTextAreaElement | null>(null)
   /**
    * The create dialog starts on the owner's default agent (docs-full
    * G5 sharpening): the agent of the last bot they created, kept in
@@ -15970,6 +17843,15 @@ export default function App(): React.JSX.Element {
    * not part of the draft and does not persist.
    */
   const [replyTargets, setReplyTargets] = useState<Record<string, ReplyTarget | null>>({})
+  /**
+   * Each conversation's latest context usage (batch BN-6), keyed
+   * like the chat surfaces: the bot name for the main conversation,
+   * `bot\nchatId` for a side chat. Absent = the session has reported
+   * none and the composer ring hides.
+   */
+  const [contextUsages, setContextUsages] = useState<
+    Record<string, ContextUsageSummary>
+  >({})
   /** The main composer backdrop's inner box (batch AM): scroll sync
    *  is imperative, no re-render per scroll frame. */
   const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
@@ -16002,6 +17884,15 @@ export default function App(): React.JSX.Element {
   const [tickNow, setTickNow] = useState(() => Date.now())
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
   const [loginCode, setLoginCode] = useState('')
+  // Login runs started only to copy their sign-in link (batch
+  // BN-3): their URL event goes to the clipboard, not the browser.
+  const linkCopyTargetsRef = useRef<Set<string>>(new Set())
+  // Per-provider account search + drag reorder (batch BN-3).
+  const [accountQuery, setAccountQuery] = useState<Record<string, string>>({})
+  const [accountDrag, setAccountDrag] = useState<{
+    provider: AgentKind
+    name: string
+  } | null>(null)
   const [approvals, setApprovals] = useState<Record<string, PendingApproval[]>>({})
   const [questions, setQuestions] = useState<Record<string, PendingQuestion[]>>({})
   /**
@@ -16131,6 +18022,9 @@ export default function App(): React.JSX.Element {
   const [groupName, setGroupName] = useState('')
   const [groupMembers, setGroupMembers] = useState<string[]>([])
   const [groupError, setGroupError] = useState<string | null>(null)
+  const [groupQuery, setGroupQuery] = useState('')
+  const [groupFilterUsed, setGroupFilterUsed] = useState(false)
+  const [groupCreating, setGroupCreating] = useState(false)
   /** Decision gates per bot (batch K, F2), for the panel's cards. */
   const [gates, setGates] = useState<Record<string, DecisionGate[]>>({})
   /** The host MCP registry (settings page) and the bot page's skill surface. */
@@ -16407,6 +18301,23 @@ export default function App(): React.JSX.Element {
     )
   )
   const [appFontsUnavailable, setAppFontsUnavailable] = useState(false)
+  /**
+   * The UI zoom level (batch BN-2; Orca's UIZoomControl state):
+   * the preload bridge owns the level (batch R) and every call
+   * returns the level it landed on, so the settings row and the
+   * ⌘= / ⌘- / ⌘0 keys share this mirror. The bridge clamps to
+   * [-3, 3]; Orca's constants allow [-3, 5] (§67).
+   */
+  const [uiZoomLevel, setUiZoomLevel] = useState(0)
+  const stepUiZoom = (direction: 'in' | 'out' | 'reset'): void => {
+    const call =
+      direction === 'in'
+        ? window.manta.zoomIn()
+        : direction === 'out'
+          ? window.manta.zoomOut()
+          : window.manta.zoomReset()
+    void call.then(setUiZoomLevel)
+  }
   const appFontsLoadRef = useRef<Promise<void> | null>(null)
   const appFontsLoadedRef = useRef(false)
   /** The stored language setting (batch S): 'system' follows the OS. */
@@ -16420,6 +18331,19 @@ export default function App(): React.JSX.Element {
   /** The chat behaviour toggles (batch R), shared through context. */
   const [chatBehavior, setChatBehaviorState] =
     useState<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
+  /**
+   * The keybinding overrides (batch BN-7): every dispatch site reads
+   * the same store value, so a rebind on the shortcuts page takes
+   * effect without a restart. The ref feeds the window handler; the
+   * detector is the double-tap half of the same engine.
+   */
+  const keybindingOverrides = useKeybindingOverrides()
+  const keybindingOverridesRef = useRef(keybindingOverrides)
+  keybindingOverridesRef.current = keybindingOverrides
+  const keybindingDoubleTapRef = useRef<ModifierDoubleTapDetector | null>(null)
+  if (!keybindingDoubleTapRef.current) {
+    keybindingDoubleTapRef.current = new ModifierDoubleTapDetector()
+  }
   /** The Bots master switch's current value (batch R). */
   const [botsEnabled, setBotsEnabledState] = useState(true)
   /** The prompt-cache countdown settings (batch R). */
@@ -16460,8 +18384,6 @@ export default function App(): React.JSX.Element {
   const transcriptLengthRef = useRef<Record<string, number>>({})
   /** The previously selected bot, for the divider's switch bookkeeping. */
   const prevSelectedRef = useRef<string | null>(null)
-  /** The appearance page's custom font-family text. */
-  const [appearanceFontCustom, setAppearanceFontCustom] = useState('')
   /** The sidebar's in-place search text; null while search is closed (G7). */
   const [sidebarQuery, setSidebarQuery] = useState<string | null>(null)
   /** Batch AW (SW-10): the Bots header's options menu pins its
@@ -16837,7 +18759,6 @@ export default function App(): React.JSX.Element {
       .getChatAppearance()
       .then((value) => {
         setAppearance(value)
-        setAppearanceFontCustom(value.fontFamily ?? '')
       })
       .catch(() => {
         // Appearance is a preference surface; defaults apply without it.
@@ -17146,6 +19067,14 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
       setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // A settled turn's context usage (batch BN-6): stored per
+      // conversation for the composer ring; nothing renders from
+      // the event itself.
+      if (event.type === 'context_usage') {
+        const key = event.chatId ? `${botName}\n${event.chatId}` : botName
+        setContextUsages((prev) => ({ ...prev, [key]: event.usage }))
+        return
+      }
       // Batch K routing: an event tagged with a side chat or a group
       // thread belongs to that conversation's surface, never the
       // bot's home transcript.
@@ -17763,7 +19692,23 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const off = window.manta.onLoginEvent(({ account, event }) => {
       const key = loginKeyOf(account)
-      if (event.type === 'url') {
+      if (event.type === 'userCode') {
+        setLoginRuns((prev) => {
+          const run = prev[key]
+          if (!run) return prev
+          return { ...prev, [key]: { ...run, userCode: event.code } }
+        })
+      } else if (event.type === 'url') {
+        // A link-copy run (batch BN-3) harvests its URL for the
+        // clipboard instead of opening the browser (main suppressed
+        // the open); the key leaves the set on either event.
+        if (linkCopyTargetsRef.current.has(key)) {
+          linkCopyTargetsRef.current.delete(key)
+          void navigator.clipboard
+            .writeText(event.url)
+            .then(() => toast.success(translate('リンクをコピーしました')))
+            .catch(() => toast.error(translate('コピーできませんでした')))
+        }
         setLoginRuns((prev) => {
           const run =
             prev[key] ??
@@ -17778,6 +19723,7 @@ export default function App(): React.JSX.Element {
           return { ...prev, [key]: { ...run, url: event.url } }
         })
       } else if (event.type === 'done') {
+        linkCopyTargetsRef.current.delete(key)
         setLoginRuns((prev) => {
           const run =
             prev[key] ??
@@ -18501,7 +20447,10 @@ export default function App(): React.JSX.Element {
   const chatAppearanceStyle: React.CSSProperties | undefined = appearance
     ? ({
         ...(appearance.fontFamily
-          ? { '--chat-font-family': appearance.fontFamily }
+          ? // Orca's native-chat appearance style builds the stack
+            // with the app font fallbacks (BN-2); the raw family was
+            // applied as-is before.
+            { '--chat-font-family': buildAppFontFamily(appearance.fontFamily) }
           : {}),
         '--chat-font-size': `${appearance.fontSize}px`,
         '--chat-code-font-size': `${appearance.codeFontSize}px`,
@@ -18864,8 +20813,18 @@ export default function App(): React.JSX.Element {
   }, [createEffort, createEffortOptions])
 
   const handleCreate = async (): Promise<void> => {
+    // An empty name submits into the invalid state and focuses the
+    // field (batch BN-3) — in import mode the candidate supplies
+    // the name, so the check is create-mode only.
+    if (createMode === 'create' && !name.trim()) {
+      setNameInvalid(true)
+      createNameRef.current?.focus()
+      return
+    }
+    setNameInvalid(false)
     setError(null)
     setImportError(null)
+    setCreating(true)
     try {
       if (createMode === 'import') {
         if (!selectedImport) {
@@ -18923,8 +20882,24 @@ export default function App(): React.JSX.Element {
           // See above: creation itself already succeeded.
         }
       }
+      if (createProjectPath.trim() && createMode === 'create') {
+        // The dialog's project field (batch BN-3) lands the same way
+        // the template's schedule does: after creation, through the
+        // settings page's own write, as the bot's default project.
+        try {
+          await window.manta.setBotProjects(
+            bot.name,
+            [{ path: createProjectPath.trim() }],
+            createProjectPath.trim()
+          )
+        } catch {
+          // Creation itself already succeeded; the project can be
+          // added from settings.
+        }
+      }
       setName('')
       setPurpose('')
+      setCreateProjectPath('')
       setCreateModel('')
       setCreateEffort('')
       setAppliedTemplate(null)
@@ -18953,6 +20928,8 @@ export default function App(): React.JSX.Element {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -19006,9 +20983,6 @@ export default function App(): React.JSX.Element {
     try {
       const next = await window.manta.setChatAppearance(patch)
       setAppearance(next)
-      if (patch.fontFamily !== undefined) {
-        setAppearanceFontCustom(next.fontFamily ?? '')
-      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
@@ -19187,7 +21161,8 @@ export default function App(): React.JSX.Element {
         url: null,
         message: null,
         ok: null,
-        startedByBot
+        startedByBot,
+        userCode: null
       }
     }))
   }
@@ -19274,6 +21249,29 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /**
+   * Copy a sign-in link (batch BN-3, Orca's ClaudeSignInLinkMenu):
+   * start the account's login in link-only mode — main publishes
+   * the URL without opening the browser, and the login-event
+   * handler copies it (see linkCopyTargetsRef).
+   */
+  const handleCopySignInLink = async (account: AccountSummary): Promise<void> => {
+    const target: LoginTarget = { provider: account.provider, name: account.name }
+    if (loginRuns[loginKeyOf(target)]?.active) {
+      focusLoginPanel(target)
+      return
+    }
+    linkCopyTargetsRef.current.add(loginKeyOf(target))
+    beginLoginRun(target, null)
+    focusLoginPanel(target)
+    try {
+      await window.manta.startAccountLogin(target, { linkOnly: true })
+    } catch (err) {
+      linkCopyTargetsRef.current.delete(loginKeyOf(target))
+      failLoginRun(target, err instanceof Error ? err.message : String(err))
+    }
+  }
+
   /** Re-run one account's config mirror (batch L, F3) and refresh the list. */
   const handleRefreshAccountConfig = async (account: AccountSummary): Promise<void> => {
     try {
@@ -19355,22 +21353,27 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleSaveModel = async (): Promise<void> => {
+  // Model and effort commit on pick (batch BN-3, Orca's
+  // BotAgentSettings): the select's pick IS the save — no Save
+  // button trails the control.
+  const handleSaveModel = async (value: string): Promise<void> => {
     if (!current) return
+    setSettingsModel(value)
     setSettingsError(null)
     try {
-      await window.manta.setBotModel(current.name, settingsModel.trim() || null)
+      await window.manta.setBotModel(current.name, value.trim() || null)
       await refresh()
     } catch (err) {
       settingsFail(err)
     }
   }
 
-  const handleSaveEffort = async (): Promise<void> => {
+  const handleSaveEffort = async (value: string): Promise<void> => {
     if (!current) return
+    setSettingsEffort(value)
     setSettingsError(null)
     try {
-      await window.manta.setBotEffort(current.name, settingsEffort || null)
+      await window.manta.setBotEffort(current.name, value || null)
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -19756,6 +21759,18 @@ export default function App(): React.JSX.Element {
       setMemory((prev) => ({ ...prev, [botName]: result.memory }))
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** The memory page's quick-add (batch BN-3): an owner change on the record. */
+  const handleMemoryAdd = async (text: string): Promise<void> => {
+    if (!current) return
+    const botName = current.name
+    try {
+      const surface = await window.manta.addBotMemoryFact(botName, text)
+      setMemory((prev) => ({ ...prev, [botName]: surface }))
+    } catch {
+      // The list keeps showing the last known surface.
     }
   }
 
@@ -20170,6 +22185,39 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  // The custom expression's live status (batch BN-3): while the
+  // inline form carries a custom expression, a debounced precheck
+  // keeps the status line current. Only expression-shaped verdicts
+  // and successes land here — the 検証 button still owns the full
+  // form's errors. Guarded to the settings view's lifetime by the
+  // form state itself (the form unmounts with the page).
+  const schedExpressionRef = useRef(schedExpression)
+  schedExpressionRef.current = schedExpression
+  useEffect(() => {
+    if (schedKind !== 'custom') return
+    if (!current || !schedName.trim() || !schedPrompt.trim()) return
+    const botName = current.name
+    const timer = setTimeout(() => {
+      const input = buildScheduleFormInput()
+      if (!input) return
+      void window.manta
+        .precheckSchedule(botName, input)
+        .then((result) => {
+          if (schedExpressionRef.current !== schedExpression) return
+          if (result.ok || isExpressionPrecheckError(result.error)) {
+            setSchedPrecheck(result)
+          }
+        })
+        .catch(() => {
+          // A failed live check stays silent; the button reports.
+        })
+    }, 500)
+    return () => clearTimeout(timer)
+    // buildScheduleFormInput reads the whole form state; the
+    // expression and kind are the live-status triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [schedExpression, schedKind, schedName, schedPrompt, current?.name])
+
   /** Run one schedule immediately (cadence untouched); errors surface in the settings list. */
   const handleRunScheduleNow = async (id: string): Promise<void> => {
     if (!current) return
@@ -20525,6 +22573,12 @@ export default function App(): React.JSX.Element {
     void loadCatalog(current.name)
   }
 
+  const handleComposerMode = async (choice: string | null): Promise<void> => {
+    if (!current) return
+    await window.manta.setSessionMode(current.name, choice)
+    void loadCatalog(current.name)
+  }
+
   // -----------------------------------------------------------------
   // Prompt history recall (batch F, D5): Up/Down step through this
   // bot's own sent prompts — derived from the visible conversation
@@ -20577,75 +22631,225 @@ export default function App(): React.JSX.Element {
   }
 
   // -----------------------------------------------------------------
-  // The slash picker (batch F, D4): while the draft is a lone first
-  // token starting with '/', offer host commands, this bot's skills,
-  // and the agent's commands — filtered by the typed prefix.
+  // The slash picker (batch F, D4; triggers, ranking and grouping
+  // batch BN-6, Orca's grammar): a leading '/' token (the whole
+  // draft, caret at the end) offers host commands, the agent's
+  // commands and this bot's skills — a pick there dispatches or
+  // replaces the draft, as before. A mid-prompt '/' token after
+  // whitespace offers the same rows insert-only: the pick replaces
+  // the token at the caret and dispatches nothing. Rows rank across
+  // all sections at once (exact < prefix < includes < subsequence <
+  // description), and the highlight starts at the best rank.
   // -----------------------------------------------------------------
-  const slashQuery = /^\/(\S*)$/.exec(draft)
-  const slashItems: SlashPickerItem[] = (() => {
-    if (!current || !slashQuery) return []
-    const query = (slashQuery[1] ?? '').toLowerCase()
+  /** The main textarea's caret: both pickers key off the token ending at it. */
+  const [mainCaret, setMainCaret] = useState(0)
+  const beforeMainCaret = draft.slice(0, mainCaret)
+  const leadingSlash =
+    mainCaret >= draft.length ? LEADING_SLASH_TRIGGER.exec(draft) : null
+  const midSlash = leadingSlash ? null : MID_PROMPT_SLASH_TRIGGER.exec(beforeMainCaret)
+  const slashTrigger = leadingSlash
+    ? { kind: 'leading' as const, query: leadingSlash[1] ?? '', key: `leading:${mainCaret}` }
+    : midSlash
+      ? {
+          kind: 'mid' as const,
+          query: (midSlash[1] ?? '').replace(/^skill:/, ''),
+          key: `mid:${mainCaret - (midSlash[0] ?? '').length}`
+        }
+      : null
+  const slashCandidates: SlashPickerItem[] = (() => {
+    if (!current || !slashTrigger) return []
     const items: SlashPickerItem[] = []
+    let commandCount = 0
     for (const command of hostSlashCommands()) {
-      if (command.name.startsWith(query)) {
-        items.push({
-          key: `host-${command.name}`,
-          label: `/${command.name}`,
-          description: command.description,
-          section: translate('コマンド'),
-          action: { kind: 'host', name: command.name }
-        })
-      }
-    }
-    for (const skill of currentCatalog?.skills ?? []) {
-      if (skill.name.toLowerCase().includes(query)) {
-        items.push({
-          key: `skill-${skill.name}`,
-          label: skill.invoke,
-          description: skill.description,
-          section: translate('スキル'),
-          action: { kind: 'insert', text: `${skill.invoke} ` }
-        })
-      }
+      if (commandCount >= 50) break
+      commandCount++
+      items.push({
+        key: `host-${command.name}`,
+        name: command.name,
+        label: `/${command.name}`,
+        description: command.description,
+        section: translate('コマンド'),
+        action: { kind: 'host', name: command.name }
+      })
     }
     const agentCommands =
       currentCatalog && currentCatalog.commands.length > 0
         ? currentCatalog.commands
         : (AGENT_SLASH_COMMANDS[current.agent] ?? [])
     for (const command of agentCommands) {
-      if (!command.name.toLowerCase().startsWith(query)) continue
+      if (commandCount >= 50) break
       if (hostSlashCommands().some((c) => c.name === command.name)) continue
+      commandCount++
       items.push({
         key: `agent-${command.name}`,
+        name: command.name,
         label: `/${command.name}`,
         description: command.description,
         section: translate('エージェント'),
         action: { kind: 'insert', text: `/${command.name} ` }
       })
     }
+    let skillCount = 0
+    for (const skill of currentCatalog?.skills ?? []) {
+      if (skillCount >= 500) break
+      skillCount++
+      items.push({
+        key: `skill-${skill.name}`,
+        name: skill.name,
+        label: skill.invoke,
+        description: skill.description,
+        section: translate('スキル'),
+        action: { kind: 'insert', text: `${skill.invoke} ` }
+      })
+    }
     return items
   })()
-  /** The draft the owner dismissed the slash picker for (Escape). */
-  const [slashDismissed, setSlashDismissed] = useState<string | null>(null)
+  const slashItems = rankPickerItems(
+    slashCandidates.map((item, stableOrder) => ({ item, stableOrder })),
+    slashTrigger?.query ?? ''
+  )
+  /** The trigger the owner dismissed with Escape, by position — typing on reopens the picker. */
+  const [slashDismissedKey, setSlashDismissedKey] = useState<string | null>(null)
   const slashOpen =
-    slashItems.length > 0 && !current?.paused && slashDismissed !== draft
+    slashItems.length > 0 &&
+    !current?.paused &&
+    slashTrigger !== null &&
+    slashDismissedKey !== slashTrigger.key
+
+  // -----------------------------------------------------------------
+  // The @ file picker (batch BN-6): a bot holds no project
+  // workspace, so the main composer's @ menu honestly offers the
+  // bot folder's own files — the references a prompt here can
+  // actually mean. A pick inserts Orca's file-reference token
+  // (@path, quoted when the path needs it) at the caret.
+  // -----------------------------------------------------------------
+  const mentionTrigger =
+    !slashTrigger && current ? matchMentionTrigger(beforeMainCaret) : null
+  const [botFiles, setBotFiles] = useState<Record<string, string[]>>({})
+  useEffect(() => {
+    if (!mentionTrigger || !current) return
+    const botName = current.name
+    if (botFiles[botName]) return
+    void window.manta
+      .listBotFiles(botName)
+      .then((files) => setBotFiles((prev) => ({ ...prev, [botName]: files })))
+      .catch(() => {})
+  }, [mentionTrigger, current, botFiles])
+  const mentionItems: string[] = (() => {
+    if (!mentionTrigger || !current) return []
+    const query = mentionTrigger.query
+    const ranked: { path: string; rank: number; order: number }[] = []
+    ;(botFiles[current.name] ?? []).forEach((path, order) => {
+      const rank = pickerMatchRank({ name: path }, query)
+      if (rank !== null) ranked.push({ path, rank, order })
+    })
+    return ranked
+      .sort((a, b) => a.rank - b.rank || a.order - b.order)
+      .slice(0, 50)
+      .map((entry) => entry.path)
+  })()
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [mentionDismissedKey, setMentionDismissedKey] = useState<string | null>(null)
+  const mentionKey = mentionTrigger ? `@:${mentionTrigger.start}` : null
+  const mentionOpen =
+    mentionItems.length > 0 && !current?.paused && mentionDismissedKey !== mentionKey
+  useEffect(() => {
+    setMentionIndex(0)
+  }, [mentionTrigger?.query])
 
   /** IME composition ownership for the composer (ported helper). */
   const ime = useImeEnterGestureOwnership()
 
   useEffect(() => {
-    setSlashIndex(0)
-  }, [draft])
+    if (slashTrigger) {
+      setSlashIndex(preferredPickerIndex(slashItems, slashTrigger.query))
+    }
+    // The items are recomputed with the query; only the query keys the reset.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slashTrigger?.query])
+
+  /** Restore the textarea's caret after a pick rewrote the draft around it. */
+  const restoreMainCaret = (caret: number): void => {
+    requestAnimationFrame(() => {
+      const el = mainTextareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(caret, caret)
+      }
+    })
+  }
 
   const pickSlashItem = (item: SlashPickerItem): void => {
+    if (slashTrigger?.kind === 'mid') {
+      // A mid-prompt pick only inserts (Orca's rule): the token at
+      // the caret is replaced, the rest of the draft is untouched,
+      // and nothing dispatches from here — a host command inserts
+      // its token instead of running.
+      const token =
+        item.action.kind === 'insert'
+          ? item.action.text.trimEnd()
+          : `/${item.action.name}`
+      const applied = applySlashSuggestion(draft, mainCaret, token)
+      setDraft(applied.draft)
+      setMainCaret(applied.caret)
+      restoreMainCaret(applied.caret)
+      return
+    }
     if (item.action.kind === 'host') {
       setDraft('')
       recallRef.current = null
       void runHostCommand(item.action.name, '')
     } else {
       setDraft(item.action.text)
+      setMainCaret(item.action.text.length)
     }
   }
+
+  const pickMentionItem = (path: string): void => {
+    const applied = applyMentionSuggestion(
+      draft,
+      mainCaret,
+      formatFileReference(path)
+    )
+    setDraft(applied.draft)
+    setMainCaret(applied.caret)
+    restoreMainCaret(applied.caret)
+  }
+
+  // -----------------------------------------------------------------
+  // The steer chord (batch BN-6): while Cmd/Ctrl is held alone, the
+  // Send button previews what Cmd/Ctrl+Enter would do — steer the
+  // draft into the running turn, or, on an empty composer, steer the
+  // head queued card in now. Clicking the button while the preview
+  // shows runs the preview instead of the plain send.
+  // -----------------------------------------------------------------
+  const composerRootRef = useRef<HTMLDivElement | null>(null)
+  const steerHeadItem = currentQueue.held ? undefined : currentQueue.items[0]
+  const chordKeyIsMac = /mac/i.test(
+    (navigator as Navigator & { userAgentData?: { platform?: string } })
+      .userAgentData?.platform ??
+      navigator.platform ??
+      ''
+  )
+  const steerChord = useSteerChordPreview(
+    composerRootRef,
+    {
+      alternateSend: currentBusy ? 'steer' : undefined,
+      hasDraft: Boolean(draft.trim()),
+      chordSteersHead: currentBusy
+    },
+    steerHeadItem
+      ? () => {
+          void handleSteerQueued(steerHeadItem.id)
+          return true
+        }
+      : undefined,
+    () => {
+      void handleSteerSend()
+    },
+    slashOpen || mentionOpen,
+    chordKeyIsMac ? 'Meta' : 'Control'
+  )
 
   const toggleTool = (botName: string, id: string): void => {
     setMessages((prev) => ({
@@ -21068,11 +23272,11 @@ export default function App(): React.JSX.Element {
       // AU): the ask carries its bot, and resolution is the room's
       // own path — the scoped handlers the room view itself uses.
       if (ask.surface === 'group' && ask.botName)
-        void handleScopedApproval(ask.botName, ask.requestId, decision)
-      else if (ask.surface === 'home') void handleApproval(ask.requestId, decision)
+        return handleScopedApproval(ask.botName, ask.requestId, decision)
+      else if (ask.surface === 'home') return handleApproval(ask.requestId, decision)
       else if (ask.surface === 'worker')
-        void handleWorkerApproval(current.name, ask.requestId, decision)
-      else void handleScopedApproval(current.name, ask.requestId, decision)
+        return handleWorkerApproval(current.name, ask.requestId, decision)
+      else return handleScopedApproval(current.name, ask.requestId, decision)
     },
     onAnswer: (ask, answers) => {
       if (!current || !ask.requestId) return
@@ -21365,73 +23569,130 @@ export default function App(): React.JSX.Element {
   }
 
   /**
-   * The fixed keybindings (batch R; Orca's §24 set): Cmd+, opens
-   * Settings, Cmd+B toggles the left sidebar, `a` toggles the right
-   * Bot panel, and Cmd+= / Cmd+- / Cmd+0 step the window zoom. The
-   * bare `a` never fires while the owner is typing.
+   * The window keybindings (batch R's fixed set, batch BN-7's
+   * engine): the chords live in the shared catalog
+   * (src/shared/keybindings.ts) and the owner rebinds them on the
+   * shortcuts settings page; this handler only dispatches. The
+   * defaults are the batch R set — Mod+, opens Settings, Mod+B
+   * toggles the left sidebar, bare `a` toggles the right Bot panel,
+   * Mod+= / Mod+- / Mod+0 step the window zoom, and Ctrl+Tab /
+   * Ctrl+Shift+Tab cycle the conversation tabs. Bare bindings never
+   * fire while the owner is typing, and nothing fires while the
+   * shortcuts page is recording a chord.
    */
   useEffect(() => {
+    const TAB_ACTIONS: readonly KeybindingActionId[] = ['tab.cycleNext', 'tab.cyclePrevious']
+    const WINDOW_ACTIONS: readonly KeybindingActionId[] = [
+      'app.settings',
+      'sidebar.left.toggle',
+      'sidebar.right.toggle',
+      'zoom.in',
+      'zoom.out',
+      'zoom.reset'
+    ]
+    const runAction = (action: KeybindingActionId, event: KeyboardEvent): void => {
+      switch (action) {
+        case 'tab.cycleNext':
+        case 'tab.cyclePrevious': {
+          // Conversation-tab cycling (batch AG, AE #10): walk the
+          // selected bot's strip in strip order, wrapping at the ends.
+          if (view !== 'chat') return
+          const botName = selectedRef.current
+          if (!botName) return
+          event.preventDefault()
+          activateTab(
+            botName,
+            cycleConversationTab(
+              openTabsRef.current[botName] ?? [],
+              activeTabRef.current,
+              action === 'tab.cycleNext' ? 1 : -1
+            )
+          )
+          return
+        }
+        case 'app.settings':
+          event.preventDefault()
+          setView('settings')
+          return
+        case 'sidebar.left.toggle':
+          event.preventDefault()
+          setSidebarHidden((hidden) => !hidden)
+          return
+        case 'zoom.in':
+          event.preventDefault()
+          stepUiZoom('in')
+          return
+        case 'zoom.out':
+          event.preventDefault()
+          stepUiZoom('out')
+          return
+        case 'zoom.reset':
+          event.preventDefault()
+          stepUiZoom('reset')
+          return
+        case 'sidebar.right.toggle':
+          if (current) {
+            setPanelOpen(current.name, panelClosed.includes(current.name))
+          }
+          return
+      }
+    }
     const onKey = (event: KeyboardEvent): void => {
+      if (isShortcutRecordingActive()) return
       const target = event.target as HTMLElement | null
       const typing =
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
         (target?.isContentEditable ?? false)
-      if (
-        event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        event.key === 'Tab' &&
-        view === 'chat'
-      ) {
-        // Conversation-tab cycling (batch AG, AE #10): Ctrl+Tab /
-        // Ctrl+Shift+Tab walk the selected bot's strip in strip
-        // order, wrapping at the ends — composer focus included,
-        // so the key is claimed before anything else sees it.
-        const botName = selectedRef.current
-        if (!botName) return
-        event.preventDefault()
-        activateTab(
-          botName,
-          cycleConversationTab(
-            openTabsRef.current[botName] ?? [],
-            activeTabRef.current,
-            event.shiftKey ? -1 : 1
-          )
-        )
+      const overridesNow = keybindingOverridesRef.current
+      // Tab cycling first (batch AG): composer focus included, so
+      // the chord is claimed before anything else sees it — in the
+      // chat view only, as before.
+      const tabAction = matchKeybindingAction(event, TAB_ACTIONS, overridesNow, true)
+      if (tabAction && view === 'chat' && selectedRef.current) {
+        runAction(tabAction, event)
         return
       }
-      if ((event.metaKey || event.ctrlKey) && event.key === ',') {
-        event.preventDefault()
-        setView('settings')
-        return
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
-        event.preventDefault()
-        setSidebarHidden((hidden) => !hidden)
-        return
-      }
-      if ((event.metaKey || event.ctrlKey) && (event.key === '=' || event.key === '+')) {
-        event.preventDefault()
-        void window.manta.zoomIn()
-        return
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key === '-') {
-        event.preventDefault()
-        void window.manta.zoomOut()
-        return
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key === '0') {
-        event.preventDefault()
-        void window.manta.zoomReset()
-        return
-      }
-      if (!typing && !event.metaKey && !event.ctrlKey && event.key === 'a' && current) {
-        setPanelOpen(current.name, panelClosed.includes(current.name))
+      const action = matchKeybindingAction(event, WINDOW_ACTIONS, overridesNow, !typing)
+      if (action) {
+        runAction(action, event)
       }
     }
+    // The double-tap half: fed only while some effective binding for
+    // these actions is a double-tap (the detector idles otherwise).
+    const detector = keybindingDoubleTapRef.current
+    const onTapKey =
+      (type: 'keyDown' | 'keyUp') =>
+      (event: KeyboardEvent): void => {
+        if (!detector) return
+        if (isShortcutRecordingActive()) {
+          detector.reset()
+          return
+        }
+        const overridesNow = keybindingOverridesRef.current
+        const actions = [...TAB_ACTIONS, ...WINDOW_ACTIONS]
+        if (!hasDoubleTapBinding(actions, overridesNow)) {
+          detector.reset()
+          return
+        }
+        const detected = detector.process(toModifierDoubleTapEvent(type, event), Date.now())
+        if (detected) {
+          const action = matchDoubleTapAction(detected, actions, overridesNow)
+          if (action) {
+            runAction(action, event)
+          }
+        }
+      }
+    const onKeyDownTap = onTapKey('keyDown')
+    const onKeyUpTap = onTapKey('keyUp')
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKeyDownTap)
+    window.addEventListener('keyup', onKeyUpTap)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKeyDownTap)
+      window.removeEventListener('keyup', onKeyUpTap)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.name, panelClosed, view])
 
@@ -21770,7 +24031,7 @@ export default function App(): React.JSX.Element {
         <FormSelect
           className="w-44"
           value={settingsModel}
-          onValueChange={setSettingsModel}
+          onValueChange={(value) => void handleSaveModel(value)}
           options={[
             { value: '', label: translate('デフォルト（エージェント標準）') },
             ...(catalogs[current.name]?.models ?? []).map((model) => ({
@@ -21785,13 +24046,6 @@ export default function App(): React.JSX.Element {
               : [])
           ]}
         />
-        <Button
-          size="xs"
-          variant="secondary"
-          onClick={() => void handleSaveModel()}
-          disabled={settingsModel.trim() === (current.model ?? '')}
-        >
-          {translate('保存')}</Button>
         </>)}
       />
       {catalogs[current.name]?.modelFallback && (
@@ -21813,7 +24067,7 @@ export default function App(): React.JSX.Element {
             <FormSelect
               className="w-44"
               value={settingsEffort}
-              onValueChange={setSettingsEffort}
+              onValueChange={(value) => void handleSaveEffort(value)}
               options={[
                 { value: '', label: translate('デフォルト（モデルの標準）') },
                 ...(catalogs[current.name]?.efforts ?? []).map(
@@ -21830,13 +24084,6 @@ export default function App(): React.JSX.Element {
                   : [])
               ]}
             />
-            <Button
-              size="xs"
-              variant="secondary"
-              onClick={() => void handleSaveEffort()}
-              disabled={settingsEffort === (current.effort ?? '')}
-            >
-              {translate('保存')}</Button>
           </>
         ) : (
           <span className="text-[13px] text-muted-foreground">
@@ -21844,7 +24091,7 @@ export default function App(): React.JSX.Element {
         )}
         </>)}
       />
-      <SettingsInsetRow title={translate('アカウント')} detail={translate('この Bot が使うログイン')} end={(<>
+      <SettingsInsetRow title={translate('アカウント')} detail={translate('この Bot が使うログイン。変更すると実行中のセッションは破棄されます')} wrapDetail end={(<>
         <FormSelect
           className="w-44"
           value={current.account}
@@ -21921,6 +24168,16 @@ export default function App(): React.JSX.Element {
         />
         <Button
           size="xs"
+          variant="outline"
+          onClick={() => {
+            void window.manta.pickFolder().then((path) => {
+              if (path) setProjectPath(path)
+            })
+          }}
+        >
+          {translate('フォルダーを選ぶ')}</Button>
+        <Button
+          size="xs"
           variant="secondary"
           onClick={() => void handleAddProject()}
           disabled={!projectPath.trim()}
@@ -21958,10 +24215,11 @@ export default function App(): React.JSX.Element {
       )}
       <div data-settings-row="" className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Input
+          <ImeInput
             className="min-w-44 flex-1"
             value={workerName}
             onChange={(e) => setWorkerName(e.target.value)}
+            maxLength={64}
             placeholder={translate('ワーカー名')}
           />
           <FormSelect
@@ -22211,20 +24469,63 @@ export default function App(): React.JSX.Element {
           {(schedKind === 'daily' ||
             schedKind === 'weekdays' ||
             schedKind === 'weekly') && (
-            <Input
-              className="w-28"
-              type="time"
-              value={schedTime}
-              onChange={(e) => setSchedTime(e.target.value)}
+            <AutomationTimeField
+              className="w-44"
+              time={schedTime}
+              onTimeChange={setSchedTime}
             />
           )}
           {schedKind === 'custom' && (
-            <Input
-              className="w-64"
-              value={schedExpression}
-              onChange={(e) => setSchedExpression(e.target.value)}
-              placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
-            />
+            <div className="flex min-w-0 flex-col gap-1">
+              <Input
+                className="w-64"
+                value={schedExpression}
+                onChange={(e) => setSchedExpression(e.target.value)}
+                placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
+              />
+              {/* The expression's live reading (batch BN-3, Orca's
+                  AutomationCustomCronPanel): five field chips echo
+                  the cron shape as typed, and the status line
+                  carries the scheduler's own verdict — the chips
+                  alone never claim validity. */}
+              {scheduleExpressionShape(schedExpression).kind === 'cron' && (
+                <div className="flex flex-wrap gap-1">
+                  {scheduleExpressionShape(schedExpression).kind === 'cron' &&
+                    (
+                      scheduleExpressionShape(schedExpression) as {
+                        kind: 'cron'
+                        fields: [string, string, string, string, string]
+                      }
+                    ).fields.map((field, index) => (
+                      <span
+                        key={index}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                      >
+                        {
+                          [
+                            translate('分'),
+                            translate('時'),
+                            translate('日'),
+                            translate('月'),
+                            translate('曜日')
+                          ][index]
+                        }
+                        {': '}
+                        <span className="font-mono text-foreground">{field}</span>
+                      </span>
+                    ))}
+                </div>
+              )}
+              <div aria-live="polite" className="text-xs text-muted-foreground">
+                {scheduleExpressionShape(schedExpression).kind === 'empty'
+                  ? translate('5 項目の cron 式を入力してください')
+                  : schedPrecheck && !schedPrecheck.ok && isExpressionPrecheckError(schedPrecheck.error)
+                    ? schedPrecheck.error
+                    : schedPrecheck?.ok
+                      ? translate('次回：{value}', { value: schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : translate('（なし）') })
+                      : null}
+              </div>
+            </div>
           )}
           {(schedKind === 'daily' ||
             schedKind === 'weekdays' ||
@@ -22256,9 +24557,10 @@ export default function App(): React.JSX.Element {
             />
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <Input
-            className="flex-1"
+        <div className="flex items-start gap-2">
+          <Textarea
+            className="min-w-0 flex-1 resize-none"
+            rows={2}
             value={schedPrompt}
             onChange={(e) => setSchedPrompt(e.target.value)}
             placeholder={translate('実行するプロンプト')}
@@ -22279,7 +24581,7 @@ export default function App(): React.JSX.Element {
           >
             {translate('スケジュールを追加')}</Button>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-start gap-2">
           <FormSelect
             size="sm"
             value={schedModel}
@@ -22287,8 +24589,9 @@ export default function App(): React.JSX.Element {
             options={schedModelOptions}
             title={translate('このスケジュールの実行に使うモデル')}
           />
-          <Input
-            className="min-w-48 flex-1"
+          <Textarea
+            className="min-w-48 flex-1 resize-none"
+            rows={2}
             value={schedExtraArgs}
             onChange={(e) => setSchedExtraArgs(e.target.value)}
             placeholder={translate('追加のエージェント引数（任意）')}
@@ -22298,16 +24601,21 @@ export default function App(): React.JSX.Element {
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] text-foreground">
             {translate('取りこぼしの猶予')}</span>
-          <Input
-            className="w-24"
-            value={schedGrace}
-            onChange={(e) => setSchedGrace(e.target.value)}
-            placeholder="720"
-            inputMode="numeric"
+          <FormSelect
+            size="sm"
+            value={schedGrace || '720'}
+            onValueChange={setSchedGrace}
+            options={[
+              { value: '0', label: translate('猶予なし') },
+              { value: '30', label: translate('30 分') },
+              { value: '60', label: translate('1 時間') },
+              { value: '180', label: translate('3 時間') },
+              { value: '720', label: translate('12 時間') },
+              { value: '1440', label: translate('24 時間') },
+              { value: '2880', label: translate('48 時間') }
+            ]}
             aria-label={translate('取りこぼしの猶予（分）')}
           />
-          <span className="text-[13px] text-muted-foreground">
-            {translate('分（空欄 = 720 分）')}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] text-foreground">
@@ -22393,45 +24701,68 @@ export default function App(): React.JSX.Element {
             choice === 'own'
               ? Settings
               : PERMISSION_MODE_ICONS[choice as PermissionMode]
+          // The whole row is the radio (batch BN-3, Orca's
+          // BotGeneralSettings radiogroup): roving tabindex, the
+          // arrow keys move focus AND select, and the active row
+          // carries a check mark. The rows stay direct children of
+          // the inset group so its hairlines keep working.
           return (
-            <SettingsInsetRow
+            <button
               key={choice}
-              title={
-                choice === 'own'
-                  ? translate('チャットの既定と同じ')
-                  : PERMISSION_MODE_LABELS[choice as PermissionMode]
-              }
-              detail={
-                choice === 'own'
-                  ? botPermissionDefaultDetail(current.agent, chatPermission, chatPermissionLoaded)
-                  : permissionModeDescriptions()[choice as PermissionMode]
-              }
-              wrapDetail
-              end={(<>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={active}
-                aria-label={
+              type="button"
+              role="radio"
+              aria-checked={active}
+              data-inset-row=""
+              data-row-icon=""
+              data-permission-choice={choice}
+              tabIndex={active ? 0 : -1}
+              onClick={() => void handleSetBotPermission(choice)}
+              onKeyDown={(event) => {
+                const keys = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft']
+                if (!keys.includes(event.key)) return
+                event.preventDefault()
+                const radios = Array.from(
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLElement>(
+                    '[data-permission-choice]'
+                  ) ?? []
+                )
+                const index = radios.indexOf(event.currentTarget)
+                if (index === -1 || radios.length === 0) return
+                const delta =
+                  event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1
+                const next = radios[(index + delta + radios.length) % radios.length]
+                next?.focus()
+                next?.click()
+              }}
+              className={cn(
+                INSET_ROW,
+                'transition-colors hover:bg-accent/60 focus-visible:bg-accent/60'
+              )}
+            >
+              <InsetRowText
+                icon={
+                  <span
+                    className={cn(
+                      choice === 'full-access' && !active && 'text-destructive'
+                    )}
+                  >
+                    <Icon className="size-4" />
+                  </span>
+                }
+                title={
                   choice === 'own'
                     ? translate('チャットの既定と同じ')
                     : PERMISSION_MODE_LABELS[choice as PermissionMode]
                 }
-                onClick={() => void handleSetBotPermission(choice)}
-                className={cn(
-                  'flex size-7 items-center justify-center rounded-full border',
-                  active
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'border-border text-muted-foreground hover:bg-foreground/5',
-                  choice === 'full-access' &&
-                    !active &&
-                    'text-destructive'
-                )}
-              >
-                <Icon className="size-3.5" />
-              </button>
-              </>)}
-            />
+                detail={
+                  choice === 'own'
+                    ? botPermissionDefaultDetail(current.agent, chatPermission, chatPermissionLoaded)
+                    : permissionModeDescriptions()[choice as PermissionMode]
+                }
+                wrapDetail
+              />
+              {active && <Check className="size-4 shrink-0" />}
+            </button>
           )
         }
       )}
@@ -22521,6 +24852,21 @@ export default function App(): React.JSX.Element {
           </>)}
         />
       ))}
+        {/* The mute switch sits on the settings root too (batch
+            BN-3, Orca's BotSettingsRoot): one switch silences every
+            kind at once, through the same write the row menu uses. */}
+        <SettingsInsetRow
+          title={translate('通知をミュート')}
+          detail={translate('すべての通知を止めます')}
+          wrapDetail
+          end={(<>
+          <BotSettingsSwitch
+            checked={current.notificationsMuted}
+            onCheckedChange={() => void handleToggleMuted(current)}
+            aria-label={translate('通知をミュート')}
+          />
+          </>)}
+        />
       </SettingsInsetGroup>
     )
 
@@ -22547,6 +24893,11 @@ export default function App(): React.JSX.Element {
               )}
             >
               {tab === 'facts' ? translate('覚えていること') : translate('履歴')}
+              {tab === 'facts' && (currentMemory?.facts.length ?? 0) > 0 && (
+                <span className="ml-1.5 rounded-full bg-foreground/10 px-1.5 text-[11px] tabular-nums text-muted-foreground">
+                  {currentMemory?.facts.length}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -22559,6 +24910,7 @@ export default function App(): React.JSX.Element {
         surface={currentMemory}
         onForget={(fact) => void handleMemoryForget(fact)}
         onEdit={(fact, newText) => void handleMemoryEdit(fact, newText)}
+        onAdd={(text) => void handleMemoryAdd(text)}
       />
             </div>
           </SettingsInsetGroup>
@@ -22610,7 +24962,9 @@ export default function App(): React.JSX.Element {
       <SettingsInsetRow
         title={translate('自動で整理する')}
         detail={
-          currentUpkeep?.lastError
+          currentUpkeep?.autoOff
+            ? translate('失敗が {value} 回続いたため、自動でオフになりました', { value: currentUpkeep.consecutiveFailures })
+            : currentUpkeep?.lastError
             ? translate('前回の整理でエラーがありました：{lastError}', { lastError: currentUpkeep.lastError })
             : currentUpkeep?.last
               ? currentUpkeep.last.learned !== undefined ||
@@ -23408,6 +25762,9 @@ export default function App(): React.JSX.Element {
 
   return (
     <ChatBehaviorContext.Provider value={chatBehavior}>
+    <ChatBehaviorChangeContext.Provider
+      value={(patch) => void handleChatBehaviorChange(patch)}
+    >
     <UsageDisplayContext.Provider
       value={{ display: usageDisplay, onChangeDisplay: handleUsageDisplayChange }}
     >
@@ -23512,6 +25869,7 @@ export default function App(): React.JSX.Element {
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, translate('アカウント'))}
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, translate('外観'))}
                     {settingsNavItem('chat', <MessageSquare className="size-4 shrink-0" />, translate('チャット'))}
+                    {settingsNavItem('shortcuts', <Keyboard className="size-4 shrink-0" />, translate('キーボードショートカット'))}
                     {settingsNavItem('notifications', <Bell className="size-4 shrink-0" />, translate('通知'))}
                     {settingsNavItem('mcp', <Plug className="size-4 shrink-0" />, translate('MCP サーバー'))}
                     {settingsNavItem('orchestration', <Workflow className="size-4 shrink-0" />, translate('ワーカー連携'))}
@@ -23560,6 +25918,19 @@ export default function App(): React.JSX.Element {
                 >
                   {AGENT_KINDS.map((provider) => {
                     const providerAccounts = accounts.filter((a) => a.provider === provider)
+                    // The per-group search (batch BN-3, Orca's
+                    // provider-account-list): filters this group's
+                    // cards by name/identity as typed; while a query
+                    // is active the reorder affordances step aside.
+                    const query = (accountQuery[provider] ?? '').trim().toLowerCase()
+                    const shownAccounts = query
+                      ? providerAccounts.filter(
+                          (a) =>
+                            a.name.toLowerCase().includes(query) ||
+                            (a.displayName ?? '').toLowerCase().includes(query) ||
+                            (a.identity?.email ?? '').toLowerCase().includes(query)
+                        )
+                      : providerAccounts
                     return (
                       <section key={provider} className="space-y-3">
                         <div>
@@ -23572,32 +25943,98 @@ export default function App(): React.JSX.Element {
                           >
                             {agentLabel(provider)} {translate('のログインを保持するアカウントです。')}</p>
                         </div>
+                        {providerAccounts.length > 1 && (
+                          <div className="flex items-center gap-2">
+                            <Input
+                              className="h-8 max-w-64 flex-1"
+                              value={accountQuery[provider] ?? ''}
+                              onChange={(e) =>
+                                setAccountQuery((prev) => ({
+                                  ...prev,
+                                  [provider]: e.target.value
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setAccountQuery((prev) => ({ ...prev, [provider]: '' }))
+                                }
+                              }}
+                              placeholder={translate('アカウントを検索')}
+                              aria-label={translate('アカウントを検索')}
+                            />
+                            {query && (
+                              <span className="text-xs tabular-nums text-muted-foreground">
+                                {translate('{value} 件中 {value2} 件', { value: providerAccounts.length, value2: shownAccounts.length })}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <div className="space-y-2">
-                          {providerAccounts.map((account, accountIndex) => {
+                          {shownAccounts.map((account, accountIndex) => {
                             const target: LoginTarget = {
                               provider: account.provider,
                               name: account.name
                             }
                             const run = loginRuns[loginKeyOf(target)]
+                            const fullIndex = providerAccounts.findIndex(
+                              (a) => a.name === account.name
+                            )
                             const moveAccount = (delta: number): void => {
                               const names = providerAccounts.map((a) => a.name)
-                              const swap = accountIndex + delta
+                              const swap = fullIndex + delta
                               if (swap < 0 || swap >= names.length) return
-                              ;[names[accountIndex], names[swap]] = [
+                              ;[names[fullIndex], names[swap]] = [
                                 names[swap],
-                                names[accountIndex]
+                                names[fullIndex]
                               ]
                               void window.manta
                                 .reorderAccounts(provider, names)
                                 .then(() => refresh())
                                 .catch(() => undefined)
                             }
+                            const dropAccount = (): void => {
+                              // Drag reorder (batch BN-3): the drop
+                              // target takes the dragged account's
+                              // place in the provider's stored order.
+                              if (!accountDrag || accountDrag.provider !== provider) return
+                              if (accountDrag.name === account.name) return
+                              const names = providerAccounts.map((a) => a.name)
+                              const from = names.indexOf(accountDrag.name)
+                              const to = names.indexOf(account.name)
+                              if (from === -1 || to === -1) return
+                              names.splice(from, 1)
+                              names.splice(to, 0, accountDrag.name)
+                              void window.manta
+                                .reorderAccounts(provider, names)
+                                .then(() => refresh())
+                                .catch(() => undefined)
+                            }
                             return (
-                              <div key={account.name}>
+                              <div
+                                key={account.name}
+                                draggable={!query}
+                                onDragStart={(e) => {
+                                  setAccountDrag({ provider, name: account.name })
+                                  e.dataTransfer.effectAllowed = 'move'
+                                }}
+                                onDragEnd={() => setAccountDrag(null)}
+                                onDragOver={(e) => {
+                                  if (accountDrag && accountDrag.provider === provider) {
+                                    e.preventDefault()
+                                    e.dataTransfer.dropEffect = 'move'
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault()
+                                  dropAccount()
+                                  setAccountDrag(null)
+                                }}
+                              >
                                 <AccountCard
                                   account={account}
                                   loginActive={run?.active ?? false}
                                   onLogin={(a) => void handleAccountLogin(a)}
+                                  onCopyLink={(a) => void handleCopySignInLink(a)}
                                   onDelete={setAccountDeleteTarget}
                                   onRename={(a, label) =>
                                     void handleRenameAccount(a, label)
@@ -23606,10 +26043,12 @@ export default function App(): React.JSX.Element {
                                     void handleRefreshAccountConfig(a)
                                   }
                                   onMoveUp={
-                                    accountIndex > 0 ? () => moveAccount(-1) : undefined
+                                    !query && fullIndex > 0
+                                      ? () => moveAccount(-1)
+                                      : undefined
                                   }
                                   onMoveDown={
-                                    accountIndex < providerAccounts.length - 1
+                                    !query && fullIndex < providerAccounts.length - 1
                                       ? () => moveAccount(1)
                                       : undefined
                                   }
@@ -23697,73 +26136,31 @@ export default function App(): React.JSX.Element {
                       title={translate('チャット')}
                       description={translate('チャット本文のフォント、文字サイズ、行間、読み幅、コントラストを調整します。')}
                     >
+                      {/* Batch BN-2: Orca's ChatFontFamilySetting —
+                          the same FontAutocomplete as the app font
+                          row, with the empty value riding as the
+                          labelled default row (empty = the chat
+                          inherits the app font). The preset select +
+                          custom text + Save trio is gone. */}
                       <SettingsRow
                         label={translate('フォント')}
                         description={translate('チャット本文のフォントファミリー')}
                       >
-                        <FormSelect
-                          className="w-44"
-                          value={
-                            appearance.fontFamily === null
-                              ? 'default'
-                              : [
-                                    'system-ui, -apple-system, sans-serif',
-                                    'Geist, sans-serif',
-                                    'ui-monospace, SFMono-Regular, Menlo, monospace'
-                                  ].includes(appearance.fontFamily)
-                                ? appearance.fontFamily
-                                : 'custom'
-                          }
-                          onValueChange={(value) => {
-                            if (value === 'default') {
-                              void handleAppearanceChange({ fontFamily: null })
-                            } else if (value === 'custom') {
-                              void handleAppearanceChange({
-                                fontFamily: appearanceFontCustom.trim() || null
-                              })
-                            } else {
-                              void handleAppearanceChange({ fontFamily: value })
-                            }
-                          }}
-                          options={[
-                            { value: 'default', label: translate('既定') },
-                            {
-                              value: 'system-ui, -apple-system, sans-serif',
-                              label: translate('システム')
-                            },
-                            { value: 'Geist, sans-serif', label: 'Geist' },
-                            {
-                              value: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                              label: translate('等幅')
-                            },
-                            { value: 'custom', label: translate('カスタム') }
-                          ]}
-                        />
-                      </SettingsRow>
-                      <SettingsRow
-                        label={translate('カスタムフォント')}
-                        description={translate('フォントファミリー名をそのまま指定します')}
-                      >
-                        <Input
-                          className="w-64"
-                          value={appearanceFontCustom}
-                          onChange={(e) => setAppearanceFontCustom(e.target.value)}
-                          placeholder="font-family"
-                        />
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() =>
+                        <FontAutocomplete
+                          value={appearance.fontFamily ?? ''}
+                          suggestions={appFontSuggestions}
+                          onChange={(next) =>
                             void handleAppearanceChange({
-                              fontFamily: appearanceFontCustom.trim() || null
+                              fontFamily: next.trim() || null
                             })
                           }
-                          disabled={
-                            (appearanceFontCustom.trim() || null) ===
-                            appearance.fontFamily
-                          }
-                        >
-                          {translate('保存')}</Button>
+                          onRequestSuggestions={requestAppFontSuggestions}
+                          fontsUnavailable={appFontsUnavailable}
+                          placeholder={translate('アプリのフォントと同じ')}
+                          fallbackValue=""
+                          defaultOptionLabel={translate('アプリのフォントと同じ')}
+                          ariaLabel={translate('フォント')}
+                        />
                       </SettingsRow>
                       <SettingsRow label={translate('文字サイズ')} description={translate('12〜28 px')}>
                         <NumberField
@@ -23797,10 +26194,12 @@ export default function App(): React.JSX.Element {
                         />
                       </SettingsRow>
                       <SettingsRow label={translate('読み幅')} description={translate('会話カラムの最大幅')}>
-                        <FormSelect
-                          className="w-44"
+                        {/* Batch BN-2: Orca's width row is a segmented
+                            control, not a select. */}
+                        <SettingsSegmentedControl
+                          ariaLabel={translate('読み幅')}
                           value={appearance.width}
-                          onValueChange={(value) =>
+                          onChange={(value) =>
                             void handleAppearanceChange({
                               width: value as ChatAppearance['width']
                             })
@@ -23816,19 +26215,11 @@ export default function App(): React.JSX.Element {
                         label={translate('コントラスト')}
                         description={translate('文字色の濃さ（50〜150、既定 100）')}
                       >
-                        <Input
-                          className="w-24"
-                          type="number"
-                          min={50}
-                          max={150}
-                          step={5}
+                        <ChatContrastSlider
                           value={appearance.contrast}
-                          onChange={(e) => {
-                            const value = Number(e.target.value)
-                            if (Number.isFinite(value)) {
-                              void handleAppearanceChange({ contrast: value })
-                            }
-                          }}
+                          onCommit={(contrast) =>
+                            void handleAppearanceChange({ contrast })
+                          }
                         />
                       </SettingsRow>
                       <SettingsRow label={translate('リセット')}>
@@ -23930,10 +26321,12 @@ export default function App(): React.JSX.Element {
                       />
                     </SettingsRow>
                     <SettingsRow label={translate('サイドバーの見た目')} description={translate('左サイドバーの背景の扱いです')}>
-                      <FormSelect
-                        className="w-44"
+                      {/* Batch BN-2: Orca's left-sidebar row is a
+                          segmented control, not a select. */}
+                      <SettingsSegmentedControl
+                        ariaLabel={translate('サイドバーの見た目')}
                         value={hostAppearance?.sidebarAppearance ?? 'default'}
-                        onValueChange={(value) =>
+                        onChange={(value) =>
                           void handleHostAppearanceChange({
                             sidebarAppearance:
                               value as HostAppearanceSettings['sidebarAppearance']
@@ -23956,6 +26349,21 @@ export default function App(): React.JSX.Element {
                         }
                         aria-label={translate('サイドバーの色')}
                       />
+                      {/* Batch BN-2: Orca's ColorField pairs the
+                          swatch with a hex text field (placeholder =
+                          the fallback colour); the text commits on
+                          the debounced settings grammar. */}
+                      <DebouncedSettingsTextInput
+                        className="h-7 w-24 text-[13px]"
+                        value={hostAppearance?.sidebarTintColor ?? ''}
+                        commit={(next) =>
+                          void handleHostAppearanceChange({
+                            sidebarTintColor: next.trim() || null
+                          })
+                        }
+                        placeholder="#7c6cf0"
+                        aria-label={translate('サイドバーの色')}
+                      />
                       <NumberField
                         value={hostAppearance?.sidebarTintOpacity ?? 8}
                         min={0}
@@ -23968,6 +26376,50 @@ export default function App(): React.JSX.Element {
                           void handleHostAppearanceChange({ sidebarTintOpacity: value })
                         }
                       />
+                    </SettingsRow>
+                    {/* Batch BN-2: Orca's UIZoomControl — a
+                        stepper over the window zoom level the
+                        batch R bridge steps (⌘= / ⌘- / ⌘0 are the
+                        same actions on the shortcuts page). The
+                        bridge clamps to [-3, 3]; Orca's own range
+                        runs to 5 (§67). */}
+                    <SettingsRow
+                      label={translate('UI ズーム')}
+                      description={translate('⌘= で拡大、⌘- で縮小、⌘0 でリセット')}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="icon-sm"
+                          onClick={() => stepUiZoom('out')}
+                          disabled={uiZoomLevel <= -3}
+                          aria-label={translate('縮小')}
+                        >
+                          <Minus className="size-3" />
+                        </Button>
+                        <span className="w-14 text-center text-sm tabular-nums text-foreground">
+                          {zoomLevelToPercent(uiZoomLevel)}%
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="icon-sm"
+                          onClick={() => stepUiZoom('in')}
+                          disabled={uiZoomLevel >= 3}
+                          aria-label={translate('拡大')}
+                        >
+                          <Plus className="size-3" />
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => stepUiZoom('reset')}
+                          disabled={uiZoomLevel === 0}
+                          className="ml-1 gap-1.5"
+                        >
+                          <RotateCcw className="size-3" />
+                          {translate('リセット')}
+                        </Button>
+                      </div>
                     </SettingsRow>
                     <SettingsRow label={translate('アプリのフォント')} description={translate('インターフェースで使用されるフォントを選択します')}>
                       <FontAutocomplete
@@ -24082,6 +26534,7 @@ export default function App(): React.JSX.Element {
                   }}
                 />
               )}
+              {settingsPage === 'shortcuts' && <ShortcutsPage />}
               {settingsPage === 'host' && <HostIntegrationPage />}
               {settingsPage === 'about' && (
                 <SettingsSection
@@ -24803,6 +27256,14 @@ export default function App(): React.JSX.Element {
                   .then(() => loadGroupCatalog(activeGroup.id, botName))
                   .catch(() => {})
               }}
+              onMemberMode={(botName, choice) => {
+                void window.manta
+                  .setSessionMode(botName, choice, {
+                    groupId: activeGroup.id
+                  })
+                  .then(() => loadGroupCatalog(activeGroup.id, botName))
+                  .catch(() => {})
+              }}
               onSend={(text, sourcePaths) => {
                 void window.manta
                   .sendGroupMessage(
@@ -24935,6 +27396,7 @@ export default function App(): React.JSX.Element {
               approvals={chatApprovals[currentChatKey] ?? []}
               questions={chatQuestions[currentChatKey] ?? []}
               catalog={chatCatalogs[currentChatKey] ?? null}
+              contextUsage={contextUsages[currentChatKey] ?? null}
               onModel={(model) => {
                 void window.manta
                   .setSessionModel(current.name, model || null, {
@@ -24946,6 +27408,14 @@ export default function App(): React.JSX.Element {
               onEffort={(effort) => {
                 void window.manta
                   .setSessionEffort(current.name, effort || null, {
+                    chatId: currentChat.id
+                  })
+                  .then(() => loadChatCatalog(current.name, currentChat.id))
+                  .catch(() => {})
+              }}
+              onMode={(choice) => {
+                void window.manta
+                  .setSessionMode(current.name, choice, {
                     chatId: currentChat.id
                   })
                   .then(() => loadChatCatalog(current.name, currentChat.id))
@@ -26172,6 +28642,7 @@ export default function App(): React.JSX.Element {
                   />
                 ) : (
                   <div
+                    ref={composerRootRef}
                     className={cn(
                       'composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs',
                       limitDockFailure && 'rounded-t-none'
@@ -26179,28 +28650,75 @@ export default function App(): React.JSX.Element {
                   >
                     {slashOpen && (
                       <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
-                        {slashItems.map((item, itemIndex) => (
+                        {slashItems.map((item, itemIndex) => {
+                          // Group headings (batch BN-6): a heading
+                          // opens each section's run, and only when
+                          // more than one section has rows — a single
+                          // section's rows keep the flat list.
+                          const multiSection =
+                            new Set(slashItems.map((entry) => entry.section)).size > 1
+                          const opensSection =
+                            multiSection &&
+                            (itemIndex === 0 ||
+                              slashItems[itemIndex - 1]?.section !== item.section)
+                          return (
+                            <div key={item.key}>
+                              {opensSection && (
+                                <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
+                                  {item.section}
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                className={cn(
+                                  'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
+                                  itemIndex === slashIndex && 'bg-accent'
+                                )}
+                                onMouseEnter={() => setSlashIndex(itemIndex)}
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  pickSlashItem(item)
+                                }}
+                              >
+                                <span className="shrink-0 font-medium text-popover-foreground">
+                                  {item.label}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                                  {item.description}
+                                </span>
+                                {!multiSection && (
+                                  <span className="shrink-0 text-xs text-muted-foreground">
+                                    {item.section}
+                                  </span>
+                                )}
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {mentionOpen && (
+                      <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
+                        <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
+                          {translate('ファイル')}
+                        </div>
+                        {mentionItems.map((path, itemIndex) => (
                           <button
-                            key={item.key}
+                            key={path}
                             type="button"
                             className={cn(
                               'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
-                              itemIndex === slashIndex && 'bg-accent'
+                              itemIndex === mentionIndex && 'bg-accent'
                             )}
-                            onMouseEnter={() => setSlashIndex(itemIndex)}
+                            onMouseEnter={() => setMentionIndex(itemIndex)}
                             onMouseDown={(e) => {
                               e.preventDefault()
-                              pickSlashItem(item)
+                              pickMentionItem(path)
                             }}
                           >
-                            <span className="shrink-0 font-medium text-popover-foreground">
-                              {item.label}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                              {item.description}
-                            </span>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {item.section}
+                            <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="min-w-0 flex-1 truncate text-popover-foreground">
+                              {path}
                             </span>
                           </button>
                         ))}
@@ -26268,6 +28786,10 @@ export default function App(): React.JSX.Element {
                           recallRef.current = null
                         }
                         setDraft(value)
+                        setMainCaret(e.target.selectionStart ?? value.length)
+                      }}
+                      onSelect={(e) => {
+                        setMainCaret(e.currentTarget.selectionStart ?? 0)
                       }}
                       onCompositionStart={() => {
                         ime.setComposing(true)
@@ -26295,17 +28817,57 @@ export default function App(): React.JSX.Element {
                           setDraft(promptSuggestion)
                           return
                         }
-                        if (slashOpen) {
+                        if (mentionOpen) {
                           if (e.key === 'ArrowDown') {
                             e.preventDefault()
-                            setSlashIndex((index) =>
-                              Math.min(index + 1, slashItems.length - 1)
+                            setMentionIndex((index) =>
+                              mentionItems.length === 0
+                                ? 0
+                                : (index + 1) % mentionItems.length
                             )
                             return
                           }
                           if (e.key === 'ArrowUp') {
                             e.preventDefault()
-                            setSlashIndex((index) => Math.max(index - 1, 0))
+                            setMentionIndex((index) =>
+                              mentionItems.length === 0
+                                ? 0
+                                : (index - 1 + mentionItems.length) %
+                                  mentionItems.length
+                            )
+                            return
+                          }
+                          if (e.key === 'Enter' || e.key === 'Tab') {
+                            e.preventDefault()
+                            const path =
+                              mentionItems[mentionIndex] ?? mentionItems[0]
+                            if (path) pickMentionItem(path)
+                            return
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setMentionDismissedKey(mentionKey)
+                            return
+                          }
+                        }
+                        if (slashOpen) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault()
+                            setSlashIndex((index) =>
+                              slashItems.length === 0
+                                ? 0
+                                : (index + 1) % slashItems.length
+                            )
+                            return
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault()
+                            setSlashIndex((index) =>
+                              slashItems.length === 0
+                                ? 0
+                                : (index - 1 + slashItems.length) %
+                                  slashItems.length
+                            )
                             return
                           }
                           if (e.key === 'Enter' || e.key === 'Tab') {
@@ -26316,7 +28878,26 @@ export default function App(): React.JSX.Element {
                           }
                           if (e.key === 'Escape') {
                             e.preventDefault()
-                            setSlashDismissed(draft)
+                            setSlashDismissedKey(slashTrigger?.key ?? null)
+                            return
+                          }
+                        }
+                        // The Escape chain (batch BN-6, Orca's order):
+                        // an open picker first (handled above), then
+                        // the reply target clears, then the running
+                        // turn stops.
+                        if (e.key === 'Escape') {
+                          if (current && currentReplyTarget) {
+                            e.preventDefault()
+                            setReplyTargets((prev) => ({
+                              ...prev,
+                              [current.name]: null
+                            }))
+                            return
+                          }
+                          if (currentBusy) {
+                            e.preventDefault()
+                            void handleStop()
                             return
                           }
                         }
@@ -26326,13 +28907,33 @@ export default function App(): React.JSX.Element {
                         ) {
                           return
                         }
+                        // ⌘/Ctrl+Shift+Enter steers the head queued
+                        // card into the running turn, whatever is
+                        // typed (batch BN-6).
+                        if (
+                          e.key === 'Enter' &&
+                          e.shiftKey &&
+                          (e.metaKey || e.ctrlKey)
+                        ) {
+                          e.preventDefault()
+                          if (!e.repeat && steerHeadItem) {
+                            void handleSteerQueued(steerHeadItem.id)
+                          }
+                          return
+                        }
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault()
                           // The alternate send while a turn runs:
                           // ⌘/Ctrl+Enter steers into the running turn
-                          // instead of queueing (Orca's follow-up split).
+                          // instead of queueing (Orca's follow-up split)
+                          // — or, on an empty composer, steers the
+                          // head queued card in.
                           if ((e.metaKey || e.ctrlKey) && currentBusy) {
-                            void handleSteerSend()
+                            if (draft.trim()) {
+                              void handleSteerSend()
+                            } else if (steerHeadItem) {
+                              void handleSteerQueued(steerHeadItem.id)
+                            }
                           } else {
                             void handleSend()
                           }
@@ -26517,10 +29118,15 @@ export default function App(): React.JSX.Element {
                         botModel={current.model}
                         botEffort={current.effort}
                         subject={translate('この会話')}
+                        agent={current.agent}
                         onModel={(value) => void handleComposerModel(value)}
                         onEffort={(value) => void handleComposerEffort(value)}
+                        onMode={(choice) => void handleComposerMode(choice)}
                       />
                       <span className="flex-1" />
+                      {contextUsages[current.name] && (
+                        <ContextUsageRing usage={contextUsages[current.name]} />
+                      )}
                       {currentBusy && (
                         <Button
                           size="icon-round"
@@ -26535,12 +29141,31 @@ export default function App(): React.JSX.Element {
                       <Button
                         size="icon-round"
                         variant={currentBusy ? 'secondary' : 'default'}
-                        aria-label={translate('送信')}
-                        title={translate('送信')}
-                        onClick={() => void handleSend()}
-                        disabled={!draft.trim() || current.paused}
+                        aria-label={
+                          steerChord.preview
+                            ? translate('実行中のターンへ割り込み')
+                            : translate('送信')
+                        }
+                        title={
+                          steerChord.preview
+                            ? translate('実行中のターンへ割り込み')
+                            : translate('送信')
+                        }
+                        onClick={() => {
+                          if (steerChord.preview) steerChord.runPreview()
+                          else void handleSend()
+                        }}
+                        disabled={
+                          steerChord.preview
+                            ? current.paused
+                            : !draft.trim() || current.paused
+                        }
                       >
-                        <ArrowUp className="size-4" />
+                        {steerChord.preview ? (
+                          <Reply className="size-4" />
+                        ) : (
+                          <ArrowUp className="size-4" />
+                        )}
                       </Button>
                     </div>
                   </div>
@@ -26779,82 +29404,203 @@ export default function App(): React.JSX.Element {
         />
       )}
       <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
-        <DialogContent className="group-dialog">
+        <DialogContent className="group-dialog sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{translate('グループを作成')}</DialogTitle>
             <DialogDescription>
               {translate('メンバー全員が同じ部屋で話します。各 Bot は自分のセッションとアカウントで応答します。')}</DialogDescription>
           </DialogHeader>
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="group-name">{translate('名前')}</Label>
-              <Input
-                id="group-name"
-                value={groupName}
-                onChange={(e) => setGroupName(e.target.value)}
-                placeholder={translate('例：相談部屋')}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label>{translate('メンバー（2つ以上）')}</Label>
-              {bots.map((bot) => (
-                <div
-                  key={bot.id}
-                  className="flex items-center gap-2 text-sm text-foreground"
-                >
-                  <Switch
-                    checked={groupMembers.includes(bot.id)}
-                    onCheckedChange={(checked) =>
-                      setGroupMembers((prev) =>
-                        checked
-                          ? [...prev, bot.id]
-                          : prev.filter((id) => id !== bot.id)
-                      )
-                    }
-                    aria-label={translate('{name} をメンバーにする', { name: bot.name })}
+          {(() => {
+            // One dialog for create and edit (batch BN-5, cluster C
+            // §5; Orca's BotGroupDialog): the face cluster previews
+            // the room beside the name, a suggestion from the picked
+            // names waits behind Tab, and the pick rows share the
+            // members dialog's anatomy.
+            const pickedBots = groupMembers
+              .map((id) => bots.find((bot) => bot.id === id))
+              .filter((bot): bot is BotSummary => bot !== undefined)
+            const suggestionShape =
+              groupName.trim() === ''
+                ? botGroupNameSuggestion(pickedBots.map((bot) => bot.name))
+                : null
+            const suggestion =
+              suggestionShape === null
+                ? null
+                : suggestionShape.key === 'suggestTwo'
+                  ? translate('{a} と {b}', suggestionShape.values)
+                  : suggestionShape.key === 'suggestThree'
+                    ? translate('{a}、{b} と {c}', suggestionShape.values)
+                    : translate('{a}、{b} と他 {count} 件', suggestionShape.values)
+            const missing =
+              groupName.trim() === ''
+                ? translate('名前を入力してください')
+                : groupMembers.length < 2
+                  ? translate('Bot を2つ以上選んでください')
+                  : null
+            const shownGroupBots = groupQuery.trim()
+              ? bots.filter((bot) =>
+                  bot.name.toLowerCase().includes(groupQuery.trim().toLowerCase())
+                )
+              : bots
+            return (
+              <>
+                <div className="flex h-32 items-center justify-center">
+                  <GroupFaces
+                    members={pickedBots}
+                    size={96}
+                    avatarSrcFor={avatarSrcFor}
                   />
-                  <BotAvatar
-                    name={bot.name}
-                    avatar={bot.avatar}
-                    uploadSrc={avatarSrcFor(bot)}
-                    color={bot.avatarColor}
-                    className="size-5 rounded-md text-2xs"
-                  />
-                  {bot.name}
                 </div>
-              ))}
-            </div>
-            {groupError && (
-              <p className="text-[13px] text-destructive">{groupError}</p>
-            )}
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setGroupDialogOpen(false)}>
-              {translate('キャンセル')}</Button>
-            <Button
-              disabled={!groupName.trim() || groupMembers.length < 2}
-              onClick={() => {
-                void (async () => {
-                  try {
-                    const list = await window.manta.createGroup({
-                      name: groupName.trim(),
-                      memberBotIds: groupMembers,
-                      replyMode: { kind: 'all' }
-                    } satisfies CreateGroupInput)
-                    setGroups(list)
-                    setGroupDialogOpen(false)
-                    const created = list[list.length - 1]
-                    if (created) openGroup(created.id)
-                  } catch (error) {
-                    setGroupError(
-                      error instanceof Error ? error.message : String(error)
-                    )
-                  }
-                })()
-              }}
-            >
-              {translate('作成')}</Button>
-          </DialogFooter>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="group-name" className="sr-only">
+                    {translate('名前')}
+                  </Label>
+                  <Input
+                    id="group-name"
+                    value={groupName}
+                    autoComplete="off"
+                    spellCheck={false}
+                    maxLength={BOT_GROUP_NAME_MAX_LENGTH}
+                    onChange={(e) => setGroupName(e.target.value)}
+                    onKeyDown={(event) => {
+                      // Tab takes the suggestion (Orca's
+                      // takeSuggestionOnTab: no shift, a suggestion
+                      // present).
+                      if (
+                        event.key === 'Tab' &&
+                        !event.shiftKey &&
+                        suggestion !== null
+                      ) {
+                        event.preventDefault()
+                        setGroupName(suggestion.slice(0, BOT_GROUP_NAME_MAX_LENGTH))
+                      }
+                    }}
+                    placeholder={translate('グループ名を入力')}
+                  />
+                  {suggestion !== null && (
+                    <button
+                      type="button"
+                      className="self-start rounded px-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                      onClick={() =>
+                        setGroupName(suggestion.slice(0, BOT_GROUP_NAME_MAX_LENGTH))
+                      }
+                    >
+                      {translate('候補:')} {suggestion}
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label id="group-create-members-label">
+                      {translate('メンバー')}
+                    </Label>
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {groupMembers.length > 0
+                        ? translate('{count} 件選択中', { count: groupMembers.length })
+                        : null}
+                    </span>
+                  </div>
+                  {(bots.length > BOT_GROUP_FILTER_FROM || groupFilterUsed) && (
+                    <Input
+                      value={groupQuery}
+                      onChange={(event) => {
+                        setGroupQuery(event.target.value)
+                        setGroupFilterUsed(true)
+                      }}
+                      placeholder={translate('ボットを検索')}
+                      aria-label={translate('ボットを検索')}
+                      className="h-8 text-[13px]"
+                    />
+                  )}
+                  <div
+                    role="group"
+                    aria-labelledby="group-create-members-label"
+                    className="scrollbar-sleek flex max-h-64 flex-col gap-0.5 overflow-y-auto"
+                  >
+                    {shownGroupBots.map((bot) => {
+                      const on = groupMembers.includes(bot.id)
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          aria-pressed={on}
+                          disabled={groupCreating}
+                          onClick={() =>
+                            setGroupMembers((prev) =>
+                              prev.includes(bot.id)
+                                ? prev.filter((id) => id !== bot.id)
+                                : [...prev, bot.id]
+                            )
+                          }
+                          className={cn(
+                            'flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                            on ? 'bg-accent' : 'hover:bg-accent/50'
+                          )}
+                        >
+                          <BotAvatar
+                            name={bot.name}
+                            avatar={bot.avatar}
+                            uploadSrc={avatarSrcFor(bot)}
+                            color={bot.avatarColor}
+                            className="size-8 rounded-lg text-xs"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] text-foreground">
+                              {bot.name}
+                            </span>
+                            {bot.purpose && (
+                              <span className="block truncate text-xs text-muted-foreground">
+                                {bot.purpose}
+                              </span>
+                            )}
+                          </span>
+                          {on && <Check className="size-4 shrink-0 text-primary" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {missing !== null && (
+                    <p className="text-xs text-muted-foreground">{missing}</p>
+                  )}
+                  {groupError && (
+                    <p className="text-[13px] text-destructive" role="alert">
+                      {groupError}
+                    </p>
+                  )}
+                </div>
+                <DialogFooter>
+                  <Button variant="ghost" onClick={() => setGroupDialogOpen(false)}>
+                    {translate('キャンセル')}</Button>
+                  <Button
+                    disabled={groupCreating || missing !== null}
+                    onClick={() => {
+                      void (async () => {
+                        setGroupCreating(true)
+                        try {
+                          const list = await window.manta.createGroup({
+                            name: groupName.trim(),
+                            memberBotIds: groupMembers,
+                            replyMode: { kind: 'all' }
+                          } satisfies CreateGroupInput)
+                          setGroups(list)
+                          setGroupDialogOpen(false)
+                          const created = list[list.length - 1]
+                          if (created) openGroup(created.id)
+                        } catch (error) {
+                          setGroupError(
+                            error instanceof Error ? error.message : String(error)
+                          )
+                        } finally {
+                          setGroupCreating(false)
+                        }
+                      })()
+                    }}
+                  >
+                    {translate('作成')}</Button>
+                </DialogFooter>
+              </>
+            )
+          })()}
         </DialogContent>
       </Dialog>
       <Dialog
@@ -26970,9 +29716,13 @@ export default function App(): React.JSX.Element {
               )}
             </div>
           )}
-          <input
+          <ImeInput
+            ref={createNameRef}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value)
+              if (nameInvalid) setNameInvalid(false)
+            }}
             onKeyDown={(e) => {
               // Tab takes the name suggestion (Orca's
               // takeSuggestionOnTab) instead of moving focus.
@@ -26985,12 +29735,30 @@ export default function App(): React.JSX.Element {
               ) {
                 e.preventDefault()
                 setName(appliedTemplate.name)
+                return
+              }
+              // Enter moves to the purpose (Orca's name field), and
+              // ⌘↩ submits from either field (batch BN-3).
+              if (e.key === 'Enter' && !isImeCompositionKeyDown(e)) {
+                e.preventDefault()
+                if ((e.metaKey || e.ctrlKey) && createMode === 'create') {
+                  void handleCreate()
+                } else {
+                  createPurposeRef.current?.focus()
+                }
               }
             }}
+            maxLength={64}
             placeholder={translate('名前')}
             aria-label={translate('ボット名')}
+            aria-invalid={nameInvalid || undefined}
             className="w-full bg-transparent text-xl font-semibold outline-none placeholder:text-muted-foreground/60"
           />
+          {nameInvalid && (
+            <p role="alert" className="text-xs text-destructive">
+              {translate('名前を入力してください')}
+            </p>
+          )}
           <div className="flex h-4 items-center">
             {createMode === 'create' && !name.trim() && appliedTemplate && (
               <button
@@ -27006,13 +29774,58 @@ export default function App(): React.JSX.Element {
           <div className="flex flex-col gap-1.5">
             <span className="text-[13px] font-medium text-foreground">{translate('目的')}</span>
             <Textarea
+              ref={createPurposeRef}
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
+              onKeyDown={(e) => {
+                // ⌘↩ submits from the purpose too (batch BN-3).
+                if (
+                  e.key === 'Enter' &&
+                  (e.metaKey || e.ctrlKey) &&
+                  !isImeCompositionKeyDown(e) &&
+                  createMode === 'create'
+                ) {
+                  e.preventDefault()
+                  void handleCreate()
+                }
+              }}
+              maxLength={1000}
               placeholder={translate('この Bot が何をするか一文で（SOUL.md の種になります）')}
               rows={3}
               className="resize-none"
             />
+            {purpose.length >= 800 && (
+              <span className="self-end text-xs tabular-nums text-muted-foreground">
+                {purpose.length} / 1000
+              </span>
+            )}
           </div>
+          {createMode === 'create' && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">{translate('プロジェクト')}</span>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={createProjectPath}
+                  onChange={(e) => setCreateProjectPath(e.target.value)}
+                  placeholder={translate('プロジェクトのフォルダー（任意）')}
+                  className="min-w-0 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={() => {
+                    void window.manta.pickFolder().then((path) => {
+                      if (path) setCreateProjectPath(path)
+                    })
+                  }}
+                >
+                  {translate('フォルダーを選ぶ')}
+                </Button>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <span className="text-[13px] font-medium text-foreground">{translate('エージェント')}</span>
@@ -27124,11 +29937,12 @@ export default function App(): React.JSX.Element {
               size="sm"
               onClick={() => void handleCreate()}
               disabled={
-                !name.trim() ||
+                creating ||
                 (createMode === 'import' &&
                   (!selectedImport || Boolean(selectedImport.candidate.importedAs)))
               }
             >
+              {creating && <Loader2 className="size-3.5 animate-spin" />}
               {translate('作成')}</Button>
           </DialogFooter>
         </DialogContent>
@@ -27323,6 +30137,7 @@ export default function App(): React.JSX.Element {
       <Toaster position="bottom-right" />
     </div>
     </UsageDisplayContext.Provider>
+    </ChatBehaviorChangeContext.Provider>
     </ChatBehaviorContext.Provider>
   )
 }

@@ -9,6 +9,7 @@ import {
   shell
 } from 'electron'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import {
   createAccount,
@@ -130,9 +131,11 @@ import {
   getHostAppearance,
   getHttp1CompatibilityMode,
   getIdleStopMinutes,
+  getKeybindings,
   getLanguage,
   getUsagePercentageDisplay,
   getNotificationSettings,
+  getUpdateDelayDays,
   getOrchestrationSettings,
   getPromptCacheSettings,
   getProxySettings,
@@ -145,9 +148,11 @@ import {
   setHostAppearance,
   setHttp1CompatibilityMode,
   setIdleStopMinutes,
+  setKeybindingBindings,
   setLanguage,
   setUsagePercentageDisplay,
   setNotificationSettings,
+  setUpdateDelayDays,
   setOrchestrationSettings,
   setPromptCacheSettings,
   setProxySettings,
@@ -163,9 +168,11 @@ import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
 import { listSystemFontFamilies } from './system-fonts'
 import { systemLocale, t } from './i18n'
 import { resolveLocale, type LanguageSetting, type Locale } from '../shared/locales'
+import type { KeybindingOverrides } from '../shared/keybindings'
 import type { UsagePercentageDisplay } from '../shared/usage-display'
 import { themeBackgroundColor } from '../shared/theme'
-import { BotNotificationService } from './notifications'
+import { BotNotificationService, notificationSound } from './notifications'
+import { playSoundFile, resolveSystemSoundPath } from './sound-playback'
 import { ProposalManager, listProposals } from './proposals'
 import type { PermissionChoice } from './permission-modes'
 import {
@@ -183,6 +190,7 @@ import {
   type ChatAppearance
 } from './settings'
 import {
+  addBotMemoryFact,
   editBotMemoryFact,
   forgetBotMemoryFact,
   listBotMemoryFacts,
@@ -252,7 +260,9 @@ import {
   catalogModels,
   defaultModelOf,
   modelKnownInList,
+  orderEffortLevels,
   providerEfforts,
+  splitUltracodeEffort,
   type ModelOption
 } from './models'
 import { resolveAccountModels } from './model-resolution'
@@ -276,6 +286,7 @@ import {
   type BotItemView,
   type ItemDispatchFact
 } from './items'
+import type { ItemAskAnswerEntry } from '../shared/item-ask'
 
 // The scheduler settles its fired runs through per-run callbacks
 // (SessionManager.runScheduled), not by observing session events, so
@@ -300,18 +311,36 @@ function broadcast(channel: string, payload: unknown): void {
 const notifications = new BotNotificationService({
   show: (key, notice) => {
     if (!Notification.isSupported()) return
+    // The owner's volume (batch BN-2) has no Electron counterpart:
+    // below full volume a file-backed sound (a custom file, or a
+    // system sound name that resolves to one) is played by Manta
+    // itself at the volume and the banner goes silent; at full
+    // volume — and for the OS default — delivery is batch R's,
+    // unchanged.
+    const volume = getNotificationSettings().soundVolume
+    const selfPlayPath =
+      notice.sound && notice.sound !== 'none' && volume < 100
+        ? notice.sound.startsWith('/')
+          ? existsSync(notice.sound)
+            ? notice.sound
+            : null
+          : resolveSystemSoundPath(notice.sound)
+        : null
     const item = new Notification({
       title: notice.title,
       body: notice.body,
       // The global sound choice (batch R): 'none' is silence; a name
       // or a custom file rides Electron's sound option; null is the
       // OS default (option omitted).
-      ...(notice.sound === 'none'
+      ...(notice.sound === 'none' || selfPlayPath
         ? { silent: true }
         : notice.sound
           ? { sound: notice.sound }
           : {})
     })
+    if (selfPlayPath) {
+      void playSoundFile(selfPlayPath, volume / 100)
+    }
     item.on('click', () => {
       const window = BrowserWindow.getAllWindows()[0]
       if (window) {
@@ -1332,9 +1361,12 @@ void app.whenReady().then(() => {
     }
     await deleteAccount(target.provider, target.name)
   })
-  ipcMain.handle('accounts:login', (_event, target: LoginTarget) => {
-    logins.start(target)
-  })
+  ipcMain.handle(
+    'accounts:login',
+    (_event, target: LoginTarget, options?: { linkOnly?: boolean }) => {
+      logins.start(target, options)
+    }
+  )
   ipcMain.handle('accounts:loginInput', (_event, target: LoginTarget, text: string) => {
     logins.sendInput(target, text)
   })
@@ -1425,6 +1457,20 @@ void app.whenReady().then(() => {
     }
   )
   ipcMain.handle(
+    'session:setMode',
+    (
+      _event,
+      botName: string,
+      choice: string | null,
+      scope?: ComposerScopeArg
+    ) => {
+      const bot = findBot(botName)
+      if (scope?.chatId) sessions.setChatModeChoice(bot, scope.chatId, choice)
+      else if (scope?.groupId) sessions.setGroupModeChoice(bot, scope.groupId, choice)
+      else sessions.setModeChoice(bot, choice)
+    }
+  )
+  ipcMain.handle(
     'session:composerCatalog',
     async (_event, botName: string, scope?: ComposerScopeArg) => {
     const bot = findBot(botName)
@@ -1479,18 +1525,87 @@ void app.whenReady().then(() => {
       effectiveRow?.efforts ??
       live.efforts ??
       (bot.agent === 'antigravity' ? [] : providerEfforts(bot.agent))
+    // The mode layer (batch BN-6): the conversation's mode choice
+    // and the descriptor the effective model's row advertises —
+    // Claude's fast-mode flag for a model that supports it, Codex's
+    // service tiers as a select. No surface, no control.
+    const modeChoice = scope?.chatId
+      ? sessions.chatModeChoiceFor(bot, scope.chatId)
+      : scope?.groupId
+        ? sessions.groupModeChoiceFor(bot, scope.groupId)
+        : sessions.modeChoiceFor(bot)
+    const modeRow = effectiveRow ?? models[0] ?? null
+    const mode =
+      bot.agent === 'claude-code' && modeRow?.supportsFastMode
+        ? { kind: 'fast' as const, on: modeChoice === 'fast' }
+        : bot.agent === 'codex' && modeRow?.serviceTiers && modeRow.serviceTiers.length > 0
+          ? { kind: 'tier' as const, tiers: modeRow.serviceTiers, choice: modeChoice }
+          : null
+    // Effort stops weakest-first, with an advertised Ultracode mode
+    // split out into its own toggle beside the stops (batch BN-6).
+    const { efforts: effortStops, ultracode } = splitUltracodeEffort(
+      orderEffortLevels(efforts)
+    )
     return {
       models,
       modelChoice,
       modelFallback,
-      efforts,
+      efforts: effortStops,
       effortChoice,
-      effortAvailable: efforts.length > 0,
+      effortAvailable: effortStops.length > 0 || ultracode !== null,
+      ultracode,
+      mode,
       skills: listSkills(bot),
       commands: live.commands ?? [],
       planAvailable: live.planAvailable,
       planOn: scope ? false : sessions.planModeFor(bot)
     }
+  })
+  // The main composer's @ file references (batch BN-6): the bot's
+  // own folder, walked shallowly — hidden entries and dependency
+  // trees are not reference material. Paths come back relative,
+  // folders with a trailing slash; the renderer ranks and caps.
+  ipcMain.handle(
+    'session:listBotFiles',
+    async (_event, botName: string): Promise<string[]> => {
+      const bot = findBot(botName)
+      const root = botDir(bot.name)
+      const out: string[] = []
+      const walk = async (dir: string, prefix: string, depth: number): Promise<void> => {
+        if (out.length >= 1000 || depth > 6) return
+        let entries
+        try {
+          entries = await readdir(dir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name))
+        for (const entry of entries) {
+          if (out.length >= 1000) return
+          if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+          const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+          if (entry.isDirectory()) {
+            out.push(`${rel}/`)
+            await walk(join(dir, entry.name), rel, depth + 1)
+          } else if (entry.isFile()) {
+            out.push(rel)
+          }
+        }
+      }
+      await walk(root, '', 0)
+      return out
+    }
+  )
+  // The project path's folder picker (batch BN-3): one directory,
+  // answered as its path, or null when the owner cancels.
+  ipcMain.handle('app:pickFolder', async (): Promise<string | null> => {
+    const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options = { properties: ['openDirectory'] as const }
+    const result = window
+      ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] })
+    if (result.canceled) return null
+    return result.filePaths[0] ?? null
   })
   ipcMain.handle('session:pickAttachments', async (_event, botName: string) => {
     const bot = findBot(botName)
@@ -1796,9 +1911,9 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'items:answer',
-    (_event, botName: string, uid: string, picks: number[][]) => {
+    (_event, botName: string, uid: string, answers: ItemAskAnswerEntry[]) => {
       const bot = findBot(botName)
-      items.answerItem(bot, uid, picks)
+      items.answerItem(bot, uid, answers)
       return items.listItemViews(bot)
     }
   )
@@ -1931,6 +2046,13 @@ void app.whenReady().then(() => {
       return memorySurface(bot)
     }
   )
+  // The owner's quick-add of a fact (batch BN-3): same record/history
+  // machinery as a forget, answered with the fresh surface.
+  ipcMain.handle('bots:memoryAdd', (_event, botName: string, text: string) => {
+    const bot = findBot(botName)
+    addBotMemoryFact(bot, text)
+    return memorySurface(bot)
+  })
   // The owner's inline edit of a fact (G12): same record/history
   // machinery as a forget, answered with the fresh surface.
   ipcMain.handle(
@@ -2175,6 +2297,12 @@ void app.whenReady().then(() => {
     'app:setChatBehavior',
     (_event, patch: Partial<ChatBehaviorSettings>) => setChatBehavior(patch)
   )
+  ipcMain.handle('app:getKeybindings', (): KeybindingOverrides => getKeybindings())
+  ipcMain.handle(
+    'app:setKeybindingBindings',
+    (_event, actionId: string, bindings: string[] | null) =>
+      setKeybindingBindings(actionId, bindings)
+  )
   // Batch S (i18n): the stored language setting and the resolved
   // locale for the renderer. A change broadcasts to every window so
   // the UI switches without a restart; main-process copy re-resolves
@@ -2211,6 +2339,35 @@ void app.whenReady().then(() => {
   // (Orca's settings:listFonts). Cached in system-fonts; an
   // unreadable OS list resolves to [] and the renderer says so.
   ipcMain.handle('app:listFonts', (): Promise<string[]> => listSystemFontFamilies())
+  // Batch BN-2 (Orca's shell.pickAudio + notifications.playSound):
+  // the sound pane picks a custom file instead of typing its path,
+  // and previews the resolved sound at the stored volume. 'default'
+  // (the OS sound) and 'none' have nothing to preview — Orca's
+  // player likewise never plays its 'system' row.
+  ipcMain.handle('app:pickSoundFile', async (): Promise<string | null> => {
+    const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options = {
+      properties: ['openFile'] as const,
+      filters: [
+        { name: 'Audio', extensions: ['aiff', 'aif', 'wav', 'mp3', 'm4a', 'caf', 'aac'] }
+      ]
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] })
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+  ipcMain.handle('app:previewNotificationSound', async (): Promise<boolean> => {
+    const sound = notificationSound()
+    if (!sound || sound === 'none') return false
+    const path = sound.startsWith('/')
+      ? existsSync(sound)
+        ? sound
+        : null
+      : resolveSystemSoundPath(sound)
+    if (!path) return false
+    return playSoundFile(path, getNotificationSettings().soundVolume / 100)
+  })
   ipcMain.handle(
     'app:setHostAppearance',
     (_event, patch: Partial<HostAppearanceSettings>): HostAppearanceSettings => {
@@ -2531,11 +2688,37 @@ void app.whenReady().then(() => {
   ipcMain.handle('updates:install', (): void => {
     updates?.install()
   })
+  // The update delay (batch BN-2; Orca's UpdateDelaySetting): the
+  // setter stores the normalized days, then re-checks when the
+  // current status is one a fresh check can move (Orca's
+  // canRecheckAfterDelayChange set) so the row reflects the new
+  // delay without waiting a day.
+  ipcMain.handle('updates:getDelayDays', (): number => getUpdateDelayDays())
+  ipcMain.handle(
+    'updates:setDelayDays',
+    async (_event, raw: unknown): Promise<number> => {
+      const stored = setUpdateDelayDays(
+        typeof raw === 'number' ? raw : Number.NaN
+      )
+      const state = updates?.snapshot().status.state
+      if (
+        state === 'idle' ||
+        state === 'checking' ||
+        state === 'not-available' ||
+        state === 'available' ||
+        state === 'error'
+      ) {
+        await updates?.check(false)
+      }
+      return stored
+    }
+  )
   void loadElectronUpdater().then((mod) => {
     updates = new UpdateService({
       updater: mod?.autoUpdater ?? null,
       packaged: app.isPackaged,
-      onStatus: (snapshot) => broadcast('updates:status', snapshot)
+      onStatus: (snapshot) => broadcast('updates:status', snapshot),
+      getUpdateDelayDays: () => getUpdateDelayDays()
     })
     broadcast('updates:status', updates.snapshot())
     updates.start()

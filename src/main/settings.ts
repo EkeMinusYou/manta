@@ -18,6 +18,13 @@ import {
   type UsagePercentageDisplay
 } from '../shared/usage-display'
 import { normalizeThemeMode, type ThemeMode } from '../shared/theme'
+import { normalizeUpdateDelayDays } from '../shared/update-delay'
+import {
+  isKeybindingActionId,
+  normalizeKeybindingArrayForAction,
+  normalizeKeybindingOverrides,
+  type KeybindingOverrides
+} from '../shared/keybindings'
 
 /**
  * Host-level settings that are not any one bot's: a single JSON file
@@ -69,6 +76,13 @@ export interface HostSettings {
    * Running an update is always an explicit action either way.
    */
   cliUpdateChecks: boolean
+  /**
+   * The app update delay in days (batch BN-2; Orca's
+   * `updateDelayDays`): a release is offered only once it has been
+   * published at least this many days. 0 = no delay. Normalized by
+   * the shared port (invalid → 0, capped at 90).
+   */
+  updateDelayDays: number
   /**
    * The left sidebar's width in px (batch M): Orca keeps the same
    * fact in its persisted UI state (sidebarWidth, default 280) and
@@ -138,6 +152,15 @@ export interface HostSettings {
    * their name order after the named ones.
    */
   accountOrders: Partial<Record<AgentKind, string[]>>
+  /**
+   * Keybinding overrides (batch BN-7; Orca's KeybindingOverrides
+   * shape): an action's full replacement chord list — an empty list
+   * means explicitly unassigned, an absent key means the catalog
+   * defaults apply. Orca stores these in a keybindings.json file;
+   * Manta keeps them here, in the one settings record (recorded
+   * deviation, BENCHMARK §71).
+   */
+  keybindings: KeybindingOverrides
 }
 
 /**
@@ -292,6 +315,14 @@ export interface GlobalNotificationSettings {
   soundId: string
   /** A custom sound file's absolute path, or null. */
   customSoundPath: string | null
+  /**
+   * The notification sound volume, 0–100 (batch BN-2; Orca's
+   * `soundVolume`). Applies to the sounds Manta plays itself (a
+   * named system sound or a custom file); the OS default sound
+   * rides Electron's option and has no volume, mirroring Orca's
+   * 'system' row, which its volume slider never governs.
+   */
+  soundVolume: number
   /** Whether the Dock icon carries the needs-you count. */
   dockBadge: boolean
 }
@@ -301,6 +332,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: GlobalNotificationSettings = {
   suppressWhenFocused: false,
   soundId: 'default',
   customSoundPath: null,
+  soundVolume: 100,
   dockBadge: true
 }
 
@@ -316,6 +348,7 @@ export function normalizeNotificationSettings(raw: unknown): GlobalNotificationS
         : DEFAULT_NOTIFICATION_SETTINGS.soundId,
     customSoundPath:
       typeof soundPath === 'string' && soundPath.trim() ? soundPath : null,
+    soundVolume: clampNumber(record['soundVolume'], 0, 100, DEFAULT_NOTIFICATION_SETTINGS.soundVolume),
     dockBadge: record['dockBadge'] !== false
   }
 }
@@ -625,6 +658,7 @@ const DEFAULT_SETTINGS: HostSettings = {
   orchestration: { ...DEFAULT_ORCHESTRATION },
   computerAwakeMode: 'off',
   cliUpdateChecks: true,
+  updateDelayDays: 0,
   sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
   panelWidth: PANEL_WIDTH_DEFAULT,
   agents: normalizeAgentSettingsMap(undefined),
@@ -637,7 +671,8 @@ const DEFAULT_SETTINGS: HostSettings = {
   promptCache: { ...DEFAULT_PROMPT_CACHE },
   http1CompatibilityMode: false,
   idleStopMinutes: 30,
-  accountOrders: {}
+  accountOrders: {},
+  keybindings: {}
 }
 
 /** Account names per provider, read back as clean unique string lists. */
@@ -682,6 +717,7 @@ export function loadHostSettings(): HostSettings {
         typeof parsed.cliUpdateChecks === 'boolean'
           ? parsed.cliUpdateChecks
           : DEFAULT_SETTINGS.cliUpdateChecks,
+      updateDelayDays: normalizeUpdateDelayDays(parsed.updateDelayDays),
       sidebarWidth: normalizeSidebarWidth(parsed.sidebarWidth),
       panelWidth: normalizePanelWidth(parsed.panelWidth),
       agents: normalizeAgentSettingsMap(parsed.agents),
@@ -699,7 +735,8 @@ export function loadHostSettings(): HostSettings {
       promptCache: normalizePromptCache(parsed.promptCache),
       http1CompatibilityMode: parsed.http1CompatibilityMode === true,
       idleStopMinutes: clampNumber(parsed.idleStopMinutes, 0, 1440, 30),
-      accountOrders: normalizeAccountOrders(parsed.accountOrders)
+      accountOrders: normalizeAccountOrders(parsed.accountOrders),
+      keybindings: normalizeKeybindingOverrides(parsed.keybindings)
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -925,6 +962,19 @@ export function setNotificationSettings(
   return notifications
 }
 
+/** The app update delay in days (batch BN-2; Orca's `updateDelayDays`). */
+export function getUpdateDelayDays(): number {
+  return loadHostSettings().updateDelayDays
+}
+
+/** Set the app update delay in days; returns the normalized value stored. */
+export function setUpdateDelayDays(days: number): number {
+  const current = loadHostSettings()
+  const updateDelayDays = normalizeUpdateDelayDays(days)
+  writeJsonFileAtomic(settingsPath(), { ...current, updateDelayDays })
+  return updateDelayDays
+}
+
 /** The chat behaviour toggles. */
 export function getChatBehavior(): ChatBehaviorSettings {
   return loadHostSettings().chatBehavior
@@ -1037,6 +1087,40 @@ export function setAccountOrder(provider: AgentKind, names: string[]): HostSetti
   }
   writeJsonFileAtomic(settingsPath(), settings)
   return settings
+}
+
+/** The stored keybinding overrides (batch BN-7). */
+export function getKeybindings(): KeybindingOverrides {
+  return loadHostSettings().keybindings
+}
+
+/**
+ * Set one action's keybinding override; returns the stored map.
+ * `bindings === null` removes the override (the catalog defaults
+ * apply again — the page's Reset); an array replaces the action's
+ * whole list, with [] meaning explicitly unassigned. Values are
+ * normalized on the way in, so what is stored is canonical.
+ */
+export function setKeybindingBindings(
+  actionId: string,
+  bindings: readonly string[] | null
+): KeybindingOverrides {
+  const current = loadHostSettings()
+  const keybindings: KeybindingOverrides = { ...current.keybindings }
+  if (bindings === null) {
+    delete keybindings[actionId as keyof KeybindingOverrides]
+  } else if (isKeybindingActionId(actionId)) {
+    const normalized = normalizeKeybindingArrayForAction(actionId, bindings)
+    if (!Array.isArray(normalized)) {
+      return current.keybindings
+    }
+    keybindings[actionId] = normalized
+  } else {
+    return current.keybindings
+  }
+  const settings: HostSettings = { ...current, keybindings }
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings.keybindings
 }
 
 /** Sort accounts by their provider's stored order (unnamed keep their order, last). */

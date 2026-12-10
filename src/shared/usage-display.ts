@@ -45,6 +45,34 @@ export function getDisplayedUsagePercentage(
   return display === 'used' ? roundedUsedPercent : 100 - roundedUsedPercent
 }
 
+/**
+ * Whether one account's reading is stale enough to offer its own
+ * refresh (batch BN-5, cluster C §1; Orca's per-row refresh in the
+ * usage roster): a window at its limit, or a window past the reset
+ * it names while still showing consumption. An unreadable provider
+ * never offers it (nothing to refresh), and an errored read keeps
+ * its sign-in action instead — Orca hides the row refresh while
+ * the sign-in shows.
+ */
+export function usageNeedsRefresh(
+  usage: {
+    source: string
+    windows: readonly { usedPercent: number | null; resetsAt: string | null }[]
+  },
+  now: number
+): boolean {
+  if (usage.source === 'unavailable' || usage.source === 'error') return false
+  return usage.windows.some((window) => {
+    if (window.usedPercent === null) return false
+    if (window.usedPercent >= 100) return true
+    return (
+      window.usedPercent > 0 &&
+      window.resetsAt !== null &&
+      Date.parse(window.resetsAt) <= now
+    )
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Bar fill tones (batch AY; Orca's usage-health-tone.ts, ported
 // verbatim). A bar's fill is PLAIN — muted grey — everywhere except

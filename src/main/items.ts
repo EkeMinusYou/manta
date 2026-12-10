@@ -12,6 +12,11 @@ import {
   type BotItemCommentImage,
   type ItemCommentAttachmentRow
 } from '../shared/item-comment'
+import {
+  itemAskAnswerText,
+  itemAskEntryAnswered,
+  type ItemAskAnswerEntry
+} from '../shared/item-ask'
 
 /**
  * Bot items: the persistent work-item board (Orca's bot items, ported).
@@ -248,20 +253,19 @@ export function botItemAskText(ask: BotItemAsk): string {
 }
 
 /**
- * What an owner's picks post as their answer comment (Orca's
- * botItemQuickReplyText + botItemPicksText): one question — the
- * label alone (a multi's picks joined ', '); several questions —
- * one `Question → label` line per question.
+ * What an owner's answer posts as their comment (Orca's
+ * botItemQuickReplyText + botItemPicksText; the builder itself is
+ * shared/item-ask, batch BN-5): one question — the text alone (a
+ * multi's picks joined ', ', the typed Other… text appended the
+ * same way); several questions — one `Question → text` line per
+ * ANSWERED question. An answer is partial: a question the owner
+ * skipped or never reached contributes no line.
  */
-export function botItemAnswerText(ask: BotItemAsk, picks: readonly (readonly number[])[]): string {
-  const lines = ask.questions.map((question, index) => {
-    const chosen = (picks[index] ?? [])
-      .map((at) => question.options[at]?.label)
-      .filter((label): label is string => typeof label === 'string')
-    const text = chosen.join(', ')
-    return ask.questions.length > 1 ? `${question.prompt} → ${text}` : text
-  })
-  return lines.join('\n')
+export function botItemAnswerText(
+  ask: BotItemAsk,
+  answers: readonly ItemAskAnswerEntry[]
+): string {
+  return itemAskAnswerText(ask.questions, answers)
 }
 
 export type BotItemAssignee =
@@ -1540,7 +1544,7 @@ export class ItemManager {
     ref: string | number,
     text: string,
     options: {
-      answer?: { decisions: { picks: number[] }[] }
+      answer?: { decisions: ItemAskAnswerEntry[] }
       /**
        * Staged attachment rows (the composer's intake, batch AT;
        * Orca's comment attachments): admitted by
@@ -1620,47 +1624,40 @@ export class ItemManager {
   }
 
   /**
-   * Answer a Needs you ask by picking its options (batch AH, AE #4;
-   * the panel's quick-reply buttons): `picks` names, per question,
-   * the chosen option indices — exactly one for a single-select
-   * question, at least one for a multi. The answer posts as a
-   * comment in Orca's quick-reply text shape and takes the ordinary
-   * comment path from there: the question clears, the item returns
-   * to In progress, and the assignee bot is woken with the answer.
+   * Answer a Needs you ask (batch AH, AE #4; the grammar completed
+   * in batch BN-5, cluster C §3 — Orca's quick replies + question
+   * steps): `answers` names, per question, the held entry — picked
+   * option indices and/or the typed Other… text. The answer is
+   * PARTIAL: a question with an empty entry was skipped or never
+   * reached and simply takes no part; at least one question must
+   * be answered overall. A question with no options is answered by
+   * its typed text alone. The answer posts as a comment in Orca's
+   * quick-reply text shape and takes the ordinary comment path
+   * from there: the question clears, the item returns to In
+   * progress, and the assignee bot is woken with the answer.
    */
   answerItem(
     storeBot: BotDefinition,
     ref: string | number,
-    picks: readonly (readonly number[])[]
+    answers: readonly ItemAskAnswerEntry[]
   ): BotItem {
     const item = this.getItem(storeBot, ref)
     const ask = item.status === 'needs_you' ? item.question?.ask : undefined
     if (!ask) {
       throw new BotItemError(
         'invalid_argument',
-        `Item #${item.number} has no question with options to answer.`
+        `Item #${item.number} has no question to answer.`
       )
     }
-    if (picks.length !== ask.questions.length) {
+    if (answers.length !== ask.questions.length) {
       throw new BotItemError(
         'invalid_argument',
-        `The answer names ${picks.length} of the ask's ${ask.questions.length} questions.`
+        `The answer names ${answers.length} of the ask's ${ask.questions.length} questions.`
       )
     }
     const decisions = ask.questions.map((question, index) => {
-      const chosen = [...new Set(picks[index] ?? [])]
-      if (question.options.length === 0) {
-        throw new BotItemError(
-          'invalid_argument',
-          `Question "${question.prompt}" has no options; answer it with a comment.`
-        )
-      }
-      if (chosen.length === 0) {
-        throw new BotItemError(
-          'invalid_argument',
-          `Question "${question.prompt}" needs a pick.`
-        )
-      }
+      const entry = answers[index] ?? { picks: [] }
+      const chosen = [...new Set(entry.picks ?? [])]
       if (!question.multi && chosen.length > 1) {
         throw new BotItemError(
           'invalid_argument',
@@ -1675,9 +1672,19 @@ export class ItemManager {
           )
         }
       }
-      return { picks: chosen.sort((a, b) => a - b) }
+      const other = typeof entry.other === 'string' ? entry.other.trim() : ''
+      return {
+        picks: chosen.sort((a, b) => a - b),
+        ...(other ? { other } : {})
+      }
     })
-    const text = botItemAnswerText(ask, decisions.map((decision) => decision.picks))
+    if (!decisions.some((decision) => itemAskEntryAnswered(decision))) {
+      throw new BotItemError(
+        'invalid_argument',
+        'The answer answers none of the ask’s questions.'
+      )
+    }
+    const text = botItemAnswerText(ask, decisions)
     return this.commentItem(storeBot, ownerActor(), item.uid, text, {
       answer: { decisions }
     })

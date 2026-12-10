@@ -110,6 +110,14 @@ export interface MemoryUpkeepView {
   lastRunAt: string | null
   last: MemoryUpkeepLastRun | null
   lastError: string | null
+  /** Consecutive failed runs so far (batch BN-3). */
+  consecutiveFailures: number
+  /**
+   * The upkeep turned itself off after too many consecutive
+   * failures (batch BN-3): the settings page names that state on
+   * the on/off row instead of showing a bare off switch.
+   */
+  autoOff: boolean
 }
 
 function upkeepDir(): string {
@@ -154,11 +162,14 @@ function writeMemoryUpkeepState(botId: string, state: MemoryUpkeepState): void {
 
 export function memoryUpkeepView(bot: BotDefinition): MemoryUpkeepView {
   const state = readMemoryUpkeepState(bot.id)
+  const setting = botMemoryUpkeep(bot)
   return {
-    setting: botMemoryUpkeep(bot),
+    setting,
     lastRunAt: state.lastRunAt,
     last: state.last,
-    lastError: state.lastError
+    lastError: state.lastError,
+    consecutiveFailures: state.consecutiveFailures,
+    autoOff: !setting.on && state.consecutiveFailures >= UPKEEP_MAX_CONSECUTIVE_FAILURES
   }
 }
 

@@ -36,6 +36,19 @@ export interface ModelOption {
   defaultEffort?: string
   /** Effort levels this model accepts, when the provider names them. */
   efforts?: EffortOption[]
+  /**
+   * The model offers a fast mode (batch BN-6): Claude's ModelInfo
+   * `supportsFastMode`, Codex's fast service tier. The composer's
+   * mode chip appears only for a row that carries this.
+   */
+  supportsFastMode?: boolean
+  /**
+   * Codex service tiers this model accepts (batch BN-6), from the
+   * app-server row's `serviceTiers` / `additionalSpeedTiers` — the
+   * mode chip's choices; the `default` tier is the picker's own
+   * no-choice row and is never listed here.
+   */
+  serviceTiers?: EffortOption[]
 }
 
 /** Claude's effort levels (Orca's EXTENDED_EFFORT_CHOICES; the SDK's EffortLevel union). */
@@ -83,6 +96,63 @@ export function providerEfforts(agent: string): EffortOption[] {
   return []
 }
 
+/**
+ * The Ultracode effort value (batch BN-6): a workflow mode a
+ * session surface may advertise among its effort levels — Orca
+ * keeps it beside the levels as a toggle, never as a stop of its
+ * own (native-chat-effort-levels.ts, MIT). The composer catalog
+ * splits it out of the effort list; the effort choice carries it
+ * as its value while it is on.
+ */
+export const ULTRACODE_EFFORT = 'ultracode'
+
+/** Split an advertised effort list into its stops and its Ultracode mode, if any. */
+export function splitUltracodeEffort(efforts: readonly EffortOption[]): {
+  efforts: EffortOption[]
+  ultracode: EffortOption | null
+} {
+  const ultracode = efforts.find((entry) => entry.value === ULTRACODE_EFFORT) ?? null
+  return {
+    efforts: efforts.filter((entry) => entry.value !== ULTRACODE_EFFORT),
+    ultracode: ultracode
+      ? { ...ultracode, label: ultracode.label || 'Ultracode' }
+      : null
+  }
+}
+
+const EFFORT_RANK: ReadonlyMap<string, number> = new Map([
+  ['none', 0],
+  ['off', 0],
+  ['minimal', 1],
+  ['low', 2],
+  ['medium', 3],
+  ['high', 4],
+  ['xhigh', 5],
+  ['max', 6],
+  ['ultra', 7]
+])
+
+/**
+ * Effort levels weakest first (Orca's orderEffortLevels, MIT):
+ * agents may report levels highest-first. Unranked entries other
+ * than `default` keep their slots; `default` is not a strength, so
+ * it is placed last.
+ */
+export function orderEffortLevels<T extends { value: string }>(choices: readonly T[]): T[] {
+  const rank = (value: string): number | undefined =>
+    EFFORT_RANK.get(value.toLowerCase())
+  const isDefault = (value: string): boolean => value.toLowerCase() === 'default'
+  const levels = choices.filter((choice) => !isDefault(choice.value))
+  const ranked = levels
+    .filter((choice) => rank(choice.value) !== undefined)
+    .sort((a, b) => rank(a.value)! - rank(b.value)!)
+  let next = 0
+  return [
+    ...levels.map((choice) => (rank(choice.value) === undefined ? choice : ranked[next++]!)),
+    ...choices.filter((choice) => isDefault(choice.value))
+  ]
+}
+
 /** Claude Code family aliases (Orca's catalog rows, descriptions kept). */
 export const CLAUDE_MODELS: ModelOption[] = [
   {
@@ -95,7 +165,10 @@ export const CLAUDE_MODELS: ModelOption[] = [
     id: 'opus',
     label: 'Opus',
     description: 'Best for everyday, complex tasks',
-    efforts: CLAUDE_EFFORTS
+    efforts: CLAUDE_EFFORTS,
+    // Orca's seed gives the fast-mode descriptor to opus (and to
+    // unknown models); a live SDK list refines it per row.
+    supportsFastMode: true
   },
   {
     id: 'sonnet',
@@ -153,6 +226,45 @@ function textValue(value: unknown): string | null {
  * `{ reasoningEffort, description }`, and the default effort /
  * isDefault flags ride along for the picker's fallback logic.
  */
+/**
+ * A Codex row's service tiers (Orca's readCodexServiceTiers in
+ * codex-structured-service-tier.ts, MIT): the modern shape is a
+ * `serviceTiers` list of {id, name, description}; older catalogs
+ * list bare ids in `additionalSpeedTiers` instead. Undefined when
+ * the row names neither field at all.
+ */
+export function parseCodexServiceTiers(row: Record<string, unknown>): EffortOption[] | undefined {
+  const modern = Array.isArray(row['serviceTiers']) ? (row['serviceTiers'] as unknown[]) : []
+  if (modern.length > 0) {
+    const tiers: EffortOption[] = []
+    for (const entry of modern) {
+      const tier = isRecordValue(entry) ? entry : null
+      const id = textValue(tier?.['id'])
+      const name = textValue(tier?.['name'])
+      if (!id || !name) continue
+      const tierDescription = textValue(tier?.['description'])
+      tiers.push({
+        value: id,
+        label: name,
+        ...(tierDescription ? { description: tierDescription } : {})
+      })
+    }
+    return tiers
+  }
+  // Older catalogs list bare ids instead, sometimes beside an empty `serviceTiers`.
+  if (Array.isArray(row['additionalSpeedTiers']) && row['additionalSpeedTiers'].length > 0) {
+    const tiers: EffortOption[] = []
+    for (const entry of row['additionalSpeedTiers'] as unknown[]) {
+      const id = textValue(entry)
+      if (id) tiers.push({ value: id, label: id.toLowerCase() === 'fast' ? 'Fast' : id })
+    }
+    return tiers
+  }
+  return Array.isArray(row['serviceTiers']) || Array.isArray(row['additionalSpeedTiers'])
+    ? []
+    : undefined
+}
+
 export function parseCodexModelRow(value: unknown): ModelOption | null {
   const row = isRecordValue(value) ? value : null
   if (!row || row['hidden'] === true) return null
@@ -175,13 +287,23 @@ export function parseCodexModelRow(value: unknown): ModelOption | null {
       })
     }
   }
+  const serviceTiers = parseCodexServiceTiers(row)
   return {
     id,
     label,
     ...(description ? { description } : {}),
     ...(row['isDefault'] === true ? { isDefault: true } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
-    ...(efforts.length > 0 ? { efforts } : {})
+    ...(efforts.length > 0 ? { efforts } : {}),
+    ...(serviceTiers !== undefined ? { serviceTiers } : {}),
+    // A fast tier among the model's tiers is its fast mode
+    // (Orca's isFastServiceTier: the tier whose id or label is
+    // exactly "fast").
+    ...(serviceTiers?.some(
+      (tier) => tier.value.toLowerCase() === 'fast' || tier.label.toLowerCase() === 'fast'
+    )
+      ? { supportsFastMode: true }
+      : {})
   }
 }
 
@@ -193,6 +315,7 @@ export interface ClaudeModelInfoLike {
   resolvedModel?: string
   supportsEffort?: boolean
   supportedEffortLevels?: readonly string[]
+  supportsFastMode?: boolean
 }
 
 /** One SDK `supportedModels()` row in Manta's ModelOption shape. */
@@ -205,6 +328,17 @@ export function parseClaudeModelInfo(info: ClaudeModelInfoLike): ModelOption | n
       : info.supportsEffort
         ? CLAUDE_EFFORTS
         : []
+  // An advertised Ultracode mode rides along as its own effort row
+  // (batch BN-6); the composer catalog splits it back out into the
+  // toggle beside the stops.
+  if (
+    info.supportsEffort &&
+    Array.isArray(info.supportedEffortLevels) &&
+    (info.supportedEffortLevels as readonly string[]).includes(ULTRACODE_EFFORT) &&
+    !efforts.some((e) => e.value === ULTRACODE_EFFORT)
+  ) {
+    efforts.push({ value: ULTRACODE_EFFORT, label: 'Ultracode' })
+  }
   return {
     id,
     label: textValue(info.displayName) ?? id,
@@ -212,7 +346,8 @@ export function parseClaudeModelInfo(info: ClaudeModelInfoLike): ModelOption | n
     ...(textValue(info.resolvedModel)
       ? { resolvedModel: info.resolvedModel as string }
       : {}),
-    ...(efforts.length > 0 ? { efforts } : {})
+    ...(efforts.length > 0 ? { efforts } : {}),
+    ...(info.supportsFastMode ? { supportsFastMode: true } : {})
   }
 }
 

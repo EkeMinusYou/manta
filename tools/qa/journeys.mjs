@@ -544,8 +544,8 @@ const journeys = [
           el.scrollIntoView({ block: 'center' })
           return true
         })()`,
-        expect: `!!document.querySelector('.settings-view-shell input[placeholder="実行するプロンプト"]')`,
-        expectDesc: 'prompt input sits next to the name input',
+        expect: `!!document.querySelector('.settings-view-shell textarea[placeholder="実行するプロンプト"], .settings-view-shell input[placeholder="実行するプロンプト"]')`,
+        expectDesc: 'prompt field sits with the name input (multiline since batch BN-5, cluster C §6)',
         shot: 'j-d2-form'
       },
       {
