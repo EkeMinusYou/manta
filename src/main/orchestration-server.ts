@@ -311,7 +311,10 @@ export class OrchestrationServer {
       case 'worker.start': {
         const bot = this.botFor(params)
         return this.workers.startWorker(bot, {
-          workerName: stringParam(params, 'workerName'),
+          // Absent --worker starts the bot's default worker (batch
+          // BM): the manager resolves the empty name to the derived
+          // definition, so a bot needs no definitions to delegate.
+          workerName: optionalStringParam(params, 'workerName') ?? '',
           project: optionalStringParam(params, 'project'),
           task: stringParam(params, 'spec'),
           origin: 'bot',

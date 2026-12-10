@@ -356,6 +356,8 @@ export interface MantaApi {
   setHostAppearance: (
     patch: Partial<HostAppearanceSettings>
   ) => Promise<HostAppearanceSettings>
+  /** Batch BL: installed font families for the app font control ([] when unreadable). */
+  listFonts: () => Promise<string[]>
   /** Batch S (i18n): the stored language setting + resolved locale. */
   getLanguage: () => Promise<{ language: LanguageSetting; locale: Locale }>
   setLanguage: (
@@ -804,6 +806,7 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:getHostAppearance') as Promise<HostAppearanceSettings>,
   setHostAppearance: (patch) =>
     ipcRenderer.invoke('app:setHostAppearance', patch) as Promise<HostAppearanceSettings>,
+  listFonts: () => ipcRenderer.invoke('app:listFonts') as Promise<string[]>,
   getLanguage: () =>
     ipcRenderer.invoke('app:getLanguage') as Promise<{
       language: LanguageSetting

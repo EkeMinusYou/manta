@@ -101,6 +101,7 @@ import { BotAvatar, parseBotAvatar } from '@renderer/components/bot-avatar'
 import { BotFirstScreen } from '@renderer/components/BotFirstScreen'
 import { BotPicturePicker } from '@renderer/components/BotPicturePicker'
 import { LinkifiedText, LinkPeek } from '@renderer/components/LinkPeek'
+import { FontAutocomplete } from '@renderer/components/FontAutocomplete'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -187,9 +188,16 @@ import {
   usageWindowSections
 } from '@shared/usage-strip'
 import type { UpdateSnapshot } from '@shared/update-status'
+import {
+  buildAppFontFamily,
+  DEFAULT_APP_FONT_FAMILY,
+  getFallbackTerminalFonts,
+  mergeFontSuggestions
+} from '@shared/app-font'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
+import { DEFAULT_WORKER_NAME } from '@shared/worker-default'
 import { needsYouFold } from '@shared/needs-you-fold'
 import { visibleWithOverflow } from '@shared/list-overflow'
 import { botSetupFacts, botSetupProgress } from '@shared/bot-setup-progress'
@@ -8193,11 +8201,13 @@ function FormSelect(props: {
   size?: 'xs' | 'sm' | 'default'
   disabled?: boolean
   title?: string
+  /** Shown in the trigger while no option is selected (batch BM). */
+  placeholder?: string
 }): React.JSX.Element {
   return (
     <Select value={props.value} onValueChange={props.onValueChange} disabled={props.disabled}>
       <SelectTrigger size={props.size ?? 'sm'} className={props.className} title={props.title}>
-        <SelectValue />
+        <SelectValue placeholder={props.placeholder} />
       </SelectTrigger>
       <SelectContent>
         {props.options.map((option) => (
@@ -16363,6 +16373,27 @@ export default function App(): React.JSX.Element {
   const [hostAppearance, setHostAppearance] = useState<HostAppearanceSettings | null>(
     null
   )
+  /**
+   * The app font control's suggestions (batch BL, Orca's settings
+   * controller shape): seeded with Geist + the platform's curated
+   * fonts, then merged with the installed families the first time
+   * the control asks. An unreadable list latches `appFontsUnavailable`
+   * and is not re-requested on every focus.
+   */
+  const [appFontSuggestions, setAppFontSuggestions] = useState<string[]>(() =>
+    mergeFontSuggestions(
+      [],
+      getFallbackTerminalFonts(
+        (navigator as Navigator & { userAgentData?: { platform?: string } })
+          .userAgentData?.platform ??
+          navigator.platform ??
+          ''
+      )
+    )
+  )
+  const [appFontsUnavailable, setAppFontsUnavailable] = useState(false)
+  const appFontsLoadRef = useRef<Promise<void> | null>(null)
+  const appFontsLoadedRef = useRef(false)
   /** The stored language setting (batch S): 'system' follows the OS. */
   const [languageSetting, setLanguageSetting] = useState<LanguageSetting>('system')
   /**
@@ -16870,7 +16901,11 @@ export default function App(): React.JSX.Element {
     }
     applyTheme()
     scheme.addEventListener('change', applyTheme)
-    document.body.style.fontFamily = hostAppearance.appFontFamily ?? ''
+    // Batch BL: the applied value is Orca's built list (the named
+    // families plus the fallbacks they do not name, Geist first) —
+    // for a blank setting that is exactly the stylesheet's default
+    // stack, so the document never renders unstyled while loading.
+    document.body.style.fontFamily = buildAppFontFamily(hostAppearance.appFontFamily)
     document.documentElement.classList.toggle(
       'reduce-effects',
       hostAppearance.reduceVisualEffects
@@ -16897,6 +16932,27 @@ export default function App(): React.JSX.Element {
     const next = await window.manta.setHostAppearance(patch)
     setHostAppearance(next)
   }
+
+  /** Batch BL: load the installed font families once, on first ask. */
+  const requestAppFontSuggestions = useCallback((): void => {
+    if (appFontsLoadedRef.current || appFontsLoadRef.current) {
+      return
+    }
+    appFontsLoadRef.current = window.manta
+      .listFonts()
+      .then((fonts) => {
+        // Latch empty results too so an unreadable font list is not re-requested on every focus.
+        appFontsLoadedRef.current = true
+        setAppFontsUnavailable(fonts.length === 0)
+        if (fonts.length > 0) {
+          setAppFontSuggestions((prev) => mergeFontSuggestions(fonts, prev))
+        }
+      })
+      .catch(() => setAppFontsUnavailable(true))
+      .finally(() => {
+        appFontsLoadRef.current = null
+      })
+  }, [])
 
   const handleChatBehaviorChange = async (
     patch: Partial<ChatBehaviorSettings>
@@ -18547,11 +18603,18 @@ export default function App(): React.JSX.Element {
       label: model.label
     }))
   ]
-  /** The dispatch form's effective choices (fall back to the first option). */
+  /**
+   * The dispatch form's effective choices (fall back to the first
+   * option). With no worker definitions the choice is the derived
+   * default worker (batch BM): the main process resolves the
+   * reserved name to a definition built from the bot itself.
+   */
   const effectiveDispatchWorker =
     current && current.workers.some((worker) => worker.name === dispatchWorker)
       ? dispatchWorker
-      : (current?.workers[0]?.name ?? '')
+      : current && current.workers.length === 0
+        ? DEFAULT_WORKER_NAME
+        : (current?.workers[0]?.name ?? '')
   const effectiveDispatchProject =
     current && current.projects.some((project) => project.path === dispatchProject)
       ? dispatchProject
@@ -21873,10 +21936,15 @@ export default function App(): React.JSX.Element {
             {translate('削除')}</Button>
         </SettingsRow>
       ))}
+      {current.workers.length === 0 && (
+        <div data-settings-row="" className="px-3 py-2 text-[13px] leading-relaxed text-muted-foreground">
+          {translate('定義がなくても、Bot 自身と同じエージェント・アカウント・権限で動く既定のワーカーに依頼できます。')}
+        </div>
+      )}
       <div data-settings-row="" className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
-            className="flex-1"
+            className="min-w-44 flex-1"
             value={workerName}
             onChange={(e) => setWorkerName(e.target.value)}
             placeholder={translate('ワーカー名')}
@@ -21892,15 +21960,21 @@ export default function App(): React.JSX.Element {
           <FormSelect
             value={effectiveWorkerAccount}
             onValueChange={setWorkerAccount}
+            disabled={workerAccounts.length === 0}
+            placeholder={
+              workerAccounts.length === 0
+                ? translate('アカウントなし')
+                : translate('アカウント')
+            }
             options={workerAccounts.map((account) => ({
               value: account.name,
               label: account.name
             }))}
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
-            className="flex-1"
+            className="min-w-44 flex-1"
             value={workerModel}
             onChange={(e) => setWorkerModel(e.target.value)}
             placeholder={translate('モデル（任意）')}
@@ -23900,16 +23974,17 @@ export default function App(): React.JSX.Element {
                         }}
                       />
                     </SettingsRow>
-                    <SettingsRow label={translate('アプリのフォント')} description={translate('UI 全体のフォントファミリー（空欄 = 既定）')}>
-                      <Input
-                        className="w-64"
-                        value={hostAppearance?.appFontFamily ?? ''}
-                        onChange={(e) =>
-                          void handleHostAppearanceChange({
-                            appFontFamily: e.target.value || null
-                          })
+                    <SettingsRow label={translate('アプリのフォント')} description={translate('インターフェースで使用されるフォントを選択します')}>
+                      <FontAutocomplete
+                        value={hostAppearance?.appFontFamily ?? DEFAULT_APP_FONT_FAMILY}
+                        suggestions={appFontSuggestions}
+                        onChange={(next) =>
+                          void handleHostAppearanceChange({ appFontFamily: next })
                         }
-                        placeholder={translate('既定')}
+                        onRequestSuggestions={requestAppFontSuggestions}
+                        fontsUnavailable={appFontsUnavailable}
+                        disabled={!hostAppearance}
+                        ariaLabel={translate('アプリのフォント')}
                       />
                     </SettingsRow>
                     <SettingsRow label={translate('ウィンドウのマテリアル')} description={translate('macOS のビブランシー素材です。下の「背景をぼかす」と合わせて効きます')}>
@@ -25994,9 +26069,9 @@ export default function App(): React.JSX.Element {
                       >
                         {translate('閉じる')}</Button>
                     </div>
-                    {current.workers.length === 0 || current.projects.length === 0 ? (
+                    {current.projects.length === 0 ? (
                       <div className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                        {translate("依頼にはワーカーとプロジェクトが必要です。「設定」から\n                        プロジェクトとワーカーを追加してください。")}</div>
+                        {translate('依頼にはプロジェクトが必要です。「設定」からプロジェクトを追加してください。')}</div>
                     ) : (
                       <>
                         <div className="mt-2.5 flex gap-2">
@@ -26004,10 +26079,19 @@ export default function App(): React.JSX.Element {
                             className="flex-1"
                             value={effectiveDispatchWorker}
                             onValueChange={setDispatchWorker}
-                            options={current.workers.map((worker) => ({
-                              value: worker.name,
-                              label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: accountLabel(worker.agent, worker.account) })
-                            }))}
+                            options={
+                              current.workers.length === 0
+                                ? [
+                                    {
+                                      value: DEFAULT_WORKER_NAME,
+                                      label: translate('{name}（{value} · {account}）', { name: translate('既定のワーカー'), value: agentLabel(current.agent), account: accountLabel(current.agent, current.account) })
+                                    }
+                                  ]
+                                : current.workers.map((worker) => ({
+                                    value: worker.name,
+                                    label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: accountLabel(worker.agent, worker.account) })
+                                  }))
+                            }
                           />
                           <FormSelect
                             className="flex-1"

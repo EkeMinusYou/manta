@@ -846,11 +846,11 @@ function botWorkersSection(bot: BotDefinition): string {
   const lines = [
     '## Delegating work',
     '',
-    'You do not work in projects yourself. Work in a project goes to a worker: a separate agent run that works in its own worktree of the project, on the account its worker definition names. You brief it, and when its task settles Manta tells you here, in this conversation, with the worker\u2019s name on the message.',
+    'You do not work in projects yourself. Work in a project goes to a worker: a separate agent run that works in its own worktree of the project, on the account its worker definition names — or, for the default worker, your own account. You brief it, and when its task settles Manta tells you here, in this conversation, with the worker\u2019s name on the message.',
     '',
     'Run `./manta` from your home folder (it talks to the Manta app on this machine):',
     '',
-    '- `./manta orchestration worker-start --worker <definition> [--project <name-or-path>] --spec "<brief>"` — start a worker on one of your worker definitions and give it its first task. The receipt names the worker\u2019s id.',
+    '- `./manta orchestration worker-start [--worker <definition>] [--project <name-or-path>] --spec "<brief>"` — start a worker and give it its first task. With `--worker` it runs on that worker definition; without it, it runs on your default worker: your own agent and account, your permission, in a fresh worktree. The receipt names the worker\u2019s id.',
     '- `./manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. The follow-up runs in the same worktree and resumes the worker\u2019s own session, so it remembers its earlier work. Add `--interrupt` to stop its current task first.',
     '- `./manta orchestration worker-list` — your workers and what each is doing.',
     '- `./manta orchestration worker-read --worker <id>` — a worker\u2019s task history and its latest result in full.',
@@ -862,7 +862,7 @@ function botWorkersSection(bot: BotDefinition): string {
   if (bot.workers.length === 0) {
     lines.push(
       '',
-      'You have no worker definitions yet, so there is nothing to delegate to. Your owner adds worker definitions in Settings; mention that when project work comes up.'
+      'You have no worker definitions yet. That does not stop you delegating: a worker-start without `--worker` runs on your default worker (your own agent and account). Definitions, which your owner adds in Settings, only matter when a worker should run as a different agent or account than you.'
     )
   } else {
     lines.push('', 'Your worker definitions:')

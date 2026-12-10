@@ -160,6 +160,7 @@ import {
   type ProxySettings
 } from './settings'
 import { BOT_IMPORT_APP_LABELS, findBotImportSources } from './bot-import'
+import { listSystemFontFamilies } from './system-fonts'
 import { systemLocale, t } from './i18n'
 import { resolveLocale, type LanguageSetting, type Locale } from '../shared/locales'
 import type { UsagePercentageDisplay } from '../shared/usage-display'
@@ -2206,6 +2207,10 @@ void app.whenReady().then(() => {
       setUsagePercentageDisplay(mode).usagePercentageDisplay
   )
   ipcMain.handle('app:getHostAppearance', (): HostAppearanceSettings => getHostAppearance())
+  // Batch BL: the app font control's installed-font enumeration
+  // (Orca's settings:listFonts). Cached in system-fonts; an
+  // unreadable OS list resolves to [] and the renderer says so.
+  ipcMain.handle('app:listFonts', (): Promise<string[]> => listSystemFontFamilies())
   ipcMain.handle(
     'app:setHostAppearance',
     (_event, patch: Partial<HostAppearanceSettings>): HostAppearanceSettings => {

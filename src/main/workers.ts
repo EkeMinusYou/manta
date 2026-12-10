@@ -81,7 +81,19 @@ import {
   type DispatchChat
 } from '../shared/dispatch-chat'
 import { resolveProjectEnv } from './project-env'
-import { agentDefaultArgs, getOrchestrationSettings } from './settings'
+import {
+  effectivePermissionMode,
+  resolvePermissionChoice
+} from './permission-modes'
+import {
+  DEFAULT_WORKER_NAME,
+  defaultWorkerFields
+} from '../shared/worker-default'
+import {
+  agentDefaultArgs,
+  getChatPermissionChoice,
+  getOrchestrationSettings
+} from './settings'
 
 /**
  * Journal a worker line, honouring the journal's integrity contract:
@@ -2179,7 +2191,7 @@ function workerBriefText(
   ]
   if (depth < maxDepth) {
     lines.push(
-      `You may delegate a sub-piece to a helper worker: \`${launcher} orchestration worker-start --worker <definition> --spec "<brief>"\`. ` +
+      `You may delegate a sub-piece to a helper worker: \`${launcher} orchestration worker-start [--worker <definition>] --spec "<brief>"\` (without \`--worker\`, the helper runs on the bot's default worker). ` +
         `Helpers nest under you — you are depth ${depth} of at most ${maxDepth} — and if you are stopped, they are stopped too. ` +
         'Prefer doing the work yourself unless a sub-piece is genuinely separable.'
     )
@@ -2570,10 +2582,36 @@ export class WorkerManager {
     }
   }
 
+  /**
+   * The default worker (batch BM): the definition a dispatch runs on
+   * when it names none — derived from the bot itself (its agent,
+   * account and model; its permission choice resolved through the
+   * host chat default exactly as its own sessions resolve it, with
+   * 'own' reading as 'ask' because a worker has no conversation to
+   * defer to). Orca needs no definition at all (worker-start picks
+   * the agent per call); Manta keeps definitions for workers that
+   * differ from the bot, and derives this one so a bot with zero
+   * definitions can still delegate. Never written to bot.json.
+   */
+  private defaultWorkerDef(bot: BotDefinition): WorkerDefinition {
+    const resolved = resolvePermissionChoice(
+      bot.permissionMode,
+      getChatPermissionChoice()
+    )
+    const effective = effectivePermissionMode(bot.agent, resolved)
+    return defaultWorkerFields(bot, effective === 'own' ? 'ask' : effective)
+  }
+
   private resolveWorkerDef(bot: BotDefinition, workerName: string): WorkerDefinition {
     const worker = bot.workers.find((candidate) => candidate.name === workerName)
-    if (!worker) throw new Error(`Unknown worker: ${workerName}`)
-    return worker
+    if (worker) return worker
+    // The reserved default name (and an empty name from a caller that
+    // picked nothing) resolves to the derived default — a defined
+    // worker literally named 'default' wins above, by the find.
+    if (workerName === DEFAULT_WORKER_NAME || workerName === '') {
+      return this.defaultWorkerDef(bot)
+    }
+    throw new Error(`Unknown worker: ${workerName}`)
   }
 
   private resolveProject(
