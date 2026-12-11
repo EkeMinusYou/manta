@@ -26,6 +26,12 @@
       "rule": "R1"
     },
     {
+      "file": "src/renderer/src/components/ProjectImportDialog.tsx",
+      "match": "placeholder=\"/Users/you/src\"",
+      "reason": "Example filesystem path in the import folder-path field (batch BV). Same precedent as the project-path field: paths are identifiers, not copy.",
+      "rule": "R1"
+    },
+    {
       "file": "src/renderer/src/App.tsx",
       "match": "title=\"Enter\"",
       "reason": "Keyboard key name on the approval/question key hint (Orca's ButtonKeyHint pattern). Key names are conventionally shown in English; the button's action label itself is Japanese (許可).",

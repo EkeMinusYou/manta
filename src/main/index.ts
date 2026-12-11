@@ -230,15 +230,22 @@ import { updateBotLookAround } from './bots'
 import {
   createProject,
   deleteProject,
+  importProjects,
   listProjects,
   migrateEmbeddedProjects,
   referencingBots,
   resolveBotProjects,
   updateProject,
   type CreateProjectInput,
+  type ProjectImportResultEntry,
   type ProjectSummary,
   type UpdateProjectPatch
 } from './projects'
+import {
+  scanFolderForRepos,
+  type FolderScanResult,
+  type RepoScanOptions
+} from './project-scan'
 import { getAccountUsage } from './usage'
 import { isValidThreadId, latestAssistantLine, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
@@ -1802,6 +1809,18 @@ void app.whenReady().then(() => {
     deleteProject(name)
     return listProjects().map(projectSummary)
   })
+  // Folder bulk import (batch BV): scan one folder for the git
+  // repositories nested inside it, then register the picked ones
+  // through the registry's own create path (importProjects).
+  ipcMain.handle(
+    'projects:scanFolder',
+    (_event, path: string, options?: RepoScanOptions): Promise<FolderScanResult> =>
+      scanFolderForRepos(path, options)
+  )
+  ipcMain.handle(
+    'projects:import',
+    (_event, paths: string[]): ProjectImportResultEntry[] => importProjects(paths)
+  )
   ipcMain.handle(
     'bots:setProjects',
     (

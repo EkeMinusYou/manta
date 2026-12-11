@@ -4,63 +4,63 @@
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 2743,
+      "line": 2744,
       "snippet": "placeholder=\"http://proxy.example:8080\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 2752,
+      "line": 2753,
       "snippet": "placeholder=\"localhost, 127.0.0.1\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 25272,
+      "line": 25310,
       "snippet": "placeholder=\"/Users/you/src/project\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27345,
+      "line": 27394,
       "snippet": "placeholder=\"/Users/you/src/project\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27619,
+      "line": 27679,
       "snippet": "placeholder=\"#7c6cf0\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27823,
+      "line": 27883,
       "snippet": "github.com/EkeMinusYou/manta",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27831,
+      "line": 27891,
       "snippet": "THIRD-PARTY-NOTICES.md",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 29376,
+      "line": 29436,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 29488,
+      "line": 29548,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
@@ -73,6 +73,13 @@
     },
     {
       "rule": "R1",
+      "file": "src/renderer/src/components/ProjectImportDialog.tsx",
+      "line": 194,
+      "snippet": "placeholder=\"/Users/you/src\"",
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
+    },
+    {
+      "rule": "R1",
       "file": "src/renderer/src/lib/i18n.ts",
       "line": 49,
       "snippet": "const template = dict['サイド会話 {count}']",
@@ -81,7 +88,7 @@
     {
       "rule": "R5",
       "file": "src/renderer/src/App.tsx",
-      "line": 9025,
+      "line": 9026,
       "snippet": "boardKey={props.group.id}",
       "message": "Raw id in user-visible text (raw .id rendered as JSX text) — resolve it to a label, or fall back to a Japanese word"
     },

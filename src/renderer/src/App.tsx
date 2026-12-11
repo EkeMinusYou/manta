@@ -346,6 +346,7 @@ import {
 } from '@shared/keybindings'
 import { ShortcutsPage } from '@renderer/components/ShortcutsPage'
 import { BotToolEditorDialog } from '@renderer/components/BotToolEditor'
+import { ProjectImportDialog } from '@renderer/components/ProjectImportDialog'
 import {
   LinkedSkillsNote,
   SkillProjectLinkRow,
@@ -19001,6 +19002,14 @@ export default function App(): React.JSX.Element {
   /** The host Projects page's create form (batch BT). */
   const [hostProjectPath, setHostProjectPath] = useState('')
   const [hostProjectName, setHostProjectName] = useState('')
+  /**
+   * The folder import dialog's caller (batch BV): 'host' from the
+   * host Projects page (registration only), 'bot' from a bot's
+   * projects page (registration + references for that bot).
+   */
+  const [projectImportTarget, setProjectImportTarget] = useState<
+    'host' | 'bot' | null
+  >(null)
   const [workerName, setWorkerName] = useState('')
   const [workerAgent, setWorkerAgent] = useState<AgentKind>('claude-code')
   const [workerAccount, setWorkerAccount] = useState('')
@@ -22956,6 +22965,35 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /**
+   * The folder import dialog finished registering projects (batch
+   * BV). From the host page that is all — the registry list below
+   * refreshes. From a bot's projects page the imported projects are
+   * also added to that bot's references (the register-and-add flow,
+   * batched); the bot's default is left as it was.
+   */
+  const handleProjectsImported = async (names: string[]): Promise<void> => {
+    setSettingsError(null)
+    try {
+      if (projectImportTarget === 'bot' && current && names.length > 0) {
+        const refs = current.projects.map((project) => project.ref)
+        for (const name of names) {
+          if (!refs.includes(name)) refs.push(name)
+        }
+        if (refs.length !== current.projects.length) {
+          await window.manta.setBotProjects(
+            current.name,
+            refs,
+            current.defaultProject
+          )
+        }
+      }
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
   const handleAddWorker = async (): Promise<void> => {
     if (!current || !workerName.trim()) return
     if (!effectiveWorkerAccount) {
@@ -25289,6 +25327,17 @@ export default function App(): React.JSX.Element {
         >
           {translate('プロジェクトを登録して追加')}</Button>
       </SettingsRow>
+      <SettingsRow
+        label={translate('一括追加')}
+        description={translate('フォルダー内の Git リポジトリをまとめて登録し、この Bot の参照に加えます。')}
+      >
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => setProjectImportTarget('bot')}
+        >
+          {translate('フォルダから取り込む')}</Button>
+      </SettingsRow>
       <SettingsRow label={translate('管理')}>
         <Button
           size="xs"
@@ -27377,6 +27426,17 @@ export default function App(): React.JSX.Element {
                         }}
                       >
                         {translate('プロジェクトを追加')}</Button>
+                    </SettingsRow>
+                    <SettingsRow
+                      label={translate('一括登録')}
+                      description={translate('フォルダー内の Git リポジトリをまとめて登録します。')}
+                    >
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => setProjectImportTarget('host')}
+                      >
+                        {translate('フォルダから取り込む')}</Button>
                     </SettingsRow>
                   </SettingsGroup>
                 </SettingsSection>
@@ -31420,6 +31480,13 @@ export default function App(): React.JSX.Element {
         onUndoApplied={(botName, surface) =>
           setMemory((prev) => ({ ...prev, [botName]: surface }))
         }
+      />
+      <ProjectImportDialog
+        open={projectImportTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setProjectImportTarget(null)
+        }}
+        onImported={(names) => void handleProjectsImported(names)}
       />
       <Toaster position="bottom-right" />
     </div>

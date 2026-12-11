@@ -359,6 +359,49 @@ export function createProject(input: CreateProjectInput): HostProject {
   return project
 }
 
+/** One path's outcome in a bulk import (batch BV). */
+export interface ProjectImportResultEntry {
+  path: string
+  status: 'imported' | 'already-registered' | 'failed'
+  /** The registry slug, for imported and already-registered entries. */
+  name?: string
+  /** Why the registration failed, for failed entries. */
+  error?: string
+}
+
+/**
+ * Register a batch of folders at once (batch BV's folder import):
+ * each path goes through createProject itself, so the registry's
+ * rules — absolute existing folder, dedupe by path, slug allocation
+ * from the folder's base name — are the single-add rules unchanged.
+ * A path already in the registry is reported, never re-registered;
+ * one path's failure never stops the rest. Imported entries are
+ * ordinary registry entries afterwards.
+ */
+export function importProjects(paths: string[]): ProjectImportResultEntry[] {
+  const results: ProjectImportResultEntry[] = []
+  for (const raw of Array.isArray(paths) ? paths : []) {
+    const path = typeof raw === 'string' ? raw.trim() : ''
+    if (!path) continue
+    const existing = findProjectByPath(path)
+    if (existing) {
+      results.push({ path, status: 'already-registered', name: existing.name })
+      continue
+    }
+    try {
+      const project = createProject({ path, displayName: basename(path) })
+      results.push({ path, status: 'imported', name: project.name })
+    } catch (err) {
+      results.push({
+        path,
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err)
+      })
+    }
+  }
+  return results
+}
+
 /**
  * Merge a patch into a registry record. A path change re-detects the
  * kind and must not collide with another entry's folder — the

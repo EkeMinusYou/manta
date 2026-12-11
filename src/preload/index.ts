@@ -38,9 +38,15 @@ import type {
 import type { BotImportCandidate, BotImportSource } from '../main/bot-import'
 import type {
   CreateProjectInput,
+  ProjectImportResultEntry,
   ProjectSummary,
   UpdateProjectPatch
 } from '../main/projects'
+import type {
+  FolderScanResult,
+  RepoScanCandidate,
+  RepoScanOptions
+} from '../main/project-scan'
 import type { BotProposal } from '../main/proposals'
 import type { PermissionChoice } from '../main/permission-modes'
 import type { ChatAppearance } from '../main/settings'
@@ -187,8 +193,12 @@ export type {
   ProjectKind,
   ProjectRef,
   CreateProjectInput,
+  ProjectImportResultEntry,
   ProjectSummary,
   UpdateProjectPatch,
+  FolderScanResult,
+  RepoScanCandidate,
+  RepoScanOptions,
   QuestionAnswers,
   QuestionPrompt,
   QueuedItemView,
@@ -632,6 +642,11 @@ export interface MantaApi {
   createProject: (input: CreateProjectInput) => Promise<ProjectSummary>
   updateProject: (name: string, patch: UpdateProjectPatch) => Promise<ProjectSummary>
   deleteProject: (name: string) => Promise<ProjectSummary[]>
+  scanProjectFolder: (
+    path: string,
+    options?: RepoScanOptions
+  ) => Promise<FolderScanResult>
+  importProjects: (paths: string[]) => Promise<ProjectImportResultEntry[]>
   setBotProjects: (
     botName: string,
     refs: string[],
@@ -1183,6 +1198,10 @@ const api: MantaApi = {
     ipcRenderer.invoke('projects:update', name, patch) as Promise<ProjectSummary>,
   deleteProject: (name) =>
     ipcRenderer.invoke('projects:delete', name) as Promise<ProjectSummary[]>,
+  scanProjectFolder: (path, options) =>
+    ipcRenderer.invoke('projects:scanFolder', path, options) as Promise<FolderScanResult>,
+  importProjects: (paths) =>
+    ipcRenderer.invoke('projects:import', paths) as Promise<ProjectImportResultEntry[]>,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>
