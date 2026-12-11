@@ -85,6 +85,15 @@ import {
   summarizeContextUsage,
   type ContextUsageSummary
 } from '../shared/context-usage'
+import {
+  claudeSuggestionsSupported,
+  readPromptSuggestionText
+} from '../shared/prompt-suggestion'
+import {
+  CodexComposerPrediction,
+  type CodexPredictionHost
+} from './codex-predictions'
+import { readCliVersion } from './cli-updates'
 import { attachmentNote, isImageAttachment, validateAttachments } from './attachments'
 import { linkedProjectSkillListing } from './skills'
 import { BOT_IMPORT_APP_LABELS, botImportIsDone } from './bot-import'
@@ -111,6 +120,7 @@ import {
 } from './permission-modes'
 import {
   agentDefaultArgs,
+  getChatBehavior,
   getChatPermissionChoice,
   getIdleStopMinutes,
   getPromptCacheSettings
@@ -417,6 +427,20 @@ export type SessionEvent =
     }
   | {
       /**
+       * The agent's generated guess at the owner's next prompt
+       * (batch BP): emitted by a session — Claude forwards the
+       * CLI's own prompt_suggestion messages, Codex emits the
+       * result of the thread/sample the host runs after a finished
+       * turn — and null clears the current guess (a new turn
+       * started). Ephemeral, as Orca's is: never journaled, never
+       * persisted; the renderer keeps the latest per conversation
+       * for the composer's ghost text.
+       */
+      type: 'prompt_suggestion'
+      suggestion: { id: string; text: string } | null
+    }
+  | {
+      /**
        * Host-internal: a steered message's own result boundary inside
        * a Claude turn (the injection settles as its own CLI result).
        * SessionManager folds it into the journal; renderers ignore it —
@@ -497,6 +521,8 @@ type ClaudeFlagSettings = {
   effortLevel?: string | null
   fastMode?: boolean | null
   ultracode?: boolean | null
+  /** Batch BP: the live pause lever for prompt suggestions (see ClaudeSession). */
+  promptSuggestionEnabled?: boolean | null
 }
 
 /**
@@ -1039,6 +1065,16 @@ interface BotSession {
     | ContextUsageSummary
     | null
   /**
+   * Whether a reader currently shows this conversation's prompt
+   * suggestions (batch BP): the conversation is on screen and the
+   * host setting is on. Generation is gated on it, as Orca's is —
+   * Codex samples only for a reader (a turn that finished without
+   * one is sampled when one returns), and Claude's generation is
+   * paused while nobody reads. A provider with no generation
+   * (Antigravity) does not implement this.
+   */
+  setPromptSuggestionInterest?: (wanted: boolean) => void
+  /**
    * Turn plan mode on or off for this conversation (`/plan`). Returns
    * false when the provider cannot plan in this conversation's
    * current shape — the caller surfaces that instead of pretending.
@@ -1417,6 +1453,22 @@ function turnStoppedNotice(): string {
  */
 const CLAUDE_STOP_GRACE_MS = 3000
 
+/**
+ * The Claude CLI version read behind the prompt-suggestion launch
+ * gate (batch BP), cached briefly: the CLI updates machinery can
+ * replace the binary while the app runs, so a verdict never sticks
+ * for the process's life (Orca re-probes its flag checks on the
+ * same posture).
+ */
+let claudeVersionProbe: { at: number; read: Promise<string | null> } | null = null
+function readClaudeCliVersion(): Promise<string | null> {
+  const now = Date.now()
+  if (!claudeVersionProbe || now - claudeVersionProbe.at > 5 * 60_000) {
+    claudeVersionProbe = { at: now, read: readCliVersion('claude-code') }
+  }
+  return claudeVersionProbe.read
+}
+
 class ClaudeSession implements BotSession {
   /** The live SDK query for this bot, or null between processes. */
   private sdkQuery: ClaudeSdkQuery | null = null
@@ -1467,6 +1519,16 @@ class ClaudeSession implements BotSession {
    * the error text itself names no reset; cleared at each send.
    */
   private limitResetsAt: string | null = null
+  /**
+   * Whether a reader shows this conversation's prompt suggestions
+   * (batch BP), and whether the live query was launched with the
+   * SDK's promptSuggestions option. The launch gate is Orca's: the
+   * host setting on, and a CLI new enough to pause generation
+   * (≥ 2.1.280) — each guess costs a model request, so a CLI that
+   * cannot be paused never generates.
+   */
+  private suggestionInterest = false
+  private launchedSuggestions = false
   /** True between the owner's stop and the turn's finalization. */
   private stopping = false
   /** Grace timer for an interrupt the CLI never answers; closes the query. */
@@ -1670,6 +1732,30 @@ class ClaudeSession implements BotSession {
   /** Whether the next launch starts with fast mode on (batch BN-6). */
   private launchFastMode(): boolean {
     return this.modeChoiceSet && this.modeChoice === 'fast'
+  }
+
+  /**
+   * Reader interest for prompt suggestions (BotSession, batch BP):
+   * Orca pauses the CLI's generation with a dedicated control
+   * request (set_prompt_suggestions_paused); the SDK transport
+   * Manta drives exposes no such verb, so the pause rides the flag
+   * settings key the SDK documents for this — promptSuggestionEnabled
+   * false suppresses generation, and clearing the key (null) hands
+   * the choice back to the account's own settings rather than
+   * overriding them. A query launched later starts from the
+   * launch-time key (see startQuery).
+   */
+  setPromptSuggestionInterest(wanted: boolean): void {
+    this.suggestionInterest = wanted
+    if (!this.launchedSuggestions) return
+    const query = this.sdkQuery as (ClaudeSdkQuery & {
+      applyFlagSettings?: (settings: ClaudeFlagSettings) => Promise<void>
+    }) | null
+    if (query?.applyFlagSettings) {
+      void query
+        .applyFlagSettings({ promptSuggestionEnabled: wanted ? null : false })
+        .catch(() => undefined)
+    }
   }
 
   /**
@@ -1943,6 +2029,17 @@ class ClaudeSession implements BotSession {
     const launchModel = this.launchModel()
     this.launchedModel = launchModel
     const launchEffort = this.launchEffort()
+    // Prompt suggestions (batch BP): Orca's launch gate — the host
+    // setting on, and a CLI new enough to pause generation
+    // (≥ 2.1.280; unproven support stays off, since each guess is a
+    // model request). A launch no reader is watching yet starts
+    // paused, through the flag-settings key in the settings block
+    // below.
+    const suggestionsOn =
+      getChatBehavior().promptSuggestions &&
+      claudeSuggestionsSupported(await readClaudeCliVersion())
+    this.launchedSuggestions = suggestionsOn
+    if (this.disposed) return false
     const query = sdk.query({
       prompt: inbox.messages,
       options: {
@@ -1962,15 +2059,23 @@ class ClaudeSession implements BotSession {
         // as launch settings keys, the same keys applyFlagSettings
         // writes live later; an untouched mode layer omits the key
         // entirely, so a bot that never picked a mode launches
-        // exactly as before.
-        ...(this.launchFastMode() || this.ultracodeChosen()
+        // exactly as before. Batch BP adds the suggestion pause to
+        // the same block: a suggestions launch no reader watches
+        // yet starts with generation suppressed.
+        ...(this.launchFastMode() ||
+        this.ultracodeChosen() ||
+        (suggestionsOn && !this.suggestionInterest)
           ? {
               settings: {
                 ...(this.launchFastMode() ? { fastMode: true } : {}),
-                ...(this.ultracodeChosen() ? { ultracode: true } : {})
+                ...(this.ultracodeChosen() ? { ultracode: true } : {}),
+                ...(suggestionsOn && !this.suggestionInterest
+                  ? { promptSuggestionEnabled: false }
+                  : {})
               }
             }
           : {}),
+        ...(suggestionsOn ? { promptSuggestions: true } : {}),
         ...(resumeId ? { resume: resumeId, ...(fork ? { forkSession: true } : {}) } : {}),
         ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
         // A look-around run never gets the write/web/subagent tools
@@ -2175,6 +2280,27 @@ class ClaudeSession implements BotSession {
       case 'result':
         this.handleResult(msg)
         return
+      case 'prompt_suggestion': {
+        // The CLI's guess at the owner's next prompt (batch BP): it
+        // arrives after the turn's result and stays off the journal
+        // path, forwarded as an ephemeral event. Orca's gate: only
+        // while no turn is open and no send has started since —
+        // a turn in flight makes the guess stale. A launch that
+        // never enabled suggestions forwards none (the CLI emits
+        // them only when asked, but the account's own env or
+        // settings could turn them on independently; Manta's
+        // setting governs Manta's surfaces).
+        if (this.launchedSuggestions && !this.turnActive) {
+          const text = readPromptSuggestionText(msg.suggestion)
+          if (text) {
+            this.emit({
+              type: 'prompt_suggestion',
+              suggestion: { id: msg.uuid, text }
+            })
+          }
+        }
+        return
+      }
       default:
         // Status, task and other informational messages have no place
         // in Manta's event contract (the same scope the print
@@ -2662,6 +2788,11 @@ class ClaudeSession implements BotSession {
     this.textThisTurn = false
     this.limitResetsAt = null
     this.lastActivityKey = ''
+    // A new turn retires the standing suggestion (batch BP; Orca
+    // clears it at turn start on both providers).
+    if (this.launchedSuggestions) {
+      this.emit({ type: 'prompt_suggestion', suggestion: null })
+    }
     void this.ensureStarted().then((started) => {
       if (!started || this.disposed) return
       this.pushUserMessage(text, attachments)
@@ -3154,6 +3285,8 @@ class CodexSession implements BotSession {
     totalTotal: number | null
     window: number | null
   } | null = null
+  /** The composer-prediction sampler (batch BP), built on first use. */
+  private predictionSampler: CodexComposerPrediction | null = null
   /**
    * Models this session has learned the account cannot use (batch M):
    * named by a live list that lacks them, or refused by the server
@@ -4140,6 +4273,38 @@ class CodexSession implements BotSession {
     this.emit({ type: 'turn_end' })
   }
 
+  /** The prediction sampler over this session (batch BP). */
+  private prediction(): CodexComposerPrediction {
+    if (!this.predictionSampler) {
+      const session = this
+      const host: CodexPredictionHost = {
+        get threadId() {
+          return session.threadId
+        },
+        isPredictionIdle: () =>
+          !session.disposed && !session.turnActive && session.peer !== null,
+        requestSample: (params, timeoutMs) => {
+          if (!session.peer) {
+            return Promise.reject(new Error('no app-server connection'))
+          }
+          return session.peer.call('thread/sample', params, { timeoutMs })
+        },
+        setPromptSuggestion: (suggestion) =>
+          session.emit({ type: 'prompt_suggestion', suggestion })
+      }
+      this.predictionSampler = new CodexComposerPrediction(
+        host,
+        () => getChatBehavior().promptSuggestions
+      )
+    }
+    return this.predictionSampler
+  }
+
+  /** Reader interest for prompt suggestions (BotSession, batch BP). */
+  setPromptSuggestionInterest(wanted: boolean): void {
+    this.prediction().interestChanged(wanted)
+  }
+
   private handleNotification(method: string, params: unknown): void {
     const p = isRecord(params) ? params : {}
     // A single-thread process: frames naming another thread are not ours.
@@ -4150,6 +4315,10 @@ class CodexSession implements BotSession {
     ) {
       return
     }
+    // Composer predictions observe the turn lifecycle (batch BP):
+    // a started turn clears the standing guess, a completed one is
+    // sampled for the next.
+    this.prediction().observe(method, p)
     switch (method) {
       case 'thread/started': {
         const id = readCodexThreadId(p)
@@ -7333,6 +7502,29 @@ export class SessionManager {
    * tagged for the conversation it belongs to. A session that
    * reports none stays silent — the composer ring hides.
    */
+  /**
+   * Prompt-suggestion reader interest per conversation (batch BP),
+   * keyed like the sessions themselves (the bot name for the main
+   * conversation, the thread key for a side chat). The renderer
+   * declares it from visibility plus the host setting; a session
+   * created later starts with the recorded value.
+   */
+  private suggestionInterest = new Map<string, boolean>()
+
+  /** Declare (or withdraw) reader interest in a conversation's prompt suggestions. */
+  setPromptSuggestionInterest(
+    bot: BotDefinition,
+    wanted: boolean,
+    chatId?: string
+  ): void {
+    const key = chatId ? this.threadKey(bot.name, chatId) : bot.name
+    this.suggestionInterest.set(key, wanted)
+    const session = chatId
+      ? this.chatSessions.get(key)
+      : this.sessions.get(bot.name)
+    session?.setPromptSuggestionInterest?.(wanted)
+  }
+
   private forwardContextUsage(
     bot: BotDefinition,
     session: BotSession | undefined,
@@ -8253,6 +8445,9 @@ export class SessionManager {
         session.setModeChoice?.(this.modeChoices.get(bot.name) ?? null)
       }
       if (this.planModes.get(bot.name)) session.applyPlanMode?.(true)
+      session.setPromptSuggestionInterest?.(
+        this.suggestionInterest.get(bot.name) ?? false
+      )
       this.sessions.set(bot.name, session)
     }
     return session
@@ -8750,6 +8945,9 @@ export class SessionManager {
       if (this.chatModeChoices.has(key)) {
         session.setModeChoice?.(this.chatModeChoices.get(key) ?? null)
       }
+      session.setPromptSuggestionInterest?.(
+        this.suggestionInterest.get(key) ?? false
+      )
       this.chatSessions.set(key, session)
     }
     return session

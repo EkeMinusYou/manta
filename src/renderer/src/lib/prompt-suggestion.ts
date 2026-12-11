@@ -1,19 +1,18 @@
-// Composer prompt suggestions (batch AG, AE #15).
+// Sent-prompt history derivation (batch F recall; batch AG ghost).
 //
-// Orca's native chat shows a prompt suggestion in the empty
-// composer: ghost text the owner can accept with Tab (or the badge
-// at its end) to fill the input — never to send. Orca's suggestion
-// arrives from the agent session; Manta's port derives it from the
-// conversation's own sent-prompt history — the same derivation the
-// composer's ↑ recall walks (batch F), so the suggestion and the
-// recall can never disagree about what the owner has sent here.
+// The owner's sent prompts in a conversation, read off the visible
+// items: owner lines only, skipping the host's own injections
+// (schedule runs, worker/item wakes, auto-continues and host turns
+// are not prompts the owner chose), with consecutive duplicates
+// collapsed.
 //
-// The derivation reads a structural slice of a chat item (the
-// renderer's ChatItem satisfies it): owner lines only, skipping
-// the host's own injections (schedule runs, worker/item wakes,
-// auto-continues and host turns are not prompts the owner chose),
-// with consecutive duplicates collapsed — the shape the recall
-// shipped with.
+// Batch BP: this derivation is the ↑ recall's source, and only
+// that. Batch AG also ghosted its newest entry as the composer's
+// prompt suggestion — a provenance error (Orca's suggestion is a
+// text the agent generates after its reply, never a replay of the
+// owner's own words), so the ghost's source is now the generated
+// suggestion the main process forwards, and when generation is
+// unavailable the composer shows nothing, as Orca's does.
 
 /** The slice of a chat item the derivation reads. */
 export interface PromptHistoryItem {
@@ -48,15 +47,4 @@ export function sentPromptsFromItems(
     if (prompts[prompts.length - 1] !== text) prompts.push(text)
   }
   return prompts
-}
-
-/**
- * The suggestion for an empty composer: the newest prompt the
- * owner sent in THIS conversation, or null when there is none.
- */
-export function latestPromptSuggestion(
-  items: readonly PromptHistoryItem[]
-): string | null {
-  const prompts = sentPromptsFromItems(items)
-  return prompts.length > 0 ? prompts[prompts.length - 1] : null
 }

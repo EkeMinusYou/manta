@@ -1474,6 +1474,17 @@ void app.whenReady().then(() => {
       else sessions.setModeChoice(bot, choice)
     }
   )
+  // Prompt-suggestion reader interest (batch BP): the renderer
+  // declares it for the conversation on screen (main or a side
+  // chat) while the host setting is on; generation is gated on it.
+  // Group threads show no ghost, so the group scope never declares.
+  ipcMain.handle(
+    'session:setPromptSuggestionInterest',
+    (_event, botName: string, wanted: boolean, scope?: ComposerScopeArg) => {
+      const bot = findBot(botName)
+      sessions.setPromptSuggestionInterest(bot, wanted, scope?.chatId)
+    }
+  )
   ipcMain.handle(
     'session:composerCatalog',
     async (_event, botName: string, scope?: ComposerScopeArg) => {

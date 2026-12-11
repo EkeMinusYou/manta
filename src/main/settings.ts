@@ -383,6 +383,15 @@ export interface ChatBehaviorSettings {
    * through the link-preview address guard.
    */
   linkPreviews: boolean
+  /**
+   * After Claude or Codex replies, its guess at the owner's next
+   * message shows in the empty composer (batch BP; Orca's
+   * `nativeChatPromptSuggestions`, on by default — Orca reads it as
+   * `!== false`). Each guess is an extra agent request that counts
+   * toward that agent's usage; generation runs only while the
+   * conversation is on screen.
+   */
+  promptSuggestions: boolean
   /** How much of the live turn status shows: full, compact (line only), or hidden. */
   turnActivityDisplay: 'full' | 'compact' | 'hidden'
   /**
@@ -406,6 +415,7 @@ export const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
   composerMarkdown: true,
   inlineVisuals: true,
   linkPreviews: true,
+  promptSuggestions: true,
   turnActivityDisplay: 'full',
   confirmCloseRunningConversation: true,
   confirmDeleteAutomation: true,
@@ -431,6 +441,7 @@ export function normalizeChatBehavior(raw: unknown): ChatBehaviorSettings {
     composerMarkdown: record['composerMarkdown'] !== false,
     inlineVisuals: record['inlineVisuals'] !== false,
     linkPreviews: record['linkPreviews'] !== false,
+    promptSuggestions: record['promptSuggestions'] !== false,
     turnActivityDisplay:
       activity === 'compact' || activity === 'hidden' ? activity : 'full',
     confirmCloseRunningConversation:

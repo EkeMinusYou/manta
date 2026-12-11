@@ -422,10 +422,7 @@ import {
   groupDraftKey,
   parseComposerDrafts
 } from '@renderer/lib/composer-drafts'
-import {
-  latestPromptSuggestion,
-  sentPromptsFromItems
-} from '@renderer/lib/prompt-suggestion'
+import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
   AccountUsage,
@@ -2943,6 +2940,7 @@ const DEFAULT_CHAT_BEHAVIOR: ChatBehaviorSettings = {
   composerMarkdown: true,
   inlineVisuals: true,
   linkPreviews: true,
+  promptSuggestions: true,
   turnActivityDisplay: 'full',
   confirmCloseRunningConversation: true,
   confirmDeleteAutomation: true,
@@ -13994,14 +13992,13 @@ function SelectionQuotePopover(props: {
  * per-surface renderer state).
  */
 /**
- * The prompt suggestion's ghost (batch AG, AE #15): while a
- * composer is empty and its conversation has a sent-prompt
- * history, the newest prompt shows as faint ghost text in the
- * input, with Orca's Tab badge at its end. Accepting (Tab,
- * ArrowRight, or the badge) fills the draft — it never sends. The
- * overlay mirrors the textarea's text metrics (the caller passes
- * them); the textarea itself shows no placeholder while the ghost
- * is up.
+ * The prompt suggestion's ghost (batch AG, AE #15; source replaced
+ * in batch BP): while a composer is empty, the agent's generated
+ * guess at the next prompt shows as faint ghost text in the input,
+ * with Orca's Tab badge at its end. Accepting (Tab, ArrowRight, or
+ * the badge) fills the draft — it never sends. The overlay mirrors
+ * the textarea's text metrics (the caller passes them); the
+ * textarea itself shows no placeholder while the ghost is up.
  */
 function PromptSuggestionGhost(props: {
   suggestion: string
@@ -14041,6 +14038,11 @@ function SideChatView(props: {
   catalog: ComposerCatalog | null
   /** This chat's latest context usage (batch BN-6); absent hides the ring. */
   contextUsage?: ContextUsageSummary | null
+  /**
+   * The agent's generated prompt suggestion for this chat (batch
+   * BP), or null when none stands (or the host setting is off).
+   */
+  promptSuggestion?: string | null
   /** This chat's own composer draft (batch AG: per conversation). */
   draft: string
   onDraftChange: (value: string) => void
@@ -14085,8 +14087,10 @@ function SideChatView(props: {
 }): React.JSX.Element {
   const draft = props.draft
   const setDraft = props.onDraftChange
-  // The prompt suggestion (batch AG): this chat's newest sent prompt.
-  const suggestion = draft === '' ? latestPromptSuggestion(props.items) : null
+  // The prompt suggestion (batch BP): the agent's generated guess
+  // for this chat, ghosted while the composer is empty and settled.
+  const suggestion =
+    draft === '' && !props.busy ? (props.promptSuggestion ?? null) : null
   const [pendingAttachments, setPendingAttachments] = useState<SessionAttachment[]>([])
   // The reply target (batch AM): this chat's own, like its draft.
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
@@ -17274,6 +17278,16 @@ function ChatBehaviorPage(props: {
             aria-label={translate('会話の自動命名')}
           />
         </SettingsRow>
+        <SettingsRow
+          label={translate('プロンプトの提案')}
+          description={translate('Claude または Codex が返信すると、次のメッセージの候補が空のメッセージ欄に表示されます。Tab キーで入力できます。候補ごとに追加のリクエストが発生し、その Agent の使用量に含まれます。')}
+        >
+          <Switch
+            checked={behavior.promptSuggestions}
+            onCheckedChange={(checked) => props.onChange({ promptSuggestions: checked })}
+            aria-label={translate('プロンプトの提案')}
+          />
+        </SettingsRow>
       </SettingsGroup>
       <SettingsGroup title={translate('表示')} description={translate('会話の読み方に関わる表示の切り替えです。')}>
         <SettingsRow label={translate('画像をインライン表示')} description={translate('オフにすると、メッセージ内の画像はリンクとして表示されます')}>
@@ -18301,6 +18315,16 @@ export default function App(): React.JSX.Element {
    */
   const [contextUsages, setContextUsages] = useState<
     Record<string, ContextUsageSummary>
+  >({})
+  /**
+   * Each conversation's latest generated prompt suggestion (batch
+   * BP), keyed like the context usages. Absent = no guess stands:
+   * the agent generates one after a reply (never the history — the
+   * ↑ recall is the history's only consumer now), and a new turn
+   * clears it.
+   */
+  const [generatedSuggestions, setGeneratedSuggestions] = useState<
+    Record<string, { id: string; text: string }>
   >({})
   /** The main composer backdrop's inner box (batch AM): scroll sync
    *  is imperative, no re-render per scroll frame. */
@@ -19533,6 +19557,24 @@ export default function App(): React.JSX.Element {
       if (event.type === 'context_usage') {
         const key = event.chatId ? `${botName}\n${event.chatId}` : botName
         setContextUsages((prev) => ({ ...prev, [key]: event.usage }))
+        return
+      }
+      // A generated prompt suggestion (batch BP): kept per
+      // conversation for the composer's ghost text; a null clears
+      // the standing guess (a new turn started). Nothing renders
+      // from the event itself.
+      if (event.type === 'prompt_suggestion') {
+        const key = event.chatId ? `${botName}\n${event.chatId}` : botName
+        setGeneratedSuggestions((prev) => {
+          if (event.suggestion === null) {
+            if (!(key in prev)) return prev
+            const next = { ...prev }
+            delete next[key]
+            return next
+          }
+          if (prev[key]?.id === event.suggestion.id) return prev
+          return { ...prev, [key]: event.suggestion }
+        })
         return
       }
       // Batch K routing: an event tagged with a side chat or a group
@@ -20796,11 +20838,14 @@ export default function App(): React.JSX.Element {
     setDrafts((prev) => ({ ...prev, [key]: value }))
   }
   const currentMessages = current ? (messages[current.name] ?? []) : []
-  // The prompt suggestion (batch AG, AE #15): the newest prompt
-  // sent in the main conversation, ghosted in its empty composer.
+  // The prompt suggestion (batch BP): the agent's generated guess
+  // at the next prompt, ghosted in the main composer's empty,
+  // settled state. (Batch AG derived this from the sent-prompt
+  // history; provenance is the feature, so the history now feeds
+  // only the ↑ recall.)
   const promptSuggestion =
-    current && draft === '' && !current.paused
-      ? latestPromptSuggestion(currentMessages)
+    current && draft === '' && !current.paused && chatBehavior.promptSuggestions
+      ? (generatedSuggestions[current.name]?.text ?? null)
       : null
   /** Batch K surfaces open in the main column: a group room, or one
    * of the current bot's side chats; neither means the home chat. */
@@ -20825,6 +20870,40 @@ export default function App(): React.JSX.Element {
   const currentWorkerKey =
     current && currentWorkerId ? `${current.name}\n${currentWorkerId}` : ''
   const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
+  /**
+   * Prompt-suggestion reader interest (batch BP): declared for the
+   * conversation on screen — the selected bot's home chat, or its
+   * open side chat — while the chat view is up and the host setting
+   * is on; withdrawn from the conversation it leaves. Generation in
+   * the main process is gated on this declaration, as Orca's is on
+   * a subscriber showing suggestions.
+   */
+  const suggestionScopeKey =
+    current && view === 'chat' && !activeGroup && !currentWorker
+      ? currentChat
+        ? `${current.name}\n${currentChat.id}`
+        : current.name
+      : null
+  const suggestionScopeRef = useRef<string | null>(null)
+  useEffect(() => {
+    const prev = suggestionScopeRef.current
+    if (prev && prev !== suggestionScopeKey) {
+      const [botName, chatId] = prev.split('\n')
+      void window.manta
+        .setPromptSuggestionInterest(botName, false, chatId ? { chatId } : undefined)
+        .catch(() => {})
+    }
+    suggestionScopeRef.current = suggestionScopeKey
+    if (current && suggestionScopeKey) {
+      void window.manta
+        .setPromptSuggestionInterest(
+          current.name,
+          chatBehavior.promptSuggestions,
+          currentChat ? { chatId: currentChat.id } : undefined
+        )
+        .catch(() => {})
+    }
+  }, [suggestionScopeKey, chatBehavior.promptSuggestions])
   /**
    * Conversation tabs (batch T): the strip's active tab is derived
    * from the same state that picks the view — a group room overlays
@@ -27959,6 +28038,11 @@ export default function App(): React.JSX.Element {
               questions={chatQuestions[currentChatKey] ?? []}
               catalog={chatCatalogs[currentChatKey] ?? null}
               contextUsage={contextUsages[currentChatKey] ?? null}
+              promptSuggestion={
+                chatBehavior.promptSuggestions
+                  ? (generatedSuggestions[currentChatKey]?.text ?? null)
+                  : null
+              }
               onModel={(model) => {
                 void window.manta
                   .setSessionModel(current.name, model || null, {

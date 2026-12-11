@@ -513,6 +513,12 @@ export interface MantaApi {
     choice: string | null,
     scope?: ComposerScope
   ) => Promise<void>
+  /** Declare reader interest in a conversation's prompt suggestions (batch BP). */
+  setPromptSuggestionInterest: (
+    botName: string,
+    wanted: boolean,
+    scope?: ComposerScope
+  ) => Promise<void>
   getComposerCatalog: (
     botName: string,
     scope?: ComposerScope
@@ -1049,6 +1055,13 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:setEffort', botName, effort, scope ?? null) as Promise<void>,
   setSessionMode: (botName, choice, scope) =>
     ipcRenderer.invoke('session:setMode', botName, choice, scope ?? null) as Promise<void>,
+  setPromptSuggestionInterest: (botName, wanted, scope) =>
+    ipcRenderer.invoke(
+      'session:setPromptSuggestionInterest',
+      botName,
+      wanted,
+      scope ?? null
+    ) as Promise<void>,
   getComposerCatalog: (botName, scope) =>
     ipcRenderer.invoke(
       'session:composerCatalog',
