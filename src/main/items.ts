@@ -111,6 +111,14 @@ export const BOT_ITEM_LIMITS = {
   links: 1_000
 } as const
 
+/**
+ * The system actor's mark on a wait Orca's usage-limit wait set
+ * (bot-items-writes.ts BOT_ITEM_USAGE_LIMIT_WAIT): only a wait
+ * carrying this mark may be moved back by the pass — anyone else's
+ * wait (the owner's, the bot's own) is left alone.
+ */
+export const BOT_ITEM_USAGE_LIMIT_WAIT = 'usage-limit-wait'
+
 /** Ask bounds, Orca's BOT_ITEM_ASK_LIMITS (bot-item-ask.ts). */
 export const BOT_ITEM_ASK_LIMITS = {
   questions: 5,
@@ -1889,6 +1897,85 @@ export class ItemManager {
         `Item #${item.number} still has a working worker linked (${[...live].join(', ')}). Let it settle, or close with --force --reason.`
       )
     }
+  }
+
+  /**
+   * Whether the item's current wait was set by the usage-limit wait:
+   * the latest status event that moved it to Waiting carries the
+   * setter's actor, and only Manta's own mark counts.
+   */
+  private waitSetByUsageLimitWait(events: readonly StoredItemEvent[]): boolean {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]!
+      if (event.kind === 'status' && event.data['to'] === 'waiting') {
+        return event.actor.kind === 'manta' && event.actor.why === BOT_ITEM_USAGE_LIMIT_WAIT
+      }
+    }
+    return false
+  }
+
+  /** Waiting items this mechanism set (the pass's way back when their stops expire). */
+  usageLimitWaitItems(bot: BotDefinition): BotItem[] {
+    const read = readStore(bot)
+    return read.items.filter(
+      (item) =>
+        item.status === 'waiting' &&
+        this.waitSetByUsageLimitWait(read.eventsByItem.get(item.uid) ?? [])
+    )
+  }
+
+  /**
+   * Orca's usage-limit wait (bot-items-writes.ts `usageLimitWait`):
+   * `text` (when the limit resets) moves an In progress item to
+   * Waiting; null moves one Manta set Waiting this way back to In
+   * progress. Anyone else's status is left alone. Returns the
+   * updated item, null when nothing moved, or 'stale' when the item
+   * changed since the pass read it.
+   */
+  usageLimitWait(
+    storeBot: BotDefinition,
+    uid: string,
+    text: string | null,
+    expectedVersion?: number
+  ): BotItem | 'stale' | null {
+    const read = readStore(storeBot)
+    const item = read.items.find((candidate) => candidate.uid === uid) ?? null
+    if (!item) return null
+    if (expectedVersion !== undefined && item.version !== expectedVersion) return 'stale'
+    const actor: BotItemActor = { kind: 'manta', why: BOT_ITEM_USAGE_LIMIT_WAIT }
+    const at = this.now()
+    if (item.status === 'working' && text !== null) {
+      this.append(
+        storeBot,
+        read,
+        uid,
+        'status',
+        actor,
+        { from: 'working', to: 'waiting', note: text },
+        at
+      )
+      this.afterMutation(storeBot)
+      return this.getItem(storeBot, uid)
+    }
+    if (item.status !== 'waiting') return null
+    if (!this.waitSetByUsageLimitWait(read.eventsByItem.get(uid) ?? [])) return null
+    if (text !== null) {
+      if (text === item.wait?.text) return null
+      this.append(
+        storeBot,
+        read,
+        uid,
+        'status',
+        actor,
+        { from: 'waiting', to: 'waiting', note: text },
+        at
+      )
+      this.afterMutation(storeBot)
+      return this.getItem(storeBot, uid)
+    }
+    this.append(storeBot, read, uid, 'status', actor, { from: 'waiting', to: 'working' }, at)
+    this.afterMutation(storeBot)
+    return this.getItem(storeBot, uid)
   }
 
   private afterMutation(bot: BotDefinition): void {

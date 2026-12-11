@@ -302,6 +302,7 @@ import {
   type BotItemView,
   type ItemDispatchFact
 } from './items'
+import { ItemUsageLimitWaits } from './item-usage-limit-waits'
 import type { ItemAskAnswerEntry } from '../shared/item-ask'
 
 // The scheduler settles its fired runs through per-run callbacks
@@ -310,6 +311,10 @@ import type { ItemAskAnswerEntry } from '../shared/item-ask'
 // the session manager it fires through.
 let scheduler: Scheduler | null = null
 let updates: UpdateService | null = null
+// Batch BU: the item usage-limit waits, built once the item store
+// and the worker manager exist (below); the scheduler's tick and the
+// change hooks below only ever call it through this cell.
+let itemUsageLimitWaits: ItemUsageLimitWaits | null = null
 
 function broadcast(channel: string, payload: unknown): void {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -553,6 +558,11 @@ scheduler = new Scheduler({
   onIdleDue: (bot, now) => {
     sessions.judgeIdleSessions(bot, now.getTime())
   },
+  // Item usage-limit waits (batch BU): the scheduler's minute ends
+  // a stop whose time has come even when its worker says nothing new.
+  onItemUsageLimitDue: (now) => {
+    itemUsageLimitWaits?.tick(now.getTime())
+  },
   // The Bots master switch (batch R): the scheduler stands down
   // entirely while it is off.
   botsEnabled: () => getBotsEnabled()
@@ -605,6 +615,10 @@ const workers = new WorkerManager(
       } else if (task.status === 'failed') {
         notifications.workSettled(bot.name, { kind: 'failed' })
       }
+      // A settled worker can leave only stopped ones on its item
+      // (batch BU): a limit stop arms the wait, any settle rechecks it.
+      itemUsageLimitWaits?.noteDispatchSettled(task)
+      itemUsageLimitWaits?.recheck()
     },
     // A worker's parked prompt: the renderer's needs-you surface and
     // the notification service both hear it (batch E item 3).
@@ -696,6 +710,9 @@ const items = new ItemManager(
     },
     onChange: (botName) => {
       broadcast('items:event', { botName })
+      // An item that changed can be one whose worker already stopped
+      // (batch BU): while a stop is known, its items are looked at again.
+      itemUsageLimitWaits?.recheck()
     },
     onAttention: (botName, count) => {
       notifications.setItemAttention(botName, count)
@@ -712,6 +729,21 @@ const items = new ItemManager(
       }))
   }
 )
+
+/**
+ * Item usage-limit waits (batch BU, BE §G-16): In progress items
+ * whose every live worker stopped on its agent's usage limit wait
+ * on the soonest reset, and go back to In progress when it passes.
+ * The stop is the dispatch's own failure record (Manta has no
+ * per-session status feed); the minute tick, worker settles and item
+ * changes drive it, and the boot pass below clears waits a restart
+ * outlived.
+ */
+itemUsageLimitWaits = new ItemUsageLimitWaits({
+  listBots,
+  items,
+  dispatches: (botName) => workers.listDispatches(botName)
+})
 
 /**
  * Bot proposals (proposals.ts, F10): a bot proposes another bot; the
@@ -2931,6 +2963,12 @@ void app.whenReady().then(() => {
   void workers
     .sweepFinishedWorktrees(listBots())
     .then(() => workers.autoReleaseIdleWorkers(listBots()))
+
+  // Item usage-limit waits (batch BU): the first pass is
+  // unconditional — a wait saved before the app closed may outlive
+  // every stop, and a dispatch that failed on a limit while the app
+  // was closed waits from here.
+  itemUsageLimitWaits?.boot()
 
   // The item board's attention seed: bots with items waiting in
   // Needs you join the dock badge from the start (silently — the

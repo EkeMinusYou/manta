@@ -1104,6 +1104,12 @@ export interface SchedulerDeps {
    */
   onIdleDue?: (bot: BotDefinition, now: Date) => void
   /**
+   * Item usage-limit waits (batch BU): called once per tick — the
+   * waits module judges due-ness itself (its known stops and saved
+   * waits); the scheduler only lends the timer, like upkeep.
+   */
+  onItemUsageLimitDue?: (now: Date) => void
+  /**
    * The host's Bots master switch (batch R; Orca's `botsEnabled`):
    * while it reads false, the tick does nothing at all — no firing,
    * no upkeep, no idle judgement — and the boot settle is skipped
@@ -1130,6 +1136,7 @@ export class Scheduler {
   private onUpkeepDue?: (bot: BotDefinition, now: Date) => void
   private onLookAroundDue?: (bot: BotDefinition, now: Date) => void
   private onIdleDue?: (bot: BotDefinition, now: Date) => void
+  private onItemUsageLimitDue?: (now: Date) => void
   private botsEnabledFn?: () => boolean
   private nowFn: () => Date
   private tickMs: number
@@ -1151,6 +1158,7 @@ export class Scheduler {
     this.onUpkeepDue = deps.onUpkeepDue
     this.onLookAroundDue = deps.onLookAroundDue
     this.onIdleDue = deps.onIdleDue
+    this.onItemUsageLimitDue = deps.onItemUsageLimitDue
     this.botsEnabledFn = deps.botsEnabled
     this.nowFn = deps.now ?? (() => new Date())
     this.tickMs = deps.tickMs ?? TICK_MS
@@ -1257,6 +1265,7 @@ export class Scheduler {
         this.emit(bot.name, schedules)
       }
     }
+    this.judgeItemUsageLimit(now)
   }
 
   /** Hand one bot to the upkeep due judgement, failure-isolated. */
@@ -1286,6 +1295,16 @@ export class Scheduler {
       this.onIdleDue(bot, now)
     } catch (error) {
       console.warn(`[schedules] idle session pass failed for ${bot.name}`, error)
+    }
+  }
+
+  /** Hand the tick to the item usage-limit waits, failure-isolated. */
+  private judgeItemUsageLimit(now: Date): void {
+    if (!this.onItemUsageLimitDue) return
+    try {
+      this.onItemUsageLimitDue(now)
+    } catch (error) {
+      console.warn('[schedules] item usage-limit wait pass failed', error)
     }
   }
 
