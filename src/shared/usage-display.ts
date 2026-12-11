@@ -108,13 +108,18 @@ export const PLAIN_USAGE_BAR_CLASS = 'bg-muted-foreground/40'
 /**
  * 'health' colors the fill green/yellow/red by consumption (provider
  * details card only); 'plain' keeps it grey everywhere else.
+ * 'spend' is the details card's money-cap bar (batch BR; Orca's
+ * getSpendBarTone): plain grey below the warning line — no green,
+ * since the fill is money spent against a cap, not health — then
+ * the same yellow/red at the same raw thresholds.
  */
-export type UsageBarTone = 'health' | 'plain'
+export type UsageBarTone = 'health' | 'plain' | 'spend'
 
 export function usageBarClass(usedPercent: number, tone: UsageBarTone = 'health'): string {
-  return tone === 'plain'
-    ? PLAIN_USAGE_BAR_CLASS
-    : USAGE_BAR_HEALTH_CLASS[getUsageHealthTone(usedPercent)]
+  if (tone === 'plain') return PLAIN_USAGE_BAR_CLASS
+  const health = getUsageHealthTone(usedPercent)
+  if (tone === 'spend' && health === 'healthy') return PLAIN_USAGE_BAR_CLASS
+  return USAGE_BAR_HEALTH_CLASS[health]
 }
 
 // ---------------------------------------------------------------------------
@@ -130,4 +135,72 @@ const CREDIT_COUNT_FORMATTER = new Intl.NumberFormat(undefined, {
 export function formatCreditCount(count: number): string {
   const safeCount = Number.isFinite(count) ? Math.max(0, count) : 0
   return CREDIT_COUNT_FORMATTER.format(safeCount)
+}
+
+// ---------------------------------------------------------------------------
+// Strip reset countdowns (batch BR; Orca's formatResetDuration in
+// shared/agent-usage/rate-limits/rate-limit-reset-format.ts, MIT,
+// ported verbatim). The status-bar strip labels a plain window by
+// the time left until it resets, in this compact two-unit Latin
+// form — "47m", "4h 23m", "1d 21h" — whatever the UI language (the
+// owner's live Orca renders exactly this in a Japanese UI; the
+// localized long form belongs to the roster/details captions, not
+// the strip). "now" once the reset is at or past.
+
+export function formatStripResetDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return 'now'
+  }
+  const totalMins = Math.floor(ms / 60_000)
+  if (totalMins < 60) {
+    return `${totalMins}m`
+  }
+  const hours = Math.floor(totalMins / 60)
+  const mins = totalMins % 60
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24)
+    const remHours = hours % 24
+    return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`
+  }
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
+}
+
+/**
+ * Orca's formatWindowLabel (shared rate-limit-window-label.ts plus
+ * the renderer's localized week word): a window's length as its
+ * strip short name — the label a strip segment falls back to when
+ * the window names no reset. Latin literals except the week word,
+ * which the renderer passes localized ('wk' in English, '週' in
+ * Japanese — Orca's one localized unit).
+ */
+export function formatStripWindowLabel(windowMinutes: number, weekWord: string): string {
+  if (windowMinutes === 10080) return weekWord
+  if (windowMinutes === 300) return '5h'
+  if (windowMinutes === 60) return '1h'
+  if (windowMinutes < 60) return `${windowMinutes}m`
+  if (windowMinutes % 10080 === 0) return `${windowMinutes / 10080}${weekWord}`
+  if (windowMinutes % 1440 === 0) return `${windowMinutes / 1440}d`
+  if (windowMinutes % 60 === 0) return `${windowMinutes / 60}h`
+  return `${windowMinutes}m`
+}
+
+/**
+ * A money amount the way Orca's formatCurrencyAmount renders it in
+ * the details card's credits section ("$0.00 / $0.00"): the ISO
+ * currency at the locale's narrow symbol, always two fraction
+ * digits. An unrecognized currency code falls back to the code
+ * itself rather than throwing.
+ */
+export function formatUsageCurrency(amount: number, currencyCode: string): string {
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: currencyCode,
+      currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    }).format(amount)
+  } catch {
+    return `${currencyCode} ${amount.toFixed(2)}`
+  }
 }

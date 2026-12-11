@@ -119,6 +119,22 @@ export interface AccountUsage {
    * when the read carried one the account actually holds.
    */
   creditBalance: { amount: number; unlimited: boolean } | null
+  /**
+   * Claude's pay-as-you-go spend against its monthly cap (the
+   * OAuth usage read's `spend`, or the older `extra_usage`), when
+   * the read carried it (batch BR; Orca's ExtraUsageBalance in its
+   * currency form, claude-usage-credits.ts). Amounts are major
+   * currency units; `percent` is the spent share of the cap.
+   */
+  spendBalance: {
+    spent: number | null
+    limit: number | null
+    percent: number | null
+    /** A standalone balance the read named without a cap, when it did. */
+    balance: number | null
+    currency: string
+    enabled: boolean
+  } | null
   error: string | null
 }
 
@@ -223,6 +239,7 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
       resetCredits: null,
       resetCreditExpiresAt: null,
       creditBalance: null,
+      spendBalance: null,
       error: null
     }
   }
@@ -241,12 +258,15 @@ function claudeUsage(provider: AgentKind, account: string): AccountUsage {
         // The session and weekly announcements are the primary
         // pools; every other announced type scopes to a model or
         // to overage (batch AY).
-        scoped: type !== 'five_hour' && type !== 'seven_day'
+        scoped: type !== 'five_hour' && type !== 'seven_day',
+        windowMinutes:
+          type === 'five_hour' ? 300 : type.startsWith('seven_day') ? 10080 : null
       })),
     plan: null,
     resetCredits: null,
     resetCreditExpiresAt: null,
     creditBalance: null,
+    spendBalance: null,
     error: null
   }
 }
@@ -290,7 +310,8 @@ function usageResetIso(value: unknown): string | null {
 function claudeOAuthWindow(
   raw: unknown,
   label: string,
-  scoped = false
+  scoped = false,
+  windowMinutes: number | null = null
 ): UsageWindow | null {
   if (!isRecord(raw)) return null
   const percent =
@@ -305,8 +326,101 @@ function claudeOAuthWindow(
     usedPercent: Math.min(100, Math.max(0, Math.round(percent))),
     resetsAt: usageResetIso(raw['resets_at']),
     status: null,
-    scoped
+    scoped,
+    windowMinutes
   }
+}
+
+/**
+ * Claude's pay-as-you-go spend (batch BR; Orca's
+ * claude-usage-credits.ts, MIT, ported). The OAuth response carries
+ * either the richer `spend` object or the older `extra_usage`;
+ * money arrives in minor units at the reported exponent (200000
+ * at exponent 2 is 2000 currency units). Answers the AccountUsage
+ * spendBalance shape, or null when the response names neither a
+ * limit nor a balance.
+ */
+type ClaudeSpendBalance = NonNullable<AccountUsage['spendBalance']>
+
+function claudeMoneyToMajor(money: unknown): number | null {
+  if (typeof money === 'number') return Number.isFinite(money) ? money : null
+  if (!isRecord(money)) return null
+  const minor = money['amount_minor']
+  if (typeof minor !== 'number' || !Number.isFinite(minor)) return null
+  const exponent = typeof money['exponent'] === 'number' ? money['exponent'] : 2
+  if (!Number.isInteger(exponent) || exponent < 0 || exponent > 6) return null
+  return minor / 10 ** exponent
+}
+
+function claudeMoneyCurrency(money: unknown): string | null {
+  if (!isRecord(money)) return null
+  const currency = money['currency']
+  return typeof currency === 'string' && currency.trim() !== '' ? currency : null
+}
+
+function clampSpendPercent(value: number): number {
+  return Math.min(100, Math.max(0, value))
+}
+
+function claudeSpendFromSpend(spend: unknown): ClaudeSpendBalance | null {
+  if (!isRecord(spend)) return null
+  const cap = isRecord(spend['cap']) ? spend['cap'] : null
+  const spent = claudeMoneyToMajor(spend['used'])
+  const limit = claudeMoneyToMajor(spend['limit']) ?? claudeMoneyToMajor(cap?.['money'])
+  const balance = claudeMoneyToMajor(spend['balance'])
+  if (limit === null && balance === null) return null
+  const percent =
+    typeof spend['percent'] === 'number' && Number.isFinite(spend['percent'])
+      ? clampSpendPercent(spend['percent'])
+      : limit !== null && limit > 0 && spent !== null
+        ? clampSpendPercent((spent / limit) * 100)
+        : null
+  return {
+    spent,
+    limit,
+    percent,
+    balance,
+    currency:
+      claudeMoneyCurrency(spend['used']) ??
+      claudeMoneyCurrency(spend['limit']) ??
+      claudeMoneyCurrency(cap?.['money']) ??
+      claudeMoneyCurrency(spend['balance']) ??
+      'USD',
+    enabled: spend['enabled'] === true
+  }
+}
+
+function claudeSpendFromExtraUsage(extra: unknown): ClaudeSpendBalance | null {
+  if (!isRecord(extra)) return null
+  const exponent = extra['decimal_places']
+  const asMoney = (value: unknown): unknown =>
+    typeof value === 'number' ? { amount_minor: value, exponent } : undefined
+  const limit = claudeMoneyToMajor(asMoney(extra['monthly_limit']))
+  if (limit === null) return null
+  const spent = claudeMoneyToMajor(asMoney(extra['used_credits']))
+  // Amounts first: `utilization` has been seen as a 0–1 fraction
+  // as well as a percentage (Orca's note).
+  const percent =
+    limit > 0 && spent !== null
+      ? clampSpendPercent((spent / limit) * 100)
+      : typeof extra['utilization'] === 'number' && Number.isFinite(extra['utilization'])
+        ? clampSpendPercent(extra['utilization'])
+        : null
+  const currency = extra['currency']
+  return {
+    spent,
+    limit,
+    percent,
+    balance: null,
+    currency: typeof currency === 'string' && currency.trim() !== '' ? currency : 'USD',
+    enabled: extra['is_enabled'] === true
+  }
+}
+
+export function claudeSpendBalance(
+  data: Record<string, unknown>
+): ClaudeSpendBalance | null {
+  return claudeSpendFromSpend(data['spend']) ?? claudeSpendFromExtraUsage(data['extra_usage'])
 }
 
 /**
@@ -340,9 +454,9 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
   }
   if (!isRecord(data)) return null
   const windows: UsageWindow[] = []
-  const fiveHour = claudeOAuthWindow(data['five_hour'], t('5時間'))
+  const fiveHour = claudeOAuthWindow(data['five_hour'], t('5時間'), false, 300)
   if (fiveHour) windows.push(fiveHour)
-  const sevenDay = claudeOAuthWindow(data['seven_day'], t('週間'))
+  const sevenDay = claudeOAuthWindow(data['seven_day'], t('週間'), false, 10080)
   if (sevenDay) windows.push(sevenDay)
   // Model-scoped weeklies: the limits array is the current shape
   // (kind weekly_scoped, the model named in its scope); the
@@ -363,7 +477,8 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
       const window = claudeOAuthWindow(
         { utilization: limit['percent'], resets_at: limit['resets_at'] },
         t('週間（{model}）', { model: name }),
-        true
+        true,
+        10080
       )
       if (window) {
         windows.push(window)
@@ -380,13 +495,17 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
   ]
   for (const [field, model, label] of topLevelScoped) {
     if (scopedModels.has(model)) continue
-    const window = claudeOAuthWindow(data[field], label, true)
+    const window = claudeOAuthWindow(data[field], label, true, 10080)
     if (window) {
       windows.push(window)
       scopedModels.add(model)
     }
   }
-  if (windows.length === 0) return null
+  const spendBalance = claudeSpendBalance(data)
+  // A response with a spend cap but no windows still reads (an
+  // enterprise seat's only limit is the cap); a response with
+  // neither is misshapen and the caller falls back.
+  if (windows.length === 0 && spendBalance === null) return null
   return {
     provider: 'claude-code',
     account,
@@ -397,6 +516,7 @@ async function readClaudeOAuthUsage(account: string): Promise<AccountUsage | nul
     resetCredits: null,
     resetCreditExpiresAt: null,
     creditBalance: null,
+    spendBalance,
     error: null
   }
 }
@@ -472,6 +592,11 @@ function codexClassifiedWindows(rateLimits: Record<string, unknown>): UsageWindo
     if (Math.abs(durationMins - 10080) <= 1) return 'weekly'
     return null
   }
+  // The strip and the short labels key off the length (batch BR);
+  // the classified windows carry the duration they were read with.
+  for (const entry of entries) {
+    entry.parsed.window.windowMinutes = entry.parsed.durationMins
+  }
   let session: UsageWindow | null = null
   let weekly: UsageWindow | null = null
   const rest: typeof entries = []
@@ -514,7 +639,8 @@ function codexIndividualLimitWindow(raw: unknown): UsageWindow | null {
         ? new Date(resetsAt * 1000).toISOString()
         : null,
     status: null,
-    scoped: false
+    scoped: false,
+    windowMinutes: 43200
   }
 }
 
@@ -576,7 +702,8 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
   > = {
     provider: 'codex',
     account,
-    readAt: new Date().toISOString()
+    readAt: new Date().toISOString(),
+    spendBalance: null
   }
   const home = accountDir('codex', account)
   // An API-key-only account has no ChatGPT usage limits to read
@@ -599,6 +726,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
           resetCredits: null,
           resetCreditExpiresAt: null,
           creditBalance: null,
+          spendBalance: null,
           error: null
         }
       }
@@ -608,7 +736,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
   }
   const binary = resolveAgentBinary('codex')
   if (!binary) {
-    return { ...base, source: 'error', windows: [], plan: null, resetCredits: null, resetCreditExpiresAt: null, creditBalance: null, error: 'Codex (codex) was not found on this machine.' }
+    return { ...base, source: 'error', windows: [], plan: null, resetCredits: null, resetCreditExpiresAt: null, creditBalance: null, spendBalance: null, error: 'Codex (codex) was not found on this machine.' }
   }
   const child = spawn(binary, ['app-server'], {
     cwd: home,
@@ -660,6 +788,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       resetCredits: reset.count,
       resetCreditExpiresAt: reset.expiresAt,
       creditBalance: codexCreditBalance(rateLimits['credits']),
+      spendBalance: null,
       error: null
     }
   } catch (error) {
@@ -671,6 +800,7 @@ async function readCodexUsage(account: string): Promise<AccountUsage> {
       resetCredits: null,
       resetCreditExpiresAt: null,
       creditBalance: null,
+      spendBalance: null,
       error: error instanceof Error ? error.message : String(error)
     }
   } finally {
@@ -1109,7 +1239,8 @@ async function readAntigravityUsage(account: string, force: boolean): Promise<Ac
     plan: null,
     resetCredits: null,
     resetCreditExpiresAt: null,
-    creditBalance: null
+    creditBalance: null,
+    spendBalance: null
   }
   const unavailable = (error: string): AccountUsage => ({
     ...base,

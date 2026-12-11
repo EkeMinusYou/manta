@@ -59,6 +59,7 @@ import {
   KeyRound,
   Keyboard,
   Laptop,
+  Lightbulb,
   ListChecks,
   ListFilter,
   ListTodo,
@@ -209,6 +210,9 @@ import {
 } from '@shared/worker-dock'
 import {
   formatCreditCount,
+  formatStripResetDuration,
+  formatStripWindowLabel,
+  formatUsageCurrency,
   getDisplayedUsagePercentage,
   getUsageHealthTone,
   usageBarClass,
@@ -231,6 +235,7 @@ import {
   mergeFontSuggestions
 } from '@shared/app-font'
 import { truncateGraphemes } from '@shared/text-truncate'
+import { chatFoldCounts, chatFoldKey, chatFoldSummary } from '@shared/chat-fold'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { DEFAULT_WORKER_NAME } from '@shared/worker-default'
@@ -5182,6 +5187,14 @@ function BotRow(props: {
   activity: string
   /** The subtitle line's own age, short form; '' when the line has none. */
   age: string
+  /**
+   * Unseen Up-next suggestions (batch BR; Orca's BotUpNextCount):
+   * the lamp badge at the activity line's trailing edge, present
+   * only while the count is positive. Clicking reveals the bot's
+   * panel suggestions instead of selecting the row.
+   */
+  upNextCount?: number
+  onRevealUpNext?: () => void
   /** The bot's uploaded picture as a data URL, when it has one. */
   avatarSrc?: string | null
   onSelect: () => void
@@ -5284,8 +5297,37 @@ function BotRow(props: {
               </span>
             )}
           </span>
-          <span className="truncate text-xs leading-4 text-muted-foreground">
-            {props.activity}
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
+              {props.activity}
+            </span>
+            {props.upNextCount !== undefined && props.upNextCount > 0 && (
+              <span
+                role="button"
+                tabIndex={0}
+                aria-label={translate('新規提案 {count} 件 · クリックして表示', {
+                  count: props.upNextCount
+                })}
+                title={translate('新規提案 {count} 件 · クリックして表示', {
+                  count: props.upNextCount
+                })}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  props.onRevealUpNext?.()
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    props.onRevealUpNext?.()
+                  }
+                }}
+                className="-mx-1 -my-1 flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 py-1 text-xs text-muted-foreground tabular-nums hover:text-foreground"
+              >
+                <Lightbulb className="size-3" />
+                {props.upNextCount}
+              </span>
+            )}
           </span>
         </span>
       </span>
@@ -8100,6 +8142,10 @@ function BotPanel(props: {
   lookAround: LookAroundView | undefined
   onToggleLookAround: (on: boolean) => void
   onLookNow: () => void
+  /** Batch BR: a sidebar lamp-badge reveal request for this bot
+   * (a nonce; 0 = none). The panel unfolds its 提案 section and
+   * scrolls it into view when the nonce changes. */
+  upNextRevealNonce?: number
   onStartSuggestion: (suggestionId: string) => void
   onDismissSuggestion: (suggestionId: string) => void
   onMarkUpNextSeen: () => void
@@ -8221,6 +8267,20 @@ function BotPanel(props: {
   useEffect(() => {
     setSuggestionsFolded(false)
   }, [bot.name])
+  // Batch BR: the sidebar lamp badge's reveal — unfold the 提案
+  // section and scroll it into view when the root passes a fresh
+  // nonce for this bot.
+  const suggestionsAnchorRef = useRef<HTMLDivElement | null>(null)
+  const lastRevealNonceRef = useRef(0)
+  useEffect(() => {
+    const nonce = props.upNextRevealNonce ?? 0
+    if (nonce === 0 || nonce === lastRevealNonceRef.current) return
+    lastRevealNonceRef.current = nonce
+    setSuggestionsFolded(false)
+    requestAnimationFrame(() => {
+      suggestionsAnchorRef.current?.scrollIntoView({ block: 'start' })
+    })
+  }, [props.upNextRevealNonce])
   const [panelNeedsYouOnly, setPanelNeedsYouOnly] = useState(false)
   useEffect(() => {
     setPanelNeedsYouOnly(false)
@@ -8480,6 +8540,7 @@ function BotPanel(props: {
               onNewAutomation={props.onNewAutomation}
             />
             {(lookItems.length > 0 || props.proposalEntries.length > 0) && (
+              <div ref={suggestionsAnchorRef}>
               <PanelSection
                 title={translate('提案')}
                 summary={lookItems.length + props.proposalEntries.length}
@@ -8583,6 +8644,7 @@ function BotPanel(props: {
                   </div>
                 ))}
               </PanelSection>
+              </div>
             )}
             <PanelSection title={translate('ワーカー')} summary={dispatches.length}>
               {dispatches.map((dispatch) => (
@@ -9875,6 +9937,35 @@ function usageResetDuration(resetsAt: string | null, now: number): string | null
 }
 
 /**
+ * The strip's own countdown (batch BR): Orca labels a strip
+ * segment by the compact Latin duration ("4h 23m", "1d 21h") —
+ * the long localized form above belongs to the roster and
+ * details captions, not the strip. A valid reset at or past
+ * reads 'now' (Orca's formatResetDuration); no reset at all
+ * answers null and the segment falls back to the window's short
+ * length label.
+ */
+function usageStripResetDuration(resetsAt: string | null, now: number): string | null {
+  if (resetsAt === null) return null
+  const at = Date.parse(resetsAt)
+  if (Number.isNaN(at)) return null
+  return formatStripResetDuration(at - now)
+}
+
+/**
+ * A strip segment's fallback label when the window names no
+ * reset (Orca's formatSectionWindowLabel → formatWindowLabel):
+ * the window's length in short form ('5h', the localized week
+ * word) when its length is known, else the provider's own label.
+ */
+function usageStripWindowFallback(window: UsageWindow): string {
+  if (typeof window.windowMinutes === 'number' && window.windowMinutes > 0) {
+    return formatStripWindowLabel(window.windowMinutes, translate('週'))
+  }
+  return window.label
+}
+
+/**
  * One usage window as the strip and the account menu speak it
  * (batch AN, Orca's status-bar section form): the used percent and
  * the window's OWN reset duration — "72% 1h 53m" — with the
@@ -9889,9 +9980,9 @@ function usageWindowSegment(
   now: number,
   display: UsagePercentageDisplay
 ): string {
-  const duration = usageResetDuration(window.resetsAt, now)
+  const duration = usageStripResetDuration(window.resetsAt, now)
   if (window.usedPercent !== null) {
-    return `${getDisplayedUsagePercentage(window.usedPercent, display)}% ${duration ?? window.label}`
+    return `${getDisplayedUsagePercentage(window.usedPercent, display)}% ${duration ?? usageStripWindowFallback(window)}`
   }
   const status =
     window.status === 'rejected'
@@ -10070,7 +10161,9 @@ function UsageDetailMetrics(props: {
         const percent = window.usedPercent
         return (
           <span key={window.label} className="flex shrink-0 items-center gap-1.5">
-            <span className="text-[10px] text-muted-foreground">{window.label}</span>
+            <span className="text-[10px] text-muted-foreground">
+              {usageRosterWindowLabel(window)}
+            </span>
             <UsageBar
               usedPercent={percent}
               display={props.display}
@@ -10199,7 +10292,9 @@ function UsageDetailsBody(props: {
           <div key={window.label} className="space-y-1.5">
             <div className="flex items-baseline justify-between gap-2">
               <span className="min-w-0 truncate">
-                <span className="font-semibold text-foreground">{window.label}</span>
+                <span className="font-semibold text-foreground">
+                  {usageDetailsWindowLabel(window)}
+                </span>
                 {caption ? (
                   <span className="text-muted-foreground">
                     {' · '}
@@ -10239,6 +10334,103 @@ function UsageDetailsBody(props: {
           </div>
         </div>
       )}
+      {usage.spendBalance !== null && (
+        <UsageSpendSection
+          spend={usage.spendBalance}
+          display={display}
+          trackClassName={props.trackClassName}
+        />
+      )}
+    </div>
+  )
+}
+
+/**
+ * A details section's window name (batch BR): Orca's details card
+ * names the two primary windows by their short forms — '5h' and
+ * the localized full week word ('Weekly' / '毎週') — while a
+ * scoped or provider-named window keeps the label it was read
+ * with. The main-side labels stay the long forms; only this
+ * card's rendering shortens.
+ */
+function usageDetailsWindowLabel(window: UsageWindow): string {
+  if (!window.scoped && window.windowMinutes === 300) return '5h'
+  if (!window.scoped && window.windowMinutes === 10080) return translate('毎週')
+  return window.label
+}
+
+/**
+ * A roster metric's window name (batch BR): the roster's compact
+ * sibling of the details label — '5h' and the single-character
+ * week word ('wk' / '週'), Orca's shortUsageLabel forms.
+ */
+function usageRosterWindowLabel(window: UsageWindow): string {
+  if (!window.scoped && window.windowMinutes === 300) return '5h'
+  if (!window.scoped && window.windowMinutes === 10080) return translate('週')
+  return window.label
+}
+
+/**
+ * Claude's pay-as-you-go spend in the details card (batch BR;
+ * Orca's ProviderExtraUsageSection currency form): the section
+ * label, the spend bar FIRST (plain grey below the warning line —
+ * money spent against a cap is not health, so no green; yellow
+ * from 80%, red from 90%, keyed to the raw spent percent), then
+ * "{spent} / {limit}" on the left and the display-side percent
+ * on the right. A read that named only a balance renders the
+ * uncapped line instead.
+ */
+function UsageSpendSection(props: {
+  spend: NonNullable<AccountUsage['spendBalance']>
+  display: UsagePercentageDisplay
+  trackClassName?: string
+}): React.JSX.Element {
+  const { spend, display } = props
+  const capped = spend.limit !== null && spend.spent !== null && spend.percent !== null
+  return (
+    <div className="space-y-1.5">
+      <div className="font-medium text-foreground">{translate('利用クレジット')}</div>
+      {capped ? (
+        <>
+          <UsageBar
+            usedPercent={spend.percent as number}
+            display={display}
+            tone="spend"
+            className="h-[6px] w-full"
+            trackClassName={props.trackClassName}
+          />
+          <div className="flex items-baseline justify-between gap-2 text-muted-foreground">
+            <span className="tabular-nums">
+              {formatUsageCurrency(spend.spent as number, spend.currency)}
+              {' / '}
+              {formatUsageCurrency(spend.limit as number, spend.currency)}
+            </span>
+            <span className="shrink-0 tabular-nums">
+              {usageUnitLabel(display)}{' '}
+              {getDisplayedUsagePercentage(spend.percent as number, display)}%
+            </span>
+          </div>
+          {spend.balance !== null && (
+            <div className="text-muted-foreground/80">
+              {translate('残高 {amount}', {
+                amount: formatUsageCurrency(spend.balance, spend.currency)
+              })}
+            </div>
+          )}
+        </>
+      ) : spend.balance !== null ? (
+        <div className="text-muted-foreground">
+          {translate('{amount} が利用可能', {
+            amount: formatUsageCurrency(spend.balance, spend.currency)
+          })}
+        </div>
+      ) : spend.limit !== null ? (
+        <div className="text-muted-foreground">
+          {translate('上限 {amount}', {
+            amount: formatUsageCurrency(spend.limit, spend.currency)
+          })}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -10386,6 +10578,7 @@ function useUsageRoster(refreshKey: string): {
               resetCredits: null,
               resetCreditExpiresAt: null,
               creditBalance: null,
+              spendBalance: null,
               error: null
             }
           }))
@@ -10406,6 +10599,7 @@ function useUsageRoster(refreshKey: string): {
                 resetCredits: null,
                 resetCreditExpiresAt: null,
                 creditBalance: null,
+                spendBalance: null,
                 error: null
               })
             )
@@ -10458,6 +10652,7 @@ function useUsageRoster(refreshKey: string): {
             resetCredits: null,
             resetCreditExpiresAt: null,
             creditBalance: null,
+            spendBalance: null,
             error: null
           })
         )
@@ -10507,8 +10702,8 @@ function UsageStripSegmentText(props: {
       <span className="tabular-nums">{usageWindowSegment(window, now, display)}</span>
     )
   }
-  const duration = usageResetDuration(window.resetsAt, now)
-  const rest = duration ?? window.label
+  const duration = usageStripResetDuration(window.resetsAt, now)
+  const rest = duration ?? usageStripWindowFallback(window)
   const shown = getDisplayedUsagePercentage(percent, display)
   if (!props.compact) {
     return <span className="tabular-nums">{`${shown}% ${rest}`}</span>
@@ -10624,7 +10819,7 @@ function UsageAccountSegments(props: {
                 const percent = poolWindow.window.usedPercent
                 if (percent === null) return null
                 const duration = usagePoolWindowHot(poolWindow.window, now)
-                  ? usageResetDuration(poolWindow.window.resetsAt, now)
+                  ? usageStripResetDuration(poolWindow.window.resetsAt, now)
                   : null
                 const name = duration
                   ? `${poolWindow.windowName} (${duration})`
@@ -10741,7 +10936,10 @@ function UsagePopoverRow(props: {
     entry.account.provider === props.bot.agent &&
     entry.account.name === props.bot.account
   const expandable =
-    usage.windows.length > 0 || usage.resetCredits !== null || usage.creditBalance !== null
+    usage.windows.length > 0 ||
+    usage.resetCredits !== null ||
+    usage.creditBalance !== null ||
+    usage.spendBalance !== null
   const soonest =
     mode === 'verbose' && !expanded ? usageSoonestResetCaption(usage, now) : null
   const header = (
@@ -10834,11 +11032,46 @@ function UsagePopoverRow(props: {
       )}
       {expanded && (
         <div className="pt-1.5 pl-[52px]">
+          <div className="flex items-center gap-1 pb-2 text-[11px] text-muted-foreground">
+            <span>{usageUpdatedAgo(usage.readAt, now)}</span>
+            <button
+              type="button"
+              aria-label={translate('使用量を更新')}
+              title={translate('使用量を更新')}
+              className="flex size-4 items-center justify-center rounded hover:bg-accent hover:text-foreground"
+              onClick={refreshRow}
+            >
+              <RefreshCw size={11} className={rowRefreshing ? 'animate-spin' : ''} />
+            </button>
+          </div>
           <UsageDetailsBody usage={usage} now={now} display={display} />
         </div>
       )}
     </div>
   )
+}
+
+/**
+ * The expansion's freshness line (batch BR; Orca's formatTimeAgo +
+ * 'Updated {{time}}' in provider-usage-panel.tsx): "just now"
+ * under a minute, then minutes, then hours — no day form, as
+ * Orca's caps there. An unreadable read time reads 未更新.
+ */
+function usageUpdatedAgo(readAt: string, now: number): string {
+  const at = Date.parse(readAt)
+  if (Number.isNaN(at)) return translate('未更新')
+  const diff = now - at
+  if (diff < 60_000) return translate('{time}に更新', { time: translate('たった今') })
+  const mins = Math.floor(diff / 60_000)
+  if (mins < 60) {
+    return translate('{time}に更新', {
+      time: translate('{minutes} 分前', { minutes: mins })
+    })
+  }
+  const hours = Math.floor(mins / 60)
+  return translate('{time}に更新', {
+    time: translate('{hours} 時間前', { hours })
+  })
 }
 
 /**
@@ -11246,10 +11479,11 @@ function UsageStrip(props: {
  * a small origin icon, the title, and the row's own short time at
  * the trailing edge. The tree starts directly with the Home Chat
  * row: Orca has no section label here (the fold control is the bot
- * row's strip, batch AK), and neither does Manta now. Workers stay
- * a flat group after the chats — Manta's dispatch records carry no
- * dispatching-chat id, so Orca's per-chat nesting is an owner
- * decision, not an anatomy port (BENCHMARK §36).
+ * row's strip, batch AK), and neither does Manta now. Workers nest
+ * under their dispatching conversation (batch AO), and each
+ * conversation-like parent folds its workers — folded by default,
+ * its trailing text becoming the waiting/running summary (batch
+ * BR; shared/chat-fold).
  */
 /**
  * One tree conversation row's menu items, the same from its "…"
@@ -11365,6 +11599,15 @@ function BotSidebarTree(props: {
   workerExtras: Record<string, number>
   onShowMoreWorkers: (parentKey: string) => void
   onShowFewerWorkers: (parentKey: string) => void
+  /**
+   * Per-chat worker folds (batch BR; Orca's bot chat folds):
+   * explicit open choices keyed by chatFoldKey(bot, parentKey) —
+   * an absent key means FOLDED, Orca's default. Only
+   * conversation-like parents fold (home, chats, groups,
+   * schedules); workers nested under a worker never do.
+   */
+  chatFolds: Record<string, boolean>
+  onToggleChatFold: (parentKey: string) => void
   onActivate: (tab: ConversationTabId) => void
   onOpenGroup: (groupId: string) => void
   /** Batch AW (SW-07): the row menus' actions, bound to the same
@@ -11420,6 +11663,67 @@ function BotSidebarTree(props: {
     siblings.push(worker)
     childrenOf.set(key, siblings)
   }
+  // Batch BR: the per-chat folds. A parent with no workers has
+  // nothing to fold; a folded parent's row trades its time for
+  // the work summary (Orca's chatFoldSummary) when any of its
+  // workers waits or runs.
+  const foldOpen = (parentKey: string): boolean =>
+    props.chatFolds[chatFoldKey(bot.name, parentKey)] ?? false
+  const foldable = (parentKey: string): boolean =>
+    (childrenOf.get(parentKey) ?? []).length > 0
+  const foldSummaryText = (parentKey: string): string | null => {
+    const counts = chatFoldCounts(childrenOf.get(parentKey) ?? [], props.workerAsking)
+    return chatFoldSummary(counts, {
+      waiting: translate('対応待ち {count} 件', { count: counts.waiting }),
+      running: translate('実行中 {count} 件', { count: counts.running })
+    })
+  }
+  const foldChevron = (parentKey: string): React.JSX.Element | null => {
+    if (!foldable(parentKey)) return null
+    const open = foldOpen(parentKey)
+    return (
+      <span
+        role="button"
+        tabIndex={0}
+        aria-label={open ? translate('折りたたむ') : translate('展開')}
+        aria-expanded={open}
+        title={open ? translate('折りたたむ') : translate('展開')}
+        onClick={(event) => {
+          event.stopPropagation()
+          props.onToggleChatFold(parentKey)
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation()
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            props.onToggleChatFold(parentKey)
+          }
+        }}
+        className="flex size-4 shrink-0 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
+      >
+        <ChevronDown
+          className={cn('size-3.5 transition-transform', !open && '-rotate-90')}
+        />
+      </span>
+    )
+  }
+  // Opening a worker conversation unfolds its parent (Orca's
+  // reveal): the row the owner just navigated to is never left
+  // hidden under a fold. Keyed by the tab so a manual re-fold
+  // while viewing is left alone.
+  const revealedWorkerTabRef = useRef<string>('')
+  useEffect(() => {
+    const tab = props.activeTab
+    if (tab === 'main' || tab.kind !== 'worker') return
+    if (revealedWorkerTabRef.current === tab.id) return
+    revealedWorkerTabRef.current = tab.id
+    const worker = props.workers.find((candidate) => candidate.id === tab.id)
+    if (!worker) return
+    const parentKey = workerParentKey(worker.chat, known)
+    if (parentKey.startsWith('worker:')) return
+    if (!foldOpen(parentKey)) props.onToggleChatFold(parentKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.activeTab, props.workers])
   const byRecency = (a: WorkerSummary, b: WorkerSummary): number =>
     b.updatedAt.localeCompare(a.updatedAt)
   const orderedChildren = (parentKey: string): WorkerSummary[] =>
@@ -11593,6 +11897,8 @@ function BotSidebarTree(props: {
   const chatRow = (chat: BotChatSummary, withStatus = true): React.JSX.Element => {
     const open = (): void => props.onActivate({ kind: 'chat', id: chat.id })
     const remove = (): void => props.onDeleteChat(chat)
+    const parentKey = dispatchChatKey({ kind: 'chat', chatId: chat.id })
+    const summary = !foldOpen(parentKey) ? foldSummaryText(parentKey) : null
     return (
       <ContextMenu>
         <ContextMenuTrigger asChild>
@@ -11605,14 +11911,28 @@ function BotSidebarTree(props: {
             <span className="min-w-0 flex-1 truncate">{chat.title}</span>
             <span className="group/chat-end relative flex shrink-0 items-center justify-end">
               <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
-                {withStatus &&
-                  dot(
-                    { kind: 'chat', id: chat.id },
-                    props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
-                  )}
-                {time(Date.parse(chat.updatedAt))}
+                {summary !== null ? (
+                  <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                    {summary}
+                  </span>
+                ) : (
+                  <>
+                    {withStatus &&
+                      dot(
+                        { kind: 'chat', id: chat.id },
+                        props.chatBusy[`${bot.name}\n${chat.id}`] ?? chat.busy
+                      )}
+                    {time(Date.parse(chat.updatedAt))}
+                  </>
+                )}
               </span>
-              <span className="absolute top-1/2 right-0 -translate-y-1/2">
+              {foldChevron(parentKey)}
+              <span
+                className={cn(
+                  'absolute top-1/2 -translate-y-1/2',
+                  foldable(parentKey) ? 'right-5' : 'right-0'
+                )}
+              >
                 <TreeChatMoreButton
                   onOpen={open}
                   onDelete={remove}
@@ -11659,10 +11979,24 @@ function BotSidebarTree(props: {
             <span className="min-w-0 flex-1 truncate">{translate('Home Chat')}</span>
             <span className="group/chat-end relative flex shrink-0 items-center justify-end">
               <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
-                {dot('main', props.mainBusy)}
-                {props.homeAt !== null && time(props.homeAt)}
+                {!foldOpen('home') && foldSummaryText('home') !== null ? (
+                  <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                    {foldSummaryText('home')}
+                  </span>
+                ) : (
+                  <>
+                    {dot('main', props.mainBusy)}
+                    {props.homeAt !== null && time(props.homeAt)}
+                  </>
+                )}
               </span>
-              <span className="absolute top-1/2 right-0 -translate-y-1/2">
+              {foldChevron('home')}
+              <span
+                className={cn(
+                  'absolute top-1/2 -translate-y-1/2',
+                  foldable('home') ? 'right-5' : 'right-0'
+                )}
+              >
                 <TreeChatMoreButton onOpen={openHome} />
               </span>
             </span>
@@ -11672,11 +12006,12 @@ function BotSidebarTree(props: {
           <TreeChatMenuItems kind="context" onOpen={openHome} />
         </ContextMenuContent>
       </ContextMenu>
-      {renderWorkers('home', 0)}
+      {foldOpen('home') && renderWorkers('home', 0)}
       {recentChats.map((chat) => (
         <Fragment key={chat.id}>
           {chatRow(chat)}
-          {renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
+          {foldOpen(dispatchChatKey({ kind: 'chat', chatId: chat.id })) &&
+            renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
         </Fragment>
       ))}
       {olderChats.length > 0 && (
@@ -11697,7 +12032,8 @@ function BotSidebarTree(props: {
         olderChats.map((chat) => (
           <Fragment key={chat.id}>
             {chatRow(chat, false)}
-            {renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
+            {foldOpen(dispatchChatKey({ kind: 'chat', chatId: chat.id })) &&
+              renderWorkers(dispatchChatKey({ kind: 'chat', chatId: chat.id }), 0)}
           </Fragment>
         ))}
       {schedulesWithWorkers.map((schedule) => (
@@ -11705,13 +12041,23 @@ function BotSidebarTree(props: {
           <div className="flex h-6 w-full items-center gap-1.5 pr-2 pl-7 text-xs text-muted-foreground">
             <CalendarClock className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">{schedule.name}</span>
+            {!foldOpen(`schedule:${schedule.id}`) &&
+              foldSummaryText(`schedule:${schedule.id}`) !== null && (
+                <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  {foldSummaryText(`schedule:${schedule.id}`)}
+                </span>
+              )}
+            {foldChevron(`schedule:${schedule.id}`)}
           </div>
-          {renderWorkers(`schedule:${schedule.id}`, 0)}
+          {foldOpen(`schedule:${schedule.id}`) &&
+            renderWorkers(`schedule:${schedule.id}`, 0)}
         </Fragment>
       ))}
       {memberGroups.map((group) => {
         const open = (): void => props.onOpenGroup(group.id)
         const remove = (): void => props.onDeleteGroup(group.id)
+        const parentKey = dispatchChatKey({ kind: 'group', groupId: group.id })
+        const summary = !foldOpen(parentKey) ? foldSummaryText(parentKey) : null
         return (
           <Fragment key={group.id}>
             <ContextMenu>
@@ -11728,11 +12074,23 @@ function BotSidebarTree(props: {
                   <span className="min-w-0 flex-1 truncate">{group.name}</span>
                   <span className="group/chat-end relative flex shrink-0 items-center justify-end">
                     <span className={cn('flex items-center', TREE_MENU_TAKES_PLACE)}>
-                      {group.busy && (
-                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+                      {summary !== null ? (
+                        <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                          {summary}
+                        </span>
+                      ) : (
+                        group.busy && (
+                          <span className="size-2 shrink-0 animate-pulse rounded-full bg-agent-working" />
+                        )
                       )}
                     </span>
-                    <span className="absolute top-1/2 right-0 -translate-y-1/2">
+                    {foldChevron(parentKey)}
+                    <span
+                      className={cn(
+                        'absolute top-1/2 -translate-y-1/2',
+                        foldable(parentKey) ? 'right-5' : 'right-0'
+                      )}
+                    >
                       <TreeChatMoreButton
                         onOpen={open}
                         onDelete={remove}
@@ -11751,7 +12109,8 @@ function BotSidebarTree(props: {
                 />
               </ContextMenuContent>
             </ContextMenu>
-            {renderWorkers(dispatchChatKey({ kind: 'group', groupId: group.id }), 0)}
+            {foldOpen(dispatchChatKey({ kind: 'group', groupId: group.id })) &&
+              renderWorkers(dispatchChatKey({ kind: 'group', groupId: group.id }), 0)}
           </Fragment>
         )
       })}
@@ -18460,6 +18819,38 @@ export default function App(): React.JSX.Element {
       // A full or unavailable store: folds live for the run only.
     }
   }, [chatTreeClosed])
+  /**
+   * Per-chat worker folds in the sidebar tree (batch BR; Orca's
+   * botChatFolds): only explicit OPEN choices are stored, keyed
+   * chatFoldKey(bot, parentKey) — an absent key is a folded chat,
+   * Orca's default. Persisted like the tree's own fold above.
+   */
+  const [chatFolds, setChatFolds] = useState<Record<string, boolean>>(() => {
+    try {
+      const parsed: unknown = JSON.parse(
+        window.localStorage.getItem('manta.sidebar.chatFolds') ?? '{}'
+      )
+      if (typeof parsed !== 'object' || parsed === null) return {}
+      return Object.fromEntries(
+        Object.entries(parsed as Record<string, unknown>).filter(
+          (entry): entry is [string, boolean] => entry[1] === true
+        )
+      )
+    } catch {
+      return {}
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('manta.sidebar.chatFolds', JSON.stringify(chatFolds))
+    } catch {
+      // A full or unavailable store: folds live for the run only.
+    }
+  }, [chatFolds])
+  const toggleChatFold = (botName: string, parentKey: string): void => {
+    const key = chatFoldKey(botName, parentKey)
+    setChatFolds((prev) => ({ ...prev, [key]: !(prev[key] ?? false) }))
+  }
   const [olderChatsShown, setOlderChatsShown] = useState<Record<string, boolean>>({})
   // The tree's per-parent worker windows (batch AO): bot name →
   // tree parent key → extra pages past the caps.
@@ -18660,6 +19051,15 @@ export default function App(): React.JSX.Element {
    * panel opens on home, and switching bots leaves the place.
    */
   const [panelPlace, setPanelPlace] = useState<'home' | 'settings'>('home')
+  /**
+   * A pending Up-next reveal (batch BR; Orca's revealBotUpNext):
+   * the sidebar lamp badge's click asks the bot's panel to unfold
+   * its 提案 section and scroll it into view. A nonce, not a flag,
+   * so a second click while already looking re-reveals.
+   */
+  const [upNextReveal, setUpNextReveal] = useState<{ bot: string; nonce: number } | null>(
+    null
+  )
   /**
    * The bot settings view's drill-in place per host (batch AL;
    * Orca's bot-settings place): which bot, and which subpage is open
@@ -24023,6 +24423,22 @@ export default function App(): React.JSX.Element {
   }
 
   /**
+   * The sidebar lamp badge's landing (batch BR; Orca's
+   * openBotFromSidebar + revealBotUpNext): select the bot, open
+   * its panel on the activity home, and let the panel unfold and
+   * scroll to its 提案 section.
+   */
+  const revealUpNext = (botName: string): void => {
+    setActiveGroupId(null)
+    if (botName !== selected) setSelected(botName)
+    setView('chat')
+    setPanelOpen(botName, true)
+    setPanelTab('activity')
+    setPanelPlace('home')
+    setUpNextReveal({ bot: botName, nonce: Date.now() })
+  }
+
+  /**
    * The memory rows' landings (batch AS): the receipt's open-memory
    * action goes to the settings memory page's facts tab; the tidy-up
    * review's open-history action goes to the same page's history tab.
@@ -27492,6 +27908,12 @@ export default function App(): React.JSX.Element {
             sidebarBots.map((bot) => {
               const line = botRowLine(bot)
               const attention = botAttention(bot)
+              const lookView = lookAround[bot.name]
+              const upNextCount = lookView
+                ? lookView.items.filter(
+                    (item) => item.createdAt > (lookView.state.seenAt ?? 0)
+                  ).length
+                : 0
               return (
             <Fragment key={bot.name}>
             <ContextMenu>
@@ -27504,6 +27926,8 @@ export default function App(): React.JSX.Element {
                   attention={attention}
                   activity={line.text}
                   age={line.at !== null ? shortAge(line.at) : ''}
+                  upNextCount={upNextCount}
+                  onRevealUpNext={() => revealUpNext(bot.name)}
                   fold={
                     bot.name === selected && sidebarQuery === null
                       ? {
@@ -27691,6 +28115,8 @@ export default function App(): React.JSX.Element {
                   }))
                 }
                 schedules={schedules[bot.name] ?? []}
+                chatFolds={chatFolds}
+                onToggleChatFold={(parentKey) => toggleChatFold(bot.name, parentKey)}
                 workerExtras={treeWorkerCounts[bot.name] ?? {}}
                 onShowMoreWorkers={(parentKey) =>
                   setTreeWorkerCounts((prev) => ({
@@ -29993,6 +30419,9 @@ export default function App(): React.JSX.Element {
               void handleDismissSuggestion(current.name, suggestionId)
             }
             onMarkUpNextSeen={() => void handleMarkUpNextSeen(current.name)}
+            upNextRevealNonce={
+              upNextReveal?.bot === current.name ? upNextReveal.nonce : 0
+            }
             onOpenSettingsPage={(page) => openBotSettings(current.name, page)}
             onOpenAllAutomations={() => {
               setView('automations')
