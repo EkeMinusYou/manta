@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import { sliceAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
@@ -791,7 +792,7 @@ function toSummary(record: DispatchRecord): DispatchSummary {
   const truncated = text.length > RESULT_DISPLAY_CAP
   return {
     ...record,
-    resultText: truncated ? text.slice(0, RESULT_DISPLAY_CAP) : text,
+    resultText: truncated ? sliceAtCodeUnitLimit(text, RESULT_DISPLAY_CAP) : text,
     resultTruncated: truncated
   }
 }

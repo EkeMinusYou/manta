@@ -139,7 +139,10 @@ function insertBotMemoryNonFenceLine(openers: number[], at: number): void {
   }
 }
 
-function botMemoryPutBack(lines: string[]): (line: string, after: string | null) => void {
+function botMemoryPutBack(
+  lines: string[],
+  keyOf?: (raw: string) => string | null
+): (line: string, after: string | null) => void {
   const found = botMemoryFenceOpeners(lines)
   const openers = found.some((opener) => opener !== -1) ? found : null
   const isAnchorLine = (index: number): boolean =>
@@ -148,6 +151,15 @@ function botMemoryPutBack(lines: string[]): (line: string, after: string | null)
     if (after === null) return 0
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       if (lines[index] === after && isAnchorLine(index)) return index + 1
+    }
+    // The line it followed may have been reworded since (its interior
+    // spacing preserved, Orca 40465b7ae): fall back to the last anchor
+    // line with the same collapsed key.
+    const afterKey = keyOf?.(after) ?? null
+    if (afterKey !== null) {
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        if (isAnchorLine(index) && keyOf?.(lines[index]) === afterKey) return index + 1
+      }
     }
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       if (lines[index].trim() !== '') return index + 1
@@ -189,12 +201,19 @@ function lineFacts(lines: readonly string[]): (FactParts | null)[] {
   )
 }
 
-function oneLine(fact: string): string {
-  return fact.replace(/\s+/g, ' ').trim()
+const LINE_BREAK = /[\r\n\v\f\u2028\u2029]/
+
+/**
+ * One fact is one line, keeping interior spaces and tabs as written
+ * (Orca 40465b7ae): only a run containing a line break collapses to a
+ * single space. Identity (factKey) still collapses all spacing.
+ */
+function singleLine(fact: string): string {
+  return fact.trim().replace(/\s+/g, (run) => (LINE_BREAK.test(run) ? ' ' : run))
 }
 
 function factKey(text: string): string {
-  return oneLine(text)
+  return text.replace(/\s+/g, ' ').trim()
 }
 
 function rawFactKey(raw: string): string | null {
@@ -257,7 +276,7 @@ export function applyBotMemoryChange(text: string, change: BotMemoryChange): str
   })
   let changed = kept.length !== lines.length
   const present = new Set(change.added.length > 0 ? lineKeys(kept) : [])
-  const putBack = change.added.length > 0 ? botMemoryPutBack(kept) : () => {}
+  const putBack = change.added.length > 0 ? botMemoryPutBack(kept, rawFactKey) : () => {}
   for (const added of change.added) {
     const key = rawFactKey(added.line)
     if (key === null || present.has(key)) continue
@@ -285,7 +304,7 @@ export function tagBotMemoryChanges(before: string, after: string, label: string
       const seen = earlier.get(raw) ?? 0
       earlier.set(raw, seen - 1)
       const fact = seen > 0 ? null : facts[index]
-      const text = fact ? oneLine(defusedSeparators(fact.text)) : ''
+      const text = fact ? singleLine(defusedSeparators(fact.text)) : ''
       if (!fact || !text) return raw
       const kept = known.get(factKey(fact.text))
       return factLine(fact.prefix, fact.date, text, kept === undefined ? label : kept)
@@ -657,7 +676,7 @@ export function createBotMemoryRecord(): BotMemoryRecord {
   }
 
   const edit: BotMemoryRecord['edit'] = (bot, fact, newText) => {
-    const words = oneLine(defusedSeparators(newText))
+    const words = singleLine(defusedSeparators(newText))
     if (!words) return null
     const key = factKey(fact.text)
     const made = change(bot, { kind: 'owner' }, (file, record) => {
@@ -871,7 +890,7 @@ export function addBotMemoryFact(
   bot: Pick<BotDefinition, 'id' | 'name'>,
   text: string
 ): BotMemoryChange | null {
-  const words = oneLine(defusedSeparators(text))
+  const words = singleLine(defusedSeparators(text))
   if (!words) return null
   const made = hostBotMemoryRecord.change(bot, { kind: 'owner' }, (file) => {
     const { lines } = splitLines(file)

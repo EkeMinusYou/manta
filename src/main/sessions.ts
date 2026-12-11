@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import { sliceAtCodeUnitLimit } from './text-slice'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -1162,7 +1163,7 @@ export function approvalSummary(
 /** The full tool input as pretty JSON, capped so the prompt stays readable. */
 export function approvalDetail(input: Record<string, unknown>): string {
   const text = JSON.stringify(input, null, 2)
-  return text.length > 2000 ? text.slice(0, 2000) + '\n…' : text
+  return text.length > 2000 ? sliceAtCodeUnitLimit(text, 2000) + '\n…' : text
 }
 
 /**
@@ -1321,7 +1322,7 @@ interface PendingQuestion {
 const TOOL_DETAIL_CAP = 4000
 
 export function capToolDetail(text: string): string {
-  return text.length > TOOL_DETAIL_CAP ? text.slice(0, TOOL_DETAIL_CAP) + '\n…' : text
+  return text.length > TOOL_DETAIL_CAP ? sliceAtCodeUnitLimit(text, TOOL_DETAIL_CAP) + '\n…' : text
 }
 
 /**

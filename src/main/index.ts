@@ -22,6 +22,7 @@ import {
   type CreateAccountInput
 } from './accounts'
 import { agentAvailability, installAgent, resolveAgentBinary } from './agents'
+import { sliceAtCodeUnitLimit } from './text-slice'
 import { getAccountIdentity, getLoginStatus } from './auth'
 import {
   readConfigSyncState,
@@ -646,7 +647,7 @@ function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
     const result = task.result ?? ''
     if (result) {
       lines.push(
-        `Result:\n${result.length <= 2000 ? result : result.slice(0, 2000) + '\n… (truncated)'}`
+        `Result:\n${result.length <= 2000 ? result : sliceAtCodeUnitLimit(result, 2000) + '\n… (truncated)'}`
       )
     } else if (!task.resultFile) {
       lines.push('The task produced no result text.')
