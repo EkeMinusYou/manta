@@ -36,6 +36,11 @@ import type {
   WorkerPlacement
 } from '../main/bots'
 import type { BotImportCandidate, BotImportSource } from '../main/bot-import'
+import type {
+  CreateProjectInput,
+  ProjectSummary,
+  UpdateProjectPatch
+} from '../main/projects'
 import type { BotProposal } from '../main/proposals'
 import type { PermissionChoice } from '../main/permission-modes'
 import type { ChatAppearance } from '../main/settings'
@@ -181,6 +186,9 @@ export type {
   PlanEntry,
   ProjectKind,
   ProjectRef,
+  CreateProjectInput,
+  ProjectSummary,
+  UpdateProjectPatch,
   QuestionAnswers,
   QuestionPrompt,
   QueuedItemView,
@@ -620,21 +628,20 @@ export interface MantaApi {
     agent: AgentKind,
     account?: string | null
   ) => Promise<{ models: ModelOption[]; efforts: EffortOption[] }>
+  listProjects: () => Promise<ProjectSummary[]>
+  createProject: (input: CreateProjectInput) => Promise<ProjectSummary>
+  updateProject: (name: string, patch: UpdateProjectPatch) => Promise<ProjectSummary>
+  deleteProject: (name: string) => Promise<ProjectSummary[]>
   setBotProjects: (
     botName: string,
-    projects: Array<{
-      path: string
-      name?: string
-      env?: Record<string, string>
-      secrets?: ProjectSecretDeclaration[]
-    }>,
+    refs: string[],
     defaultProject?: string | null
   ) => Promise<BotSummary>
   setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
   dispatchWorker: (
     botName: string,
     workerName: string,
-    projectPath: string,
+    project: string,
     task: string
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
@@ -1168,16 +1175,24 @@ const api: MantaApi = {
       models: ModelOption[]
       efforts: EffortOption[]
     }>,
+  listProjects: () =>
+    ipcRenderer.invoke('projects:list') as Promise<ProjectSummary[]>,
+  createProject: (input) =>
+    ipcRenderer.invoke('projects:create', input) as Promise<ProjectSummary>,
+  updateProject: (name, patch) =>
+    ipcRenderer.invoke('projects:update', name, patch) as Promise<ProjectSummary>,
+  deleteProject: (name) =>
+    ipcRenderer.invoke('projects:delete', name) as Promise<ProjectSummary[]>,
   setBotProjects: (botName, projects, defaultProject) =>
     ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>
     ipcRenderer.invoke('bots:setWorkers', botName, workers) as Promise<BotSummary>,
-  dispatchWorker: (botName, workerName, projectPath, task) =>
+  dispatchWorker: (botName, workerName, project, task) =>
     ipcRenderer.invoke(
       'workers:dispatch',
       botName,
       workerName,
-      projectPath,
+      project,
       task
     ) as Promise<DispatchSummary>,
   listDispatches: (botName) =>

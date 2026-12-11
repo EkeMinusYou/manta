@@ -3,7 +3,7 @@
  * Orca's BotSkillsSection project rows + LinkProjectRow
  * (src/renderer/src/components/settings/bots/BotSkillsSection.tsx,
  * MIT — see THIRD-PARTY-NOTICES.md), adapted to Manta's project
- * model: candidates are the bot's own registered projects (paths),
+ * model: candidates are the bot's referenced projects (paths),
  * not a host repo registry, and linked skills reach the bot as an
  * instruction list (Orca's listed mode), never as picker commands.
  */

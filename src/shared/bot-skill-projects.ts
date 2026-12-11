@@ -4,10 +4,11 @@
  * settings view shape (shared/bots/bot-skill-projects.ts +
  * main/bots/bot-skill-projects.ts).
  *
- * Manta's translation: Orca links host REPO ids; Manta has no host
- * project registry — its projects are the bot's own registered folder
- * records — so the list stores project PATHS, and the candidates the
- * picker offers are the bot's registered projects (BENCHMARK §73).
+ * Manta's translation: Orca links host REPO ids; Manta's list stores
+ * project PATHS into the bot's referenced registry projects (the
+ * host registry arrived in batch BT, BENCHMARK §79), and the
+ * candidates the picker offers are the bot's referenced projects
+ * (BENCHMARK §73).
  */
 
 export const BOT_MAX_SKILL_PROJECTS = 20
@@ -22,9 +23,9 @@ export interface BotSkillProjectSkill {
 export interface BotSkillProjectView {
   /** The stored project path (the link's identity). */
   path: string
-  /** The registered project's display name, or the folder base name. */
+  /** The referenced project's display name, or the folder base name. */
   name: string
-  /** 'missing' when the path is no longer one of the bot's projects. */
+  /** 'missing' when the path is no longer one of the bot's referenced projects. */
   status: 'local' | 'missing'
   /** The folder the skills were found in (.agents/skills or .claude/skills). */
   skillsDir: string | null

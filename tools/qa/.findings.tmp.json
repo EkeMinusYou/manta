@@ -4,56 +4,63 @@
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 2737,
+      "line": 2743,
       "snippet": "placeholder=\"http://proxy.example:8080\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 2746,
+      "line": 2752,
       "snippet": "placeholder=\"localhost, 127.0.0.1\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 24764,
+      "line": 25272,
       "snippet": "placeholder=\"/Users/you/src/project\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27005,
+      "line": 27345,
+      "snippet": "placeholder=\"/Users/you/src/project\"",
+      "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
+    },
+    {
+      "rule": "R1",
+      "file": "src/renderer/src/App.tsx",
+      "line": 27619,
       "snippet": "placeholder=\"#7c6cf0\"",
       "message": "User-facing copy outside the string catalog (attribute placeholder) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27209,
+      "line": 27823,
       "snippet": "github.com/EkeMinusYou/manta",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 27217,
+      "line": 27831,
       "snippet": "THIRD-PARTY-NOTICES.md",
       "message": "User-facing copy outside the string catalog (JSX text) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 28752,
+      "line": 29376,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
     {
       "rule": "R1",
       "file": "src/renderer/src/App.tsx",
-      "line": 28864,
+      "line": 29488,
       "snippet": "title=\"Enter\"",
       "message": "User-facing copy outside the string catalog (attribute title) — route it through translate('…')"
     },
@@ -74,7 +81,7 @@
     {
       "rule": "R5",
       "file": "src/renderer/src/App.tsx",
-      "line": 8962,
+      "line": 9025,
       "snippet": "boardKey={props.group.id}",
       "message": "Raw id in user-visible text (raw .id rendered as JSX text) — resolve it to a label, or fall back to a Japanese word"
     },
@@ -137,28 +144,28 @@
     {
       "rule": "R7",
       "file": "src/main/workers.ts",
-      "line": 2674,
+      "line": 2686,
       "snippet": "`Workers may nest at most ${maxDepth} deep (Settings → オーケストレーション); this start would be depth ${depth}. Do the work your",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/workers.ts",
-      "line": 3591,
+      "line": 3605,
       "snippet": "'[アプリの再起動で中断されたタスクの継続]\\n' +",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/workers.ts",
-      "line": 3592,
+      "line": 3606,
       "snippet": "'前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります。' +",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     },
     {
       "rule": "R7",
       "file": "src/main/workers.ts",
-      "line": 3593,
+      "line": 3607,
       "snippet": "'まず現在の状態を確認し、残りの作業を続けてください。\\n\\n元のタスク:\\n' +",
       "message": "Main-process user-facing copy outside the string catalog — route it through t('…')"
     }

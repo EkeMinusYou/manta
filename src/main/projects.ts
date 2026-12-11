@@ -1,0 +1,672 @@
+import { execFileSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join } from 'node:path'
+import { rmSync } from 'node:fs'
+import { writeJsonFileAtomic } from './accounts'
+import {
+  assertProjectEnvShape,
+  type ProjectSecretDeclaration
+} from './project-env'
+
+/**
+ * Projects are first-class in Manta (DESIGN.md §2, batch BT — owner
+ * decision 2026-12-12): the app manages a host-level registry of
+ * project folders under ~/.manta/projects/<name>/project.json, and a
+ * bot only *references* the projects it may dispatch workers to. This
+ * mirrors the accounts model exactly (accounts.ts): registration
+ * happens once on the host, references live on the bot, and there is
+ * no global "active project" pointer — each bot names its projects
+ * explicitly in bot.json.
+ *
+ * A reference is a dispatch destination only. It is NOT Orca's
+ * project binding (§61, closed by the owner): a bot's own turns never
+ * inherit a project's environment, instructions, skills or MCP
+ * servers. The project's env/secret declarations ride only into the
+ * worker runs dispatched to it (project-env.ts).
+ *
+ * This module depends on bots.ts for nothing at runtime (types only,
+ * and not even those): bot folders are read straight from disk, the
+ * way accounts.ts reads them for referencingBots.
+ */
+
+/**
+ * What a registered project folder is, detected at registration and
+ * again at dispatch (a folder can gain or lose its .git in between):
+ * a git repository (or a folder inside one) gets worktrees; a plain
+ * folder is worked in place.
+ */
+export type ProjectKind = 'git' | 'folder'
+
+/** One host-registry project, as stored in project.json. */
+export interface HostProject {
+  /**
+   * The slug identifier: the folder name under ~/.manta/projects/
+   * and the key every bot reference uses. Like an account name, it
+   * never changes after creation — renaming is a display-label edit
+   * (see displayName), never a folder move or a reference rewrite.
+   */
+  name: string
+  /**
+   * The owner's display label (accounts' displayName rule, batch W):
+   * pure presentation; absent = surfaces show the slug.
+   */
+  displayName?: string
+  /** Absolute path of the project folder. */
+  path: string
+  /** Detected at save time; dispatch re-detects before choosing a worktree. */
+  kind: ProjectKind
+  /**
+   * Environment the project's worker runs carry (batch L, F8;
+   * project-env.ts): literal values, injected into the worker
+   * process env at run start. Configuration, not secrets.
+   */
+  env?: Record<string, string>
+  /**
+   * Secret declarations (batch L, F8): names whose VALUES live in
+   * the macOS Keychain and are resolved in main at run start. Only
+   * the declaration is stored here — never a value.
+   */
+  secrets?: ProjectSecretDeclaration[]
+  /**
+   * The project's icon key (batch R; Orca's §18 `repoIcon`): one of
+   * the renderer's preset glyph keys, or absent for the default
+   * folder glyph. A presentation fact only.
+   */
+  icon?: string
+  /**
+   * The project's badge color (batch R; Orca's §18 `badgeColor`): a
+   * CSS color for the project row's tile, or absent for the default.
+   */
+  color?: string
+  /**
+   * The base ref worker worktrees are cut from (batch R; Orca's §18
+   * `worktreeBaseRef`): a branch/tag/commit the project's workers
+   * start from, or absent for the project's current HEAD.
+   */
+  worktreeBaseRef?: string
+  createdAt: string
+}
+
+/** A registry project plus the bots referencing it, as shown in the UI. */
+export interface ProjectSummary extends HostProject {
+  referencingBots: string[]
+}
+
+/**
+ * A registry project resolved through one bot's references — the
+ * shape worker dispatch, the session instructions and the settings
+ * surfaces consume. `name` is the display label; `ref` is the slug
+ * references and defaults are stored by.
+ */
+export interface ProjectRef {
+  ref: string
+  path: string
+  name: string
+  kind: ProjectKind
+  env?: Record<string, string>
+  secrets?: ProjectSecretDeclaration[]
+  icon?: string
+  color?: string
+  worktreeBaseRef?: string
+}
+
+export interface CreateProjectInput {
+  path: string
+  /** Display label to store; the slug is allocated from it / the path. */
+  displayName?: string
+}
+
+export interface UpdateProjectPatch {
+  displayName?: string | null
+  path?: string
+  env?: Record<string, string>
+  secrets?: ProjectSecretDeclaration[]
+  icon?: string
+  color?: string
+  worktreeBaseRef?: string
+}
+
+function mantaHome(): string {
+  return process.env['MANTA_HOME'] ?? join(homedir(), '.manta')
+}
+
+export function projectsDir(): string {
+  return join(mantaHome(), 'projects')
+}
+
+export function projectDir(name: string): string {
+  return join(projectsDir(), name)
+}
+
+// Project names keep the accounts slug rule: a project name IS a
+// folder name under ~/.manta/projects/ and an identifier picked from
+// lists — never a display string. Display freedom lives in
+// displayName, exactly as it does for accounts (batch W).
+export const MAX_PROJECT_NAME_LENGTH = 64
+const NAME_RE = /^[a-z0-9][a-z0-9-]*$/
+
+export function isValidProjectName(name: string): boolean {
+  return name.length <= MAX_PROJECT_NAME_LENGTH && NAME_RE.test(name)
+}
+
+/** Orca's display-name cap, shared with accounts (batch W). */
+export const MAX_PROJECT_DISPLAY_NAME_LENGTH = 120
+
+/**
+ * Normalize an owner-typed display label (the accounts rule):
+ * trim; blank clears the label (null); over the cap is an error.
+ */
+export function normalizeProjectDisplayName(
+  input: string | null | undefined
+): string | null {
+  const trimmed = (input ?? '').trim()
+  if (!trimmed) return null
+  if (trimmed.length > MAX_PROJECT_DISPLAY_NAME_LENGTH) {
+    throw new Error(
+      `Project display names can be at most ${MAX_PROJECT_DISPLAY_NAME_LENGTH} characters.`
+    )
+  }
+  return trimmed
+}
+
+/** The name surfaces show for a project: its label when set, else its slug. */
+export function projectDisplayLabel(project: HostProject): string {
+  return project.displayName ?? project.name
+}
+
+function projectFile(name: string): string {
+  return join(projectDir(name), 'project.json')
+}
+
+function readProject(name: string): HostProject | null {
+  const file = projectFile(name)
+  if (!existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as HostProject
+    if (parsed.name !== name) return null
+    if (typeof parsed.path !== 'string' || !parsed.path) return null
+    return {
+      ...parsed,
+      kind: parsed.kind === 'git' ? 'git' : 'folder',
+      ...(parsed.env ? { env: normalizeProjectEnv(parsed.env) } : {}),
+      ...(parsed.secrets
+        ? { secrets: normalizeProjectSecrets(parsed.secrets) }
+        : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+export function getProject(name: string): HostProject | null {
+  return readProject(name)
+}
+
+export function projectExists(name: string): boolean {
+  return readProject(name) !== null
+}
+
+export function listProjects(): HostProject[] {
+  const dir = projectsDir()
+  if (!existsSync(dir)) return []
+  const projects: HostProject[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const project = readProject(entry.name)
+    if (project) projects.push(project)
+  }
+  return projects.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+/** A project's literal env map, read back: string values only, empty = absent. */
+export function normalizeProjectEnv(
+  raw: unknown
+): Record<string, string> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined
+  }
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') env[key] = value
+  }
+  return Object.keys(env).length > 0 ? env : undefined
+}
+
+/** A project's secret declarations, read back (declarations only, never values). */
+export function normalizeProjectSecrets(
+  raw: unknown
+): ProjectSecretDeclaration[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const secrets: ProjectSecretDeclaration[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      continue
+    }
+    const record = entry as Record<string, unknown>
+    const name = record['name']
+    const service = record['keychainService']
+    if (typeof name !== 'string' || !name) continue
+    if (typeof service !== 'string' || !service) continue
+    const account = record['keychainAccount']
+    secrets.push({
+      name,
+      keychainService: service,
+      ...(typeof account === 'string' && account
+        ? { keychainAccount: account }
+        : {}),
+      ...(record['required'] === true ? { required: true } : {})
+    })
+  }
+  return secrets.length > 0 ? secrets : undefined
+}
+
+/**
+ * Whether a folder is a git repository (or inside one), asked of git
+ * itself at registration time. Dispatch asks again — a folder can gain
+ * or lose its .git after it was registered.
+ */
+export function detectProjectKind(path: string): ProjectKind {
+  try {
+    execFileSync('git', ['-C', path, 'rev-parse', '--git-dir'], {
+      stdio: 'ignore'
+    })
+    return 'git'
+  } catch {
+    return 'folder'
+  }
+}
+
+/** Validate a project folder path the way registration always has. */
+function assertProjectPath(path: string): string {
+  const trimmed = typeof path === 'string' ? path.trim() : ''
+  if (!trimmed || !isAbsolute(trimmed)) {
+    throw new Error(`Project path must be absolute: ${path ?? ''}`)
+  }
+  let stat
+  try {
+    stat = statSync(trimmed)
+  } catch {
+    throw new Error(`Project folder does not exist: ${trimmed}`)
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Project path is not a folder: ${trimmed}`)
+  }
+  return trimmed
+}
+
+/**
+ * The deterministic slug base for a display string: lowercase, runs
+ * of non [a-z0-9] collapse to one hyphen, edges trimmed. An empty
+ * result (a fully non-Latin name, say) falls back to 'project' at
+ * allocation time, not here.
+ */
+export function slugifyProjectBase(input: string): string {
+  return input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_PROJECT_NAME_LENGTH)
+    .replace(/-+$/g, '')
+}
+
+/**
+ * The next free project slug for a base (accounts' allocateAccountName
+ * pattern): the base first, then -2, -3, ... while a folder with that
+ * name exists. A name is taken when its folder exists at all.
+ */
+export function allocateProjectName(base: string): string {
+  const stem = base || 'project'
+  if (!existsSync(projectDir(stem))) return stem
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${stem}-${suffix}`.slice(0, MAX_PROJECT_NAME_LENGTH)
+    if (!existsSync(projectDir(candidate))) return candidate
+  }
+}
+
+/** The registry entry for a folder path, when one is registered. */
+export function findProjectByPath(path: string): HostProject | null {
+  return listProjects().find((project) => project.path === path) ?? null
+}
+
+export function createProject(input: CreateProjectInput): HostProject {
+  const path = assertProjectPath(input.path)
+  const existing = findProjectByPath(path)
+  if (existing) {
+    throw new Error(
+      `Project folder is already registered: ${existing.name} (${path})`
+    )
+  }
+  const label = normalizeProjectDisplayName(input.displayName)
+  const base =
+    slugifyProjectBase(label ?? '') || slugifyProjectBase(basename(path))
+  const name = allocateProjectName(base)
+  const project: HostProject = {
+    name,
+    ...(label && label !== name ? { displayName: label } : {}),
+    path,
+    kind: detectProjectKind(path),
+    createdAt: new Date().toISOString()
+  }
+  mkdirSync(projectDir(name), { recursive: true })
+  writeJsonFileAtomic(projectFile(name), project)
+  return project
+}
+
+/**
+ * Merge a patch into a registry record. A path change re-detects the
+ * kind and must not collide with another entry's folder — the
+ * registry is the one place a moved folder is fixed for every
+ * referencing bot at once. Env/secret shapes are validated here, at
+ * save time, the way bot-side registration validated them before.
+ */
+export function updateProject(
+  name: string,
+  patch: UpdateProjectPatch
+): HostProject {
+  const project = readProject(name)
+  if (!project) throw new Error(`Unknown project: ${name}`)
+  const updated: HostProject = { ...project }
+  if (patch.displayName !== undefined) {
+    const label = normalizeProjectDisplayName(patch.displayName)
+    if (label === null || label === name) delete updated.displayName
+    else updated.displayName = label
+  }
+  if (patch.path !== undefined) {
+    const path = assertProjectPath(patch.path)
+    const clash = findProjectByPath(path)
+    if (clash && clash.name !== name) {
+      throw new Error(
+        `Project folder is already registered: ${clash.name} (${path})`
+      )
+    }
+    updated.path = path
+    updated.kind = detectProjectKind(path)
+  }
+  if (patch.env !== undefined) {
+    const env = normalizeProjectEnv(patch.env)
+    if (env) updated.env = env
+    else delete updated.env
+  }
+  if (patch.secrets !== undefined) {
+    const secrets = normalizeProjectSecrets(
+      patch.secrets.map((secret) => ({ ...secret }))
+    )
+    if (secrets) updated.secrets = secrets
+    else delete updated.secrets
+  }
+  if (patch.icon !== undefined) {
+    if (patch.icon) updated.icon = patch.icon
+    else delete updated.icon
+  }
+  if (patch.color !== undefined) {
+    if (patch.color) updated.color = patch.color
+    else delete updated.color
+  }
+  if (patch.worktreeBaseRef !== undefined) {
+    const baseRef = patch.worktreeBaseRef.trim()
+    if (baseRef) updated.worktreeBaseRef = baseRef
+    else delete updated.worktreeBaseRef
+  }
+  assertProjectEnvShape(updated)
+  writeJsonFileAtomic(projectFile(name), updated)
+  return updated
+}
+
+/**
+ * Set or clear a project's display label. Only the record's
+ * displayName field changes — the folder, the slug and every bot
+ * reference stay exactly as they were (the accounts rename rule).
+ */
+export function setProjectDisplayName(
+  name: string,
+  input: string | null | undefined
+): HostProject | null {
+  const project = readProject(name)
+  if (!project) return null
+  return updateProject(name, { displayName: input ?? null })
+}
+
+/**
+ * Names of the bots that reference this project. Read straight from
+ * the bot folders so this module needs no runtime import from
+ * bots.ts (accounts.ts referencingBots, same shape).
+ */
+export function referencingBots(name: string): string[] {
+  const dir = join(mantaHome(), 'bots')
+  if (!existsSync(dir)) return []
+  const names: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
+      ) as { projects?: unknown }
+      if (
+        Array.isArray(parsed.projects) &&
+        parsed.projects.some((ref) => ref === name)
+      ) {
+        names.push(entry.name)
+      }
+    } catch {
+      // An unreadable bot.json cannot be shown to reference the project.
+    }
+  }
+  return names.sort()
+}
+
+export function deleteProject(name: string): void {
+  if (!projectExists(name)) {
+    throw new Error(`Unknown project: ${name}`)
+  }
+  const users = referencingBots(name)
+  if (users.length > 0) {
+    throw new Error(
+      `Project ${name} is still referenced by bot(s): ${users.join(', ')}`
+    )
+  }
+  rmSync(projectDir(name), { recursive: true, force: true })
+}
+
+/**
+ * A bot's referenced projects, resolved through the registry, in the
+ * bot's own reference order. A reference whose registry entry is gone
+ * resolves to nothing — the bot simply cannot dispatch there, the way
+ * a missing account folder reads as signed out rather than crashing
+ * every surface that lists the bot.
+ */
+export function resolveBotProjects(bot: {
+  projects?: unknown
+}): ProjectRef[] {
+  const refs = Array.isArray(bot.projects) ? bot.projects : []
+  const resolved: ProjectRef[] = []
+  for (const ref of refs) {
+    if (typeof ref !== 'string' || !ref) continue
+    if (resolved.some((entry) => entry.ref === ref)) continue
+    const project = readProject(ref)
+    if (!project) continue
+    resolved.push({
+      ref: project.name,
+      path: project.path,
+      name: projectDisplayLabel(project),
+      kind: project.kind,
+      ...(project.env ? { env: project.env } : {}),
+      ...(project.secrets ? { secrets: project.secrets } : {}),
+      ...(project.icon ? { icon: project.icon } : {}),
+      ...(project.color ? { color: project.color } : {}),
+      ...(project.worktreeBaseRef
+        ? { worktreeBaseRef: project.worktreeBaseRef }
+        : {})
+    })
+  }
+  return resolved
+}
+
+export interface ProjectMigrationSummary {
+  botsRewritten: number
+  projectsCreated: number
+  /** Slugs that needed a numeric suffix because the base was taken by another path. */
+  suffixed: string[]
+}
+
+/** One legacy embedded project entry (bot.json before batch BT). */
+interface LegacyProjectEntry {
+  path: string
+  name?: string
+  env?: Record<string, string>
+  secrets?: ProjectSecretDeclaration[]
+  icon?: string
+  color?: string
+  worktreeBaseRef?: string
+}
+
+function legacyEntry(raw: unknown): LegacyProjectEntry | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null
+  }
+  const record = raw as Record<string, unknown>
+  const path = record['path']
+  if (typeof path !== 'string' || !path) return null
+  const name = record['name']
+  const icon = record['icon']
+  const color = record['color']
+  const baseRef = record['worktreeBaseRef']
+  const env = normalizeProjectEnv(record['env'])
+  const secrets = normalizeProjectSecrets(record['secrets'])
+  return {
+    path,
+    ...(typeof name === 'string' && name.trim() ? { name } : {}),
+    ...(env ? { env } : {}),
+    ...(secrets ? { secrets } : {}),
+    ...(typeof icon === 'string' && icon ? { icon } : {}),
+    ...(typeof color === 'string' && color ? { color } : {}),
+    ...(typeof baseRef === 'string' && baseRef.trim()
+      ? { worktreeBaseRef: baseRef.trim() }
+      : {})
+  }
+}
+
+/**
+ * One-time destructive migration (batch BT; the AO rewrite pattern —
+ * no read path branches on the old shape afterwards, and later runs
+ * find nothing to do). Every bot's embedded project records are
+ * hoisted into the host registry:
+ *
+ * - Dedupe is by folder path, across all bots: one registry entry
+ *   per path, however many bots embedded it. The first bot in folder
+ *   order supplies the entry's fields (env, secrets, display); a
+ *   registry entry that already exists for the path wins over all of
+ *   them.
+ * - The slug comes from the embedded display name (or the folder's
+ *   base name), slugified; a base already taken by a DIFFERENT path
+ *   takes the next numeric suffix (recorded in the summary). The
+ *   display name is preserved as the entry's label whenever it is
+ *   not the slug itself.
+ * - Each bot's record is rewritten to reference names, in its own
+ *   order; its default (a path) maps to that path's entry, falling
+ *   back to the first reference — the fallback readBot always used.
+ *
+ * Bot records are read and written as raw JSON so every other field
+ * survives byte-equivalent, the way AO's rewrite treated worker
+ * files. Runs at boot before anything reads a bot (index.ts).
+ */
+export function migrateEmbeddedProjects(): ProjectMigrationSummary {
+  const summary: ProjectMigrationSummary = {
+    botsRewritten: 0,
+    projectsCreated: 0,
+    suffixed: []
+  }
+  const dir = join(mantaHome(), 'bots')
+  if (!existsSync(dir)) return summary
+  // Path → slug, seeded from the registry as it already stands.
+  const slugByPath = new Map<string, string>()
+  for (const project of listProjects()) {
+    slugByPath.set(project.path, project.name)
+  }
+  const folders = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort()
+  for (const folder of folders) {
+    const file = join(dir, folder, 'bot.json')
+    if (!existsSync(file)) continue
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<
+        string,
+        unknown
+      >
+    } catch {
+      continue
+    }
+    const rawProjects = parsed['projects']
+    if (!Array.isArray(rawProjects)) continue
+    if (rawProjects.every((entry) => typeof entry === 'string')) continue
+    const refs: string[] = []
+    for (const raw of rawProjects) {
+      if (typeof raw === 'string') {
+        // A mixed record (hand-edited): a string is already a
+        // reference and stands as written.
+        if (raw && !refs.includes(raw)) refs.push(raw)
+        continue
+      }
+      const entry = legacyEntry(raw)
+      if (!entry) continue
+      let slug = slugByPath.get(entry.path)
+      if (!slug) {
+        const base =
+          slugifyProjectBase(entry.name ?? '') ||
+          slugifyProjectBase(basename(entry.path))
+        slug = allocateProjectName(base)
+        if (slug !== (base || 'project')) summary.suffixed.push(slug)
+        const label =
+          entry.name && entry.name !== slug
+            ? entry.name.length > MAX_PROJECT_DISPLAY_NAME_LENGTH
+              ? entry.name.slice(0, MAX_PROJECT_DISPLAY_NAME_LENGTH)
+              : entry.name
+            : null
+        const project: HostProject = {
+          name: slug,
+          ...(label ? { displayName: label } : {}),
+          path: entry.path,
+          kind: detectProjectKind(entry.path),
+          ...(entry.env ? { env: entry.env } : {}),
+          ...(entry.secrets ? { secrets: entry.secrets } : {}),
+          ...(entry.icon ? { icon: entry.icon } : {}),
+          ...(entry.color ? { color: entry.color } : {}),
+          ...(entry.worktreeBaseRef
+            ? { worktreeBaseRef: entry.worktreeBaseRef }
+            : {}),
+          createdAt: new Date().toISOString()
+        }
+        mkdirSync(projectDir(slug), { recursive: true })
+        writeJsonFileAtomic(projectFile(slug), project)
+        slugByPath.set(entry.path, slug)
+        summary.projectsCreated += 1
+      }
+      if (!refs.includes(slug)) refs.push(slug)
+    }
+    const rawDefault = parsed['defaultProject']
+    let nextDefault: string | null = null
+    if (typeof rawDefault === 'string' && rawDefault) {
+      nextDefault =
+        slugByPath.get(rawDefault) ??
+        (refs.includes(rawDefault) ? rawDefault : null) ??
+        refs[0] ??
+        null
+    } else {
+      nextDefault = refs[0] ?? null
+    }
+    parsed['projects'] = refs
+    parsed['defaultProject'] = nextDefault
+    writeJsonFileAtomic(file, parsed)
+    summary.botsRewritten += 1
+  }
+  return summary
+}

@@ -47,9 +47,29 @@ try {
 // Batch BI rich mode (MANTA_RIG_RICH=1): the matched panel +
 // conversation fixture data, shared with the Orca driver.
 const RICH_MODE = process.env['MANTA_RIG_RICH'] === '1'
+// Batch BS rich2 mode (MANTA_RIG_RICH2=1): the live-like states on
+// top of rich (suggestion mix, memory note, side chat, group room).
+const RICH2_MODE = process.env['MANTA_RIG_RICH2'] === '1'
+// Batch BS usage extension (MANTA_RIG_USAGE_CLAUDE=1): the Claude
+// OAuth usage stub — a local HTTP server the app reads through its
+// own MANTA_CLAUDE_USAGE_URL seam, so the credits row renders.
+const USAGE_CLAUDE = process.env['MANTA_RIG_USAGE_CLAUDE'] === '1'
 let RICH_FIXTURE = null
-if (RICH_MODE) {
+if (RICH_MODE || RICH2_MODE || USAGE_CLAUDE) {
   RICH_FIXTURE = await import(join(mantaRoot, 'orca-rig', 'rich-fixture.mjs'))
+}
+let claudeUsageServer = null
+let CLAUDE_USAGE_URL = null
+if (USAGE_CLAUDE) {
+  const { createServer } = await import('node:http')
+  claudeUsageServer = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(RICH_FIXTURE.claudeUsagePayload(Date.now())))
+  })
+  await new Promise((res) => claudeUsageServer.listen(18444, '127.0.0.1', res))
+  CLAUDE_USAGE_URL = 'http://127.0.0.1:18444/usage'
+  console.log('[mirror-capture] claude usage stub listening on 127.0.0.1:18444')
+  process.on('exit', () => { try { claudeUsageServer?.close() } catch {} })
 }
 
 // Batch AZ usage mode: a separate fixture home whose accounts carry
@@ -105,6 +125,12 @@ if (USAGE_MODE) {
   const claudeDir = join(HOME, 'accounts', 'claude-code', 'claude-work')
   mkdirSync(claudeDir, { recursive: true })
   writeFileSync(join(claudeDir, 'account.json'), JSON.stringify({ provider: 'claude-code', name: 'claude-work', createdAt: '2026-12-08T00:00:00.000Z' }, null, 2) + '\n')
+  // Batch BS: the OAuth reader needs a token before it will call
+  // the (stubbed) endpoint at all — a fabricated credentials file
+  // in the account's Claude home.
+  if (USAGE_CLAUDE) {
+    writeFileSync(join(claudeDir, '.credentials.json'), RICH_FIXTURE.claudeCredentialsJson(Date.now()) + '\n')
+  }
   const now = Date.now()
   writeFileSync(join(HOME, 'usage-claude.json'), JSON.stringify({
     'claude-code/claude-work': {
@@ -316,6 +342,123 @@ function writeRichFixture(botDir) {
     JSON.stringify({ role: 'user', text: fx.USER_TEXT, at: iso(fx.USER_AT) }),
     JSON.stringify({ role: 'assistant', text: fx.ASSISTANT_TEXT, at: iso(fx.ASSISTANT_AT) })
   ].join('\n') + '\n')
+  if (RICH2_MODE) writeRich2Fixture(botDir)
+}
+
+// Batch BS: the rich2 layer on the rich fixture — the resolved
+// suggestion mix, the home turn's record + memory-note lines, a side
+// chat with its own turn and a settled worker, and a second bot so
+// the group room has two members. Shapes are the writers' own
+// (journal.ts / chats.ts / workers.ts / groups.ts field contracts).
+function writeRich2Fixture(botDir) {
+  const fx = RICH_FIXTURE
+  const now = Date.now()
+  const at = (offset) => now + offset
+  const iso = (offset) => new Date(at(offset)).toISOString()
+  // Look-around: append the mix + the dismissal refusal entry.
+  const lookPath = join(HOME, 'look-around', `${BOT_ID}.json`)
+  const look = JSON.parse(readFileSync(lookPath, 'utf8'))
+  look.suggestions.push(...fx.SUGGESTION_MIX.map((s) => ({
+    id: s.id, title: s.title, why: s.why, ask: s.ask,
+    createdAt: at(s.createdAt), runSessionId: fx.LOOK_RUN.sessionId,
+    status: s.status, resolvedAt: at(s.resolvedAt)
+  })))
+  const dismissed = fx.SUGGESTION_MIX.find((s) => s.status === 'dismissed')
+  look.dismissals.push({ title: dismissed.title, at: at(dismissed.resolvedAt) })
+  writeFileSync(lookPath, JSON.stringify(look, null, 2) + '\n')
+  // Home conversation: the turn gains its id, its settled record,
+  // and the memory-note receipt line (sessions.ts's own shapes).
+  const turnId = 'turn-rig-1'
+  writeFileSync(join(botDir, 'conversation.jsonl'), [
+    JSON.stringify({ role: 'user', text: fx.USER_TEXT, at: iso(fx.USER_AT), turnId }),
+    JSON.stringify({ role: 'assistant', text: fx.ASSISTANT_TEXT, at: iso(fx.ASSISTANT_AT) }),
+    JSON.stringify({
+      role: 'system', text: '7s で完了', at: iso(fx.ASSISTANT_AT),
+      turn: {
+        turnId, startedAt: iso(fx.USER_AT), completedAt: iso(fx.ASSISTANT_AT),
+        durationMs: fx.TURN_DURATION_MS, outcome: 'success'
+      }
+    }),
+    JSON.stringify({
+      role: 'system', text: fx.MEMORY_NOTE_TEXT_MANTA, at: iso(fx.ASSISTANT_AT + 1000),
+      memoryUpdated: fx.MEMORY_NOTE
+    })
+  ].join('\n') + '\n')
+  // Side chat: registry row + its thread journal + a settled worker
+  // (instance idle, its one dispatch done, both under the chat).
+  const sc = fx.SIDE_CHAT
+  writeFileSync(join(botDir, 'chats.json'), JSON.stringify({
+    chats: [{
+      id: sc.mantaId, title: sc.title,
+      createdAt: iso(sc.createdAt), updatedAt: iso(sc.assistantAt)
+    }]
+  }, null, 2) + '\n')
+  const threadsDir = join(botDir, 'threads')
+  mkdirSync(threadsDir, { recursive: true })
+  writeFileSync(join(threadsDir, `${sc.mantaId}.jsonl`), [
+    JSON.stringify({ role: 'user', text: sc.userText, at: iso(sc.userAt), turnId: 'turn-rig-side-1' }),
+    JSON.stringify({ role: 'assistant', text: sc.assistantText, at: iso(sc.assistantAt) }),
+    JSON.stringify({
+      role: 'system', text: '5s で完了', at: iso(sc.assistantAt),
+      turn: {
+        turnId: 'turn-rig-side-1', startedAt: iso(sc.userAt), completedAt: iso(sc.assistantAt),
+        durationMs: sc.turnDurationMs, outcome: 'success'
+      }
+    })
+  ].join('\n') + '\n')
+  const w = sc.worker
+  const projectPath = '/home/hatch/workspace/manta/orca-rig/home'
+  mkdirSync(join(botDir, 'workers'), { recursive: true })
+  writeFileSync(join(botDir, 'workers', `${w.mantaWorkerId}.json`), JSON.stringify({
+    id: w.mantaWorkerId, botId: BOT_ID, botName: 'Fixture Fox',
+    workerName: w.workerName, agent: w.agent, account: w.account,
+    projectPath, projectName: 'rig-home', placement: 'new-top-level',
+    effectivePlacement: 'worktree', workdir: projectPath,
+    branch: 'manta/fixture/rig-side-1', repoRoot: projectPath,
+    origin: 'bot', chat: { kind: 'chat', id: sc.mantaId },
+    oneShot: false, status: 'idle', taskCount: 1,
+    createdAt: iso(w.createdAt), updatedAt: iso(w.finishedAt)
+  }, null, 2) + '\n')
+  writeFileSync(join(botDir, 'dispatches', `${w.mantaDispatchId}.json`), JSON.stringify({
+    id: w.mantaDispatchId, workerId: w.mantaWorkerId, origin: 'bot', sentBy: 'bot',
+    botId: BOT_ID, botName: 'Fixture Fox', workerName: w.workerName,
+    agent: w.agent, account: w.account,
+    projectPath, projectName: 'rig-home',
+    placement: 'new-top-level', effectivePlacement: 'worktree',
+    workdir: projectPath, branch: 'manta/fixture/rig-side-1', repoRoot: projectPath,
+    task: w.task, status: 'done',
+    createdAt: iso(w.createdAt), finishedAt: iso(w.finishedAt),
+    result: w.result, chat: { kind: 'chat', id: sc.mantaId }
+  }, null, 2) + '\n')
+  // Second bot (the group's other member) + the room itself.
+  const wolf = fx.WOLF_BOT
+  const wolfDir = join(HOME, 'bots', wolf.folder)
+  mkdirSync(join(wolfDir, 'memory'), { recursive: true })
+  writeFileSync(join(wolfDir, 'bot.json'), JSON.stringify({
+    id: wolf.id, name: wolf.name, avatar: 'mascot:F2', purpose: null, sortOrder: 1,
+    folder: wolf.folder, agent: 'claude-code', permissionMode: 'own',
+    notifications: { needsPermission: false, taskComplete: false, couldNotFinish: false },
+    notificationsMuted: false, account: 'claude', model: null, paused: false,
+    firstRun: false, kickoffCount: 1, projects: [], defaultProject: null, workers: [],
+    createdAt: iso(fx.GROUP.createdAt)
+  }, null, 2) + '\n')
+  writeFileSync(join(wolfDir, 'SOUL.md'), `# ${wolf.name}\n`)
+  writeFileSync(join(wolfDir, 'MEMORY.md'), '# Memory\n')
+  writeFileSync(join(wolfDir, 'AGENTS.md'), `# ${wolf.name}\n`)
+  writeFileSync(join(wolfDir, 'CLAUDE.md'), '@AGENTS.md\n')
+  const groupDir = join(HOME, 'groups', fx.GROUP.mantaId)
+  mkdirSync(groupDir, { recursive: true })
+  writeFileSync(join(groupDir, 'group.json'), JSON.stringify({
+    id: fx.GROUP.mantaId, name: fx.GROUP.name,
+    memberBotIds: [BOT_ID, wolf.id],
+    replyMode: { kind: 'all' },
+    createdAt: iso(fx.GROUP.createdAt), updatedAt: iso(fx.GROUP.wolfAt)
+  }, null, 2) + '\n')
+  writeFileSync(join(groupDir, 'journal.jsonl'), [
+    JSON.stringify({ role: 'user', text: fx.GROUP.userText, at: iso(fx.GROUP.userAt) }),
+    JSON.stringify({ role: 'assistant', botId: BOT_ID, botName: 'Fixture Fox', text: fx.GROUP.foxText, at: iso(fx.GROUP.foxAt) }),
+    JSON.stringify({ role: 'assistant', botId: wolf.id, botName: wolf.name, text: fx.GROUP.wolfText, at: iso(fx.GROUP.wolfAt) })
+  ].join('\n') + '\n')
 }
 log('fixture home:', HOME)
 
@@ -326,7 +469,8 @@ const env = {
   MANTA_HOME: HOME,
   ELECTRON_DISABLE_SANDBOX: '1',
   PATH: `${USAGE_MODE && STUB_BIN ? `${STUB_BIN}:` : ''}${FIXTURE_BIN}:${process.env['PATH'] ?? ''}`,
-  ...(USAGE_MODE ? { ORCA_RIG_STUB_LOG: join(OUT, 'stub-codex.log') } : {})
+  ...(USAGE_MODE ? { ORCA_RIG_STUB_LOG: join(OUT, 'stub-codex.log') } : {}),
+  ...(USAGE_CLAUDE && CLAUDE_USAGE_URL ? { MANTA_CLAUDE_USAGE_URL: CLAUDE_USAGE_URL } : {})
 }
 const child = spawn('xvfb-run', ['-a', '-s', '-screen 0 1700x1100x24', electronBin, `--remote-debugging-port=${PORT}`, APP_DIR],
   { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
@@ -510,6 +654,34 @@ if (USAGE_MODE) {
     return { styles, barCount: bars.length, popText }
   })()`)
   await cdp.shot('u-usage-popover.png')
+  // Batch BS: with the OAuth stub live, wait for the Claude row's
+  // credits line to land in the popover, then expand the Claude row
+  // itself and record the detail card's words.
+  let claudeDetail = null
+  if (USAGE_CLAUDE) {
+    const claudeDeadline = Date.now() + 45000
+    for (;;) {
+      const t = await cdp.evaluate(`document.querySelector('.usage-popover')?.innerText ?? ''`)
+      if ((t.includes('Claude') && (t.includes('$') || t.includes('クレジット'))) || Date.now() > claudeDeadline) break
+      await sleep(1500)
+    }
+    const clickedClaude = await cdp.evaluate(`(() => {
+      const pop = document.querySelector('.usage-popover')
+      if (!pop) return false
+      const btns = [...pop.querySelectorAll('button[aria-expanded]')]
+      const b = btns.find((e) => { let p = e; for (let i = 0; i < 5 && p; i++) { if ((p.textContent ?? '').includes('Claude')) return true; p = p.parentElement } return false })
+      if (b) { if (b.getAttribute('aria-expanded') === 'false') b.click(); return true }
+      return false
+    })()`)
+    log('claude row expand clicked:', clickedClaude)
+    await sleep(1500)
+    claudeDetail = await cdp.evaluate(`(() => {
+      const pop = document.querySelector('.usage-popover')
+      return pop ? pop.innerText.slice(0, 2000) : null
+    })()`)
+    await cdp.shot('u-usage-popover-detail.png')
+    log('claude detail:', claudeDetail ? claudeDetail.slice(0, 160) : null)
+  }
   const expanded = await cdp.evaluate(`(() => {
     const b = [...document.querySelectorAll('button[aria-expanded="false"]')].filter((e) => e.getBoundingClientRect().y < innerHeight - 40)[0]
     if (b) { b.click(); return true }
@@ -534,7 +706,7 @@ if (USAGE_MODE) {
   usage.compactStripText = compactStripText
   writeFileSync(join(OUT, 'metrics.json'), JSON.stringify({
     app: 'manta', mode: 'usage', capturedAt: new Date().toISOString(),
-    usage, popover: pop1, expanded: pop2, stubLog
+    usage, popover: pop1, expanded: pop2, claudeDetail, stubLog
   }, null, 2) + '\n')
   log('usage mode done')
   ws.close()
@@ -917,6 +1089,104 @@ if (RICH_MODE && PROBE_PREAMBLE) {
   metrics.richChatText = await cdp.evaluate(`document.body.innerText.slice(0, 2500)`)
   await cdp.shot('j-chat-rich.png', center)
   log('rich probes:', Object.keys(metrics.styleStates.panelHome).length, 'panelHome,', Object.keys(metrics.styleStates.chat).length, 'chat')
+}
+
+// Batch BS rich2 pairing: the sidebar tree in its seeded state
+// (badge + fold probes), the side chat's surface, and the group
+// room. Runs after the rich block; navigation returns to the home
+// chat at the end so the settings flow below is unaffected.
+if (RICH2_MODE) {
+  // The badge's seen mechanics: the bot panel's Up-next section
+  // marks its OWN bot seen the moment it mounts with unseen items
+  // (App.tsx's seenMarkRef effect), so the fox's badge can only be
+  // observed while another bot is selected. Select the wolf,
+  // restore the fixture's seen mark in the look-around file, reload,
+  // and probe the fox card in that state.
+  await cdp.evaluate(`(() => {
+    const el = [...document.querySelectorAll('.bot-item')].find((e) => e.textContent.includes('Fixture Wolf'))
+    if (el) el.click()
+    return !!el
+  })()`)
+  await sleep(600)
+  try {
+    const lookPath = join(HOME, 'look-around', `${BOT_ID}.json`)
+    const look = JSON.parse(readFileSync(lookPath, 'utf8'))
+    look.seenAt = Date.now() + RICH_FIXTURE.LOOK_SEEN_AT
+    writeFileSync(lookPath, JSON.stringify(look, null, 2) + '\n')
+  } catch { /* the probe below reports what it finds either way */ }
+  await cdp.evaluate(`location.reload(); true`)
+  await sleep(1200)
+  await waitFor('bot item after rich2 reload', `!!document.querySelector('.bot-item')`)
+  await sleep(800)
+  const badgeProbe = await cdp.evaluate(`(() => {
+    const botItem = [...document.querySelectorAll('.bot-item')].find((e) => e.textContent.includes('Fixture Fox')) ?? null
+    const badgeEl = botItem ? [...botItem.querySelectorAll('[aria-label]')].find((e) => (e.getAttribute('aria-label') ?? '').includes('新規提案')) ?? null : null
+    return badgeEl ? (badgeEl.getAttribute('aria-label').match(/\\d+/) ?? [null])[0] : null
+  })()`)
+  log('rich2 badge (wolf selected):', badgeProbe)
+  // Back to the fox for the tree probes and surfaces.
+  await cdp.evaluate(`(() => {
+    const el = [...document.querySelectorAll('.bot-item')].find((e) => e.textContent.includes('Fixture Fox'))
+    if (el) el.click()
+    return !!el
+  })()`)
+  await sleep(600)
+  metrics.rich2Sidebar = await cdp.evaluate(`(() => {
+    const aside = document.querySelector('aside')
+    const botItem = [...document.querySelectorAll('.bot-item')].find((e) => e.textContent.includes('Fixture Fox')) ?? null
+    // The badge is a span whose count is a bare text node beside a
+    // Lightbulb icon — find it by its aria-label, not by leaf text.
+    const badgeEl = botItem ? [...botItem.querySelectorAll('[aria-label]')].find((e) => (e.getAttribute('aria-label') ?? '').includes('新規提案')) ?? null : null
+    const badgeLeaf = badgeEl ? { textContent: (badgeEl.getAttribute('aria-label').match(/\\d+/) ?? [''])[0] } : null
+    const tree = document.querySelector('.bot-chat-tree')
+    return {
+      sidebarText: aside ? aside.innerText.slice(0, 2500) : null,
+      treeText: tree ? tree.innerText.slice(0, 1500) : null,
+      badgeText: badgeLeaf ? badgeLeaf.textContent.trim() : null,
+      botCardText: botItem ? botItem.innerText.slice(0, 300) : null,
+      hasSideChat: aside ? aside.innerText.includes('請求書の内訳を確認') : false,
+      hasGroup: aside ? aside.innerText.includes('Rig Room') : false,
+      hasWolf: aside ? aside.innerText.includes('Fixture Wolf') : false
+    }
+  })()`)
+  metrics.rich2Sidebar.badgeTextUnselected = badgeProbe
+  if (metrics.rich2Sidebar.badgeText === null && badgeProbe !== null) {
+    metrics.rich2Sidebar.badgeText = badgeProbe
+  }
+  log('rich2 sidebar:', JSON.stringify(metrics.rich2Sidebar).slice(0, 300))
+  await cdp.shot('k-sidebar-rich2.png', { x: 0, y: 0, w: sb.x + sb.w, h: metrics.viewport.h })
+
+  const clickTreeRow = async (title) => cdp.evaluate(`(() => {
+    const aside = document.querySelector('aside')
+    if (!aside) return false
+    const leaf = [...aside.querySelectorAll('*')].filter((e) => e.children.length === 0 && e.textContent.trim() === ${JSON.stringify(title)})[0]
+    if (!leaf) return false
+    let row = leaf
+    while (row && !(row.tagName === 'BUTTON' || row.getAttribute('role') === 'button' || row.onclick)) row = row.parentElement
+    ;(row ?? leaf).click()
+    return true
+  })()`)
+  const sideClicked = await clickTreeRow('請求書の内訳を確認')
+  log('rich2: side chat clicked:', sideClicked)
+  if (sideClicked) {
+    await sleep(1500)
+    metrics.rich2SideChatText = await cdp.evaluate(`document.body.innerText.slice(0, 2500)`)
+    await cdp.shot('k-side-chat.png', center)
+    // Unfold the chat in the tree (if folded) so the settled worker
+    // row shows; the fold summary itself is live-only (see README).
+    await cdp.shot('k-side-chat-tree.png', { x: 0, y: 0, w: sb.x + sb.w, h: metrics.viewport.h })
+  }
+  const groupClicked = await clickTreeRow('Rig Room')
+  log('rich2: group clicked:', groupClicked)
+  if (groupClicked) {
+    await sleep(1500)
+    metrics.rich2GroupText = await cdp.evaluate(`document.body.innerText.slice(0, 2500)`)
+    await cdp.shot('o-group-room.png', center)
+    await cdp.shot('state-group-room.png')
+  }
+  // Return to the home chat for the settings flow.
+  await clickTreeRow('Home Chat')
+  await sleep(800)
 }
 
 // (e) bot settings in the panel place, via the panel gear.

@@ -227,6 +227,18 @@ import {
   type LookAroundView
 } from './look-around'
 import { updateBotLookAround } from './bots'
+import {
+  createProject,
+  deleteProject,
+  listProjects,
+  migrateEmbeddedProjects,
+  referencingBots,
+  resolveBotProjects,
+  updateProject,
+  type CreateProjectInput,
+  type ProjectSummary,
+  type UpdateProjectPatch
+} from './projects'
 import { getAccountUsage } from './usage'
 import { isValidThreadId, latestAssistantLine, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
@@ -756,6 +768,9 @@ function botTarget(botName: string): LoginTarget {
 async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> {
   return {
     ...bot,
+    // The record stores project reference slugs (batch BT); every
+    // surface consumes the resolved registry entries.
+    projects: resolveBotProjects(bot),
     homePath: botDir(bot.name),
     loginStatus: await getLoginStatus(bot.agent, bot.account),
     identity: await getAccountIdentity(bot.agent, bot.account),
@@ -1730,38 +1745,56 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:dismissQuestion', (_event, botName: string, requestId: string) => {
     sessions.dismissQuestion(findBot(botName), requestId)
   })
-  // Projects and workers (BENCHMARK §4): the bot's registered project
-  // folders and worker definitions, edited from the settings surface.
-  // Changing them does not touch the bot's live session — they take
-  // effect at the next dispatch.
+  // Projects and workers (BENCHMARK §4, §79): the host project
+  // registry and each bot's references into it, edited from the
+  // settings surfaces. Changing them does not touch the bot's live
+  // session — they take effect at the next dispatch.
+  const projectSummary = (project: ReturnType<typeof listProjects>[number]): ProjectSummary => ({
+    ...project,
+    referencingBots: referencingBots(project.name)
+  })
+  ipcMain.handle('projects:list', (): ProjectSummary[] =>
+    listProjects().map(projectSummary)
+  )
+  ipcMain.handle(
+    'projects:create',
+    (_event, input: CreateProjectInput): ProjectSummary =>
+      projectSummary(createProject(input))
+  )
+  ipcMain.handle(
+    'projects:update',
+    (_event, name: string, patch: UpdateProjectPatch): ProjectSummary =>
+      projectSummary(updateProject(name, patch))
+  )
+  ipcMain.handle('projects:delete', (_event, name: string): ProjectSummary[] => {
+    deleteProject(name)
+    return listProjects().map(projectSummary)
+  })
   ipcMain.handle(
     'bots:setProjects',
     (
       _event,
       botName: string,
-      projects: Array<{
-        path: string
-        name?: string
-        env?: Record<string, string>
-        secrets?: import('./project-env').ProjectSecretDeclaration[]
-      }>,
+      refs: string[],
       defaultProject?: string | null
-    ): Promise<BotSummary> => botSummary(updateBotProjects(botName, projects, defaultProject))
+    ): Promise<BotSummary> => botSummary(updateBotProjects(botName, refs, defaultProject))
   )
   ipcMain.handle(
     'bots:setWorkers',
     (_event, botName: string, input: WorkerDefinitionInput[]): Promise<BotSummary> =>
       botSummary(updateBotWorkers(botName, input))
   )
-  // Worker dispatch (BENCHMARK §4): run a task on a registered project
-  // through one of the bot's workers; status and results stream back
-  // as worker:event payloads and are listed from the dispatch records.
+  // Worker dispatch (BENCHMARK §4): run a task on one of the bot's
+  // referenced projects through one of its workers; status and
+  // results stream back as worker:event payloads and are listed from
+  // the dispatch records. The project argument is a reference slug, a
+  // path, or a display label — workers.ts resolveProject decides.
   ipcMain.handle(
     'workers:dispatch',
-    (_event, botName: string, workerName: string, projectPath: string, task: string): DispatchSummary => {
+    (_event, botName: string, workerName: string, project: string, task: string): DispatchSummary => {
       assertBotsEnabled()
       const bot = findBot(botName)
-      return workers.dispatch(bot, workerName, projectPath, task)
+      return workers.dispatch(bot, workerName, project, task)
     }
   )
   ipcMain.handle('workers:list', (_event, botName: string): DispatchSummary[] => {
@@ -2850,6 +2883,23 @@ void app.whenReady().then(() => {
     (_event, patch: Partial<OrchestrationSettings>): OrchestrationSettings =>
       setOrchestrationSettings(patch)
   )
+
+  // Batch BT's one-time destructive migration, before anything in
+  // this boot pass (or any handler) reads a bot: embedded project
+  // records are hoisted into the host registry and bot records are
+  // rewritten to references (projects.ts migrateEmbeddedProjects).
+  // Later boots find only references and do nothing.
+  const projectMigration = migrateEmbeddedProjects()
+  if (projectMigration.botsRewritten > 0) {
+    console.log(
+      `[projects] migrated ${projectMigration.botsRewritten} bot(s) to registry references ` +
+        `(${projectMigration.projectsCreated} project(s) registered` +
+        (projectMigration.suffixed.length > 0
+          ? `; suffixed slugs: ${projectMigration.suffixed.join(', ')}`
+          : '') +
+        ')'
+    )
+  }
 
   // Keep-awake takes the stored mode before any work starts (F5).
   keepAwake.setMode(getComputerAwakeMode())

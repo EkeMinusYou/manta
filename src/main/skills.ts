@@ -8,6 +8,7 @@ import {
 import { join } from 'node:path'
 import { accountDir } from './accounts'
 import { botDir, type BotDefinition } from './bots'
+import { resolveBotProjects } from './projects'
 import type {
   BotSkillProjectSkill,
   BotSkillProjectView
@@ -240,7 +241,9 @@ export function listSkillProjectViews(
   extraPaths: string[] = []
 ): BotSkillProjectView[] {
   const viewFor = (path: string): BotSkillProjectView => {
-    const registered = (bot.projects ?? []).find((project) => project.path === path)
+    const registered = resolveBotProjects(bot).find(
+      (project) => project.path === path
+    )
     const scanned = registered ? scanSkillProject(path) : null
     return {
       path,

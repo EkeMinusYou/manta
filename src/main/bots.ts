@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -9,11 +8,10 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
-  statSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import {
   accountDir,
   accountEnv,
@@ -38,7 +36,8 @@ import type { PermissionChoice, PermissionMode } from './permission-modes'
 export type { PermissionChoice, PermissionMode }
 import { normalizeMcpServer, type McpServerConfig } from './mcp'
 export type { McpServerConfig }
-import { assertProjectEnvShape } from './project-env'
+import { getProject, type ProjectRef } from './projects'
+export type { ProjectKind, ProjectRef } from './projects'
 import {
   isPermissionChoice,
   migrateLegacyPermissionMode
@@ -81,50 +80,12 @@ export const DEFAULT_BOT_NOTIFICATIONS: BotNotifications = {
 }
 
 /**
- * What a registered project folder is, detected at registration and
- * again at dispatch (a folder can gain or lose its .git in between):
- * a git repository (or a folder inside one) gets worktrees; a plain
- * folder is worked in place.
+ * Projects live in the host registry (projects.ts, batch BT): a bot
+ * record carries reference names only, and consumers resolve them
+ * through resolveBotProjects. ProjectKind / ProjectRef are defined
+ * there and re-exported here for the import sites that always took
+ * them from this module.
  */
-export type ProjectKind = 'git' | 'folder'
-
-export interface ProjectRef {
-  path: string
-  /** Display name; defaults to the folder's base name. */
-  name: string
-  kind: ProjectKind
-  /**
-   * Environment the project's worker runs carry (batch L, F8;
-   * project-env.ts): literal values, injected into the worker
-   * process env at run start. Configuration, not secrets — safe to
-   * show in the UI.
-   */
-  env?: Record<string, string>
-  /**
-   * Secret declarations (batch L, F8): names whose VALUES live in
-   * the macOS Keychain and are resolved in main at run start. Only
-   * the declaration is stored here — never a value.
-   */
-  secrets?: import('./project-env').ProjectSecretDeclaration[]
-  /**
-   * The project's icon key (batch R; Orca's §18 `repoIcon`): one of
-   * the renderer's preset glyph keys, or absent for the default
-   * folder glyph. A presentation fact only.
-   */
-  icon?: string
-  /**
-   * The project's badge color (batch R; Orca's §18 `badgeColor`): a
-   * CSS color for the project row's tile, or absent for the default.
-   */
-  color?: string
-  /**
-   * The base ref worker worktrees are cut from (batch R; Orca's §18
-   * `worktreeBaseRef`): a branch/tag/commit the project's workers
-   * start from, or absent for the project's current HEAD — the
-   * host-managed default the worktree creation always used.
-   */
-  worktreeBaseRef?: string
-}
 
 /**
  * Where a worker runs, chosen per worker definition (DESIGN.md §7,
@@ -330,7 +291,16 @@ export interface BotDefinition {
   firstRun: boolean
   /** How many times the creation kickoff has been sent (0, 1, or 2). */
   kickoffCount: number
-  projects: ProjectRef[]
+  /**
+   * References into the host project registry (projects.ts, batch
+   * BT): registry slugs, in the order this bot lists them. A bot may
+   * dispatch workers ONLY to projects it references — there is no
+   * implicit access to the rest of the registry, and no global
+   * active project. Resolution (path, env, secrets) happens through
+   * resolveBotProjects at the consumer.
+   */
+  projects: string[]
+  /** The referenced project dispatches default to (a registry slug), or null. */
   defaultProject: string | null
   workers: WorkerDefinition[]
   /**
@@ -362,10 +332,10 @@ export interface BotDefinition {
   disabledSkills: string[]
   /**
    * Projects linked for their skills (batch BN-4 — Orca's
-   * `skillProjects`): paths of this bot's registered projects whose
+   * `skillProjects`): paths of this bot's referenced projects whose
    * `.agents/skills` / `.claude/skills` folders the bot may use.
-   * Orca links host repo ids; Manta's projects are the bot's own
-   * path records, so the list stores paths (BENCHMARK §73). Capped
+   * Orca links host repo ids; Manta's list stores paths into the
+   * bot's referenced registry projects (BENCHMARK §73, §79). Capped
    * at BOT_MAX_SKILL_PROJECTS.
    */
   skillProjects: string[]
@@ -435,7 +405,17 @@ export function normalizeImportedFrom(raw: unknown): BotImportedFrom | null {
 }
 
 /** A bot definition plus its current login state, as shown in the UI. */
-export interface BotSummary extends BotDefinition {
+export interface BotSummary
+  extends Omit<BotDefinition, 'projects' | 'defaultProject'> {
+  /**
+   * The bot's referenced projects, resolved through the registry
+   * (batch BT): the record stores slugs; every surface consumes the
+   * resolved shape. `defaultProject` here is the resolved default's
+   * registry slug (the same value the record stores), kept beside
+   * the list so rows can mark it without a second lookup.
+   */
+  projects: ProjectRef[]
+  defaultProject: string | null
   /** The bot's absolute home folder path (Orca's row menu copies home.folderPath). */
   homePath: string
   loginStatus: LoginStatus
@@ -913,13 +893,13 @@ function readBotFolder(folder: string): BotDefinition | null {
         ]
       : []
     parsed.skillProjects = normalizeSkillProjects(parsed.skillProjects)
-    parsed.projects = normalizeProjects(parsed.projects)
+    parsed.projects = normalizeProjectRefs(parsed.projects)
     parsed.workers = normalizeWorkers(parsed, parsed.workers)
     if (
       parsed.defaultProject !== null &&
-      !parsed.projects.some((project) => project.path === parsed.defaultProject)
+      !parsed.projects.includes(parsed.defaultProject)
     ) {
-      parsed.defaultProject = parsed.projects[0]?.path ?? null
+      parsed.defaultProject = parsed.projects[0] ?? null
     }
     if (migrated) writeBot(parsed)
     return parsed
@@ -1235,73 +1215,21 @@ function normalizeNotifications(raw: unknown): BotNotifications {
 }
 
 /**
- * Project entries read back with their display fields filled in: a
- * missing name becomes the folder's base name, a missing kind reads as
- * a plain folder (registration always writes a detected kind, and
- * dispatch re-detects before choosing a worktree anyway). Entries
- * without a usable path, and duplicates, are dropped.
+ * Project references read back (batch BT): registry slugs, deduped,
+ * order kept. Anything that is not a string is a pre-migration
+ * embedded record — the boot migration (projects.ts
+ * migrateEmbeddedProjects) rewrites those before any bot is read,
+ * so a non-string here is a hand-corrupted record and drops.
  */
-function normalizeProjects(raw: unknown): ProjectRef[] {
+function normalizeProjectRefs(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
-  const projects: ProjectRef[] = []
+  const refs: string[] = []
   for (const entry of raw) {
-    if (!isRecordValue(entry)) continue
-    const path = entry['path']
-    if (typeof path !== 'string' || !path) continue
-    if (projects.some((project) => project.path === path)) continue
-    const name = entry['name']
-    const env = normalizeProjectEnv(entry['env'])
-    const secrets = normalizeProjectSecrets(entry['secrets'])
-    const icon = entry['icon']
-    const color = entry['color']
-    const baseRef = entry['worktreeBaseRef']
-    projects.push({
-      path,
-      name: typeof name === 'string' && name.trim() ? name : basename(path),
-      kind: entry['kind'] === 'git' ? 'git' : 'folder',
-      ...(env ? { env } : {}),
-      ...(secrets ? { secrets } : {}),
-      ...(typeof icon === 'string' && icon ? { icon } : {}),
-      ...(typeof color === 'string' && color ? { color } : {}),
-      ...(typeof baseRef === 'string' && baseRef.trim()
-        ? { worktreeBaseRef: baseRef.trim() }
-        : {})
-    })
+    if (typeof entry !== 'string' || !entry) continue
+    if (refs.includes(entry)) continue
+    refs.push(entry)
   }
-  return projects
-}
-
-/** A project's literal env map, read back: string values only, empty = absent. */
-function normalizeProjectEnv(raw: unknown): Record<string, string> | undefined {
-  if (!isRecordValue(raw)) return undefined
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === 'string') env[key] = value
-  }
-  return Object.keys(env).length > 0 ? env : undefined
-}
-
-/** A project's secret declarations, read back (declarations only, never values). */
-function normalizeProjectSecrets(
-  raw: unknown
-): import('./project-env').ProjectSecretDeclaration[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const secrets: import('./project-env').ProjectSecretDeclaration[] = []
-  for (const entry of raw) {
-    if (!isRecordValue(entry)) continue
-    const name = entry['name']
-    const service = entry['keychainService']
-    if (typeof name !== 'string' || !name) continue
-    if (typeof service !== 'string' || !service) continue
-    const account = entry['keychainAccount']
-    secrets.push({
-      name,
-      keychainService: service,
-      ...(typeof account === 'string' && account ? { keychainAccount: account } : {}),
-      ...(entry['required'] === true ? { required: true } : {})
-    })
-  }
-  return secrets.length > 0 ? secrets : undefined
+  return refs
 }
 
 /**
@@ -1341,79 +1269,38 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
 }
 
 /**
- * Whether a folder is a git repository (or inside one), asked of git
- * itself at registration time. Dispatch asks again — a folder can gain
- * or lose its .git after it was registered.
- */
-export function detectProjectKind(path: string): ProjectKind {
-  try {
-    execFileSync('git', ['-C', path, 'rev-parse', '--git-dir'], { stdio: 'ignore' })
-    return 'git'
-  } catch {
-    return 'folder'
-  }
-}
-
-/**
- * Replace a bot's registered projects (and optionally its default).
- * Every path must be an existing directory — registration is the moment
- * a typo is cheap to catch — and its kind is detected now (dispatch
- * re-detects). The default must be one of the registered paths.
+ * Replace a bot's project references (and optionally its default).
+ * Every reference must name a registry project — a bot can only ever
+ * point at projects the host has registered (projects.ts), and the
+ * default must be one of the references. Registration itself (paths,
+ * env, secrets) is edited on the registry, never here.
  */
 export function updateBotProjects(
   name: string,
-  input: Array<{
-    path: string
-    name?: string
-    env?: Record<string, string>
-    secrets?: import('./project-env').ProjectSecretDeclaration[]
-  }>,
+  refs: string[],
   defaultProject?: string | null
 ): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  const projects: ProjectRef[] = []
-  for (const entry of input) {
-    const path = typeof entry?.path === 'string' ? entry.path.trim() : ''
-    if (!path || !isAbsolute(path)) {
-      throw new Error(`Project path must be absolute: ${entry?.path ?? ''}`)
+  const projects: string[] = []
+  for (const ref of refs) {
+    if (typeof ref !== 'string' || !ref) continue
+    if (projects.includes(ref)) continue
+    if (!getProject(ref)) {
+      throw new Error(`Unknown project: ${ref}`)
     }
-    let stat
-    try {
-      stat = statSync(path)
-    } catch {
-      throw new Error(`Project folder does not exist: ${path}`)
-    }
-    if (!stat.isDirectory()) {
-      throw new Error(`Project path is not a folder: ${path}`)
-    }
-    if (projects.some((project) => project.path === path)) continue
-    const display = typeof entry.name === 'string' ? entry.name.trim() : ''
-    const candidate: ProjectRef = {
-      path,
-      name: display || basename(path),
-      kind: detectProjectKind(path),
-      ...(entry.env && Object.keys(entry.env).length > 0 ? { env: { ...entry.env } } : {}),
-      ...(entry.secrets && entry.secrets.length > 0
-        ? { secrets: entry.secrets.map((secret) => ({ ...secret })) }
-        : {})
-    }
-    // The env/secret shape is validated at save time (batch L, F8):
-    // a reserved name or a value-less declaration is refused here,
-    // not discovered at run start.
-    assertProjectEnvShape(candidate)
-    projects.push(candidate)
+    projects.push(ref)
   }
   if (defaultProject !== undefined) {
-    if (defaultProject !== null && !projects.some((p) => p.path === defaultProject)) {
-      throw new Error(`Default project is not registered: ${defaultProject}`)
+    if (defaultProject !== null && !projects.includes(defaultProject)) {
+      throw new Error(`Default project is not referenced: ${defaultProject}`)
     }
     bot.defaultProject = defaultProject
   } else if (
     bot.defaultProject !== null &&
-    !projects.some((p) => p.path === bot.defaultProject)
+    !projects.includes(bot.defaultProject)
   ) {
-    bot.defaultProject = projects[0]?.path ?? null
+    bot.defaultProject = projects[0] ?? null
   }
   bot.projects = projects
   writeBot(bot)

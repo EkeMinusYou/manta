@@ -155,6 +155,7 @@ import {
   updateBotChatChoices
 } from './chats'
 import { groupThreadId, type BotGroupRecord } from './groups'
+import { resolveBotProjects } from './projects'
 
 export type { PermissionChoice, PermissionMode }
 
@@ -969,11 +970,12 @@ function botWorkersSection(bot: BotDefinition): string {
       )
     }
   }
-  if (bot.projects.length > 0) {
-    lines.push('', 'Your registered projects:')
-    for (const project of bot.projects) {
+  const dispatchProjects = resolveBotProjects(bot)
+  if (dispatchProjects.length > 0) {
+    lines.push('', 'Your projects (registered on this host; you reference these):')
+    for (const project of dispatchProjects) {
       lines.push(
-        `- ${project.name} — ${project.path}${project.path === bot.defaultProject ? ' (default)' : ''}`
+        `- ${project.name} — ${project.path}${project.ref === bot.defaultProject ? ' (default)' : ''}`
       )
     }
   }

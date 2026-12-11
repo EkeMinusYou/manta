@@ -471,6 +471,7 @@ import type {
   PlanEntry,
   ProjectRef,
   ProjectSecretDeclaration,
+  ProjectSummary,
   AgyAuthSummary,
   CliUpdateStatus,
   CliUpdateRunResult,
@@ -18496,6 +18497,7 @@ export default function App(): React.JSX.Element {
   useLocale()
   const [bots, setBots] = useState<BotSummary[]>([])
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
+  const [hostProjects, setHostProjects] = useState<ProjectSummary[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [name, setName] = useState('')
@@ -18506,6 +18508,11 @@ export default function App(): React.JSX.Element {
   const [nameInvalid, setNameInvalid] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createProjectPath, setCreateProjectPath] = useState('')
+  /** The creation dialog's registry pick (batch BT): a slug from the
+   * host project registry, or '' for none. A typed path below it
+   * registers a NEW project instead — the two are alternatives, and
+   * the path wins when both are given (it is the more specific act). */
+  const [createProjectRef, setCreateProjectRef] = useState('')
   const createNameRef = useRef<HTMLInputElement | null>(null)
   const createPurposeRef = useRef<HTMLTextAreaElement | null>(null)
   /**
@@ -18989,6 +18996,11 @@ export default function App(): React.JSX.Element {
   } | null>(null)
   /** The settings surface's project/worker editing state. */
   const [projectPath, setProjectPath] = useState('')
+  /** The bot projects page's registry-reference pick (batch BT). */
+  const [referencePick, setReferencePick] = useState('')
+  /** The host Projects page's create form (batch BT). */
+  const [hostProjectPath, setHostProjectPath] = useState('')
+  const [hostProjectName, setHostProjectName] = useState('')
   const [workerName, setWorkerName] = useState('')
   const [workerAgent, setWorkerAgent] = useState<AgentKind>('claude-code')
   const [workerAccount, setWorkerAccount] = useState('')
@@ -19358,15 +19370,17 @@ export default function App(): React.JSX.Element {
   const [historyEpoch, setHistoryEpoch] = useState(0)
 
   const refresh = useCallback(async () => {
-    const [botList, accountList, proposalList] = await Promise.all([
+    const [botList, accountList, proposalList, projectList] = await Promise.all([
       window.manta.listBots(),
       window.manta.listAccounts(),
-      window.manta.listProposals()
+      window.manta.listProposals(),
+      window.manta.listProjects()
     ])
     botsRef.current = botList
     setBots(botList)
     setAccounts(accountList)
     setProposals(proposalList)
+    setHostProjects(projectList)
     setBotsLoaded(true)
     // Keep the selection while its bot exists; after a deletion it falls
     // back to the first remaining bot instead of pointing at a ghost.
@@ -21548,9 +21562,9 @@ export default function App(): React.JSX.Element {
         ? DEFAULT_WORKER_NAME
         : (current?.workers[0]?.name ?? '')
   const effectiveDispatchProject =
-    current && current.projects.some((project) => project.path === dispatchProject)
+    current && current.projects.some((project) => project.ref === dispatchProject)
       ? dispatchProject
-      : (current?.defaultProject ?? current?.projects[0]?.path ?? '')
+      : (current?.defaultProject ?? current?.projects[0]?.ref ?? '')
   /** Accounts the worker form's agent can use, and its effective choice. */
   const workerAccounts = accounts.filter((account) => account.provider === workerAgent)
   const effectiveWorkerAccount = workerAccounts.some(
@@ -21845,24 +21859,35 @@ export default function App(): React.JSX.Element {
           // See above: creation itself already succeeded.
         }
       }
-      if (createProjectPath.trim() && createMode === 'create') {
-        // The dialog's project field (batch BN-3) lands the same way
-        // the template's schedule does: after creation, through the
-        // settings page's own write, as the bot's default project.
+      if (createMode === 'create' && (createProjectPath.trim() || createProjectRef)) {
+        // The dialog's project field (batch BN-3, registry model in
+        // batch BT) lands the same way the template's schedule does:
+        // after creation, as the bot's default project reference. A
+        // typed path registers a NEW host project (or references the
+        // entry that already holds the folder); the select picks an
+        // existing registry project.
         try {
-          await window.manta.setBotProjects(
-            bot.name,
-            [{ path: createProjectPath.trim() }],
-            createProjectPath.trim()
-          )
+          let ref = createProjectRef
+          if (createProjectPath.trim()) {
+            const path = createProjectPath.trim()
+            const registry = await window.manta.listProjects()
+            const existing = registry.find((project) => project.path === path)
+            const entry =
+              existing ?? (await window.manta.createProject({ path }))
+            ref = entry.name
+          }
+          if (ref) {
+            await window.manta.setBotProjects(bot.name, [ref], ref)
+          }
         } catch {
           // Creation itself already succeeded; the project can be
-          // added from settings.
+          // referenced from settings.
         }
       }
       setName('')
       setPurpose('')
       setCreateProjectPath('')
+      setCreateProjectRef('')
       setCreateModel('')
       setCreateEffort('')
       setAppliedTemplate(null)
@@ -22770,34 +22795,59 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  /** A project back in save shape, env/secrets carried (batch L, F8). */
-  const projectSaveShape = (project: ProjectRef): {
-    path: string
-    name: string
-    env?: Record<string, string>
-    secrets?: ProjectSecretDeclaration[]
-    icon?: string
-    color?: string
-    worktreeBaseRef?: string
-  } => ({
+  /** A registry project dressed as the resolved shape the editors take. */
+  const projectRefShape = (project: ProjectSummary): ProjectRef => ({
+    ref: project.name,
     path: project.path,
-    name: project.name,
+    name: project.displayName ?? project.name,
+    kind: project.kind,
     ...(project.env ? { env: project.env } : {}),
     ...(project.secrets ? { secrets: project.secrets } : {}),
     ...(project.icon ? { icon: project.icon } : {}),
     ...(project.color ? { color: project.color } : {}),
-    ...(project.worktreeBaseRef ? { worktreeBaseRef: project.worktreeBaseRef } : {})
+    ...(project.worktreeBaseRef
+      ? { worktreeBaseRef: project.worktreeBaseRef }
+      : {})
   })
 
-  const handleAddProject = async (): Promise<void> => {
-    if (!current || !projectPath.trim()) return
+  /** Reference a registry project for this bot (batch BT). */
+  const handleReferenceProject = async (ref: string): Promise<void> => {
+    if (!current) return
     setSettingsError(null)
     try {
       await window.manta.setBotProjects(
         current.name,
-        [...current.projects.map(projectSaveShape), { path: projectPath.trim() }],
+        [...current.projects.map((project) => project.ref), ref],
         current.defaultProject
       )
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /**
+   * Register a folder as a host project and reference it for this bot:
+   * the bot page's add-by-path path. A folder already in the registry
+   * is referenced, never registered twice.
+   */
+  const handleRegisterAndReferenceProject = async (
+    path: string
+  ): Promise<void> => {
+    if (!current || !path.trim()) return
+    setSettingsError(null)
+    try {
+      const trimmed = path.trim()
+      const registry = await window.manta.listProjects()
+      const existing = registry.find((project) => project.path === trimmed)
+      const entry = existing ?? (await window.manta.createProject({ path: trimmed }))
+      if (!current.projects.some((project) => project.ref === entry.name)) {
+        await window.manta.setBotProjects(
+          current.name,
+          [...current.projects.map((project) => project.ref), entry.name],
+          current.defaultProject
+        )
+      }
       setProjectPath('')
       await refresh()
     } catch (err) {
@@ -22805,14 +22855,16 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleRemoveProject = async (path: string): Promise<void> => {
+  const handleRemoveProjectReference = async (ref: string): Promise<void> => {
     if (!current) return
     setSettingsError(null)
     try {
       await window.manta.setBotProjects(
         current.name,
-        current.projects.filter((project) => project.path !== path).map(projectSaveShape),
-        current.defaultProject === path ? null : current.defaultProject
+        current.projects
+          .filter((project) => project.ref !== ref)
+          .map((project) => project.ref),
+        current.defaultProject === ref ? null : current.defaultProject
       )
       await refresh()
     } catch (err) {
@@ -22820,14 +22872,14 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleSetDefaultProject = async (path: string): Promise<void> => {
+  const handleSetDefaultProject = async (ref: string): Promise<void> => {
     if (!current) return
     setSettingsError(null)
     try {
       await window.manta.setBotProjects(
         current.name,
-        current.projects.map(projectSaveShape),
-        path
+        current.projects.map((project) => project.ref),
+        ref
       )
       await refresh()
     } catch (err) {
@@ -22835,59 +22887,69 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  /** Save one project's env/secret declarations (batch L, F8). */
-  /** Save one project's display fields (batch R): name, icon, color, worktree base ref. */
+  /**
+   * Save one registry project's display fields (batch R's editor,
+   * batch BT's store): the name field is the display LABEL — the
+   * slug, the folder and every reference stay put. The edit lands on
+   * the registry, so every referencing bot sees it.
+   */
   const handleSaveProjectDisplay = async (
-    path: string,
+    ref: string,
     patch: { name?: string; icon?: string; color?: string; worktreeBaseRef?: string }
   ): Promise<void> => {
-    if (!current) return
     setSettingsError(null)
     try {
-      await window.manta.setBotProjects(
-        current.name,
-        current.projects.map((project) =>
-          project.path === path
-            ? {
-                ...projectSaveShape(project),
-                ...(patch.name !== undefined ? { name: patch.name } : {}),
-                ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
-                ...(patch.color !== undefined ? { color: patch.color } : {}),
-                ...(patch.worktreeBaseRef !== undefined
-                  ? { worktreeBaseRef: patch.worktreeBaseRef }
-                  : {})
-              }
-            : projectSaveShape(project)
-        ),
-        current.defaultProject
-      )
+      await window.manta.updateProject(ref, {
+        ...(patch.name !== undefined ? { displayName: patch.name } : {}),
+        ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+        ...(patch.color !== undefined ? { color: patch.color } : {}),
+        ...(patch.worktreeBaseRef !== undefined
+          ? { worktreeBaseRef: patch.worktreeBaseRef }
+          : {})
+      })
       await refresh()
     } catch (err) {
       settingsFail(err)
     }
   }
 
+  /** Save one registry project's env/secret declarations (batch L, F8). */
   const handleSaveProjectEnv = async (
-    path: string,
+    ref: string,
     env: Record<string, string>,
     secrets: ProjectSecretDeclaration[]
   ): Promise<void> => {
-    if (!current) return
     setSettingsError(null)
     try {
-      await window.manta.setBotProjects(
-        current.name,
-        current.projects.map((project) =>
-          project.path === path
-            ? {
-                ...projectSaveShape(project),
-                ...(Object.keys(env).length > 0 ? { env } : {}),
-                ...(secrets.length > 0 ? { secrets } : {})
-              }
-            : projectSaveShape(project)
-        ),
-        current.defaultProject
-      )
+      await window.manta.updateProject(ref, { env, secrets })
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Create a registry project from the host Projects page. */
+  const handleCreateHostProject = async (
+    path: string,
+    displayName: string
+  ): Promise<void> => {
+    setSettingsError(null)
+    try {
+      await window.manta.createProject({
+        path: path.trim(),
+        ...(displayName.trim() ? { displayName: displayName.trim() } : {})
+      })
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Delete a registry project (main refuses while a bot references it). */
+  const handleDeleteHostProject = async (ref: string): Promise<void> => {
+    setSettingsError(null)
+    try {
+      await window.manta.deleteProject(ref)
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -25129,24 +25191,28 @@ export default function App(): React.JSX.Element {
       </SettingsInsetGroup>
     )
 
+    const unreferencedProjects = hostProjects.filter(
+      (project) =>
+        !current.projects.some((referenced) => referenced.ref === project.name)
+    )
     const projectGroup = (
       <SettingsInsetGroup
         title={translate('Project')}
-        foot={translate('ワーカーの作業先フォルダです。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。')}
+        foot={translate('ワーカーの作業先フォルダです。プロジェクトはホストに登録され、Bot は使うものを参照します。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。')}
       >
         <div className={blockPad}>
       {current.projects.map((project) => (
-        <Fragment key={project.path}>
+        <Fragment key={project.ref}>
           <SettingsRow
             label={project.name}
-            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${current.defaultProject === project.path ? translate(' · 既定') : ''}`}
+            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${current.defaultProject === project.ref ? translate(' · 既定') : ''}`}
           >
-            {current.defaultProject !== project.path && (
+            {current.defaultProject !== project.ref && (
               <Button
                 size="xs"
                 variant="ghost"
                 className="text-muted-foreground"
-                onClick={() => void handleSetDefaultProject(project.path)}
+                onClick={() => void handleSetDefaultProject(project.ref)}
               >
                 {translate('既定にする')}</Button>
             )}
@@ -25154,24 +25220,50 @@ export default function App(): React.JSX.Element {
               size="xs"
               variant="ghost"
               className="text-muted-foreground"
-              onClick={() => void handleRemoveProject(project.path)}
+              onClick={() => void handleRemoveProjectReference(project.ref)}
             >
-              {translate('削除')}</Button>
+              {translate('参照を外す')}</Button>
           </SettingsRow>
           <ProjectDisplayEditor
             project={project}
             onSave={(patch) =>
-              void handleSaveProjectDisplay(project.path, patch)
+              void handleSaveProjectDisplay(project.ref, patch)
             }
           />
           <ProjectEnvEditor
             project={project}
             onSave={(env, secrets) =>
-              handleSaveProjectEnv(project.path, env, secrets)
+              handleSaveProjectEnv(project.ref, env, secrets)
             }
           />
         </Fragment>
       ))}
+      {unreferencedProjects.length > 0 && (
+        <SettingsRow label={translate('参照を追加')}>
+          <FormSelect
+            className="w-64"
+            value={referencePick}
+            onValueChange={setReferencePick}
+            placeholder={translate('プロジェクトを選ぶ')}
+            options={unreferencedProjects.map((project) => ({
+              value: project.name,
+              label: project.displayName ?? project.name
+            }))}
+          />
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={!referencePick}
+            onClick={() => {
+              if (!referencePick) return
+              const pick = referencePick
+              setReferencePick('')
+              void handleReferenceProject(pick)
+            }}
+          >
+            {translate('参照を追加')}</Button>
+        </SettingsRow>
+      )}
       <SettingsRow label={translate('追加')}>
         <Input
           className="w-64"
@@ -25192,10 +25284,19 @@ export default function App(): React.JSX.Element {
         <Button
           size="xs"
           variant="secondary"
-          onClick={() => void handleAddProject()}
+          onClick={() => void handleRegisterAndReferenceProject(projectPath)}
           disabled={!projectPath.trim()}
         >
-          {translate('プロジェクトを追加')}</Button>
+          {translate('プロジェクトを登録して追加')}</Button>
+      </SettingsRow>
+      <SettingsRow label={translate('管理')}>
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          onClick={() => setSettingsPage('projects')}
+        >
+          {translate('プロジェクトを管理')}</Button>
       </SettingsRow>
         </div>
       </SettingsInsetGroup>
@@ -26924,6 +27025,7 @@ export default function App(): React.JSX.Element {
                     {translate('全般')}</p>
                   <div className="space-y-0.5">
                     {settingsNavItem('accounts', <KeyRound className="size-4 shrink-0" />, translate('アカウント'))}
+                    {settingsNavItem('projects', <Folder className="size-4 shrink-0" />, translate('プロジェクト'))}
                     {settingsNavItem('appearance', <Settings className="size-4 shrink-0" />, translate('外観'))}
                     {settingsNavItem('chat', <MessageSquare className="size-4 shrink-0" />, translate('チャット'))}
                     {settingsNavItem('shortcuts', <Keyboard className="size-4 shrink-0" />, translate('キーボードショートカット'))}
@@ -27181,6 +27283,102 @@ export default function App(): React.JSX.Element {
                   {accountError && (
                     <p className="form-error text-xs text-destructive">{accountError}</p>
                   )}
+                </SettingsSection>
+              )}
+              {settingsPage === 'projects' && (
+                <SettingsSection
+                  title={translate('プロジェクト')}
+                  description={translate('プロジェクトはホストに一度だけ登録し、Bot は使うものを参照します。「アクティブなプロジェクト」という概念はありません。ここでの変更は、参照しているすべての Bot に効きます。')}
+                >
+                  <SettingsGroup
+                    title={translate('登録済みのプロジェクト')}
+                    description={translate('ワーカーの作業先フォルダの一覧です。Bot が参照しているプロジェクトは削除できません。')}
+                  >
+                    <div className="py-1.5">
+                    {hostProjects.map((project) => {
+                      const shape = projectRefShape(project)
+                      return (
+                        <Fragment key={project.name}>
+                          <SettingsRow
+                            label={project.displayName ?? project.name}
+                            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${project.referencingBots.length > 0 ? translate(' · 参照中: {value}', { value: project.referencingBots.join(', ') }) : ''}`}
+                          >
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-muted-foreground"
+                              disabled={project.referencingBots.length > 0}
+                              onClick={() => void handleDeleteHostProject(project.name)}
+                            >
+                              {translate('削除')}</Button>
+                          </SettingsRow>
+                          <ProjectDisplayEditor
+                            project={shape}
+                            onSave={(patch) =>
+                              void handleSaveProjectDisplay(project.name, patch)
+                            }
+                          />
+                          <ProjectEnvEditor
+                            project={shape}
+                            onSave={(env, secrets) =>
+                              handleSaveProjectEnv(project.name, env, secrets)
+                            }
+                          />
+                        </Fragment>
+                      )
+                    })}
+                    {hostProjects.length === 0 && (
+                      <div data-settings-row="" className="px-3 py-2 text-[13px] leading-relaxed text-muted-foreground">
+                        {translate('プロジェクトがまだ登録されていません。')}</div>
+                    )}
+                    </div>
+                  </SettingsGroup>
+                  <SettingsGroup
+                    title={translate('プロジェクトを追加')}
+                    description={translate('フォルダーを登録します。表示名は任意です（英小文字の識別名は自動で付きます）。')}
+                  >
+                    <SettingsRow label={translate('フォルダー')}>
+                      <Input
+                        className="w-64"
+                        value={hostProjectPath}
+                        onChange={(e) => setHostProjectPath(e.target.value)}
+                        placeholder="/Users/you/src/project"
+                      />
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          void window.manta.pickFolder().then((path) => {
+                            if (path) setHostProjectPath(path)
+                          })
+                        }}
+                      >
+                        {translate('フォルダーを選ぶ')}</Button>
+                    </SettingsRow>
+                    <SettingsRow label={translate('表示名')}>
+                      <Input
+                        className="w-64"
+                        value={hostProjectName}
+                        onChange={(e) => setHostProjectName(e.target.value)}
+                        placeholder={translate('表示名（任意）')}
+                      />
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={!hostProjectPath.trim()}
+                        onClick={() => {
+                          void handleCreateHostProject(
+                            hostProjectPath,
+                            hostProjectName
+                          ).then(() => {
+                            setHostProjectPath('')
+                            setHostProjectName('')
+                          })
+                        }}
+                      >
+                        {translate('プロジェクトを追加')}</Button>
+                    </SettingsRow>
+                  </SettingsGroup>
                 </SettingsSection>
               )}
               {settingsPage === 'appearance' && (
@@ -29667,7 +29865,7 @@ export default function App(): React.JSX.Element {
                             value={effectiveDispatchProject}
                             onValueChange={setDispatchProject}
                             options={current.projects.map((project) => ({
-                              value: project.path,
+                              value: project.ref,
                               label: translate('{name}（{value}）', { name: project.name, value: project.kind === 'git' ? 'Git' : translate('フォルダ') })
                             }))}
                           />
@@ -30910,11 +31108,23 @@ export default function App(): React.JSX.Element {
           {createMode === 'create' && (
             <div className="flex flex-col gap-1.5">
               <span className="text-[13px] font-medium text-foreground">{translate('プロジェクト')}</span>
+              <FormSelect
+                value={createProjectRef}
+                onValueChange={setCreateProjectRef}
+                placeholder={translate('登録済みのプロジェクトから選ぶ（任意）')}
+                options={[
+                  { value: '', label: translate('なし') },
+                  ...hostProjects.map((project) => ({
+                    value: project.name,
+                    label: project.displayName ?? project.name
+                  }))
+                ]}
+              />
               <div className="flex items-center gap-2">
                 <Input
                   value={createProjectPath}
                   onChange={(e) => setCreateProjectPath(e.target.value)}
-                  placeholder={translate('プロジェクトのフォルダー（任意）')}
+                  placeholder={translate('新しいプロジェクトのフォルダー（任意）')}
                   className="min-w-0 flex-1"
                 />
                 <Button

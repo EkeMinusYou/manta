@@ -82,6 +82,7 @@ import {
   type DispatchChat
 } from '../shared/dispatch-chat'
 import { resolveProjectEnv } from './project-env'
+import { resolveBotProjects, type ProjectRef } from './projects'
 import {
   effectivePermissionMode,
   resolvePermissionChoice
@@ -2232,7 +2233,7 @@ interface LiveRun {
 
 export interface StartWorkerOptions {
   workerName: string
-  /** A registered project path, or a registered project's name. Default: the bot's default project. */
+  /** A referenced project's registry name, path, or display label. Default: the bot's default project. */
   project?: string
   task: string
   origin: DispatchOrigin
@@ -2615,24 +2616,35 @@ export class WorkerManager {
     throw new Error(`Unknown worker: ${workerName}`)
   }
 
-  private resolveProject(
-    bot: BotDefinition,
-    project: string | undefined
-  ): BotDefinition['projects'][number] {
-    if (bot.projects.length === 0) {
+  /**
+   * Resolve a dispatch's project through the bot's references into
+   * the host registry (batch BT): a bot dispatches ONLY to projects
+   * it references — naming anything else (a registry project it does
+   * not reference, or no project at all) is refused here, never
+   * widened. The name a caller gives may be the reference slug, the
+   * folder path, or the display label; the default is the bot's
+   * default reference, falling back to its first reference.
+   */
+  private resolveProject(bot: BotDefinition, project: string | undefined): ProjectRef {
+    const resolved = resolveBotProjects(bot)
+    if (resolved.length === 0) {
       throw new Error(
-        'This bot has no registered projects. Ask the owner to register one in Settings first.'
+        'This bot does not reference any projects. Ask the owner to add a project reference in Settings first.'
       )
     }
     if (project) {
       const found =
-        bot.projects.find((candidate) => candidate.path === project) ??
-        bot.projects.find((candidate) => candidate.name === project)
-      if (!found) throw new Error(`Project is not registered for this bot: ${project}`)
+        resolved.find((candidate) => candidate.ref === project) ??
+        resolved.find((candidate) => candidate.path === project) ??
+        resolved.find((candidate) => candidate.name === project)
+      if (!found) {
+        throw new Error(`Project is not referenced by this bot: ${project}`)
+      }
       return found
     }
     const fallback =
-      bot.projects.find((candidate) => candidate.path === bot.defaultProject) ?? bot.projects[0]!
+      resolved.find((candidate) => candidate.ref === bot.defaultProject) ??
+      resolved[0]!
     return fallback
   }
 
@@ -2806,19 +2818,19 @@ export class WorkerManager {
   }
 
   /**
-   * Dispatch a task to one of a bot's workers on one of its registered
+   * Dispatch a task to one of a bot's workers on one of its referenced
    * projects — the owner's UI front door. The worker is one-shot: it
    * closes when the task settles, the v1 card behaviour.
    */
   dispatch(
     bot: BotDefinition,
     workerName: string,
-    projectPath: string,
+    project: string,
     task: string
   ): DispatchSummary {
     const { task: summary } = this.startWorker(bot, {
       workerName,
-      project: projectPath,
+      project,
       task,
       origin: 'ui',
       oneShot: true
@@ -3115,7 +3127,7 @@ export class WorkerManager {
             // `worktreeBaseRef`) names where the tree is cut from;
             // absent, the project's current HEAD — the default the
             // host always used.
-            const projectForBase = bot.projects.find(
+            const projectForBase = resolveBotProjects(bot).find(
               (entry) => entry.path === record.projectPath
             )
             const baseRef = projectForBase?.worktreeBaseRef ?? 'HEAD'
@@ -3142,7 +3154,9 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      const project = bot.projects.find((entry) => entry.path === record.projectPath)
+      const project = resolveBotProjects(bot).find(
+        (entry) => entry.path === record.projectPath
+      )
       if (project && (project.env || project.secrets)) {
         const resolved = await resolveProjectEnv(project)
         projectEnv = resolved.env
