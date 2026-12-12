@@ -1,3 +1,4 @@
+import { sensitive } from './worker-content'
 import { ASCII_CONTROLS } from './ascii-controls'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -201,11 +202,6 @@ function protectedPath(path: string): boolean {
     /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|cer|mobileprovision|sqlite3?|db|kubeconfig|tfstate|tfvars)$/i.test(path)
 }
 
-function sensitive(data: Buffer, s: Scope): boolean {
-  if (data.includes(0) || s.secrets?.some(value => value && data.includes(value))) return true
-  return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret|authorization|secret|token)["']?\s*[:=]\s*["']?[^\s"'{}]{8,}/i.test(data.toString('utf8'))
-}
-
 function permitted(file: string, dirty: Set<string>, rule: string[] | null): boolean {
   if (!validPath(file) || protectedPath(file) || (rule && !rule.includes(file))) return false
   for (let p = file.toLowerCase(); p !== '.'; p = dirname(p)) {
@@ -259,7 +255,7 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
       const request = JSON.parse(line.slice(marker.length))
       check(request && Object.keys(request).every(key => key === 'message' || key === 'files') &&
         typeof request.message === 'string' && request.message.trim() && request.message.length <= 200 &&
-        request.message.search(ASCII_CONTROLS) === -1 && !sensitive(Buffer.from(request.message), s),
+        request.message.search(ASCII_CONTROLS) === -1 && !sensitive(Buffer.from(request.message), s.secrets),
         'invalid commit request')
       policyUnchanged()
       const { dir, head } = await verify(s)
@@ -307,7 +303,7 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
         check(lstatSync(parent).isDirectory() && !existsSync(join(parent, '.git')), 'nested checkout or link')
       }
       const data = readRegular(path)
-      check(!sensitive(data, s), 'possible secret or binary file')
+      check(!sensitive(data, s.secrets, file), 'possible secret or binary file')
       size += data.length
       check(size <= 16 * 1024 * 1024, 'commit too large')
       const blob = (await run(['hash-object', '-w', '--no-filters', '--stdin'], data)).trim()
