@@ -21,6 +21,28 @@ export function ellipsizeCodeUnits(value: string, limit: number): string {
   return value.length > limit ? `${sliceAtCodeUnitLimit(value, limit)}…` : value
 }
 
+/**
+ * Keep only the last `limit` UTF-16 code units without splitting a
+ * surrogate pair at the start. A raw `slice(-limit)` can begin with a
+ * lone low surrogate, rendered as U+FFFD — the tail-direction twin of
+ * the head cap Orca fixed for provider stderr detail in `2fff67ec1`
+ * (providerStderrDetail, daily watch 2026-12-12).
+ */
+export function sliceTailAtCodeUnitLimit(value: string, limit: number): string {
+  if (limit <= 0) {
+    return ''
+  }
+  if (value.length <= limit) {
+    return value
+  }
+  let start = value.length - limit
+  const code = value.charCodeAt(start)
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    start += 1
+  }
+  return value.slice(start)
+}
+
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff
 }

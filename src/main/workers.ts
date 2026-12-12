@@ -2,7 +2,7 @@ import { t } from './i18n'
 import {
   createWorkerTree, offerLocalCommit, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
-import { sliceAtCodeUnitLimit } from './text-slice'
+import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
@@ -1172,7 +1172,7 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
           watch.child = child
           opts.onChild?.(child)
           child.stderr?.on('data', (chunk: Buffer) => {
-            stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
+            stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
           })
           return child
         }
@@ -1419,7 +1419,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   opts.onChild?.(child)
   let stderrTail = ''
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
+    stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
   })
 
   // The turn's text, assembled per item the way the bot session does:
@@ -1848,7 +1848,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   opts.onChild?.(child)
   let stderrTail = ''
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000)
+    stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
   })
   let text = ''
   // A session/load replays the session's history as updates; they are

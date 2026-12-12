@@ -17,6 +17,7 @@ import {
   type BotDefinition
 } from './bots'
 import { listBotChats } from './chats'
+import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { loadJournal, type JournalMessage } from './journal'
 
 /**
@@ -379,7 +380,7 @@ function tidyChatsText(chats: readonly TidyChat[]): string {
     const lines = chat.lines.map(
       ({ by, text }) => `${by === 'owner' ? 'Owner' : 'You'}: ${text.replace(/\s+/g, ' ').trim()}`
     )
-    const text = lines.join('\n').slice(-Math.min(AGENT_CHAT_CAPS.chars, left))
+    const text = sliceTailAtCodeUnitLimit(lines.join('\n'), Math.min(AGENT_CHAT_CAPS.chars, left))
     if (text === '') break
     left -= text.length
     parts.push(`## Chat${chat.title ? ` "${chat.title}"` : ''}\n${text}`)
@@ -407,11 +408,11 @@ function tidyMemoryFilesText(bot: BotDefinition): { topics: string; archive: str
     }
     const name = file.slice(0, -'.md'.length)
     if (name === 'archive') {
-      archive = text.trim().slice(-AGENT_FILE_CAPS.archive)
+      archive = sliceTailAtCodeUnitLimit(text.trim(), AGENT_FILE_CAPS.archive)
       continue
     }
     if (left <= 0) continue
-    const shown = text.trim().slice(0, Math.min(AGENT_FILE_CAPS.topic, left))
+    const shown = sliceAtCodeUnitLimit(text.trim(), Math.min(AGENT_FILE_CAPS.topic, left))
     left -= shown.length
     topics.push(`## memory/${name}.md\n${shown}`)
   }

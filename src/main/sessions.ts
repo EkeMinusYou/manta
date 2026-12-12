@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { sliceAtCodeUnitLimit } from './text-slice'
+import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -2151,7 +2151,7 @@ class ClaudeSession implements BotSession {
         onUserDialog: () => Promise.resolve({ behavior: 'cancelled' as const }),
         supportedDialogKinds: [],
         stderr: (data: string) => {
-          this.stderrTail = (this.stderrTail + data).slice(-1000)
+          this.stderrTail = sliceTailAtCodeUnitLimit(this.stderrTail + data, 1000)
         },
         abortController: abort
       }
@@ -3793,7 +3793,7 @@ class CodexSession implements BotSession {
     // stderr is drained (an unread pipe can fill and block the child) and
     // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
+      this.stderrTail = sliceTailAtCodeUnitLimit(this.stderrTail + chunk.toString('utf8'), 1000)
     })
     child.on('error', (err) => {
       if (this.silenced.has(child)) return
@@ -5212,21 +5212,25 @@ function deferred<T>(): Deferred<T> {
 
 /** Flatten an ACP error's `data` into words for classification (bounded, strings only). */
 function acpDataWords(data: unknown, depth = 0): string {
-  if (typeof data === 'string') return data.slice(0, 4000)
+  if (typeof data === 'string') return sliceAtCodeUnitLimit(data, 4000)
   if (depth > 3 || data === null || data === undefined) return ''
   if (Array.isArray(data)) {
-    return data
-      .map((item) => acpDataWords(item, depth + 1))
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, 4000)
+    return sliceAtCodeUnitLimit(
+      data
+        .map((item) => acpDataWords(item, depth + 1))
+        .filter(Boolean)
+        .join('\n'),
+      4000
+    )
   }
   if (isRecord(data)) {
-    return Object.values(data)
-      .map((item) => acpDataWords(item, depth + 1))
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, 4000)
+    return sliceAtCodeUnitLimit(
+      Object.values(data)
+        .map((item) => acpDataWords(item, depth + 1))
+        .filter(Boolean)
+        .join('\n'),
+      4000
+    )
   }
   return ''
 }
@@ -5377,7 +5381,7 @@ export function parseAcpOptions(raw: unknown): AcpPermissionOption[] {
         (typeof meta['message'] === 'string' && meta['message'].trim()) ||
         (typeof meta['title'] === 'string' && meta['title'].trim()) ||
         ''
-      if (text) warning = text.slice(0, 512)
+      if (text) warning = sliceAtCodeUnitLimit(text, 512)
     }
     options.push({
       optionId: option['optionId'],
@@ -6189,7 +6193,7 @@ class AgySession implements BotSession {
     // stderr is drained (an unread pipe can fill and block the child) and
     // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-1000)
+      this.stderrTail = sliceTailAtCodeUnitLimit(this.stderrTail + chunk.toString('utf8'), 1000)
     })
     child.on('error', (err) => {
       if (this.silenced.has(child)) return

@@ -14,6 +14,7 @@ import {
   type LoginStatus
 } from './auth'
 import type { AgentKind, BotDefinition } from './bots'
+import { sliceTailAtCodeUnitLimit } from './text-slice'
 
 export type LoginEvent =
   | { type: 'output'; text: string }
@@ -195,7 +196,7 @@ class UrlScanner {
   }
 
   feed(text: string): void {
-    this.tail = (this.tail + text).slice(-8192)
+    this.tail = sliceTailAtCodeUnitLimit(this.tail + text, 8192)
     if (!this.markerSeen) {
       if (!this.tail.includes(CODEX_URL_MARKER)) return
       this.markerSeen = true
@@ -399,7 +400,7 @@ export class LoginManager {
       this.emit(target, { type: 'output', text })
       scanner.feed(text)
       if (target.provider === 'codex' && !deviceCodeSent) {
-        deviceText = (deviceText + text).slice(-8192)
+        deviceText = sliceTailAtCodeUnitLimit(deviceText + text, 8192)
         const prompt = parseCodexDeviceAuthPrompt(deviceText)
         if (prompt) {
           deviceCodeSent = true

@@ -2,6 +2,7 @@ import { t } from './i18n'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { resolveAgentBinary, spawnPath } from './agents'
+import { sliceTailAtCodeUnitLimit } from './text-slice'
 import type { AgentKind } from './bots'
 
 /**
@@ -302,7 +303,7 @@ export function runCliUpdate(kind: AgentKind): Promise<CliUpdateRunResult> {
       let out = ''
       const timer = setTimeout(() => child.kill('SIGKILL'), UPDATE_TIMEOUT_MS)
       const take = (chunk: Buffer): void => {
-        out = (out + chunk.toString('utf8')).slice(-4000)
+        out = sliceTailAtCodeUnitLimit(out + chunk.toString('utf8'), 4000)
       }
       child.stdout?.on('data', take)
       child.stderr?.on('data', take)
