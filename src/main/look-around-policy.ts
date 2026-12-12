@@ -3,7 +3,7 @@
  * and where Manta's own commands are answered, never by asking the
  * model. Anything not listed is refused. A port of Orca's
  * bot-look-around-policy.ts with Manta's CLI grammar in place of
- * Orca's: the reads are `./manta orchestration …` / `./manta bot …`
+ * Orca's: the reads are `manta orchestration …` / `manta bot …`
  * commands plus `gh` and `git` reads. Manta has no connectors, so
  * Orca's connector-verb and orchestration-RPC gates have no
  * counterpart; the RPC-side gate is the suggest gate in look-around.ts.
@@ -102,9 +102,7 @@ function partRefusal(part: string): string | null {
     return notARead('an empty command runs nothing')
   }
   const [rawProgram, ...rest] = parsed.map((word) => word.text)
-  // The bot's own CLI is `./manta` from its preamble (a bare `manta` reads
-  // the same); every other program must be a bare name, so PATH picks the
-  // real program, not `./gh` or `node_modules/.bin/git`.
+  // Keep the legacy `./manta` spelling. All other programs require bare names.
   const program = rawProgram === './manta' || rawProgram === 'manta' ? 'manta' : rawProgram
   const allowed = Object.hasOwn(READ_COMMANDS, program) ? READ_COMMANDS[program] : undefined
   const path = allowed?.find((candidate) => candidate.every((word, index) => rest[index] === word))

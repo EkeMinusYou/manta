@@ -13,7 +13,7 @@
  *
  * A look is a host-initiated turn in its own thread, held to reads by
  * look-around-policy.ts at the session's tool layer. Its only write
- * is `./manta bot suggest`, answered here (suggestForRun) only for
+ * is `manta bot suggest`, answered here (suggestForRun) only for
  * the bot's live look run. A successful look replaces the open
  * suggestion list with what it found; Start puts the suggestion's ask
  * in the bot's message box, unsent (the renderer's draft).
@@ -578,7 +578,7 @@ export function lookAroundPrompt(input: {
   history: { open: string[]; started: string[]; dismissed: string[] }
   idleItems: readonly LookIdleItem[]
 }): string {
-  const cli = './manta'
+  const cli = 'manta'
   return [
     `${LOOK_AROUND_PROMPT_OPENING} and suggest up to ${SUGGESTION_LIMITS.perRun} next steps for their Suggestions list.`,
     '',
@@ -607,7 +607,7 @@ export function lookAroundPrompt(input: {
     '- why: one sentence on why now.',
     '- ask: the message your owner would send you to do it, written as them.',
     '- link: the thread, issue or pull request it is about.',
-    'For an idle item worth suggesting, check it first with `./manta orchestration item-show <number> --json`. Skip items that are no longer idle. Name the item number in the title or why.',
+    'For an idle item worth suggesting, check it first with `manta orchestration item-show --item <number> --json`. Skip items that are no longer idle. Name the item number in the title or why.',
     'Quote each value in straight single quotes, on one line, with no apostrophe, double or curly quote, `&`, `|`, `<`, `>`, `^`, `%` or `!` inside, and no `,` or `;` in a value without a space; other quoting is refused. Suggest only things with a concrete next step; if nothing is worth it, suggest nothing.',
     '',
     'When done, reply with only NO_REPLY to stay silent. If your owner needs a message, write it without the marker.'

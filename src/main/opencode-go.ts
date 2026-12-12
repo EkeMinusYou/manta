@@ -37,7 +37,7 @@ export function goEnv(dir: string, base: NodeJS.ProcessEnv = {}, instructionsDir
     if (/^(OPENCODE|XDG_|ORCA_|MODELS_DEV|BUN_|NODE_OPTIONS|CODEX_HOME|CLAUDE_CONFIG_DIR)|_(API_KEY|AUTH_TOKEN)$/i.test(key)) delete env[key]
   }
   return {
-    ...env, ...goHome(dir), PATH: spawnPath(),
+    ...env, ...goHome(dir), PATH: base.PATH || spawnPath(),
     ...(instructionsDir ? { OPENCODE_CONFIG_DIR: instructionsDir } : {}),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       model: GO_DEFAULT, update: 'disable',

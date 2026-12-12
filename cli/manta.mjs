@@ -12,8 +12,8 @@
  * (src/main/workers.ts, behind src/main/orchestration-server.ts);
  * this client holds no state of its own.
  *
- * A bot normally runs this through the generated `./manta` launcher in
- * its home, which pins MANTA_HOME and the bot's own id — a bot can
+ * A bot normally runs this through the generated `manta` launcher on
+ * its PATH, which pins MANTA_HOME and the bot's own id — a bot can
  * only ever act as itself. For hand use, --bot <name-or-id>, the
  * MANTA_BOT_ID / MANTA_BOT environment variables, or simply running
  * it from inside a bot's home folder all resolve the bot the same way.
@@ -151,6 +151,13 @@ function scanBots() {
  * bot home the working directory sits inside.
  */
 function resolveBotId(flags) {
+  const id = requestedBotId(flags)
+  const sessionBot = process.env.MANTA_SESSION_BOT_ID
+  if (sessionBot && sessionBot !== id) fail('This command targets a different bot from the running session.')
+  return id
+}
+
+function requestedBotId(flags) {
   const bots = scanBots()
   const byId = (id) => bots.find((bot) => bot.id === id)
   const byName = (name) => bots.find((bot) => bot.name === name)
@@ -181,7 +188,7 @@ function resolveBotId(flags) {
     dir = join(dir, '..')
   }
   fail(
-    'Cannot tell which bot this is for. Run it through the ./manta launcher in a bot home, pass --bot <name>, or cd into a bot home.'
+    'Cannot tell which bot this is for. Use the manta launcher on the bot’s PATH, pass --bot <name>, or cd into a bot home.'
   )
 }
 
@@ -249,7 +256,7 @@ function printStartReceipt(result) {
       `Decision gate ${gate.id} is parked: "${gate.question}". The first task starts when the gate is resolved.\n`
     )
     process.stdout.write(
-      `next: ./manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
+      `next: manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
     )
     return
   }
@@ -260,7 +267,7 @@ function printStartReceipt(result) {
     `Manta will report back here when the task settles; nothing is merged automatically.\n`
   )
   process.stdout.write(
-    `next: ./manta orchestration worker-read --worker ${worker.id}\n`
+    `next: manta orchestration worker-read --worker ${worker.id}\n`
   )
 }
 
@@ -269,7 +276,7 @@ function printSendReceipt(workerId, task) {
     `Sent to worker ${workerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n`
   )
   process.stdout.write(
-    `next: ./manta orchestration worker-read --worker ${workerId}\n`
+    `next: manta orchestration worker-read --worker ${workerId}\n`
   )
 }
 
@@ -328,7 +335,7 @@ function printRead(result, wantedTaskId) {
   }
   if (worker.status !== 'discarded') {
     process.stdout.write(
-      `\nnext: ./manta orchestration send --to worker:${worker.id} --body "<follow-up brief>"\n`
+      `\nnext: manta orchestration send --to worker:${worker.id} --body "<follow-up brief>"\n`
     )
   }
 }
@@ -363,7 +370,7 @@ function printItemLine(item) {
 
 function printItemReceipt(verb, item, nextCommand) {
   process.stdout.write(`${verb} item #${item.number} "${head(item.title, 60)}" — now ${ITEM_STATUS_TEXT[item.status] ?? item.status}, assignee: ${itemAssigneeText(item)}.\n`)
-  if (nextCommand) process.stdout.write(`next: ./manta orchestration ${nextCommand}\n`)
+  if (nextCommand) process.stdout.write(`next: manta orchestration ${nextCommand}\n`)
 }
 
 function printItemList(result) {
@@ -412,7 +419,7 @@ function printItemShow(result) {
     }
   }
   if (item.status !== 'done' && item.status !== 'canceled') {
-    process.stdout.write(`\nnext: ./manta orchestration item-set --item ${item.number} --status working | item-done --item ${item.number}\n`)
+    process.stdout.write(`\nnext: manta orchestration item-set --item ${item.number} --status working\nnext: manta orchestration item-done --item ${item.number}\n`)
   }
 }
 
@@ -511,7 +518,7 @@ function printAutomationReceipt(verb, schedule) {
   process.stdout.write(
     `It runs in its own thread in this bot, and shows in the app next to your owner's own automations.\n`
   )
-  process.stdout.write(`next: ./manta orchestration automation-list\n`)
+  process.stdout.write(`next: manta orchestration automation-list\n`)
 }
 
 function printProposalReceipt(result) {
@@ -734,7 +741,7 @@ async function main() {
         process.stdout.write(
           `Gate ${gate.id} parked on worker ${gate.workerId}: "${head(gate.question)}"\n` +
             `The worker's next brief waits for the answer; the first answer (yours or your owner's) wins.\n` +
-            `next: ./manta orchestration gate-list\n`
+            `next: manta orchestration gate-list\n`
         )
       )
       break
@@ -971,7 +978,7 @@ async function main() {
         } else {
           process.stdout.write(`Ran automation ${scheduleId} now.\n`)
         }
-        process.stdout.write(`next: ./manta orchestration automation-list\n`)
+        process.stdout.write(`next: manta orchestration automation-list\n`)
       })
       break
     }

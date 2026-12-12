@@ -2008,7 +2008,7 @@ export function itemHandoffText(
   lines.push(`Status: ${item.status}${item.wait ? ` — waiting on ${item.wait.text}` : ''}`)
   if (options.note) lines.push(`Note: ${options.note}`)
   lines.push(
-    `See the whole item with ./manta orchestration item-show --item ${item.number}; update it with ./manta orchestration item-set --item ${item.number} or comment with ./manta orchestration item-comment --item ${item.number} --text "...".`
+    `See the whole item with manta orchestration item-show --item ${item.number}; update it with manta orchestration item-set --item ${item.number} or comment with manta orchestration item-comment --item ${item.number} --text "...".`
   )
   return lines.join('\n')
 }
@@ -2042,7 +2042,7 @@ export function itemCommentWakeText(
     )
   }
   lines.push(
-    `See the whole item with ./manta orchestration item-show --item ${item.number}.`
+    `See the whole item with manta orchestration item-show --item ${item.number}.`
   )
   return lines.join('\n')
 }

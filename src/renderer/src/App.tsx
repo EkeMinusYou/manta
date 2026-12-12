@@ -554,7 +554,7 @@ function botTemplates(): BotTemplateSeed[] {
       name: translate('平日9時の未レビュー一覧'),
       expression: '0 9 * * 1-5',
       prompt:
-        'List my owner’s worker dispatches and worktrees whose agent finished with changes that have no review yet, with the size of each diff and when it finished. Use `./manta worker list` to see the dispatches. Judge plain-folder work by activity only.'
+        'List my owner’s worker dispatches and worktrees whose agent finished with changes that have no review yet, with the size of each diff and when it finished. Use `manta orchestration worker-list` to see the dispatches. Judge plain-folder work by activity only.'
     }
   }
   ]

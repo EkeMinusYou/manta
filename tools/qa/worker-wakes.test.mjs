@@ -114,11 +114,12 @@ test('compact pointers retrieve exact earlier results and errors through the CLI
     const text = workerWakeText(worker, task)
     assert.ok(text.length < 200)
     assert.ok(text.includes(task.status))
-    const args = text.split('./manta ')[1].split(' ')
+    const args = text.split('Read: manta ')[1].split(' ')
     const { stdout } = await promisify(execFile)(process.execPath, ['cli/manta.mjs', ...args], {
       env: { ...process.env, MANTA_BOT_ID: bot.id }
     })
     assert.ok(stdout.includes('task ' + task.id + ' ('))
     assert.ok(stdout.includes(long))
+    assert.match(stdout, /next: manta orchestration send --to worker:wk /)
   }
 })

@@ -51,7 +51,7 @@ manager.sessions.set(name,session)
 Object.assign(session,{turnActive:true,turnSettled:false,turnId:'active',threadId:'thread',
   peer:{call:async(method,params)=>{assert.equal(method,'turn/steer');inputs.push(params.input);sent.push(params.input[0].text);await new Promise(r=>setTimeout(r,170))}},
   send:text=>sent.push(text),stop:()=>assert.fail('unexpected stop'),interruptTurn:()=>assert.fail('unexpected interrupt')})
-const report='[Manta: worker "default" done] Read: ./manta orchestration worker-read --worker w1 --task t1'
+const report='[Manta: worker "default" done] Read: manta orchestration worker-read --worker w1 --task t1'
 function mocks({bot,tasks,items,width,photo}){
   const handlers={}
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})

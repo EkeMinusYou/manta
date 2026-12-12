@@ -16,6 +16,8 @@ function fakeCli() {
       process.argv.includes('--dangerously-skip-permissions')) process.exit(1)
   if (process.argv[2] === 'auth') return console.log('OpenCode Go  OpenCode Go    stored')
   if (process.argv[2] === 'models') return console.log('opencode-go/kimi-k3\nother/model\nopencode-go/glm-5.3')
+  const launcher = env.PATH.split(':')[0] + '/manta'
+  log((env.MANTA_WORKER_ID ? 'worker' : 'bot') + ' cli ' + env.MANTA_SESSION_BOT_ID + ' ' + launcher)
   const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}))
   const text = value => send({method:'session/update',params:{sessionId:'sid', update:{
     sessionUpdate:'agent_message_chunk',content:{type:'text',text:value}
@@ -53,6 +55,7 @@ test('Go bot, isolated ACP, permission, resume, cancel, model refusal and worker
   const home = fs.mkdtempSync(join(tmpdir(),'manta-go-'))
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
   process.env.MANTA_HOME = process.env.HOME = home
+  process.env.MANTA_WORKER_ID = 'stale-worker'
   process.env.PATH = home + ':' + process.env.PATH
   process.env.OPENCODE_AUTH_CONTENT = process.env.OPENCODE_SERVER = process.env.OPENCODE_DB = 'forbidden'
   fs.writeFileSync(join(home,'opencode'), '#!' + process.execPath + '\n(' + fakeCli + ')()', {mode:0o755})
@@ -133,4 +136,9 @@ test('Go bot, isolated ACP, permission, resume, cancel, model refusal and worker
   await workers.sendToWorker(bound,worker.id,'again')
   assert.equal((await settled.promise).status,'done')
   assert.equal(trace().match(/session\/load/g).length,2)
+  const instructions = fs.readFileSync(join(dir, 'bots', bot.id, 'AGENTS.md'), 'utf8')
+  assert.match(instructions, /manta orchestration worker-start/)
+  assert.doesNotMatch(instructions, /\.\/manta /)
+  const launcher = join(bots.botCliEnv(bot).PATH.split(':')[0], 'manta')
+  for (const role of ['bot', 'worker']) assert.ok(trace().includes(role + ' cli ' + bot.id + ' ' + launcher), trace())
 })

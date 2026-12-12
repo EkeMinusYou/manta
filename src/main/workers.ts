@@ -24,10 +24,11 @@ import {
   loadClaudeAgentSdk,
   type ClaudeAgentSdkModule
 } from './claude-sdk'
-import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
+import { agentBaseEnv, resolveAgentBinary } from './agents'
 import { ensureAgyKeychain } from './agy-keychain'
 import { agyKeychainFailureMessage } from './agy-keychain-message'
 import {
+  botCliEnv,
   botDir,
   getBot,
   getBotById,
@@ -957,6 +958,7 @@ interface RunOptions {
   task: string
   /** The owning bot (its folder carries the stored rules and name). */
   botName: string
+  cliEnv: Record<string, string>
   /** The dispatch record this run serves (prompt routing identity). */
   taskId: string
   workerId: string
@@ -995,7 +997,7 @@ function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
     // so the account pinning above and the PATH below always win
     // their own names.
     ...(opts.projectEnv ?? {}),
-    PATH: spawnPath(),
+    ...opts.cliEnv,
     // The run's own identity (batch K, F2): the `manta` CLI a worker
     // shells out to reads these to attribute its calls — a
     // worker-start from inside a run is a HELPER dispatch under this
@@ -2237,12 +2239,11 @@ function workerBriefText(
   brief: string,
   commitInstruction?: string
 ): string {
-  const launcher = join(botDir(bot.name), 'manta')
   const depth = worker.depth ?? 1
   const maxDepth = workerLimits(bot).depth
   const lines = [
     `[Manta: you are the worker "${worker.workerName}" on a task for the bot "${bot.name}". ` +
-      `Your working folder is ${record.workdir}. The bot's command line is ${launcher} ` +
+      `Your working folder is ${record.workdir}. The bot's command line is manta ` +
       '(it talks to the Manta app as the bot).]'
   ]
   if (record.effectivePlacement === 'worktree') {
@@ -2253,14 +2254,14 @@ function workerBriefText(
   }
   if (depth < maxDepth) {
     lines.push(
-      `You may delegate a sub-piece to a helper worker: \`${launcher} orchestration worker-start [--worker <definition>] --spec "<brief>"\` (without \`--worker\`, the helper runs on the bot's default worker). ` +
+      `You may delegate a sub-piece to a helper worker: \`manta orchestration worker-start [--worker <definition>] --spec "<brief>"\` (without \`--worker\`, the helper runs on the bot's default worker). ` +
         `Helpers nest under you — you are depth ${depth} of at most ${maxDepth} — and if you are stopped, they are stopped too. ` +
         'Prefer doing the work yourself unless a sub-piece is genuinely separable.'
     )
   }
   lines.push(
     `For a decision only the bot or its owner should make, park it instead of guessing: ` +
-      `\`${launcher} orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
+      `\`manta orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
       'the answer reaches you in front of your next brief.',
     '',
     brief
@@ -2374,7 +2375,7 @@ interface PendingWorkerPrompt {
 export function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
   return (
     `[Manta: worker "${worker.workerName}" ${task.status}] ` +
-    `Read: ./manta orchestration worker-read --worker ${worker.id} --task ${task.id}`
+    `Read: manta orchestration worker-read --worker ${worker.id} --task ${task.id}`
   )
 }
 
@@ -3365,6 +3366,7 @@ export class WorkerManager {
         projectEnv,
         task: workerBriefText(bot, worker, record, brief, ticket?.instruction),
         botName: bot.name,
+        cliEnv: botCliEnv(bot),
         taskId: record.id,
         workerId: worker.id,
         workerName: record.workerName,
