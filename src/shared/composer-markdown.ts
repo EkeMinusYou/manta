@@ -127,6 +127,58 @@ export function composerInlineMarks(line: string): ComposerMark[] {
   return marks
 }
 
+/**
+ * A live IME composition (issue #62): the text exactly as the
+ * textarea's DOM holds it while a conversion is in flight, plus the
+ * range being composed, in the normalized text's offsets. The
+ * renderer paints this on the backdrop (with the composing segment
+ * underlined) instead of swapping the backdrop off and the
+ * textarea's own text on for the duration of every conversion —
+ * that swap was the blink: the quote bar, the faint quote text and
+ * the heading sizes vanished and returned on each conversion cycle.
+ */
+export interface ComposerLiveComposition {
+  /** The draft text as the DOM holds it, line endings normalized. */
+  text: string
+  /** Composing range start (normalized offset into `text`). */
+  from: number
+  /** Composing range end, exclusive (normalized offset). */
+  to: number
+}
+
+/**
+ * Map a raw textarea index (the DOM value's coordinates, CRLF kept)
+ * to its index in the line-ending-normalized text the line model
+ * uses. Only a CRLF pair shrinks (2 -> 1); a lone CR becomes LF at
+ * the same length. A caret between CR and LF maps after the CR's LF.
+ */
+function normalizedComposerIndex(text: string, rawIndex: number): number {
+  const end = Math.max(0, Math.min(rawIndex, text.length))
+  let removed = 0
+  for (let i = 0; i < end; i += 1) {
+    if (text[i] === '\r' && text[i + 1] === '\n' && i + 1 < end) removed += 1
+  }
+  return end - removed
+}
+
+/**
+ * Post-input DOM snapshot. The end of the composition can differ
+ * from selectionEnd when the IME moves the caret within the preedit.
+ */
+export function composerLiveComposition(
+  text: string,
+  compositionEnd: number | null,
+  dataLength: number
+): ComposerLiveComposition {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const to = Math.min(
+    normalizedComposerIndex(text, compositionEnd ?? text.length),
+    normalized.length
+  )
+  const span = Math.max(0, dataLength)
+  return { text: normalized, from: Math.max(0, to - span), to }
+}
+
 /** The full line model for a draft, fences tracked across lines. */
 export function composerLines(text: string): ComposerLine[] {
   const rawLines = text.replace(/\r\n?/g, '\n').split('\n')

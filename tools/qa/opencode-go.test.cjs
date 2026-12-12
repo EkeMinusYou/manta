@@ -55,6 +55,21 @@ function fakeCli() {
     if (method === 'session/prompt') {
       pending = id
       const scenario = params.prompt[0].text.split('\n').at(-1)
+      if (scenario === 'workspace-reads') {
+        if (!workspace) process.exit(3)
+        const [exe,...args] = config.mcp.workspace.command
+        const calls = [['read',{path:'doc.md'}],['list',{}],['glob',{pattern:'*.md'}],['grep',{pattern:'check-data'}]]
+        const input = calls.map(([name,a],id) => {
+          if (!config.permissions.some(p=>p.action==='workspace_'+name && p.effect==='allow')) process.exit(4)
+          return JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:a}})
+        }).join('\n')+'\n'
+        const reply = require('node:child_process').execFileSync(exe,args,{input,encoding:'utf8',env:{},timeout:5000})
+        const rows = reply.trim().split('\n').map(row=>JSON.parse(row).result)
+        if (rows.length!==4 || rows.some((r,i)=>r.isError ||
+            !r.content[0].text.includes(i===0||i===3?'check-data':'doc.md'))) process.exit(5)
+        text('four reads verified')
+        return send({id,result:{stopReason:'end_turn'}})
+      }
       if (scenario.startsWith('probe-')) {
         const finish = stopReason => send({id,result:{stopReason}})
         if (scenario === 'probe-short') text('42')
@@ -72,6 +87,13 @@ function fakeCli() {
         return finish('end_turn')
       }
       if (params.prompt[0].text === 'hold') return
+      if (params.prompt[0].text.endsWith('askread') || params.prompt[0].text.endsWith('askoutside')) {
+        const outside = params.prompt[0].text.endsWith('askoutside')
+        return send({id:77,method:'session/request_permission',
+          params:{sessionId:'sid',toolCall:{toolCallId:'call',name:'read',title:'Read',kind:'read',
+            rawInput:{path:outside ? '/etc/passwd' : '.'}},
+            options:['allow_once','reject_once'].map(kind=>({kind,name:kind,optionId:kind}))}})
+      }
       if (params.prompt[0].text.endsWith('ask')) return send({id:77,method:'session/request_permission',
         params:{sessionId:'sid',toolCall:{toolCallId:'call',name:'shell',title:'Test',kind:'execute'},
           options:['allow_once','allow_always','reject_once'].map(kind=>({kind,name:kind,optionId:kind}))}})
@@ -202,6 +224,22 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   await next('turn_end')
   assert.match(trace(),/reject_once/)
   assert.equal((await next('text')).text,'reply')
+  // Issue #70 revised: builtin reads in Ask are NOT auto-allowed
+  // (no runtime scope guarantee); in-tree and out-of-scope reads
+  // alike park with the owner exactly once.
+  events.length=0
+  session.send('askread')
+  const readApproval = await next('approval_request')
+  assert.equal(events.filter(e=>e.type==='approval_request').length,1)
+  session.respondApproval(readApproval.requestId,'deny')
+  await next('turn_end')
+  assert.match(trace(),/reject_once/)
+  events.length=0
+  session.send('askoutside')
+  const outsideApproval = await next('approval_request')
+  assert.equal(events.filter(e=>e.type==='approval_request').length,1)
+  session.respondApproval(outsideApproval.requestId,'deny')
+  await next('turn_end')
   session.dispose()
   session = open()
   events.length=0
@@ -212,6 +250,8 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   await next('turn_end')
   assert.match(trace(),/session\/load[\s\S]*session\/cancel/)
   assert(!events.some(e=>e.type==='text'))
+  const promptCount = () => trace().split('\n').filter(line => line === 'session/prompt').length
+  assert.equal(promptCount(),4)
   for(const model of ['opencode-go/bad','other/model']) {
     events.length=0
     session.setModelChoice(model)
@@ -219,7 +259,7 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     await next('turn_end')
     assert(events.some(e=>e.type==='error'))
   }
-  assert.equal(trace().match(/session\/prompt/g).length,2)
+  assert.equal(promptCount(),4)
   const project=join(home,'projects','sample')
   fs.mkdirSync(project,{recursive:true})
   fs.writeFileSync(join(project,'project.json'),JSON.stringify({name:'sample',path:project,kind:'folder'}))
@@ -243,6 +283,9 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   await workers.sendToWorker(bots.getBot(bot.name),worker.id,'again')
   assert.equal((await settled.promise).status,'done')
   assert.equal(trace().match(/session\/load/g).length,2)
+  // Issue #70 revised: worker Ask reads park with the owner too; the
+  // session-level approval assertions above cover the shared flow,
+  // and this worker's shell prompt already proved the channel.
   assert.doesNotMatch(trace(),/policy .*read,edit,shell/)
   settled=Promise.withResolvers()
   const pending=Promise.withResolvers()
@@ -291,6 +334,35 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     if (scenario==='short') assert.equal(task.result,'42')
     if (scenario==='tool-result') assert.match(task.result,/問題なし。$/)
   }
+  // Exercise a resumed worker through its actual MCP process. In both
+  // environments an unsafe checkout must stop before another CLI starts.
+  bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'
+    ? {...reader,name:'tools',permissionMode:'workspace',goWorkspaceAccess:true} : w))
+  const prompts=[]
+  const isolatedWorker=new WorkerManager((_,task)=>{if(task.status!=='running')settled.resolve(task)},
+    {onPrompt:request=>prompts.push(request)})
+  fs.writeFileSync(join(project,'doc.md'),'check-data')
+  const alias=join(project,'hardlink')
+  fs.linkSync(join(project,'doc.md'),alias)
+  const before=trace()
+  settled=Promise.withResolvers()
+  await isolatedWorker.sendToWorker(bots.getBot(bot.name),runner.id,'workspace-reads')
+  const failed=await settled.promise
+  assert.equal(failed.status,'failed')
+  assert.match(failed.errorMessage,/Workspace access.*unsafe link/)
+  assert.equal(trace(),before)
+  assert.deepEqual(prompts,[])
+  fs.unlinkSync(alias)
+  if(process.env.MANTA_TEST_SEATBELT==='1'){
+    settled=Promise.withResolvers()
+    await isolatedWorker.sendToWorker(bots.getBot(bot.name),runner.id,'workspace-reads')
+    const checked=await settled.promise
+    assert.equal(checked.status,'done',checked.errorMessage)
+    assert.equal(checked.result,'four reads verified')
+    assert.deepEqual(prompts,[])
+    assert.equal(trace().match(/policy .*/g).at(-1),'policy load workspace')
+  }
+  bots.updateBotWorkers(bot.name,definitions)
   const instructions = fs.readFileSync(managed ? join(dir, 'bots', bot.id, 'AGENTS.md') : join(bots.botDir(bot.name),'.manta-opencode','AGENTS.md'), 'utf8')
   assert.match(instructions, /manta orchestration worker-start/)
   assert.doesNotMatch(instructions, /\.\/manta /)
@@ -339,11 +411,10 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   session=open()
   events.length=0
   session.send('ask')
-  if (events.some(e=>e.type==='notice' && e.message.includes('Ask'))) {
-    const fallback=await next('approval_request')
-    session.respondApproval(fallback.requestId,'deny')
+  if (events.some(e=>e.type==='error')) {
     await next('turn_end')
-    assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
+    assert.match(events.find(e=>e.type==='error').message,/Workspace access.*[（(].+[）)]/)
+    assert.equal(events.filter(e=>e.type==='approval_request').length,0)
   } else {
     await next('turn_end')
     assert.match(trace(),/policy load workspace[\s\S]*cancelled/)

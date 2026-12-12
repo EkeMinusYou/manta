@@ -1,45 +1,22 @@
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants, fstatSync, openSync, readFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, parse, relative, isAbsolute } from 'node:path'
+import { join, parse, relative, isAbsolute } from 'node:path'
 import { goEnv } from './opencode-go'
+import { externalReadGuards, externalWriteDenies, seatbeltProfile, workspacePathGuards } from './seatbelt-profile'
 
 // The model process never grants a built-in tool. Its sole MCP server and
 // every descendant start inside Seatbelt, without the provider environment.
-const profile = String.raw`(version 1)
-(deny default)
-(import "dyld-support.sb")
-(allow mach-bootstrap syscall* process-exec process-fork sysctl-read)
-(allow file-read-metadata (path-ancestors (param "ROOT")) (path-ancestors (param "TEMP"))
-  (path-ancestors "/opt/homebrew/bin") (path-ancestors "/opt/homebrew/lib/node_modules/npm"))
-(allow file-read* file-map-executable
-  (subpath "/System/Library") (subpath "/usr/bin") (subpath "/usr/lib")
-  (subpath "/usr/share") (subpath "/bin") (subpath "/opt/homebrew/Cellar")
-  (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/bin")
-  (subpath "/opt/homebrew/lib/node_modules/npm")
-  (literal "/private/var/select/sh") (literal "/dev/random") (literal "/dev/urandom"))
-(allow file-read* file-write* file-map-executable
-  (literal "/dev/null") (subpath (param "ROOT")) (subpath (param "TEMP")))
-(allow file-read* (subpath (param "BASE")))
-(deny file-write* (literal (param "ROOT")))
-(deny file-read* file-write* file-map-executable
-  (regex #"/\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)")
-  (regex #"/[^/]*(secret|credential|password|token|private[-_]?key|\.env|\.pem|\.p12|\.pfx|\.key|\.jks|\.kdbx)")
-  (regex #"/(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)"))
-(deny file-link network*)
-(deny file-write-create (vnode-type SYMLINK))
-(deny file-read* file-write* file-map-executable
-  (regex #"/(api[-_]?key|service[-_]?account|keychain|kubeconfig|passwd|oauth|\.local/|\.manta/[^/]+/accounts/)")
-  (regex #"/[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(/|$)"))
-(deny file-read* file-write* file-map-executable
-  (subpath (string-append (param "ROOT") "/.manta")))
-`
+// Owner-configured external read-only directories (projects.ts) reach the
+// tools only as extra read roots: the Seatbelt profile denies writes
+// there, and the MCP server below refuses write/edit calls and any
+// secret-looking segment under them.
 
 // Only the schema below crosses the MCP boundary. Command text is passed
 // to sh verbatim *inside* the sandbox. Search patterns are never paths.
 const server = String.raw`
 const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process')
-const root = process.argv[1], base = process.argv[2]
+const root = process.argv[1], base = process.argv[2], exts = process.argv.slice(3)
 process.chdir(root)
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
@@ -62,12 +39,22 @@ function call(name,a) {
   if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string') ||
     tool.inputSchema.required.some(k=>typeof a[k]!=='string')) throw Error('Invalid workspace request')
   const file=path.resolve(root,a.path||'.')
-  if(file!==root && !file.startsWith(root+'/')) throw Error('Outside workspace')
-  let parent=root
-  for(const part of path.relative(root,file).split('/')) {
+  let home=root, external=false
+  if(file!==root && !file.startsWith(root+'/')) {
+    home=exts.find(ext=>file===ext||file.startsWith(ext+'/'))
+    if(!home) throw Error('Outside workspace')
+    external=true
+    if(!['read','list','glob','grep'].includes(name)) throw Error('Read-only external directory')
+  }
+  let parent=home
+  for(const part of path.relative(home,file).split('/').filter(Boolean)) {
     parent=path.join(parent,part)
     if(fs.lstatSync(parent,{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Link refused')
+    if(/^\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|claude|codex|kube|azure)/.test(part) ||
+      /(secret|credential|password|passwd|api[-_]?key|private[-_]?key|service[-_]?account|kubeconfig|keychain|\.pem$|\.p12$|\.pfx$|\.key$|\.jks$|\.kdbx$|\.env($|\.))/i.test(part) ||
+      /^(id_(rsa|ecdsa|ed25519|dsa)|auth\.json)$/.test(part)) throw Error('Protected path')
   }
+  if(external) { const st=fs.lstatSync(file,{throwIfNoEntry:false}); if(st?.isFile()&&st.nlink!==1) throw Error('Link refused') }
   switch(name) {
     case 'shell': return run('/bin/sh',['-c',a.command])
     case 'grep': return run('/opt/homebrew/bin/rg',['--no-messages','-n','-e',a.pattern,'--',file],[0,1,2])
@@ -115,36 +102,6 @@ const botRecords = ['worktrees', 'workers', 'dispatches', 'gates', 'threads', 'a
   'import', 'manta', 'permissions.json', 'queue.jsonl', 'schedules.json', 'schedule-runs.jsonl',
   'items.jsonl', 'items-seen.json', 'chats.json', 'soul-history.json']
 
-// Protect recognizable keys even under an ordinary filename. Inspect small
-// regular files only, without following links. Never put contents in argv.
-function hasKey(file: string): boolean {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(file) !== file) throw new Error()
-    const bytes = readFileSync(fd)
-    return !bytes.includes(0) &&
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}/i.test(bytes.toString())
-  } finally {
-    closeSync(fd)
-  }
-}
-
-function checkTree(path: string, device: number, protectedFiles: Set<string>, scan = true): void {
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    const file = join(path, entry.name)
-    if (protectedFiles.has(file)) continue
-    const stat = lstatSync(file)
-    if (stat.dev !== device || (!stat.isSymbolicLink() && !stat.isDirectory() &&
-        (!stat.isFile() || stat.nlink !== 1))) throw new Error('Unsafe workspace')
-    if (stat.isDirectory()) {
-      checkTree(file, device, protectedFiles, scan && entry.name !== 'node_modules')
-    } else if (scan && stat.isFile() && stat.size <= 1024 * 1024 && hasKey(file)) {
-      protectedFiles.add(file)
-    }
-  }
-}
-
 // A legacy worker has no launch directory yet. Probe the real tool stack
 // once in an empty directory. Each launch still checks its own root.
 let migrationSupport: boolean | undefined
@@ -168,18 +125,18 @@ export function canMigrateGoTools(): boolean {
 }
 
 export function goWorkspace(root: string, account: string | null, instructions?: string,
-  baseline?: Map<string, Buffer> | null) {
+  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = []) {
   try {
-    return prepareWorkspace(root, account, instructions, baseline)
+    return prepareWorkspace(root, account, instructions, baseline, externalReadDirs)
   } catch {
     // Even if temporary storage failed, never inherit project credentials.
     return { cwd: root, env: goEnv(account, { PATH: '/opt/homebrew/bin:/usr/bin:/bin' }),
-      available: false, close: () => {} }
+      available: false, reason: 'temporary environment', close: () => {} }
   }
 }
 
 function prepareWorkspace(root: string, account: string | null, instructions?: string,
-  baseline?: Map<string, Buffer> | null) {
+  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = []) {
   const dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'manta-go-'))
   const close = () => {
     try { rmSync(dir, { force: true, recursive: true }) } catch { /* A busy scratch directory must not crash main. */ }
@@ -201,58 +158,82 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
     const settings = JSON.parse(env.OPENCODE_CONFIG_CONTENT!)
     settings.permissions = [{ action: '*', resource: '*', effect: 'deny' }]
     let available = false
+    let reason = 'Git ownership or index verification'
     try {
       const contains = (path: string) => {
         const rel = relative(root, path)
         return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../')
       }
-      if (baseline === null || process.platform !== 'darwin' || root === parse(root).root || contains(homedir()) ||
+      if (baseline === null) throw new Error()
+      reason = 'missing Homebrew node or rg'
+      if (!existsSync('/opt/homebrew/bin/node') || !existsSync('/opt/homebrew/bin/rg')) {
+        throw new Error()
+      }
+      reason = 'workspace path or host storage'
+      if (process.platform !== 'darwin' || root === parse(root).root || contains(homedir()) ||
           contains(process.env.MANTA_HOME ?? join(homedir(), '.manta')) || contains(env.XDG_DATA_HOME ?? join(homedir(), '.local/share')) ||
           (account && contains(account)) || (env.OPENCODE_DB && contains(env.OPENCODE_DB)) ||
           root !== realpathSync.native(root) || dir.startsWith(root + '/') ||
-          !existsSync('/opt/homebrew/bin/rg') || /[{}\n\r]/.test(root)) throw new Error()
+          /[{}\n\r]/.test(root)) throw new Error()
+      // Owner-configured external read-only directories: canonicalized,
+      // confined away from the host's own stores, and scanned like the
+      // root (hard links and recognizable keys fail the whole launch
+      // closed before the CLI is started).
+      reason = 'external read-only directory'
+      const rootReal = realpathSync.native(root)
+      let homeReal = homedir()
+      try { homeReal = realpathSync.native(homedir()) } catch { /* keep the lexical home */ }
+      const manhomeGiven = process.env.MANTA_HOME ?? join(homedir(), '.manta')
+      let manhomeReal = manhomeGiven
+      try { manhomeReal = realpathSync.native(manhomeGiven) } catch { /* keep the lexical path */ }
+      const extRoots: string[] = []
+      for (const ext of externalReadDirs) {
+        if (/[{}\n\r]/.test(ext)) throw new Error()
+        const real = realpathSync.native(ext)
+        if (!lstatSync(real).isDirectory()) throw new Error()
+        if (real !== ext || real === rootReal || real.startsWith(rootReal + '/') ||
+            homeReal.startsWith(real + '/') || dir.startsWith(real + '/') ||
+            [account, env.XDG_DATA_HOME, env.OPENCODE_DB].some(store => store &&
+              (real === store || real.startsWith(store + '/') || store.startsWith(real + '/')))) throw new Error()
+        if (real === parse(real).root || real === homeReal || rootReal.startsWith(real + '/') ||
+          real === manhomeReal || real.startsWith(manhomeReal + '/') || manhomeReal.startsWith(real + '/')) {
+          throw new Error()
+        }
+        if (!extRoots.includes(real)) extRoots.push(real)
+      }
+      reason = 'unsafe link, device or unreadable workspace file'
       const protectedFiles = new Set(instructions === undefined ? [] : botRecords.map(name => join(root, name)))
-      checkTree(root, lstatSync(root).dev, protectedFiles)
-      const parameters: string[] = []
-      const guards: string[] = []
-      const parents = new Set<string>()
-      for (const file of protectedFiles) {
-        if (/[{}\n\r]/.test(file) || parameters.length >= 256) throw new Error()
-        const key = 'BLOCK' + parameters.length
-        parameters.push('-D', key + '=' + file)
-        guards.push('(deny file-read* file-write* file-map-executable (subpath (param "' + key + '")))')
-        for (let parent = dirname(file); parent !== root; parent = dirname(parent)) parents.add(parent)
-      }
-      for (const parent of parents) {
-        if (parameters.length >= 512) throw new Error()
-        const key = 'PARENT' + parameters.length
-        parameters.push('-D', key + '=' + parent)
-        guards.push('(deny file-write-unlink (literal (param "' + key + '")))')
-      }
+      const { parameters, guards } = workspacePathGuards([root, ...extRoots], protectedFiles)
+      reason = 'Git index snapshot'
       for (const [name, bytes] of baseline ?? []) {
         const file = join(base, name)
         if (!file.startsWith(base + '/')) throw new Error()
         mkdirSync(parse(file).dir, { recursive: true })
         writeFileSync(file, bytes, { flag: 'wx' })
       }
+      const extParameters: string[] = []
+      extRoots.forEach((ext, index) => extParameters.push('-D', 'EXT' + index + '=' + ext))
       const command = ['/usr/bin/env', '-i', 'PATH=/opt/homebrew/bin:/usr/bin:/bin',
         'HOME=' + temp, 'TMPDIR=' + temp, 'OPENSSL_CONF=/dev/null', 'npm_config_offline=true',
         '/usr/bin/sandbox-exec', '-D', 'ROOT=' + root, '-D', 'TEMP=' + temp,
-        '-D', 'BASE=' + base, ...parameters, '-p', profile + guards.join('\n'), '/opt/homebrew/bin/node', '-e']
+        '-D', 'BASE=' + base, ...extParameters, ...parameters, '-p',
+        seatbeltProfile({ readGuards: externalReadGuards(extRoots.length) }) +
+          [...externalWriteDenies(extRoots.length), ...guards].join('\n'), '/opt/homebrew/bin/node', '-e']
+      reason = 'macOS Seatbelt startup'
       execFileSync(command[0], [...command.slice(1), 'process.chdir(process.argv[1])', root],
         { cwd, env: {}, timeout: 5000, stdio: 'ignore' })
-      settings.mcp = { workspace: { type: 'local', command: [...command, server, root, base] } }
+      settings.mcp = { workspace: { type: 'local', command: [...command, server, root, base, ...extRoots] } }
       for (const name of ['read','list','grep','glob','write','edit','shell','diff']) {
         settings.permissions.push({ action: 'workspace_' + name, resource: '*', effect: 'allow' })
       }
       available = true
     } catch {
-      // Drop every MCP exception and require an owner decision for each call.
+      // Drop all grants. Both callers stop before spawning an unconfined CLI.
       delete settings.mcp
       settings.permissions = [{ action: '*', resource: '*', effect: 'ask' }]
     }
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(settings)
-    return { cwd, env, close, available }
+    return { cwd, env, close, available, reason }
   } catch (error) {
     close()
     throw error

@@ -979,7 +979,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '- `manta orchestration worker-read --worker <id> --task <task-id>` — read that task in full. Omitting `--task` shows only the latest task.',
     '- If the owner requests a local commit, include it and all restrictions in the brief before the worker edits files. Only the host can commit eligible changes from that task. A request is pending until the Manta local commit receipt. Never run Git in the project or use a gate as approval. Leave owner-only prompts to the owner without repeating the question.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
-    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host validates it or asks the owner once in Home. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
+    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host consumes a valid supplied reference once, matches a live approval to the exact target if the suffix was omitted, or otherwise asks the owner once in Home — the Home integration button needs no typed worker ID or SHA. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
     '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Keep it while its work is needed.',
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
@@ -5869,6 +5869,7 @@ export function buildAcpFormContent(
  */
 class AcpSession implements BotSession {
   private workspace: ReturnType<typeof goWorkspace> | null = null
+  private workspaceRoots = ''
   private goFullPrompt = false
   private get go(): boolean { return this.bot.agent === 'opencode-go' }
   private get sessionKey(): 'goSessionId' | 'agyConversationId' {
@@ -6356,10 +6357,18 @@ class AcpSession implements BotSession {
     this.stderrTail = ''
     const dir = this.go ? goAccountHome(this.bot.account) : null
     if (this.go) this.permissionDirty = false
-    const workspace = this.workspace = this.go && !this.scope && this.choice === 'workspace'
-      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot)) : null
+    const roots = this.go && !this.scope && this.choice === 'workspace'
+      ? resolveBoundProject(this.bot)?.externalReadDirs ?? [] : null
+    this.workspaceRoots = JSON.stringify(roots)
+    const workspace = this.workspace = roots
+      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot), undefined, roots) : null
     if (workspace && !workspace.available) {
-      this.emit({ type: 'notice', message: t('Workspace access の隔離を開始できないため、Ask に切り替えました。') })
+      workspace.close()
+      this.workspace = null
+      this.emit({ type: 'error', message: t('Workspace access の隔離を開始できません（{reason}）。実行を停止しました。設定を確認してください。', { reason: workspace.reason }),
+        failure: { kind: 'unknown' } })
+      this.emit({ type: 'turn_end' })
+      return null
     }
     const env = workspace?.env ?? baseEnv(this.bot, this.scope)
     const instructionsDir = this.go
@@ -6698,6 +6707,11 @@ class AcpSession implements BotSession {
   }
 
   send(text: string, attachments?: SessionAttachment[]): void {
+    // The MCP process holds its roots for life. Reopen before the next
+    // prompt if the owner revoked or changed a project read grant.
+    if (this.workspace && this.workspaceRoots !== JSON.stringify(resolveBoundProject(this.bot)?.externalReadDirs ?? [])) {
+      this.permissionDirty = true
+    }
     // A change to or from full access is a launch-flag change: the
     // process is replaced between turns and the handshake reopens
     // the stored session under the new flag.
@@ -7115,6 +7129,11 @@ class AcpSession implements BotSession {
       const optionId = goToolOnce(this.sessionId, request, toolCall, options)
       if (optionId) return Promise.resolve({ outcome: { outcome: 'selected', optionId } })
     }
+    // No Ask auto-allow for builtin tools (issue #70, revised): the
+    // builtin read path runs unsandboxed in the CLI process, so a
+    // host pre-check alone cannot guarantee the execution-time scope.
+    // Every builtin call parks with the owner below; the runtime-
+    // guaranteed read path is Workspace access's isolated MCP tools.
     const allowOnce = options.find((option) => option.kind === 'allow_once')
     const allowAlways = this.go ? undefined : options.find((option) => option.kind === 'allow_always')
     const reject =

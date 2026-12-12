@@ -11,7 +11,7 @@ const { ItemManager, ownerItemActor, botItemActor } = load('../../src/main/items
 const { checkedItemAttachments, itemImageDataUrl, stageAttachmentData } = load(
   '../../src/main/attachments.ts'
 )
-const { itemActivity, relatedTasks } = load('../../src/renderer/src/lib/item-activity.ts')
+const { itemActivity, itemWorkerApprovals, relatedTasks } = load('../../src/renderer/src/lib/item-activity.ts')
 const { appendDelivery } = load('../../src/renderer/src/lib/home-delivery.ts')
 const bot = { id: 'studio-id', name: 'Studio', folder: 'Studio', agent: 'codex', account: 'demo' }
 fs.mkdirSync(join(home, 'bots', bot.name), { recursive: true })
@@ -98,6 +98,36 @@ test('linked task, worker aliases, wake and comment project once in time order',
     rows.filter((r) => r.kind === 'chat').map((r) => r.text),
     ['#1 確認', '対処']
   )
+})
+
+test('worker approvals match an item by task, by worker and via related tasks, never across bots', () => {
+  const at = (n) => new Date(n * 1000).toISOString()
+  const task = { id: 'task', workerId: 'w', createdAt: at(2), finishedAt: at(5), status: 'running' }
+  const followUp = { ...task, id: 'task-2' }
+  const asks = [
+    { requestId: 'by-task', taskId: 'task', workerId: 'w' },
+    { requestId: 'by-worker', taskId: 'task-2', workerId: 'w' },
+    { requestId: 'unlinked', taskId: 'other', workerId: 'other' },
+    { requestId: 'other-bot', taskId: 'task', workerId: 'w', botName: 'Other' },
+    { requestId: 'no-ids' }
+  ]
+  const byTaskLink = { uid: 'a', number: 1, createdAt: 0, links: [{ kind: 'dispatch', ref: 'task' }] }
+  const byWorkerLink = { uid: 'b', number: 2, createdAt: 0, links: [{ kind: 'dispatch', ref: 'w' }] }
+  const unlinked = { uid: 'c', number: 3, createdAt: 0, links: [] }
+  const ids = (rows) => rows.map((row) => row.requestId)
+  // Without an owner scope every ref-matching ask counts (the single-bot
+  // panel's asks carry no botName); the views always pass their owner.
+  assert.deepEqual(ids(itemWorkerApprovals(byTaskLink, [task, followUp], asks)), ['by-task', 'by-worker', 'other-bot'])
+  assert.deepEqual(ids(itemWorkerApprovals(byWorkerLink, [task, followUp], asks)), ['by-task', 'by-worker', 'other-bot'])
+  assert.deepEqual(ids(itemWorkerApprovals(byTaskLink, [task, followUp], asks, 'Studio')), ['by-task', 'by-worker'])
+  assert.deepEqual(ids(itemWorkerApprovals(byTaskLink, [task, followUp], asks, 'Other')), ['by-task', 'by-worker', 'other-bot'])
+  assert.deepEqual(itemWorkerApprovals(unlinked, [task], asks), [])
+  // A URL link never matches, and a discarded task contributes no aliases.
+  const urlItem = { uid: 'd', number: 4, createdAt: 0, links: [{ kind: 'url', ref: 'task' }] }
+  assert.deepEqual(itemWorkerApprovals(urlItem, [task], asks), [])
+  const discarded = { ...task, discarded: true }
+  // The link ref itself still matches; the discarded record adds no aliases.
+  assert.deepEqual(ids(itemWorkerApprovals(byWorkerLink, [discarded], asks)), ['by-task', 'by-worker', 'other-bot'])
 })
 
 test('a legacy quoted chat suppresses one echo, not a later identical instruction', () => {

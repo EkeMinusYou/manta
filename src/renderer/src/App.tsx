@@ -142,7 +142,12 @@ import {
   withReplyContext,
   type ReplyTarget
 } from '@shared/reply-quote'
-import { composerLines, type ComposerLine } from '@shared/composer-markdown'
+import {
+  composerLines,
+  composerLiveComposition,
+  type ComposerLine,
+  type ComposerLiveComposition
+} from '@shared/composer-markdown'
 import {
   botMemoryUpdatedRows,
   botMemoryUpdatedSummary,
@@ -251,6 +256,7 @@ import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { workerLimitBounds, type WorkerLimit } from '@shared/worker-limits'
 import { selectedWorker } from '@shared/worker-default'
+import { moveWorkerBy, moveWorkerToIndex, workerNameTaken } from '@shared/worker-list'
 import {
   isExpressionPrecheckError,
   scheduleExpressionShape
@@ -305,7 +311,7 @@ import {
   itemWalkPlace,
   itemWalkStep
 } from '@shared/item-walk'
-import { itemActivity, relatedTasks } from '@renderer/lib/item-activity'
+import { itemActivity, itemWorkerApprovals, relatedTasks } from '@renderer/lib/item-activity'
 import { ItemActivity, ItemText, itemTime } from '@renderer/components/ItemActivity'
 import {
   panelAutomationRows,
@@ -504,6 +510,7 @@ import type {
   SessionAttachment,
   SkillSurfaceRow,
   TurnActivity,
+  WorkerDefinitionInput,
   WorkerPlacement,
   WorkerPrompt,
   WorkerReadResult,
@@ -1886,7 +1893,7 @@ function permissionModeDescriptions(): Record<PermissionMode, string> {
     ask: translate('編集やコマンドの前に確認します'),
     'accept-edits': translate('ファイル編集は自動で許可し、それ以外は確認します'),
     auto: translate('承認リクエストをエージェント側のレビューで自動判断します'),
-    workspace: translate('作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は Ask で毎回確認します。'),
+    workspace: translate('作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は実行を停止します。'),
     'full-access': translate('確認なしで全て許可します')
   }
 }
@@ -5836,6 +5843,11 @@ interface PanelAsk {
    * panel's actions route by it. Absent = the panel's own bot.
    */
   botName?: string
+  /** A worker approval's worker and task (#61): the item views match
+   * pending approvals to items by these, never by rendered text. */
+  workerId?: string
+  taskId?: string
+  workerName?: string
 }
 
 /** The panel ask callbacks, all bound in the App root to the shared handlers. */
@@ -5904,6 +5916,9 @@ function PanelAskRow(props: {
         <div className="px-2 pt-1 pb-2 pl-8" data-panel-ask-answer="">
           <ApprovalCard
             approval={ask.approvalPrompt}
+            workerName={ask.workerName}
+            botName={ask.botName}
+            defaultDetailExpanded
             onRespond={(requestId, decision) =>
               actions.onApproval({ ...ask, requestId }, decision)
             }
@@ -6579,6 +6594,9 @@ function ItemsBoard(props: {
   /** Batch AR (SW-01): the bot's pending asks, leading Needs you. */
   asks: PanelAsk[]
   askActions: PanelAskActions
+  /** #61: the board's dispatches, so a row can name the worker approval
+   * parked on one of its linked tasks. Absent = link refs only. */
+  dispatches?: DispatchSummary[]
   /**
    * Batch AT (SW-04): opening an item hands the panel its walk —
    * the board's shown items flattened in board order under the
@@ -6957,6 +6975,19 @@ function ItemsBoard(props: {
             {!isFolded &&
               shownGroupItems.map((item) => {
                 const open = item.status !== 'done' && item.status !== 'canceled'
+                // #61: a worker approval parked on a linked task marks
+                // the row; the ask itself leads Needs you above and
+                // answers in the item pane below.
+                const linkedApprovals = itemWorkerApprovals(
+                  item,
+                  props.dispatches ?? [],
+                  props.asks,
+                  storeOf(item)
+                )
+                const detailParts = [
+                  props.showOwnerName ? storeOf(item) : null,
+                  linkedApprovals.length ? translate('承認待ちです') : null
+                ].filter(Boolean)
                 return (
                   <div
                     key={item.uid}
@@ -6971,7 +7002,7 @@ function ItemsBoard(props: {
                       number={`#${item.number}`}
                       title={item.title}
                       titleMuted={item.group === 'closed'}
-                      detail={props.showOwnerName ? storeOf(item) : undefined}
+                      detail={detailParts.length ? detailParts.join(' · ') : undefined}
                       trailing={
                         item.snoozed && item.snoozedUntil !== null
                           ? translate('{when} まで', { when: snoozeTimeLabel(item.snoozedUntil) })
@@ -7385,6 +7416,10 @@ function ItemPane(props: {
   item: BotItemView
   allBots: BotSummary[]
   onSurface: (surface: BotItemsSurface) => void
+  /** #61: the panel's pending asks; worker approvals parked on this
+   * item's linked tasks render as answerable cards in the timeline. */
+  asks?: PanelAsk[]
+  askActions?: PanelAskActions
   /** The walk the item opened with (board order under the filter). */
   walk: string[]
   /** Uids the board currently holds; stepping skips the rest. */
@@ -7421,6 +7456,21 @@ function ItemPane(props: {
   const sending = useRef(false)
   const [posting, setPosting] = useState(false)
   const tasks = useMemo(() => relatedTasks(item, props.dispatches), [item, props.dispatches])
+  // #61: worker approvals (ordinary tools and local integration alike)
+  // parked on this item's linked tasks answer right here, through the
+  // panel's shared handlers — never a panel-only resolution path.
+  const workerApprovals = useMemo(
+    () =>
+      props.asks && props.askActions
+        ? itemWorkerApprovals(
+            item,
+            tasks,
+            props.asks.filter((ask) => ask.kind === 'approval' && ask.surface === 'worker'),
+            bot.name
+          )
+        : [],
+    [item, tasks, props.asks, props.askActions, bot.name]
+  )
   const rows = useMemo(
     () => itemActivity(item, detail?.item.uid === item.uid ? detail.events : [], tasks, props.messages),
     [item, detail, tasks, props.messages]
@@ -7906,6 +7956,22 @@ function ItemPane(props: {
               </>
             )}
           </div>
+        )}
+        {workerApprovals.map(
+          (ask) =>
+            ask.approvalPrompt && (
+              <div key={ask.key} data-item-worker-approval={ask.requestId ?? ''}>
+                <ApprovalCard
+                  approval={ask.approvalPrompt}
+                  workerName={ask.workerName}
+                  botName={ask.botName}
+                  defaultDetailExpanded
+                  onRespond={(id, decision) =>
+                    props.askActions?.onApproval({ ...ask, requestId: id }, decision)
+                  }
+                />
+              </div>
+            )
         )}
         {failed && (
           <Button variant="ghost" onClick={() => setRetry((n) => n + 1)}>
@@ -9031,6 +9097,7 @@ function BotPanel(props: {
               onSurface={(surface) => props.onItemsSurface(bot.name, surface)}
               asks={props.asks}
               askActions={props.askActions}
+              dispatches={props.dispatches}
               onOpenItem={(uid, walk, action) => setOpenItem({ uid, walk, action })}
               suspended={openItem !== null}
               needsYouOnly={panelNeedsYouOnly}
@@ -9316,6 +9383,8 @@ function BotPanel(props: {
             messages={props.messages}
             avatarSrc={props.avatarSrc}
             dispatches={props.dispatches}
+            asks={props.asks}
+            askActions={props.askActions}
             onOpenWorker={props.onOpenWorker}
             bot={bot}
             item={openItemView}
@@ -9555,6 +9624,7 @@ function GroupPanel(props: {
               onSurface={(next) => props.onItemsSurface(host.name, next)}
               asks={props.asks}
               askActions={props.askActions}
+              dispatches={Object.values(props.dispatches).flat()}
               onSurfaceFor={props.onItemsSurface}
               seenNames={props.members.map((bot) => bot.name)}
               boardKey={props.group.id}
@@ -9574,6 +9644,8 @@ function GroupPanel(props: {
             <ItemPane
               messages={props.messages[ownerOf(openItemView).name] ?? []}
               dispatches={props.dispatches[ownerOf(openItemView).name] ?? []}
+              asks={props.asks}
+              askActions={props.askActions}
               avatarSrc={props.avatarSrcFor?.(ownerOf(openItemView))}
               onOpenWorker={id => props.onOpenWorker(ownerOf(openItemView).name, id)}
               bot={ownerOf(openItemView)}
@@ -13465,6 +13537,9 @@ function ApprovalCard(props: {
   approval: PendingApproval
   botName?: string
   workerName?: string
+  /** Start with the detail (tool input / file list) open: the sidebar
+   * surfaces decide in place, so the impact scope shows at once (#61). */
+  defaultDetailExpanded?: boolean
   onRespond: (requestId: string, decision: ApprovalDecision, feedback?: string) => void | Promise<void>
   onCancel?: () => void
   escapeDenies?: boolean
@@ -13474,7 +13549,7 @@ function ApprovalCard(props: {
   const { approval, feedback, onFeedback } = props
   const [responding, setResponding] = useState<ApprovalDecision | null>(null)
   const [collapsed, setCollapsed] = useState(false)
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(props.defaultDetailExpanded ?? false)
   const canAllow = !responding && !feedback?.trim()
   const respond = async (decision: ApprovalDecision): Promise<void> => {
     if (responding || (decision !== 'deny' && !canAllow)) return
@@ -14899,6 +14974,36 @@ async function handleComposerPaste(
   return false
 }
 
+// Chromium fires compositionupdate before replacing the textarea text.
+// Read the post-edit DOM in input. The IME can move the caret inside the
+// preedit, so keep the original selection's trailing text out of the range.
+function useComposerComposition(
+  setComposing: (active: boolean) => void,
+  setDraft: (value: string) => void
+) {
+  const [liveComposition, setLiveComposition] =
+    useState<ComposerLiveComposition | null>(null)
+  const suffixLength = useRef(0)
+  const compositionHandlers = {
+    onCompositionStart({ currentTarget }: React.CompositionEvent<HTMLTextAreaElement>) {
+      suffixLength.current = currentTarget.value.length - currentTarget.selectionEnd
+      setComposing(true)
+    },
+    onInput({ currentTarget, nativeEvent }: React.InputEvent<HTMLTextAreaElement>) {
+      if (!nativeEvent.isComposing) return
+      const text = currentTarget.value
+      const end = text.length - suffixLength.current
+      setLiveComposition(composerLiveComposition(text, end, nativeEvent.data?.length ?? 0))
+    },
+    onCompositionEnd({ currentTarget }: React.CompositionEvent<HTMLTextAreaElement>) {
+      setComposing(false)
+      setLiveComposition(null)
+      setDraft(currentTarget.value)
+    }
+  }
+  return { liveComposition, compositionHandlers }
+}
+
 /**
  * The composer's live-Markdown backdrop (batch AM): Orca decorates
  * the draft in its ProseMirror composer — headings grow, quote
@@ -14914,9 +15019,22 @@ async function handleComposerPaste(
  * the caret always sits exactly on the glyph it edits.
  *
  * The caller mirrors the textarea's text metrics in
- * `metricsClassName`, syncs scroll through `innerRef`, and hides
- * the backdrop while an IME composition is live (the composing text
- * must show as the textarea renders it).
+ * `metricsClassName` and syncs scroll through `innerRef`.
+ *
+ * Issue #62: the backdrop used to hide while an IME composition
+ * was live, with the textarea's own (opaque) text showing instead.
+ * Every Japanese conversion therefore swapped the whole draft's
+ * painting twice — the quote bar and faint quote text vanished,
+ * headings shrank, then it all snapped back — which read as the
+ * quote part blinking while typing. Orca's editor never swaps
+ * layers (its decorations stay up through a composition), and the
+ * backdrop can do the same: while composing, the caller passes the
+ * live composition (shared/composer-markdown's
+ * ComposerLiveComposition — the DOM text as it stands right now,
+ * so the backdrop tracks the conversion even before the draft
+ * state catches up) and the composing segment is underlined. The
+ * textarea's text stays transparent throughout, so nothing ever
+ * swaps or double-paints.
  */
 const ComposerBackdrop = memo(function ComposerBackdrop(props: {
   text: string
@@ -14924,30 +15042,43 @@ const ComposerBackdrop = memo(function ComposerBackdrop(props: {
   /** The quote bar's offset from the text's left edge (gutter side). */
   barLeft: number
   innerRef?: React.RefObject<HTMLDivElement | null>
-  className?: string
+  /** The live IME composition range (normalized offsets), if any. */
+  composing?: { from: number; to: number } | null
 }): React.JSX.Element {
-  const lines = composerLines(props.text)
-  const rawLines = props.text.replace(/\r\n?/g, '\n').split('\n')
+  const normalized = props.text.replace(/\r\n?/g, '\n')
+  const lines = composerLines(normalized)
+  const rawLines = normalized.split('\n')
+  let lineStart = 0
   return (
     <div
       aria-hidden
-      className={cn(
-        'composer-backdrop pointer-events-none absolute inset-0 overflow-hidden',
-        props.className
-      )}
+      className="composer-backdrop pointer-events-none absolute inset-0 overflow-hidden"
     >
       <div
         ref={props.innerRef}
         className={cn('whitespace-pre-wrap break-words', props.metricsClassName)}
       >
-        {lines.map((line, index) => (
-          <ComposerBackdropLine
-            key={index}
-            text={rawLines[index] ?? ''}
-            line={line}
-            barLeft={props.barLeft}
-          />
-        ))}
+        {lines.map((line, index) => {
+          const text = rawLines[index] ?? ''
+          const composing = props.composing
+            ? {
+                from: Math.max(0, props.composing.from - lineStart),
+                to: props.composing.to - lineStart
+              }
+            : undefined
+          lineStart += text.length + 1
+          return (
+            <ComposerBackdropLine
+              key={index}
+              text={text}
+              line={line}
+              barLeft={props.barLeft}
+              composing={
+                composing && composing.to > composing.from ? composing : undefined
+              }
+            />
+          )
+        })}
       </div>
     </div>
   )
@@ -14965,45 +15096,63 @@ const ComposerBackdropLine = memo(function ComposerBackdropLine(props: {
   text: string
   line: ComposerLine
   barLeft: number
+  /** The composing segment within this line (line-local offsets). */
+  composing?: { from: number; to: number }
 }): React.JSX.Element {
   const { text, line } = props
-  // Paint order: the line marker and each mark's delimiters faint,
-  // mark contents styled. Intervals clip against what is already
-  // painted, so an overlap (a mark touching the marker) can never
-  // double-paint a glyph.
-  const intervals: { from: number; to: number; className?: string }[] = []
+  // Paint by segments cut at every boundary (marker, mark
+  // delimiters and contents, the composing segment): each glyph
+  // gets exactly one painting — the marker and mark delimiters
+  // faint, mark contents styled, and the composing segment
+  // underlined on top of whichever of those it falls in (issue
+  // #62: the underline is what the native composition rendering
+  // showed while the backdrop was swapped out). An overlap (a mark
+  // touching the marker) can never double-paint a glyph.
+  const points = new Set<number>([0, text.length])
+  const addPoint = (at: number): void => {
+    if (at > 0 && at < text.length) points.add(at)
+  }
   if (line.marker) {
-    intervals.push({ from: line.marker.from, to: line.marker.to, className: BACKDROP_FAINT })
+    addPoint(line.marker.from)
+    addPoint(line.marker.to)
   }
   for (const mark of line.marks) {
-    intervals.push({ from: mark.from, to: mark.from + mark.open, className: BACKDROP_FAINT })
-    intervals.push({
-      from: mark.from + mark.open,
-      to: mark.to - mark.close,
-      className: BACKDROP_MARK_CLASS[mark.kind]
-    })
-    intervals.push({ from: mark.to - mark.close, to: mark.to, className: BACKDROP_FAINT })
+    addPoint(mark.from)
+    addPoint(mark.from + mark.open)
+    addPoint(mark.to - mark.close)
+    addPoint(mark.to)
   }
-  intervals.sort((a, b) => a.from - b.from)
+  if (props.composing) {
+    addPoint(props.composing.from)
+    addPoint(props.composing.to)
+  }
+  const cuts = [...points].sort((a, b) => a - b)
   const nodes: React.ReactNode[] = []
-  let cursor = 0
-  let key = 0
-  const push = (from: number, to: number, className?: string): void => {
-    if (to <= from) return
+  for (let i = 0; i + 1 < cuts.length; i += 1) {
+    const from = cuts[i] ?? 0
+    const to = cuts[i + 1] ?? from
+    if (to <= from) continue
+    const inMarker =
+      !!line.marker && from >= line.marker.from && from < line.marker.to
+    const mark = line.marks.find((m) => from >= m.from && from < m.to)
+    const inDelimiters =
+      !!mark && (from < mark.from + mark.open || from >= mark.to - mark.close)
+    let segmentClass: string | undefined
+    if (inMarker || inDelimiters) segmentClass = BACKDROP_FAINT
+    else if (mark) segmentClass = BACKDROP_MARK_CLASS[mark.kind]
+    if (
+      props.composing &&
+      from >= props.composing.from &&
+      from < props.composing.to
+    ) {
+      segmentClass = cn(segmentClass, 'underline underline-offset-2')
+    }
     nodes.push(
-      <span key={key++} className={className}>
+      <span key={from} className={segmentClass}>
         {text.slice(from, to)}
       </span>
     )
   }
-  for (const interval of intervals) {
-    if (interval.to <= cursor) continue
-    const from = Math.max(interval.from, cursor)
-    push(cursor, from)
-    push(from, interval.to, interval.className)
-    cursor = interval.to
-  }
-  push(cursor, text.length)
   const lineClass = cn(
     'relative',
     line.style === 'heading1' && 'text-[1.2857em] font-semibold text-chat-foreground-strong',
@@ -15031,7 +15180,10 @@ const ComposerBackdropLine = memo(function ComposerBackdropLine(props: {
 }, (before, after) =>
   // Identical source lines have identical marks. A fence edited above
   // the line can still change its style without changing its text.
+  // The composing segment (issue #62) is part of the painting too.
   before.text === after.text && before.barLeft === after.barLeft &&
+  before.composing?.from === after.composing?.from &&
+  before.composing?.to === after.composing?.to &&
   before.line.style === after.line.style)
 
 /**
@@ -15218,6 +15370,7 @@ function SideChatView(props: {
   // The reply target (batch AM): this chat's own, like its draft.
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
   const [composing, setComposing] = useState(false)
+  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
@@ -15457,11 +15610,11 @@ function SideChatView(props: {
             <div className="relative min-w-0 flex-1">
               {behavior.composerMarkdown && (
                 <ComposerBackdrop
-                  text={draft}
+                  text={liveComposition?.text ?? draft}
                   metricsClassName="px-3 py-2 text-base md:text-sm"
                   barLeft={-8}
                   innerRef={backdropInnerRef}
-                  className={composing ? 'invisible' : undefined}
+                  composing={liveComposition}
                 />
               )}
               <Textarea
@@ -15475,8 +15628,7 @@ function SideChatView(props: {
                     inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
                   }
                 }}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={() => setComposing(false)}
+                {...compositionHandlers}
                 onPaste={(e) => {
                   void handleComposerPaste(e, {
                     botName: props.bot.name,
@@ -15485,7 +15637,7 @@ function SideChatView(props: {
                   })
                 }}
                 style={
-                  behavior.composerMarkdown && !composing
+                  behavior.composerMarkdown
                     ? {
                         color: 'transparent',
                         caretColor: 'var(--chat-foreground-strong)'
@@ -15630,6 +15782,7 @@ function WorkerView(props: {
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [composing, setComposing] = useState(false)
+  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const behavior = useContext(ChatBehaviorContext)
   const { attach } = useScreenScroll(`worker:${props.scrollKey}`, true)
@@ -15899,11 +16052,11 @@ function WorkerView(props: {
               <div className="relative min-w-0 flex-1">
                 {behavior.composerMarkdown && (
                   <ComposerBackdrop
-                    text={draft}
+                    text={liveComposition?.text ?? draft}
                     metricsClassName="px-2 pt-1.5 text-sm"
                     barLeft={-5}
                     innerRef={backdropInnerRef}
-                    className={composing ? 'invisible' : undefined}
+                    composing={liveComposition}
                   />
                 )}
                 <textarea
@@ -15915,8 +16068,7 @@ function WorkerView(props: {
                       inner.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`
                     }
                   }}
-                  onCompositionStart={() => setComposing(true)}
-                  onCompositionEnd={() => setComposing(false)}
+                  {...compositionHandlers}
                   onKeyDown={(event) => {
                     if (isComposerComposing(event, composing)) return
                     if (behavior.composerMarkdown && applyComposerMarkdownKey(event, draft, setDraft)) return
@@ -15929,7 +16081,7 @@ function WorkerView(props: {
                   })}
                   rows={1}
                   style={
-                    behavior.composerMarkdown && !composing
+                    behavior.composerMarkdown
                       ? {
                           color: 'transparent',
                           caretColor: 'var(--chat-foreground-strong)'
@@ -16439,6 +16591,7 @@ function GroupView(props: {
   const [mentionIndex, setMentionIndex] = useState(0)
   const [mentionDismissed, setMentionDismissed] = useState<string | null>(null)
   const [composing, setComposing] = useState(false)
+  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
   // The composer's reply target (batch AU, OD-2): the room gains
   // the home composer's reply machinery — the quote rides as
   // context in the sent text, never as an address: the mention
@@ -16917,11 +17070,11 @@ function GroupView(props: {
             <div className="relative min-w-0 flex-1">
               {behavior.composerMarkdown && (
                 <ComposerBackdrop
-                  text={draft}
+                  text={liveComposition?.text ?? draft}
                   metricsClassName="px-3 py-2 text-base md:text-sm"
                   barLeft={-8}
                   innerRef={backdropInnerRef}
-                  className={composing ? 'invisible' : undefined}
+                  composing={liveComposition}
                 />
               )}
               <Textarea
@@ -16940,8 +17093,7 @@ function GroupView(props: {
                     inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
                   }
                 }}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={() => setComposing(false)}
+                {...compositionHandlers}
                 onPaste={(e) => {
                   void handleComposerPaste(e, {
                     botName: null,
@@ -16956,7 +17108,7 @@ function GroupView(props: {
                   })
                 }}
                 style={
-                  behavior.composerMarkdown && !composing
+                  behavior.composerMarkdown
                     ? {
                         color: 'transparent',
                         caretColor: 'var(--chat-foreground-strong)'
@@ -17634,6 +17786,121 @@ function ProjectDisplayEditor(props: {
         >
           {translate('表示を保存')}
         </Button>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * One project's access editor (issue #70): the owner-configured
+ * worktree setup command and the external read-only directories a
+ * Workspace access run may reference. Both save to the host registry
+ * (projects:update); adding or removing a directory saves at once,
+ * and both default to empty (no setup, no external directories).
+ */
+function ProjectAccessEditor(props: {
+  project: ProjectRef
+  onSave: (patch: {
+    setupCommand?: string
+    externalReadDirs?: string[]
+  }) => Promise<void>
+}): React.JSX.Element {
+  const { project } = props
+  const [setupDraft, setSetupDraft] = useState(project.setupCommand ?? '')
+  const [extDraft, setExtDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    setSetupDraft(project.setupCommand ?? '')
+  }, [project.ref, project.setupCommand])
+  const dirs = project.externalReadDirs ?? []
+  const setupDirty = setupDraft.trim() !== (project.setupCommand ?? '')
+  const save = (patch: {
+    setupCommand?: string
+    externalReadDirs?: string[]
+  }) => {
+    setBusy(true)
+    void props.onSave(patch).finally(() => setBusy(false))
+  }
+  return (
+    <div data-project-access={project.ref} data-inset-row="" className="@container/project-access space-y-3 px-3 py-3 text-xs text-muted-foreground">
+      <label className="grid gap-1.5">
+        {translate('ワークツリーのセットアップ')}
+        <Textarea
+          className="font-mono text-[13px] text-foreground"
+          value={setupDraft}
+          disabled={busy}
+          rows={3}
+          placeholder="npm ci"
+          aria-label={translate('ワークツリーのセットアップ')}
+          onChange={(event) => setSetupDraft(event.target.value)}
+        />
+      </label>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <p className="flex-auto basis-56 leading-relaxed">
+          {translate('Git ワークツリーで実行し、完了を待ちます。空欄なら実行しません。失敗後やコマンド変更後は再実行します。外部通信が可能で、依存パッケージのスクリプトも動くため、信頼できるプロジェクトに限ってください。')}
+        </p>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy || !setupDirty}
+          onClick={() => save({ setupCommand: setupDraft.trim() })}
+        >
+          {translate('セットアップを保存')}
+        </Button>
+      </div>
+      <div className="grid gap-1.5">
+        <span>{translate('外部読取専用ディレクトリ')}</span>
+        <p className="leading-relaxed">
+          {translate('Workspace access のときだけ読取専用で参照できます。書き込みはできません。Ask では個別に確認します。')}
+        </p>
+        {dirs.map((dir) => (
+          <div key={dir} className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 break-all font-mono text-[13px] text-foreground">{dir}</span>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                save({ externalReadDirs: dirs.filter((candidate) => candidate !== dir) })
+              }
+            >
+              {translate('削除')}
+            </Button>
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            className="min-w-0 flex-1 font-mono text-[13px] text-foreground"
+            value={extDraft}
+            disabled={busy}
+            placeholder="/Users/you/src/other-project"
+            aria-label={translate('外部読取専用ディレクトリ')}
+            onChange={(event) => setExtDraft(event.target.value)}
+          />
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              void window.manta.pickFolder().then((path) => {
+                if (path) setExtDraft(path)
+              })
+            }}
+          >
+            {translate('フォルダーを選ぶ')}
+          </Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={busy || !extDraft.trim()}
+            onClick={() => {
+              save({ externalReadDirs: [...dirs, extDraft.trim()] })
+              setExtDraft('')
+            }}
+          >
+            {translate('追加')}
+          </Button>
+        </div>
       </div>
     </div>
   )
@@ -19610,9 +19877,6 @@ export default function App(): React.JSX.Element {
    *  is imperative, no re-render per scroll frame. */
   const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
-  /** An IME composition is live in the main composer (batch AM): the
-   *  backdrop hides and the textarea's own text shows meanwhile. */
-  const [mainComposing, setMainComposing] = useState(false)
   /** The queue row being edited in place, and its working text. */
   const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
   /** Grouped tool runs the owner toggled, by first item id. */
@@ -19921,6 +20185,36 @@ export default function App(): React.JSX.Element {
   const [workerModel, setWorkerModel] = useState<WorkerModelChoice | null>(null)
   const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
   const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
+  /** The shared worker form's mode: null adds a definition, a name edits that one. */
+  const [editingWorkerName, setEditingWorkerName] = useState<string | null>(null)
+  const [editingWorkerWasDefault, setEditingWorkerWasDefault] = useState(false)
+  const [workerFormError, setWorkerFormError] = useState<string | null>(null)
+  const [workerSaving, setWorkerSaving] = useState(false)
+  const [workerReordering, setWorkerReordering] = useState(false)
+  const [dragWorkerName, setDragWorkerName] = useState<string | null>(null)
+  const [workerDropName, setWorkerDropName] = useState<string | null>(null)
+  const workerFormRef = useRef<HTMLDivElement>(null)
+
+  /**
+   * Return the shared worker form to its add state. A successful save
+   * keeps the just-used agent/account/placement (the add flow's
+   * retention, so adding a second definition starts from the same
+   * choices); a cancel or a bot switch starts clean, so a discarded
+   * edit can never be resubmitted as an add.
+   */
+  const resetWorkerForm = (keepChoices: boolean): void => {
+    if (!keepChoices) {
+      setWorkerAgent('claude-code')
+      setWorkerAccount('')
+      setWorkerPlacement('new-top-level')
+    }
+    setEditingWorkerName(null)
+    setEditingWorkerWasDefault(false)
+    setWorkerName('')
+    setWorkerModel(null)
+    setWorkerPermission('ask')
+    setWorkerFormError(null)
+  }
   /**
    * Composer drafts, per CONVERSATION (batch F scoped them per bot;
    * batch AG, AE #6, scopes them the way Orca does — to the
@@ -22507,10 +22801,17 @@ export default function App(): React.JSX.Element {
     : (workerAccounts[0]?.name ?? '')
 
   const workerModelKey = JSON.stringify([current?.id, workerAgent, effectiveWorkerAccount])
+  // Switching bots abandons any in-flight worker edit: the form's
+  // original name belongs to the previous bot's definitions. Agent
+  // and account changes reset the model (and a Go account change the
+  // permission) in their own select handlers, so populating the form
+  // for an edit never wipes the stored model or permission.
+  const workerFormBotRef = useRef(current?.id)
   useEffect(() => {
-    setWorkerModel(null)
-    if (workerAgent === 'opencode-go') setWorkerPermission('ask')
-  }, [workerModelKey, workerAgent])
+    if (workerFormBotRef.current === current?.id) return
+    workerFormBotRef.current = current?.id
+    resetWorkerForm(false)
+  }, [current?.id])
   const workerModelId = workerModel
     ? ('custom' in workerModel ? workerModel.custom.trim() : workerModel.id)
     : null
@@ -23742,6 +24043,10 @@ export default function App(): React.JSX.Element {
     ...(project.color ? { color: project.color } : {}),
     ...(project.worktreeBaseRef
       ? { worktreeBaseRef: project.worktreeBaseRef }
+      : {}),
+    ...(project.setupCommand ? { setupCommand: project.setupCommand } : {}),
+    ...(project.externalReadDirs
+      ? { externalReadDirs: project.externalReadDirs }
       : {})
   })
 
@@ -23792,6 +24097,20 @@ export default function App(): React.JSX.Element {
           ? { worktreeBaseRef: patch.worktreeBaseRef }
           : {})
       })
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  /** Save one registry project's setup command / external read dirs (#70). */
+  const handleSaveProjectAccess = async (
+    ref: string,
+    patch: { setupCommand?: string; externalReadDirs?: string[] }
+  ): Promise<void> => {
+    setSettingsError(null)
+    try {
+      await window.manta.updateProject(ref, patch)
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -23851,49 +24170,150 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleAddWorker = async (): Promise<void> => {
-    if (!current || !workerName.trim() || invalidWorkerModel) return
-    if (!effectiveWorkerAccount) {
-      setSettingsError(translate('ワーカーに使うアカウントがありません。先にアカウントを作成してください。'))
+  /**
+   * Open the shared worker form for editing one definition: the same
+   * fields the add form uses, populated from the stored row (name,
+   * agent, account, model, permission, placement), scrolled into
+   * view with the name selected. Saving writes the edited entry back
+   * at the definition's existing position.
+   */
+  const openWorkerEdit = (worker: BotSummary['workers'][number]): void => {
+    setSettingsError(null)
+    setEditingWorkerName(worker.name)
+    setEditingWorkerWasDefault(worker.name === defaultName)
+    setWorkerName(worker.name)
+    setWorkerAgent(worker.agent)
+    setWorkerAccount(worker.account)
+    setWorkerModel(
+      worker.model ? { id: worker.model, label: workerModelLabel(worker) } : null
+    )
+    setWorkerPermission(worker.permissionMode)
+    setWorkerPlacement(worker.placement)
+    setWorkerFormError(null)
+    requestAnimationFrame(() => {
+      const root = workerFormRef.current
+      root?.scrollIntoView({ block: 'center' })
+      const input = root?.querySelector<HTMLInputElement>('input')
+      input?.focus()
+      input?.select()
+    })
+  }
+
+  /** Discard the edit in flight and return the shared form to a clean add. */
+  const cancelWorkerEdit = (): void => {
+    setSettingsError(null)
+    resetWorkerForm(false)
+  }
+
+  /**
+   * Save the shared worker form (add or edit). Every failure keeps
+   * the form open with its input intact: the name-clash check runs
+   * before the IPC call, and a rejected save (main's validation, a
+   * stale account) surfaces inside the form instead of clearing it.
+   * When a renamed row was the default, the designation follows the
+   * new name — main clears `defaultWorker` when the old name
+   * vanishes, which would otherwise silently fall back to Bot
+   * inheritance. Existing sessions and dispatches keep the worker
+   * identity they started with; only later launches resolve the
+   * definition again.
+   */
+  const handleSaveWorker = async (): Promise<void> => {
+    if (!current || workerSaving) return
+    const name = workerName.trim()
+    if (!name) {
+      setWorkerFormError(translate('ワーカー名を入力してください。'))
       return
     }
+    if (workerNameTaken(current.workers, name, editingWorkerName)) {
+      setWorkerFormError(translate('同じ名前のワーカーがすでにあります。別の名前を指定してください。'))
+      return
+    }
+    if (invalidWorkerModel) {
+      setWorkerFormError(translate('モデル ID が無効です。空白や制御文字を含まない200文字以内の ID を入力してください。'))
+      return
+    }
+    if (!effectiveWorkerAccount) {
+      setWorkerFormError(translate('ワーカーに使うアカウントがありません。先にアカウントを作成してください。'))
+      return
+    }
+    const entry: WorkerDefinitionInput = {
+      name,
+      agent: workerAgent,
+      account: effectiveWorkerAccount,
+      model: workerModelId,
+      ...(workerAgent === 'opencode-go'
+        ? goWorkerPermission(workerPermission)
+        : { permissionMode: workerPermission }),
+      placement: workerPlacement
+    }
+    const nextWorkers = editingWorkerName
+      ? current.workers.some(
+          (worker) => worker.name === editingWorkerName || worker.name === name
+        )
+        ? current.workers.map((worker) =>
+            worker.name === editingWorkerName || worker.name === name
+              ? entry
+              : worker
+          )
+        : [...current.workers, entry]
+      : [...current.workers, entry]
+    setWorkerSaving(true)
+    setWorkerFormError(null)
     setSettingsError(null)
+    let workersSaved = false
     try {
-      await window.manta.setBotWorkers(current.name, [
-        ...current.workers,
-        {
-          name: workerName.trim(),
-          agent: workerAgent,
-          account: effectiveWorkerAccount,
-          model: workerModelId,
-          ...(workerAgent === 'opencode-go'
-            ? goWorkerPermission(workerPermission)
-            : { permissionMode: workerPermission }),
-          placement: workerPlacement
-        }
-      ])
-      setWorkerName('')
-      setWorkerModel(null)
-      if (workerAgent === 'opencode-go') setWorkerPermission('ask')
+      await window.manta.setBotWorkers(current.name, nextWorkers)
+      workersSaved = true
+      if (
+        editingWorkerName &&
+        editingWorkerWasDefault &&
+        defaultName !== name
+      ) {
+        await window.manta.setBotDefaultWorker(current.id, name)
+      }
+      if (editingWorkerName && dispatchWorker === editingWorkerName) {
+        setDispatchWorker('')
+      }
       await refresh()
+      resetWorkerForm(true)
     } catch (err) {
-      settingsFail(err)
+      // The definitions already landed (only the default follow-up
+      // failed): re-point the edit at the landed name so a retry
+      // rewrites that row instead of reading it as a name clash.
+      if (workersSaved && editingWorkerName) setEditingWorkerName(name)
+      setWorkerFormError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setWorkerSaving(false)
     }
   }
 
-  const changeGoWorkerPermission = async (name: string, value: string): Promise<void> => {
-    if (!current) return
+  /**
+   * Persist a new definition order (the keyboard move buttons and
+   * drag-and-drop share this path): the array order is the stored
+   * order, so saving the reordered list through setBotWorkers is
+   * what the settings list, the owner's dispatch picker and the
+   * bot's delegation prompt all read back. Names are untouched, so
+   * the default designation and existing dispatches keep resolving.
+   */
+  const persistWorkerOrder = async (
+    nextWorkers: BotSummary['workers']
+  ): Promise<void> => {
+    if (!current || workerSaving || workerReordering) return
+    setWorkerReordering(true)
     setSettingsError(null)
     try {
-      await window.manta.setBotWorkers(current.name, current.workers.map(worker => {
-        if (worker.name !== name || worker.agent !== 'opencode-go') return worker
-        const { goFullAccess: _full, goWorkspaceAccess: _workspace, ...rest } = worker
-        return { ...rest, ...goWorkerPermission(value) }
-      }))
+      await window.manta.setBotWorkers(current.name, nextWorkers)
       await refresh()
     } catch (err) {
       settingsFail(err)
+    } finally {
+      setWorkerReordering(false)
     }
+  }
+
+  const moveWorker = (name: string, delta: -1 | 1): void => {
+    if (!current) return
+    void persistWorkerOrder(moveWorkerBy(current.workers, name, delta))
   }
 
   const chooseDefaultWorker = async (name: string | null): Promise<void> => {
@@ -23909,13 +24329,15 @@ export default function App(): React.JSX.Element {
   }
 
   const handleRemoveWorker = async (workerName: string): Promise<void> => {
-    if (!current) return
+    if (!current || workerSaving || workerReordering) return
     setSettingsError(null)
     try {
       await window.manta.setBotWorkers(
         current.name,
         current.workers.filter((worker) => worker.name !== workerName)
       )
+      if (editingWorkerName === workerName) resetWorkerForm(false)
+      if (dispatchWorker === workerName) setDispatchWorker('')
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -24728,6 +25150,8 @@ export default function App(): React.JSX.Element {
 
   /** IME composition ownership for the composer (ported helper). */
   const ime = useImeEnterGestureOwnership()
+  const { liveComposition: mainLiveComposition, compositionHandlers: mainCompositionHandlers } =
+    useComposerComposition(ime.setComposing, setDraft)
 
   useEffect(() => {
     if (slashTrigger) {
@@ -25131,6 +25555,9 @@ export default function App(): React.JSX.Element {
         }),
         surface: 'worker',
         requestId: prompt.requestId,
+        workerId: prompt.workerId,
+        taskId: prompt.taskId,
+        workerName: prompt.workerName,
         approvalPrompt: {
           requestId: prompt.requestId,
           toolName: prompt.toolName,
@@ -25247,7 +25674,7 @@ export default function App(): React.JSX.Element {
         return handleScopedApproval(ask.botName, ask.requestId, decision)
       else if (ask.surface === 'home') return handleApproval(ask.requestId, decision)
       else if (ask.surface === 'worker')
-        return handleWorkerApproval(current.name, ask.requestId, decision)
+        return handleWorkerApproval(ask.botName ?? current.name, ask.requestId, decision)
       else return handleScopedApproval(current.name, ask.requestId, decision)
     },
     onAnswer: (ask, answers) => {
@@ -25256,7 +25683,7 @@ export default function App(): React.JSX.Element {
         void handleScopedAnswerQuestion(ask.botName, ask.requestId, answers)
       else if (ask.surface === 'home') void handleAnswerQuestion(ask.requestId, answers)
       else if (ask.surface === 'worker')
-        void handleWorkerAnswerQuestion(current.name, ask.requestId, answers)
+        void handleWorkerAnswerQuestion(ask.botName ?? current.name, ask.requestId, answers)
       else void handleScopedAnswerQuestion(current.name, ask.requestId, answers)
     },
     onDismiss: (ask) => {
@@ -25265,7 +25692,7 @@ export default function App(): React.JSX.Element {
         void handleScopedDismissQuestion(ask.botName, ask.requestId)
       else if (ask.surface === 'home') void handleDismissQuestion(ask.requestId)
       else if (ask.surface === 'worker')
-        void handleWorkerDismissQuestion(current.name, ask.requestId)
+        void handleWorkerDismissQuestion(ask.botName ?? current.name, ask.requestId)
       else void handleScopedDismissQuestion(current.name, ask.requestId)
     },
     onLogin: () => void handleLogin()
@@ -25347,6 +25774,42 @@ export default function App(): React.JSX.Element {
         questionPrompt: prompt,
         botName: prompt.botName
       })
+    // #61: the members' parked worker approvals lead the merged board
+    // the same way (the room's own panel asks above stay group-thread
+    // prompts). Each carries its owning bot, and the shared actions
+    // route by it; unlinked approvals still list here.
+    for (const member of bots.filter((bot) => group.memberBotIds.includes(bot.id))) {
+      for (const prompt of workerPrompts[member.name] ?? []) {
+        if (prompt.kind !== 'approval') continue
+        asks.push({
+          key: `worker:approval:${prompt.requestId}`,
+          kind: 'approval',
+          approval: true,
+          title: translate('ツールの使用許可：{toolName}{value}', {
+            toolName: prompt.toolName,
+            value: ''
+          }),
+          detail: translate('ワーカー「{workerName}」', {
+            workerName: prompt.workerName
+          }),
+          surface: 'worker',
+          requestId: prompt.requestId,
+          workerId: prompt.workerId,
+          taskId: prompt.taskId,
+          workerName: prompt.workerName,
+          approvalPrompt: {
+            requestId: prompt.requestId,
+            toolName: prompt.toolName,
+            summary: prompt.summary,
+            detail: prompt.detail,
+            ...(prompt.alwaysAllowLabel
+              ? { alwaysAllowLabel: prompt.alwaysAllowLabel }
+              : {})
+          },
+          botName: member.name
+        })
+      }
+    }
     return asks
   }
 
@@ -26286,6 +26749,12 @@ export default function App(): React.JSX.Element {
       />
     )
     const workerSelectClass = 'w-full min-w-0 data-[size=sm]:h-7 text-[13px]'
+    // Every registered row shares one anatomy: the name (with the
+    // default badge when selected), a one-line summary that
+    // truncates instead of wrapping beside the controls, and the
+    // same operations — drag or keyboard reorder, edit in the shared
+    // form below, default designation, delete. Permission choices
+    // and their explanations live only in that form, for every agent.
     const workerDefinitions = (
       <SettingsInsetGroup title={translate('登録済みのワーカー')}>
         {!defaultName && (
@@ -26293,63 +26762,145 @@ export default function App(): React.JSX.Element {
             {current.agent === 'opencode-go' ? translate('デフォルト未設定。OpenCode Go の派生ワーカーは Ask で動きます。') : translate('デフォルト未設定。指定がない場合は Bot のエージェント、アカウント、モデル、権限を継承します。')}
           </p>
         )}
-        {current.workers.map((worker) => (
-          <SettingsInsetRow
-            key={worker.name}
-            title={
-              <span className="flex items-center gap-2">
-                <span className="truncate" title={worker.name}>{worker.name}</span>
-                {worker.name === defaultName && (
-                  <span className="shrink-0 rounded-full bg-primary/10 px-2 text-xs text-primary">
-                    {translate('デフォルト')}
+        {current.workers.map((worker, workerIndex) => {
+          const detail = `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`
+          const busy = workerSaving || workerReordering
+          return (
+            <div
+              key={worker.name}
+              data-inset-row=""
+              data-worker-row={worker.name}
+              onDragOver={(event) => {
+                if (!dragWorkerName || dragWorkerName === worker.name) return
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                setWorkerDropName(worker.name)
+              }}
+              onDragLeave={() => {
+                setWorkerDropName((prev) => (prev === worker.name ? null : prev))
+              }}
+              onDrop={(event) => {
+                event.preventDefault()
+                const dragged =
+                  dragWorkerName || event.dataTransfer.getData('text/plain')
+                setDragWorkerName(null)
+                setWorkerDropName(null)
+                if (dragged && dragged !== worker.name) {
+                  void persistWorkerOrder(
+                    moveWorkerToIndex(current.workers, dragged, workerIndex)
+                  )
+                }
+              }}
+              className={cn(
+                workerDropName === worker.name &&
+                  dragWorkerName !== worker.name &&
+                  'bg-accent/60'
+              )}
+            >
+              <SettingsInsetRow
+                title={
+                  <span className="flex items-center gap-2">
+                    <span className="truncate" title={worker.name}>{worker.name}</span>
+                    {worker.name === defaultName && (
+                      <span className="shrink-0 rounded-full bg-primary/10 px-2 text-xs text-primary">
+                        {translate('デフォルト')}
+                      </span>
+                    )}
                   </span>
-                )}
-              </span>
-            }
-            wrapEnd
-            className={worker.agent === 'opencode-go' ? '[&>div:last-child]:min-w-0 [&>div:last-child]:max-w-64 @max-[420px]/bot-settings-view:[&>div:last-child]:max-w-full @max-[420px]/bot-settings-view:[&>div:last-child]:pl-0' : undefined}
-            detail={`${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
-            wrapDetail
-            end={
-              <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                {worker.agent === 'opencode-go' && (
-                  <div className="w-full min-w-0 space-y-1">
-                    <FormSelect
-                      aria-label={worker.name + ' · ' + translate('権限')}
-                      className={workerSelectClass}
-                      value={worker.permissionMode}
-                      options={goWorkerOptions()}
-                      onValueChange={value => void changeGoWorkerPermission(worker.name, value)}
-                    />
-                    {worker.goWorkspaceAccess && <p className="whitespace-normal text-xs leading-relaxed">{permissionModeDescriptions().workspace}</p>}
-                    {worker.goFullAccess && <p role="alert" className="whitespace-normal text-xs leading-relaxed text-destructive">{goFullWarning()}</p>}
+                }
+                wrapEnd
+                detail={<span title={detail}>{detail}</span>}
+                end={
+                  <div className="flex max-w-full flex-wrap items-center gap-1.5">
+                    <span
+                      draggable={!busy}
+                      data-worker-drag-handle={worker.name}
+                      title={translate('ドラッグして並べ替え')}
+                      onDragStart={(event) => {
+                        setDragWorkerName(worker.name)
+                        event.dataTransfer.setData('text/plain', worker.name)
+                        event.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onDragEnd={() => {
+                        setDragWorkerName(null)
+                        setWorkerDropName(null)
+                      }}
+                      className="flex size-6 cursor-grab items-center justify-center rounded-md text-muted-foreground active:cursor-grabbing"
+                    >
+                      <GripVertical className="size-3.5" />
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      aria-label={translate('{name}を上へ移動', { name: worker.name })}
+                      title={translate('上へ移動')}
+                      disabled={busy || workerIndex === 0}
+                      onClick={() => moveWorker(worker.name, -1)}
+                    >
+                      <ArrowUp className="size-3" />
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      aria-label={translate('{name}を下へ移動', { name: worker.name })}
+                      title={translate('下へ移動')}
+                      disabled={busy || workerIndex === current.workers.length - 1}
+                      onClick={() => moveWorker(worker.name, 1)}
+                    >
+                      <ArrowDown className="size-3" />
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => openWorkerEdit(worker)}
+                    >
+                      {translate('編集')}
+                    </Button>
+                    <Button size="xs" variant="secondary" disabled={busy}
+                      onClick={() => void chooseDefaultWorker(worker.name === defaultName ? null : worker.name)}
+                    >
+                      {worker.name === defaultName ? translate('Bot 継承に戻す') : translate('デフォルトに設定')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      disabled={busy}
+                      onClick={() => void handleRemoveWorker(worker.name)}
+                    >
+                      {translate('削除')}
+                    </Button>
                   </div>
-                )}
-                <Button size="xs" variant="secondary"
-                  onClick={() => void chooseDefaultWorker(worker.name === defaultName ? null : worker.name)}
-                >
-                  {worker.name === defaultName ? translate('Bot 継承に戻す') : translate('デフォルトに設定')}
-                </Button>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="text-muted-foreground"
-                  onClick={() => void handleRemoveWorker(worker.name)}
-                >
-                  {translate('削除')}
-                </Button>
-              </div>
-            }
-          />
-        ))}
+                }
+              />
+            </div>
+          )
+        })}
       </SettingsInsetGroup>
     )
-    const newWorkerForm = (
+    // The one worker form: adding and editing share every field.
+    // Editing opens it populated (see openWorkerEdit); its title,
+    // save label and cancel button follow the mode.
+    const workerFormNameTaken = workerNameTaken(
+      current.workers,
+      workerName.trim(),
+      editingWorkerName
+    )
+    const workerForm = (
       <SettingsInsetGroup
-        title={translate('ワーカーの新規追加')}
+        title={editingWorkerName ? translate('ワーカーを編集') : translate('ワーカーの新規追加')}
         foot={translate('ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。Ask のワーカーは、承認や質問が必要になると所有者に届けて回答を待ちます（待ち時間はそのタスクの実行時間内まで）。Auto はエージェント側のレビューが判断します。')}
       >
-        <div data-inset-row="" className="@container space-y-3 p-3">
+        <div
+          ref={workerFormRef}
+          data-inset-row=""
+          data-worker-form=""
+          data-worker-form-mode={editingWorkerName ? 'edit' : 'add'}
+          className="scroll-mt-3 @container space-y-3 p-3"
+        >
           <div className="grid grid-cols-1 gap-3 @min-[29rem]:grid-cols-2 @min-[42rem]:grid-cols-3">
             <label className="flex min-w-0 flex-col gap-1">
               <span className="text-xs text-muted-foreground">{translate('ワーカー名')}</span>
@@ -26359,6 +26910,11 @@ export default function App(): React.JSX.Element {
                 onChange={(e) => setWorkerName(e.target.value)}
                 maxLength={64}
               />
+              {workerFormNameTaken && (
+                <span role="alert" className="text-xs leading-relaxed text-destructive">
+                  {translate('同じ名前のワーカーがすでにあります。')}
+                </span>
+              )}
             </label>
             <label className="flex min-w-0 flex-col gap-1">
               <span className="text-xs text-muted-foreground">{translate('エージェント')}</span>
@@ -26368,6 +26924,7 @@ export default function App(): React.JSX.Element {
                 onValueChange={(value) => {
                   setWorkerAgent(value as AgentKind)
                   setWorkerAccount('')
+                  setWorkerModel(null)
                   setWorkerPermission('ask')
                 }}
                 options={AGENT_KINDS.map((kind) => ({
@@ -26383,6 +26940,7 @@ export default function App(): React.JSX.Element {
                 value={effectiveWorkerAccount}
                 onValueChange={(value) => {
                   setWorkerAccount(value)
+                  setWorkerModel(null)
                   if (workerAgent === 'opencode-go') setWorkerPermission('ask')
                 }}
                 disabled={workerAccounts.length === 0}
@@ -26437,11 +26995,13 @@ export default function App(): React.JSX.Element {
               />
             </label>
           </div>
-          {workerAgent === 'opencode-go' && workerPermission === 'workspace' && (
-            <p className="text-xs leading-relaxed">{permissionModeDescriptions().workspace}</p>
-          )}
-          {workerAgent === 'opencode-go' && workerPermission === 'full-access' && (
+          {workerAgent === 'opencode-go' && workerPermission === 'full-access' ? (
             <p role="alert" className="text-xs leading-relaxed text-destructive">{goFullWarning()}</p>
+          ) : (
+            <p className="text-xs leading-relaxed">{permissionModeDescriptions()[workerPermission]}</p>
+          )}
+          {workerFormError && (
+            <p role="alert" className="text-xs leading-relaxed text-destructive">{workerFormError}</p>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
             {!effectiveWorkerAccount && (
@@ -26451,13 +27011,23 @@ export default function App(): React.JSX.Element {
                 })}
               </p>
             )}
+            {editingWorkerName && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={workerSaving}
+                onClick={cancelWorkerEdit}
+              >
+                {translate('キャンセル')}
+              </Button>
+            )}
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => void handleAddWorker()}
-              disabled={!workerName.trim() || !effectiveWorkerAccount || invalidWorkerModel}
+              onClick={() => void handleSaveWorker()}
+              disabled={!workerName.trim() || !effectiveWorkerAccount || invalidWorkerModel || workerFormNameTaken || workerSaving}
             >
-              {translate('ワーカーを追加')}
+              {editingWorkerName ? translate('保存') : translate('ワーカーを追加')}
             </Button>
           </div>
         </div>
@@ -26478,7 +27048,7 @@ export default function App(): React.JSX.Element {
             }), orchestration?.maxWorkerDepth)}
         </SettingsInsetGroup>
         {workerDefinitions}
-        {newWorkerForm}
+        {workerForm}
       </div>
     )
 
@@ -28225,6 +28795,12 @@ export default function App(): React.JSX.Element {
                             project={shape}
                             onSave={(env, secrets) =>
                               handleSaveProjectEnv(project.name, env, secrets)
+                            }
+                          />
+                          <ProjectAccessEditor
+                            project={shape}
+                            onSave={(patch) =>
+                              handleSaveProjectAccess(project.name, patch)
                             }
                           />
                         </Fragment>
@@ -30665,11 +31241,11 @@ export default function App(): React.JSX.Element {
                     <div className="relative">
                       {chatBehavior.composerMarkdown && (
                         <ComposerBackdrop
-                          text={draft}
+                          text={mainLiveComposition?.text ?? draft}
                           metricsClassName="px-2 pt-1.5 text-sm"
                           barLeft={-5}
                           innerRef={composerBackdropInnerRef}
-                          className={mainComposing ? 'invisible' : undefined}
+                          composing={mainLiveComposition}
                         />
                       )}
                       <textarea
@@ -30712,14 +31288,7 @@ export default function App(): React.JSX.Element {
                       onSelect={(e) => {
                         setMainCaret(e.currentTarget.selectionStart ?? 0)
                       }}
-                      onCompositionStart={() => {
-                        ime.setComposing(true)
-                        setMainComposing(true)
-                      }}
-                      onCompositionEnd={() => {
-                        ime.setComposing(false)
-                        setMainComposing(false)
-                      }}
+                      {...mainCompositionHandlers}
                       onKeyDown={(e) => {
                         // IME: an Enter that belongs to a composition
                         // (confirming a conversion) must never send,
@@ -30888,7 +31457,7 @@ export default function App(): React.JSX.Element {
                       rows={2}
                       disabled={current.paused}
                       style={
-                        chatBehavior.composerMarkdown && !mainComposing
+                        chatBehavior.composerMarkdown
                           ? {
                               color: 'transparent',
                               caretColor: 'var(--chat-foreground-strong)'

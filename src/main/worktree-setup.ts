@@ -1,0 +1,292 @@
+import { spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  type Stats
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { seatbeltProfile, workspacePathGuards } from './seatbelt-profile'
+
+/**
+ * The owner-configured per-project worktree setup (issue #70).
+ *
+ * Orca 1.4.214 runs a repository's own `orca.yaml` scripts.setup (and
+ * local Hooks) when it cuts a worktree, with optional sequencing. Manta
+ * deliberately does NOT adopt the repository-originated command: an
+ * untrusted checkout must never gain host execution by being cloned.
+ * The command here comes only from the owner's project-settings edit
+ * (`setupCommand` in projects.ts, default empty), runs only against
+ * the fresh worktree it was configured for, once per successful command and worktree identity.
+ *
+ * Isolation: the command runs under Seatbelt with writes confined to
+ * the worktree, a scratch temp, and a persistent per-project cache
+ * home (npm/pnpm/yarn caches survive across worktrees, so dependency
+ * fetch is shared instead of repeated). External read grants are excluded
+ * from networked setup. No project env, no declared secrets,
+ * no MANTA_* CLI environment, and no network credentials are passed.
+ * Network itself is allowed for the setup run only — dependency
+ * fetch is its purpose, and the owner authored the command — while
+ * the ordinary workspace shell stays offline. If the sandbox cannot
+ * start, setup fails closed (the task fails); it never falls back to
+ * an unsandboxed run.
+ */
+
+export interface SetupRunRequest {
+  command: string
+  workdir: string
+  cacheHome: string
+  scratch: string
+}
+
+export interface SetupRunResult {
+  code: number | null
+  output: string
+  timedOut?: boolean
+}
+
+export type SetupRunner = (request: SetupRunRequest) => Promise<SetupRunResult>
+
+export interface SetupMarker {
+  commandHash: string
+  status: 'running' | 'done' | 'failed'
+  at: string
+  code?: number | null
+}
+
+export type SetupOutcome =
+  | { status: 'skipped' }
+  | { status: 'already-done' }
+  | { status: 'ran' }
+
+const DEFAULT_TIMEOUT_MS = 10 * 60_000
+const OUTPUT_TAIL_CAP = 64_000
+const MARKER_NAME = 'manta-setup.json'
+
+export function setupCommandHash(command: string): string {
+  return createHash('sha256').update(command).digest('hex')
+}
+
+function mantaHomeDir(): string {
+  return process.env['MANTA_HOME'] ?? join(homedir(), '.manta')
+}
+
+/**
+ * The shape every Manta linked worktree's administration directory
+ * has: `<repo>/.git/worktrees/<workdir basename>`. The marker must
+ * never be written wherever a hostile `.git` pointer claims the
+ * administration directory is, so anything else is refused.
+ */
+export function isSetupGitDir(gitDir: string, workdir: string): boolean {
+  const parts = gitDir.split('/').filter(Boolean)
+  const dotGit = parts.lastIndexOf('.git')
+  return dotGit >= 0 && parts.length === dotGit + 3 &&
+    parts[dotGit + 1] === 'worktrees' && parts[dotGit + 2] === basename(workdir)
+}
+
+/**
+ * The git administration directory for a linked worktree, parsed from
+ * its `.git` file. Returns null for a plain folder, a main checkout,
+ * or a pointer that does not land on the linked-worktree shape —
+ * setup is defined for real worker worktrees only.
+ */
+export function setupGitDir(workdir: string): string | null {
+  const dotGit = join(workdir, '.git')
+  let stat: Stats
+  try {
+    stat = lstatSync(dotGit)
+  } catch {
+    return null
+  }
+  if (!stat.isFile()) return null
+  try {
+    const text = readFileSync(dotGit, 'utf8').trim()
+    if (!text.startsWith('gitdir: ')) return null
+    const target = text.slice('gitdir: '.length).trim()
+    if (!target) return null
+    const gitDir = realpathSync.native(resolve(workdir, target))
+    return isSetupGitDir(gitDir, workdir) && statSync(gitDir).isDirectory() ? gitDir : null
+  } catch {
+    return null
+  }
+}
+
+function readSetupMarker(gitDir: string): SetupMarker | null {
+  const file = join(gitDir, MARKER_NAME)
+  if (!existsSync(file)) return null
+  try {
+    const stat = lstatSync(file)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8192) throw new Error()
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as SetupMarker
+    if (typeof parsed.commandHash !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.commandHash) ||
+        (parsed.status !== 'done' && parsed.status !== 'failed' && parsed.status !== 'running')) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function setupSatisfied(marker: SetupMarker | null, command: string): boolean {
+  return marker !== null && marker.status === 'done' &&
+    marker.commandHash === setupCommandHash(command)
+}
+
+function writeSetupMarker(gitDir: string, marker: SetupMarker): void {
+  const file = join(gitDir, MARKER_NAME)
+  const tmp = file + '.tmp-' + randomUUID()
+  writeFileSync(tmp, JSON.stringify(marker) + '\n', { mode: 0o600, flag: 'wx' })
+  renameSync(tmp, file)
+}
+
+function tailOutput(text: string): string {
+  return text.length > OUTPUT_TAIL_CAP ? text.slice(-OUTPUT_TAIL_CAP) : text
+}
+
+const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) => {
+  return new Promise<SetupRunResult>((resolvePromise) => {
+    if (/[{}\n\r]/.test(workdir) || /[{}\n\r]/.test(cacheHome) || /[{}\n\r]/.test(scratch)) {
+      throw new Error('Worktree setup: unsafe path.')
+    }
+    const { parameters, guards } = workspacePathGuards([workdir, cacheHome])
+    const profile = seatbeltProfile({
+      allowNetwork: true,
+      allowSymlinkCreate: true,
+      cacheWrite: true
+    }) + guards.join('\n')
+    const args = [
+      '-i',
+      'PATH=/opt/homebrew/bin:/usr/bin:/bin',
+      'HOME=' + cacheHome,
+      'TMPDIR=' + scratch,
+      'XDG_CACHE_HOME=' + join(cacheHome, '.cache'),
+      'npm_config_cache=' + join(cacheHome, '.npm'),
+      'OPENSSL_CONF=/dev/null',
+      '/usr/bin/sandbox-exec',
+      '-D', 'ROOT=' + workdir,
+      '-D', 'TEMP=' + scratch,
+      '-D', 'BASE=' + cacheHome,
+      '-D', 'CACHE=' + cacheHome,
+      ...parameters, '-p', profile,
+      '/bin/sh', '-ec', command
+    ]
+    let output = ''
+    let timedOut = false
+    const child = spawn('/usr/bin/env', args, {
+      cwd: workdir,
+      env: {},
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const collect = (chunk: Buffer) => {
+      output = tailOutput(output + chunk.toString('utf8'))
+    }
+    child.stdout?.on('data', collect)
+    child.stderr?.on('data', collect)
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      }
+    }, DEFAULT_TIMEOUT_MS)
+    child.once('error', (err) => {
+      clearTimeout(timer)
+      resolvePromise({ code: null, output: tailOutput(output + String(err)) })
+    })
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      resolvePromise({ code, output, ...(timedOut ? { timedOut: true } : {}) })
+    })
+  })
+}
+
+/**
+ * Run the project's setup command for `workdir` unless this exact
+ * command already completed here. Throws (failing the task before
+ * the agent starts) on any setup failure; the next task on the same
+ * worktree retries, because a failed/running marker never satisfies.
+ */
+export async function ensureWorktreeSetup(
+  project: { ref: string; setupCommand?: string },
+  workdir: string,
+  deps: { verifiedDir: string; run?: SetupRunner }
+): Promise<SetupOutcome> {
+  const command = project.setupCommand?.trim()
+  if (!command) return { status: 'skipped' }
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(project.ref)) {
+    throw new Error('Worktree setup: invalid project.')
+  }
+  let workdirReal: string
+  try {
+    workdirReal = realpathSync.native(workdir)
+    if (workdirReal !== workdir || !statSync(workdirReal).isDirectory() ||
+        lstatSync(workdirReal).isSymbolicLink()) {
+      throw new Error('Worktree setup: unsafe worktree.')
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Worktree setup:')) throw err
+    throw new Error('Worktree setup: unsafe worktree.')
+  }
+  const gitDir = setupGitDir(workdirReal)
+  if (!gitDir || gitDir !== deps.verifiedDir) {
+    throw new Error('Worktree setup: not a linked worktree.')
+  }
+  if (setupSatisfied(readSetupMarker(gitDir), command)) {
+    return { status: 'already-done' }
+  }
+  const projectDir = join(mantaHomeDir(), 'projects', project.ref)
+  const cacheHome = join(projectDir, 'setup-cache')
+  const hostRoot = realpathSync.native(mantaHomeDir())
+  const projects = join(hostRoot, 'projects')
+  for (const path of [projects, projectDir, cacheHome]) {
+    if (!existsSync(path)) mkdirSync(path, { mode: 0o700 })
+    if (realpathSync.native(path) !== path || !lstatSync(path).isDirectory()) {
+      throw new Error('Worktree setup: unsafe cache path.')
+    }
+  }
+  const scratch = mkdtempSync(join(realpathSync.native(tmpdir()), 'manta-setup-'))
+  const hash = setupCommandHash(command)
+  try {
+    writeSetupMarker(gitDir, { commandHash: hash, status: 'running', at: new Date().toISOString() })
+    const run = deps.run ?? defaultRunner
+    const result = await run({
+      command,
+      workdir: workdirReal,
+      cacheHome,
+      scratch
+    })
+    if (result.timedOut || result.code !== 0) {
+      const why = result.timedOut
+        ? 'timed out'
+        : `exit ${result.code ?? 'signal'}`
+      writeSetupMarker(gitDir, {
+        commandHash: hash,
+        status: 'failed',
+        at: new Date().toISOString(),
+        code: result.code
+      })
+      throw new Error(
+        `Worktree setup failed (${why})`
+      )
+    }
+    writeSetupMarker(gitDir, {
+      commandHash: hash,
+      status: 'done',
+      at: new Date().toISOString(),
+      code: 0
+    })
+    return { status: 'ran' }
+  } finally {
+    try { rmSync(scratch, { recursive: true, force: true }) } catch { /* scratch cleanup is best-effort */ }
+  }
+}

@@ -253,6 +253,18 @@ test('explicit home approval is used once without another prompt', { timeout: 30
   assert.equal(messages.length, 0)
 })
 
+test('a Bot-dropped approval suffix still uses the live grant once and asks nothing', { timeout: 30000 }, async t => {
+  const { f, messages, delegate, params } = await homeIntegration(t, true)
+  const dropped = params.body.split(' approved:')[0]
+  assert.notEqual(dropped, params.body)
+  await delegate({ body: dropped })
+  const done = await f.settled
+  assert.equal(done.status, 'done', done.errorMessage)
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.sha)
+  await assert.rejects(delegate(), /consumed/)
+  assert.equal(messages.length, 0)
+})
+
 test('stale home approvals do not fall back to a question or change Git', { timeout: 30000 }, async t => {
   const { f, bot, messages, delegate, params } = await homeIntegration(t, true)
   const { workers, repo, git, initial } = f

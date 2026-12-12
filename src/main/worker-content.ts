@@ -1,5 +1,6 @@
 // Bundled into Electron main from electron-vite's locked Babel dependencies.
 // Only parse source. Never load a checkout's compiler configuration or plugins.
+import { isUtf8 } from 'node:buffer'
 import { parse } from '@babel/parser'
 import { traverseFast, type Node } from '@babel/types'
 
@@ -66,7 +67,7 @@ function nonLiteralEnds(text: string, tsx: boolean): Set<number> {
 }
 
 export function sensitive(data: Buffer, secrets?: string[], file = ''): boolean {
-  if (data.includes(0) || secrets?.some(value => value && data.includes(value))) return true
+  if (!isUtf8(data) || data.includes(0) || secrets?.some(value => value && data.includes(value))) return true
   const text = data.toString('utf8')
   if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}/i.test(text)) return true
 

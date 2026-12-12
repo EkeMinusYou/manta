@@ -145,7 +145,7 @@ function grant(s: Scope): string[] | null {
   return rule.files
 }
 
-async function verify(s: Scope): Promise<{ dir: string; head: string }> {
+export async function verifyWorkerScope(s: Scope): Promise<{ dir: string; head: string }> {
   const base = s.child
     ? join(s.home, 'bots', s.folder, 'worktrees')
     : join(s.home, 'worktrees', s.botId)
@@ -208,12 +208,40 @@ function protectedPath(path: string): boolean {
     /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|cer|mobileprovision|sqlite3?|db|kubeconfig|tfstate|tfvars)$/i.test(path)
 }
 
-function permitted(file: string, dirty: Set<string>, rule: string[] | null): boolean {
-  if (!validPath(file) || protectedPath(file) || (rule && !rule.includes(file))) return false
+// A selected file that cannot be committed blocks the whole commit: a
+// partial commit would later integrate with required files missing. The
+// blocked files are named in the result (path and reason only, never
+// content), no receipt is issued, and the finished task's report is kept.
+type ExcludedFiles = Map<string, string[]>
+
+const BLOCKED_RECOVERY = 'Recovery: fix or remove the blocked files (omit them from an explicit files list), ' +
+  'keep each file at most 4 MiB with no secret or binary content, then request the commit again in a follow-up ' +
+  'task. Paths already changed before that task starts stay excluded as pre-existing, so rewrites of blocked ' +
+  'work under a new path are needed. All changes remain uncommitted in the worktree.'
+
+function excludeFile(excluded: ExcludedFiles, file: string, reason: string): void {
+  const list = excluded.get(reason)
+  if (list) list.push(file)
+  else excluded.set(reason, [file])
+}
+
+function excludedLines(excluded: ExcludedFiles): string[] {
+  return [...excluded.entries()].map(([reason, files]) =>
+    `Manta blocked files not committed (${reason}): ${JSON.stringify(files)}`)
+}
+
+// Name why a selected file cannot be committed (invalid or protected path,
+// outside the owner restriction, or a pre-existing change), instead of
+// rejecting the whole request.
+function ineligibleReason(file: string, candidates: Set<string>, dirty: Set<string>, rule: string[] | null): string | null {
+  if (!candidates.has(file)) return 'not a current change'
+  if (!validPath(file)) return 'invalid path'
+  if (protectedPath(file)) return 'protected path'
+  if (rule && !rule.includes(file)) return 'outside owner restriction'
   for (let p = file.toLowerCase(); p !== '.'; p = dirname(p)) {
-    if (dirty.has(p)) return false
+    if (dirty.has(p)) return 'pre-existing change'
   }
-  return true
+  return null
 }
 
 // The ticket lives in the host's run closure. No RPC accepts a checkout,
@@ -230,7 +258,7 @@ export function localCommitInstruction(marker: string, rule: string[] | null): s
   return [
     'Only if explicitly asked to commit and eligible changes are ready, request a host commit. Never stage or commit yourself. Do not ask again or open a gate for this request.',
     'The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths.',
-    `Pre-existing edits, ignored files, secrets and deletions are excluded.${restriction} Leave the index untouched.`,
+    `Pre-existing edits, ignored files, secrets and deletions are excluded. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
     'Report the request as pending. Never claim success before the receipt. The host processes it only after your turn ends successfully.',
     'For this request only, put the following on the last line of your final answer with a short subject, no Markdown and no trailing punctuation.',
     `${marker}{"message":"short subject"}`
@@ -243,7 +271,7 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
   let dirty: Set<string>
   try {
     rule = grant(s)
-    initial = await verify(s)
+    initial = await verifyWorkerScope(s)
     dirty = (await changes(s, initial.dir)).dirty
   } catch {
     return
@@ -257,35 +285,75 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
     async finish(text: string, active: () => boolean): Promise<string> {
       const line = text.trimEnd().split('\n').at(-1)!
       if (!line.startsWith(marker)) return text
-      check(line.length <= 32768, 'request too long')
-      const request = JSON.parse(line.slice(marker.length))
-      check(request && Object.keys(request).every(key => key === 'message' || key === 'files') &&
-        typeof request.message === 'string' && request.message.trim() && request.message.length <= 200 &&
-        request.message.search(ASCII_CONTROLS) === -1 && !sensitive(Buffer.from(request.message), s.secrets),
-        'invalid commit request')
-      policyUnchanged()
-      const { dir, head } = await verify(s)
-      check(active() && head === initial.head && dir === initial.dir, 'stale worker or HEAD')
-      const { candidates } = await changes(s, dir)
-      const explicit = request.files !== undefined
-      const files: string[] = explicit ? request.files :
-        [...candidates].filter(path => {
-          if (!permitted(path, dirty, rule)) return false
-          const stat = lstatSync(join(s.workdir, path))
-          return stat.isFile() && stat.nlink === 1
-        })
-      check(Array.isArray(files) && files.length > 0 && files.length <= 64 &&
-        new Set(files).size === files.length &&
-        files.every(path => candidates.has(path) && permitted(path, dirty, rule)), 'no eligible changes or invalid file selection')
-      const sha = await commit(s, dir, head, request.message, files, active, policyUnchanged)
-      record?.({ project: s.project, base: head, sha, files })
-      return text.slice(0, text.lastIndexOf(marker)) + 'Manta local commit ' + sha + '\n' + files.join('\n')
+      const prefix = text.slice(0, text.lastIndexOf(marker))
+      try {
+        check(line.length <= 32768, 'request too long')
+        const request = JSON.parse(line.slice(marker.length))
+        check(request && Object.keys(request).every(key => key === 'message' || key === 'files') &&
+          typeof request.message === 'string' && request.message.trim() && request.message.length <= 200 &&
+          request.message.search(ASCII_CONTROLS) === -1 && !sensitive(Buffer.from(request.message), s.secrets),
+          'invalid commit request')
+        policyUnchanged()
+        const { dir, head } = await verifyWorkerScope(s)
+        check(active() && head === initial.head && dir === initial.dir, 'stale worker or HEAD')
+        const { candidates } = await changes(s, dir)
+        const explicit = request.files !== undefined
+        const blockedResult = (excluded: ExcludedFiles): string =>
+          [prefix + 'Manta local commit blocked: no files were committed.', ...excludedLines(excluded), BLOCKED_RECOVERY].join('\n')
+        let files: string[]
+        if (explicit) {
+          check(Array.isArray(request.files) && request.files.length > 0 && request.files.length <= 64 &&
+            new Set(request.files).size === request.files.length &&
+            request.files.every((path: unknown) => typeof path === 'string'), 'invalid file selection')
+          const excluded: ExcludedFiles = new Map()
+          files = []
+          for (const path of request.files as string[]) {
+            const reason = ineligibleReason(path, candidates, dirty, rule)
+            if (reason) excludeFile(excluded, path, reason)
+            else files.push(path)
+          }
+          // An explicit list naming ineligible files blocks the whole
+          // commit instead of silently committing the rest.
+          if (excluded.size > 0) return blockedResult(excluded)
+        } else {
+          const excluded: ExcludedFiles = new Map()
+          files = []
+          for (const path of candidates) {
+            let reason = ineligibleReason(path, candidates, dirty, rule)
+            if (!reason) {
+              try {
+                const stat = lstatSync(join(s.workdir, path))
+                if (!stat.isFile() || stat.nlink !== 1) reason = 'unsafe or unreadable file'
+              } catch {
+                reason = 'unsafe or unreadable file'
+              }
+            }
+            // Pre-existing changes and paths outside the owner's grant never
+            // enter the implicit selection. A new unsafe path blocks the batch.
+            if (dirty.has(path.toLowerCase()) || (rule && !rule.includes(path))) continue
+            if (reason === 'pre-existing change') continue
+            if (reason) excludeFile(excluded, path, reason)
+            else files.push(path)
+          }
+          if (files.length > 64) excludeFile(excluded, '(batch)', 'more than 64 files')
+          if (excluded.size > 0 || files.length === 0) return blockedResult(excluded)
+        }
+        const outcome = await commit(s, dir, head, request.message, files, active, policyUnchanged)
+        const sha = outcome.sha
+        if (outcome.excluded.size > 0 || !sha) return blockedResult(outcome.excluded)
+        record?.({ project: s.project, base: head, sha, files: outcome.files })
+        return prefix + 'Manta local commit ' + sha + '\n' + outcome.files.join('\n')
+      } catch {
+        // A malformed request, stale policy or Git error must not discard
+        // the completed report or echo arbitrary command output.
+        return prefix + 'Manta could not confirm the local commit. Check the worktree and request status before retrying.'
+      }
     }
   }
 }
 
 async function commit(s: Scope, dir: string, head: string, message: string, files: string[],
-  active: () => boolean, policyUnchanged: () => void) {
+  active: () => boolean, policyUnchanged: () => void): Promise<{ sha: string | null; files: string[]; excluded: ExcludedFiles }> {
   const cwd = s.workdir
   // Pin Git to the verified administrative directory for the whole operation.
   // Never rediscover it via a writable .git file in the worker checkout.
@@ -300,36 +368,57 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
     checkIdle(dir)
     // Keep the real index locked and refuse pre-staged content.
     await run(['diff-index', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', head, '--'])
-    await run(['read-tree', head], undefined, tmp)
-    const updates: string[] = []
+    const inspected: { file: string; data: Buffer; mode: string }[] = []
+    const included: string[] = []
+    const excluded: ExcludedFiles = new Map()
     let size = 0
     for (const file of files) {
       const path = join(cwd, file)
-      for (let parent = dirname(path); parent !== cwd; parent = dirname(parent)) {
-        check(lstatSync(parent).isDirectory() && !existsSync(join(parent, '.git')), 'nested checkout or link')
+      let data: Buffer
+      try {
+        for (let parent = dirname(path); parent !== cwd; parent = dirname(parent)) {
+          check(lstatSync(parent).isDirectory() && !existsSync(join(parent, '.git')), 'nested checkout or link')
+        }
+        data = readRegular(path)
+      } catch {
+        excludeFile(excluded, file, 'unsafe, oversized or unreadable file')
+        continue
       }
-      const data = readRegular(path)
-      check(!sensitive(data, s.secrets, file), 'possible secret or binary file')
+      if (sensitive(data, s.secrets, file)) {
+        excludeFile(excluded, file, 'possible secret or binary file')
+        continue
+      }
+      if (size + data.length > 16 * 1024 * 1024) {
+        excludeFile(excluded, file, 'commit size limit exceeded')
+        continue
+      }
       size += data.length
-      check(size <= 16 * 1024 * 1024, 'commit too large')
-      const blob = (await run(['hash-object', '-w', '--no-filters', '--stdin'], data)).trim()
       const mode = (lstatSync(path).mode & 0o100) ? '100755' : '100644'
+      inspected.push({ file, data, mode })
+    }
+    // Inspect the entire batch before creating even the first Git object.
+    if (excluded.size > 0) return { sha: null, files: [], excluded }
+    await run(['read-tree', head], undefined, tmp)
+    const updates: string[] = []
+    for (const { file, data, mode } of inspected) {
+      const blob = (await run(['hash-object', '-w', '--no-filters', '--stdin'], data)).trim()
       updates.push(mode + ' ' + blob + '\t' + file + '\0')
+      included.push(file)
     }
     await run(['update-index', '-z', '--index-info'], Buffer.from(updates.join('')), tmp)
     const tree = (await run(['write-tree'], undefined, tmp)).trim()
     const changed = (await run(['diff-tree', '--no-renames', '--no-ext-diff', '--no-textconv',
       '-r', '--name-only', '-z', head, tree])).split('\0').filter(Boolean)
-    check(changed.length === files.length && changed.every(path => files.includes(path)), 'empty or unexpected tree change')
+    check(changed.length === included.length && changed.every(path => included.includes(path)), 'empty or unexpected tree change')
     const sha = (await run(['commit-tree', tree, '-p', head], Buffer.from(message + '\n'))).trim()
     writeFileSync(fd, readFileSync(tmp))
-    const latest = await verify(s)
+    const latest = await verifyWorkerScope(s)
     policyUnchanged()
     check(active() && latest.head === head, 'stale worker or HEAD')
     await run(['update-ref', '--no-deref', 'refs/heads/' + s.branch, sha, head])
     renameSync(lock, index)
     installed = true
-    return sha
+    return { sha, files: included, excluded }
   } finally {
     closeSync(fd)
     if (!installed) unlinkSync(lock)
@@ -353,7 +442,7 @@ export async function verifyLocalIntegration(
   s: Scope, receipt: LocalCommitReceipt
 ): Promise<string> {
   const { base, sha, files } = receipt
-  const { dir, head } = await verify(s)
+  const { dir, head } = await verifyWorkerScope(s)
   const common = join(s.root, '.git')
   const run = (args: string[]) => git(s.root, args)
   check(receipt.project === s.project && head === sha && /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(base) &&
@@ -377,7 +466,7 @@ export async function verifyLocalIntegration(
     const tracked = await git(cwd, ['ls-files', '-v', '-z'])
     check(tracked.split('\0').every(row => !row || row.startsWith('H ')), 'unsupported index flags')
   }
-  const latest = await verify(s)
+  const latest = await verifyWorkerScope(s)
   check(latest.head === sha && await localMainHead(s.root) === base &&
     (await run(['symbolic-ref', 'HEAD'])).trim() === 'refs/heads/main' &&
     readRegular(join(common, 'HEAD')).toString().trim() === 'ref: refs/heads/main',
@@ -410,7 +499,7 @@ export async function checkIntegrationContent(
     const hash = createHash(sha.length === 40 ? 'sha1' : 'sha256')
       .update('blob ' + data.length + '\0').update(data).digest('hex')
     check(hash === oid && bytes <= 16 * 1024 * 1024 && data.length <= 4 * 1024 * 1024 &&
-      !sensitive(data, s.secrets, file), 'changed, oversized or sensitive content')
+      !sensitive(data, s.secrets, file), 'changed, oversized or sensitive content: ' + file)
     if (mode === '644') changed.set(file, data)
   }
   if (key === undefined) return
@@ -428,7 +517,7 @@ export async function checkIntegrationContent(
   }
   const passed = await testLocalTypescript(changed, async (revision, path) => {
     const data = await gitBytes(s.root, ['cat-file', 'blob', (revision === 'sha' ? sha : base) + ':' + path])
-    check(!sensitive(data, s.secrets, path), 'sensitive fixture')
+    check(!sensitive(data, s.secrets, path), 'sensitive fixture: ' + path)
     return data
   })
   if (passed) return 'typescript'
@@ -450,7 +539,7 @@ export async function integrateLocalCommit(
 // Provide a bounded read-only index snapshot for workspace_diff. Never
 // mount the repository's object database, config or admin paths in a tool.
 export async function goWorkspaceIndex(s: Scope): Promise<Map<string, Buffer>> {
-  const { dir } = await verify(s)
+  const { dir } = await verifyWorkerScope(s)
   const args = ['--git-dir=' + dir, '--work-tree=' + s.workdir]
   const entries = (await git(s.workdir, [...args, 'ls-files', '--stage', '-z']))
     .split('\0').map(row => /^100(?:644|755) ([a-f0-9]{40,64}) 0\t(.+)$/.exec(row))

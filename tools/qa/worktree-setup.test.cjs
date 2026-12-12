@@ -1,0 +1,216 @@
+// node --test tools/qa/worktree-setup.test.cjs
+// Issue #70: owner-configured project setup + external read-only dirs
+// at the registry, and the once-per-worktree setup runner contract.
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const { homedir, tmpdir } = require('node:os')
+const { join } = require('node:path')
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'manta-setup-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const home = join(dir, 'manta')
+  fs.mkdirSync(home, { recursive: true })
+  process.env.MANTA_HOME = home
+  const projectPath = join(dir, 'project')
+  const extDir = join(dir, 'ext-docs')
+  fs.mkdirSync(projectPath)
+  fs.mkdirSync(extDir)
+  fs.writeFileSync(join(extDir, 'doc.md'), 'doc\n')
+  const electron = join(dir, 'electron.cjs')
+  fs.writeFileSync(electron, 'module.exports = { app: { getLocale: () => "ja-JP" } }')
+  const load = require('jiti').createJiti(__filename, { fsCache: false, alias: { electron } })
+  return {
+    dir, home, projectPath, extDir,
+    projects: load('../../src/main/projects.ts'),
+    setup: load('../../src/main/worktree-setup.ts')
+  }
+}
+
+function linkedWorktree(base) {
+  const gitDir = join(base, 'repo', '.git', 'worktrees', 'wk-test')
+  const workdir = join(base, 'wk-test')
+  fs.mkdirSync(gitDir, { recursive: true })
+  fs.mkdirSync(workdir, { recursive: true })
+  fs.writeFileSync(join(workdir, '.git'), 'gitdir: ' + gitDir + '\n')
+  return { gitDir, workdir }
+}
+
+test('setup command and external dirs save, read back and clear', t => {
+  const { projects, projectPath, extDir } = fixture(t)
+  const created = projects.createProject({ path: projectPath, displayName: 'Demo' })
+  assert.equal(created.setupCommand, undefined)
+  assert.equal(created.externalReadDirs, undefined)
+  const updated = projects.updateProject(created.name, {
+    setupCommand: '  npm ci && npm run build  ',
+    externalReadDirs: [extDir, extDir]
+  })
+  assert.equal(updated.setupCommand, 'npm ci && npm run build')
+  assert.deepEqual(updated.externalReadDirs, [extDir])
+  const ref = projects.projectRefOf(projects.getProject(created.name))
+  assert.equal(ref.setupCommand, 'npm ci && npm run build')
+  assert.deepEqual(ref.externalReadDirs, [extDir])
+  const cleared = projects.updateProject(created.name, { setupCommand: ' ', externalReadDirs: [] })
+  assert.equal(cleared.setupCommand, undefined)
+  assert.equal(cleared.externalReadDirs, undefined)
+})
+
+test('invalid setup and external dirs are refused at save time', t => {
+  const { dir, projects, projectPath, extDir } = fixture(t)
+  const created = projects.createProject({ path: projectPath, displayName: 'Demo' })
+  const file = join(dir, 'a-file')
+  fs.writeFileSync(file, 'x')
+  assert.throws(() => projects.updateProject(created.name, { setupCommand: 'x'.repeat(4001) }), /4000/)
+  assert.throws(() => projects.updateProject(created.name, { setupCommand: 'a\u0001b' }), /4000/)
+  for (const bad of ['relative/path', '/', homedir(), join(dir, 'missing'), file,
+      join(dir, 'manta'), join(dir, 'manta', 'projects')]) {
+    assert.throws(
+      () => projects.updateProject(created.name, { externalReadDirs: [bad] }),
+      /External read directory/, bad)
+  }
+  assert.throws(
+    () => projects.updateProject(created.name, { externalReadDirs: Array(17).fill(extDir) }),
+    /at most 16/)
+  // A hand-edited record reads back with invalid entries dropped.
+  const projectFile = join(projects.projectDir(created.name), 'project.json')
+  const raw = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  raw.setupCommand = 123
+  raw.externalReadDirs = ['relative', extDir]
+  fs.writeFileSync(projectFile, JSON.stringify(raw))
+  const read = projects.getProject(created.name)
+  assert.equal(read.setupCommand, undefined)
+  assert.deepEqual(read.externalReadDirs, [extDir])
+})
+
+test('setup runs once per worktree identity and retries after failure', async t => {
+  const { dir, setup } = fixture(t)
+  const { gitDir, workdir } = linkedWorktree(join(dir, 'trees'))
+  const calls = []
+  const ok = async (req) => { calls.push(req); return { code: 0, output: 'done' } }
+  // No command configured: zero runs even on a real worktree.
+  assert.deepEqual(await setup.ensureWorktreeSetup({ ref: 'demo' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'skipped' })
+  assert.equal(calls.length, 0)
+  const first = await setup.ensureWorktreeSetup(
+    { ref: 'demo', setupCommand: 'npm ci', externalReadDirs: [] }, workdir, { verifiedDir: gitDir, run: ok })
+  assert.deepEqual(first, { status: 'ran' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].command, 'npm ci')
+  assert.equal(calls[0].workdir, workdir)
+  assert.match(calls[0].cacheHome, /projects[/\\]demo[/\\]setup-cache$/)
+  const marker = JSON.parse(fs.readFileSync(join(gitDir, 'manta-setup.json'), 'utf8'))
+  assert.equal(marker.status, 'done')
+  assert.equal(marker.commandHash, setup.setupCommandHash('npm ci'))
+  // Reuse and resume: same command, same tree — never re-run.
+  assert.deepEqual(await setup.ensureWorktreeSetup(
+    { ref: 'demo', setupCommand: 'npm ci' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'already-done' })
+  assert.equal(calls.length, 1)
+  // A changed command is a new identity and runs again.
+  assert.deepEqual(await setup.ensureWorktreeSetup(
+    { ref: 'demo', setupCommand: 'npm run build' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'ran' })
+  assert.equal(calls.length, 2)
+})
+
+test('a failed setup fails the task and the next attempt retries', async t => {
+  const { dir, setup } = fixture(t)
+  const { gitDir, workdir } = linkedWorktree(join(dir, 'trees'))
+  let calls = 0
+  const failing = async () => { calls++; return { code: 3, output: 'boom output' } }
+  await assert.rejects(
+    setup.ensureWorktreeSetup({ ref: 'demo', setupCommand: 'false' }, workdir, { verifiedDir: gitDir, run: failing }),
+    /Worktree setup failed \(exit 3\)$/)
+  const marker = JSON.parse(fs.readFileSync(join(gitDir, 'manta-setup.json'), 'utf8'))
+  assert.equal(marker.status, 'failed')
+  assert.equal(marker.code, 3)
+  assert.ok(!JSON.stringify(marker).includes('boom output'))
+  const recovered = await setup.ensureWorktreeSetup(
+    { ref: 'demo', setupCommand: 'false' }, workdir,
+    { verifiedDir: gitDir, run: async () => { calls++; return { code: 0, output: '' } } })
+  assert.deepEqual(recovered, { status: 'ran' })
+  assert.equal(calls, 2)
+})
+
+test('the marker gitdir must have the linked-worktree shape', async t => {
+  const { dir, setup } = fixture(t)
+  assert.equal(setup.isSetupGitDir('/r/.git/worktrees/wk-1', '/w/wk-1'), true)
+  assert.equal(setup.isSetupGitDir('/r/.git/worktrees/other', '/w/wk-1'), false)
+  assert.equal(setup.isSetupGitDir('/tmp/elsewhere', '/w/wk-1'), false)
+  assert.equal(setup.isSetupGitDir('/r/.git', '/w/wk-1'), false)
+  const base = join(dir, 'trees')
+  const gitDir = join(base, 'repo', '.git', 'worktrees', 'wk-test')
+  const elsewhere = join(base, 'elsewhere')
+  const workdir = join(base, 'wk-test')
+  fs.mkdirSync(elsewhere, { recursive: true })
+  fs.mkdirSync(workdir, { recursive: true })
+  fs.writeFileSync(join(workdir, '.git'), 'gitdir: ' + elsewhere + '\n')
+  let called = false
+  await assert.rejects(
+    setup.ensureWorktreeSetup({ ref: 'demo', setupCommand: 'true' }, workdir,
+      { verifiedDir: gitDir, run: async () => { called = true; return { code: 0, output: '' } } }),
+    /not a linked worktree/)
+  assert.equal(called, false)
+  assert.equal(fs.existsSync(join(elsewhere, 'manta-setup.json')), false)
+})
+
+test('setup refuses a plain folder instead of running in place', async t => {
+  const { dir, setup } = fixture(t)
+  const gitDir = join(dir, 'unused')
+  const plain = join(dir, 'plain')
+  fs.mkdirSync(plain)
+  let called = false
+  await assert.rejects(
+    setup.ensureWorktreeSetup({ ref: 'demo', setupCommand: 'true' }, plain,
+      { verifiedDir: gitDir, run: async () => { called = true; return { code: 0, output: '' } } }),
+    /not a linked worktree/)
+  assert.equal(called, false)
+})
+
+test('a different linked tree with a plausible name cannot receive the marker', async t=>{
+  const {dir,setup}=fixture(t)
+  const {workdir,gitDir}=linkedWorktree(join(dir,'a'))
+  const other=linkedWorktree(join(dir,'b'))
+  fs.writeFileSync(join(workdir,'.git'),'gitdir: '+other.gitDir+'\n')
+  await assert.rejects(setup.ensureWorktreeSetup({ref:'demo',setupCommand:'true'},workdir,
+    {verifiedDir:gitDir,run:async()=>assert.fail('wrong tree')}),/not a linked worktree/)
+  assert.equal(fs.existsSync(join(other.gitDir,'manta-setup.json')),false)
+})
+
+test('networked Setup has no external grants, no host environment, no Git access or outside writes',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, async t=>{
+  const {dir,setup,extDir}=fixture(t)
+  const {workdir,gitDir}=linkedWorktree(join(dir,'local'))
+  fs.writeFileSync(join(workdir,'orca.yaml'),'scripts:\n  setup: touch untrusted\n')
+  fs.writeFileSync(join(workdir,'ordinary.txt'),'ghp_'+'X'.repeat(29))
+  const command=[
+    'test -z "$MANTA_HOME"',
+    'if cat .git; then exit 41; fi',
+    'if cat ordinary.txt; then exit 44; fi',
+    'if cat "'+join(extDir,'doc.md')+'"; then exit 42; fi',
+    'if touch "'+join(extDir,'bad')+'"; then exit 43; fi',
+    'echo ready > prepared'
+  ].join('\n')
+  const project={ref:'demo',setupCommand:command,externalReadDirs:[extDir]}
+  assert.equal((await setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir})).status,'ran')
+  assert.equal(fs.readFileSync(join(workdir,'prepared'),'utf8'),'ready\n')
+  assert.equal(fs.existsSync(join(workdir,'untrusted')),false)
+  assert.equal((await setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir})).status,'already-done')
+})
+
+test('interrupted setup retries, rejects a cache alias and refuses a timeout even with exit zero',async t=>{
+  const {dir,home,setup,extDir}=fixture(t)
+  const {workdir,gitDir}=linkedWorktree(join(dir,'interrupted'))
+  const project={ref:'demo',setupCommand:'custom'}
+  const marker=join(gitDir,'manta-setup.json')
+  fs.writeFileSync(marker,JSON.stringify({commandHash:setup.setupCommandHash('custom'),status:'running'}))
+  const cache=join(home,'projects','demo','setup-cache')
+  fs.mkdirSync(join(home,'projects','demo'),{recursive:true})
+  fs.symlinkSync(extDir,cache)
+  await assert.rejects(setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir,
+    run:async()=>assert.fail('cache alias')}),/unsafe cache/)
+  fs.unlinkSync(cache)
+  await assert.rejects(setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir,
+    run:async()=>({code:0,output:'restricted',timedOut:true})}),/timed out/)
+  assert.equal(JSON.parse(fs.readFileSync(marker)).status,'failed')
+  assert.equal((await setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir,
+    run:async()=>({code:0,output:''})})).status,'ran')
+})

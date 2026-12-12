@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { rolldown } from 'rolldown'
 
-const root = process.cwd()
+const source = process.cwd()
+const root = execFileSync('/usr/bin/git', ['rev-parse','--show-toplevel'], {encoding:'utf8'}).trim()
 const sha = execFileSync('/usr/bin/git', ['rev-parse','HEAD'], {encoding:'utf8'}).trim()
 const base = execFileSync('/usr/bin/git', ['rev-parse','HEAD^'], {encoding:'utf8'}).trim()
 const preview = 'src/renderer/src/lib/command-preview.ts'
@@ -24,7 +25,7 @@ const snapshots = [modified,broken].map(source => {
   const oid = objectId('blob',source)
   return {oid,source,sha:objectId('commit',base+' '+oid)}
 })
-const home = mkdtempSync(join(root, '.home-integration-'))
+const home = mkdtempSync(join(source, '.home-integration-'))
 process.env.MANTA_HOME = home
 after(() => rmSync(home, { recursive: true, force: true }))
 const bundle = await rolldown({
@@ -42,6 +43,10 @@ const bundle = await rolldown({
         const marker = '  const pending = execute('
         assert.ok(code.includes(marker))
         return code.replace(marker, () => `
+          // The successful catalog fixture must not depend on whether HEAD deleted
+          // keys relative to HEAD^. Use an unchanged committed dictionary as its base.
+          if (args[0] === 'cat-file' && args[2] === '${base}:src/shared/locale-data.ts')
+            args[2] = '${sha}:src/shared/locale-data.ts'
           for (const snapshot of ${JSON.stringify(snapshots)}) {
             if (args[0] === 'ls-tree' && args[2] === snapshot.sha)
               return Buffer.from('100644 blob '+snapshot.oid+'\\t${preview}\\0')
@@ -52,9 +57,10 @@ const bundle = await rolldown({
         ` + marker)
       }
       if (id === '\0simulated') return `
-        export { checkIntegrationContent } from ${JSON.stringify(join(root, 'src/main/worker-git.ts'))}
+        export { checkIntegrationContent } from ${JSON.stringify(join(source, 'src/main/worker-git.ts'))}
         export function localMainHead() { return '${base}' }
         export function verifyWorkerTree() {}
+        export function verifyWorkerScope() { throw Error('unexpected setup') }
         export function goWorkspaceIndex() { throw Error('unexpected Go workspace grant') }
         export function verifyLocalIntegration() { return 'policy' }
         export function integrateLocalCommit(scope, receipt, active, policy) {
@@ -170,7 +176,7 @@ test('dismissal, expiry, changed target, other bot and reused selections fail cl
   }
 })
 
-test('quotes, notifications and preview IDs cannot authorize delegation, denial invalidates old grants', async () => {
+test('quotes, notifications and preview IDs cannot authorize delegation; a dropped suffix still consumes the live approval once', async () => {
   const { manager, pick, prompts, done } = fixture()
   const command = '/integrate-local ' + id + ' main ' + sha
   for (const prefix of ['> ', '[Manta] ', '承認済み ']) {
@@ -182,6 +188,21 @@ test('quotes, notifications and preview IDs cannot authorize delegation, denial 
   await assert.rejects(delegate(body + ' approved:' + selection), /consumed/)
   let approved
   await manager.sendHomeIntegration(bot, command, text => { approved = text.match(/approved:[\da-f-]+/)[0] })
+  // The Bot dropped the host-supplied suffix: the live grant for exactly
+  // this target is consumed instead of asking the owner a second time.
+  await delegate(body)
+  assert.equal((await done).status, 'done')
+  assert.deepEqual(prompts, [])
+  assert.throws(() => manager.integrateHomeChoice(bot, selection))
+  await assert.rejects(delegate(body + ' ' + approved), /consumed/)
+  assert.deepEqual(prompts, [])
+})
+
+test('denial of the one card invalidates old grants and choices', async () => {
+  const { manager, pick, prompts, done } = fixture()
+  const delegate = body => manager.sendToWorker(bot, id, body, {sentBy:'bot',coordinator:'home'})
+  const body = '/integrate-local main ' + sha
+  const selection = await pick()
   await delegate(body)
   for (let i=0; !prompts.length && i<100; i++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(prompts.length, 1)
@@ -189,6 +210,45 @@ test('quotes, notifications and preview IDs cannot authorize delegation, denial 
   assert.equal((await done).status, 'failed')
   assert.equal(manager.integrating.has(root), false, 'release the project before publishing failure')
   assert.throws(() => manager.integrateHomeChoice(bot, selection))
+  await assert.rejects(delegate(body + ' approved:00000000-0000-0000-0000-000000000001'), /consumed/)
+  assert.equal(prompts.length, 1)
+})
+
+test('an expired approval never rescues a dropped suffix and a supplied expired reference rejects', async () => {
+  for (const supplied of [false, true]) {
+    const { manager, prompts, done } = fixture()
+    const delegate = body => manager.sendToWorker(bot, id, body, {sentBy:'bot',coordinator:'home'})
+    const body = '/integrate-local main ' + sha
+    let approved
+    await manager.sendHomeIntegration(bot, '/integrate-local ' + id + ' main ' + sha,
+      text => { approved = text.match(/approved:[\da-f-]+/)[0] })
+    for (const grant of manager.homeIntegrations.values()) grant.expires = Date.now() - 1
+    if (supplied) {
+      await assert.rejects(delegate(body + ' ' + approved), /consumed/)
+      assert.deepEqual(prompts, [])
+      continue
+    }
+    await delegate(body)
+    for (let i=0; !prompts.length && i<100; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(prompts.length, 1, 'omitted suffix with an expired grant asks once, never uses it')
+    assert.equal(manager.respondApproval(prompts[0].requestId, 'deny'), true)
+    assert.equal((await done).status, 'failed')
+  }
+})
+
+test('a target change after issuance misses the rescue and asks once instead', async () => {
+  const { manager, prompts, done } = fixture()
+  const delegate = body => manager.sendToWorker(bot, id, body, {sentBy:'bot',coordinator:'home'})
+  const body = '/integrate-local main ' + sha
+  let approved
+  await manager.sendHomeIntegration(bot, '/integrate-local ' + id + ' main ' + sha,
+    text => { approved = text.match(/approved:[\da-f-]+/)[0] })
+  setWorker({latestTaskId:'w-20261212001000-9999', localCommitTaskId:'w-20261212001000-9999'})
+  await delegate(body)
+  for (let i=0; !prompts.length && i<100; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(prompts.length, 1, 'changed target must not consume the old grant')
+  assert.equal(manager.respondApproval(prompts[0].requestId, 'deny'), true)
+  assert.equal((await done).status, 'failed')
   await assert.rejects(delegate(body + ' ' + approved), /consumed/)
   assert.equal(prompts.length, 1)
 })
@@ -354,7 +414,7 @@ test('isolated TS runner checks the reviewed base cases on each covered source f
 })
 
 test('combined dock and progress still pass with the reviewed expanded baseline suites', async () => {
-  const read = (_, path) => readFileSync(join(root, path))
+  const read = (_, path) => readFileSync(join(source, path))
   for (const file of ['src/shared/worker-dock.ts', 'src/renderer/src/lib/worker-progress.ts']) {
     assert.equal(await testLocalTypescript(new Map([[file, read('sha', file)]]), read), true, file)
   }

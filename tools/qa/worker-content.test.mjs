@@ -60,9 +60,18 @@ test('hardcoded, ambiguous and malformed input stays blocked', () => {
     '// ' + indexed('token'),
     'const text = ' + JSON.stringify(indexed('token'))
   ]) assert.equal(blocked(source), true)
+  // Only TS/TSX have a reviewed AST allowance. Other formats fail closed.
+  for (const file of ['sample.js', 'sample.jsx', 'sample.mjs', 'sample.cjs']) {
+    assert.equal(blocked(indexed('token'), file), true)
+    assert.equal(blocked(conditional(), file), true)
+    assert.equal(blocked('const ' + 'pass' + 'word = ' + JSON.stringify(synthetic), file), true)
+    assert.equal(blocked(indexed('token').replace("''", JSON.stringify(synthetic)), file), true)
+    assert.equal(blocked(indexed('token') + ' +', file), true)
+  }
 })
 
 test('scan the full buffer independently for each protection', () => {
+  assert.equal(sensitive(Buffer.from([0xff,0x80]), [], 'photo.bin'), true)
   const source = indexed('token')
   assert.equal(blocked(source, 'sample.ts', ['tokens[index]']), true)
   const assignment = 'const password = ' + JSON.stringify(synthetic)

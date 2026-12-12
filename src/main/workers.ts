@@ -1,12 +1,13 @@
 import { goWorkspace } from './opencode-workspace'
 import { goToolOnce } from './opencode-permission'
+import { ensureWorktreeSetup } from './worktree-setup'
 import { testPublicKey } from './integration-tests'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
   checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
-  verifyLocalIntegration, verifyWorkerTree, workerTreeMaintenance
+  verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -980,7 +981,8 @@ export interface WorkerPromptChannel {
 interface RunOptions {
   brief: string
   goWorkspaceBase?: Map<string, Buffer> | null
-  onWorkspaceFallback?: () => void
+  /** The bound project's owner-configured external read-only directories (#70). */
+  externalReadDirs?: string[]
   agent: AgentKind
   account: string
   model: string | null
@@ -1939,8 +1941,12 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   }
   const watch: ChildWatch = { child: null }
   const workspace = go && opts.goWorkspaceBase !== undefined
-    ? goWorkspace(opts.cwd, goAccountHome(opts.account), undefined, opts.goWorkspaceBase) : null
-  if (workspace && !workspace.available) opts.onWorkspaceFallback?.()
+    ? goWorkspace(opts.cwd, goAccountHome(opts.account), undefined, opts.goWorkspaceBase,
+        opts.externalReadDirs ?? []) : null
+  if (workspace && !workspace.available) {
+    workspace.close()
+    throw new Error(t('Workspace access の隔離を開始できません（{reason}）。実行を停止しました。設定を確認してください。', { reason: workspace.reason }))
+  }
   const cwd = workspace?.cwd ?? opts.cwd
   const env = workspace?.env ?? runEnv(opts)
   const child = spawn(binary, args, {
@@ -2039,6 +2045,10 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
             const optionId = goToolOnce(sessionId, request, toolCall, options)
             if (optionId) return pick({ optionId })
           }
+          // No Ask auto-allow for builtin tools (issue #70, revised):
+          // builtins run unsandboxed in the CLI process, so every
+          // Ask-mode call parks with the owner below. Runtime-guaranteed
+          // reads exist only on the Workspace access MCP path.
           if (!go && opts.permissionMode === 'full-access') return pick(allowOnce ?? allowAlways)
           if (!go && opts.permissionMode === 'accept-edits' && vocab.ruleToolName === 'Edit') {
             const pickEdit = allowOnce ?? allowAlways
@@ -3427,9 +3437,33 @@ export class WorkerManager {
     const [, sha, key] = match
     // Consume before any async work. An invalid reference must never fall
     // back to a fresh question, even after expiry or process restart.
-    const grant = choice ?? this.homeIntegrations.get(key)
+    let grant = choice ?? this.homeIntegrations.get(key)
     if (key) this.homeIntegrations.delete(key)
     const receipt = this.integrationTarget(bot, worker, sha, home)
+    // The Bot relays the owner's Home directive as free text and can drop
+    // the approved:<id> suffix (the missing-ID route). When no reference
+    // was supplied, a live grant issued for exactly this target IS that
+    // directive: consume it here, once, instead of asking the owner a
+    // second time. A supplied reference is never rescued this way — an
+    // invalid, expired or consumed one rejects below and never becomes
+    // a card. With no matching live grant this stays an ordinary
+    // delegation, which asks once in Home; the button choice likewise
+    // asks unless the auto conditions are met, and the dialog itself
+    // needs no typed worker ID or SHA.
+    if (home && !choice && !key) {
+      const target = this.approvalTarget(bot, worker, receipt)
+      for (const [candidateKey, candidate] of this.homeIntegrations) {
+        if (candidate.expires <= Date.now()) {
+          this.homeIntegrations.delete(candidateKey)
+          continue
+        }
+        if (candidate.target === target) {
+          grant = candidate
+          this.homeIntegrations.delete(candidateKey)
+          break
+        }
+      }
+    }
     if ((key || choice) && (!grant || grant.expires <= Date.now() || grant.target !== this.approvalTarget(bot, worker, receipt))) {
       throw new Error('Invalid, expired or consumed home approval.')
     }
@@ -3804,6 +3838,44 @@ export class WorkerManager {
         occupied = record.workdir
         this.occupiedTrees.add(occupied)
       }
+      // The project's owner-configured worktree setup (issue #70):
+      // runs once per fresh worktree, sandboxed and without project
+      // secrets, and the agent starts only after it completes. A
+      // reused worktree with a completed marker skips it; a failed
+      // setup fails this task here, and the next task retries.
+      if (root && !integration && project.setupCommand) {
+        try {
+          if (project.path !== root || !record.branch || worker.botId !== bot.id) {
+            throw new Error('Worktree setup: unverified project.')
+          }
+          const { dir } = await verifyWorkerScope({
+            home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
+            worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
+            child: worker.placement === 'new-child'
+          })
+          if (control.interrupted) throw new Error('Worker interrupted.')
+          const setup = await ensureWorktreeSetup(project, record.workdir, { verifiedDir: dir })
+          if (setup.status === 'ran') {
+            journalWorkerLine(bot.name, {
+              role: 'system',
+              text: t('ワークツリーのセットアップが完了しました。'),
+              dispatchId: record.id,
+              workerId: worker.id,
+              at: new Date().toISOString()
+            })
+          }
+        } catch (err) {
+          journalWorkerLine(bot.name, {
+            role: 'system',
+            text: t('ワークツリーのセットアップに失敗しました。次の依頼で再実行されます: {error}',
+              { error: err instanceof Error ? err.message : String(err) }),
+            dispatchId: record.id,
+            workerId: worker.id,
+            at: new Date().toISOString()
+          })
+          throw err
+        }
+      }
       // The registered project's environment (batch L, F8): literal
       // values plus Keychain secrets, resolved here in main and
       // carried into the child's env only. A required secret that
@@ -3865,15 +3937,7 @@ export class WorkerManager {
       const runAgent = () => runWorkerOnce({
         brief,
         goWorkspaceBase,
-        onWorkspaceFallback: () => {
-          record.permissionMode = run.permissionMode = 'ask'
-          writeRecord(record)
-          this.emit(record)
-          journalWorkerLine(bot.name, {
-            role: 'system', text: t('Workspace access の隔離を開始できないため、Ask に切り替えました。'),
-            dispatchId: record.id, workerId: worker.id, at: new Date().toISOString()
-          })
-        },
+        externalReadDirs: project.externalReadDirs,
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,

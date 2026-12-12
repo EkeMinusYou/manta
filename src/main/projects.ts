@@ -4,10 +4,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   statSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join, parse } from 'node:path'
 import { rmSync } from 'node:fs'
 import { writeJsonFileAtomic } from './accounts'
 import {
@@ -94,6 +95,24 @@ export interface HostProject {
    * start from, or absent for the project's current HEAD.
    */
   worktreeBaseRef?: string
+  /**
+   * The owner-configured worktree setup command (issue #70): a shell
+   * command the HOST runs inside a fresh worker worktree before the
+   * agent starts, and waits for. Absent = no setup (the default).
+   * Only the owner's project-settings edit can set this — nothing is
+   * ever read from repository files (Orca's orca.yaml scripts.setup
+   * shape is deliberately not adopted: repo-originated scripts are
+   * untrusted). Executed sandboxed, without project secrets, in
+   * worktree-setup.ts.
+   */
+  setupCommand?: string
+  /**
+   * Owner-configured external READ-ONLY directories (issue #70):
+   * absolute canonical folders a Workspace-access OpenCode Go run may
+   * read/list/glob/grep but never write. Absent = none. Ask runs
+   * still confirm each external access individually.
+   */
+  externalReadDirs?: string[]
   createdAt: string
 }
 
@@ -118,6 +137,8 @@ export interface ProjectRef {
   icon?: string
   color?: string
   worktreeBaseRef?: string
+  setupCommand?: string
+  externalReadDirs?: string[]
 }
 
 export interface CreateProjectInput {
@@ -134,6 +155,80 @@ export interface UpdateProjectPatch {
   icon?: string
   color?: string
   worktreeBaseRef?: string
+  setupCommand?: string
+  externalReadDirs?: string[]
+}
+
+/** Caps for the owner-configured setup command (issue #70). */
+export const MAX_SETUP_COMMAND_LENGTH = 4000
+/** Caps for the owner-configured external read-only directories. */
+export const MAX_EXTERNAL_READ_DIRS = 16
+
+/** C0/DEL controls other than tab/LF/CR (the no-control-regex rule's shape). */
+function hasSetupControl(text: string): boolean {
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) return true
+  }
+  return false
+}
+
+/**
+ * One external read-only directory, canonicalized, or null when it is
+ * not an existing folder the owner may grant: absolute, must exist,
+ * never the filesystem root, the home folder itself, or anything
+ * inside/above Manta's own home (accounts and bot stores stay out).
+ */
+function cleanExternalReadDir(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512 || !isAbsolute(trimmed) ||
+      /[{\n\r}]/.test(trimmed) || trimmed.includes('\0')) {
+    return null
+  }
+  let canonical: string
+  try {
+    canonical = realpathSync.native(trimmed)
+    if (!statSync(canonical).isDirectory()) return null
+  } catch {
+    return null
+  }
+  if (canonical !== trimmed || canonical === parse(canonical).root ||
+      /(?:^|\/)\.(?:ssh|aws|gnupg|config|docker|opencode|codex|claude|kube|azure|git)(?:\/|$)/i.test(canonical)) return null
+  let homeReal = homedir()
+  try { homeReal = realpathSync.native(homedir()) } catch { /* lexical fallback */ }
+  if (canonical === homeReal || homeReal.startsWith(canonical + '/')) return null
+  let manhomeReal = mantaHome()
+  try { manhomeReal = realpathSync.native(mantaHome()) } catch { /* lexical fallback */ }
+  if (canonical === manhomeReal || canonical.startsWith(manhomeReal + '/') ||
+      manhomeReal.startsWith(canonical + '/')) {
+    return null
+  }
+  return canonical
+}
+
+/** External read-only directories, read back: valid canonical folders only. */
+export function normalizeExternalReadDirs(
+  raw: unknown
+): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const dirs: string[] = []
+  for (const entry of raw) {
+    if (dirs.length >= MAX_EXTERNAL_READ_DIRS) break
+    const cleaned = cleanExternalReadDir(entry)
+    if (cleaned && !dirs.includes(cleaned)) dirs.push(cleaned)
+  }
+  return dirs.length > 0 ? dirs : undefined
+}
+
+/** The setup command, read back: trimmed non-empty within the cap, else absent. */
+export function normalizeSetupCommand(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_SETUP_COMMAND_LENGTH || hasSetupControl(trimmed)) {
+    return undefined
+  }
+  return trimmed
 }
 
 function mantaHome(): string {
@@ -195,7 +290,7 @@ function readProject(name: string): HostProject | null {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as HostProject
     if (parsed.name !== name) return null
     if (typeof parsed.path !== 'string' || !parsed.path) return null
-    return {
+    const project: HostProject = {
       ...parsed,
       kind: parsed.kind === 'git' ? 'git' : 'folder',
       ...(parsed.env ? { env: normalizeProjectEnv(parsed.env) } : {}),
@@ -203,6 +298,13 @@ function readProject(name: string): HostProject | null {
         ? { secrets: normalizeProjectSecrets(parsed.secrets) }
         : {})
     }
+    const setupCommand = normalizeSetupCommand(parsed.setupCommand)
+    if (setupCommand) project.setupCommand = setupCommand
+    else delete project.setupCommand
+    const externalReadDirs = normalizeExternalReadDirs(parsed.externalReadDirs)
+    if (externalReadDirs) project.externalReadDirs = externalReadDirs
+    else delete project.externalReadDirs
+    return project
   } catch {
     return null
   }
@@ -460,6 +562,36 @@ export function updateProject(
     if (baseRef) updated.worktreeBaseRef = baseRef
     else delete updated.worktreeBaseRef
   }
+  if (patch.setupCommand !== undefined) {
+    if (typeof patch.setupCommand !== 'string' ||
+        patch.setupCommand.length > MAX_SETUP_COMMAND_LENGTH ||
+        hasSetupControl(patch.setupCommand)) {
+      throw new Error(
+        `Worktree setup command must be at most ${MAX_SETUP_COMMAND_LENGTH} characters without control characters.`
+      )
+    }
+    const setupCommand = normalizeSetupCommand(patch.setupCommand)
+    if (setupCommand) updated.setupCommand = setupCommand
+    else delete updated.setupCommand
+  }
+  if (patch.externalReadDirs !== undefined) {
+    if (!Array.isArray(patch.externalReadDirs) ||
+        patch.externalReadDirs.length > MAX_EXTERNAL_READ_DIRS) {
+      throw new Error(
+        `External read-only directories can number at most ${MAX_EXTERNAL_READ_DIRS}.`
+      )
+    }
+    const dirs: string[] = []
+    for (const entry of patch.externalReadDirs) {
+      const cleaned = cleanExternalReadDir(entry)
+      if (!cleaned) {
+        throw new Error(`External read directory is not an existing folder: ${entry}`)
+      }
+      if (!dirs.includes(cleaned)) dirs.push(cleaned)
+    }
+    if (dirs.length > 0) updated.externalReadDirs = dirs
+    else delete updated.externalReadDirs
+  }
   assertProjectEnvShape(updated)
   writeJsonFileAtomic(projectFile(name), updated)
   return updated
@@ -539,6 +671,10 @@ export function projectRefOf(project: HostProject): ProjectRef {
     ...(project.color ? { color: project.color } : {}),
     ...(project.worktreeBaseRef
       ? { worktreeBaseRef: project.worktreeBaseRef }
+      : {}),
+    ...(project.setupCommand ? { setupCommand: project.setupCommand } : {}),
+    ...(project.externalReadDirs
+      ? { externalReadDirs: project.externalReadDirs }
       : {})
   }
 }

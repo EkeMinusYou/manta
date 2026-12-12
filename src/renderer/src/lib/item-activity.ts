@@ -9,6 +9,41 @@ type Activity = { id: string; at: number } & (
   | { kind: 'started' | 'finished'; task: DispatchSummary }
 )
 
+/** The prompt fields an item's worker-approval lookup needs (#61). */
+export interface ItemWorkerApprovalAsk {
+  taskId?: string
+  workerId?: string
+  /** Absent on a single-bot panel's asks; scopes merged (group) boards. */
+  botName?: string
+}
+
+/**
+ * The pending worker-approval asks that belong to an item (#61): the
+ * prompt's task or worker is named by the item's dispatch links, or is
+ * a related task record (a link naming the worker reaches its tasks).
+ * An ask naming another bot never matches a merged board's item.
+ */
+export function itemWorkerApprovals<T extends ItemWorkerApprovalAsk>(
+  item: BotItemView,
+  tasks: DispatchSummary[],
+  asks: readonly T[],
+  ownerName?: string
+): T[] {
+  const refs = new Set(
+    item.links.filter((link) => link.kind === 'dispatch').map((link) => link.ref)
+  )
+  for (const task of relatedTasks(item, tasks)) {
+    refs.add(task.id)
+    if (task.workerId) refs.add(task.workerId)
+  }
+  return asks.filter(
+    (ask) =>
+      (!ownerName || !ask.botName || ask.botName === ownerName) &&
+      ((ask.taskId !== undefined && refs.has(ask.taskId)) ||
+        (ask.workerId !== undefined && refs.has(ask.workerId)))
+  )
+}
+
 // Link targets can name either a task or a persistent worker. One task can
 // be reachable by both. Never associate other bots' tasks by title.
 export function relatedTasks(item: BotItemView, tasks: DispatchSummary[]) {
