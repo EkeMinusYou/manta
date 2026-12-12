@@ -36,88 +36,102 @@ export function canMigrateGoTools(): boolean {
 
 // Host-side resolution for the fixed headless tools only. The result
 // goes into the trusted launcher policy; it never reaches the ordinary
-// shell profile or environment. Audit rule: neither the executable nor
-// playwright-core may come from environment variables or from a
-// worker-editable tree. The shell must be the Playwright-managed cache
-// binary in its exact cache shape, and playwright-core must be the
-// package verified by name and browser revision under a pnpm store, the
-// Playwright cache, or this app's own node_modules (a future bundled
-// devDependency) -- never under the workspace root, the Manta home
-// (which holds every worker worktree), or the account home. If no such
-// trusted source exists, the dedicated tools stay unavailable.
+// shell profile or environment. No environment variable is honored.
+//
+// #98: the dedicated tools no longer load playwright-core at all (the
+// launcher in workspace-tools.ts spawns the shell and speaks CDP over
+// --remote-debugging-pipe). That removes the #83 failure mode where a
+// shell was rejected because no trusted playwright-core declared the
+// exact browser revision of the highest cached shell -- playwright-core
+// is not Manta's dependency, and borrowed copies in other checkouts
+// are not trusted locations. Only the shell binary itself is resolved,
+// from exactly two trusted sources:
+//   1. Manta's own install (prior art: T3 Code's PreviewBrowser):
+//      <MANTA_HOME>/tools/chrome-headless-shell/<platform>/<version>/
+//      chrome-headless-shell, written only by the owner-run
+//      tools/qa/install-headless-shell.cjs after a pinned size+SHA-256
+//      check. Workers cannot write there: their Seatbelt profiles
+//      confine reads/writes to their own root and the job temp dir,
+//      and resolution still rejects anything under the worker root or
+//      the account home. This is the one narrow exception to the #83
+//      rule "never under the Manta home", which otherwise holds every
+//      worker worktree.
+//   2. The Playwright-managed browser cache in its exact shape
+//      (chromium_headless_shell-<rev>/chrome-headless-shell-<suffix>/
+//      chrome-headless-shell), any revision, highest first.
+// If neither exists, the dedicated tools stay unavailable and report
+// the recovery command instead of silently falling back.
+const SHELL_PLATFORM = process.arch === 'x64' ? 'mac-x64' : 'mac-arm64'
+const PINNED_SHELL_VERSION = '158.0.8127.88'
+
+function versionCompare(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d) return d
+  }
+  return 0
+}
+
 export function resolveDedicatedBrowser(rootReal: string, account: string | null,
   manhomeReal: string, home: string = homedir()) {
   try {
     if (process.platform !== 'darwin') return undefined
-    const excluded = (path: string) => path === parse(path).root || path === rootReal ||
-      path.startsWith(rootReal + '/') || path === manhomeReal || path.startsWith(manhomeReal + '/') ||
+    const excludedRoot = (path: string) => path === parse(path).root || path === rootReal ||
+      path.startsWith(rootReal + '/') ||
       (!!account && (path === account || path.startsWith(account + '/')))
+    const excludedAll = (path: string) => excludedRoot(path) ||
+      path === manhomeReal || path.startsWith(manhomeReal + '/')
+    const isExecFile = (path: string) => {
+      try {
+        const stat = lstatSync(path)
+        return stat.isFile() && (stat.mode & 0o111) !== 0 && !/[\0\n\r]/.test(path)
+      } catch { return false }
+    }
+    // 1. Manta-owned install under <MANTA_HOME>/tools (exact shape).
+    try {
+      const ownedBase = realpathSync.native(join(manhomeReal, 'tools', 'chrome-headless-shell', SHELL_PLATFORM))
+      const versions = readdirSync(ownedBase)
+        .filter(name => /^\d+(\.\d+)+$/.test(name))
+        .sort((a, b) => a === PINNED_SHELL_VERSION ? -1 :
+          b === PINNED_SHELL_VERSION ? 1 : versionCompare(b, a))
+      for (const version of versions) {
+        let shell: string
+        try { shell = realpathSync.native(join(ownedBase, version, 'chrome-headless-shell')) }
+        catch { continue }
+        const rel = shell.startsWith(ownedBase + '/') ? shell.slice(ownedBase.length + 1) : ''
+        if (!/^\d+(\.\d+)+\/chrome-headless-shell$/.test(rel)) continue
+        if (!isExecFile(shell) || excludedRoot(shell)) continue
+        return { shell }
+      }
+    } catch { /* no owned install */ }
+    // 2. Playwright cache, exact shape, highest revision first.
     const homeReal = realpathSync.native(home)
     const cache = join(homeReal, 'Library/Caches/ms-playwright')
-    let shellPath: string | undefined
-    const preferred = join(cache, 'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell')
-    if (existsSync(preferred)) shellPath = preferred
-    else {
-      let best: { rev: number; path: string } | undefined
-      try {
-        for (const name of readdirSync(cache)) {
-          const match = /^chromium_headless_shell-(\d+)$/.exec(name)
-          if (!match) continue
-          const candidate = join(cache, name, 'chrome-headless-shell-mac-arm64/chrome-headless-shell')
+    const suffixes = process.arch === 'x64' ? ['mac-x64', 'mac'] :
+      process.arch === 'arm64' ? ['mac-arm64'] : ['mac-arm64', 'mac-x64', 'mac']
+    let best: { rev: number; path: string } | undefined
+    try {
+      for (const name of readdirSync(cache)) {
+        const match = /^chromium_headless_shell-(\d+)$/.exec(name)
+        if (!match) continue
+        for (const suffix of suffixes) {
+          const candidate = join(cache, name, `chrome-headless-shell-${suffix}`, 'chrome-headless-shell')
           if (!existsSync(candidate)) continue
           const rev = Number(match[1])
           if (!best || rev > best.rev) best = { rev, path: candidate }
         }
-      } catch { /* no cache directory */ }
-      shellPath = best?.path
-    }
-    if (!shellPath) return undefined
-    const shell = realpathSync.native(shellPath)
-    const shellMatch = /^chromium_headless_shell-(\d+)\/chrome-headless-shell-mac-arm64\/chrome-headless-shell$/
-      .exec(shell.slice(cache.length + 1))
-    if (!shellMatch || !lstatSync(shell).isFile() || excluded(shell)) return undefined
-    const revision = shellMatch[1]
-    const appPwcore = (() => {
-      try { return realpathSync.native(join(__dirname, '..', '..', 'node_modules', 'playwright-core')) }
-      catch { return undefined }
-    })()
-    const stores = [
-      join(homeReal, 'Library/pnpm/store'),
-      join(homeReal, '.local/share/pnpm/store'),
-      join(homeReal, '.pnpm-store'),
-      join(homeReal, '.cache/pnpm'),
-      join(homeReal, 'Library/Caches/pnpm'),
-      cache
-    ]
-    const trustedPwcore = (candidate: string): string | undefined => {
-      let real: string
-      try { real = realpathSync.native(candidate) } catch { return undefined }
-      if (excluded(real) || /[\0\n\r]/.test(real)) return undefined
-      const inStore = stores.some(base => real === base || real.startsWith(base + '/'))
-      if (!inStore && real !== appPwcore) return undefined
-      if (!real.split('/').some(seg => seg === 'playwright-core' || seg.startsWith('playwright-core@'))) return undefined
-      try {
-        if (!lstatSync(real).isDirectory()) return undefined
-        const pkg = JSON.parse(readFileSync(join(real, 'package.json'), 'utf8'))
-        if (pkg.name !== 'playwright-core') return undefined
-        const browsers = JSON.parse(readFileSync(join(real, 'browsers.json'), 'utf8')).browsers
-        if (!Array.isArray(browsers) || !browsers.some((b: { name?: string; revision?: string }) =>
-          b.name === 'chromium-headless-shell' && b.revision === revision)) return undefined
-      } catch { return undefined }
-      return real
-    }
-    const candidates: string[] = []
-    if (appPwcore) candidates.push(appPwcore)
-    try {
-      for (const name of readdirSync(join(cache, '.links'))) {
-        try { candidates.push(readFileSync(join(cache, '.links', name), 'utf8').trim()) } catch { /* next link */ }
       }
-    } catch { /* no links */ }
-    for (const candidate of candidates) {
-      const pwcore = trustedPwcore(candidate)
-      if (pwcore) return { shell, pwcore }
-    }
-    return undefined
+    } catch { /* no cache directory */ }
+    if (!best) return undefined
+    const shell = realpathSync.native(best.path)
+    let cacheReal = cache
+    try { cacheReal = realpathSync.native(cache) } catch { /* lexical shape check below */ }
+    const rel = shell.startsWith(cacheReal + '/') ? shell.slice(cacheReal.length + 1) : ''
+    if (!/^chromium_headless_shell-\d+\/chrome-headless-shell-(?:mac-arm64|mac-x64|mac)\/chrome-headless-shell$/
+      .test(rel) || !isExecFile(shell) || excludedAll(shell)) return undefined
+    return { shell }
   } catch {
     return undefined
   }

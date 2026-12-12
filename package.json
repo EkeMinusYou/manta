@@ -10,7 +10,8 @@
     "start": "electron-vite preview",
     "dist": "npm run build && electron-builder",
     "pack": "npm run build && electron-builder --dir",
-    "qa:surface": "node tools/qa/run-all.mjs"
+    "qa:surface": "node tools/qa/run-all.mjs",
+    "qa:install-headless-shell": "node tools/qa/install-headless-shell.cjs"
   },
   "repository": {
     "type": "git",
