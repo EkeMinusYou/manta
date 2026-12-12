@@ -7362,7 +7362,7 @@ export interface SendOptions {
   /** The schedule firing this message (schedules.ts), if any. */
   schedule?: { id: string; name: string }
   /** The worker whose completion this message reports (workers.ts), if any. */
-  worker?: { id: string; name: string }
+  worker?: { id: string; name: string; taskId?: string }
   /** The bot item this message hands over or answers (items.ts), if any. */
   item?: { uid: string; number: number; title: string }
   /** This send is the host's auto-continue after a usage limit reset. */
@@ -8378,8 +8378,14 @@ export class SessionManager {
       }
     }
     const state = this.stateFor(bot)
+    // A repeated settlement can only match its own pending dispatch, even
+    // after restart. Separate tasks on one worker must all be delivered.
+    const wakeId = options?.worker?.taskId
+      ? `worker:${options.worker.id}:${options.worker.taskId}`
+      : undefined
+    if (wakeId && state.queue.some((entry) => entry.id === wakeId)) return
     const item: QueuedMessage = {
-      id: randomUUID(),
+      id: wakeId ?? randomUUID(),
       text,
       ...(options?.schedule ? { schedule: options.schedule } : {}),
       ...(options?.worker ? { worker: options.worker } : {}),
@@ -8388,7 +8394,8 @@ export class SessionManager {
       ...(options?.hostTurn ? { hostTurn: options.hostTurn } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {})
     }
-    if (state.busy) {
+    // An automatic worker report cannot release an owner's stop.
+    if (state.busy || (state.holdQueue && item.worker)) {
       appendQueueEvent(bot.name, { kind: 'queued', message: item })
       state.queue.push(item)
       this.emitQueue(bot.name)
@@ -9307,21 +9314,28 @@ export class SessionManager {
     }
   }
 
-  /** Hand one message to the agent now: journal it, show it, send it. */
-  private deliver(state: BotRunState, item: QueuedMessage): void {
+  /** Adjacent worker notices share a provider turn but retain individual provenance. */
+  private deliver(state: BotRunState, item: QueuedMessage, rest: QueuedMessage[] = []): void {
     state.busy = true
-    state.lastDeliveredText = item.text
+    const messages = [item, ...rest]
+    const text = messages.map((entry) => entry.text).join('\n')
+    state.lastDeliveredText = text
     seedBotMemoryRecord(state.bot)
     const turnId = this.beginTurn(state.bot, state.bot.name, undefined)
     state.memorySource = item.schedule
       ? `schedule "${item.schedule.name}"`
       : item.worker
-        ? `worker "${item.worker.name}"`
+        ? [...new Set(messages.map((entry) => `worker "${entry.worker?.name}"`))].join(', ')
         : item.item
           ? `item "#${item.item.number}"`
           : item.hostTurn
             ? `host "${item.hostTurn}"`
             : null
+    for (const entry of messages) this.recordDelivery(state, entry, turnId)
+    this.getSession(state.bot).send(text, item.attachments)
+  }
+
+  private recordDelivery(state: BotRunState, item: QueuedMessage, turnId: string): void {
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
@@ -9371,18 +9385,32 @@ export class SessionManager {
         ? { attachments: item.attachments.map((attachment) => attachment.name) }
         : {})
     })
-    this.getSession(state.bot).send(item.text, item.attachments)
   }
 
   /** Dispatch the queue's front message when the bot is free to take it. */
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
     if (!state || state.busy || state.holdQueue) return
-    const next = state.queue.shift()
-    if (next === undefined) return
-    appendQueueEvent(botName, { kind: 'handed-over', id: next.id })
+    const next = state.queue[0]
+    if (!next) return
+    // Never wait for more mail, cross an owner/schedule/item boundary, or
+    // turn an old queue of inline results into an unbounded provider input.
+    let count = 1
+    let size = next.text.length
+    if (next.worker && !next.attachments) {
+      for (let i = 1; i < state.queue.length; i++) {
+        const candidate = state.queue[i]!
+        if (!candidate.worker || candidate.attachments) break
+        size += 1 + candidate.text.length
+        if (size > 2000) break
+        count++
+      }
+    }
+    const batch = state.queue.slice(0, count)
+    for (const entry of batch) appendQueueEvent(botName, { kind: 'handed-over', id: entry.id })
+    state.queue.splice(0, count)
     this.emitQueue(botName)
-    this.deliver(state, next)
+    this.deliver(state, next, batch.slice(1))
   }
 
   /**

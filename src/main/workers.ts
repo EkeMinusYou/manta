@@ -2317,6 +2317,14 @@ interface PendingWorkerPrompt {
   settleQuestion?: (answers: QuestionAnswers | null) => void
 }
 
+/** A queued wake is a pointer. The worker may have newer tasks by delivery time. */
+export function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
+  return (
+    `[Manta: worker "${worker.workerName}" ${task.status}] ` +
+    `Read: ./manta orchestration worker-read --worker ${worker.id} --task ${task.id}`
+  )
+}
+
 export class WorkerManager {
   /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
   private liveRuns = new Map<string, LiveRun>()
@@ -3682,6 +3690,26 @@ export class WorkerManager {
     const child = this.children.get(key)
     if (child) killTree(child)
     await live.settled
+  }
+
+  /** The progress strip targets a dispatch, even when its worker is reused. */
+  async dispatchProgress(
+    botName: string,
+    id: string,
+    action: 'check' | 'stop'
+  ): Promise<DispatchSummary | null> {
+    // Checking the live key first also keeps arbitrary IPC input out of file paths.
+    if (this.liveRuns.has(this.key(botName, id))) {
+      const task = readRecord(botName, id)
+      if (task?.status === 'running') {
+        if (action !== 'stop') return toSummary(task)
+        if (!task.workerId) throw new Error('Running dispatch has no worker.')
+        // No await between checking this task and stopWorker selecting its live run.
+        await this.stopWorker(botName, task.workerId)
+      }
+    }
+    // Use normal stale-run settlement and corrupt markers on a missed event.
+    return this.listDispatches(botName).find((task) => task.id === id) ?? null
   }
 
   /** Stop a worker: interrupt its live task, if any, and close it. */

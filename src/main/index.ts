@@ -22,7 +22,6 @@ import {
   type CreateAccountInput
 } from './accounts'
 import { agentAvailability, installAgent, resolveAgentBinary } from './agents'
-import { sliceAtCodeUnitLimit } from './text-slice'
 import { getAccountIdentity, getLoginStatus } from './auth'
 import {
   readConfigSyncState,
@@ -295,9 +294,9 @@ import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
+  workerWakeText,
   type DecisionGate,
   type DispatchSummary,
-  type WorkerInstance,
   type WorkerPrompt,
   type WorkerReadResult,
   type WorkerSummary
@@ -603,12 +602,12 @@ const workers = new WorkerManager(
     // A task the bot itself dispatched settled: wake the bot with the
     // outcome (Orca's worker_done mail, translated to Manta's
     // no-mail model — DESIGN.md §7). The notice names the worker and
-    // the task, carries the result's head, and points at the CLI for
+    // the task, and points at the task-specific CLI command for
     // the full record and any follow-up. Owner-dispatched (UI) tasks
     // never wake: their cards already report in the chat.
     onBotTaskSettled: (bot, worker, task) => {
       sessions.send(bot, workerWakeText(worker, task), {
-        worker: { id: worker.id, name: worker.workerName }
+        worker: { id: worker.id, name: worker.workerName, taskId: task.id }
       })
     },
     // A worker task started: keep-awake counts it until its settle.
@@ -671,34 +670,6 @@ function chatSummaries(botName: string): BotChatSummary[] {
     ...chat,
     busy: sessions.chatBusy(botName, chat.id)
   }))
-}
-
-/** The completion notice delivered to a bot when its worker's task settles. */
-function workerWakeText(worker: WorkerInstance, task: DispatchSummary): string {
-  const lines = [
-    `[Manta: worker "${worker.workerName}" (${worker.id}) settled task ${task.id} — ${task.status}.]`
-  ]
-  if (task.status === 'done') {
-    const result = task.result ?? ''
-    if (result) {
-      lines.push(
-        `Result:\n${result.length <= 2000 ? result : sliceAtCodeUnitLimit(result, 2000) + '\n… (truncated)'}`
-      )
-    } else if (!task.resultFile) {
-      lines.push('The task produced no result text.')
-    }
-  } else {
-    lines.push(`Error: ${task.errorMessage ?? 'unknown error'}`)
-  }
-  if (task.resultFile) {
-    lines.push(`The full result is in ${task.resultFile}.`)
-  }
-  lines.push(
-    `Read the full record with ./manta orchestration worker-read --worker ${worker.id}, ` +
-      `or follow up with ./manta orchestration send --to worker:${worker.id} --body "<brief>". ` +
-      'Nothing was merged automatically.'
-  )
-  return lines.join('\n')
 }
 
 /**
@@ -1901,6 +1872,13 @@ void app.whenReady().then(() => {
     async (_event, botName: string, workerId: string): Promise<WorkerSummary> => {
       findBot(botName)
       return workers.stopWorker(botName, workerId)
+    }
+  )
+  ipcMain.handle(
+    'workers:progress',
+    (_event, botName: string, id: string, action: 'check' | 'stop') => {
+      findBot(botName)
+      return workers.dispatchProgress(botName, id, action)
     }
   )
   ipcMain.handle(

@@ -662,6 +662,11 @@ export interface MantaApi {
     task: string
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
+  dispatchProgress: (
+    botName: string,
+    id: string,
+    action: 'check' | 'stop'
+  ) => Promise<DispatchSummary | null>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   listWorkers: (botName: string) => Promise<WorkerSummary[]>
   readWorker: (botName: string, workerId: string) => Promise<WorkerReadResult>
@@ -1219,6 +1224,8 @@ const api: MantaApi = {
     ) as Promise<DispatchSummary>,
   listDispatches: (botName) =>
     ipcRenderer.invoke('workers:list', botName) as Promise<DispatchSummary[]>,
+  dispatchProgress: (botName, id, action) =>
+    ipcRenderer.invoke('workers:progress', botName, id, action) as Promise<DispatchSummary | null>,
   discardDispatch: (botName, dispatchId) =>
     ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
   listWorkers: (botName) =>

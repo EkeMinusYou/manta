@@ -507,6 +507,7 @@ import type {
   WorkerCleanupActivity,
   LanguageSetting
 } from './types'
+import { mergeDispatches, reconcileProgress } from './lib/worker-progress'
 
 /**
  * A bot template the creation dialog can seed from (G14). Orca's
@@ -19461,7 +19462,10 @@ export default function App(): React.JSX.Element {
     for (const bot of botList) {
       try {
         const list = await window.manta.listDispatches(bot.name)
-        setDispatches((prev) => ({ ...prev, [bot.name]: list }))
+        setDispatches((prev) => ({
+          ...prev,
+          [bot.name]: mergeDispatches(prev[bot.name] ?? [], list)
+        }))
       } catch {
         // Cards are a convenience display; the records are in main.
       }
@@ -19872,15 +19876,10 @@ export default function App(): React.JSX.Element {
       if (botName !== selectedRef.current) {
         setUnread((prev) => ({ ...prev, [botName]: true }))
       }
-      setDispatches((prev) => {
-        const list = prev[botName] ?? []
-        const index = list.findIndex((entry) => entry.id === dispatch.id)
-        const next =
-          index >= 0
-            ? list.map((entry) => (entry.id === dispatch.id ? dispatch : entry))
-            : [...list, dispatch]
-        return { ...prev, [botName]: next }
-      })
+      setDispatches((prev) => ({
+        ...prev,
+        [botName]: mergeDispatches(prev[botName] ?? [], [dispatch])
+      }))
       // The card joins the chat at the end (a dispatch is always "now"
       // live); restored conversations place it from the journal.
       setMessages((prev) => {
@@ -21565,6 +21564,40 @@ export default function App(): React.JSX.Element {
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
   /** Dispatches still running for the background-task strip (batch F). */
   const runningDispatches = currentDispatches.filter((entry) => entry.status === 'running')
+  const checkProgress = useCallback(async (botName: string, id: string, action: 'check' | 'stop') => {
+    try {
+      const result = await window.manta.dispatchProgress(botName, id, action)
+      if (result?.status === 'running') return
+      setDispatches((prev) => {
+        const tasks = prev[botName]
+        if (!tasks) return prev
+        const next = reconcileProgress(tasks, id, result)
+        return next === tasks ? prev : { ...prev, [botName]: next }
+      })
+      // A missed event also leaves the dock stale. On stop the final
+      // closed state is written after the task's settle event.
+      void window.manta
+        .listWorkers(botName)
+        .then((list) => setWorkersByBot((prev) => ({ ...prev, [botName]: list })))
+        .catch(() => {})
+    } catch (err) {
+      if (action === 'stop') toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+  // Events normally settle the strip immediately. Recover missed events
+  // only while this bot has visible progress, without polling its history.
+  const progressBot = current?.name
+  useEffect(() => {
+    if (!progressBot) return
+    const active = currentDispatches.filter((task) => task.status === 'running')
+    if (!active.length) return
+    const check = (): void => {
+      for (const task of active) void checkProgress(progressBot, task.id, 'check')
+    }
+    check()
+    const timer = setInterval(check, 5000)
+    return () => clearInterval(timer)
+  }, [progressBot, currentDispatches, checkProgress])
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
   const schedModelOptions = [
@@ -29659,8 +29692,9 @@ export default function App(): React.JSX.Element {
                         <button
                           type="button"
                           className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                          title={translate('ワーカーを破棄')}
-                          onClick={() => void handleDiscardDispatch(dispatch.id)}
+                          title={translate('停止')}
+                          aria-label={translate('停止')}
+                          onClick={() => void checkProgress(current.name, dispatch.id, 'stop')}
                         >
                           <X className="size-3.5" />
                         </button>
