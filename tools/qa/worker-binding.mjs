@@ -44,11 +44,13 @@ function fixture(t) {
   const saveBot = () => save('bots/original-slug', bot)
   saveBot()
   let settled = Promise.withResolvers()
-  const server = new OrchestrationServer(new WorkerManager((_, task) => {
+  const hooks = {}
+  const workers = new WorkerManager((_, task) => {
     if (task.status !== 'running') settled.resolve(task)
-  }))
+  }, hooks)
+  const server = new OrchestrationServer(workers)
   return {
-    home, server, bot, saveBot, save, repo, project, git,
+    load, hooks, workers, home, server, bot, saveBot, save, repo, project, git,
     get settled() { return settled.promise },
     reset() { settled = Promise.withResolvers() }
   }
@@ -100,13 +102,10 @@ test('host prepares a worktree after setup failure', { timeout: 30000 }, async (
   assert.equal(readFileSync(join(plain, 'launched'), 'utf8').trim(), plain)
 })
 
-test('host prepares and commits an opted-in worker response', { timeout: 30000 }, async t => {
+test('host prepares and commits an explicit worker request without a grant or file list', { timeout: 30000 }, async t => {
   const f = fixture(t)
   const { home, repo, bot, server, git } = f
   const initial = git(repo, 'rev-parse', 'HEAD')
-  writeFileSync(join(home, 'worker-commits.json'), JSON.stringify({
-    botId: bot.id, worker: 'default', project: 'bound', root: repo, files: ['result.txt']
-  }), { mode: 0o600 })
   // The provider simulator only writes its own file and replies on stdio.
   writeFileSync(join(home, 'codex'), `#!${process.execPath}
     const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
@@ -121,7 +120,7 @@ test('host prepares and commits an opted-in worker response', { timeout: 30000 }
       const prompt = params.input[0].text
       const marker = prompt.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
       require('node:fs').writeFileSync('result.txt', 'local')
-      const text = marker + JSON.stringify({ message: 'fixture', files: ['result.txt'] })
+      const text = marker + JSON.stringify({ message: 'fixture' })
       send({ id, result: { turn: { id: 'turn' } } })
       send({ method: 'item/completed', params: { item: { id: 'item', type: 'agentMessage', text } } })
       send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
@@ -130,7 +129,7 @@ test('host prepares and commits an opted-in worker response', { timeout: 30000 }
   await server.dispatch({ method: 'worker.start', params: { botId: bot.id, spec: 'Commit result.txt locally' } })
   const result = await f.settled
   assert.equal(result.status, 'done', result.errorMessage)
-  assert.equal(result.resultText, 'Manta local commit ' + git(result.workdir, 'rev-parse', 'HEAD'))
+  assert.equal(result.resultText, 'Manta local commit ' + git(result.workdir, 'rev-parse', 'HEAD') + '\nresult.txt')
   assert.equal(git(result.workdir, 'show', 'HEAD:result.txt'), 'local')
   assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
   assert.equal(existsSync(join(repo, 'result.txt')), false)
@@ -178,4 +177,138 @@ test('worker-start through the CLI, orchestration socket and Git', { timeout: 30
   saveBot()
   await assert.rejects(cli(), /no project bound/)
   await assert.rejects(cli('--retry-of', task.id), /no project bound/)
+})
+
+test('Codex home Auto follows the live caller on start and resume without granting commands', { timeout: 30000 }, async t => {
+  const f = fixture(t)
+  const { load, hooks, workers, home, server } = f
+  const { SessionManager } = load('../../src/main/sessions.ts')
+  const { getBotById } = load('../../src/main/bots.ts')
+  const { setChatPermissionChoice, setOrchestrationSettings } = load('../../src/main/settings.ts')
+  const bot = getBotById(f.bot.id)
+  setChatPermissionChoice('ask')
+  setOrchestrationSettings({ coordinatorApproveWorkerPrompts: true })
+  const events = []
+  const sessions = new SessionManager((_, event) => events.push(event))
+  hooks.coordinatorPermission = (bot, context) => sessions.coordinatorPermission(bot, context)
+  const contextPath = join(home, 'home-context')
+  const trace = join(home, 'wire.jsonl')
+  writeFileSync(join(home, 'codex'), `#!${process.execPath}
+    const fs = require('node:fs')
+    const worker = !!process.env.MANTA_WORKER_ID
+    const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
+    const done = () => send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params, result } = JSON.parse(line)
+      if (id == null) return
+      if (id === 'approval') {
+        fs.writeFileSync(${JSON.stringify(join(home, 'decision'))}, result.decision)
+        return done()
+      }
+      if (worker && ['thread/start', 'thread/resume', 'turn/start'].includes(method)) {
+        const { approvalsReviewer, approvalPolicy, sandbox, sandboxPolicy } = params
+        fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ method, approvalsReviewer, approvalPolicy, sandbox, sandboxPolicy }) + '\\n')
+      }
+      if (method === 'thread/start' || method === 'thread/resume') {
+        const approvalsReviewer = fs.existsSync(${JSON.stringify(join(home, 'mismatch'))}) ? 'user' : params.approvalsReviewer
+        return send({ id, result: { approvalsReviewer, thread: { id: 'fixture' } } })
+      }
+      if (method !== 'turn/start') return send({ id, result: {} })
+      send({ id, result: { turn: { id: 'turn' } } })
+      if (!worker) return fs.writeFileSync(${JSON.stringify(contextPath)}, process.env.MANTA_COORDINATOR)
+      if (params.input[0].text.endsWith('ask owner')) {
+        return send({ id: 'approval', method: 'item/commandExecution/requestApproval',
+          params: { command: 'fixture command', reason: 'needs owner' } })
+      }
+      done()
+    })
+  `)
+  sessions.setPermissionChoice(bot, 'auto')
+  const session = sessions.getSession(bot)
+  t.after(() => session.dispose())
+  session.send('test')
+  for (let i = 0; !existsSync(contextPath) && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20))
+  const coordinator = readFileSync(contextPath, 'utf8')
+  assert.ok(coordinator)
+  assert.equal(sessions.coordinatorPermission(bot, coordinator), 'auto')
+  assert.equal(workers.resolveWorkerDef(bot, '', 'unknown').permissionMode, 'ask')
+  assert.equal(workers.resolveWorkerDef(bot, '', coordinator).permissionMode, 'auto')
+  const explicit = { ...bot, workers: [{ name: 'default', permissionMode: 'ask' }] }
+  assert.equal(workers.resolveWorkerDef(explicit, '', coordinator).permissionMode, 'ask')
+  const homeAnswer = session.handleCommandApproval({ itemId: 'test', command: 'fixture command' })
+  const homePrompt = events.find(event => event.type === 'approval_request')
+  assert.equal(homePrompt.alwaysAllowLabel, undefined)
+  session.respondApproval(homePrompt.requestId, 'deny')
+  assert.deepEqual(await homeAnswer, { decision: 'decline' })
+  const params = { botId: bot.id, coordinator }
+  const { worker } = await server.dispatch({ method: 'worker.start', params: { ...params, spec: 'test' } })
+  assert.equal((await f.settled).status, 'done')
+  const prompt = Promise.withResolvers()
+  let offered = false
+  hooks.onPrompt = p => prompt.resolve(p)
+  hooks.onPromptForCoordinator = () => { offered = true }
+  f.reset()
+  const follow = body => server.dispatch({ method: 'worker.send', params: { ...params, workerId: worker.id, body } })
+  await follow('ask owner')
+  const parked = await Promise.race([prompt.promise, f.settled])
+  assert.equal(parked.kind, 'approval')
+  assert.equal(parked.alwaysAllowLabel, undefined)
+  const parentContext = [...workers.liveRuns.values()][0].control.coordinator
+  assert.equal(workers.resolveWorkerDef(bot, '', parentContext).permissionMode, 'auto')
+  assert.equal(workers.resolveWorkerDef({ ...bot, account: 'another' }, '', parentContext).permissionMode, 'ask')
+  assert.equal(offered, false)
+  const requestId = parked.requestId
+  await assert.rejects(server.dispatch({ method: 'worker.promptAnswer', params: {
+    botId: bot.id, requestId, decision: 'allow'
+  }}), /Only the owner/)
+  assert.equal(workers.respondApproval(requestId, 'allow_always'), false)
+  assert.equal(workers.respondApproval(requestId, 'deny'), true)
+  assert.equal((await f.settled).status, 'done')
+  assert.equal(readFileSync(join(home, 'decision'), 'utf8'), 'decline')
+  assert.equal(workers.resolveWorkerDef(bot, '', parentContext).permissionMode, 'ask')
+  const wire = () => readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(wire().map(x => x.method), ['thread/start', 'turn/start', 'thread/resume', 'turn/start'])
+  for (const row of wire()) {
+    assert.equal(row.approvalPolicy, 'on-request')
+    assert.equal(row.approvalsReviewer, 'auto_review')
+    assert.equal(row.sandbox, row.method === 'turn/start' ? undefined : 'workspace-write')
+    assert.equal(row.sandboxPolicy, undefined)
+  }
+  writeFileSync(join(home, 'mismatch'), '')
+  f.reset()
+  await follow('test mismatch')
+  assert.match((await f.settled).errorMessage, /did not apply/)
+  assert.equal(wire().at(-1).method, 'thread/resume')
+  sessions.setPermissionChoice(bot, 'ask')
+  assert.equal(workers.resolveWorkerDef(bot, '', coordinator).permissionMode, 'ask')
+  sessions.setPermissionChoice(bot, 'auto')
+  assert.equal(workers.resolveWorkerDef(bot, '', coordinator).permissionMode, 'ask')
+})
+
+test('CLI forwards process identity on start and send without accepting a permission flag', async t => {
+  const { home } = fixture(t)
+  // Capture the actual CLI's serialized request without opening a socket.
+  const transport = `
+    import net from 'node:net'
+    import { EventEmitter } from 'node:events'
+    import { syncBuiltinESMExports } from 'node:module'
+    net.connect = () => {
+      const socket = new EventEmitter()
+      socket.setEncoding = socket.end = () => {}
+      socket.write = line => socket.emit('data', JSON.stringify({ok:true, result:JSON.parse(line)}) + '\\n')
+      queueMicrotask(() => socket.emit('connect'))
+      return socket
+    }
+    syncBuiltinESMExports()
+  `
+  for (const args of [['worker-start', '--spec', 'test'], ['send', '--to', 'worker:w', '--body', 'test']]) {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      '--import', 'data:text/javascript,' + encodeURIComponent(transport), 'cli/manta.mjs',
+      'orchestration', ...args, '--json', '--permission', 'full-access'
+    ], { env: { ...process.env, MANTA_HOME: home, MANTA_CHAT: 'home', MANTA_COORDINATOR: 'fixture' } })
+    const { params } = JSON.parse(stdout)
+    assert.equal(params.coordinator, 'fixture')
+    assert.equal(params.permissionMode, undefined)
+    if (args[0] === 'worker-start') assert.equal(params.chat, 'home')
+  }
 })

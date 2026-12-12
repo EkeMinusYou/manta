@@ -248,7 +248,7 @@ import {
   type RepoScanOptions
 } from './project-scan'
 import { getAccountUsage } from './usage'
-import { isValidThreadId, latestAssistantLine, loadJournal, type JournalMessage } from './journal'
+import { isValidThreadId, latestAssistantLine, loadHomeHistory, loadJournal, type JournalMessage } from './journal'
 import { LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
@@ -599,6 +599,7 @@ const workers = new WorkerManager(
     }
   },
   {
+    coordinatorPermission: (bot, context) => sessions.coordinatorPermission(bot, context),
     // A task the bot itself dispatched settled: wake the bot with the
     // outcome (Orca's worker_done mail, translated to Manta's
     // no-mail model — DESIGN.md §7). The notice names the worker and
@@ -1211,7 +1212,7 @@ void app.whenReady().then(() => {
     // Opening the chat is also where a send queue persisted across a
     // restart is restored, shown, and resumed (sessions.syncQueue).
     sessions.syncQueue(bot)
-    return loadJournal(botName)
+    return loadHomeHistory(botName)
   })
   ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
     const bot = updateBotAccount(botName, accountName)
@@ -1414,10 +1415,14 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'session:send',
-    (_event, botName: string, text: string, attachments?: SessionAttachment[]) => {
+    (_event, botName: string, text: string, attachments?: SessionAttachment[], queue = false) => {
       assertBotsEnabled()
       const staged = validateAttachments(botName, attachments)
-      sessions.send(findBot(botName), text, staged ? { attachments: staged } : undefined)
+      const bot = findBot(botName)
+      if (!queue && workers.hasLiveRuns(botName)) {
+        return sessions.sendWhileWorkerRuns(bot, text, staged)
+      }
+      sessions.send(bot, text, staged ? { attachments: staged } : undefined)
     }
   )
   ipcMain.handle(
@@ -1456,8 +1461,9 @@ void app.whenReady().then(() => {
   ipcMain.handle('session:reorderQueued', (_event, botName: string, ids: string[]) => {
     sessions.reorderQueued(findBot(botName), ids)
   })
-  ipcMain.handle('session:sendAllQueued', (_event, botName: string) => {
-    sessions.sendAllQueued(findBot(botName))
+  ipcMain.handle('session:sendAllQueued', (_event, botName: string, ids: string[]) => {
+    assertBotsEnabled()
+    return sessions.sendAllQueued(findBot(botName), ids)
   })
   ipcMain.handle('session:releaseQueue', (_event, botName: string) => {
     sessions.releaseQueue(findBot(botName))
@@ -1707,8 +1713,8 @@ void app.whenReady().then(() => {
       return stageTempFile(String(name ?? ''), Buffer.from(data))
     }
   )
-  ipcMain.handle('session:clearConversation', (_event, botName: string) => {
-    return sessions.clearConversation(findBot(botName))
+  ipcMain.handle('session:clearConversation', (_event, botName: string, requireEmptyQueue?: boolean) => {
+    return sessions.clearConversation(findBot(botName), requireEmptyQueue)
   })
   ipcMain.handle('session:forkConversation', (_event, botName: string) => {
     return sessions.forkConversation(findBot(botName))
@@ -2698,14 +2704,9 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'chats:create',
-    (_event, botName: string, title?: string): BotChatSummary[] => {
-      // A new side chat starts as a fork of the home conversation
-      // (batch AG, AE #5) — SessionManager.createSideChat owns the
-      // fork (journal copy + provider seed, or the honest refusal
-      // for an agent without one).
-      const bot = findBot(botName)
-      sessions.createSideChat(bot, title)
-      return chatSummaries(botName)
+    (_event, botName: string, title?: string, protectedIds?: string[]) => {
+      const chat = sessions.createSideChat(findBot(botName), title, protectedIds)
+      return { chatId: chat.id, chats: chatSummaries(botName) }
     }
   )
   ipcMain.handle(

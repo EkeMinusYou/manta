@@ -27,10 +27,9 @@ Manta 自体の開発を Manta の Bot で進めるための引き継ぎメモ�
 2. 変更したら `npm run build`（strict tsc + electron-vite）が緑であること。ドライバ（後述）で振る舞いをピン留めし、画面はキャプチャで確認する。
 3. コミットは適切な単位で分け、main へ直接 push してよい（所有者合意済み）。
 4. 出荷（パッケージング）は所有者の Mac で行う。通常は公証なしの高速方式：
-   - `npx electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false` のあと `zsh tools/sign-local.sh`（Developer ID 署名のみ）。
-   - 署名はキーチェーンの都合で、ロックされた非対話セッションからはできない。GUI に近いセッション（herdr の hc 等）から実行する。
-   - 節目・配布用は `tools/sign-and-notarize.sh`（署名＋公証）。
-   - 入れ替え: `rm -rf /Applications/Manta.app && cp -R dist/mac-arm64/Manta.app /Applications/Manta.app`。入れ替え後は `codesign --verify --deep --strict` と、asar を展開して成果物の中身（文字列）で検証する。
+   - ビルド済みの統合ツリーで `node_modules/.bin/electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false --publish never`、続いて所有者のログイン済み・キーチェーン解錠済みの環境で `zsh tools/sign-local.sh`（Developer ID 署名）。節目・配布用は `tools/sign-and-notarize.sh`（署名＋公証）。
+   - 交換前に新旧のアプリで `codesign --verify --deep --strict` と `codesign -dvv` を確認し、識別子・TeamIdentifier・署名の信頼性を確認する。新しい app.asar の main と、別途同梱される Contents/Resources/cli/manta.mjs が同じビルドの内容かを確認する。検証できない場合は交換しない。
+   - 実行中ワーカー・保留中の承認がなくなってから Manta を完全終了する。必要なデータを退避し、旧版を削除せず別名で保持する。新版は一時名でコピーし、再検証した後に /Applications/Manta.app へ切り替える。交換後も署名と同梱 CLI を確認し、失敗時は旧版を戻す。再起動は所有者が行う。
 5. アプリの GUI を検証のために勝手に起動しない（所有者が自分で起動する）。UI の自動テストも所有者の Mac では回さない。
 
 ## 台帳と記録の場所

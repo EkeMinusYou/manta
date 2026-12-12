@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { botDir } from './bots'
-import { isValidThreadId } from './journal'
+import { isValidThreadId, journalPath, sessionStatePath } from './journal'
 import { t } from './i18n'
 import { sliceAtCodeUnitLimit } from './text-slice'
 
@@ -37,6 +37,8 @@ export interface BotChatRecord {
   title: string
   createdAt: string
   updatedAt: string
+  /** Only an untouched blank launcher tab. Never infer this from a numbered title. */
+  unused?: true
   /**
    * This conversation's own model choice (batch N), present only
    * once the owner picks one in the chat's composer: a string is the
@@ -85,6 +87,11 @@ export function listBotChats(botName: string): BotChatRecord[] {
       out.push({
         id: row.id,
         title: row.title,
+        ...(row.unused === true && row.createdAt === row.updatedAt &&
+          !('model' in row) && !('effort' in row) &&
+          !existsSync(journalPath(botName, { threadId: row.id })) &&
+          !existsSync(sessionStatePath(botName, { threadId: row.id }))
+          ? { unused: true as const } : {}),
         createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
         updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
         // The conversation's own model/effort choices ride along
@@ -121,13 +128,14 @@ export function getBotChat(botName: string, chatId: string): BotChatRecord | nul
 }
 
 /** Open a new side chat. The title defaults to a numbered label. */
-export function createBotChat(botName: string, title?: string): BotChatRecord {
+export function createBotChat(botName: string, title?: string, blankTab = false): BotChatRecord {
   const chats = listBotChats(botName)
   const now = new Date().toISOString()
   const trimmed = sliceAtCodeUnitLimit((title ?? '').trim(), 80)
   const chat: BotChatRecord = {
-    id: `chat-${randomUUID().slice(0, 8)}`,
+    id: `chat-${randomUUID()}`,
     title: trimmed || t('サイド会話 {count}', { count: chats.length + 1 }),
+    ...(blankTab && !trimmed ? { unused: true as const } : {}),
     createdAt: now,
     updatedAt: now
   }
@@ -147,6 +155,7 @@ export function renameBotChat(
   const trimmed = sliceAtCodeUnitLimit(title.trim(), 80)
   if (!trimmed) throw new Error('A chat title is required.')
   chat.title = trimmed
+  delete chat.unused
   chat.updatedAt = new Date().toISOString()
   writeChats(botName, chats)
   return chat
@@ -179,6 +188,7 @@ export function updateBotChatChoices(
         ? patch.effort.trim().toLowerCase()
         : null
   }
+  delete chat.unused
   chat.updatedAt = new Date().toISOString()
   writeChats(botName, chats)
   return chat
@@ -189,6 +199,7 @@ export function touchBotChat(botName: string, chatId: string): void {
   const chats = listBotChats(botName)
   const chat = chats.find((candidate) => candidate.id === chatId)
   if (!chat) return
+  delete chat.unused
   chat.updatedAt = new Date().toISOString()
   writeChats(botName, chats)
 }

@@ -315,6 +315,7 @@ export class OrchestrationServer {
           // BM): the manager resolves the empty name to the derived
           // definition, so a bot needs no definitions to delegate.
           workerName: optionalStringParam(params, 'workerName') ?? '',
+          coordinator: optionalStringParam(params, 'coordinator'),
           // Older clients sent a project selector. Validate it against the binding.
           project: optionalStringParam(params, 'project'),
           task: stringParam(params, 'spec'),
@@ -425,6 +426,7 @@ export class OrchestrationServer {
         if (prompt.kind !== 'approval') {
           throw new Error('Only approval prompts can be answered by the coordinator; questions are your owner\u2019s.')
         }
+        if (prompt.ownerOnly) throw new Error('Only the owner can answer this approval.')
         const decision = stringParam(params, 'decision')
         if (decision !== 'allow' && decision !== 'deny' && decision !== 'allow_always') {
           throw new Error(`Unknown decision: ${decision}`)
@@ -441,6 +443,7 @@ export class OrchestrationServer {
         const bot = this.botFor(params)
         return this.workers.sendToWorker(bot, stringParam(params, 'workerId'), stringParam(params, 'body'), {
           interrupt: params['interrupt'] === true,
+          coordinator: optionalStringParam(params, 'coordinator'),
           sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot'
         })
       }

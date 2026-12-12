@@ -169,10 +169,9 @@ function journalWorkerLine(botName: string, entry: JournalMessage): void {
  * the bot's own sessions. `auto` is the boundary Orca draws: the
  * provider's own approval reviewer decides (Claude's SDK 'auto'
  * mode, Codex's auto_review reviewer, agy's native auto mode) —
- * with one exception, Codex: a request that still reaches the
- * client under auto_review is an auto-review DENIAL, and Orca lets
- * the owner approve it for exactly one retry, so those park like
- * ask-mode requests. `full-access` is each provider's full bypass.
+ * any Codex escalation that still reaches the client under auto_review
+ * needs a one-time owner decision. A requestApproval is distinct from
+ * Orca's dedicated Guardian denial retry. `full-access` is each provider's full bypass.
  */
 
 export type DispatchStatus = 'running' | 'done' | 'failed'
@@ -399,6 +398,7 @@ type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
 
 /** Hooks the host wires around the manager (the bot wake in index.ts). */
 export interface WorkerHooks {
+  coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   /**
    * A bot-dispatched task settled (done or failed). The host wakes
    * the bot with the outcome in its own conversation; UI-dispatched
@@ -857,6 +857,7 @@ class WorkerFailure extends Error {
  * interrupt with a process-tree kill.
  */
 export class RunControl {
+  coordinator: string = randomUUID()
   interrupted = false
   interruptMessage: string | null = null
   private teardowns: Array<() => void> = []
@@ -904,6 +905,8 @@ export interface WorkerApprovalPrompt {
   toolName: string
   summary: string
   detail: string
+  /** Codex Auto escalations require an individual owner decision. */
+  ownerOnly?: boolean
   /** Present when an allow-always answer can store a bot rule. */
   alwaysAllowLabel?: string
 }
@@ -988,6 +991,7 @@ function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
     // shells out to reads these to attribute its calls — a
     // worker-start from inside a run is a HELPER dispatch under this
     // worker, and the server enforces the nesting depth from them.
+    MANTA_COORDINATOR: opts.control.coordinator,
     MANTA_WORKER_ID: opts.workerId,
     MANTA_TASK_ID: opts.taskId
   }
@@ -1305,11 +1309,8 @@ function codexWorkerThreadPolicy(permissionMode: PermissionMode): Record<string,
 /**
  * A codex worker's approval request, answered the bot session's way
  * (CodexSession.promptApproval): a stored always-allow rule of the
- * owning bot first, then the request parks with the owner. Under
- * auto the app-server's own reviewer has already said no — a
- * request that still arrives is that denial — and the owner's
- * approval is the one retry Orca allows (no stored rule short-
- * circuits it, and an allow stores no rule).
+ * owning bot first, then the request parks with the owner. Auto
+ * never consumes or persists rules for a remaining escalation.
  */
 async function codexWorkerApproval(
   opts: RunOptions,
@@ -1344,7 +1345,8 @@ async function codexWorkerApproval(
   if (decision === 'allow_always' && args.persistRules && opts.permissionMode !== 'auto') {
     addPermissionRules(opts.botName, args.persistRules)
   }
-  return decision
+  // A residual Auto prompt is one decision, never a session grant.
+  return opts.permissionMode === 'auto' && decision === 'allow_always' ? 'deny' : decision
 }
 
 /** Parse a codex requestUserInput's questions into the panel's shape. */
@@ -1482,9 +1484,13 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
               `Manta cannot model this approval request (${method}).`
             )
           }
-          const offered = isRecord(p['availableDecisions'])
-            ? Object.keys(p['availableDecisions']).filter((key) => key !== '$schema')
-            : ['accept', 'acceptForSession', 'decline', 'cancel']
+          const decisions = p['availableDecisions']
+          const offered = Array.isArray(decisions)
+            ? decisions.filter((d): d is string => typeof d === 'string')
+            : isRecord(decisions)
+              ? Object.keys(decisions).filter((key) => key !== '$schema')
+              : ['accept', 'acceptForSession', 'decline', 'cancel']
+          if (!offered.includes('accept')) return codexDecisionReply(offered)('deny')
           const reply = codexDecisionReply(offered)
           const toolName = isCommand ? 'Bash' : 'Edit'
           const input = isCommand ? { command } : { file_path: paths[0] }
@@ -1680,8 +1686,15 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     killTree(child)
   })
 
+  const policy = codexWorkerThreadPolicy(opts.permissionMode)
+  const checkReviewer = (result: unknown): void => {
+    if (opts.permissionMode !== 'auto' || !isRecord(result)) return
+    const reviewer = result.approvalsReviewer ?? result.approvals_reviewer
+    if (reviewer !== undefined && reviewer !== 'auto_review') {
+      throw new Error('Codex did not apply the requested Approve for me reviewer.')
+    }
+  }
   const openThread = async (): Promise<string> => {
-    const policy = codexWorkerThreadPolicy(opts.permissionMode)
     const startFresh = async (): Promise<string> => {
       const result = await peer!.call(
         'thread/start',
@@ -1693,6 +1706,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
+      checkReviewer(result)
       const id = readCodexThreadId(result)
       if (!id) throw new Error('Codex app-server did not name the thread it opened.')
       return id
@@ -1708,6 +1722,7 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
           { threadId: storedId, cwd: opts.cwd, ...policy, excludeTurns: true },
           { timeoutMs: ACP_OPEN_TIMEOUT_MS }
         )
+        checkReviewer(result)
         const id = readCodexThreadId(result)
         if (id && id !== storedId) {
           throw new Error(`Codex app-server resumed ${id} instead of ${storedId}`)
@@ -1760,6 +1775,11 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     opts.onSessionId?.(threadId)
     const started = await peer.call('turn/start', {
       threadId,
+      // Reassert the reviewer on each turn, preserving the thread's
+      // sandbox roots and network restrictions.
+      ...(opts.permissionMode === 'auto'
+        ? { approvalPolicy: policy.approvalPolicy, approvalsReviewer: policy.approvalsReviewer }
+        : {}),
       clientUserMessageId: `manta-worker-${randomUUID()}`,
       input: [{ type: 'text', text: opts.task }]
     })
@@ -2242,12 +2262,18 @@ function runWorkerOnce(opts: RunOptions): Promise<string> {
 // ---------------------------------------------------------------------------
 
 interface LiveRun {
+  botId: string
+  agent: AgentKind
+  account: string
+  permissionMode: PermissionMode
   control: RunControl
   /** Resolves when the run has fully settled (record written, hooks fired). */
   settled: Promise<void>
 }
 
 export interface StartWorkerOptions {
+  /** Opaque process identity, resolved by the host and never persisted. */
+  coordinator?: string
   workerName: string
   /**
    * A project name a stale caller still passes (batch BX): workers
@@ -2328,6 +2354,9 @@ export function workerWakeText(worker: WorkerInstance, task: DispatchSummary): s
 export class WorkerManager {
   /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
   private liveRuns = new Map<string, LiveRun>()
+  // A retry can refer to the previous worker's tree. Never let two tasks
+  // contribute to the same before/after comparison.
+  private occupiedTrees = new Set<string>()
   /** The child process of each live run, so app quit can stop them. */
   private children = new Map<string, ChildProcess>()
   /** Worker prompts parked with the owner, keyed by request id. */
@@ -2357,7 +2386,8 @@ export class WorkerManager {
   private promptChannel(
     bot: BotDefinition,
     worker: WorkerInstance,
-    record: DispatchRecord
+    record: DispatchRecord,
+    ownerOnly: boolean
   ): WorkerPromptChannel {
     const base = {
       botName: bot.name,
@@ -2370,6 +2400,7 @@ export class WorkerManager {
         new Promise<ApprovalDecision | 'dismissed'>((resolve) => {
           const prompt: WorkerApprovalPrompt = {
             kind: 'approval',
+            ...(ownerOnly ? { ownerOnly: true } : {}),
             requestId: `wk-a-${randomUUID()}`,
             ...base,
             toolName: request.toolName,
@@ -2389,7 +2420,7 @@ export class WorkerManager {
           // answer through the CLI, racing the owner; first answer
           // wins (the pending map's delete is the claim). Questions
           // are never offered to the bot.
-          if (getOrchestrationSettings().coordinatorApproveWorkerPrompts) {
+          if (!ownerOnly && getOrchestrationSettings().coordinatorApproveWorkerPrompts) {
             try {
               this.hooks.onPromptForCoordinator?.(bot, prompt)
             } catch {
@@ -2425,6 +2456,7 @@ export class WorkerManager {
   respondApproval(requestId: string, decision: ApprovalDecision): boolean {
     const pending = this.pendingPrompts.get(requestId)
     if (!pending?.settleApproval) return false
+    if (pending.prompt.kind === 'approval' && pending.prompt.ownerOnly && decision === 'allow_always') return false
     this.pendingPrompts.delete(requestId)
     this.hooks.onPromptResolved?.(pending.prompt.botName, requestId)
     pending.settleApproval(decision)
@@ -2633,7 +2665,7 @@ export class WorkerManager {
     return defaultWorkerFields(bot, effective === 'own' ? 'ask' : effective)
   }
 
-  private resolveWorkerDef(bot: BotDefinition, workerName: string): WorkerDefinition {
+  private resolveWorkerDef(bot: BotDefinition, workerName: string, context?: string): WorkerDefinition {
     const name = workerName || DEFAULT_WORKER_NAME
     const worker = bot.workers.find((candidate) => candidate.name === name)
     if (worker) return worker
@@ -2641,7 +2673,18 @@ export class WorkerManager {
     // picked nothing) resolves to the derived default — a defined
     // worker literally named 'default' wins above, by the find.
     if (name === DEFAULT_WORKER_NAME) {
-      return this.defaultWorkerDef(bot)
+      const derived = this.defaultWorkerDef(bot)
+      if (!context || bot.agent !== 'codex') return derived
+      // Orca's coordinator snapshot, scoped to this provider and account.
+      // A composer or parent cannot grant a child Full access.
+      const parent = [...this.liveRuns.values()].find(run =>
+        run.botId === bot.id && run.control.coordinator === context)
+      const mode = parent
+        ? (!parent.control.interrupted && parent.agent === bot.agent && parent.account === bot.account
+            ? parent.permissionMode : 'ask')
+        : this.hooks.coordinatorPermission?.(bot, context)
+      if (mode === 'full-access') return derived
+      return { ...derived, permissionMode: mode === 'auto' ? 'auto' : 'ask' }
     }
     throw new Error(`Unknown worker: ${workerName}`)
   }
@@ -2716,7 +2759,7 @@ export class WorkerManager {
         )
       }
     }
-    const def = this.resolveWorkerDef(bot, options.workerName)
+    const def = this.resolveWorkerDef(bot, options.workerName, options.coordinator)
     this.assertCapacity(bot.name)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
@@ -2795,7 +2838,7 @@ export class WorkerManager {
     if (sourceWorker.projectPath !== project.path) {
       throw new Error('The original workspace is outside the current bound project. Start a new worker.')
     }
-    const def = this.resolveWorkerDef(bot, sourceWorker.workerName)
+    const def = this.resolveWorkerDef(bot, sourceWorker.workerName, options.coordinator)
     this.assertCapacity(bot.name)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
@@ -2879,7 +2922,7 @@ export class WorkerManager {
     bot: BotDefinition,
     workerId: string,
     brief: string,
-    options: { interrupt?: boolean; sentBy?: TaskSender } = {}
+    options: { interrupt?: boolean; sentBy?: TaskSender; coordinator?: string } = {}
   ): Promise<DispatchSummary> {
     let worker = readInstance(bot.name, workerId)
     if (!worker || worker.botId !== bot.id) {
@@ -2909,7 +2952,7 @@ export class WorkerManager {
       worker = readInstance(bot.name, workerId) ?? worker
     }
     this.assertCapacity(bot.name)
-    const def = this.resolveWorkerDef(bot, worker.workerName)
+    const def = this.resolveWorkerDef(bot, worker.workerName, options.coordinator)
     worker.status = 'running'
     writeInstance(worker)
     return this.beginTask(bot, def, worker, spec, undefined, {
@@ -3103,7 +3146,10 @@ export class WorkerManager {
     const settled = new Promise<void>((resolve) => {
       markSettled = resolve
     })
-    this.liveRuns.set(this.key(bot.name, record.id), { control, settled })
+    this.liveRuns.set(this.key(bot.name, record.id), {
+      control, settled, botId: bot.id, agent: def.agent, account: def.account,
+      permissionMode: def.permissionMode
+    })
     try {
       this.hooks.onTaskStarted?.(bot, { ...worker }, toSummary(record))
     } catch {
@@ -3132,6 +3178,7 @@ export class WorkerManager {
     /** The brief the agent reads: the spec, with any gate resolution in front. */
     brief: string
   ): Promise<void> {
+    let occupied: string | undefined
     try {
       // A follow-up, gate or restart can outlive the original binding.
       const project = this.resolveProject(bot, undefined)
@@ -3180,6 +3227,13 @@ export class WorkerManager {
         writeRecord(record)
         this.emit(record)
       }
+      if (root) {
+        if (this.occupiedTrees.has(record.workdir)) {
+          throw new Error('Another task is using this worktree.')
+        }
+        occupied = record.workdir
+        this.occupiedTrees.add(occupied)
+      }
       // The registered project's environment (batch L, F8): literal
       // values plus Keychain secrets, resolved here in main and
       // carried into the child's env only. A required secret that
@@ -3205,7 +3259,8 @@ export class WorkerManager {
         ? await offerLocalCommit({
             home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
             worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
-            child: worker.placement === 'new-child'
+            child: worker.placement === 'new-child',
+            secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)
           })
         : undefined
       const text = await runWorkerOnce({
@@ -3220,7 +3275,7 @@ export class WorkerManager {
         taskId: record.id,
         workerId: worker.id,
         workerName: record.workerName,
-        prompts: this.promptChannel(bot, worker, record),
+        prompts: this.promptChannel(bot, worker, record, def.agent === 'codex' && def.permissionMode === 'auto'),
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
@@ -3230,6 +3285,10 @@ export class WorkerManager {
           if (child) this.children.set(this.key(bot.name, record.id), child)
           else this.children.delete(this.key(bot.name, record.id))
         }
+      }).finally(() => {
+        // Revoke the process identity before publishing results or running
+        // the host-side commit. The task stays live until settlement ends.
+        control.coordinator = ''
       })
       if (control.interrupted) {
         // The run returned text after its interrupt landed (a graceful
@@ -3289,6 +3348,7 @@ export class WorkerManager {
         at: record.finishedAt
       })
     } finally {
+      if (occupied) this.occupiedTrees.delete(occupied)
       // The worker takes the run's outcome: its session handle is the
       // one this task opened or resumed, and its status settles to
       // addressable (idle), closed (one-shot), or stays discarded.

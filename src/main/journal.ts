@@ -309,28 +309,6 @@ export function journalPath(botName: string, scope?: ConversationScope): string 
 }
 
 /**
- * Copy the main conversation's journal into a thread's journal
- * (batch AG, AE #5): a new side chat starts as a fork of the home
- * conversation, and the fork's visible transcript is this raw copy
- * — the lines move byte for byte, so the branch reads exactly as
- * the parent did at creation time. The target is a fresh thread
- * journal (it must not exist yet); the copy never overwrites.
- * Returns false when the main journal does not exist (a bot that
- * has not conversed yet — the fork of nothing is an empty chat).
- * The integrity verdict cache needs no tending: the target path
- * has never been scanned, and the source is unchanged.
- */
-export function copyJournalToThread(botName: string, threadId: string): boolean {
-  const source = journalPath(botName)
-  if (!existsSync(source)) return false
-  const target = journalPath(botName, { threadId })
-  if (existsSync(target)) return false
-  mkdirSync(dirname(target), { recursive: true })
-  writeFileSync(target, readFileSync(source))
-  return true
-}
-
-/**
  * Copy a conversation's journal into a thread's journal, truncated
  * THROUGH the end of one turn (batch BJ per-message fork): the lines
  * move byte for byte, up to and including the target turn's record
@@ -755,7 +733,7 @@ export interface ProviderSessionState {
    */
   agyConversationId?: string
   /**
-   * A side chat's fork seed (batch AG, AE #5): the HOME
+   * A legacy side chat's fork seed (batch AG, AE #5): the HOME
    * conversation's provider session this chat branches from. The
    * seed lives in its own field — never in the plain id fields —
    * so a chat session can never resume the parent's session
@@ -891,6 +869,7 @@ export interface PendingContinue {
 
 export type SendQueueEvent =
   | { kind: 'queued'; message: PersistedQueuedMessage }
+  | { kind: 'combined'; id: string; ids: string[]; pending: boolean }
   | { kind: 'handed-over'; id: string }
   | { kind: 'removed'; id: string }
   /** In-place edit of a waiting message's text (batch F, Orca's queue edit). */
@@ -932,6 +911,10 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     if (event.message.attachments && event.message.attachments.length > 0) {
       row['attachments'] = event.message.attachments
     }
+  } else if (event.kind === 'combined') {
+    row['id'] = event.id
+    row['ids'] = event.ids
+    row['pending'] = event.pending
   } else if (event.kind === 'edited') {
     row['id'] = event.id
     row['text'] = event.text
@@ -953,11 +936,85 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
   appendFileSync(queuePath(botName), JSON.stringify(row) + '\n')
 }
 
+/** Replay and live delivery use the same one-row replacement. Never remove
+ * the inputs one by one before the combined message is durable. */
+export function combineQueuedMessages(
+  queue: PersistedQueuedMessage[], ids: string[], id: string
+): { queue: PersistedQueuedMessage[]; message: PersistedQueuedMessage } | null {
+  const selected = new Set(ids)
+  const items = queue.filter((entry) => selected.has(entry.id))
+  if (!items.length || items.length !== ids.length ||
+      items.some((entry, i) => entry.id !== ids[i] || entry.worker || entry.item ||
+        entry.schedule || entry.autoContinue || entry.hostTurn)) return null
+  const attachments = items.flatMap((entry) => entry.attachments ?? [])
+  const message = {
+    id,
+    text: items.map((entry) => entry.text).join('\n\n'),
+    ...(attachments.length ? { attachments } : {})
+  }
+  const remaining = queue.filter((entry) => !selected.has(entry.id))
+  remaining.splice(queue.indexOf(items[0]), 0, message)
+  return { queue: remaining, message }
+}
+
+// Before owner-only queue actions, steerQueued logged "removed" then
+// synchronously steered the text without the worker/item tag. Recover only
+// that handoff, never classify an owner's paste from a prompt prefix.
+function sameHandoff(
+  text: string,
+  at: string,
+  removed: PersistedQueuedMessage,
+  removedAt: string
+): boolean {
+  const delay = Date.parse(at) - Date.parse(removedAt)
+  return delay >= 0 && delay <= 1000 && text === removed.text
+}
+
+/** A display-only projection. The provider journal remains byte-for-byte intact. */
+export function loadHomeHistory(botName: string): JournalMessage[] {
+  const rows = loadJournal(botName)
+  const candidates = new Map<string, JournalMessage[]>()
+  for (const row of rows) {
+    if (
+      row.role !== 'user' || !row.steered || !row.text.startsWith('[Manta: ') ||
+      row.workerWakeId || row.workerWakeName || row.itemWakeUid ||
+      row.itemWakeNumber !== undefined || row.scheduleId || row.scheduleName ||
+      row.hostTurn || row.autoContinue || row.attachments?.length
+    ) continue
+    const matches = candidates.get(row.text) ?? []
+    matches.push(row)
+    candidates.set(row.text, matches)
+  }
+  if (candidates.size) {
+    loadSendQueue(botName, (message, at) => {
+      const matches = candidates.get(message.text)
+      if (!matches) return
+      const index = matches.findIndex((row) => sameHandoff(row.text, row.at, message, at))
+      if (index < 0) return
+      const [row] = matches.splice(index, 1)
+      if (message.worker) {
+        row.workerWakeId = message.worker.id
+        row.workerWakeName = message.worker.name
+      } else if (message.item) {
+        row.itemWakeUid = message.item.uid
+        row.itemWakeNumber = message.item.number
+        row.itemWakeTitle = message.item.title
+      }
+    })
+  }
+  return rows
+}
+
 /** Fold the queue event log back into the waiting queue and its hold state. */
-export function loadSendQueue(botName: string): {
+export function loadSendQueue(
+  botName: string,
+  onLegacyWake?: (message: PersistedQueuedMessage, at: string) => void
+): {
   items: PersistedQueuedMessage[]
   held: boolean
+  uncertainBatch?: string
 } {
+  let pendingBatch: string | undefined
   const result: { items: PersistedQueuedMessage[]; held: boolean } = { items: [], held: false }
   const path = queuePath(botName)
   if (!existsSync(path)) return result
@@ -967,6 +1024,7 @@ export function loadSendQueue(botName: string): {
   } catch {
     return result
   }
+  let removedWake: { message: PersistedQueuedMessage; at: string } | undefined
   const lines = raw.split('\n')
   lines.forEach((line) => {
     if (!line.trim()) return
@@ -980,6 +1038,9 @@ export function loadSendQueue(botName: string): {
     if (!isRecordLike(parsed)) return
     const kind = parsed['kind']
     const id = typeof parsed['id'] === 'string' ? parsed['id'] : ''
+    const at = typeof parsed['at'] === 'string' ? parsed['at'] : ''
+    const preceding = removedWake
+    removedWake = undefined
     switch (kind) {
       case 'queued': {
         const text = parsed['text']
@@ -1023,7 +1084,27 @@ export function loadSendQueue(botName: string): {
           )
           if (attachments.length > 0) message.attachments = attachments
         }
+        // Interrupt-steer requeued immediately, then delivered only after
+        // the active turn ended. Carry the origin through that second hop.
+        if (
+          preceding && message.steered && text.startsWith('[Manta: ') &&
+          !message.worker && !message.item && !message.schedule && !message.autoContinue &&
+          !message.attachments?.length && !message.hostTurn &&
+          sameHandoff(text, at, preceding.message, preceding.at)
+        ) {
+          if (preceding.message.worker) message.worker = preceding.message.worker
+          if (preceding.message.item) message.item = preceding.message.item
+        }
         result.items.push(message)
+        break
+      }
+      case 'combined': {
+        const ids = parsed['ids']
+        if (!id || !Array.isArray(ids) || !ids.every((value) => typeof value === 'string')) break
+        const batch = combineQueuedMessages(result.items, ids, id)
+        if (!batch) break
+        result.items = batch.queue
+        if (parsed['pending'] === true) pendingBatch = id
         break
       }
       case 'edited': {
@@ -1056,13 +1137,20 @@ export function loadSendQueue(botName: string): {
         break
       }
       case 'handed-over':
-      case 'removed':
+      case 'removed': {
+        const message = result.items.find((item) => item.id === id)
+        if (message && (message.worker || message.item)) {
+          if (kind === 'removed') removedWake = { message, at }
+          if (kind === 'removed' || message.steered) onLegacyWake?.(message, at)
+        }
         result.items = result.items.filter((item) => item.id !== id)
         break
+      }
       case 'held':
         result.held = true
         break
       case 'released':
+        pendingBatch = undefined
         result.held = false
         break
       case 'cleared':
@@ -1073,6 +1161,11 @@ export function loadSendQueue(botName: string): {
         break
     }
   })
+  // Crash between the native request and its receipt: keep the draft
+  // available, but never replay a possibly accepted message automatically.
+  if (pendingBatch && result.items.some((entry) => entry.id === pendingBatch)) {
+    return { ...result, held: true, uncertainBatch: pendingBatch }
+  }
   return result
 }
 

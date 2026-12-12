@@ -629,6 +629,8 @@ async function main() {
       const result = await rpc('worker.start', {
         botId,
         workerName,
+        chat: process.env.MANTA_CHAT || undefined,
+        coordinator: process.env.MANTA_COORDINATOR || undefined,
         spec,
         oneShot: flags.has('one-shot'),
         model: flagText(flags, 'model'),
@@ -656,6 +658,8 @@ async function main() {
       const result = await rpc('worker.send', {
         botId,
         workerId,
+        coordinator: process.env.MANTA_COORDINATOR || undefined,
+        parentWorkerId: process.env.MANTA_WORKER_ID || undefined,
         body,
         interrupt: flags.has('interrupt')
       })

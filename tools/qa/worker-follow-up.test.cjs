@@ -1,0 +1,328 @@
+// node --test tools/qa/worker-follow-up.test.cjs
+const { test, after } = require('node:test')
+const assert = require('node:assert/strict')
+const { mkdirSync, mkdtempSync, readFileSync, rmSync } = require('node:fs')
+const { join } = require('node:path')
+const home = mkdtempSync(join(require('node:os').tmpdir(), 'manta-follow-up-'))
+after(() => rmSync(home, { recursive: true, force: true }))
+process.env.HOME = process.env.MANTA_HOME = home
+const load = require('jiti').createJiti(__filename, { fsCache: false })
+const { SessionManager } = load('../../src/main/sessions.ts')
+const { AcpRpcError } = load('../../src/main/acp.ts')
+const { loadSendQueue, loadJournal } = load('../../src/main/journal.ts')
+const { recoveredDispatches } = load('../../src/renderer/src/lib/worker-progress.ts')
+
+const failed = {
+  id: 'a', workerId: 'wk', workerName: 'default', projectPath: '/project',
+  task: 'first', createdAt: '01', finishedAt: '02', status: 'failed', errorMessage: 'test failed'
+}
+const done = { ...failed, id: 'b', createdAt: '03', finishedAt: '04', task: 'different', status: 'done' }
+
+test('successful retries across workers, restart continuations and retry chains retain failed history', () => {
+  const retry = { ...done, retryOf: 'a', workerId: 'wk2' }
+  assert.deepEqual([...recoveredDispatches([failed, retry])], ['a'])
+  assert.deepEqual([...recoveredDispatches([done, { ...failed, continuedByTaskId: 'b' }])], ['a'])
+  const last = { ...done, id: 'c', createdAt: '05', retryOf: 'b' }
+  assert.deepEqual(recoveredDispatches([failed, last, { ...retry, status: 'failed' }]), new Set(['a', 'b']))
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.errorMessage, 'test failed')
+})
+
+test('only equivalent or superseded legacy failures lose their active alert', () => {
+  for (const errorMessage of ['Command failed: git -C /my repo worktree add -b invalid',
+    'Interrupted by a follow-up brief.']) {
+    const old = { ...failed, errorMessage }
+    assert.deepEqual([...recoveredDispatches([done, old])], ['a'])
+    for (const change of [{ workerId: 'other' }, { status: 'running' }, { status: 'failed' },
+      { projectPath: '/elsewhere' }, { createdAt: '00' }]) {
+      assert.equal(recoveredDispatches([old, { ...done, ...change }]).size, 0)
+    }
+  }
+  assert.equal(recoveredDispatches([failed, done]).size, 0)
+  assert.equal(recoveredDispatches([failed, { ...done, task: failed.task }]).size, 1)
+  assert.equal(recoveredDispatches([failed, { ...done, status: 'running', retryOf: 'a' }]).size, 0)
+})
+
+function fixture(name, agent = 'codex') {
+  mkdirSync(join(home, 'bots', name), { recursive: true })
+  const bot = { id: name, name, agent }
+  const events = []
+  const manager = new SessionManager((_, event) => events.push(event))
+  const state = manager.stateFor(bot)
+  state.busy = true
+  const turn = manager.beginTurn(bot, name)
+  const session = manager.createSession(bot, () => {})
+  manager.sessions.set(name, session)
+  session.turnActive = true
+  session.turnSettled = false
+  session.turnId = 'active'
+  session.threadId = 'thread'
+  session.interruptTurn = session.stop = () => assert.fail('parent interrupted')
+  const sent = []
+  session.send = (text) => sent.push(text)
+  return {
+    manager, bot, session, state, sent, turn,
+    send: (text, files) => manager.sendWhileWorkerRuns(bot, text, files),
+    queued: () => loadSendQueue(name).items,
+    users: () => events.filter((e) => e.type === 'user_message')
+  }
+}
+
+test('Codex gets text and image on the live parent once, preserving explicit queue and turn', async () => {
+  const f = fixture('accepted')
+  const calls = []
+  f.session.peer = { call: async (...args) => calls.push(args) }
+  f.manager.send(f.bot, 'explicit queue')
+  const file = { name: 'photo.png', path: '/staged/photo.png', mimeType: 'image/png' }
+  await f.send('owner', [file])
+  assert.equal(calls.length, 1)
+  const [[method, params]] = calls
+  assert.equal(method, 'turn/steer')
+  assert.equal(params.expectedTurnId, 'active')
+  assert.equal(params.threadId, 'thread')
+  assert.match(params.input[0].text, /^owner/)
+  assert.equal(params.input[1].path, file.path)
+  assert.equal(f.users().length, 1)
+  assert.equal(f.users()[0].turnId, f.turn)
+  assert.equal(f.users()[0].steered, true)
+  assert.deepEqual(loadJournal(f.bot.name).map((entry) => entry.text), ['owner'])
+  assert.deepEqual(f.queued().map((entry) => entry.text), ['explicit queue'])
+  assert.deepEqual(f.sent, [])
+})
+
+test('two refused sends each queue once, with no hidden provider retry', async () => {
+  const f = fixture('refused')
+  f.session.peer = { call: async () => { throw new AcpRpcError(-32601, 'unsupported') } }
+  await Promise.all([f.send('one'), f.send('two')])
+  assert.deepEqual(f.queued().map((entry) => entry.text), ['one', 'two'])
+  assert.equal(f.session.steerFallback, null)
+  assert.deepEqual(f.users(), [])
+  for (let i = 0; i < 2; i++) {
+    f.state.busy = false
+    f.manager.dispatchNext(f.bot.name)
+  }
+  assert.deepEqual(f.sent, ['one', 'two'])
+  assert.deepEqual(f.queued(), [])
+})
+
+test('late refusal after turn end delivers once, ambiguous transport errors never resend', async () => {
+  const f = fixture('late')
+  f.session.peer = { call: async () => {
+    f.state.busy = false
+    throw new AcpRpcError(-32600, 'turn ended')
+  } }
+  await f.send('next')
+  assert.deepEqual(f.sent, ['next'])
+  f.session.peer = { call: async () => { throw new Error('connection lost') } }
+  await assert.rejects(f.send('uncertain'), /connection lost/)
+  assert.deepEqual(f.sent, ['next'])
+  assert.deepEqual(f.queued(), [])
+  assert.equal(f.users().length, 1)
+})
+
+test('Claude injects directly, ACP and a starting Codex turn queue safely', async () => {
+  const f = fixture('claude', 'claude-code')
+  const rows = []
+  f.session.sdkQuery = {}
+  f.session.inbox = { push: (row) => rows.push(row) }
+  await f.send('owner')
+  assert.equal(rows[0].message.content[0].text, 'owner')
+  assert.equal(f.users().length, 1)
+  assert.deepEqual(f.queued(), [])
+  for (const agent of ['antigravity', 'codex']) {
+    const starting = fixture(agent, agent)
+    starting.session.turnId = null
+    await starting.send('wait')
+    assert.equal(starting.queued().length, 1)
+    assert.deepEqual(starting.users(), [])
+  }
+})
+
+test('main gates ordinary owner sends on live workers, explicit queue bypasses injection', () => {
+  const main = readFileSync('src/main/index.ts', 'utf8')
+  assert.match(main, /if \(!queue && workers.hasLiveRuns\(botName\)\) \{\s*return sessions.sendWhileWorkerRuns/)
+  const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
+  assert.match(app, /if \(workerFollowUp\) void handleSend\(true\)/)
+  assert.match(app, /setDrafts\(.*\[text, prev\[key\]\]/)
+  assert.match(app, /appendAttachments\(botName, atts\)/)
+})
+
+test('a refusal racing an owner stop cannot release the queue or dispatch into a new session', async () => {
+  const f = fixture('stopped')
+  f.session.peer = { call: async () => {
+    f.state.holdQueue = true
+    f.state.busy = false
+    throw new AcpRpcError(-32600, 'stopped')
+  } }
+  await assert.rejects(f.send('keep draft'), /下書き|draft/)
+  assert.equal(f.state.holdQueue, true)
+  assert.deepEqual(f.sent, [])
+  assert.deepEqual(f.queued(), [])
+})
+
+test('an accepted steer stays attached to its original turn even if the reply was late', async () => {
+  const f = fixture('accepted-late')
+  f.session.peer = { call: async () => {
+    f.manager.openTurns.delete(f.bot.name)
+    f.manager.beginTurn(f.bot, f.bot.name)
+    f.state.lastDeliveredText = 'new turn'
+  } }
+  await f.send('first')
+  assert.equal(f.users()[0].turnId, f.turn)
+  assert.equal(f.state.lastDeliveredText, 'new turn')
+  assert.deepEqual(f.sent, [])
+  assert.deepEqual(f.queued(), [])
+})
+
+const { writeFileSync } = require('node:fs')
+const { attachmentsDir } = load('../../src/main/attachments.ts')
+function staged(bot, name, mimeType) {
+  const folder = attachmentsDir(bot.name)
+  mkdirSync(folder, { recursive: true })
+  const path = join(folder, name)
+  writeFileSync(path, 'fixture')
+  return { name, mimeType, path }
+}
+
+test('send-all injects the visible order once with both attachments and preserves every internal wake', async () => {
+  const f = fixture('send-all')
+  const { manager: m, bot, state } = f
+  const image = staged(bot, 'shot.png', 'image/png')
+  const note = staged(bot, 'note.txt', 'text/plain')
+  m.send(bot, 'report', { worker: { id: 'wk', name: 'default' } })
+  m.send(bot, 'first', { attachments: [image] })
+  m.send(bot, 'item', { item: { uid: 'it', number: 1, title: 'item' } })
+  m.send(bot, 'second', { attachments: [note] })
+  m.send(bot, 'schedule', { schedule: { id: 's', name: 'sched' } })
+  m.send(bot, 'continue', { autoContinue: true })
+  m.send(bot, 'host', { hostTurn: 'compact' })
+  const [, a, , b] = state.queue
+  m.reorderQueued(bot, [b.id, a.id])
+  const ids = [b.id, a.id]
+  const calls = []
+  const ack = Promise.withResolvers()
+  f.session.peer = { call(method, params) {
+    calls.push([method, params])
+    return ack.promise
+  } }
+  await m.sendAllQueued(bot, [a.id, b.id])
+  assert.equal(calls.length, 0)
+  const sending = m.sendAllQueued(bot, ids)
+  await m.sendAllQueued(bot, ids)
+  assert.equal(calls.length, 1)
+  const [[method, { input, expectedTurnId }]] = calls
+  assert.equal(method, 'turn/steer')
+  assert.equal(expectedTurnId, 'active')
+  assert.ok(input[0].text.startsWith('second\n\nfirst\n'))
+  assert.ok(input[0].text.includes(note.path))
+  assert.deepEqual(input[1], { type: 'localImage', path: image.path })
+  assert.deepEqual(f.users(), [])
+  assert.equal(loadSendQueue(bot.name).held, true)
+  assert.deepEqual(f.queued()[1].attachments, [note, image])
+  m.send(bot, 'later')
+  state.busy = false
+  m.dispatchNext(bot.name)
+  assert.deepEqual(f.sent, [])
+  ack.resolve({})
+  await sending
+  assert.equal(loadSendQueue(bot.name).held, false)
+  assert.deepEqual(f.users()[0].attachments, ['note.txt', 'shot.png'])
+  assert.equal(f.users()[0].text, 'second\n\nfirst')
+  assert.equal(f.users()[0].turnId, f.turn)
+  assert.equal(f.users()[0].steered, true)
+  await m.sendAllQueued(bot, ids)
+  for (let i = 0; i < 6; i++) {
+    state.busy = false
+    m.dispatchNext(bot.name)
+  }
+  assert.deepEqual(f.sent, ['report', 'item', 'schedule', 'continue', 'host', 'later'])
+  assert.deepEqual(f.queued(), [])
+  assert.equal(calls.length, 1)
+})
+
+test('explicit rejection falls back to one delivery, keeping staged files across restart', async () => {
+  const f = fixture('batch-refusal')
+  const image = staged(f.bot, 'shot.png', 'image/png')
+  f.manager.send(f.bot, 'one', { attachments: [image] })
+  f.manager.send(f.bot, 'two')
+  f.session.peer = { call: async () => { throw new AcpRpcError(-32601, 'unsupported') } }
+  await f.manager.sendAllQueued(f.bot)
+  assert.equal(f.session.steerFallback, null)
+  assert.equal(loadSendQueue(f.bot.name).held, false)
+  assert.equal(f.queued().length, 1)
+  const restored = new SessionManager(() => {})
+  const received = []
+  restored.getSession = () => ({ send: (...args) => received.push(args) })
+  restored.syncQueue(f.bot)
+  restored.syncQueue(f.bot)
+  assert.deepEqual(received, [['one\n\ntwo', [image]]])
+  assert.deepEqual(f.queued(), [])
+})
+
+test('ambiguous batch reply holds the intact message and prevents automatic replay', async () => {
+  const f = fixture('batch-unknown')
+  f.manager.send(f.bot, 'one')
+  f.manager.send(f.bot, 'two')
+  f.session.peer = { call: async () => { throw new Error('socket closed') } }
+  await assert.rejects(f.manager.sendAllQueued(f.bot), /送信結果|uncertain/)
+  f.state.busy = false
+  f.manager.syncQueue(f.bot)
+  assert.equal(loadSendQueue(f.bot.name).held, true)
+  assert.deepEqual(f.queued().map((entry) => entry.text), ['one\n\ntwo'])
+  assert.deepEqual(f.sent, [])
+  f.manager.releaseQueue(f.bot)
+  assert.deepEqual(f.sent, ['one\n\ntwo'])
+  assert.deepEqual(f.queued(), [])
+})
+
+test('missing attachment leaves the original drafts and their IDs untouched', async () => {
+  const f = fixture('batch-attachment')
+  const file = staged(f.bot, 'lost.png', 'image/png')
+  f.manager.send(f.bot, 'a', { attachments: [file] })
+  f.manager.send(f.bot, 'b')
+  const original = f.queued()
+  rmSync(file.path)
+  await assert.rejects(f.manager.sendAllQueued(f.bot), /添付|attachment/)
+  assert.deepEqual(f.queued(), original)
+  assert.deepEqual(f.state.queue, original)
+  assert.deepEqual(f.users(), [])
+})
+
+test('Claude receives one live combined message and ACP safely drains once at turn end', async () => {
+  const f = fixture('batch-claude', 'claude-code')
+  const messages = []
+  f.session.sdkQuery = {}
+  f.session.inbox = { push: (row) => messages.push(row) }
+  f.manager.send(f.bot, 'a')
+  f.manager.send(f.bot, 'b')
+  await f.manager.sendAllQueued(f.bot)
+  assert.deepEqual(messages.map((row) => row.message.content[0].text), ['a\n\nb'])
+  assert.deepEqual(f.queued(), [])
+  const acp = fixture('batch-acp', 'antigravity')
+  acp.manager.send(acp.bot, 'c')
+  acp.manager.send(acp.bot, 'd')
+  await acp.manager.sendAllQueued(acp.bot)
+  assert.deepEqual(acp.sent, [])
+  acp.state.busy = false
+  acp.manager.dispatchNext(acp.bot.name)
+  assert.deepEqual(acp.sent, ['c\n\nd'])
+  assert.deepEqual(acp.queued(), [])
+})
+
+test('restart after uncertain delivery cannot resend the batch on an unrelated owner send', async () => {
+  const f = fixture('uncertain-restart')
+  f.manager.send(f.bot, 'one')
+  f.manager.send(f.bot, 'two')
+  f.session.peer = { call: async () => { throw new Error('closed') } }
+  await assert.rejects(f.manager.sendAllQueued(f.bot))
+  const restored = new SessionManager(() => {})
+  const received = []
+  restored.getSession = () => ({ send: (text) => received.push(text) })
+  restored.syncQueue(f.bot)
+  restored.send(f.bot, 'later')
+  assert.deepEqual(received, [])
+  assert.deepEqual(f.queued().map((entry) => entry.text), ['one\n\ntwo', 'later'])
+  restored.releaseQueue(f.bot)
+  assert.deepEqual(received, ['one\n\ntwo'])
+  assert.deepEqual(f.queued().map((entry) => entry.text), ['later'])
+})

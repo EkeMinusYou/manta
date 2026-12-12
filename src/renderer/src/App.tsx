@@ -5,6 +5,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState
 } from 'react'
@@ -60,6 +62,7 @@ import {
   Keyboard,
   Laptop,
   Lightbulb,
+  Link2,
   ListChecks,
   ListFilter,
   ListTodo,
@@ -118,6 +121,7 @@ import {
 } from '@renderer/components/ui/context-menu'
 import {
   isImeCompositionKeyDown,
+  isImeOwnedKeyboardEvent,
   useImeEnterGestureOwnership
 } from '@renderer/lib/text-input/ime/ime-composition-keyboard-event'
 import { applyDocumentTheme } from '@renderer/lib/document-theme'
@@ -433,6 +437,7 @@ import {
   parseComposerDrafts
 } from '@renderer/lib/composer-drafts'
 import { interceptComposerKeyDown } from '@renderer/lib/composer-keydown'
+import { appendDelivery, type DeliveryNotice } from './lib/home-delivery'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -508,7 +513,7 @@ import type {
   WorkerCleanupActivity,
   LanguageSetting
 } from './types'
-import { mergeDispatches, reconcileProgress } from './lib/worker-progress'
+import { mergeDispatches, reconcileProgress, recoveredDispatches } from './lib/worker-progress'
 
 /**
  * A bot template the creation dialog can seed from (G14). Orca's
@@ -554,7 +559,7 @@ function botTemplates(): BotTemplateSeed[] {
 }
 
 /** One row of the chat: a message bubble, or a tool call's activity row. */
-type ChatItem =
+export type ChatItem =
   | {
       kind: 'message'
       role: 'user' | 'assistant' | 'system'
@@ -573,13 +578,8 @@ type ChatItem =
        * neighbouring assistant bubble.
        */
       scheduleResult?: boolean
-      /** User lines that are a worker-completion wake: the worker definition's name. */
-      workerWakeName?: string
-      /** User lines that are a bot-item wake: the item's number and title. */
-      itemWakeNumber?: number
-      itemWakeTitle?: string
-      /** User lines that are the host's auto-continue after a usage limit reset. */
-      autoContinue?: boolean
+      /** Agent or service mail, retained as a turn input but never an owner bubble. */
+      notice?: DeliveryNotice
       /**
        * System lines that are a turn end's memory receipt (batch AS;
        * journal.ts's memoryUpdated): rendered as the collapsible
@@ -1303,7 +1303,9 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
   const items: ChatItem[] = []
   const seenDispatches = new Set<string>()
   history.forEach((entry, index) => {
-    if (entry.role === 'tool') {
+    if (entry.role === 'user') {
+      appendDelivery(items, entry, false)
+    } else if (entry.role === 'tool') {
       items.push({
         kind: 'tool',
         id: `history-${index}`,
@@ -1351,14 +1353,6 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
         ...(entry.at ? { at: entry.at } : {}),
         ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
         ...(entry.scheduleResult ? { scheduleResult: true } : {}),
-        ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
-        ...(entry.itemWakeNumber !== undefined
-          ? {
-              itemWakeNumber: entry.itemWakeNumber,
-              ...(entry.itemWakeTitle ? { itemWakeTitle: entry.itemWakeTitle } : {})
-            }
-          : {}),
-        ...(entry.autoContinue ? { autoContinue: true } : {}),
         ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
         ...(entry.kickoff ? { kickoff: true } : {}),
         ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
@@ -1419,6 +1413,7 @@ function groupTurnRows(
     turnId?: string
     turnRecord?: TurnRecord
     hostTurn?: string
+    notice?: DeliveryNotice
     failure?: unknown
     memoryUpdated?: unknown
     tidyUp?: unknown
@@ -1444,7 +1439,7 @@ function groupTurnRows(
     }
     if (
       row.kind === 'message' &&
-      row.role === 'user' &&
+      (row.role === 'user' || row.notice || row.hostTurn) &&
       row.turnId &&
       row.turnId !== current?.turnId
     ) {
@@ -1467,7 +1462,7 @@ function groupTurnRows(
         current.finalAssistantIndex = index
         return
       }
-      if (row.role === 'system' && !row.failure && !row.memoryUpdated && !row.tidyUp) {
+      if (row.role === 'system' && !row.notice && !row.failure && !row.memoryUpdated && !row.tidyUp) {
         detailRows.add(index)
       }
     }
@@ -4603,6 +4598,7 @@ function placementLabel(placement: WorkerPlacement): string {
  * discards it here (inside the details).
  */
 function WorkerCard(props: {
+  recovered: boolean
   dispatch: DispatchSummary
   /** The dispatch account as the owner names it (batch W): display label or slug. */
   accountLabel: string
@@ -4616,7 +4612,7 @@ function WorkerCard(props: {
     dispatch.status === 'running'
       ? translate('実行中')
       : dispatch.status === 'failed'
-        ? translate('失敗')
+        ? props.recovered ? translate('失敗（後続の依頼は成功）') : translate('失敗')
         : translate('完了')
   return (
     <div
@@ -4631,7 +4627,7 @@ function WorkerCard(props: {
         {dispatch.status === 'running' && (
           <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin" />
         )}
-        {dispatch.status === 'failed' && (
+        {dispatch.status === 'failed' && !props.recovered && (
           <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
             <X className="size-1.5 text-white" strokeWidth={3.5} />
           </span>
@@ -4769,6 +4765,50 @@ function hostTurnNoticeText(item: { hostTurn?: string; text: string }): string {
     default:
       return item.text
   }
+}
+
+/** Orca's sender row: the notice is quiet until opened or found. */
+function DeliveryNoticeRow(props: {
+  notice: DeliveryNotice
+  text: string
+  at?: string
+  findCurrent: boolean
+}): React.JSX.Element {
+  const { notice, text, at, findCurrent } = props
+  const [expanded, setExpanded] = useState(false)
+  const Icon = notice.kind === 'worker' ? Bot : notice.kind === 'item' ? ListTodo : Clock
+  const label = notice.kind === 'worker'
+    ? translate('ワーカー「{workerName}」', { workerName: [...new Set(notice.names)].join(', ') })
+    : notice.kind === 'item'
+      ? [translate('項目'), notice.number !== undefined && `#${notice.number}`, notice.title]
+          .filter(Boolean).join(' ')
+      : notice.kind === 'schedule'
+        ? translate('スケジュール「') + notice.name + translate('」')
+        : translate('使用量制限のリセット後に自動再開')
+  const open = expanded || findCurrent
+  return (
+    <div className="min-w-0 text-xs text-chat-foreground-faint" data-delivery-notice={notice.kind}>
+      <button
+        type="button"
+        className="flex max-w-full items-center gap-1.5 rounded-md px-1 py-1 hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+        aria-expanded={open}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <Icon className="size-3.5 shrink-0" />
+        <span className="truncate">{label}</span>
+        {notice.kind === 'worker' && notice.names.length > 1 && (
+          <span className="shrink-0 tabular-nums">{translate('{count} 件', { count: notice.names.length })}</span>
+        )}
+        {at && <span className="shrink-0 tabular-nums">{formatTime(at)}</span>}
+        <ChevronRight className={cn('size-3 shrink-0', open && 'rotate-90')} />
+      </button>
+      {open && (
+        <div className="scrollbar-sleek mt-1 max-h-60 overflow-y-auto border-l border-border pl-3 whitespace-pre-wrap text-chat-foreground select-text [overflow-wrap:anywhere]">
+          {text}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function SystemRow(props: {
@@ -5703,7 +5743,7 @@ function PanelRow(props: {
         </button>
         <span
           data-row-hover-actions=""
-          className="pointer-events-none absolute top-0.5 right-1 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--accent)_16px)] pl-[18px] opacity-0 group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-has-[:focus-visible]/item:pointer-events-auto group-has-[:focus-visible]/item:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100"
+          className="pointer-events-none absolute top-0.5 right-1 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--accent)_16px)] pl-[18px] opacity-0 group-hover/item:[&_button]:pointer-events-auto group-hover/item:opacity-100 group-has-[:focus-visible]/item:[&_button]:pointer-events-auto group-has-[:focus-visible]/item:opacity-100 has-[[aria-expanded=true]]:[&_button]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100"
         >
           {props.hoverActions}
         </span>
@@ -7075,11 +7115,18 @@ function ItemPane(props: {
   const [commentDraft, setCommentDraft] = useState('')
   const [commentAttachments, setCommentAttachments] = useState<SessionAttachment[]>([])
   const [linkDraft, setLinkDraft] = useState('')
-  const [pendingAction, setPendingAction] = useState<'waiting' | 'needs_you' | 'cancel' | null>(
-    null
-  )
+  const [pendingAction, setPendingAction] = useState<
+    'waiting' | 'needs_you' | 'cancel' | 'link' | null
+  >(null)
   const [pendingText, setPendingText] = useState('')
+  const [applying, setApplying] = useState(false)
   const [snoozeCustomOpen, setSnoozeCustomOpen] = useState(false)
+  const commentRef = useRef<HTMLTextAreaElement>(null)
+  const statusRef = useRef<HTMLButtonElement>(null)
+  const dialogReturnFocus = useRef<HTMLButtonElement | null>(null)
+  const activeItem = useRef(item.uid)
+  const stepperFocused = useRef(false)
+  const [grown, setGrown] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
 
   // Stepping onto another item starts its drafts clean, as the
@@ -7087,16 +7134,45 @@ function ItemPane(props: {
   // comment text, which persists per item across closes (batch
   // BN-5, cluster C §4; Orca keeps the item comment draft). Text
   // only: attachments stay session state.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeItem.current = item.uid
+    // At a walk boundary the focused arrow becomes disabled. Keep Tab
+    // and the pane shortcuts in this pane rather than dropping to body.
+    if (
+      stepperFocused.current &&
+      (document.activeElement === document.body ||
+        rootRef.current?.querySelector('[data-item-step]:disabled:focus'))
+    ) {
+      rootRef.current?.focus({ preventScroll: true })
+      stepperFocused.current = false
+    }
+    dialogReturnFocus.current = null
     setCommentDraft(readItemCommentDraft(bot.name, item.uid))
     setCommentAttachments([])
     setLinkDraft('')
+    setGrown(false)
+    setSnoozeCustomOpen(false)
     setPendingAction(props.initialAction ?? null)
     setPendingText('')
     setError(null)
-  }, [item.uid])
+  }, [bot.name, item.uid])
+
+  // Orca keeps a wrapped draft above the controls until cleared. In a
+  // narrow pane the container query stacks the field from the start.
+  const stacked = grown || commentDraft.includes('\n')
+  const open = item.status !== 'done' && item.status !== 'canceled'
+  useEffect(() => {
+    const field = commentRef.current
+    if (!field || grown) return
+    const observer = new ResizeObserver(() => {
+      if (field.offsetHeight > 40 && field.value) setGrown(true)
+    })
+    observer.observe(field)
+    return () => observer.disconnect()
+  }, [open, grown, item.uid])
 
   const updateCommentDraft = (text: string): void => {
+    if (!text) setGrown(false)
     setCommentDraft(text)
     writeItemCommentDraft(bot.name, item.uid, text)
   }
@@ -7106,6 +7182,8 @@ function ItemPane(props: {
   const openPendingAction = (
     action: 'waiting' | 'needs_you' | 'cancel'
   ): void => {
+    setError(null)
+    dialogReturnFocus.current = statusRef.current
     setPendingAction(action)
     setPendingText(action === 'waiting' ? (item.wait?.text ?? '') : '')
   }
@@ -7133,7 +7211,7 @@ function ItemPane(props: {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.isComposing) return
+      if (event.defaultPrevented || isImeOwnedKeyboardEvent(event)) return
       const root = rootRef.current
       const target = event.target as Node | null
       if (!root || !target) return
@@ -7178,53 +7256,68 @@ function ItemPane(props: {
     return () => window.removeEventListener('keydown', onKey)
   })
 
+  const appendAttachments = (staged: SessionAttachment[]): void => {
+    // A picker or paste can resolve after stepping into another item.
+    if (item.uid === activeItem.current) {
+      setCommentAttachments((prev) => [...prev, ...staged])
+    }
+  }
+
   const drop = useFileDrop((files) => {
     const paths = droppedFilePaths(files)
     if (paths.length === 0) return
     void window.manta
       .stageAttachments(bot.name, paths)
-      .then((staged) =>
-        setCommentAttachments((prev) => [...prev, ...staged])
-      )
+      .then(appendAttachments)
       .catch(() => {})
   })
 
-  const run = async (action: () => Promise<BotItemsSurface>): Promise<void> => {
+  const run = async (action: () => Promise<BotItemsSurface>): Promise<boolean> => {
     try {
       setError(null)
       props.onSurface(await action())
+      return true
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
+      return false
     }
   }
 
+  const linking = pendingAction === 'link'
+  const canApply = !applying && (linking ? !!linkDraft.trim() : pendingAction === 'needs_you' || !!pendingText.trim())
+
   const applyPendingAction = async (): Promise<void> => {
-    if (!pendingAction) return
+    if (!pendingAction || !canApply) return
     const text = pendingText.trim()
-    if (pendingAction === 'waiting') {
-      if (!text) return
-      await run(() =>
+    setApplying(true)
+    let applied: boolean
+    if (pendingAction === 'link') {
+      const ref = linkDraft.trim()
+      applied = await run(() => window.manta.linkItem(bot.name, item.uid, ref))
+      if (applied) setLinkDraft('')
+    } else if (pendingAction === 'waiting') {
+      applied = await run(() =>
         window.manta.setItem(bot.name, item.uid, { status: 'waiting', note: text })
       )
     } else if (pendingAction === 'needs_you') {
-      await run(() =>
+      applied = await run(() =>
         window.manta.setItem(bot.name, item.uid, {
           status: 'needs_you',
           ...(text ? { ask: text } : {})
         })
       )
     } else {
-      if (!text) return
-      await run(() => window.manta.cancelItem(bot.name, item.uid, text))
+      applied = await run(() => window.manta.cancelItem(bot.name, item.uid, text))
     }
-    setPendingAction(null)
-    setPendingText('')
+    setApplying(false)
+    if (applied) setPendingAction(null)
   }
 
   const sendComment = (): void => {
     const text = commentDraft.trim()
     const attachments = commentAttachments
     if (!text && attachments.length === 0) return
+    commentRef.current?.focus()
     updateCommentDraft('')
     setCommentAttachments([])
     void run(() =>
@@ -7240,14 +7333,20 @@ function ItemPane(props: {
   const place = itemWalkPlace(props.walk, item.uid)
   const canPrev = itemWalkCanStep(props.walk, props.liveUids, item.uid, -1)
   const canNext = itemWalkCanStep(props.walk, props.liveUids, item.uid, 1)
-  const open = item.status !== 'done' && item.status !== 'canceled'
+  const actionTitle = linking
+    ? translate('リンク（URL や PR）')
+    : pendingAction === 'waiting'
+      ? translate('何を待っているか')
+      : pendingAction === 'needs_you'
+        ? translate('質問（空でも可）')
+        : translate('キャンセルの理由')
 
   return (
     <div
       ref={rootRef}
       tabIndex={-1}
       data-item-pane=""
-      className="relative flex min-h-0 flex-1 flex-col outline-none"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col outline-none [container-type:size]"
       {...drop.dropProps}
     >
       {drop.dragActive && <DropAttachOverlay />}
@@ -7257,26 +7356,175 @@ function ItemPane(props: {
           {translate('ホーム')}
         </Button>
       </div>
-      {error && (
-        <div className="px-2 pb-1 text-xs leading-4 text-destructive" role="alert">
+      {error && !pendingAction && (
+        <div className="max-h-[14cqh] overflow-y-auto px-2 pb-1 text-xs leading-4 text-destructive [overflow-wrap:anywhere]" role="alert">
           {error}
         </div>
       )}
+      <div className="mx-2 mb-2 flex shrink-0 flex-col gap-1.5 border-b border-border/60 pb-2">
+        <h2
+          className="line-clamp-2 text-[15px] leading-[21px] font-semibold text-foreground [overflow-wrap:anywhere] [@container(height<540px)]:line-clamp-1"
+          title={item.title}
+        >
+          <span className="font-normal text-muted-foreground tabular-nums">#{item.number}</span>{' '}
+          {item.title}
+        </h2>
+        <div className="flex min-w-0 items-center gap-1">
+          {open ? (
+            <>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    ref={statusRef}
+                    size="xs"
+                    variant="ghost"
+                    className="-ml-1.5 min-w-0 shrink gap-1"
+                    aria-label={translate('状態:') + itemStatusLabels()[item.status]}
+                  >
+                    {itemGlyph(item)}
+                    <span className="truncate">{itemStatusLabels()[item.status]}</span>
+                    <ChevronDown className="size-3 text-muted-foreground" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start">
+                  <DropdownMenuItem
+                    onSelect={() => void run(() =>
+                      window.manta.setItem(bot.name, item.uid, { status: 'working' })
+                    )}
+                  >
+                    <CirclePlay /> {translate('進行中にする')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => void run(() =>
+                      window.manta.setItem(bot.name, item.uid, { status: 'planned' })
+                    )}
+                  >
+                    <Circle /> {translate('予定にする')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => openPendingAction('waiting')}>
+                    <Clock /> {translate('待ちにする（理由つき）')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => openPendingAction('needs_you')}>
+                    <CircleHelp /> {translate('対応待ちにする（質問つき）')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void run(() => window.manta.doneItem(bot.name, item.uid))}>
+                    <Check /> {translate('完了')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => openPendingAction('cancel')}>
+                    <CircleX /> {translate('キャンセル')}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>{translate('スヌーズ')}</DropdownMenuLabel>
+                  <ItemSnoozeMenuItems
+                    item={item}
+                    onSnooze={(until) =>
+                      void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
+                    }
+                    onUnsnooze={() => void run(() => window.manta.unsnoozeItem(bot.name, item.uid))}
+                    onCustom={() => setSnoozeCustomOpen(true)}
+                  />
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <ItemSnoozeDialog
+                open={snoozeCustomOpen}
+                onOpenChange={setSnoozeCustomOpen}
+                onSnooze={(until) =>
+                  void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
+                }
+              />
+              <div className="flex-1" />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-muted"
+                    aria-label={translate('担当を変更')}
+                    title={translate('担当を変更') + ' · ' + itemAssigneeLabel(item, bot, props.allBots)}
+                  >
+                    <UserRound className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>{translate('担当を変更')}</DropdownMenuLabel>
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      void run(() =>
+                        window.manta.reassignItem(bot.name, item.uid, {
+                          kind: 'owner'
+                        })
+                      )
+                    }
+                  >
+                    {translate('あなた')}
+                  </DropdownMenuItem>
+                  {props.allBots
+                    .filter((candidate) => candidate.id !== bot.id)
+                    .map((candidate) => (
+                      <DropdownMenuItem
+                        key={candidate.id}
+                        onSelect={() =>
+                          void run(() =>
+                            window.manta.reassignItem(bot.name, item.uid, {
+                              kind: 'bot',
+                              botId: candidate.id
+                            })
+                          )
+                        }
+                      >
+                        {candidate.name}{translate('（起こします）')}
+                      </DropdownMenuItem>
+                    ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                className="gap-1"
+                title={translate('リンク（URL や PR）')}
+                aria-label={translate('リンク（URL や PR）')}
+                onClick={(event) => {
+                  setError(null)
+                  dialogReturnFocus.current = event.currentTarget
+                  setPendingAction('link')
+                }}
+              >
+                <Link2 className="size-3.5" />
+                <span className="@max-[260px]:hidden">{translate('リンク')}</span>
+              </Button>
+            </>
+          ) : (
+            <span className="flex items-center gap-1 text-xs text-muted-foreground">
+              {itemGlyph(item)} {itemStatusLabels()[item.status]}
+            </span>
+          )}
+        </div>
+        {item.links.length > 0 && (
+          <div className="scrollbar-sleek flex max-h-[min(5rem,12cqh)] [@container(height<480px)]:max-h-5 flex-wrap gap-1 overflow-y-auto">
+            {item.links.map((link) => (
+              <span
+                key={`${link.kind}:${link.ref}`}
+                title={link.ref}
+                className="max-w-full rounded-md [overflow-wrap:anywhere] bg-foreground/5 px-1.5 py-0.5 text-xs text-muted-foreground"
+              >
+                {link.kind === 'dispatch'
+                  ? (link.title ?? link.ref)
+                  : link.ref}
+                {link.kind === 'dispatch' && link.state === 'working'
+                  ? translate(' · 実行中')
+                  : link.kind === 'dispatch' && link.state === 'completed'
+                    ? translate(' · 完了')
+                    : link.kind === 'dispatch' && link.state === 'failed'
+                      ? translate(' · 失敗')
+                      : ''}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
       <div
-        className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2"
+        className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 [overflow-wrap:anywhere]"
         data-item-detail={item.number}
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="flex h-5 w-4 shrink-0 items-center justify-center">
-            {itemGlyph(item)}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-[13px] leading-5 font-medium text-foreground">
-            #{item.number} {item.title}
-          </span>
-          <span className="shrink-0 text-xs text-muted-foreground">
-            {itemStatusLabels()[item.status]}
-          </span>
-        </div>
         {item.description && (
           <p className="text-[13px] leading-5 whitespace-pre-wrap text-foreground">
             {item.description}
@@ -7310,27 +7558,6 @@ function ItemPane(props: {
                   {translate('下のコメントで答えると、この Bot に伝わって進行中に戻ります')}</span>
               </>
             )}
-          </div>
-        )}
-        {item.links.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {item.links.map((link) => (
-              <span
-                key={`${link.kind}:${link.ref}`}
-                className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-muted-foreground"
-              >
-                {link.kind === 'dispatch'
-                  ? (link.title ?? link.ref)
-                  : link.ref}
-                {link.kind === 'dispatch' && link.state === 'working'
-                  ? translate(' · 実行中')
-                  : link.kind === 'dispatch' && link.state === 'completed'
-                    ? translate(' · 完了')
-                    : link.kind === 'dispatch' && link.state === 'failed'
-                      ? translate(' · 失敗')
-                      : ''}
-              </span>
-            ))}
           </div>
         )}
         {detail && detail.item.uid === item.uid && (
@@ -7375,280 +7602,197 @@ function ItemPane(props: {
         )}
       </div>
       {open && (
-        <div className="flex shrink-0 flex-col gap-2 px-2 pt-2">
-          <AttachmentChips
-            attachments={commentAttachments}
-            onRemove={(path) =>
-              setCommentAttachments((prev) =>
-                prev.filter((entry) => entry.path !== path)
-              )
+        <Dialog
+          open={pendingAction !== null}
+          onOpenChange={(show) => {
+            if (!show) {
+              setPendingAction(null)
+              setError(null)
             }
-          />
-          <div className="flex items-start gap-1.5">
-            <button
-              type="button"
-              className="flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-              aria-label={translate('ファイルを添付')}
-              title={translate('ファイルを添付')}
-              onClick={() => {
-                void window.manta
-                  .pickAttachments(bot.name)
-                  .then((staged) =>
-                    setCommentAttachments((prev) => [...prev, ...staged])
-                  )
-                  .catch(() => {})
-              }}
-            >
-              <Paperclip className="size-4" />
-            </button>
-            <Textarea
-              value={commentDraft}
-              onChange={(event) => updateCommentDraft(event.target.value)}
-              onPaste={(event) => {
-                void handleComposerPaste(event, {
-                  botName: bot.name,
-                  onAttachments: (staged) =>
-                    setCommentAttachments((prev) => [...prev, ...staged])
-                })
-              }}
-              onKeyDown={(event) => {
-                // The pane's comment grammar (batch BN-5, cluster C
-                // §4; Orca's item comment box): plain Enter sends,
-                // Shift+Enter keeps the newline, an IME composition
-                // Enter confirms the conversion instead.
-                if (
-                  event.key === 'Enter' &&
-                  !event.shiftKey &&
-                  !event.nativeEvent.isComposing
-                ) {
-                  event.preventDefault()
-                  void sendComment()
+          }}
+        >
+          <DialogContent
+            scrollable
+            busy={applying}
+            aria-describedby={undefined}
+            className="sm:max-w-sm"
+            onCloseAutoFocus={(event) => {
+              const target = dialogReturnFocus.current ?? statusRef.current
+              if (target) {
+                event.preventDefault()
+                target.focus()
+              }
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>{actionTitle}</DialogTitle>
+            </DialogHeader>
+            {linking || pendingAction === 'waiting' ? (
+              <Input
+                autoFocus
+                readOnly={applying}
+                aria-label={actionTitle}
+                value={linking ? linkDraft : pendingText}
+                maxLength={linking ? undefined : 200}
+                onChange={(event) =>
+                  linking ? setLinkDraft(event.target.value) : setPendingText(event.target.value)
                 }
-              }}
-              placeholder={translate('コメント（Bot に届きます）')}
-              aria-label={translate('コメント')}
-              rows={2}
-              className="flex-1 resize-none text-[13px]"
-            />
-            <Button
-              size="sm"
-              disabled={!commentDraft.trim() && commentAttachments.length === 0}
-              onClick={sendComment}
-            >
-              {translate('送信')}</Button>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Input
-              value={linkDraft}
-              onChange={(event) => setLinkDraft(event.target.value)}
-              placeholder={translate('リンク（URL や PR）')}
-              aria-label={translate('リンク')}
-              className="h-8 flex-1 text-[13px]"
-            />
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!linkDraft.trim()}
-              onClick={() => {
-                const ref = linkDraft.trim()
-                setLinkDraft('')
-                void run(() => window.manta.linkItem(bot.name, item.uid, ref))
-              }}
-            >
-              {translate('追加')}</Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-1">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="secondary">
-                  {translate('状態:')}{itemStatusLabels()[item.status]}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start">
-                <DropdownMenuItem
-                  onSelect={() =>
-                    void run(() =>
-                      window.manta.setItem(bot.name, item.uid, {
-                        status: 'working'
-                      })
-                    )
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !isImeCompositionKeyDown(event)) {
+                    event.preventDefault()
+                    void applyPendingAction()
                   }
-                >
-                  {translate('進行中にする')}</DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() =>
-                    void run(() =>
-                      window.manta.setItem(bot.name, item.uid, {
-                        status: 'planned'
-                      })
-                    )
-                  }
-                >
-                  {translate('予定にする')}</DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => openPendingAction('waiting')}
-                >
-                  {translate('待ちにする（理由つき）')}</DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => openPendingAction('needs_you')}
-                >
-                  {translate('対応待ちにする（質問つき）')}</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="secondary">
-                  <Moon />
-                  {translate('スヌーズ')}</Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start">
-                <ItemSnoozeMenuItems
-                  item={item}
-                  onSnooze={(until) =>
-                    void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
-                  }
-                  onUnsnooze={() =>
-                    void run(() => window.manta.unsnoozeItem(bot.name, item.uid))
-                  }
-                  onCustom={() => setSnoozeCustomOpen(true)}
-                />
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <ItemSnoozeDialog
-              open={snoozeCustomOpen}
-              onOpenChange={setSnoozeCustomOpen}
-              onSnooze={(until) =>
-                void run(() => window.manta.snoozeItem(bot.name, item.uid, until))
-              }
-            />
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="secondary">
-                  {translate('担当を変更')}</Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start">
-                <DropdownMenuItem
-                  onSelect={() =>
-                    void run(() =>
-                      window.manta.reassignItem(bot.name, item.uid, {
-                        kind: 'owner'
-                      })
-                    )
-                  }
-                >
-                  {translate('あなた')}</DropdownMenuItem>
-                {props.allBots
-                  .filter((candidate) => candidate.id !== bot.id)
-                  .map((candidate) => (
-                    <DropdownMenuItem
-                      key={candidate.id}
-                      onSelect={() =>
-                        void run(() =>
-                          window.manta.reassignItem(bot.name, item.uid, {
-                            kind: 'bot',
-                            botId: candidate.id
-                          })
-                        )
-                      }
-                    >
-                      {candidate.name}{translate('（起こします）')}</DropdownMenuItem>
-                  ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <Button
-              size="sm"
-              onClick={() =>
-                void run(() => window.manta.doneItem(bot.name, item.uid))
-              }
-            >
-              <Check />
-              {translate('完了')}</Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => openPendingAction('cancel')}
-            >
-              {translate('キャンセル')}</Button>
-          </div>
-          {pendingAction && (
-            <div className="flex items-start gap-1.5">
-              {pendingAction === 'waiting' ? (
-                // The waiting note is a single-line field capped at
-                // the store's wait limit (batch BN-5, cluster C §4;
-                // items.ts BOT_ITEM_LIMITS.wait), Enter commits.
-                <Input
-                  value={pendingText}
-                  onChange={(event) => setPendingText(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                      event.preventDefault()
-                      void applyPendingAction()
-                    }
-                  }}
-                  maxLength={200}
-                  placeholder={translate('何を待っているか')}
-                  aria-label={translate('何を待っているか')}
-                  className="h-8 flex-1 text-[13px]"
-                />
-              ) : (
-                <Textarea
-                  value={pendingText}
-                  onChange={(event) => setPendingText(event.target.value)}
-                  placeholder={
-                    pendingAction === 'needs_you'
-                      ? translate('質問（空でも可）')
-                      : translate('キャンセルの理由')
-                  }
-                  aria-label={translate('理由や質問')}
-                  rows={2}
-                  className="flex-1 resize-none text-[13px]"
-                />
-              )}
+                }}
+              />
+            ) : (
+              <Textarea
+                autoFocus
+                readOnly={applying}
+                aria-label={actionTitle}
+                value={pendingText}
+                rows={3}
+                className="max-h-40 field-sizing-content resize-none"
+                onChange={(event) => setPendingText(event.target.value)}
+              />
+            )}
+            {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+            <DialogFooter>
+              <DialogClose asChild>
+                <Button variant="ghost" disabled={applying}>{translate('閉じる')}</Button>
+              </DialogClose>
               <Button
-                size="sm"
-                disabled={
-                  pendingAction !== 'needs_you' && !pendingText.trim()
-                }
+                disabled={!canApply}
                 onClick={() => void applyPendingAction()}
               >
-                {translate('適用')}</Button>
+                {linking ? translate('追加') : translate('適用')}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+      {(open || place) && (
+        <div
+          className={cn(
+            'mx-2 mt-2 shrink-0 rounded-xl p-2 @[288px]:p-3',
+            open && 'border border-chat-composer-border bg-chat-composer-surface shadow-xs focus-within:border-ring/60'
+          )}
+        >
+          {open && commentAttachments.length > 0 && (
+            <div className="scrollbar-sleek mb-1.5 max-h-[min(128px,14cqh)] [@container(height<480px)]:max-h-7 overflow-y-auto pt-1 [&_.attachment-chips>span]:max-w-full">
+              <AttachmentChips
+                attachments={commentAttachments}
+                onRemove={(path) =>
+                  setCommentAttachments((prev) => prev.filter((entry) => entry.path !== path))
+                }
+              />
             </div>
           )}
-        </div>
-      )}
-      {place && (
-        <div
-          className="flex shrink-0 items-center gap-0.5 px-2 pt-1.5"
-          role="group"
-          aria-label={translate('項目 {index} / {total}', place)}
-          data-item-stepper=""
-        >
-          <span className="flex-1" />
-          <span className="px-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-            {translate('{index} / {total}', place)}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={translate('前の項目')}
-            title={translate('前の項目')}
-            data-item-step="previous"
-            disabled={!canPrev}
-            onClick={() => props.onStep(-1)}
-          >
-            <ChevronUp />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={translate('次の項目')}
-            title={translate('次の項目')}
-            data-item-step="next"
-            disabled={!canNext}
-            onClick={() => props.onStep(1)}
-          >
-            <ChevronDown />
-          </Button>
+          <div className="flex flex-wrap items-end gap-0.5">
+            {open && (
+              <>
+                <Textarea
+                  ref={commentRef}
+                  value={commentDraft}
+                  onChange={(event) => updateCommentDraft(event.target.value)}
+                  onPaste={(event) => {
+                    void handleComposerPaste(event, {
+                      botName: bot.name,
+                      onAttachments: appendAttachments
+                    })
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !isImeCompositionKeyDown(event)) {
+                      event.preventDefault()
+                      sendComment()
+                    }
+                  }}
+                  placeholder={translate('コメント（Bot に届きます）')}
+                  aria-label={translate('コメント')}
+                  rows={1}
+                  className={cn(
+                    'max-h-[min(132px,25cqh)] [@container(height<480px)]:max-h-[52px] min-h-8 flex-1 field-sizing-content resize-none overflow-y-auto rounded-none border-0 bg-transparent px-0 py-1.5 text-[13px] leading-5 shadow-none focus-visible:ring-0 md:text-[13px] dark:bg-transparent',
+                    stacked ? 'basis-full' : '@max-[520px]:basis-full'
+                  )}
+                />
+                <Button
+                  size="icon-round"
+                  variant="muted-field-icon"
+                  className={cn(!stacked && '@[520px]:order-first')}
+                  aria-label={translate('ファイルを添付')}
+                  title={translate('ファイルを添付')}
+                  onClick={() => {
+                    void window.manta
+                      .pickAttachments(bot.name)
+                      .then(appendAttachments)
+                      .catch(() => {})
+                  }}
+                >
+                  <Paperclip />
+                </Button>
+              </>
+            )}
+            {place && (
+              <div
+                role="group"
+                aria-label={translate('項目 {index} / {total}', place)}
+                data-item-stepper=""
+                onFocus={() => {
+                  stepperFocused.current = true
+                }}
+                onBlur={(event) => {
+                  if (event.relatedTarget) stepperFocused.current = false
+                }}
+                className={cn(
+                  'flex h-8 min-w-0 items-center gap-0.5',
+                  !open || stacked ? 'flex-1' : '@max-[520px]:flex-1'
+                )}
+              >
+                <span className="flex h-4 min-w-0 flex-1 flex-wrap justify-end overflow-hidden" aria-hidden>
+                  <span className="h-4 w-0" />
+                  <span className="h-4 px-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                    {translate('{index} / {total}', place)}
+                  </span>
+                </span>
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={translate('前の項目')}
+                  aria-keyshortcuts="Meta+Alt+ArrowUp"
+                  title={translate('前の項目') + ' (⌥⌘↑)'}
+                  data-item-step="previous"
+                  disabled={!canPrev}
+                  onClick={() => props.onStep(-1)}
+                >
+                  <ChevronUp className="size-3.5" />
+                </Button>
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={translate('次の項目')}
+                  aria-keyshortcuts="Meta+Alt+ArrowDown"
+                  title={translate('次の項目') + ' (⌥⌘↓)'}
+                  data-item-step="next"
+                  disabled={!canNext}
+                  onClick={() => props.onStep(1)}
+                >
+                  <ChevronDown className="size-3.5" />
+                </Button>
+                {open && <span aria-hidden className="mx-2 h-4 w-px shrink-0 bg-border @max-[230px]:hidden" />}
+              </div>
+            )}
+            {open && (
+              <Button
+                size="icon-round"
+                className="ml-auto"
+                aria-label={translate('送信')}
+                title={translate('送信') + ' (Enter)'}
+                disabled={!commentDraft.trim() && commentAttachments.length === 0}
+                onClick={sendComment}
+              >
+                <ArrowUp />
+              </Button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -8223,6 +8367,7 @@ function BotPanel(props: {
       badge: props.chats.filter((chat) => chat.busy).length
     }
   ]
+  const recovered = recoveredDispatches(props.dispatches)
   const dispatches = [...props.dispatches].sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
   )
@@ -8403,7 +8548,10 @@ function BotPanel(props: {
           {props.settingsNode}
         </div>
       ) : (
-        <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3">
+        <div
+          inert={props.tab === 'activity' && !!openItemView}
+          className="scrollbar-sleek isolate flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-3"
+        >
         {props.tab === 'activity' && (
           <>
             <div className="sticky -top-3 z-10 bg-sidebar">
@@ -8674,9 +8822,13 @@ function BotPanel(props: {
               {dispatches.map((dispatch) => (
                 <PanelRow
                   key={dispatch.id}
-                  glyph={dispatchGlyph(dispatch.status)}
+                  glyph={recovered.has(dispatch.id)
+                    ? <History className="size-3.5 text-muted-foreground" />
+                    : dispatchGlyph(dispatch.status)}
                   title={dispatch.task}
-                  detail={`${dispatch.workerName} · ${dispatch.projectName}`}
+                  detail={recovered.has(dispatch.id)
+                    ? `${translate('失敗（後続の依頼は成功）')} · ${dispatch.workerName} · ${dispatch.projectName}`
+                    : `${dispatch.workerName} · ${dispatch.projectName}`}
                   trailing={relativeAge(
                     Date.parse(dispatch.finishedAt ?? dispatch.createdAt)
                   )}
@@ -8965,7 +9117,10 @@ function GroupPanel(props: {
       />
       <PanelSurfaceStrip onClosePanel={props.onClosePanel} />
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <div className="scrollbar-sleek flex h-full flex-col gap-2 overflow-y-auto px-2 pt-1 pb-3">
+        <div
+          inert={!!openItemView}
+          className="scrollbar-sleek isolate flex h-full flex-col gap-2 overflow-y-auto px-2 pt-1 pb-3"
+        >
           <div className="flex items-center gap-2.5 px-2 pt-1 pb-1">
             <GroupMembersMenu
               group={props.group}
@@ -12306,9 +12461,50 @@ function ConversationTabs(props: {
   /** Drag reorder (batch AG, AE #10): move a tab to an open-set index. */
   onReorder: (ref: ConversationTabRef, toIndex: number) => void
   onNew: () => void
+  onNewHome: () => Promise<boolean>
+  onSettings: () => void
 }): React.JSX.Element {
   const { bot } = props
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [confirmHome, setConfirmHome] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const needle = query.trim().toLowerCase()
+  const matches = (label: string): boolean => label.toLowerCase().includes(needle)
+  const homeLabel = translate('新規ホームチャット')
+  const settingsLabel = translate('Agent 設定…')
+  const choices = [bot.agent, ...AGENT_KINDS.filter((kind) => kind !== bot.agent)]
+    .map((kind) => ({ kind, label: translate('新規 {agent} チャット', { agent: agentLabel(kind) }) }))
+    .filter(({ label }) => matches(label))
+  const choose = (action: () => void): void => {
+    setMenuOpen(false)
+    action()
+  }
+  const face = (kind: AgentKind): React.JSX.Element => (
+    <span className="relative shrink-0">
+      <BotAvatar name={bot.name} avatar={bot.avatar} uploadSrc={props.botAvatarSrc}
+        color={bot.avatarColor} className="size-4 rounded text-3xs" />
+      <span className="absolute -right-[3px] -bottom-[3px] flex size-[11px] items-center justify-center rounded-full border border-foreground/20 bg-popover">
+        <ProviderIcon provider={kind} size={9} />
+      </span>
+    </span>
+  )
+  const row = 'flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent focus-visible:bg-accent disabled:opacity-50'
   const activeKey = tabIdKey(props.activeTab)
+  const stripRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const strip = stripRef.current
+    if (!strip) return
+    const reveal = (): void => {
+      strip.querySelector('[aria-selected="true"]')?.scrollIntoView({
+        block: 'nearest', inline: 'nearest'
+      })
+    }
+    const observer = new ResizeObserver(reveal)
+    observer.observe(strip)
+    reveal()
+    return () => observer.disconnect()
+  }, [activeKey, props.chats])
   // The tab being dragged, and the tab currently targeted as its
   // drop slot (batch AG) — the sidebar bot rows' HTML5 drag shape.
   const [dragRef, setDragRef] = useState<ConversationTabRef | null>(null)
@@ -12439,84 +12635,170 @@ function ConversationTabs(props: {
       // toggle at the strip's left edge is superseded — the toggle
       // sits in the titlebar's left segment, after the app name,
       // where Orca puts it (BENCHMARK §41).
-      className="conversation-tabs flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-      role="tablist"
-      aria-label={translate('会話タブ')}
+      className="flex h-full min-w-0 flex-1 items-center gap-0.5 px-2"
     >
-      {(() => {
-        // Batch AK extension: Orca's strip separates its tabs with
-        // thin dividers that step aside around the selected pill.
-        const entries: { key: string; active: boolean; node: React.JSX.Element }[] = [
-          {
-            key: 'main',
-            active: activeKey === 'main',
-            // Batch AP: Orca's bot-home tab carries the bot's face,
-            // not a generic message glyph (visible in the owner's
-            // side-by-side and the rig's top-region crop).
-            node: renderTab(
-              'main',
-              translate('Home Chat'),
-              MessageSquare,
-              props.mainBusy,
-              <BotAvatar
-                name={bot.name}
-                avatar={bot.avatar}
-                uploadSrc={props.botAvatarSrc}
-                color={bot.avatarColor}
-                className="size-4 shrink-0 rounded-full text-3xs"
-              />
-            )
-          }
-        ]
-        for (const tab of props.tabs) {
-          let node: React.JSX.Element
-          if (tab.kind === 'chat') {
-            const chat = props.chats.find((row) => row.id === tab.id)
-            node = renderTab(
-              tab,
-              chat?.title ?? translate('サイド会話'),
-              MessagesSquare,
-              props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
-            )
-          } else if (tab.kind === 'worker') {
-            const worker = props.workers.find((row) => row.id === tab.id)
-            node = renderTab(
-              tab,
-              worker?.workerName ?? translate('ワーカー'),
-              Workflow,
-              worker?.status === 'running'
-            )
-          } else {
-            const group = props.groups.find((row) => row.id === tab.id)
-            node = renderTab(tab, group?.name ?? tab.id, Users, group?.busy ?? false)
-          }
-          entries.push({ key: tabIdKey(tab), active: tabIdKey(tab) === activeKey, node })
-        }
-        return entries.map((entry, index) => (
-          <Fragment key={entry.key}>
-            {index > 0 && (
-              <span
-                aria-hidden
-                data-tab-divider=""
-                className={cn(
-                  'h-4 w-px shrink-0 bg-border',
-                  (entry.active || entries[index - 1].active) && 'opacity-0'
-                )}
-              />
-            )}
-            {entry.node}
-          </Fragment>
-        ))
-      })()}
-      <button
-        type="button"
-        aria-label={translate('サイド会話を追加')}
-        title={translate('サイド会話を追加')}
-        onClick={props.onNew}
-        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+      <div
+        ref={stripRef}
+        className="conversation-tabs flex h-full min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        role="tablist"
+        aria-label={translate('会話タブ')}
       >
-        <Plus className="size-4" />
-      </button>
+        {(() => {
+          // Batch AK extension: Orca's strip separates its tabs with
+          // thin dividers that step aside around the selected pill.
+          const entries: { key: string; active: boolean; node: React.JSX.Element }[] = [
+            {
+              key: 'main',
+              active: activeKey === 'main',
+              // Batch AP: Orca's bot-home tab carries the bot's face,
+              // not a generic message glyph (visible in the owner's
+              // side-by-side and the rig's top-region crop).
+              node: renderTab(
+                'main',
+                translate('Home Chat'),
+                MessageSquare,
+                props.mainBusy,
+                <BotAvatar
+                  name={bot.name}
+                  avatar={bot.avatar}
+                  uploadSrc={props.botAvatarSrc}
+                  color={bot.avatarColor}
+                  className="size-4 shrink-0 rounded-full text-3xs"
+                />
+              )
+            }
+          ]
+          for (const tab of props.tabs) {
+            let node: React.JSX.Element
+            if (tab.kind === 'chat') {
+              const chat = props.chats.find((row) => row.id === tab.id)
+              node = renderTab(
+                tab,
+                chat?.title ?? translate('サイド会話'),
+                MessagesSquare,
+                props.chatBusy[`${bot.name}\n${tab.id}`] ?? chat?.busy ?? false
+              )
+            } else if (tab.kind === 'worker') {
+              const worker = props.workers.find((row) => row.id === tab.id)
+              node = renderTab(
+                tab,
+                worker?.workerName ?? translate('ワーカー'),
+                Workflow,
+                worker?.status === 'running'
+              )
+            } else {
+              const group = props.groups.find((row) => row.id === tab.id)
+              node = renderTab(tab, group?.name ?? tab.id, Users, group?.busy ?? false)
+            }
+            entries.push({ key: tabIdKey(tab), active: tabIdKey(tab) === activeKey, node })
+          }
+          return entries.map((entry, index) => (
+            <Fragment key={entry.key}>
+              {index > 0 && (
+                <span
+                  aria-hidden
+                  data-tab-divider=""
+                  className={cn(
+                    'h-4 w-px shrink-0 bg-border',
+                    (entry.active || entries[index - 1].active) && 'opacity-0'
+                  )}
+                />
+              )}
+              {entry.node}
+            </Fragment>
+          ))
+        })()}
+      </div>
+      <Popover open={menuOpen} onOpenChange={(open) => {
+        setQuery('')
+        setMenuOpen(open)
+      }}>
+        <PopoverTrigger asChild>
+          <button type="button" aria-label={translate('新しいタブ')} title={translate('新しいタブ')}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none">
+            <Plus className="size-4" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent tone="menu" align="start" sideOffset={6}
+          className="w-[344px] max-w-[calc(100vw-1rem)] rounded-[10px] bg-popover p-0 [-webkit-app-region:no-drag]"
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return
+            const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'))
+            const i = rows.indexOf(event.target as HTMLButtonElement)
+            if (event.key === 'Enter' && i < 0) {
+              event.preventDefault()
+              if (needle && !event.repeat) rows[0]?.click()
+            } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault()
+              const next = i + (event.key === 'ArrowDown' ? 1 : -1)
+              if (next < 0 || next >= rows.length) event.currentTarget.querySelector('input')?.focus()
+              else rows[next].focus()
+            }
+          }}>
+          <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)}
+            placeholder={translate('開いているタブ、履歴、Agent…')}
+            aria-label={translate('開いているタブ、履歴、Agent…')}
+            className="h-10 w-full border-b bg-transparent px-3 text-[13px] outline-none" />
+          <div className="max-h-[55vh] overflow-y-auto">
+            {needle && <div className="p-1">
+              {matches(translate('Home Chat')) && <button className={row} onClick={() => choose(() => props.onActivate('main'))}>
+                {face(bot.agent)}{translate('Home Chat')}
+              </button>}
+              {props.chats.filter((chat) => matches(chat.title)).map((chat) => (
+                <button key={chat.id} className={row} onClick={() => choose(() => props.onActivate({ kind: 'chat', id: chat.id }))}>
+                  {face(bot.agent)}<span className="truncate">{chat.title}</span>
+                </button>
+              ))}
+            </div>}
+            {matches(homeLabel) && <div className="border-b p-1">
+              <button className={row} disabled={props.mainBusy || starting}
+                onClick={() => choose(() => setConfirmHome(true))}>
+                {face(bot.agent)}{homeLabel}
+                <span className="ml-auto text-xs text-muted-foreground">{translate('新しく始まります')}</span>
+              </button>
+            </div>}
+            {choices.length > 0 && <div className="p-1">
+              <div className="truncate px-2 py-1 text-xs text-muted-foreground">
+                {translate('{name} とのサイドチャット', { name: bot.name })}
+              </div>
+              {choices.map(({ kind, label }) => (
+                <button key={kind} className={row} disabled={kind !== bot.agent}
+                  onClick={() => choose(props.onNew)}>
+                  {face(kind)}{label}
+                  {kind !== bot.agent && <span className="ml-auto text-xs">{translate('未割り当て')}</span>}
+                </button>
+              ))}
+            </div>}
+            {matches(settingsLabel) && <div className="border-t p-1">
+              <button className={row} onClick={() => choose(props.onSettings)}>
+                <Settings className="size-4" />{settingsLabel}
+              </button>
+            </div>}
+          </div>
+        </PopoverContent>
+      </Popover>
+      <Dialog open={confirmHome} onOpenChange={setConfirmHome}>
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>{translate('新規ホームチャットを開始しますか？')}</DialogTitle>
+            <DialogDescription>{translate('{name} はソウルとメモリーを保持しますが、この会話は保持しません。', { name: bot.name })}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmHome(false)}>{translate('キャンセル')}</Button>
+            <Button disabled={props.mainBusy || starting} onClick={async () => {
+              setStarting(true)
+              try {
+                if (!await props.onNewHome()) throw new Error('Home unavailable')
+                setConfirmHome(false)
+              } catch {
+                toast.error(translate('ホームチャットを開始できません。実行中の処理と送信待ちを確認してください。'))
+              } finally {
+                setStarting(false)
+              }
+            }}>{homeLabel}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
@@ -12928,6 +13210,13 @@ function SideChatTranscript(props: {
             </div>
           )
         }
+        if (item.notice) {
+          return (
+            <div key={index} data-find-current={findCurrent || undefined} className={findRowClass(findCurrent)}>
+              <DeliveryNoticeRow notice={item.notice} text={item.text} at={item.at} findCurrent={findCurrent} />
+            </div>
+          )
+        }
         if (item.hostTurn) {
           return (
             <div
@@ -12991,10 +13280,7 @@ function SideChatTranscript(props: {
                         turnId: item.turnId,
                         steered: item.steered,
                         hostTurn: item.hostTurn,
-                        scheduleId: item.scheduleName,
-                        workerWake: item.workerWakeName,
-                        itemWake: item.itemWakeNumber,
-                        autoContinue: item.autoContinue
+                        scheduleId: item.scheduleName
                       },
                       true
                     )
@@ -14428,6 +14714,8 @@ function SideChatView(props: {
   promptSuggestion?: string | null
   /** This chat's own composer draft (batch AG: per conversation). */
   draft: string
+  pendingAttachments: SessionAttachment[]
+  setPendingAttachments: React.Dispatch<React.SetStateAction<SessionAttachment[]>>
   onDraftChange: (value: string) => void
   onModel: (model: string) => void
   onEffort: (effort: string) => void
@@ -14474,7 +14762,7 @@ function SideChatView(props: {
   // for this chat, ghosted while the composer is empty and settled.
   const suggestion =
     draft === '' && !props.busy ? (props.promptSuggestion ?? null) : null
-  const [pendingAttachments, setPendingAttachments] = useState<SessionAttachment[]>([])
+  const { pendingAttachments, setPendingAttachments } = props
   // The reply target (batch AM): this chat's own, like its draft.
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
   const [composing, setComposing] = useState(false)
@@ -14507,13 +14795,8 @@ function SideChatView(props: {
     setPendingAttachments([])
     // Auto-name (batch R): a still-default-titled chat with no
     // owner message of its own yet takes its name from the first
-    // message. Since batch AG a new chat starts as a fork of the
-    // home conversation, so "of its own" counts only the lines
-    // after the branch divider — the inherited transcript is the
-    // parent's history, not this chat's. (The divider is found by
-    // its catalog text, written by the main process in the same
-    // host locale the renderer reads; a language switch between
-    // the fork and the first message simply skips the rename.)
+    // message. Legacy chats may have inherited the home transcript.
+    // Ignore the lines before their original branch divider.
     let dividerIndex = -1
     props.items.forEach((item, index) => {
       if (
@@ -18895,6 +19178,8 @@ export default function App(): React.JSX.Element {
   const [chatQuestions, setChatQuestions] = useState<
     Record<string, PendingQuestion[]>
   >({})
+  const [sideAttachments, setSideAttachments] = useState<Record<string, SessionAttachment[]>>({})
+  const chatListVersion = useRef(new Map<string, number>())
   const chatLoadedRef = useRef<Set<string>>(new Set())
   /** Group chats (batch K, G15): the rooms, the open one, its lines. */
   const [groups, setGroups] = useState<BotGroupSummary[]>([])
@@ -19554,88 +19839,7 @@ export default function App(): React.JSX.Element {
         if (history.length > 0) {
           setMessages((prev) => {
             if ((prev[bot.name] ?? []).length > 0) return prev
-            const items: ChatItem[] = []
-            const seenDispatches = new Set<string>()
-            history.forEach((entry, index) => {
-              if (entry.role === 'tool') {
-                items.push({
-                  kind: 'tool',
-                  id: `history-${index}`,
-                  tool: entry.toolName ?? 'tool',
-                  summary: entry.text,
-                  // The recorded detail, with the live rows' precedence:
-                  // the call's output when there is one, else its input.
-                  ...((entry.toolOutput ?? entry.toolInput)
-                    ? { detail: entry.toolOutput ?? entry.toolInput }
-                    : {}),
-                  state: entry.failed ? 'failed' : 'completed',
-                  open: false
-                })
-              } else if (entry.role === 'worker') {
-                // All journal lines of one dispatch fold into a single
-                // card at the dispatch's position; the card's state
-                // comes from the dispatch record.
-                if (entry.dispatchId) {
-                  if (seenDispatches.has(entry.dispatchId)) return
-                  seenDispatches.add(entry.dispatchId)
-                  items.push({ kind: 'worker', dispatchId: entry.dispatchId })
-                } else {
-                  items.push({ kind: 'message', role: 'system', text: entry.text })
-                }
-              } else if (
-                entry.role === 'assistant' &&
-                !entry.scheduleResult &&
-                items.length > 0 &&
-                items[items.length - 1].kind === 'message' &&
-                (items[items.length - 1] as { role?: string }).role === 'assistant' &&
-                !(items[items.length - 1] as { scheduleResult?: boolean }).scheduleResult
-              ) {
-                // Coalesce consecutive assistant records of one turn
-                // into the single message the live view showed
-                // (batch R, BUG 2; same rule as journalToChatItems).
-                // A delivered schedule result (batch AH) never takes
-                // part, in either direction — same rule as there.
-                const last = items[items.length - 1]
-                if (last.kind === 'message') {
-                  items[items.length - 1] = { ...last, text: last.text + entry.text }
-                }
-              } else {
-                items.push({
-                  kind: 'message',
-                  role: entry.role,
-                  text: entry.text,
-                  ...(entry.at ? { at: entry.at } : {}),
-                  ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
-                  ...(entry.scheduleResult ? { scheduleResult: true } : {}),
-                  ...(entry.workerWakeName ? { workerWakeName: entry.workerWakeName } : {}),
-                  ...(entry.itemWakeNumber !== undefined
-                    ? {
-                        itemWakeNumber: entry.itemWakeNumber,
-                        ...(entry.itemWakeTitle ? { itemWakeTitle: entry.itemWakeTitle } : {})
-                      }
-                    : {}),
-                  ...(entry.autoContinue ? { autoContinue: true } : {}),
-                  ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
-                  ...(entry.kickoff ? { kickoff: true } : {}),
-                  ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
-                  ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
-                  ...(entry.steered ? { steered: true } : {}),
-                  ...(entry.attachments ? { attachments: entry.attachments } : {}),
-                  ...(entry.turnId ? { turnId: entry.turnId } : {}),
-                  ...(entry.turn ? { turnRecord: entry.turn } : {}),
-                  ...(entry.failureKind
-                    ? {
-                        failure: {
-                          kind: entry.failureKind,
-                          ...(entry.failureResetsAt
-                            ? { resetsAt: entry.failureResetsAt }
-                            : {})
-                        }
-                      }
-                    : {})
-                })
-              }
-            })
+            const items = journalToChatItems(history)
             return { ...prev, [bot.name]: items }
           })
         }
@@ -20274,35 +20478,11 @@ export default function App(): React.JSX.Element {
           delete next[botName]
           return next
         })
-        // A message was dispatched to the agent (at once, or from the
-        // queue): draw its bubble now, with the assistant placeholder the
-        // streaming text fills in — the chat shows what the agent saw.
-        setMessages((prev) => ({
-          ...prev,
-          [botName]: [
-            ...(prev[botName] ?? []),
-            {
-              kind: 'message',
-              role: 'user',
-              text: event.text,
-              at: new Date().toISOString(),
-              ...(event.scheduleName ? { scheduleName: event.scheduleName } : {}),
-              ...(event.workerWakeName ? { workerWakeName: event.workerWakeName } : {}),
-              ...(event.itemWakeNumber !== undefined
-                ? {
-                    itemWakeNumber: event.itemWakeNumber,
-                    ...(event.itemWakeTitle ? { itemWakeTitle: event.itemWakeTitle } : {})
-                  }
-                : {}),
-              ...(event.autoContinue ? { autoContinue: true } : {}),
-              ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
-              ...(event.steered ? { steered: true } : {}),
-              ...(event.turnId ? { turnId: event.turnId } : {}),
-              ...(event.attachments ? { attachments: event.attachments } : {})
-            },
-            { kind: 'message', role: 'assistant', text: '' }
-          ]
-        }))
+        setMessages((prev) => {
+          const rows = [...(prev[botName] ?? [])]
+          appendDelivery(rows, event, true)
+          return { ...prev, [botName]: rows }
+        })
         setBusy((prev) => ({ ...prev, [botName]: true }))
         setTurnStartedAt((prev) =>
           prev[botName] ? prev : { ...prev, [botName]: Date.now() }
@@ -20768,11 +20948,14 @@ export default function App(): React.JSX.Element {
   /** (Re)load one bot's side-chat list and its gates. */
   const loadChatsAndGates = useCallback(async (botName: string): Promise<void> => {
     try {
+      const version = chatListVersion.current.get(botName)
       const [chatList, gateList] = await Promise.all([
         window.manta.listChats(botName),
         window.manta.listGates(botName)
       ])
-      setChats((prev) => ({ ...prev, [botName]: chatList }))
+      if (version === chatListVersion.current.get(botName)) {
+        setChats((prev) => ({ ...prev, [botName]: chatList }))
+      }
       setGates((prev) => ({ ...prev, [botName]: gateList }))
     } catch {
       // The panel keeps its last known lists.
@@ -21173,18 +21356,35 @@ export default function App(): React.JSX.Element {
     [activateTab, openWorker]
   )
 
-  const handleCreateChat = async (botName: string): Promise<string | null> => {
+  const hasSideDraft = (botName: string, id: string): boolean =>
+    !!drafts[botDraftKey(botName, { kind: 'chat', id })] ||
+    !!sideAttachments[`${botName}\n${id}`]?.length
+
+  // Orca hides empty, untabbed sessions from the tree. Keep drafts reachable.
+  const treeChats = (botName: string): BotChatSummary[] =>
+    (chats[botName] ?? []).filter((chat) =>
+      !chat.unused || chat.busy || hasSideDraft(botName, chat.id) ||
+      chatMessages[`${botName}\n${chat.id}`]?.length ||
+      openTabs[botName]?.some((tab) => tab.kind === 'chat' && tab.id === chat.id)
+    )
+
+  const handleCreateChat = async (botName: string, blank = true): Promise<string | null> => {
     try {
-      // The created chat is the one that was not there before —
-      // never "the last row": a refused creation (an agent with no
-      // fork, batch AG) returns the unchanged list, and mistaking
-      // an existing chat for the new one would open the wrong
-      // conversation.
-      const before = new Set((chats[botName] ?? []).map((chat) => chat.id))
-      const list = await window.manta.createChat(botName)
+      // Protect drafts even while the initial chat list is still loading.
+      // Only ids cross IPC. A slash command with text always creates its own thread.
+      const prefix = botDraftKey(botName, { kind: 'chat', id: '' })
+      const protectedIds = blank ? [
+        ...Object.keys(drafts).filter((key) => key.startsWith(prefix) && drafts[key])
+          .map((key) => key.slice(prefix.length)),
+        ...Object.keys(sideAttachments).filter((key) =>
+          key.startsWith(`${botName}\n`) && sideAttachments[key].length
+        ).map((key) => key.slice(botName.length + 1))
+      ] : undefined
+      const { chatId, chats: list } = await window.manta.createChat(botName, undefined, protectedIds)
+      chatListVersion.current.set(botName, (chatListVersion.current.get(botName) ?? 0) + 1)
       setChats((prev) => ({ ...prev, [botName]: list }))
-      const created = list.find((chat) => !before.has(chat.id))
-      return created?.id ?? null
+      chatLoadedRef.current.add(`${botName}\n${chatId}`)
+      return chatId
     } catch {
       return null
     }
@@ -21602,6 +21802,7 @@ export default function App(): React.JSX.Element {
     const timer = setInterval(check, 5000)
     return () => clearInterval(timer)
   }, [progressBot, currentDispatches, checkProgress])
+  const recovered = useMemo(() => recoveredDispatches(currentDispatches), [currentDispatches])
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
   const schedModelOptions = [
@@ -23474,13 +23675,10 @@ export default function App(): React.JSX.Element {
         // Batch K (G10): a side conversation on the conversation
         // tree — its own journal and session beside the home chat.
         // The view switches to it; any text after the command is
-        // its first message. Since batch AG the new chat starts as
-        // a fork of the home conversation, Orca's shape (the main
-        // process owns the fork; an agent with no fork refuses and
-        // no chat opens).
+        // its first message in the empty conversation.
         const firstText = args.trim()
         void (async () => {
-          const chatId = await handleCreateChat(botName)
+          const chatId = await handleCreateChat(botName, !firstText)
           if (!chatId) {
             appendLocalSystem(botName, translate('サイド会話を開けませんでした。'))
             return
@@ -23509,7 +23707,9 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleSend = async (): Promise<void> => {
+  const workerFollowUp = currentBusy && runningDispatches.length > 0 &&
+    current?.agent !== 'antigravity' && !currentQueue.held
+  const handleSend = async (queue = false): Promise<void> => {
     if (!current || !draft.trim()) return
     const botName = current.name
     const atts = currentAttachments
@@ -23544,8 +23744,13 @@ export default function App(): React.JSX.Element {
     // event when the message is actually dispatched, or a queue event
     // when it waits behind the running turn.
     try {
-      await window.manta.sendMessage(botName, text, atts.length > 0 ? atts : undefined)
+      await window.manta.sendMessage(botName, text, atts.length > 0 ? atts : undefined, queue)
     } catch (err) {
+      // An uncertain transport failure must not automatically send twice.
+      // Preserve the input alongside anything typed while waiting for the reply.
+      const key = botDraftKey(botName, 'main')
+      setDrafts((prev) => ({ ...prev, [key]: [text, prev[key]].filter(Boolean).join('\n') }))
+      appendAttachments(botName, atts)
       setMessages((prev) => ({
         ...prev,
         [botName]: appendSystem(
@@ -23595,9 +23800,20 @@ export default function App(): React.JSX.Element {
     setQueueEdit(null)
   }
 
+  const [sendingQueues, setSendingQueues] = useState<Record<string, boolean>>({})
+  const sendingQueue = !!current && !!sendingQueues[current.name]
+  const editingQueue = currentQueue.items.some((entry) => entry.id === queueEdit?.id)
   const handleSendAllQueued = async (): Promise<void> => {
-    if (!current) return
-    await window.manta.sendAllQueued(current.name)
+    if (!current || sendingQueue || editingQueue) return
+    const name = current.name
+    setSendingQueues((prev) => ({ ...prev, [name]: true }))
+    try {
+      await window.manta.sendAllQueued(name, currentQueue.items.map((entry) => entry.id))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSendingQueues((prev) => ({ ...prev, [name]: false }))
+    }
   }
 
   const handleReleaseQueue = async (): Promise<void> => {
@@ -23907,13 +24123,13 @@ export default function App(): React.JSX.Element {
 
   // -----------------------------------------------------------------
   // The steer chord (batch BN-6): while Cmd/Ctrl is held alone, the
-  // Send button previews what Cmd/Ctrl+Enter would do — steer the
-  // draft into the running turn, or, on an empty composer, steer the
+  // Send button previews what Cmd/Ctrl+Enter would do — queue or
+  // steer the draft, or, on an empty composer, steer the
   // head queued card in now. Clicking the button while the preview
   // shows runs the preview instead of the plain send.
   // -----------------------------------------------------------------
   const composerRootRef = useRef<HTMLDivElement | null>(null)
-  const steerHeadItem = currentQueue.held ? undefined : currentQueue.items[0]
+  const steerHeadItem = currentQueue.held || sendingQueue ? undefined : currentQueue.items[0]
   const chordKeyIsMac = /mac/i.test(
     (navigator as Navigator & { userAgentData?: { platform?: string } })
       .userAgentData?.platform ??
@@ -23923,7 +24139,7 @@ export default function App(): React.JSX.Element {
   const steerChord = useSteerChordPreview(
     composerRootRef,
     {
-      alternateSend: currentBusy ? 'steer' : undefined,
+      alternateSend: workerFollowUp ? 'queue' : currentBusy ? 'steer' : undefined,
       hasDraft: Boolean(draft.trim()),
       chordSteersHead: currentBusy
     },
@@ -23934,7 +24150,8 @@ export default function App(): React.JSX.Element {
         }
       : undefined,
     () => {
-      void handleSteerSend()
+      if (workerFollowUp) void handleSend(true)
+      else void handleSteerSend()
     },
     slashOpen || mentionOpen,
     chordKeyIsMac ? 'Meta' : 'Control'
@@ -27019,6 +27236,7 @@ export default function App(): React.JSX.Element {
       >
         {view === 'chat' && current && (
           <ConversationTabs
+            key={current.name}
             bot={current}
             botAvatarSrc={avatarSrcFor(current)}
             tabs={currentOpenTabs}
@@ -27046,6 +27264,15 @@ export default function App(): React.JSX.Element {
                   activeTab.id === ref.id
               )
             }
+            onSettings={() => {
+              setSettingsPage('host')
+              setView('settings')
+            }}
+            onNewHome={async () => {
+              if (!await window.manta.clearConversation(current.name, true)) return false
+              openChat(current.name, null)
+              return true
+            }}
             onNew={() => {
               void (async () => {
                 const chatId = await handleCreateChat(current.name)
@@ -28361,7 +28588,7 @@ export default function App(): React.JSX.Element {
               !(chatTreeClosed[bot.name] ?? false) && (
               <BotSidebarTree
                 bot={bot}
-                chats={chats[bot.name] ?? []}
+                chats={treeChats(bot.name)}
                 workers={workersByBot[bot.name] ?? []}
                 groups={groups}
                 activeTab={activeTab}
@@ -28723,6 +28950,13 @@ export default function App(): React.JSX.Element {
             style={chatAppearanceStyle}
           >
             <SideChatView
+              key={currentChatKey}
+              pendingAttachments={sideAttachments[currentChatKey] ?? []}
+              setPendingAttachments={(update) => setSideAttachments((prev) => ({
+                ...prev,
+                [currentChatKey]: typeof update === 'function'
+                  ? update(prev[currentChatKey] ?? []) : update
+              }))}
               bot={current}
               chat={currentChat}
               draft={draftFor(botDraftKey(current.name, { kind: 'chat', id: currentChat.id }))}
@@ -29133,6 +29367,7 @@ export default function App(): React.JSX.Element {
                       dispatchById.get(item.dispatchId) ? (
                         <WorkerCard
                           key={`worker-${item.dispatchId}`}
+                          recovered={recovered.has(item.dispatchId)}
                           dispatch={dispatchById.get(item.dispatchId)!}
                           accountLabel={accountLabel(
                             dispatchById.get(item.dispatchId)!.agent,
@@ -29171,6 +29406,14 @@ export default function App(): React.JSX.Element {
                         first={index === firstKickoffIndex}
                         botName={current.name}
                       />
+                    ) : item.notice ? (
+                      <DeliveryNoticeRow
+                        key={index}
+                        notice={item.notice}
+                        text={item.text}
+                        at={item.at}
+                        findCurrent={mainFind.currentRow === index}
+                      />
                     ) : item.hostTurn ? (
                       <div key={index} data-host-turn={item.hostTurn}>
                         <SystemRow
@@ -29186,27 +29429,6 @@ export default function App(): React.JSX.Element {
                     ) : item.role === 'user' ? (
                       <div key={index} className="group flex w-full flex-col items-end">
                         <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                          {item.scheduleName && (
-                            <div className="message-schedule mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
-                              <Clock className="size-3" />
-                              {translate('スケジュール「')}{item.scheduleName}{translate('」')}</div>
-                          )}
-                          {item.workerWakeName && (
-                            <div className="message-worker-wake mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
-                              <Bot className="size-3" />
-                              {translate('ワーカー「')}{item.workerWakeName}{translate('」')}</div>
-                          )}
-                          {item.itemWakeNumber !== undefined && (
-                            <div className="message-item-wake mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
-                              <ListTodo className="size-3" />
-                              {translate('項目「#')}{item.itemWakeNumber}
-                              {item.itemWakeTitle ? ` ${item.itemWakeTitle}` : ''}{translate('」')}</div>
-                          )}
-                          {item.autoContinue && (
-                            <div className="message-auto-continue mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
-                              <Clock className="size-3" />
-                              {translate('使用量制限のリセット後に自動再開')}</div>
-                          )}
                           {item.steered && (
                             <div className="message-steered mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
                               <ArrowUp className="size-3" />
@@ -29243,10 +29465,7 @@ export default function App(): React.JSX.Element {
                                 turnId: item.turnId,
                                 steered: item.steered,
                                 hostTurn: item.hostTurn,
-                                scheduleId: item.scheduleName,
-                                workerWake: item.workerWakeName,
-                                itemWake: item.itemWakeNumber,
-                                autoContinue: item.autoContinue
+                                scheduleId: item.scheduleName
                               },
                               true
                             )
@@ -29719,7 +29938,11 @@ export default function App(): React.JSX.Element {
                   />
                 )}
                 {currentQueue.items.length > 0 && (
-                  <div className="queued-bar flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
+                  <div
+                    className="queued-bar flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5"
+                    inert={sendingQueue}
+                    aria-busy={sendingQueue}
+                  >
                     {currentQueue.items.length >= 2 && (
                       <div className="flex items-center gap-2 px-2 py-0.5">
                         <span className="min-w-0 flex-1 text-xs text-muted-foreground">
@@ -29731,6 +29954,7 @@ export default function App(): React.JSX.Element {
                           size="xs"
                           variant="ghost"
                           className="text-muted-foreground"
+                          disabled={editingQueue || sendingQueue || current.paused || currentQueue.held}
                           onClick={() => void handleSendAllQueued()}
                         >
                           {translate('すべてまとめて送信')}</Button>
@@ -30304,14 +30528,12 @@ export default function App(): React.JSX.Element {
                         }
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault()
-                          // The alternate send while a turn runs:
-                          // ⌘/Ctrl+Enter steers into the running turn
-                          // instead of queueing (Orca's follow-up split)
-                          // — or, on an empty composer, steers the
-                          // head queued card in.
+                          if (e.repeat) return
+                          // The chord always selects the alternative to plain Enter.
                           if ((e.metaKey || e.ctrlKey) && currentBusy) {
                             if (draft.trim()) {
-                              void handleSteerSend()
+                              if (workerFollowUp) void handleSend(true)
+                              else void handleSteerSend()
                             } else if (steerHeadItem) {
                               void handleSteerQueued(steerHeadItem.id)
                             }
@@ -30351,7 +30573,9 @@ export default function App(): React.JSX.Element {
                           : current.paused
                             ? translate('一時停止中です')
                             : currentBusy
-                              ? translate('応答中… Enter でキュー、⌘Enter で割り込み')
+                              ? workerFollowUp
+                                ? translate('ワーカー実行中… Enter で親に送信、⌘Enter でキュー')
+                                : translate('応答中… Enter でキュー、⌘Enter で割り込み')
                               : translate('何でも聞いてください、@ または /')
                       }
                       rows={2}
@@ -30374,7 +30598,7 @@ export default function App(): React.JSX.Element {
                         />
                       )}
                     </div>
-                    <div className="flex items-center gap-1.5 px-0.5 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 px-0.5 pt-0.5">
                       <button
                         type="button"
                         className={cn(
@@ -30504,50 +30728,53 @@ export default function App(): React.JSX.Element {
                         onEffort={(value) => void handleComposerEffort(value)}
                         onMode={(choice) => void handleComposerMode(choice)}
                       />
-                      <span className="flex-1" />
-                      {contextUsages[current.name] && (
-                        <ContextUsageRing usage={contextUsages[current.name]} />
-                      )}
-                      {currentBusy && (
+                      <div className="ml-auto flex items-center gap-1.5">
+                        {contextUsages[current.name] && (
+                          <ContextUsageRing usage={contextUsages[current.name]} />
+                        )}
+                        {currentBusy && (
+                          <Button
+                            size="icon-round"
+                            variant="secondary"
+                            aria-label={translate('停止')}
+                            title={translate('停止')}
+                            onClick={() => void handleStop()}
+                          >
+                            <Square className="size-3.5 fill-current" />
+                          </Button>
+                        )}
                         <Button
                           size="icon-round"
-                          variant="secondary"
-                          aria-label={translate('停止')}
-                          title={translate('停止')}
-                          onClick={() => void handleStop()}
+                          variant={currentBusy ? 'secondary' : 'default'}
+                          aria-label={
+                            steerChord.preview === 'queue'
+                              ? translate('送信待ち')
+                              : steerChord.preview ? translate('実行中のターンへ割り込み') : translate('送信')
+                          }
+                          title={
+                            steerChord.preview === 'queue'
+                              ? translate('送信待ち')
+                              : steerChord.preview ? translate('実行中のターンへ割り込み') : translate('送信')
+                          }
+                          onClick={() => {
+                            if (steerChord.preview) steerChord.runPreview()
+                            else void handleSend()
+                          }}
+                          disabled={
+                            steerChord.preview
+                              ? current.paused
+                              : !draft.trim() || current.paused
+                          }
                         >
-                          <Square className="size-3.5 fill-current" />
+                          {steerChord.preview === 'queue' ? (
+                            <Clock className="size-4" />
+                          ) : steerChord.preview ? (
+                            <Reply className="size-4" />
+                          ) : (
+                            <ArrowUp className="size-4" />
+                          )}
                         </Button>
-                      )}
-                      <Button
-                        size="icon-round"
-                        variant={currentBusy ? 'secondary' : 'default'}
-                        aria-label={
-                          steerChord.preview
-                            ? translate('実行中のターンへ割り込み')
-                            : translate('送信')
-                        }
-                        title={
-                          steerChord.preview
-                            ? translate('実行中のターンへ割り込み')
-                            : translate('送信')
-                        }
-                        onClick={() => {
-                          if (steerChord.preview) steerChord.runPreview()
-                          else void handleSend()
-                        }}
-                        disabled={
-                          steerChord.preview
-                            ? current.paused
-                            : !draft.trim() || current.paused
-                        }
-                      >
-                        {steerChord.preview ? (
-                          <Reply className="size-4" />
-                        ) : (
-                          <ArrowUp className="size-4" />
-                        )}
-                      </Button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -30720,7 +30947,7 @@ export default function App(): React.JSX.Element {
             }
             onTogglePaused={() => void handleTogglePaused()}
             onCopyPath={() => void handleCopyBotPath(current)}
-            chats={chats[current.name] ?? []}
+            chats={treeChats(current.name)}
             workers={workersByBot[current.name] ?? []}
             groups={groups}
             onOpenWorker={(workerId) => openWorker(current.name, workerId)}

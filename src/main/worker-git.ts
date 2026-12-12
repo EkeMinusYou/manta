@@ -20,7 +20,7 @@ async function git(cwd: string, args: string[], input?: Buffer, index?: string):
     cwd, timeout: 30000, maxBuffer: 8 * 1024 * 1024,
     env: {
       PATH: '/usr/bin:/bin', LC_ALL: 'C', HOME: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1',
       GIT_NO_REPLACE_OBJECTS: '1', GIT_LITERAL_PATHSPECS: '1',
       GIT_AUTHOR_NAME: 'Manta Worker', GIT_AUTHOR_EMAIL: 'worker@manta.invalid',
@@ -60,6 +60,19 @@ export async function createWorkerTree(root: string, workdir: string, branch: st
   const oid = (await git(root, ['rev-parse', '--verify', '--end-of-options', base + '^{commit}'])).trim()
   check(/^[0-9a-f]{40,64}$/.test(oid), 'invalid base commit')
   await git(root, ['worktree', 'add', '-b', branch, '--', workdir, oid])
+  // Only the creation path can issue proof. Never adopt a pre-existing
+  // checkout based solely on its path and branch name.
+  const dir = join(root, '.git', 'worktrees', basename(workdir))
+  if ((await git(workdir, ['rev-parse', '--absolute-git-dir'])).trim() === dir) {
+    writeFileSync(join(dir, 'manta-owner.json'), ownership(root, workdir, branch), {
+      flag: 'wx', mode: 0o600
+    })
+  }
+}
+
+function ownership(root: string, workdir: string, branch: string): string {
+  const { dev, ino } = lstatSync(workdir, { bigint: true })
+  return JSON.stringify({ root, workdir, branch, device: String(dev), inode: String(ino) })
 }
 
 export async function verifyWorkerTree(root: string, workdir: string, branch?: string): Promise<void> {
@@ -85,6 +98,7 @@ interface Scope {
   workdir: string
   branch: string
   child: boolean
+  secrets?: string[]
 }
 
 function validPath(path: unknown): path is string {
@@ -108,11 +122,16 @@ function readRegular(path: string): Buffer {
   }
 }
 
-function grant(s: Scope): string[] {
+// Only absence selects the default. An unreadable, invalid, mismatched or
+// disabled policy never falls back to an unrestricted task.
+function grant(s: Scope): string[] | null {
   const path = join(s.home, 'worker-commits.json')
-  check((lstatSync(path).mode & 0o777) === 0o600, 'grant must have mode 0600')
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat) return null
+  check((stat.mode & 0o777) === 0o600, 'grant must have mode 0600')
   const rule = JSON.parse(readRegular(path).toString('utf8'))
-  check(rule.botId === s.botId && rule.project === s.project && rule.root === s.root &&
+  check(rule && Object.keys(rule).every(k => ['botId', 'project', 'root', 'worker', 'files', 'enabled'].includes(k)) &&
+    (!('enabled' in rule) || rule.enabled === true) && rule.botId === s.botId && rule.project === s.project && rule.root === s.root &&
     rule.worker === s.worker && Array.isArray(rule.files) && rule.files.length > 0 &&
     rule.files.length <= 64 && rule.files.every(validPath), 'no matching grant')
   return rule.files
@@ -130,6 +149,7 @@ async function verify(s: Scope): Promise<{ dir: string; head: string }> {
   const dir = join(common, 'worktrees', s.id)
   check(realpathSync.native(dir) === dir && lstatSync(dir).isDirectory() &&
     [dir, s.workdir, common].every(path => lstatSync(path).uid === process.getuid!()) &&
+    readRegular(join(dir, 'manta-owner.json')).toString() === ownership(s.root, s.workdir, s.branch) &&
     readRegular(join(s.workdir, '.git')).toString().trim() === 'gitdir: ' + dir &&
     readRegular(join(dir, 'gitdir')).toString().trim() === join(s.workdir, '.git') &&
     readRegular(join(dir, 'commondir')).toString().trim() === '../..' &&
@@ -145,43 +165,105 @@ async function verify(s: Scope): Promise<{ dir: string; head: string }> {
   return { dir, head }
 }
 
+// The workspace belongs to a single live task. Treat every dirty or
+// ignored path at launch as pre-existing, even if it is edited again.
+async function changes(s: Scope, dir: string) {
+  const run = (args: string[]) =>
+    git(s.workdir, ['--git-dir=' + dir, '--work-tree=' + s.workdir, ...args])
+  const status = await run(['status', '--porcelain=v1', '-z', '--no-renames',
+    '--untracked-files=all', '--ignored=matching', '--ignore-submodules=all'])
+  const dirty = new Set<string>()
+  const candidates = new Set<string>()
+  for (const entry of status.split('\0')) {
+    if (!entry) continue
+    const code = entry.slice(0, 2)
+    check(code === '??' || code === '!!' || code[0] === ' ', 'staged or unresolved changes')
+    const path = entry.slice(3)
+    dirty.add(path.replace(/\/$/, '').toLowerCase())
+    if (code === ' M' || code === '??') candidates.add(path)
+  }
+  // Tracked files may also match ignore rules. Reject index flags that can
+  // conceal existing edits from Git's normal working-tree comparison.
+  const tracked = await run(['ls-files', '-v', '-z'])
+  check(tracked.split('\0').every(row => !row || row.startsWith('H ')), 'unsupported index flags')
+  const ignored = await run(['ls-files', '--cached', '--ignored', '--exclude-standard', '-z'])
+  for (const path of ignored.split('\0')) {
+    if (!path) continue
+    dirty.add(path.toLowerCase())
+    candidates.delete(path)
+  }
+  return { dirty, candidates }
+}
+
+function protectedPath(path: string): boolean {
+  return /(?:^|[\/._ -])(?:secrets?|credentials?|passwords?|passwd|tokens?|api[-_]?keys?|private[-_]?keys?|auth|oauth|service[-_]?accounts?|google-services|GoogleService-Info|keytab|id_(?:rsa|dsa|ecdsa|ed25519)|kubeconfig|keychain|env)(?:[\/._ -]|$)/i.test(path) ||
+    /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|cer|mobileprovision|sqlite3?|db|kubeconfig|tfstate|tfvars)$/i.test(path)
+}
+
+function sensitive(data: Buffer, s: Scope): boolean {
+  if (data.includes(0) || s.secrets?.some(value => value && data.includes(value))) return true
+  return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret|authorization|secret|token)["']?\s*[:=]\s*["']?[^\s"'{}]{8,}/i.test(data.toString('utf8'))
+}
+
+function permitted(file: string, dirty: Set<string>, rule: string[] | null): boolean {
+  if (!validPath(file) || protectedPath(file) || (rule && !rule.includes(file))) return false
+  for (let p = file.toLowerCase(); p !== '.'; p = dirname(p)) {
+    if (dirty.has(p)) return false
+  }
+  return true
+}
+
 // The ticket lives in the host's run closure. No RPC accepts a checkout,
 // branch, worker id, Git arguments or executable from the model.
 export async function offerLocalCommit(s: Scope) {
-  if (!existsSync(join(s.home, 'worker-commits.json'))) return
-  let files: string[]
+  let rule: string[] | null
   let initial: { dir: string; head: string }
+  let dirty: Set<string>
   try {
-    files = grant(s)
+    rule = grant(s)
     initial = await verify(s)
+    dirty = (await changes(s, initial.dir)).dirty
   } catch {
     return
   }
+  function policyUnchanged(): void {
+    check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
+  }
   const marker = 'MANTA_COMMIT_' + randomUUID() + ' '
+  const restriction = rule ? ' Owner restriction: ' + JSON.stringify(rule) + '.' : ''
   return {
-    instruction: `Only when the brief authorizes a local commit, finish your final answer with exactly one line: ${marker}{"message":"short subject","files":["relative/path"]}. Replace the example with exact files from ${JSON.stringify(files)}. The host validates and commits after completion. Leave the index untouched. Never claim success before the receipt.`,
+    instruction: `Only if a local commit is requested, end your final answer with this single line: ${marker}{"message":"short subject"}. The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths. Pre-existing edits, ignored files, secrets and deletions are excluded.${restriction} Leave the index untouched. Never claim success before the receipt.`,
     async finish(text: string, active: () => boolean): Promise<string> {
       const line = text.trimEnd().split('\n').at(-1)!
       if (!line.startsWith(marker)) return text
       check(line.length <= 32768, 'request too long')
       const request = JSON.parse(line.slice(marker.length))
-      check(request && Object.keys(request).sort().join(',') === 'files,message' &&
+      check(request && Object.keys(request).every(key => key === 'message' || key === 'files') &&
         typeof request.message === 'string' && request.message.trim() && request.message.length <= 200 &&
-        !/[\x00-\x1f\x7f]/.test(request.message) && Array.isArray(request.files) &&
-        request.files.length > 0 && request.files.length <= files.length &&
-        new Set(request.files).size === request.files.length &&
-        request.files.every((p: unknown) => validPath(p) && files.includes(p)), 'invalid commit request')
-      const allowed = grant(s)
-      check(request.files.every((file: string) => allowed.includes(file)), 'revoked grant')
+        !/[\x00-\x1f\x7f]/.test(request.message) && !sensitive(Buffer.from(request.message), s),
+        'invalid commit request')
+      policyUnchanged()
       const { dir, head } = await verify(s)
       check(active() && head === initial.head && dir === initial.dir, 'stale worker or HEAD')
-      const sha = await commit(s, dir, head, request.message, request.files, active)
-      return text.slice(0, text.lastIndexOf(marker)) + 'Manta local commit ' + sha
+      const { candidates } = await changes(s, dir)
+      const explicit = request.files !== undefined
+      const files: string[] = explicit ? request.files :
+        [...candidates].filter(path => {
+          if (!permitted(path, dirty, rule)) return false
+          const stat = lstatSync(join(s.workdir, path))
+          return stat.isFile() && stat.nlink === 1
+        })
+      check(Array.isArray(files) && files.length > 0 && files.length <= 64 &&
+        new Set(files).size === files.length &&
+        files.every(path => candidates.has(path) && permitted(path, dirty, rule)), 'no eligible changes or invalid file selection')
+      const sha = await commit(s, dir, head, request.message, files, active, policyUnchanged)
+      return text.slice(0, text.lastIndexOf(marker)) + 'Manta local commit ' + sha + '\n' + files.join('\n')
     }
   }
 }
 
-async function commit(s: Scope, dir: string, head: string, message: string, files: string[], active: () => boolean) {
+async function commit(s: Scope, dir: string, head: string, message: string, files: string[],
+  active: () => boolean, policyUnchanged: () => void) {
   const cwd = s.workdir
   // Pin Git to the verified administrative directory for the whole operation.
   // Never rediscover it via a writable .git file in the worker checkout.
@@ -206,6 +288,7 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
         check(lstatSync(parent).isDirectory() && !existsSync(join(parent, '.git')), 'nested checkout or link')
       }
       const data = readRegular(path)
+      check(!sensitive(data, s), 'possible secret or binary file')
       size += data.length
       check(size <= 16 * 1024 * 1024, 'commit too large')
       const blob = (await run(['hash-object', '-w', '--no-filters', '--stdin'], data)).trim()
@@ -216,12 +299,12 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
     const tree = (await run(['write-tree'], undefined, tmp)).trim()
     const changed = (await run(['diff-tree', '--no-renames', '--no-ext-diff', '--no-textconv',
       '-r', '--name-only', '-z', head, tree])).split('\0').filter(Boolean)
-    check(changed.length > 0 && changed.every(path => files.includes(path)), 'empty or unexpected tree change')
+    check(changed.length === files.length && changed.every(path => files.includes(path)), 'empty or unexpected tree change')
     const sha = (await run(['commit-tree', tree, '-p', head], Buffer.from(message + '\n'))).trim()
     writeFileSync(fd, readFileSync(tmp))
     const latest = await verify(s)
-    const allowed = grant(s)
-    check(active() && latest.head === head && files.every(file => allowed.includes(file)), 'stale or revoked grant')
+    policyUnchanged()
+    check(active() && latest.head === head, 'stale worker or HEAD')
     await run(['update-ref', '--no-deref', 'refs/heads/' + s.branch, sha, head])
     renameSync(lock, index)
     installed = true

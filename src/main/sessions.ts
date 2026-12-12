@@ -2,7 +2,7 @@ import { t } from './i18n'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychainSync } from './agy-keychain'
@@ -49,9 +49,9 @@ import {
 import {
   appendJournal,
   appendQueueEvent,
+  combineQueuedMessages,
   archiveConversation,
   copyJournalPrefixToThread,
-  copyJournalToThread,
   JournalIntegrityError,
   loadJournal,
   loadPendingContinue,
@@ -1044,6 +1044,8 @@ interface BotSession {
    * to interrupt-steer (end the turn early, deliver at once).
    */
   steer?: (text: string, attachments?: SessionAttachment[]) => boolean
+  /** Native injection with no interrupt or provider-managed retry. */
+  tryFollowUp?: (text: string, attachments?: SessionAttachment[]) => boolean | Promise<boolean>
   /**
    * End the turn in flight WITHOUT the stop semantics: no stop
    * notice, no queue hold. Used by interrupt-steer, where ending the
@@ -1190,6 +1192,7 @@ interface BotSession {
    * the mode is a launch-time fact).
    */
   applyPermissionChoice?: (choice: PermissionChoice) => void
+  coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   dispose: () => void
 }
 
@@ -1602,7 +1605,7 @@ class ClaudeSession implements BotSession {
   /** A fork was requested: the next launch resumes with forkSession. */
   private forkPending = false
   /**
-   * A side chat's fork seed (batch AG, AE #5): the home
+   * A legacy side chat's fork seed (batch AG, AE #5): the home
    * conversation's session this chat branches from, read from the
    * stored provider state on first load. While it stands, the
    * chat has no session of its own — the first launch resumes the
@@ -2896,6 +2899,10 @@ class ClaudeSession implements BotSession {
     return true
   }
 
+  tryFollowUp(text: string, attachments?: SessionAttachment[]): boolean {
+    return this.steer(text, attachments)
+  }
+
   /**
    * End the turn early without stop semantics (BotSession): the same
    * SDK interrupt as a stop, but the finalization carries no stop
@@ -3075,8 +3082,7 @@ interface CodexAppItem {
  * The permission policy spread over thread/start and thread/resume, in
  * Orca's shapes (codex-permission-policy.ts). Full never asks. Auto is
  * on-request with the app-server's own auto_review reviewer — a
- * request that still reaches the client is an auto-review denial, and
- * the owner's approval there is the one retry Orca allows. Ask (and
+ * remaining escalation needs a one-time owner decision. Ask (and
  * accept-edits, which Codex does not offer — it falls back to ask in
  * permission-modes.ts) is on-request with the user as reviewer; its
  * sandbox stays workspace-write — a deviation from Orca's read-only
@@ -3086,11 +3092,7 @@ interface CodexAppItem {
  * outside the roots) asks, and reaches the owner. 'own' states no
  * policy at all: the CLI's own config decides.
  */
-function codexThreadPolicy(
-  bot: BotDefinition,
-  choice: PermissionChoice
-): Record<string, unknown> {
-  const mode = resolvedModeFor(bot, choice)
+function codexThreadPolicy(mode: PermissionChoice): Record<string, unknown> {
   if (mode === 'own') return {}
   if (mode === 'full-access') {
     return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
@@ -3259,6 +3261,25 @@ class CodexSession implements BotSession {
   /** The child's last stderr output, kept so an unexpected exit can say why. */
   private stderrTail = ''
   /** True between a send and its settlement; an exit inside that window is a failure. */
+  // A process-local identity, never a permission value supplied by the CLI.
+  private coordinator = ''
+  private reviewerMismatch = false
+
+  coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
+    if (!context || context !== this.coordinator || this.scope || !this.child ||
+        this.disposed || !this.turnActive || this.turnSettled || this.stopping ||
+        this.child.killed || bot.id !== this.bot.id || bot.account !== this.bot.account || bot.agent !== 'codex') return
+    const selected = this.resolvedMode()
+    if (this.permissionDirty || this.reviewerMismatch || selected !== this.launchedMode) return 'ask'
+    return selected === 'own' ? 'ask' : selected
+  }
+
+  private noteReviewer(result: unknown): void {
+    if (!isRecord(result)) return
+    const reviewer = result.approvalsReviewer ?? result.approvals_reviewer
+    this.reviewerMismatch = this.launchedMode === 'auto' && reviewer !== undefined && reviewer !== 'auto_review'
+  }
+
   private turnActive = false
   /** The turn in flight has been finalized (exactly-once settlement across async paths). */
   private turnSettled = true
@@ -3268,7 +3289,7 @@ class CodexSession implements BotSession {
   private threadId: string | null = null
   private threadIdLoaded = false
   /**
-   * A side chat's fork seed (batch AG, AE #5): the home
+   * A legacy side chat's fork seed (batch AG, AE #5): the home
    * conversation's thread this chat branches from, read from the
    * stored provider state on first load. While it stands, the chat
    * has no thread of its own — the first connect forks from the
@@ -3573,23 +3594,38 @@ class CodexSession implements BotSession {
    * turn id known), where the caller interrupt-steers instead.
    */
   steer(text: string, attachments?: SessionAttachment[]): boolean {
-    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return false
-    const peer = this.peer
-    const threadId = this.threadId
-    const turnId = this.turnId
-    if (!peer || !threadId || !turnId) return false
-    void peer
-      .call('turn/steer', {
-        threadId,
-        expectedTurnId: turnId,
-        clientUserMessageId: `manta-${randomUUID()}`,
-        input: codexTurnInput(text, attachments)
-      })
-      .catch(() => {
-        if (this.disposed || this.turnSettled) return
-        this.steerFallback = { text, ...(attachments ? { attachments } : {}) }
-      })
+    const request = this.requestSteer(text, attachments)
+    if (!request) return false
+    void request.catch(() => {
+      if (this.disposed || this.turnSettled) return
+      this.steerFallback = { text, ...(attachments ? { attachments } : {}) }
+    })
     return true
+  }
+
+  private requestSteer(text: string, attachments?: SessionAttachment[], timeoutMs?: number) {
+    if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return null
+    if (!this.peer || !this.threadId || !this.turnId) return null
+    return this.peer.call('turn/steer', {
+      threadId: this.threadId,
+      expectedTurnId: this.turnId,
+      clientUserMessageId: `manta-${randomUUID()}`,
+      input: codexTurnInput(text, attachments)
+    }, { timeoutMs })
+  }
+
+  async tryFollowUp(text: string, attachments?: SessionAttachment[]): Promise<boolean> {
+    const request = this.requestSteer(text, attachments, 15_000)
+    if (!request) return false
+    try {
+      await request
+      return true
+    } catch (error) {
+      // Only an explicit refusal proves that it is safe to queue this input.
+      // A lost reply may mean the server already accepted it.
+      if (error instanceof AcpRpcError) return false
+      throw error
+    }
   }
 
   /**
@@ -3785,9 +3821,12 @@ class CodexSession implements BotSession {
     const launchTokens = this.launch?.extraArgs
       ? parseExtraAgentArgs(this.launch.extraArgs)
       : []
+    this.coordinator = this.scope || this.launch?.lookRunId ? '' : randomUUID()
+    this.launchedMode = null
+    this.reviewerMismatch = false
     const child = spawn(binary, [...launchTokens, 'app-server'], {
       cwd: botDir(this.bot.name),
-      env: baseEnv(this.bot, this.scope),
+      env: { ...baseEnv(this.bot, this.scope), MANTA_COORDINATOR: this.coordinator },
       detached: true
     })
     // stderr is drained (an unread pipe can fill and block the child) and
@@ -3990,11 +4029,13 @@ class CodexSession implements BotSession {
             })
           }
           if (this.disposed || this.child !== child) return false
+          this.noteReviewer(result)
           const id = readCodexThreadId(result)
           if (!id) throw new Error('Codex app-server did not name the thread it opened.')
           this.learnThreadId(id)
         }
-        this.launchedMode = resolvedModeFor(this.bot, this.choice)
+        // Permission changes during the open apply on the next turn.
+        this.permissionDirty = this.launchedMode !== null && this.launchedMode !== this.resolvedMode()
         return true
       } catch (error) {
         if (this.disposed || this.child !== child) return false
@@ -4030,6 +4071,7 @@ class CodexSession implements BotSession {
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
+      this.noteReviewer(result)
       const id = readCodexThreadId(result)
       if (id && id !== threadId) {
         throw new Error(t('Codex app-server が想定と違うスレッドを再開しました（{id}）', { id: id }))
@@ -4696,6 +4738,7 @@ class CodexSession implements BotSession {
    * still cannot write.
    */
   private codexPolicy(): Record<string, unknown> {
+    this.launchedMode = this.resolvedMode()
     if (this.launch?.lookRunId) {
       return {
         approvalPolicy: 'on-request',
@@ -4703,7 +4746,7 @@ class CodexSession implements BotSession {
         approvalsReviewer: 'user'
       }
     }
-    return codexThreadPolicy(this.bot, this.choice)
+    return codexThreadPolicy(this.launchedMode)
   }
 
   /**
@@ -4735,10 +4778,14 @@ class CodexSession implements BotSession {
       }
       return Promise.resolve(args.replyFor('deny'))
     }
-    if (this.resolvedMode() === 'full-access') {
+    // Changing the picker cannot authorize a request from the old turn.
+    const selected = this.resolvedMode()
+    const singleUse = this.launchedMode === 'auto' || selected === 'auto' || this.permissionDirty
+    const persistRules = singleUse ? undefined : args.persistRules
+    if (!singleUse && this.launchedMode === 'full-access' && selected === 'full-access') {
       return Promise.resolve(args.replyFor('allow'))
     }
-    if (args.input) {
+    if (!singleUse && args.input) {
       const matched = findMatchingRule(
         loadPermissionRules(this.bot.name),
         args.toolName,
@@ -4752,8 +4799,10 @@ class CodexSession implements BotSession {
     const requestId = `codex-a-${++this.requestCounter}`
     const d = deferred<unknown>()
     this.pendingApprovals.set(requestId, {
-      replyFor: args.replyFor,
-      ...(args.persistRules ? { persistRules: args.persistRules } : {}),
+      replyFor: singleUse
+        ? decision => args.replyFor(decision === 'allow_always' ? 'deny' : decision)
+        : args.replyFor,
+      ...(persistRules ? { persistRules } : {}),
       ruleToolName: args.toolName,
       ...(args.itemId ? { itemId: args.itemId } : {}),
       settle: d.resolve
@@ -4764,8 +4813,8 @@ class CodexSession implements BotSession {
       toolName: args.toolName,
       summary: args.summary,
       detail: args.detail,
-      ...(args.persistRules
-        ? { alwaysAllowLabel: args.persistRules.map(ruleLabel).join(' / ') }
+      ...(persistRules
+        ? { alwaysAllowLabel: persistRules.map(ruleLabel).join(' / ') }
         : {})
     })
     return d.promise
@@ -7310,6 +7359,8 @@ interface BotRunState {
   bot: BotDefinition
   busy: boolean
   queue: QueuedMessage[]
+  pendingBatch?: string
+  uncertainBatch?: string
   holdQueue: boolean
   stopRequested: boolean
   /**
@@ -7682,6 +7733,7 @@ export class SessionManager {
   /** Set a side chat's mode from its composer picker (batch BN-6). */
   setChatModeChoice(bot: BotDefinition, chatId: string, choice: string | null): void {
     const key = this.threadKey(bot.name, chatId)
+    touchBotChat(bot.name, chatId)
     this.chatModeChoices.set(key, choice)
     this.chatSessions.get(key)?.setModeChoice?.(choice)
   }
@@ -7822,6 +7874,11 @@ export class SessionManager {
     }
   }
 
+  /** Only the matching live home process can attest to an applied composer choice. */
+  coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
+    return this.sessions.get(bot.name)?.coordinatorPermission?.(bot, context)
+  }
+
   /** A main conversation's current permission choice. */
   permissionChoiceFor(bot: BotDefinition): PermissionChoice {
     return this.permissionChoices.get(bot.name) ?? bot.permissionMode
@@ -7895,6 +7952,7 @@ export class SessionManager {
           ...(item.steered ? { steered: true } : {})
         })),
         holdQueue: persisted.held,
+        uncertainBatch: persisted.uncertainBatch,
         stopRequested: false
       }
       this.runStates.set(bot.name, state)
@@ -8405,7 +8463,7 @@ export class SessionManager {
       ...(options?.hostTurn ? { hostTurn: options.hostTurn } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {})
     }
-    if (owner && state.holdQueue && !state.busy) {
+    if (owner && state.holdQueue && !state.busy && !state.uncertainBatch) {
       appendQueueEvent(bot.name, { kind: 'released' })
       state.holdQueue = false
     }
@@ -8525,7 +8583,8 @@ export class SessionManager {
   private threadCancels = new Map<string, () => void>()
 
   private threadKey(botName: string, threadId: string): string {
-    return `${botName} ${threadId}`
+    // Bot names may contain spaces, but never a newline. Match the renderer.
+    return `${botName}\n${threadId}`
   }
 
   /**
@@ -8971,6 +9030,8 @@ export class SessionManager {
         dispatchChat: { kind: 'chat', chatId }
       }
       const emit: Emit = (event) => {
+        // Ignore late output from a deleted or replaced provider process.
+        if (this.chatSessions.get(key) !== session) return
         const turnRecord = this.journalEvent(bot, event, key, scope)
         this.listener(bot.name, { ...event, chatId })
         if (turnRecord) {
@@ -9062,6 +9123,7 @@ export class SessionManager {
     attachments?: SessionAttachment[],
     options?: { hostTurn?: string }
   ): void {
+    if (!getBotChat(bot.name, chatId)) throw new Error('Unknown side chat')
     if (bot.paused) {
       this.listener(bot.name, {
         type: 'notice',
@@ -9095,8 +9157,8 @@ export class SessionManager {
     const key = this.threadKey(botName, chatId)
     const session = this.chatSessions.get(key)
     if (session) {
-      session.dispose()
       this.chatSessions.delete(key)
+      session.dispose()
     }
     this.chatStates.delete(key)
     this.turnText.delete(key)
@@ -9293,18 +9355,18 @@ export class SessionManager {
     this.dropSession(botName)
     for (const map of [this.chatSessions, this.groupSessions]) {
       for (const [key, session] of [...map]) {
-        if (key.startsWith(`${botName} `)) {
-          session.dispose()
+        if (key.startsWith(this.threadKey(botName, ''))) {
           map.delete(key)
+          session.dispose()
           this.turnText.delete(key)
         }
       }
     }
     for (const [key, state] of this.chatStates) {
-      if (key.startsWith(`${botName} `)) state.busy = false
+      if (key.startsWith(this.threadKey(botName, ''))) state.busy = false
     }
     for (const [key, state] of [...this.groupTurns]) {
-      if (!key.startsWith(`${botName} `)) continue
+      if (!key.startsWith(this.threadKey(botName, ''))) continue
       const pending = [...state.queue]
       if (state.current) pending.unshift(state.current)
       this.groupTurns.delete(key)
@@ -9335,7 +9397,7 @@ export class SessionManager {
     this.getSession(state.bot).send(text, item.attachments)
   }
 
-  private recordDelivery(state: BotRunState, item: QueuedMessage, turnId: string): void {
+  private recordDelivery(state: BotRunState, item: Omit<QueuedMessage, 'id'>, turnId?: string): void {
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
@@ -9390,6 +9452,7 @@ export class SessionManager {
   /** Dispatch the first eligible message when the bot is free. */
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
+    if (state?.pendingBatch) return
     if (!state || state.busy || state.bot.paused || !state.queue.length) return
     if (!getBotsEnabled()) return
     // Stop holds the owner's drafts only. Internal reports keep their order
@@ -9435,6 +9498,7 @@ export class SessionManager {
   /** Remove one queued message (by its index in the queue snapshot). */
   removeQueued(bot: BotDefinition, index: number): void {
     const state = this.runStates.get(bot.name)
+    if (state?.pendingBatch) return
     const item = state?.queue.filter(isOwnerMessage)[index]
     if (item) this.removeQueuedById(bot, item.id)
   }
@@ -9442,7 +9506,8 @@ export class SessionManager {
   /** Release a queue held by a stop: queued messages flow again, in order. */
   releaseQueue(bot: BotDefinition): void {
     const state = this.runStates.get(bot.name)
-    if (!state) return
+    if (!state || state.pendingBatch) return
+    state.uncertainBatch = undefined
     if (state.holdQueue) appendQueueEvent(bot.name, { kind: 'released' })
     state.holdQueue = false
     this.emitQueue(bot.name)
@@ -9464,6 +9529,44 @@ export class SessionManager {
   // bubble is journaled and shown when it is handed over, marked as
   // steered, and the queue's persistence/hold semantics are untouched.
   // -----------------------------------------------------------------
+
+  private recordFollowUp(
+    state: BotRunState, turnId: string | undefined, text: string, attachments?: SessionAttachment[]
+  ): void {
+    const name = state.bot.name
+    this.noteSessionActivity(name)
+    if (this.runStates.get(name) === state && turnId === this.openTurnId(name)) {
+      this.cancelPendingContinue(name, true)
+      state.lastDeliveredText = text
+      this.noteTurnSteered(name)
+    }
+    this.recordDelivery(state, { text, steered: true, attachments }, turnId)
+  }
+
+  /** Plain owner send while a worker is live. Never interrupt the parent's tools. */
+  async sendWhileWorkerRuns(
+    bot: BotDefinition,
+    text: string,
+    attachments?: SessionAttachment[]
+  ): Promise<void> {
+    const state = this.runStates.get(bot.name)
+    const session = this.sessions.get(bot.name)
+    if (bot.paused) throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
+    if (state?.busy && !state.holdQueue && !state.stopRequested && session?.tryFollowUp) {
+      const turnId = this.openTurnId(bot.name)
+      const accepted = await session.tryFollowUp(text, attachments)
+      if (accepted) {
+        this.recordFollowUp(state, turnId, text, attachments)
+        return
+      }
+      if (this.runStates.get(bot.name) !== state || state.bot.paused || state.holdQueue) {
+        throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
+      }
+    }
+    // Unsupported provider, turn not ready, or explicit refusal. Use the
+    // durable FIFO once, even if the original turn ended during the RPC.
+    this.send(bot, text, { attachments })
+  }
 
   /**
    * Steer a message into the bot's running turn (the composer's
@@ -9546,7 +9649,7 @@ export class SessionManager {
    */
   steerQueued(bot: BotDefinition, id: string): void {
     const state = this.runStates.get(bot.name)
-    if (!state) return
+    if (!state || state.pendingBatch) return
     const index = state.queue.findIndex((item) => item.id === id && isOwnerMessage(item))
     if (index < 0) return
     const [item] = state.queue.splice(index, 1)
@@ -9559,7 +9662,7 @@ export class SessionManager {
   /** Edit a waiting queue message's text in place (journaled). */
   editQueued(bot: BotDefinition, id: string, text: string): void {
     const state = this.runStates.get(bot.name)
-    if (!state) return
+    if (!state || state.pendingBatch) return
     const item = state.queue.find((entry) => entry.id === id)
     if (!item || !isOwnerMessage(item) || item.text === text) return
     appendQueueEvent(bot.name, { kind: 'edited', id, text })
@@ -9571,7 +9674,7 @@ export class SessionManager {
    * of the current ids is accepted — anything else is ignored. */
   reorderQueued(bot: BotDefinition, ids: string[]): void {
     const state = this.runStates.get(bot.name)
-    if (!state) return
+    if (!state || state.pendingBatch) return
     const visible = state.queue.filter(isOwnerMessage)
     if (ids.length !== visible.length) return
     const byId = new Map(visible.map((item) => [item.id, item]))
@@ -9592,44 +9695,70 @@ export class SessionManager {
   /** Remove one queued message by id (the queue row's remove action). */
   removeQueuedById(bot: BotDefinition, id: string): void {
     const state = this.runStates.get(bot.name)
-    if (!state) return
+    if (!state || state.pendingBatch) return
     const index = state.queue.findIndex((item) => item.id === id && isOwnerMessage(item))
     if (index < 0) return
     const [removed] = state.queue.splice(index, 1)
     if (removed) appendQueueEvent(bot.name, { kind: 'removed', id: removed.id })
+    if (id === state.uncertainBatch) state.uncertainBatch = undefined
     this.emitQueue(bot.name)
   }
 
-  /**
-   * Send the whole queue as ONE combined message (Orca's Send-all):
-   * the waiting owner messages merge into a single turn, in order.
-   * Combine at the first owner slot. Internal messages stay separate.
-   */
-  sendAllQueued(bot: BotDefinition): void {
+  /** Submit the visible owner rows as one message. Internal wakes keep
+   * their relative order and never become part of the provider input. */
+  async sendAllQueued(bot: BotDefinition, expectedIds?: string[]): Promise<void> {
     const state = this.runStates.get(bot.name)
-    if (!state) return
-    const items = state.queue.filter(isOwnerMessage)
-    if (!items.length) return
-    const first = state.queue.findIndex(isOwnerMessage)
-    const remaining = state.queue.filter((item) => !isOwnerMessage(item))
-    for (const item of items) {
-      appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
+    if (!state || state.pendingBatch || state.holdQueue || state.stopRequested) return
+    if (state.bot.paused || bot.paused || !getBotsEnabled()) return
+    const ids = state.queue.filter(isOwnerMessage).map((entry) => entry.id)
+    if (!ids.length || (expectedIds && (expectedIds.length !== ids.length ||
+        ids.some((id, index) => id !== expectedIds[index])))) return
+    const batch = combineQueuedMessages(state.queue, ids, randomUUID())
+    if (!batch) return
+    const { id, text, attachments } = batch.message
+    if (attachments && (validateAttachments(bot.name, attachments)?.length !== attachments.length ||
+        attachments.some((file) => !statSync(file.path, { throwIfNoEntry: false })?.isFile()))) {
+      throw new Error(t('添付ファイルを確認できないため、送信待ちに残しました。'))
     }
-    const combined: QueuedMessage = {
-      id: randomUUID(),
-      text: items.map((item) => item.text).join('\n\n'),
-      ...(items.some((item) => item.attachments)
-        ? { attachments: items.flatMap((item) => item.attachments ?? []) }
-        : {})
-    }
-    appendQueueEvent(bot.name, { kind: 'queued', message: combined })
-    remaining.splice(first, 0, combined)
-    if (first < remaining.length - 1) {
-      appendQueueEvent(bot.name, { kind: 'reordered', ids: remaining.map((item) => item.id) })
-    }
-    state.queue = remaining
+    const session = state.busy ? this.sessions.get(bot.name) : undefined
+    const pending = !!session?.tryFollowUp
+    appendQueueEvent(bot.name, { kind: 'combined', ids, id, pending })
+    state.queue = batch.queue
+    if (pending) state.pendingBatch = id
     this.emitQueue(bot.name)
-    this.dispatchNext(bot.name)
+    if (!session?.tryFollowUp) {
+      this.dispatchNext(bot.name)
+      return
+    }
+
+    const turnId = this.openTurnId(bot.name)
+    try {
+      const accepted = await session.tryFollowUp(text, attachments)
+      if (this.runStates.get(bot.name) !== state) return
+      if (accepted) {
+        appendQueueEvent(bot.name, { kind: 'handed-over', id })
+        state.queue = state.queue.filter((entry) => entry.id !== id)
+        this.recordFollowUp(state, turnId, text, attachments)
+      } else if (!state.holdQueue) {
+        // Explicit refusal: leave exactly one combined draft for normal dispatch.
+        appendQueueEvent(bot.name, { kind: 'released' })
+      }
+    } catch (error) {
+      if (this.runStates.get(bot.name) === state && state.queue.some((entry) => entry.id === id)) {
+        // A lost reply is not a refusal. Require manual release before retrying.
+        state.uncertainBatch = id
+        state.holdQueue = true
+        appendQueueEvent(bot.name, { kind: 'held' })
+        throw new Error(t('送信結果を確認できません。再送前に会話を確認してください。'))
+      }
+      throw error
+    } finally {
+      if (this.runStates.get(bot.name) === state) {
+        state.pendingBatch = undefined
+        this.emitQueue(bot.name)
+        this.dispatchNext(bot.name)
+      }
+    }
   }
 
   /**
@@ -9639,7 +9768,10 @@ export class SessionManager {
    * Refused while a turn runs — clearing mid-turn would orphan the
    * work in flight; the owner stops first, like Orca's clear.
    */
-  clearConversation(bot: BotDefinition): boolean {
+  clearConversation(bot: BotDefinition, requireEmptyQueue = false): boolean {
+    if (requireEmptyQueue && (this.stateFor(bot).queue.length || this.pendingContinues.has(bot.name))) {
+      return false
+    }
     const state = this.runStates.get(bot.name)
     if (state?.busy) {
       this.listener(bot.name, {
@@ -9661,66 +9793,26 @@ export class SessionManager {
     return true
   }
 
-  /**
-   * A new side chat (batch AG, AE #5): the chat starts as a FORK of
-   * the bot's home conversation, Orca's shape — never empty. The
-   * fork has two halves, taken at creation time:
-   * - The transcript: the home journal is copied into the chat's
-   *   thread journal byte for byte, and a divider line marks where
-   *   the branch happened.
-   * - The provider context: the home conversation's stored provider
-   *   session is written into the chat's provider state as a FORK
-   *   SEED (journal.ts's forkFrom fields — never as the chat's own
-   *   id). The chat session's first launch branches from the seed
-   *   (Claude resume + forkSession; Codex thread/fork) and learns
-   *   the branch as its own, so the two conversations then continue
-   *   independently; a provider that has forgotten the seed falls
-   *   back to a fresh session with the usual notice, the copied
-   *   journal intact.
-   * The parent is always the home conversation (Orca's side-chat
-   * origin is a branch off home), whichever surface asked.
-   * Antigravity has no fork (as /fork): the refusal notice lands in
-   * the home chat and NO chat is created. Returns the created chat,
-   * or null on that refusal.
-   */
+  /** A fresh thread has neither a journal nor a provider seed. Only
+   * explicit forks inherit context. Existing threads still resume by id. */
   createSideChat(
     bot: BotDefinition,
-    title?: string
-  ): import('./chats').BotChatRecord | null {
-    if (bot.agent === 'antigravity') {
-      this.listener(bot.name, {
-        type: 'notice',
-        message: t('このエージェントでは会話の分岐は使えません。')
+    title?: string,
+    protectedIds?: string[]
+  ): import('./chats').BotChatRecord {
+    // Only blank launch requests opt in. Check and allocate synchronously so
+    // overlapping clicks cannot both observe a missing placeholder.
+    if (protectedIds && !title) {
+      const protectedSet = new Set(protectedIds)
+      const blank = listBotChats(bot.name).reverse().find((chat) => {
+        const key = this.threadKey(bot.name, chat.id)
+        return chat.unused && !protectedSet.has(chat.id) &&
+          !this.chatSessions.has(key) && !this.chatStates.has(key)
       })
-      return null
+      if (blank) return blank
+      return createBotChat(bot.name, undefined, true)
     }
-    const chat = createBotChat(bot.name, title)
-    const scope: ConversationScope = { threadId: chat.id }
-    copyJournalToThread(bot.name, chat.id)
-    this.journalAppend(
-      bot.name,
-      {
-        role: 'system',
-        text: t('ホーム会話から分岐した会話です。'),
-        at: new Date().toISOString()
-      },
-      scope
-    )
-    const home = loadProviderSession(bot.name)
-    if (bot.agent === 'claude-code' && home.claudeSessionId) {
-      saveProviderSession(
-        bot.name,
-        { forkFromClaudeSessionId: home.claudeSessionId },
-        scope
-      )
-    } else if (bot.agent === 'codex' && home.codexThreadId) {
-      saveProviderSession(
-        bot.name,
-        { forkFromCodexThreadId: home.codexThreadId },
-        scope
-      )
-    }
-    return chat
+    return createBotChat(bot.name, title)
   }
 
   /**
@@ -9767,7 +9859,7 @@ export class SessionManager {
    * text for the composer. A refusal at any step changes nothing
    * and is reported with Orca's rewind copy. Antigravity offers no
    * rewind: its ACP transport advertises no session rewind, the
-   * same honest absence as its fork refusal in createSideChat.
+   * same honest absence as its fork refusal in forkConversation.
    *
    * The conversation must be idle (Orca's gate): no turn running
    * and nothing queued — a queued message would be delivered into
@@ -9920,7 +10012,7 @@ export class SessionManager {
    * never as a tip seed, so the branch's context ends exactly where
    * the journal does. The provider cut lands first; a refusal
    * creates no chat. Antigravity is refused honestly, as in
-   * createSideChat.
+   * forkConversation.
    */
   async forkConversationAt(
     bot: BotDefinition,
@@ -10221,7 +10313,7 @@ export class SessionManager {
     }
     // Group threads: stopped, never compacted (rounds are the room's).
     for (const key of [...this.groupSessions.keys()]) {
-      if (!key.startsWith(`${bot.name} `)) continue
+      if (!key.startsWith(this.threadKey(bot.name, ''))) continue
       const threadId = key.slice(bot.name.length + 1)
       if (!threadId.startsWith('grp-')) continue
       const groupId = threadId.slice('grp-'.length)
@@ -10494,7 +10586,7 @@ export class SessionManager {
     if (main && answer(main)) return true
     for (const map of [this.threadSessions, this.chatSessions, this.groupSessions]) {
       for (const [key, session] of map) {
-        if (key.startsWith(`${botName} `) && answer(session)) return true
+        if (key.startsWith(this.threadKey(botName, '')) && answer(session)) return true
       }
     }
     return false
@@ -10542,7 +10634,7 @@ export class SessionManager {
     // scheduler's boot settle closes their records on the next start,
     // like any run cut off by the app closing.
     for (const [key, session] of [...this.threadSessions]) {
-      if (key.startsWith(`${botName} `)) {
+      if (key.startsWith(this.threadKey(botName, ''))) {
         session.dispose()
         this.threadSessions.delete(key)
         this.threadCancels.delete(key)
@@ -10554,15 +10646,15 @@ export class SessionManager {
     // account's environment. Group deliveries in flight settle as
     // failed so a round never hangs on a dropped member.
     for (const [key, session] of [...this.chatSessions]) {
-      if (key.startsWith(`${botName} `)) {
-        session.dispose()
+      if (key.startsWith(this.threadKey(botName, ''))) {
         this.chatSessions.delete(key)
+        session.dispose()
         this.chatStates.delete(key)
         this.turnText.delete(key)
       }
     }
     for (const [key, session] of [...this.groupSessions]) {
-      if (key.startsWith(`${botName} `)) {
+      if (key.startsWith(this.threadKey(botName, ''))) {
         session.dispose()
         this.groupSessions.delete(key)
         this.turnText.delete(key)

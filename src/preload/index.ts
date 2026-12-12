@@ -499,7 +499,8 @@ export interface MantaApi {
   sendMessage: (
     botName: string,
     text: string,
-    attachments?: SessionAttachment[]
+    attachments?: SessionAttachment[],
+    queue?: boolean
   ) => Promise<void>
   steerMessage: (
     botName: string,
@@ -514,7 +515,7 @@ export interface MantaApi {
   steerQueued: (botName: string, id: string) => Promise<void>
   editQueued: (botName: string, id: string, text: string) => Promise<void>
   reorderQueued: (botName: string, ids: string[]) => Promise<void>
-  sendAllQueued: (botName: string) => Promise<void>
+  sendAllQueued: (botName: string, ids: string[]) => Promise<void>
   releaseQueue: (botName: string) => Promise<void>
   setSessionModel: (
     botName: string,
@@ -562,7 +563,7 @@ export interface MantaApi {
   stagePastedText: (botName: string, text: string) => Promise<SessionAttachment>
   /** Stage bytes as a host temp file (group-room pastes) (batch AM). */
   stageTempFile: (name: string, data: ArrayBuffer) => Promise<string>
-  clearConversation: (botName: string) => Promise<boolean>
+  clearConversation: (botName: string, requireEmptyQueue?: boolean) => Promise<boolean>
   forkConversation: (botName: string) => Promise<boolean>
   /** Rewind a conversation to just before a turn (batch BJ). */
   rewindConversation: (
@@ -750,7 +751,7 @@ export interface MantaApi {
   cancelScheduleRun: (botName: string, scheduleId: string) => Promise<boolean>
   getThreadHistory: (botName: string, threadId: string) => Promise<JournalMessage[]>
   listChats: (botName: string) => Promise<BotChatSummary[]>
-  createChat: (botName: string, title?: string) => Promise<BotChatSummary[]>
+  createChat: (botName: string, title?: string, protectedIds?: string[]) => Promise<{ chatId: string; chats: BotChatSummary[] }>
   renameChat: (
     botName: string,
     chatId: string,
@@ -1055,8 +1056,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:setComputerAwakeMode', mode) as Promise<HostIntegration>,
   setCliUpdateChecks: (enabled) =>
     ipcRenderer.invoke('app:setCliUpdateChecks', enabled) as Promise<HostIntegration>,
-  sendMessage: (botName, text, attachments) =>
-    ipcRenderer.invoke('session:send', botName, text, attachments) as Promise<void>,
+  sendMessage: (botName, text, attachments, queue) =>
+    ipcRenderer.invoke('session:send', botName, text, attachments, queue) as Promise<void>,
   steerMessage: (botName, text, attachments) =>
     ipcRenderer.invoke('session:steer', botName, text, attachments) as Promise<void>,
   stopTurn: (botName) => ipcRenderer.invoke('session:stop', botName) as Promise<void>,
@@ -1074,8 +1075,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:editQueued', botName, id, text) as Promise<void>,
   reorderQueued: (botName, ids) =>
     ipcRenderer.invoke('session:reorderQueued', botName, ids) as Promise<void>,
-  sendAllQueued: (botName) =>
-    ipcRenderer.invoke('session:sendAllQueued', botName) as Promise<void>,
+  sendAllQueued: (botName, ids) =>
+    ipcRenderer.invoke('session:sendAllQueued', botName, ids) as Promise<void>,
   releaseQueue: (botName) =>
     ipcRenderer.invoke('session:releaseQueue', botName) as Promise<void>,
   setSessionModel: (botName, model, scope) =>
@@ -1112,8 +1113,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('session:stagePastedText', botName, text) as Promise<SessionAttachment>,
   stageTempFile: (name, data) =>
     ipcRenderer.invoke('session:stageTempFile', name, data) as Promise<string>,
-  clearConversation: (botName) =>
-    ipcRenderer.invoke('session:clearConversation', botName) as Promise<boolean>,
+  clearConversation: (botName, requireEmptyQueue) =>
+    ipcRenderer.invoke('session:clearConversation', botName, requireEmptyQueue) as Promise<boolean>,
   forkConversation: (botName) =>
     ipcRenderer.invoke('session:forkConversation', botName) as Promise<boolean>,
   rewindConversation: (botName, turnId, chatId) =>
@@ -1326,8 +1327,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:threadHistory', botName, threadId) as Promise<JournalMessage[]>,
   listChats: (botName) =>
     ipcRenderer.invoke('chats:list', botName) as Promise<BotChatSummary[]>,
-  createChat: (botName, title) =>
-    ipcRenderer.invoke('chats:create', botName, title) as Promise<BotChatSummary[]>,
+  createChat: (botName, title, protectedIds) =>
+    ipcRenderer.invoke('chats:create', botName, title, protectedIds) as Promise<{ chatId: string; chats: BotChatSummary[] }>,
   renameChat: (botName, chatId, title) =>
     ipcRenderer.invoke('chats:rename', botName, chatId, title) as Promise<
       BotChatSummary[]
