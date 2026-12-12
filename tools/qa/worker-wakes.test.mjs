@@ -29,7 +29,7 @@ await bundle.write({ dir: bundleDir, format: 'cjs', entryFileNames: '[name].cjs'
 await bundle.close()
 const { SessionManager, botInstructions } = (await import(join(bundleDir, 'sessions.cjs'))).default
 const { localCommitInstruction } = (await import(join(bundleDir, 'worker-git.cjs'))).default
-const { workerWakeText, workerBriefText, homeIntegrationPrompt } = (await import(join(bundleDir, 'workers.cjs'))).default
+const { workerWakeText, workerBriefText } = (await import(join(bundleDir, 'workers.cjs'))).default
 const { loadSendQueue, loadJournal } = (await import(join(bundleDir, 'journal.cjs'))).default
 const worker = { id: 'wk', workerName: 'default' }
 
@@ -172,8 +172,8 @@ test('shared Home and side instructions describe actual CLI, delivery and approv
   const text = botInstructions({ ...bot, agent: 'codex', workers: [], boundProject: null })
   for (const phrase of [
     soul, 'owner notes', 'report to Home', 'Do not sleep or poll',
-    'worker-read --worker <id> --task <task-id>', 'Only in Codex Home',
-    'approved:<id>', 'Never invent one', 'Worker dispatch is unavailable',
+    'worker-read --worker <id> --task <task-id>', 'When the owner requests local integration',
+    '/integrate-local main <full SHA>', 'never retry it or ask a second time', 'Worker dispatch is unavailable',
     'automation-add', 'does not start a new turn', '--status needs_you --ask'
   ]) assert.ok(text.includes(phrase), phrase)
   assert.doesNotMatch(text, /--results-to|--recommended|--multi|--option |tells you here/)
@@ -239,13 +239,10 @@ test('CLI routes look commands and reports the actual destination for asynchrono
   assert.match(await run([...send, 'ui']), /No automatic Home wake/)
   assert.match(await run([...send, 'bot'], { MANTA_WORKER_ID: 'parent' }), /bot in Home.*Do not poll/)
   const sha = 'a'.repeat(40)
-  const key = '00000000-0000-0000-0000-000000000001'
-  const prompt = homeIntegrationPrompt('wk', sha, key)
-  const [, command, body] = prompt.match(/manta (orchestration send --to worker:wk --body) "([^"]+)"/)
-  await run([...command.split(' '), body], { MANTA_COORDINATOR: 'home' })
+  await run([...send, '/integrate-local main ' + sha], { MANTA_COORDINATOR: 'home' })
   assert.deepEqual(calls.at(-1), { method: 'worker.send', params: {
     botId: bot.id, workerId: 'wk', coordinator: 'home', interrupt: false,
-    body: '/integrate-local main ' + sha + ' approved:' + key
+    body: '/integrate-local main ' + sha
   } })
   const receipt = await run(['orchestration', 'automation-run', '--id', 'a'])
   assert.match(receipt, /Results stay in the run thread.*Do not poll/)

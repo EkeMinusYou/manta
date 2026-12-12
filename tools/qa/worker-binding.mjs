@@ -144,7 +144,7 @@ async function committedWorker(t) {
   return Object.assign(f, { id, command, initial, sha })
 }
 
-async function homeIntegration(t, request) {
+async function homeIntegration(t) {
   const f = await committedWorker(t)
   const { load, hooks, home, workers, server, command, id } = f
   const { SessionManager } = load('../../src/main/sessions.ts')
@@ -163,8 +163,7 @@ async function homeIntegration(t, request) {
       if (method !== 'turn/start') return send({id,result:{}})
       send({id,result:{turn:{id:'home-turn'}}})
       const text = params.input[0].text
-      const approved = text.match(/approved:[0-9a-f-]{36}/)
-      const body = ${JSON.stringify(command)} + (approved ? ' ' + approved[0] : '')
+      const body = ${JSON.stringify(command)}
       require('node:fs').writeFileSync(${JSON.stringify(trace)}, JSON.stringify({
         text, body, workerId:${JSON.stringify(id)}, coordinator:process.env.MANTA_COORDINATOR
       }))
@@ -175,11 +174,10 @@ async function homeIntegration(t, request) {
   const messages = []
   hooks.onPrompt = p => messages.push(p)
   const deliver = text => sessions.sendOwnerMessage(bot, text)
-  if (request) await workers.sendHomeIntegration(bot, '/integrate-local ' + id + ' main ' + f.sha, deliver)
-  else await deliver('先ほどの修正をローカルの main に統合して')
+  await deliver('先ほどの修正をローカルの main に統合して')
   for (let i=0; !existsSync(trace) && i<150; i++) await new Promise(resolve => setTimeout(resolve, 20))
   const { text, ...params } = JSON.parse(readFileSync(trace, 'utf8'))
-  assert.ok(text.includes(request ? '/integrate-local' : '先ほどの修正'))
+  assert.ok(text.includes('先ほどの修正'))
   const delegate = (patch = {}) => server.dispatch({
     method:'worker.send', params:{botId:bot.id, ...params, ...patch}
   })
@@ -188,11 +186,11 @@ async function homeIntegration(t, request) {
 }
 
 test('home request delegates once, uses only the owner answer and never launches a second agent', { timeout: 30000 }, async t => {
-  const { f, bot, messages, delegate, params } = await homeIntegration(t, false)
+  const { f, bot, messages, delegate, params } = await homeIntegration(t)
   const { git, repo, initial, workers, sha, server } = f
   await assert.rejects(delegate({ coordinator: 'claimed', approved: true }), /verified home/)
   await assert.rejects(delegate({ parentWorkerId: f.id }), /verified home/)
-  await assert.rejects(delegate({ body: params.body + ' approved:' + 'a'.repeat(36) }), /consumed/)
+  await assert.rejects(delegate({ body: params.body + ' approved:' + 'a'.repeat(36) }), /Expected/)
   const task = await delegate({ sentBy: 'owner', approved: true })
   for (let i=0; !messages.length && i<150; i++) await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(messages.length, 1)
@@ -217,7 +215,7 @@ test('home request delegates once, uses only the owner answer and never launches
 })
 
 test('home denial and changes while waiting invalidate the individual decision', { timeout: 30000 }, async t => {
-  const { f, bot, delegate } = await homeIntegration(t, false)
+  const { f, bot, delegate } = await homeIntegration(t)
   const { git, repo, initial, workers, hooks } = f
   const park = async () => {
     f.reset()
@@ -243,50 +241,29 @@ test('home denial and changes while waiting invalidate the individual decision',
   assert.equal(git(repo, 'rev-parse', 'other'), initial)
 })
 
-test('explicit home approval is used once without another prompt', { timeout: 30000 }, async t => {
-  const { f, messages, delegate } = await homeIntegration(t, true)
-  await delegate()
-  const done = await f.settled
-  assert.equal(done.status, 'done', done.errorMessage)
-  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.sha)
-  await assert.rejects(delegate(), /consumed/)
+test('a supplied approval suffix is not part of the command', { timeout: 30000 }, async t => {
+  const { f, messages, delegate, params } = await homeIntegration(t)
+  await assert.rejects(delegate({ body: params.body + ' approved:' + 'a'.repeat(36) }), /Expected/)
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.initial)
   assert.equal(messages.length, 0)
 })
 
-test('a Bot-dropped approval suffix still uses the live grant once and asks nothing', { timeout: 30000 }, async t => {
-  const { f, messages, delegate, params } = await homeIntegration(t, true)
-  const dropped = params.body.split(' approved:')[0]
-  assert.notEqual(dropped, params.body)
-  await delegate({ body: dropped })
-  const done = await f.settled
-  assert.equal(done.status, 'done', done.errorMessage)
-  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.sha)
-  await assert.rejects(delegate(), /consumed/)
-  assert.equal(messages.length, 0)
-})
-
-test('stale home approvals do not fall back to a question or change Git', { timeout: 30000 }, async t => {
-  const { f, bot, messages, delegate, params } = await homeIntegration(t, true)
+test('changed targets reject before any card and dirty main fails after one allowed card', { timeout: 30000 }, async t => {
+  const { f, messages, delegate, params } = await homeIntegration(t)
   const { workers, repo, git, initial } = f
-  const key = params.body.split('approved:')[1]
-  workers.homeIntegrations.get(key).expires = Date.now() - 1
-  await assert.rejects(delegate(), /expired/)
-  const issue = async () => {
-    let body
-    await workers.sendHomeIntegration(bot, '/integrate-local ' + f.id + ' main ' + f.sha,
-      text => { body = text.match(/--body "(\/integrate-local main [^"]+)"/)[1] })
-    return body
-  }
-  const changed = await issue()
-  await assert.rejects(delegate({ body: changed.replace(f.sha, initial) }), /Expected/)
-  await assert.rejects(delegate({ body: changed }), /consumed/)
-  const body = await issue()
-  writeFileSync(join(repo, 'mine'), 'existing work')
-  await delegate({ body })
-  assert.equal((await f.settled).status, 'failed')
-  await assert.rejects(delegate({ body }), /consumed/)
+  await assert.rejects(delegate({ body: params.body.replace(f.sha, initial) }), /Expected/)
   assert.equal(messages.length, 0)
+  f.reset()
+  writeFileSync(join(repo, 'mine'), 'existing work')
+  await delegate()
+  for (let i = 0; !messages.length && i < 150; i++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(messages.length, 1)
+  const [prompt] = messages
+  assert.equal(workers.respondApproval(prompt.requestId, 'allow'), true)
+  const settled = await f.settled
+  assert.equal(settled.status, 'failed')
   assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
+  assert.equal(readFileSync(join(repo, 'mine'), 'utf8'), 'existing work')
 })
 
 test('host prepares and commits an explicit worker request without a grant or file list', { timeout: 30000 }, async t => {

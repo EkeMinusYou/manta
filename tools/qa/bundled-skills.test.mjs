@@ -164,7 +164,7 @@ test('guides supplement role instructions and missing or unsupported skills reta
     const text = botInstructions(b)
     assert.match(text, /--once-at/)
     for (const prompt of [compact, text]) {
-      assert.match(prompt, /Only in Codex Home/)
+      assert.match(prompt, /owner requests local integration/)
       assert.match(prompt, /Never run Git in the project/)
       assert.match(prompt, /Do not sleep or poll/)
       assert.match(prompt, /Leave owner-only prompts to the owner/)

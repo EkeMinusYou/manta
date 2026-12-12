@@ -53,6 +53,7 @@ import {
   Folder,
   Gauge,
   GitFork,
+  GitMerge,
   Globe,
   GripVertical,
   Hand,
@@ -104,7 +105,6 @@ import {
   UserRound,
   Users,
   Volume2,
-  GitMerge,
   Workflow,
   Wrench,
   X,
@@ -19599,59 +19599,45 @@ function PromptCacheCountdown(props: {
   )
 }
 
-function HomeIntegration({ name }: { name: string }): React.JSX.Element {
+function IntegrationVerification({ name }: { name: string }): React.JSX.Element {
   const [open, setOpen] = useState(false)
-  const [choices, setChoices] = useState<Awaited<ReturnType<typeof window.manta.integrationChoices>>>()
-  const [selected, select] = useState('')
   const [status, setStatus] = useState<Awaited<ReturnType<typeof window.manta.homeAuto>>>()
   const [key, setKey] = useState('')
-  const [revision, refresh] = useState(0)
   const [saving, setSaving] = useState(false)
   const toggle = async () => {
     if (!status || saving) return
     setSaving(true)
     try {
       await window.manta.setHomeAuto(name, status.context, status.enabled ? null : key.trim())
-      select('')
-      setChoices(undefined)
       setStatus(undefined)
-      refresh(value => value + 1)
+      setOpen(false)
     } catch (error) {
       toast.error(String(error))
     } finally {
       setSaving(false)
     }
   }
-  const title = translate('ローカル main に統合')
+  const title = translate('統合の検証設定')
   useEffect(() => {
     if (!open) return
     let live = true
-    let ids: string[] = []
-    const dismiss = () => {
-      if (ids.length) void window.manta.dismissChoices(ids).catch(() => {})
-    }
     window.manta.homeAuto(name).then(value => {
-      if (!live) return []
+      if (!live) return
       setStatus(value)
       setKey(value.publicKey)
-      return window.manta.integrationChoices(name)
-    }).then(rows => {
-      ids = rows.map(row => row.selection)
-      if (live) setChoices(rows)
-      else dismiss()
     }).catch(error => {
       if (live) {
         toast.error(String(error))
         setOpen(false)
       }
     })
-    return () => { live = false; dismiss() }
-  }, [open, name, revision])
+    return () => { live = false }
+  }, [open, name])
   return (
     <>
       <button type="button" aria-label={title} title={title}
         className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5"
-        onClick={() => { setStatus(undefined); setChoices(undefined); select(''); setOpen(true) }}>
+        onClick={() => { setStatus(undefined); setOpen(true) }}>
         <GitMerge className="size-4" />
       </button>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -19660,51 +19646,26 @@ function HomeIntegration({ name }: { name: string }): React.JSX.Element {
             <DialogTitle>{title} · {name}</DialogTitle>
             <DialogDescription>{translate('main を 1 コミットだけ fast-forward します。push は行いません。')}</DialogDescription>
           </DialogHeader>
-          {status?.root && (
+          {status?.root ? (
             <div className="space-y-2 rounded-md bg-muted/50 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium">{translate('このホームで自動承認（再起動まで）')}</span>
-                <Switch aria-label={translate('このホームで自動承認（再起動まで）')}
+                <span className="font-medium">{translate('署名検証（再起動まで）')}</span>
+                <Switch aria-label={translate('署名検証（再起動まで）')}
                   checked={status.enabled} disabled={saving}
                   onClick={event => { if (event.isTrusted) void toggle() }} />
               </div>
               <p className="break-all">{status.account} · {status.root}</p>
               <p className="text-muted-foreground">
-                {status.applied ? translate('Approve for me 適用済み') : translate('Approve for me の適用を確認できません。')}
-                {' '}{translate('選択して依頼すると、その選択が今回限りの承認になります。自動承認をオンにした場合は、適用済みの権限とテスト結果も照合します。')}
+                {translate('空欄では対応する TypeScript の回帰テストや翻訳カタログの検査をローカルで実行します。鍵を指定すると署名を検証します。')}
               </p>
-              <details>
-                <summary className="cursor-pointer">{translate('テスト署名の公開鍵（任意）')}</summary>
-                <p className="my-2">{translate('空欄では対応する TypeScript の回帰テストや翻訳カタログの検査をローカルで実行します。鍵を指定すると署名を検証します。')}</p>
-                <Input value={key} disabled={saving || status.enabled} placeholder={translate('Ed25519 SPKI · Base64')}
-                  aria-label={translate('テスト署名の公開鍵（任意）')} onChange={event => setKey(event.target.value)} />
-              </details>
+              <Input value={key} disabled={saving || status.enabled} placeholder={translate('Ed25519 SPKI · Base64')}
+                aria-label={translate('テスト署名の公開鍵（任意）')} onChange={event => setKey(event.target.value)} />
             </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">{translate('統合対象を確認中…')}</p>
           )}
-          {!choices ? translate('統合対象を確認中…') : !choices.length ?
-            translate('統合できる完了済みのホストコミットはありません。') :
-            choices.map(row => (
-              <label key={row.selection} className="flex cursor-pointer items-start gap-2 rounded-md border p-3 text-xs">
-                <input type="radio" name="integration" checked={selected === row.selection}
-                  onChange={() => select(row.selection)} />
-                <span className="min-w-0 break-all font-mono">
-                  {JSON.stringify(row.root)}<br />{row.branch}<br />{row.taskId}<br />
-                  main {row.base}<br />→ {row.sha}
-                  <span className="mt-2 block whitespace-pre-wrap text-muted-foreground">
-                    {row.files.map(file => JSON.stringify(file)).join('\n')}
-                  </span>
-                </span>
-              </label>
-            ))}
           <DialogFooter>
             <DialogClose asChild><Button variant="outline">{translate('キャンセル')}</Button></DialogClose>
-            <Button type="button" disabled={saving || !selected} onClick={event => {
-              if (saving || !event.isTrusted || !selected) return
-              void window.manta.integrateChoice(name, selected)
-                .then(() => toast.success(translate('ローカル統合を依頼しました。')))
-                .catch(error => toast.error(String(error)))
-              setOpen(false)
-            }}>{translate('このコミットの統合を依頼')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -31582,8 +31543,8 @@ export default function App(): React.JSX.Element {
                       >
                         <Plus className="size-4" />
                       </button>
-                      {current.agent === 'codex' && !current.paused && !currentReplyTarget && !hasDraft && (
-                        <HomeIntegration key={current.id} name={current.name} />
+                      {!current.paused && !currentReplyTarget && !hasDraft && (
+                        <IntegrationVerification key={current.id} name={current.name} />
                       )}
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>

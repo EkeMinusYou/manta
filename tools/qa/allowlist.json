@@ -2,6 +2,42 @@
   "comment": "Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.",
   "entries": [
     {
+      "file": "src/main/integration-authorization.ts",
+      "match": "main\\s*(?:に|へ)\\s*(?:統合|反映|マージ|取り込み)",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/integration-authorization.ts",
+      "match": "main\\s*(?:に|へ)\\s*(?:入れて|上げて|取り込んで)",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/integration-authorization.ts",
+      "match": "/統合\\s*(?:して|しておいて",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/integration-authorization.ts",
+      "match": "const NEGATION_PATTERN",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/integration-authorization.ts",
+      "match": "const CONDITIONAL_PATTERN",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/integration-authorization.ts",
+      "match": "/か\\s*[。．.]?",
+      "reason": "Integration-intent matcher recognizes the owner's Japanese request wording as patterns, not user-facing copy.",
+      "rule": "R7"
+    },
+    {
       "file": "src/main/opencode-go.ts",
       "match": "text.replace(/^(?:了解しました",
       "reason": "Go worker preamble detection matches agent output in its original language.",

@@ -1,12 +1,13 @@
+import { canConsumeLineageApproval, integrationSpecSha, shouldMintLineageApproval } from './integration-authorization'
+import { testPublicKey } from './integration-tests'
 import { goWorkspace } from './opencode-workspace'
 import { goToolOnce } from './opencode-permission'
 import { ensureWorktreeSetup } from './worktree-setup'
-import { testPublicKey } from './integration-tests'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
-  checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
+  checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
   verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
@@ -425,7 +426,6 @@ type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
 
 /** Hooks the host wires around the manager (the bot wake in index.ts). */
 export interface WorkerHooks {
-  appliedHomeAuto?: (bot: BotDefinition) => symbol | undefined
   homeWorkerPermission?: (bot: BotDefinition) => 'ask' | 'auto' | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   homeTurnId?: (bot: BotDefinition, context: string) => string | undefined
@@ -2391,40 +2391,20 @@ function runWorkerOnce(opts: RunOptions): Promise<string> {
 const INTEGRATION_TTL = 5 * 60_000
 
 /**
- * The owner's direct Home integration commands (#61): the WHOLE
- * message must equal one of these phrases (surrounding whitespace
- * only). This is a closed command grammar, not keyword matching —
- * a quote, a negation, a question, extra words or any other phrasing
- * never matches, and the Bot's relayed delegation alone never mints
- * anything. Only the preceding owner dispatch can supply a target.
+ * Local integration authorization (#85): integration is an ordinary
+ * worker task the host executes itself. The owner's direct message
+ * to the worker is its own approval. A bot delegation proceeds
+ * without a second prompt only when the host's own records chain
+ * it to the owner's explicit integration request — a standalone
+ * owner message asking for integration, the one direct dispatch
+ * an earlier owner turn started, and the host-recorded commit
+ * that dispatch produced (integration-authorization.ts). Anything
+ * else (no explicit request, no lineage, an ambiguous or changed
+ * target, an expired approval) falls back to the normal worker
+ * approval card. There is no typed pre-approval or
+ * selection-as-approval: the host verifies the owner's wording
+ * and the provenance together, for every bot provider alike.
  */
-const NATURAL_INTEGRATION_PHRASES = new Set([
-  'mainに統合して',
-  'mainに統合しておいて',
-  'ローカルmainに統合して',
-  'ローカルmainに統合しておいて',
-  'ローカル main に統合して',
-  'ローカル main に統合しておいて'
-])
-
-/** Whether an owner Home message is exactly a natural integration command. */
-export function isNaturalIntegrationRequest(text: string): boolean {
-  return NATURAL_INTEGRATION_PHRASES.has(text.trim())
-}
-
-/** Only host-validated IDs and the single-use grant go into this command. */
-export function homeIntegrationPrompt(id: string, sha: string, key: string): string {
-  return `/integrate-local ${id} main ${sha}\n` +
-    `[Manta: delegate once with manta orchestration send --to worker:${id} --body "/integrate-local main ${sha} approved:${key}"]`
-}
-
-export interface HomeIntegrationChoice extends LocalCommitReceipt {
-  selection: string
-  workerId: string
-  taskId: string
-  root: string
-  branch: string
-}
 
 interface IntegrationGrant {
   target: string
@@ -2432,35 +2412,36 @@ interface IntegrationGrant {
   expires: number
 }
 
-interface HomeAutoSetting {
+interface IntegrationRequest {
+  receipt: LocalCommitReceipt
+  /** Ask through the normal worker approval card before fast-forwarding. */
+  ask: boolean
+  expires: number
+  /** Policy inspected when the lineage approval was minted; re-verified before the update. */
+  policy?: string
+  /** Verification key snapshot ('') = built-in local checks; re-verified before the update. */
+  verificationKey: string
+  verificationBinding?: string
+}
+
+/** Optional signature-verification key for one Home (in-memory only, #49/#85). */
+interface VerificationSetting {
   binding: string
   publicKey: string
 }
 
-interface HomeChoice extends IntegrationGrant {
-  workerId: string
-  sha: string
-  setting?: HomeAutoSetting
-  reviewer?: symbol
-}
-
-interface IntegrationRequest {
-  choice?: HomeChoice
-  hostCommit?: boolean
-  receipt: LocalCommitReceipt
-  ask: boolean
-  expires: number
-  policy?: string
-}
-
-// Only the preceding trusted request can supply a target. Neither the
-// coordinator's text nor a global count of eligible commits establishes it.
+// Only the preceding trusted owner request can supply a target.
+// Neither the coordinator's text nor a global count of eligible
+// commits establishes it: an approval binds to the one direct
+// dispatch the owner's earlier turn started, and is consumed by
+// exactly one delegation of that task's recorded commit.
 interface HomeRequest {
   binding: string
   turnId: string
   dispatch?: { workerId: string; taskId: string }
   approval?: {
     expires: number
+    /** The turn the delegation must arrive in (the owner turn, or its completion wake). */
     turnId?: string
     inspected?: Promise<IntegrationGrant | undefined>
   }
@@ -3255,39 +3236,46 @@ export class WorkerManager {
     }
     const spec = this.validateTask(typeof brief === 'string' ? brief : source?.task ?? '')
     if (spec.startsWith('/integrate-local')) {
-      if (bot.agent !== 'codex' || bot.paused || options.sentBy !== 'bot' || options.interrupt || !options.coordinator ||
+      if (bot.paused || options.sentBy !== 'bot' || options.interrupt || !options.coordinator ||
           this.hooks.coordinatorPermission?.(bot, options.coordinator) === undefined) {
         throw new Error('Integration requires a direct owner message or a verified home coordinator.')
       }
       const request = this.homeRequests.get(bot.id)
-      if (request?.approval) {
-        // Claim before yielding. Never publish a natural approval to the
-        // shared approved:<id> lookup, even while inspecting Git.
-        const approval = request.approval
+      const approval = request?.approval
+      const dispatch = request?.dispatch
+      if (request && approval && dispatch && dispatch.workerId === workerId) {
+        // Claim the lineage approval before any await: it is consumed
+        // exactly once, even when the target or turn no longer
+        // matches — the fallback is the owner's normal approval
+        // card, never a reuse of the spent approval.
         delete request.approval
         const turnId = this.hooks.homeTurnId?.(bot, options.coordinator)
-        if (turnId && turnId === approval.turnId && approval.expires > Date.now() &&
-            request.binding === this.autoBinding(bot) && request.dispatch?.workerId === workerId &&
-            worker.localCommit && spec === '/integrate-local main ' + worker.localCommit.sha &&
-            this.completedCommitTask(bot, worker) === request.dispatch.taskId) {
-          const target = this.approvalTarget(bot, worker, worker.localCommit)
+        const current = readInstance(bot.name, workerId)
+        if (!current) throw new Error(`Unknown worker: ${workerId}`)
+        if (current.localCommit && spec === '/integrate-local main ' + current.localCommit.sha &&
+            this.completedCommitTask(bot, current) === dispatch.taskId) {
+          const target = this.approvalTarget(bot, current, current.localCommit)
           const inspected = await approval.inspected
-          const current = readInstance(bot.name, workerId)
-          if (this.homeRequests.get(bot.id) !== request ||
-              this.hooks.homeTurnId?.(bot, options.coordinator) !== turnId ||
-              request.binding !== this.autoBinding(bot) || !current?.localCommit ||
-              this.completedCommitTask(bot, current) !== request.dispatch.taskId ||
-              this.approvalTarget(bot, current, current.localCommit) !== target) {
-            throw new Error('Integration request expired or changed.')
+          const latest = readInstance(bot.name, workerId)
+          if (latest?.localCommit && canConsumeLineageApproval({
+            approvalExpiresAt: approval.expires, now: Date.now(),
+            approvalTurnId: approval.turnId, delegationTurnId: turnId,
+            bindingMatches: this.homeRequests.get(bot.id) === request &&
+              request.binding === this.integrationBinding(bot) &&
+              this.hooks.homeTurnId?.(bot, options.coordinator) === turnId,
+            dispatchWorkerMatches: dispatch.workerId === workerId,
+            specShaMatches: spec === '/integrate-local main ' + latest.localCommit.sha,
+            completedTaskMatches: this.completedCommitTask(bot, latest) === dispatch.taskId,
+            targetMatches: this.approvalTarget(bot, latest, latest.localCommit) === target,
+            hostCommitMatches: this.hostCommits.get(this.key(bot.id, workerId)) === target,
+            inspectedTargetMatches: inspected?.target === target,
+            inspectedExpiresAt: inspected?.expires ?? 0
+          })) {
+            return this.startIntegration(bot, latest, workerId, spec, true, inspected)
           }
-          if (inspected?.target === target &&
-              this.hostCommits.get(this.key(bot.id, workerId)) === target &&
-              approval.expires > Date.now()) {
-            return this.startIntegration(bot, current, workerId, spec, true, undefined,
-              { ...inspected, expires: approval.expires })
-          }
-          worker = current
+          return this.startIntegration(bot, latest ?? current, workerId, spec, true)
         }
+        return this.startIntegration(bot, current, workerId, spec, true)
       }
       return this.startIntegration(bot, worker, workerId, spec, true)
     }
@@ -3343,46 +3331,51 @@ export class WorkerManager {
     return JSON.stringify([worker.latestTaskId, integrationIdentity(bot, worker, receipt)])
   }
 
-  private homeIntegrations = new Map<string, IntegrationGrant>()
-  // A preview is not an approved: token. Only the owner IPC can consume it.
-  private homeChoices = new Map<string, HomeChoice>()
   private homeRequests = new Map<string, HomeRequest>()
-  private autoSettings = new Map<string, HomeAutoSetting>()
   private hostCommits = new Map<string, string>()
   private integrating = new Set<string>()
+  private verificationSettings = new Map<string, VerificationSetting>()
 
-  private autoBinding(bot: BotDefinition): string {
+  private integrationBinding(bot: BotDefinition): string {
     const project = resolveBoundProject(bot)
     return JSON.stringify([bot.id, bot.folder, bot.account, bot.agent, project?.ref, project?.path, project?.secrets])
   }
 
-  private autoSetting(bot: BotDefinition): HomeAutoSetting | undefined {
-    const setting = this.autoSettings.get(bot.id)
-    if (setting && setting.binding === this.autoBinding(bot)) return setting
-    if (setting) this.autoSettings.delete(bot.id)
+  /** Revoke this bot's recorded owner-request lineage and verification key (pause, account or project change). */
+  clearHomeRequest(bot: BotDefinition): void {
+    this.homeRequests.delete(bot.id)
+    this.verificationSettings.delete(bot.id)
+  }
+
+  private verificationSetting(bot: BotDefinition): VerificationSetting | undefined {
+    const setting = this.verificationSettings.get(bot.id)
+    if (setting && setting.binding === this.integrationBinding(bot)) return setting
+    if (setting) this.verificationSettings.delete(bot.id)
   }
 
   homeAutoStatus(bot: BotDefinition) {
-    const setting = this.autoSetting(bot)
+    const setting = this.verificationSetting(bot)
     const root = resolveBoundProject(bot)?.path
     return {
       root, account: bot.account, context: JSON.stringify([bot.id, bot.account, bot.boundProject, root]),
-      enabled: !!setting, publicKey: setting?.publicKey ?? '', applied: !!this.hooks.appliedHomeAuto?.(bot)
+      enabled: !!setting, publicKey: setting?.publicKey ?? ''
     }
   }
 
-  // Only the trusted Home IPC writes this opt-in. Keep it out of the bot's
-  // writable configuration and never accept a reviewer or a verdict via IPC.
+  // Only the trusted Home IPC writes this opt-in. Keep it out of the
+  // bot's writable configuration; the key selects signature
+  // verification for the content check and never grants approval.
   setHomeAuto(bot: BotDefinition, publicKey: string | null): void {
     if (publicKey !== null) {
-      if (bot.paused || bot.agent !== 'codex' || !resolveBoundProject(bot) || typeof publicKey !== 'string') {
-        throw new Error('Expected an active, bound Codex Home.')
+      if (bot.paused || !resolveBoundProject(bot) || typeof publicKey !== 'string') {
+        throw new Error('Expected an active, bound Home.')
       }
       if (publicKey) testPublicKey(publicKey)
-      this.autoSettings.set(bot.id, { binding: this.autoBinding(bot), publicKey })
+      this.verificationSettings.set(bot.id, { binding: this.integrationBinding(bot), publicKey })
     } else {
-      this.autoSettings.delete(bot.id)
+      this.verificationSettings.delete(bot.id)
     }
+    // A verification change revokes any minted lineage approval.
     this.homeRequests.delete(bot.id)
   }
 
@@ -3401,110 +3394,45 @@ export class WorkerManager {
   }
 
   /**
-   * Every worker whose latest host commit is currently eligible for
-   * Home integration, with its inspected grant (#45/#49/#61). Shared
-   * by the dialog choices and the natural-phrase binding, so both
-   * apply exactly the same eligibility and Git inspection.
+   * Inspect one direct worker's latest host commit for integration
+   * and return the grant runTask re-verifies before fast-forwarding.
+   * Any mismatch (changed target, dirty trees, policy change) yields
+   * undefined: the caller falls back to the owner's normal approval.
    */
-  private async eligibleIntegrationCandidates(bot: BotDefinition): Promise<
-    { worker: WorkerInstance; receipt: LocalCommitReceipt; taskId: string; grant: IntegrationGrant }[]
-  > {
-    const project = resolveBoundProject(bot)
-    if (bot.paused || bot.agent !== 'codex' || !project) return []
-    const candidates = listInstanceRecords(bot.name).reverse().filter(w =>
-      w.localCommit?.project === project.ref && w.projectPath === project.path &&
-      w.botId === bot.id && w.chat?.kind === 'home' && !w.parentWorkerId && !w.worktreeCleanedAt)
-    if (!candidates.length) return []
-    const base = await localMainHead(project.path)
-    const eligible: { worker: WorkerInstance; receipt: LocalCommitReceipt; taskId: string; grant: IntegrationGrant }[] = []
-    for (const worker of candidates) {
-      const { id, branch, localCommit } = worker
-      if (!branch || !localCommit || localCommit.base !== base || !/^wk-\d{14}-[0-9a-f]{4}$/.test(id)) continue
-      const taskId = this.completedCommitTask(bot, worker)
-      if (!taskId) continue
-      try {
-        const grant = await this.prepareHomeIntegration(bot, worker, localCommit.sha)
-        eligible.push({ worker, receipt: localCommit, taskId, grant })
-      } catch {
-        // Historical receipts may no longer have a clean, owned checkout.
-      }
-    }
-    return eligible
-  }
-
-  async homeIntegrationChoices(bot: BotDefinition): Promise<HomeIntegrationChoice[]> {
-    const project = resolveBoundProject(bot)
-    if (bot.paused || bot.agent !== 'codex' || !project) return []
-    const setting = this.autoSetting(bot)
-    const reviewer = this.hooks.appliedHomeAuto?.(bot)
-    const choices: HomeIntegrationChoice[] = []
-    for (const { worker, receipt, taskId, grant } of await this.eligibleIntegrationCandidates(bot)) {
-      const selection = randomUUID()
-      this.homeChoices.set(selection, { ...grant, workerId: worker.id, sha: receipt.sha, setting, reviewer })
-      setTimeout(() => this.homeChoices.delete(selection), INTEGRATION_TTL).unref()
-      choices.push({ ...receipt, selection, workerId: worker.id, taskId, root: project.path, branch: worker.branch! })
-    }
-    return choices
-  }
-
-  dismissHomeChoices(selections: string[]): void {
-    for (const selection of selections) this.homeChoices.delete(selection)
-  }
-
-  integrateHomeChoice(bot: BotDefinition, selection: string): DispatchSummary {
-    const grant = this.homeChoices.get(selection)
-    this.homeChoices.delete(selection)
-    if (!grant || bot.paused || bot.agent !== 'codex') throw new Error('Invalid or expired selection.')
-    if (grant.setting !== this.autoSetting(bot) ||
-        (grant.setting && grant.reviewer && grant.reviewer !== this.hooks.appliedHomeAuto?.(bot))) {
-      throw new Error('Local integration setting or reviewer changed.')
-    }
-    const worker = readInstance(bot.name, grant.workerId)
-    if (!worker || !this.completedCommitTask(bot, worker)) throw new Error('Integration target changed.')
-    return this.startIntegration(bot, worker, grant.workerId, '/integrate-local main ' + grant.sha, true, grant)
-  }
-
-  private async prepareHomeIntegration(bot: BotDefinition, worker: WorkerInstance, sha: string): Promise<IntegrationGrant> {
-    const receipt = this.integrationTarget(bot, worker, sha, true)
-    const target = this.approvalTarget(bot, worker, receipt)
-    const policy = await verifyLocalIntegration({
-      home: mantaHome(), botId: bot.id, folder: bot.folder, project: receipt.project, root: worker.projectPath,
-      worker: worker.workerName, id: worker.id, branch: worker.branch!, workdir: worker.workdir,
-      child: worker.placement === 'new-child'
-    }, receipt)
-    return { target, policy, expires: Date.now() + INTEGRATION_TTL }
-  }
-
-  async sendHomeIntegration(
-    bot: BotDefinition, text: string, deliver: (message: string) => void | Promise<void>
-  ): Promise<void> {
-    const match = /^\/integrate-local (wk-\d{14}-[0-9a-f]{4}) main ([a-f0-9]{40}(?:[a-f0-9]{24})?)$/.exec(text.trim())
-    if (!match || bot.paused || bot.agent !== 'codex') {
-      throw new Error('Expected /integrate-local <worker ID> main <full SHA> in an active Codex home.')
-    }
-    const [, id, sha] = match
-    const worker = readInstance(bot.name, id)
-    if (!worker?.branch || worker.id !== id) throw new Error('Unknown integration worker.')
-    const grant = await this.prepareHomeIntegration(bot, worker, sha)
-    const key = randomUUID()
-    this.homeIntegrations.set(key, grant)
-    setTimeout(() => this.homeIntegrations.delete(key), INTEGRATION_TTL).unref()
+  private async inspectIntegrationGrant(
+    bot: BotDefinition, worker: WorkerInstance, receipt: LocalCommitReceipt
+  ): Promise<IntegrationGrant | undefined> {
     try {
-      await deliver(homeIntegrationPrompt(id, sha, key))
-    } catch (error) {
-      this.homeIntegrations.delete(key)
-      throw error
-    }
-  }
-
-  private async inspectNaturalTarget(bot: BotDefinition): Promise<IntegrationGrant | undefined> {
-    try {
-      const candidates = await this.eligibleIntegrationCandidates(bot)
-      if (candidates.length === 1) return candidates[0].grant
+      const checked = this.integrationTarget(bot, worker, receipt.sha, true)
+      const policy = await verifyLocalIntegration({
+        home: mantaHome(), botId: bot.id, folder: bot.folder, project: checked.project, root: worker.projectPath,
+        worker: worker.workerName, id: worker.id, branch: worker.branch!, workdir: worker.workdir,
+        child: worker.placement === 'new-child'
+      }, checked)
+      return { target: this.approvalTarget(bot, worker, checked), policy, expires: Date.now() + INTEGRATION_TTL }
     } catch {
-      // No proof of a unique target. Ordinary delegation still needs
-      // its own Git inspection and the owner's approval card.
+      return undefined
     }
+  }
+
+  /**
+   * The grant a lineage approval was minted against, resolved when
+   * the bound task settles (or at once, when it already has), so a
+   * still-running task's fresh commit is inspected exactly once and
+   * a changed target never matches.
+   */
+  private inspectBoundApproval(
+    bot: BotDefinition, dispatch: { workerId: string; taskId: string }
+  ): Promise<IntegrationGrant | undefined> {
+    return (async () => {
+      const live = this.liveRuns.get(this.key(bot.name, dispatch.taskId))
+      if (live) await live.settled
+      const worker = readInstance(bot.name, dispatch.workerId)
+      if (!worker?.localCommit || this.completedCommitTask(bot, worker) !== dispatch.taskId) return undefined
+      if (this.hostCommits.get(this.key(bot.id, worker.id)) !==
+          this.approvalTarget(bot, worker, worker.localCommit)) return undefined
+      return this.inspectIntegrationGrant(bot, worker, worker.localCommit)
+    })()
   }
 
   noteHomeDelivery(bot: BotDefinition, turnId: string, input: {
@@ -3512,52 +3440,69 @@ export class WorkerManager {
     completion?: { id: string; taskId?: string }
   }): void {
     const previous = this.homeRequests.get(bot.id)
-    this.homeRequests.delete(bot.id)
-    if (bot.paused || bot.agent !== 'codex') return
-    if (!input.owner && !input.completion) return
-    const binding = this.autoBinding(bot)
-    if (input.owner && !isNaturalIntegrationRequest(input.owner)) {
-      this.homeRequests.set(bot.id, { binding, turnId })
+    if (bot.paused) {
+      this.homeRequests.delete(bot.id)
       return
     }
-    const dispatch = previous?.dispatch
-    if (!previous || previous.binding !== binding || !dispatch) return
-    const { workerId, taskId } = dispatch
-    const worker = readInstance(bot.name, workerId)
-    if (!worker || worker.latestTaskId !== taskId) return
-    const completed = this.completedCommitTask(bot, worker) === taskId && !!worker.localCommit &&
-      this.hostCommits.get(this.key(bot.id, workerId)) === this.approvalTarget(bot, worker, worker.localCommit)
-    if (input.completion) {
-      // A single matching wake can deliver an existing advance approval.
-      // No notice can create one, or carry it over to a second wake.
-      if (!completed || input.completion.id !== workerId || input.completion.taskId !== taskId ||
-          previous.approval?.turnId || previous.turnId === turnId) return
-      if (!previous.approval) {
-        this.homeRequests.set(bot.id, { binding, turnId, dispatch })
-        return
-      }
-    } else if (previous.approval || !input.owner) return
-
-    // Start the clock once, even if the task hasn't finished yet.
-    const now = Date.now()
-    const expires = previous.approval?.expires ?? now + INTEGRATION_TTL
-    if (expires <= now) return
-    if (completed) {
-      this.homeRequests.set(bot.id, {
-        binding, turnId, dispatch,
-        approval: { expires, turnId, inspected: this.inspectNaturalTarget(bot) }
-      })
-    } else if (this.liveRuns.get(this.key(bot.name, taskId))?.verifiedHome) {
-      this.homeRequests.set(bot.id, { binding, turnId, dispatch, approval: { expires } })
+    if (!input.owner && !input.completion) {
+      // A mixed, steered or unrelated delivery cannot carry an
+      // integration approval. Fail closed: drop the lineage.
+      this.homeRequests.delete(bot.id)
+      return
     }
+    const binding = this.integrationBinding(bot)
+    const request: HomeRequest = previous && previous.binding === binding
+      ? { ...previous, turnId }
+      : { binding, turnId }
+    if (input.completion) {
+      // A matching completion wake arms an advance approval minted
+      // while its task was running. No notice can create one, carry
+      // it to a second wake, or extend its deadline.
+      const { approval, dispatch } = request
+      if (approval && !approval.turnId && dispatch && approval.expires > Date.now() &&
+          input.completion.id === dispatch.workerId && input.completion.taskId === dispatch.taskId) {
+        approval.turnId = turnId
+      }
+      this.homeRequests.set(bot.id, request)
+      return
+    }
+    // A standalone owner message minting a one-time approval must
+    // explicitly request integration (integration-authorization.ts)
+    // and bind to the direct dispatch an earlier owner turn started
+    // whose task is still running or whose host commit is the
+    // recorded one. Unrelated utterances, questions, negations,
+    // quotations, conditionals and implementation-only briefs mint
+    // nothing; a message that itself starts the dispatch cannot
+    // bind either, so its wake delegation takes the normal card.
+    const dispatch = request.dispatch
+    if (dispatch) {
+      const worker = readInstance(bot.name, dispatch.workerId)
+      const live = !!this.liveRuns.get(this.key(bot.name, dispatch.taskId))?.verifiedHome
+      const completed = !!worker?.localCommit &&
+        this.completedCommitTask(bot, worker) === dispatch.taskId &&
+        this.hostCommits.get(this.key(bot.id, worker.id)) ===
+          this.approvalTarget(bot, worker, worker.localCommit)
+      if (shouldMintLineageApproval({
+        ownerText: input.owner, hasDispatch: true, dispatchLiveOrCompleted: completed || live
+      })) {
+        request.approval = {
+          expires: Date.now() + INTEGRATION_TTL,
+          ...(completed ? { turnId } : {}),
+          inspected: this.inspectBoundApproval(bot, dispatch)
+        }
+      } else {
+        delete request.approval
+      }
+    }
+    this.homeRequests.set(bot.id, request)
   }
 
-  private integrationTarget(bot: BotDefinition, worker: WorkerInstance, sha: string, home: boolean): LocalCommitReceipt {
+  private integrationTarget(bot: BotDefinition, worker: WorkerInstance, sha: string, direct: boolean): LocalCommitReceipt {
     const receipt = worker.localCommit
     const project = resolveBoundProject(bot)
     if (!receipt || receipt.sha !== sha || worker.botId !== bot.id || worker.status === 'discarded' ||
         !worker.branch || worker.effectivePlacement !== 'worktree' || project?.ref !== receipt.project ||
-        project.path !== worker.projectPath || (home && (worker.chat.kind !== 'home' || worker.parentWorkerId))) {
+        project.path !== worker.projectPath || (direct && (worker.chat.kind !== 'home' || worker.parentWorkerId))) {
       throw new Error('Expected /integrate-local main <full SHA of this worker’s latest host commit>.')
     }
     if (worker.status === 'running' || worker.stopped || worker.worktreeCleanedAt ||
@@ -3570,52 +3515,27 @@ export class WorkerManager {
 
   private startIntegration(
     bot: BotDefinition, worker: WorkerInstance, workerId: string, spec: string,
-    home = false, choice?: HomeChoice, natural?: IntegrationGrant
+    direct = false, grant?: IntegrationGrant
   ): DispatchSummary {
-    const match = /^\/integrate-local main ([0-9a-f]{40}(?:[0-9a-f]{24})?)(?: approved:([0-9a-f-]{36}))?$/.exec(spec)
-    if (!match || worker.id !== workerId || (!home && match[2])) {
+    const sha = integrationSpecSha(spec)
+    if (!sha || worker.id !== workerId) {
       throw new Error('Expected /integrate-local main <full SHA of this worker’s latest host commit>.')
     }
-    const [, sha, key] = match
-    // Consume before any async work. An invalid reference must never fall
-    // back to a fresh question, even after expiry or process restart.
-    let grant = choice ?? natural ?? this.homeIntegrations.get(key)
-    if (key) this.homeIntegrations.delete(key)
-    const receipt = this.integrationTarget(bot, worker, sha, home)
-    // The Bot relays the owner's Home directive as free text and can drop
-    // the approved:<id> suffix (the missing-ID route). When no reference
-    // was supplied, a live grant issued for exactly this target IS that
-    // directive: consume it here, once, instead of asking the owner a
-    // second time. A supplied reference is never rescued this way — an
-    // invalid, expired or consumed one rejects below and never becomes
-    // a card. Dialog selections and natural grants already have an
-    // exact target and never participate in this fallback.
-    if (home && !choice && !natural && !key) {
-      const target = this.approvalTarget(bot, worker, receipt)
-      for (const [candidateKey, candidate] of this.homeIntegrations) {
-        if (candidate.expires <= Date.now()) {
-          this.homeIntegrations.delete(candidateKey)
-          continue
-        }
-        if (candidate.target === target) {
-          grant = candidate
-          this.homeIntegrations.delete(candidateKey)
-          break
-        }
-      }
-    }
-    if ((key || choice || natural) && (!grant || grant.expires <= Date.now() ||
+    const receipt = this.integrationTarget(bot, worker, sha, direct)
+    if (grant && (grant.expires <= Date.now() ||
         grant.target !== this.approvalTarget(bot, worker, receipt))) {
-      throw new Error('Invalid, expired or consumed home approval.')
+      throw new Error('Integration request expired or changed.')
     }
     if (this.integrating.has(worker.projectPath)) throw new Error('Local integration already in progress.')
     const def = this.resolveWorkerDef(bot, worker)
     this.assertCapacity(bot, worker.depth)
+    const verification = this.verificationSetting(bot)
     return this.beginTask(bot, def, worker, '/integrate-local main ' + sha, undefined, {
-      sentBy: home && !choice ? 'bot' : 'owner',
+      sentBy: direct ? 'bot' : 'owner',
       integration: {
-        receipt, choice, ask: home && !grant,
-        expires: grant?.expires ?? Date.now() + INTEGRATION_TTL, policy: grant?.policy
+        receipt, ask: direct && !grant,
+        expires: grant?.expires ?? Date.now() + INTEGRATION_TTL, policy: grant?.policy,
+        verificationKey: verification?.publicKey ?? '', verificationBinding: verification?.binding
       }
     })
   }
@@ -3889,11 +3809,7 @@ export class WorkerManager {
     // Every new task supersedes the previous commit's eligibility, including a
     // rejected integration or an unrelated follow-up with no new commit.
     const commitKey = this.key(bot.id, worker.id)
-    if (lineage.integration) {
-      const { choice } = lineage.integration
-      lineage.integration.hostCommit = !!choice && this.hostCommits.get(commitKey) === choice.target
-      this.integrating.add(worker.projectPath)
-    }
+    if (lineage.integration) this.integrating.add(worker.projectPath)
     this.hostCommits.delete(commitKey)
     this.liveRuns.set(this.key(bot.name, record.id), run)
     this.emit(record)
@@ -4136,19 +4052,18 @@ export class WorkerManager {
       })
       let text: string
       if (integration && scope) {
-        const { receipt, expires, choice } = integration
-        const setting = choice?.setting
-        const auto = setting && choice.reviewer && integration.hostCommit && this.isHomeWorker(worker, bot) &&
-          def.account === worker.account && def.agent === worker.agent
+        const { receipt, expires } = integration
         const projectSecrets = JSON.stringify(project.secrets)
         const valid = () => {
           const current = getBotById(bot.id)
           const latest = current && readInstance(current.name, worker.id)
+          const setting = current ? this.verificationSetting(current) : undefined
           return Date.now() < expires && active() && !!current && !current.paused &&
             !this.pendingGateFor(current.name, worker.id) && !this.unconsumedGateFor(current.name, worker.id) &&
             JSON.stringify(resolveBoundProject(current)?.secrets) === projectSecrets &&
-            (!choice || (setting === this.autoSetting(current) &&
-              (!auto || choice.reviewer === this.hooks.appliedHomeAuto?.(current)))) &&
+            (!integration.verificationBinding ||
+              (setting?.binding === integration.verificationBinding &&
+                setting.publicKey === integration.verificationKey)) &&
             !!latest?.localCommit && latest.status === 'running' && latest.latestTaskId === record.id &&
             !latest.stopped && !latest.queuedBriefs?.length &&
             integrationIdentity(current, latest, latest.localCommit) === integrationIdentity(bot, worker, receipt)
@@ -4157,16 +4072,21 @@ export class WorkerManager {
         if (!valid() || (integration.policy !== undefined && integration.policy !== policy)) {
           throw new Error('Integration request expired or changed.')
         }
+        // Committed blobs are always secret-scanned before the update;
+        // a sensitive or changed blob refuses, never falls to a card.
+        // The built-in catalog/TypeScript checks (or the configured
+        // signature key) run on every path: a failed check refuses.
         const passed = await checkIntegrationContent(scope, receipt, worker.localCommitTaskId ?? '',
-          auto ? setting.publicKey : undefined)
+          integration.verificationKey)
         if (!valid()) throw new Error('Integration request expired or changed.')
-        // A dialog click already approves the target. Missing evidence
-        // omits the verified line, while an actual test failure throws above.
+        // No verified owner lineage: judge it like any other worker
+        // approval — one normal card naming the exact target. The
+        // owner-lineage and owner-direct paths never reach here.
         if (integration.ask) {
           const timer = setTimeout(() => this.settlePromptsForTask(bot.name, record.id), expires - Date.now())
           try {
             const decision = await this.promptChannel(bot, worker, record, run).approval({
-              toolName: t('ローカル統合（今回のみ）'),
+              toolName: t('ローカル main に統合'),
               summary: [
                 t('main を 1 コミットだけ fast-forward します。push は行いません。'),
                 JSON.stringify(scope.root), scope.branch, 'main ' + receipt.base + ' → ' + receipt.sha
@@ -4179,7 +4099,7 @@ export class WorkerManager {
           }
         }
         text = await integrateLocalCommit(scope, receipt, valid, policy)
-        if (auto && passed) text += '\nManta verified tests: ' + passed + ' ' + receipt.sha
+        if (passed) text += '\nManta verified tests: ' + passed + ' ' + receipt.sha
       } else {
         text = await runAgent()
       }
@@ -4833,8 +4753,11 @@ export class WorkerManager {
   }
 
   private isHomeWorker(worker: WorkerInstance, bot: BotDefinition): boolean {
+    // A direct Home worker: this bot's own agent and account, started
+    // by the bot itself (no parent worker). Provider-agnostic (#85):
+    // any bot's live coordinator can attest its Home turns.
     return worker.chat?.kind === 'home' && !worker.parentWorkerId && worker.botId === bot.id &&
-      worker.agent === 'codex' && worker.account === bot.account
+      worker.agent === bot.agent && worker.account === bot.account
   }
 
   private resumableFailure(bot: BotDefinition, worker: WorkerInstance, history?: {
