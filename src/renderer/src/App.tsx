@@ -526,6 +526,7 @@ import type {
   WorkerCleanupActivity,
   LanguageSetting
 } from './types'
+import { RegisteredProjects } from '@renderer/components/RegisteredProjects'
 import { dockFailures, FAILURE_PREFIX } from './lib/worker-failures'
 import { mergeDispatches, reconcileProgress, recoveredDispatches } from './lib/worker-progress'
 
@@ -28800,59 +28801,57 @@ export default function App(): React.JSX.Element {
                     title={translate('登録済みのプロジェクト')}
                     description={translate('ワーカーの作業先フォルダの一覧です。Bot が参照しているプロジェクトは削除できません。')}
                   >
-                    <div className="py-1.5">
-                    {hostProjects.map((project) => {
-                      const shape = projectRefShape(project)
-                      return (
-                        <Fragment key={project.name}>
-                          <SettingsRow
-                            label={project.displayName ?? project.name}
-                            description={`${project.kind === 'git' ? 'Git' : translate('フォルダ')} · ${project.path}${project.referencingBots.length > 0 ? translate(' · 参照中: {value}', { value: project.referencingBots.join(', ') }) : ''}`}
-                          >
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              disabled={project.referencingBots.length > 0}
-                              onClick={() => void handleDeleteHostProject(project.name)}
+                    <RegisteredProjects projects={hostProjects}>
+                      {(project) => {
+                        const shape = projectRefShape(project)
+                        return (
+                          <>
+                            <SettingsRow
+                              label={project.name}
+                              description={project.path + (project.referencingBots.length > 0
+                                ? translate(' · 参照中: {value}', { value: project.referencingBots.join(', ') })
+                                : '')}
                             >
-                              {translate('削除')}</Button>
-                          </SettingsRow>
-                          <ProjectDisplayEditor
-                            project={shape}
-                            onSave={(patch) =>
-                              void handleSaveProjectDisplay(project.name, patch)
-                            }
-                          />
-                          <ProjectEnvEditor
-                            project={shape}
-                            onSave={(env, secrets) =>
-                              handleSaveProjectEnv(project.name, env, secrets)
-                            }
-                          />
-                          <ProjectAccessEditor
-                            key={project.path}
-                            project={shape}
-                            onSave={(patch) =>
-                              handleSaveProjectAccess(project.name, patch)
-                            }
-                          />
-                        </Fragment>
-                      )
-                    })}
-                    {hostProjects.length === 0 && (
-                      <div data-settings-row="" className="px-3 py-2 text-[13px] leading-relaxed text-muted-foreground">
-                        {translate('プロジェクトがまだ登録されていません。')}</div>
-                    )}
-                    </div>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-muted-foreground"
+                                disabled={project.referencingBots.length > 0}
+                                onClick={() => void handleDeleteHostProject(project.name)}
+                              >
+                                {translate('削除')}
+                              </Button>
+                            </SettingsRow>
+                            <ProjectDisplayEditor
+                              project={shape}
+                              onSave={(patch) =>
+                                void handleSaveProjectDisplay(project.name, patch)
+                              }
+                            />
+                            <ProjectEnvEditor
+                              project={shape}
+                              onSave={(env, secrets) =>
+                                handleSaveProjectEnv(project.name, env, secrets)
+                              }
+                            />
+                            <ProjectAccessEditor
+                              project={shape}
+                              onSave={(patch) =>
+                                handleSaveProjectAccess(project.name, patch)
+                              }
+                            />
+                          </>
+                        )
+                      }}
+                    </RegisteredProjects>
                   </SettingsGroup>
                   <SettingsGroup
                     title={translate('プロジェクトを追加')}
                     description={translate('フォルダーを登録します。表示名は任意です（英小文字の識別名は自動で付きます）。')}
                   >
-                    <SettingsRow label={translate('フォルダー')}>
+                    <SettingsRow wrapActions label={translate('フォルダー')}>
                       <Input
-                        className="w-64"
+                        className="w-64 max-w-full"
                         value={hostProjectPath}
                         onChange={(e) => setHostProjectPath(e.target.value)}
                         placeholder="/Users/you/src/project"
@@ -28868,9 +28867,9 @@ export default function App(): React.JSX.Element {
                       >
                         {translate('フォルダーを選ぶ')}</Button>
                     </SettingsRow>
-                    <SettingsRow label={translate('表示名')}>
+                    <SettingsRow wrapActions label={translate('表示名')}>
                       <Input
-                        className="w-64"
+                        className="w-64 max-w-full"
                         value={hostProjectName}
                         onChange={(e) => setHostProjectName(e.target.value)}
                         placeholder={translate('表示名（任意）')}

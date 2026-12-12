@@ -74,6 +74,8 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
     integrateChoice:async()=> 'dispatch',
     pickFolder:async()=>window.folderChoice??null,
     suggestProjectSetup:ref=>window.backend('suggest',[ref]),
+    createProject:input=>window.backend('create',[input]),
+    deleteProject:ref=>window.backend('delete',[ref]),
     listProjects:()=>window.backend('projects',[]),
     importProjects:paths=>window.backend('import',paths),
     async setBotBoundProject(target,ref){
@@ -203,6 +205,14 @@ async function run(){
        const {maxConcurrentWorkers,maxWorkerDepth}=getBotById(bot.id)
        return {maxConcurrentWorkers,maxWorkerDepth}
      }
+     if(action==='create'){
+       assert.ok(args[0].path.startsWith(fake+'/'))
+       return projects.createProject(args[0])
+     }
+     if(action==='delete'){
+       assert.ok(projects.isValidProjectName(args[0]))
+       return projects.deleteProject(args[0])
+     }
      if(action==='suggest')return load('../../src/main/setup-suggestion.ts').suggestProjectSetup(args[0])
      if(action==='projects')return projects.listProjects().map(project=>({
        ...project,referencingBots:projects.referencingBots(project.name)
@@ -248,11 +258,13 @@ async function run(){
  }
  try{
    if(process.argv.includes('--setup-only')){
-     for(const ref of ['alpha','beta','conflict','empty']){
-       const path=join(fake,ref)
+     const refs=['alpha','beta','conflict','empty',...Array.from({length:100},(_,i)=>'sample-'+i)]
+     for(const ref of refs){
+       const path=join(fake,ref==='alpha'?'Custom-Workspace':ref)
+       const displayName=ref==='alpha'?'Orchid Studio':ref==='beta'?'Beta '+'long project '.repeat(8):ref
        fs.mkdirSync(path)
        fs.mkdirSync(projects.projectDir(ref),{recursive:true})
-       fs.writeFileSync(join(projects.projectDir(ref),'project.json'),JSON.stringify({name:ref,path,kind:'git'}))
+       fs.writeFileSync(join(projects.projectDir(ref),'project.json'),JSON.stringify({name:ref,displayName,path,kind:'git'}))
        if(ref!=='empty')fs.writeFileSync(join(path,'package.json'),'{}')
        if(ref!=='empty')fs.writeFileSync(join(path,ref==='alpha'?'yarn.lock':'pnpm-lock.yaml'),'')
        if(ref==='conflict')fs.writeFileSync(join(path,'bun.lock'),'')
@@ -263,6 +275,63 @@ async function run(){
      await button(page.locator('.settings-view-shell aside'),'プロジェクト').click()
      const row=ref=>page.locator('[data-project-access="'+ref+'"]')
      const draft=ref=>row(ref).getByLabel('ワークツリーのセットアップ')
+     page.setDefaultTimeout(6000)
+     const toggle=ref=>page.locator('[data-project-row="'+ref+'"] summary')
+     const visible=page.locator('[data-project-row]:visible')
+     const search=page.getByLabel('プロジェクトを検索',{exact:true})
+     await search.waitFor()
+     assert.equal(await visible.count(),refs.length)
+     assert.equal(await page.locator('[data-project-row][open]').count(),0)
+     assert.equal(await page.evaluate(()=>window.calls.filter(c=>c[0]==='suggestProjectSetup').length),0)
+     await shot('projects-collapsed')
+     await search.fill('  CHiD stU  ')
+     assert.equal(await visible.count(),1)
+     await toggle('alpha').press('Enter')
+     await row('alpha').getByText('yarn install',{exact:true}).waitFor()
+     assert.deepEqual(await page.evaluate(()=>[...new Set(window.calls.filter(c=>c[0]==='suggestProjectSetup').map(c=>c[1]))]),['alpha'])
+     const alpha=page.locator('[data-project-row="alpha"]')
+     await alpha.getByLabel('プロジェクトの表示名').fill('Draft display')
+     await button(alpha,'編集').click()
+     await button(alpha,'環境変数を追加').click()
+     await alpha.getByPlaceholder('NAME',{exact:true}).fill('DRAFT_KEY')
+     await draft('alpha').fill('manual')
+     await row('alpha').getByLabel('外部読取専用ディレクトリ').fill('draft-path')
+     await toggle('alpha').press('Space')
+     assert.equal(await alpha.evaluate(el=>el.open),false)
+     await search.fill('STOM-workS')
+     assert.equal(await visible.count(),1)
+     await toggle('alpha').press('Space')
+     await search.fill('sample-99')
+     assert.equal(await visible.count(),1)
+     await search.fill('not-present')
+     await page.getByText('検索に一致するプロジェクトがありません。').waitFor()
+     await page.evaluate(()=>window.changeLocale('en'))
+     await page.getByText('No projects match your search.').waitFor()
+     await page.setViewportSize({width:560,height:750})
+     await button(page,'Clear search').click()
+     const english=page.getByLabel('Search projects',{exact:true})
+     assert.ok(await english.evaluate(el=>el===document.activeElement))
+     assert.equal(await visible.count(),refs.length)
+     await english.fill('BeTA')
+     await shot('projects-narrow-en')
+     assert.equal(await visible.count(),1)
+     assert.ok(await visible.evaluate(el=>el.scrollWidth<=el.clientWidth))
+     await toggle('beta').press('Enter')
+     await button(row('beta'),'Use suggestion').waitFor()
+     await row('beta').scrollIntoViewIfNeeded()
+     await shot('projects-expanded-en')
+     assert.ok(await visible.evaluate(el=>el.scrollWidth<=el.clientWidth))
+     await page.evaluate(()=>window.changeLocale('ja'))
+     await button(page,'検索をクリア').click()
+     await page.setViewportSize({width:1100,height:800})
+     assert.equal(await alpha.evaluate(el=>el.open),true)
+     assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.equal(await alpha.getByLabel('プロジェクトの表示名').inputValue(),'Draft display')
+     assert.equal(await alpha.getByPlaceholder('NAME',{exact:true}).inputValue(),'DRAFT_KEY')
+     assert.equal(await row('alpha').getByLabel('外部読取専用ディレクトリ').inputValue(),'draft-path')
+     assert.equal(await draft('beta').inputValue(),'')
+     await draft('alpha').fill('')
+     for(const ref of ['empty','conflict'])await toggle(ref).click()
      await row('empty').getByText('セットアップ候補は見つかりませんでした。').waitFor()
      await row('conflict').getByText(/複数のパッケージ管理ツール/).waitFor()
      await row('alpha').getByText('yarn install',{exact:true}).waitFor()
@@ -280,6 +349,15 @@ async function run(){
      await page.waitForFunction(()=>window.calls.some(c=>c[0]==='updateProject'))
      await page.waitForSelector('[data-project-access="beta"] textarea:enabled')
      assert.equal(projects.getProject('beta').setupCommand,'pnpm install --offline')
+     assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.deepEqual(errors,[])
+     const added=join(fake,'addition')
+     fs.mkdirSync(added)
+     await page.getByPlaceholder('/Users/you/src/project',{exact:true}).fill(added)
+     await button(page,'プロジェクトを追加').click()
+     await toggle('addition').click()
+     await button(page.locator('[data-project-row="addition"]'),'削除').click()
+     await toggle('addition').waitFor({state:'detached'})
      assert.equal(await draft('alpha').inputValue(),'manual')
      assert.deepEqual(errors,[])
      console.log('PASS setup-only')
@@ -779,6 +857,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await wait()
  assert.equal(await top(shell),0)
  await button(shell,'フォルダから取り込む').waitFor()
+ await shell.locator('[data-project-row="'+project.name+'"] summary').click()
  const hostRow=shell.locator('div[data-inset-row]').filter({has:field(p)}).first()
  await hostRow.getByLabel('プロジェクトの色').fill('#22cc88')
  assert.ok(await button(hostRow,'表示を保存').isEnabled())

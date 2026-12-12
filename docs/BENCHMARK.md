@@ -2228,3 +2228,9 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - Orca 7c0b0db3 の `src/shared/workspace-setup/setup-script-imports.ts` は作業環境設定、パッケージ管理、CI・コンテナ設定の順で候補を集める。`setup-script-package-manager-suggestion.ts` は有効な package.json を必須とし、packageManager の pnpm・bun・yarn・npm 指定を優先。指定を判別できなければ直下のロック6種を確認し、同一ツールなら install、異種混在なら候補なし、ロックなしなら npm install。`SetupScriptPromptCard.tsx` ではリポジトリ別の下書きを編集して明示保存する。
 - Manta は §96 #70 の所有者設定の信頼境界を維持するため、外部ツールの任意スクリプト取込を省き、固定の install 4種だけを既存のプロジェクト設定で提示。登録済み Git の空欄で根拠を示し、「候補を入力」で下書きに反映、編集後に「セットアップを保存」で確定。候補取得は識別名だけを受け、外部読取先を走査せず、リンクや過大な manifest を除外する。実行経路は変更なし。
 - 型検査込みビルド、Oxlint、設定・候補の Node 回帰5件、専用 Headless Shell 1255 の home-screen と追加の `node tools/qa/home-screen.cjs out/setup-screen --setup-only` で未検出、競合、複数プロジェクトの下書き分離、採用・編集・保存を確認。模擬 IPC と架空の登録を使用。実アカウントと実 CLI は未検証。
+
+## 98. #76 登録済みプロジェクトの折り畳みと検索（2026-12-12、部分）
+
+- Orca 7c0b0db3 の `settings/navigation/SettingsProjectNavRow.tsx` の開閉矢印・省略表示・タイトルと、`SettingsSidebarSearch.tsx` の検索欄・クリア後のフォーカス復帰を参考にした。Manta はホストの同じ画面で複数の登録を編集するため、一覧内に専用の部分一致検索を置き、ネイティブの details / summary で各行を独立して開閉する。
+- 初期表示は全件閉じ、表示名・パス末尾・種類を表示。表示名・識別名・パスを大文字小文字を区別せず検索。初回展開でエディタと §97 の候補取得を開始し、以後は検索や折り畳みで破棄しない。識別名・パス・登録日時の組で別登録への下書き混入を防ぐ。
+- 専用 Headless Shell 1255 と架空の登録104件で `node tools/qa/home-screen.cjs out/projects76 --setup-only` を実行。日英、幅560px、初期の候補取得0件、Enter / Space、検索・該当なし・クリア、表示名・環境変数・Setup・外部読取先の下書き保持、候補採用・編集・明示保存、追加・削除を確認。通常の home-screen でも外部読取先の追加・削除を確認。Node 回帰5件、型検査込みビルド、Oxlint 通過。実設定・実アカウント・実 CLI は未検証。
