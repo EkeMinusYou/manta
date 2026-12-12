@@ -92,7 +92,17 @@ function trustedPwcoreDir(candidate, revision, home = homedir(), ownedRoot = und
   try {
     const real = fs.realpathSync(candidate)
     const homeReal = fs.realpathSync(home)
-    const owned = ownedRoot || ownedToolsRoot(home)
+    const ownedLexical = ownedRoot || ownedToolsRoot(home)
+    // Compare real paths to real paths: on macOS a lexical root under
+    // /var (os.tmpdir(), $MANTA_HOME) and the candidate's real path
+    // under /private/var are the same directory spelled two ways --
+    // the lexical spelling must not reject the owned install (#98
+    // PR5 host failure). Resolving the owned root the same way home
+    // is resolved keeps the containment check exact: a candidate
+    // whose real path lands outside the resolved owned root (for
+    // example through a symlink) is still rejected.
+    let owned = ownedLexical
+    try { owned = fs.realpathSync(ownedLexical) } catch { /* keep lexical: nothing under it can resolve either */ }
     let appPwcore
     try { appPwcore = fs.realpathSync(join(__dirname, '..', '..', 'node_modules', 'playwright-core')) } catch { appPwcore = undefined }
     const stores = [

@@ -84,6 +84,33 @@ test('auto-discovered playwright-core is trusted only from stores or repo node_m
   assert.equal(launchHeadlessShell.trustedPwcoreDir(mismatched, null, home), fs.realpathSync(mismatched))
 })
 
+test('owned tools root is compared by real path, not lexical spelling (#98 PR5)', t => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'manta-owned98-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const realRoot = fs.realpathSync(root)
+  // The host failure: MANTA_HOME/os.tmpdir() spell a directory one
+  // way (/var/... on macOS) while the candidate resolves to another
+  // (/private/var/...). A lexical root carrying a .. segment stages
+  // exactly that spelling mismatch without needing symlink creation:
+  // the candidate's real path never starts with the lexical root,
+  // but both resolve to the same directory.
+  const ownedPw = join(realRoot, '.manta', 'tools', 'playwright-core')
+  fs.mkdirSync(ownedPw, { recursive: true })
+  fs.mkdirSync(join(realRoot, '.manta', 'dotdot'))
+  fs.writeFileSync(join(ownedPw, 'package.json'), JSON.stringify({ name: 'playwright-core' }))
+  fs.writeFileSync(join(ownedPw, 'browsers.json'), JSON.stringify({ browsers: [{ name: 'chromium-headless-shell', revision: '1255' }] }))
+  const home = join(realRoot, 'home')
+  fs.mkdirSync(home)
+  const lexicalOwned = realRoot + '/.manta/dotdot/../tools'
+  assert.equal(
+    launchHeadlessShell.trustedPwcoreDir(ownedPw, null, home, lexicalOwned),
+    fs.realpathSync(ownedPw))
+  // A different root must not widen trust to this candidate.
+  assert.equal(
+    launchHeadlessShell.trustedPwcoreDir(ownedPw, null, home, join(realRoot, 'elsewhere', 'tools')),
+    undefined)
+})
+
 // #98 host-detection subprocess probes: resolution runs at module load
 // from env, so each scenario gets a clean child process with only
 // HOME / MANTA_HOME / TMPDIR set (never the stub env above).
