@@ -256,7 +256,7 @@ export interface LocalCommitReceipt {
 export function localCommitInstruction(marker: string, rule: string[] | null): string {
   const restriction = rule ? ' Owner restriction: ' + JSON.stringify(rule) + '.' : ''
   return [
-    'Only if explicitly asked to commit and eligible changes are ready, request a host commit. Never stage or commit yourself. Do not ask again or open a gate for this request.',
+    'Only if explicitly asked to commit and eligible changes are ready, request a host commit instead of committing yourself. Choose exactly one commit path for this task: this host request, or a commit you make yourself — never both, because the host refuses a second commit once the branch head has moved. Do not ask again or open a gate for this request.',
     'The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths.',
     `Pre-existing edits, ignored files, secrets and deletions are excluded. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
     'Report the request as pending. Never claim success before the receipt. The host processes it only after your turn ends successfully.',
@@ -295,7 +295,13 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
           'invalid commit request')
         policyUnchanged()
         const { dir, head } = await verifyWorkerScope(s)
-        check(active() && head === initial.head && dir === initial.dir, 'stale worker or HEAD')
+        // A worker that committed itself must not get a second, host-made
+        // commit on top: the marker path is one of two mutually exclusive
+        // commit paths per task, so a moved head ends the request here.
+        if (dir !== initial.dir || head !== initial.head) {
+          return prefix + 'Manta local commit skipped: this branch already moved past the task start (HEAD ' + head + '), so the host did not create a second commit. Keep the existing commit and do not request another host commit for this task.'
+        }
+        check(active(), 'stale worker or HEAD')
         const { candidates } = await changes(s, dir)
         const explicit = request.files !== undefined
         const blockedResult = (excluded: ExcludedFiles): string =>

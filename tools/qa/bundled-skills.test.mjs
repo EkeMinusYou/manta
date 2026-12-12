@@ -151,7 +151,8 @@ test('guides supplement role instructions and missing or unsupported skills reta
   const worker = workerBriefText(bot, { id: 'wk', workerName: 'default' },
     { effectivePlacement: 'worktree', workdir: '/fixture' }, 'a task')
   assert.match(worker, /manta skills get manta-orchestration --reference follow-up/)
-  assert.match(worker, /Never modify Git metadata/)
+  assert.match(worker, /never force-push/)
+  assert.match(worker, /exactly one commit path per task/)
   assert.match(worker, /Do not poll for a receipt/)
   assert.doesNotMatch(worker, /--reference bots|--reference automations/)
   const go = fixture('go', 'opencode-go')
@@ -165,7 +166,9 @@ test('guides supplement role instructions and missing or unsupported skills reta
     assert.match(text, /--once-at/)
     for (const prompt of [compact, text]) {
       assert.match(prompt, /owner requests local integration/)
-      assert.match(prompt, /Never run Git in the project/)
+      assert.doesNotMatch(prompt, /Never run Git in the project/)
+      assert.match(prompt, /Git or GitHub operations in your bound project yourself when your owner asks/)
+      assert.match(prompt, /never force-push/)
       assert.match(prompt, /Do not sleep or poll/)
       assert.match(prompt, /Leave owner-only prompts to the owner/)
     }

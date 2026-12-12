@@ -1,6 +1,6 @@
 # Host-managed local Git
 
-A worker must never stage, commit, switch branches, create worktrees, merge or push. Never initialize a plain folder. Only when explicitly requested and eligible, use the current task's exact host marker on the final line. Never reuse an old marker. The host checks eligible changes after successful completion. Report the request as pending until the receipt.
+Two commit paths exist for a host-created dedicated worktree; choose exactly one per task. (1) Host commit: only when explicitly requested and eligible, use the current task's exact host marker on the final line instead of committing yourself. Never reuse an old marker. The host checks eligible changes after successful completion. Report the request as pending until the receipt. (2) Self commit/push: a worker may commit on its dedicated branch itself, and push that branch, only when the task explicitly asks for it, under its permission mode (tool approvals still apply in ask modes) — never force-push, never push tags or other refs, never switch branches, create worktrees or merge. Report the commit SHA. A push is never implied by a commit request. If the worker committed itself, it must not also use the host marker: the host refuses a second commit once the branch head has moved past the task start. Never initialize a plain folder.
 
 ## Local integration (normal request flow)
 
