@@ -131,13 +131,20 @@ function fixture({enabled=false, applied=true, remembered=true, publicKey=key, s
   else rmSync(proofFile,{force:true})
   const settled = Promise.withResolvers()
   const prompts = []
+  let turnCtx
   const manager = new WorkerManager((_, record) => {
     if (record.status !== 'running') settled.resolve(record)
-  }, { onPrompt:p => prompts.push(p), coordinatorPermission:() => 'ask', appliedHomeAuto:mode.applied })
+  }, { onPrompt:p => prompts.push(p), coordinatorPermission:() => 'ask', appliedHomeAuto:mode.applied,
+    homeTurnId: () => turnCtx })
   if (remembered) manager.rememberHostCommit(bot,worker,worker.localCommit)
   if (enabled) manager.setHomeAuto(bot,publicKey)
   const pick = async () => (await manager.homeIntegrationChoices(bot))[0].selection
-  return { manager, pick, prompts, done:settled.promise, session:mode.session }
+  const deliver = (turn, input) => {
+    turnCtx = turn
+    manager.noteHomeDelivery(bot, turn, input)
+  }
+  return { manager, pick, prompts, done:settled.promise, session:mode.session,
+    setTurn: turn => { turnCtx = turn }, deliver }
 }
 
 test('asynchronous completion, explicit Home selection, one owner dispatch and no second question', async () => {
@@ -284,15 +291,22 @@ test('a real applied reviewer is required even after the Home turn settled', () 
   assert.equal(applied(bot),undefined)
 })
 
-test('off, pending reviewer, unsigned, unsupported and restart each require one owner answer', async () => {
+test('choice click itself approves once: off, pending reviewer, unsigned, unsupported and restart proceed with no card and no verified line', async () => {
+  // #61追加: the dialog selection is the owner's direct input bound to
+  // the inspected target, so it is the one-time approval. Missing auto
+  // proof (setting off, reviewer unapplied, no signature, uncovered
+  // files, or no host record after a restart) adds no verified line
+  // but never re-asks; checks that ran and failed still refuse (the
+  // bad-proof and secret tests below and the TS regression test).
   for (const options of [{enabled:false},{applied:false},{signature:null},{publicKey:''},{remembered:false}]) {
     const { manager, pick, prompts, done } = fixture({enabled:true,...options})
-    manager.integrateHomeChoice(bot,await pick())
-    for (let i=0; !prompts.length && i<200; i++) await new Promise(resolve=>setTimeout(resolve,10))
-    assert.equal(prompts.length,1,JSON.stringify(options))
-    assert.equal(prompts[0].ownerOnly,true)
-    assert.equal(manager.respondApproval(prompts[0].requestId,'deny'),true)
-    assert.equal((await done).status,'failed')
+    const selection = await pick()
+    manager.integrateHomeChoice(bot,selection)
+    const record = await done
+    assert.equal(record.status,'done',JSON.stringify(options)+' '+record.errorMessage)
+    assert.equal(record.resultText,'simulated ' + sha,JSON.stringify(options))
+    assert.deepEqual(prompts,[],JSON.stringify(options))
+    assert.throws(() => manager.integrateHomeChoice(bot, selection), undefined, JSON.stringify(options))
   }
 })
 
@@ -352,7 +366,7 @@ test('committed bytes are checked against project secrets before accepting a sig
   await assert.rejects(checkIntegrationContent(scope, worker.localCommit,task,key),/sensitive/)
 })
 
-test('simulated Codex follow-up issues a fresh receipt only for verified Home or owner work', {timeout:15000}, async t => {
+async function mockCodex(t) {
   const binary = join(home,'codex')
   writeFileSync(binary,`#!${process.execPath}
     const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}))
@@ -371,6 +385,10 @@ test('simulated Codex follow-up issues a fresh receipt only for verified Home or
   t.after(()=>{process.env.PATH=original})
   const { resolveAgentBinary } = (await import(join(home,'agents.js'))).default
   assert.equal(resolveAgentBinary('codex'),binary)
+}
+
+test('simulated Codex follow-up issues a fresh receipt only for verified Home or owner work', {timeout:15000}, async t => {
+  await mockCodex(t)
   for (const caller of [{sentBy:'bot'}, {sentBy:'bot', coordinator:'verified'}, {sentBy:'owner'}]) {
     const {manager,done,pick,prompts} = fixture({enabled:true,remembered:false,publicKey:''})
     await manager.sendToWorker(bot,id,'test task',caller)
@@ -389,18 +407,35 @@ test('simulated Codex follow-up issues a fresh receipt only for verified Home or
   }
 })
 
-test('disabled setting permits exactly one explicit card approval, including during competing requests', async () => {
+test('disabled setting: the choice click approves exactly once with no card, including during competing requests', async () => {
   const {manager,pick,done,prompts} = fixture()
   const chosen = await pick()
   const stale = await pick()
   manager.integrateHomeChoice(bot,chosen)
   assert.throws(()=>manager.integrateHomeChoice(bot,stale))
+  assert.equal((await done).resultText,'simulated ' + sha)
+  assert.deepEqual(prompts,[])
+  assert.deepEqual(await manager.homeIntegrationChoices(bot),[])
+})
+
+test('bot delegation without a grant still asks the owner once (sidebar-answerable card), and a dialog selection cannot be relayed as a grant', async () => {
+  const {manager,pick,prompts,done} = fixture()
+  const delegate = body => manager.sendToWorker(bot, id, body, {sentBy:'bot',coordinator:'home'})
+  const body = '/integrate-local main ' + sha
+  // A preview selection is not an approved: token: the Bot relaying
+  // one is rejected as consumed, never rescued, and asks nothing.
+  const selection = await pick()
+  await assert.rejects(delegate(body + ' approved:' + selection), /consumed/)
+  assert.deepEqual(prompts,[])
+  // Ordinary delegation with no owner grant falls back to the one
+  // owner-only card (which the sidebar also surfaces), exactly once.
+  await delegate(body)
   for (let i=0; !prompts.length && i<200; i++) await new Promise(resolve=>setTimeout(resolve,10))
   assert.equal(prompts.length,1)
+  assert.equal(prompts[0].ownerOnly,true)
   assert.equal(manager.respondApproval(prompts[0].requestId,'allow'),true)
-  assert.equal(manager.respondApproval(prompts[0].requestId,'allow'),false)
   assert.equal((await done).resultText,'simulated ' + sha)
-  assert.deepEqual(await manager.homeIntegrationChoices(bot),[])
+  assert.equal(prompts.length,1)
 })
 
 const verifyPreview = source => testLocalTypescript(new Map([[preview,Buffer.from(source)]]),readFixture)
@@ -463,6 +498,148 @@ test('untrusted test replacement, mixed uncovered changes and hostile or nonterm
     "import 'node:fs'", 'process.env.HOME', 'fetch("https://invalid.invalid")',
     'globalThis.callCandidate("pass")', 'while(true){}'
   ]) await assert.rejects(verifyPreview(modified+'\n'+extra),/TypeScript regression failed/)
+})
+
+const caller = {sentBy:'bot', coordinator:'home'}
+const integrate = manager => manager.sendToWorker(bot,id,'/integrate-local main '+sha,caller)
+function nextResult(manager) {
+  const result = Promise.withResolvers()
+  manager.listener = (_,record) => { if (record.status !== 'running') result.resolve(record) }
+  return result.promise
+}
+
+async function expectCard(manager,prompts,label) {
+  const result = nextResult(manager)
+  await integrate(manager)
+  for (let i=0; !prompts.length && i<150; i++) await new Promise(resolve=>setTimeout(resolve,10))
+  assert.equal(prompts.length,1,label)
+  assert.equal(manager.respondApproval(prompts[0].requestId,'deny'),true)
+  assert.equal((await result).status,'failed')
+  assert.equal(manager.homeRequests.has(bot.id),false)
+}
+
+async function priorRequest(advance = false) {
+  const f = fixture({remembered:false})
+  f.deliver('request',{owner:'修正してコミットして'})
+  await f.manager.sendToWorker(bot,id,'test task',caller)
+  if (advance) f.deliver('advance',{owner:'mainに統合しておいて'})
+  const completed = await f.done
+  assert.equal(completed.status,'done',completed.errorMessage)
+  return {...f, completion:{id, taskId:completed.id}}
+}
+
+test('only the preceding owner dispatch can authorize its completed commit, once', {timeout:15000}, async t => {
+  await mockCodex(t)
+  for (const text of ['mainに統合して','ローカルmainに統合しておいて','ローカル main に統合して',null]) {
+    const {manager,prompts,deliver,completion} = await priorRequest(!text)
+    deliver('wake',{completion})
+    if (text) deliver('phrase',{owner:text})
+    const done = nextResult(manager)
+    await integrate(manager)
+    const record = await done
+    assert.equal(record.status,'done',record.errorMessage)
+    assert.equal(record.resultText,'simulated ' + sha)
+    assert.deepEqual(prompts,[])
+    await expectCard(manager,prompts,'reuse')
+  }
+})
+
+test('no association, unrelated single candidate or missing live host receipt requires one card', async () => {
+  for (const remembered of [false,true]) {
+    const {manager,prompts,deliver} = fixture({remembered})
+    deliver('notice',{completion:{id,taskId:task}})
+    deliver('phrase',{owner:'mainに統合して'})
+    await expectCard(manager,prompts,'unrelated candidate')
+  }
+})
+
+test('ambiguous text, lost provenance, expiry, denial and notification mixing fail closed', {timeout:30000}, async t => {
+  await mockCodex(t)
+  for (const variant of ['mainに統合しないで','mainに統合して？','> mainに統合して','先ほどの修正をmainに統合して',
+      'ローカルmainに統合してください','untrusted','turn','expired','cancel','different wake','batch','expired advance','two candidates']) {
+    const advance = ['different wake','batch','expired advance'].includes(variant)
+    const {manager,prompts,deliver,setTurn,completion} = await priorRequest(advance)
+    if (variant==='expired advance') manager.homeRequests.get(bot.id).approval.expires = Date.now()-1
+    if (variant==='different wake') completion.id = 'wk-20261212002000-ef01'
+    deliver('wake',variant==='batch' ? {} : {completion})
+    const other = 'wk-20261212002000-ef01'
+    if (variant==='two candidates') setOtherWorker(other)
+    try {
+      if (!advance) deliver('phrase',variant==='untrusted' ? {} :
+        {owner:variant.includes('統合') ? variant : 'mainに統合して'})
+      if (variant==='turn') setTurn('later')
+      if (variant==='expired') manager.homeRequests.get(bot.id).approval.expires = Date.now()-1
+      if (variant==='cancel') deliver('stop',{owner:'やめて'})
+      await expectCard(manager,prompts,variant)
+    } finally {
+      if (variant==='two candidates') {
+        rmSync(join(home,'bots/sample/workers',other+'.json'))
+        rmSync(join(home,'bots/sample/dispatches',otherTask+'.json'))
+      }
+    }
+  }
+})
+
+const otherTask = 'w-20261212002000-ef01'
+function setOtherWorker(other) {
+  const otherBranch = 'manta/sample/'+other
+  save('bots/sample/workers',other,{...worker,id:other,branch:otherBranch,
+    latestTaskId:otherTask,localCommitTaskId:otherTask})
+  save('bots/sample/dispatches',otherTask,{id:otherTask,workerId:other,branch:otherBranch,
+    botId:bot.id,botName:bot.name,status:'done',task:'finish',workdir:home,projectPath:root,chat:{kind:'home'}})
+}
+
+test('session admits only standalone trusted Home input and isolated worker notifications', () => {
+  const sessions = new SessionManager(()=>{})
+  sessions.getSession = () => ({send() {}})
+  const state = sessions.stateFor(bot)
+  const seen = []
+  sessions.onHomeDelivery = (_,turn,input) => seen.push(input)
+  const owner = 'mainに統合して'
+  const completion = {id,taskId:task,name:'default'}
+  sessions.send(bot,owner,undefined,true)
+  assert.equal(seen.pop().owner,owner)
+  for (const options of [{attachments:[{name:'file'}]}, {hostTurn:'import-update'},
+      {schedule:{id:'s',name:'schedule'}},{item:{uid:'it',number:1,title:'item'}},{autoContinue:true}]) {
+    sessions.deliver(state,{id:'msg',text:owner,...options},[],true)
+    assert.equal(seen.pop().owner,undefined)
+  }
+  const notice = {id:'hello',text:owner,worker:completion}
+  sessions.deliver(state,notice,[],true)
+  assert.deepEqual(seen.pop(),{owner:undefined,completion})
+  sessions.deliver(state,notice,[{...notice,id:'world'}])
+  assert.deepEqual(seen.pop(),{owner:undefined,completion:undefined})
+  sessions.deliver(state,{id:'untrusted',text:owner})
+  assert.equal(seen.pop().owner,undefined)
+  sessions.deliver(state,{id:'retry',text:owner,compactRetry:'previous'},[],true)
+  assert.equal(seen.pop().owner,undefined)
+})
+
+test('natural approval cannot bypass a changed Git policy',async t=>{
+  await mockCodex(t)
+  const {manager,deliver,prompts,completion} = await priorRequest()
+  deliver('wake',{completion})
+  const prepare = manager.prepareHomeIntegration.bind(manager)
+  manager.prepareHomeIntegration = async (...args) => ({...await prepare(...args),policy:'old'})
+  deliver('phrase',{owner:'mainに統合して'})
+  const done = nextResult(manager)
+  await integrate(manager)
+  const record = await done
+  assert.equal(record.status,'failed')
+  assert.match(record.errorMessage,/expired or changed/)
+  assert.deepEqual(prompts,[])
+})
+
+test('target substitution during inspection aborts before dispatch',async t=>{
+  await mockCodex(t)
+  const {manager,deliver,prompts,completion} = await priorRequest()
+  deliver('wake',{completion})
+  deliver('phrase',{owner:'mainに統合して'})
+  const pending = integrate(manager)
+  setWorker()
+  await assert.rejects(pending,/changed/)
+  assert.deepEqual(prompts,[])
+  assert.equal(manager.liveRuns.size,0)
 })
 
 test('a target change during a passing TS run is rejected before fast-forward',async t=>{

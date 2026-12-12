@@ -19655,11 +19655,11 @@ function HomeIntegration({ name }: { name: string }): React.JSX.Element {
               <p className="break-all">{status.account} · {status.root}</p>
               <p className="text-muted-foreground">
                 {status.applied ? translate('Approve for me 適用済み') : translate('Approve for me の適用を確認できません。')}
-                {' '}{translate('自動承認には適用済みの権限とテスト合格が必要です。根拠が不足すると承認カードを表示します。')}
+                {' '}{translate('選択して依頼すると、その選択が今回限りの承認になります。自動承認をオンにした場合は、適用済みの権限とテスト結果も照合します。')}
               </p>
               <details>
                 <summary className="cursor-pointer">{translate('テスト署名の公開鍵（任意）')}</summary>
-                <p className="my-2">{translate('空欄では対応する TypeScript の回帰テストや翻訳カタログの検査をローカルで実行します。鍵を指定すると署名が必須になります。')}</p>
+                <p className="my-2">{translate('空欄では対応する TypeScript の回帰テストや翻訳カタログの検査をローカルで実行します。鍵を指定すると署名を検証します。')}</p>
                 <Input value={key} disabled={saving || status.enabled} placeholder={translate('Ed25519 SPKI · Base64')}
                   aria-label={translate('テスト署名の公開鍵（任意）')} onChange={event => setKey(event.target.value)} />
               </details>

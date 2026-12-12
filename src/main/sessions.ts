@@ -979,7 +979,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '- `manta orchestration worker-read --worker <id> --task <task-id>` — read that task in full. Omitting `--task` shows only the latest task.',
     '- If the owner requests a local commit, include it and all restrictions in the brief before the worker edits files. Only the host can commit eligible changes from that task. A request is pending until the Manta local commit receipt. Never run Git in the project or use a gate as approval. Leave owner-only prompts to the owner without repeating the question.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
-    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host consumes a valid supplied reference once, matches a live approval to the exact target if the suffix was omitted, or otherwise asks the owner once in Home — the Home integration button needs no typed worker ID or SHA. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
+    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host consumes a valid supplied reference once, matches a live approval to the exact target if the suffix was omitted, or otherwise asks the owner once in Home (answerable from the sidebar too) — the Home integration button needs no typed worker ID or SHA, and selecting and requesting there is itself the one-time approval. Exact Home phrases such as 「mainに統合して」「mainに統合しておいて」「ローカルmainに統合して」 can authorize the single task from the preceding owner request. The host alone verifies this link. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
     '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Keep it while its work is needed.',
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
@@ -7668,6 +7668,13 @@ export class SessionManager {
       providerTurnId?: string
     }
   >()
+
+  // Called only for live deliveries. A restored queue row never carries
+  // the authority of a focused Home IPC.
+  onHomeDelivery?: (bot: BotDefinition, turnId: string, input: {
+    owner?: string
+    completion?: { id: string; taskId?: string }
+  }) => void
   private runStates = new Map<string, BotRunState>()
   /**
    * Tool-call inputs seen at `start`, held until the call's `end`
@@ -8058,6 +8065,10 @@ export class SessionManager {
   /** Only the matching live home process can attest to an applied composer choice. */
   coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
     return this.sessions.get(bot.name)?.coordinatorPermission?.(bot, context)
+  }
+
+  homeTurnId(bot: BotDefinition, context: string): string | undefined {
+    if (this.coordinatorPermission(bot, context) !== undefined) return this.openTurnId(bot.name)
   }
 
   private hasPermissionOverride(bot: BotDefinition): boolean {
@@ -8623,7 +8634,7 @@ export class SessionManager {
    * released by sending again: the new message joins the back of the
    * queue and everything flows in order.
    */
-  send(bot: BotDefinition, text: string, options?: SendOptions): void {
+  send(bot: BotDefinition, text: string, options?: SendOptions, trustedHome = false): void {
     this.noteSessionActivity(bot.name)
     const owner = isOwnerMessage(options ?? {})
     // Keep asynchronous reports until resume, even if the bot was paused
@@ -8688,7 +8699,7 @@ export class SessionManager {
       this.dispatchNext(bot.name)
       return
     }
-    this.deliver(state, item)
+    this.deliver(state, item, [], trustedHome)
   }
 
   /** Build the provider session for a bot conversation (main or thread). */
@@ -9599,7 +9610,7 @@ export class SessionManager {
   }
 
   /** Adjacent worker notices share a provider turn but retain individual provenance. */
-  private deliver(state: BotRunState, item: QueuedMessage, rest: QueuedMessage[] = []): void {
+  private deliver(state: BotRunState, item: QueuedMessage, rest: QueuedMessage[] = [], trustedHome = false): void {
     state.busy = true
     const messages = [item, ...rest]
     const text = messages.map((entry) => entry.text).join('\n')
@@ -9609,6 +9620,12 @@ export class SessionManager {
       ? item.compactRetry : this.beginTurn(state.bot, state.bot.name, undefined)
     const open = this.openTurns.get(state.bot.name)!
     open.notificationOnly = !!(item.worker || item.item)
+    this.onHomeDelivery?.(state.bot, turnId, {
+      owner: trustedHome && isOwnerMessage(item) && !item.attachments?.length &&
+        !item.compactRetry && !rest.length ? item.text : undefined,
+      completion: !rest.length && !item.compactRetry && !item.item && !item.hostTurn &&
+        !item.schedule && !item.autoContinue ? item.worker : undefined
+    })
     state.memorySource = item.schedule
       ? `schedule "${item.schedule.name}"`
       : item.worker
@@ -9829,6 +9846,8 @@ export class SessionManager {
       this.cancelPendingContinue(name, true)
       state.lastDeliveredText = text
       this.noteTurnSteered(name)
+      // A mixed turn cannot carry a standalone integration command.
+      if (turnId) this.onHomeDelivery?.(state.bot, turnId, {})
     }
     this.recordDelivery(state, { text, steered: true, attachments }, turnId)
   }
@@ -9837,7 +9856,8 @@ export class SessionManager {
   async sendOwnerMessage(
     bot: BotDefinition,
     text: string,
-    attachments?: SessionAttachment[]
+    attachments?: SessionAttachment[],
+    trustedHome = false
   ): Promise<void> {
     const state = this.runStates.get(bot.name)
     const session = this.sessions.get(bot.name)
@@ -9884,7 +9904,7 @@ export class SessionManager {
     }
     // Unsupported provider, turn not ready, or explicit refusal. Use the
     // durable FIFO once, even if the original turn ended during the RPC.
-    this.send(bot, text, { attachments })
+    this.send(bot, text, { attachments }, trustedHome)
   }
 
   steerQueued(bot: BotDefinition, id: string): Promise<void> {

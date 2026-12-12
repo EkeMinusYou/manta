@@ -302,6 +302,7 @@ import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
+  isNaturalIntegrationRequest,
   workerWakeText,
   type DecisionGate,
   type DispatchSummary,
@@ -612,6 +613,7 @@ const workers = new WorkerManager(
     appliedHomeAuto: (bot) => sessions.appliedHomeAuto(bot),
     homeWorkerPermission: (bot) => sessions.homeWorkerPermission(bot),
     coordinatorPermission: (bot, context) => sessions.coordinatorPermission(bot, context),
+    homeTurnId: (bot, context) => sessions.homeTurnId(bot, context),
     // A task the bot itself dispatched settled: wake the bot with the
     // outcome (Orca's worker_done mail, translated to Manta's
     // no-mail model — DESIGN.md §7). The notice names the worker and
@@ -680,6 +682,8 @@ const groups = new GroupManager({
     sessions.sendGroupTurn(bot, group, prompt, attachments, onSettled)
   }
 })
+
+sessions.onHomeDelivery = (bot, turnId, input) => workers.noteHomeDelivery(bot, turnId, input)
 
 /** A bot's side chats dressed for the renderer, with live busy state. */
 function chatSummaries(botName: string): BotChatSummary[] {
@@ -920,11 +924,15 @@ function applyWindowTitle(window: BrowserWindow, selectedBotName?: string | null
 /** Set once the owner confirms closing over running work (batch R). */
 let closeConfirmed = false
 
-function assertHomeSender(event: Electron.IpcMainInvokeEvent): void {
+function isHomeSender(event: Electron.IpcMainInvokeEvent): boolean {
   const expected = process.env['ELECTRON_RENDERER_URL'] || pathToFileURL(join(__dirname, '../renderer/index.html')).href
-  if (event.senderFrame !== event.sender.mainFrame ||
-      BrowserWindow.getFocusedWindow()?.webContents !== event.sender ||
-      event.sender.getURL() !== new URL(expected).href) {
+  return event.senderFrame === event.sender.mainFrame &&
+    BrowserWindow.getFocusedWindow()?.webContents === event.sender &&
+    event.sender.getURL() === new URL(expected).href
+}
+
+function assertHomeSender(event: Electron.IpcMainInvokeEvent): void {
+  if (!isHomeSender(event)) {
     throw new Error('Local integration requires the active Manta window.')
   }
 }
@@ -1477,18 +1485,22 @@ void app.whenReady().then(() => {
         throw new Error(t('添付ファイルを確認できないため、下書きに戻しました。'))
       }
       const bot = findBot(botName)
-      const deliver = (message: string) => {
+      const deliver = (message: string, trustedHome = false) => {
         if (!queue) {
-          return sessions.sendOwnerMessage(bot, message, staged)
+          return sessions.sendOwnerMessage(bot, message, staged, trustedHome)
         }
-        sessions.send(bot, message, staged ? { attachments: staged } : undefined)
+        sessions.send(bot, message, staged ? { attachments: staged } : undefined, trustedHome)
       }
       if (text.trim().startsWith('/integrate-local')) {
         assertHomeSender(_event)
         if (staged?.length) throw new Error('Local integration does not accept attachments.')
         return workers.sendHomeIntegration(bot, text, deliver)
       }
-      return deliver(text)
+      // A background sender may still send ordinary chat, but cannot
+      // establish the preceding owner request or authorize its result.
+      const trustedHome = isHomeSender(_event)
+      if (!trustedHome && isNaturalIntegrationRequest(text)) assertHomeSender(_event)
+      return deliver(text, trustedHome)
     }
   )
   ipcMain.handle('session:stop', (_event, botName: string) => {
@@ -1515,7 +1527,10 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'session:editQueued',
-    (_event, botName: string, id: string, text: string) => {
+    (event, botName: string, id: string, text: string) => {
+      // #61: editing a queued row into a natural integration phrase
+      // needs the same trusted sender as sending it.
+      if (isNaturalIntegrationRequest(text)) assertHomeSender(event)
       sessions.editQueued(findBot(botName), id, text)
     }
   )
