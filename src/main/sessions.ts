@@ -1,5 +1,5 @@
 import { goWorkspace } from './opencode-workspace'
-import { goToolOnce } from './opencode-permission'
+import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
 import { goAccountHome } from './accounts'
 import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage, isGoModel } from './opencode-go'
 import { t } from './i18n'
@@ -5988,9 +5988,7 @@ class AcpSession implements BotSession {
   ) {
     this.choice = !this.go ? bot.permissionMode
       : scope ? 'ask'
-      : bot.permissionMode === 'workspace' && bot.goWorkspaceAccess === true && bot.goFullAccess === undefined ? 'workspace'
-      : bot.permissionMode === 'full-access' && bot.goFullAccess === true && bot.goWorkspaceAccess === undefined ? 'full-access'
-      : 'ask'
+      : goRecordMode(bot)
   }
 
   /** The mode this conversation runs under for its current choice. */
@@ -6013,6 +6011,25 @@ class AcpSession implements BotSession {
   }
 
   /**
+   * The Go mode this conversation actually runs under (issue #96):
+   * the current choice narrowed to the three Go modes, with scoped
+   * conversations (side chats, groups, scheduled and upkeep runs)
+   * always at 'ask' — a scoped session never inherits the home
+   * conversation's Workspace or Full grant, whichever choice was
+   * applied to it. The main conversation's picker choice reaches
+   * here directly: picking Workspace/Full in the composer is the
+   * owner's explicit per-conversation grant, while a choice applied
+   * from the bot record was already narrowed by
+   * SessionManager.permissionChoiceFor/goRecordMode.
+   */
+  private goMode(): 'ask' | 'workspace' | 'full-access' {
+    if (this.scope) return 'ask'
+    return this.choice === 'workspace' || this.choice === 'full-access'
+      ? this.choice
+      : 'ask'
+  }
+
+  /**
    * Apply a new permission choice (BotSession). agy takes its mode
    * live: the value is written to the open session (config option or
    * set_mode, whichever surface the session exposed), and later turns
@@ -6025,7 +6042,12 @@ class AcpSession implements BotSession {
     this.choice = choice
     if (this.go) {
       // Only Workspace changes the CLI environment and tool inventory.
-      this.permissionDirty = !!this.workspace !== (!this.scope && choice === 'workspace')
+      // A scoped conversation is held at 'ask' here, at the one choke
+      // point every creation site applies through, so applying the
+      // bot record's mode to a side/scheduled session can never
+      // resurrect a Workspace or Full grant the constructor denied.
+      if (this.scope) this.choice = 'ask'
+      this.permissionDirty = !!this.workspace !== (this.goMode() === 'workspace')
       return
     }
     if (!this.child || this.launchedMode === null) return
@@ -6372,7 +6394,7 @@ class AcpSession implements BotSession {
     this.stderrTail = ''
     const dir = this.go ? goAccountHome(this.bot.account) : null
     if (this.go) this.permissionDirty = false
-    const roots = this.go && !this.scope && this.choice === 'workspace'
+    const roots = this.go && this.goMode() === 'workspace'
       ? resolveBoundProject(this.bot)?.externalReadDirs ?? [] : null
     this.workspaceRoots = JSON.stringify(roots)
     const workspace = this.workspace = roots
@@ -6790,7 +6812,7 @@ class AcpSession implements BotSession {
   }
 
   private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
-    const full = this.go && !this.scope && this.choice === 'full-access'
+    const full = this.go && this.goMode() === 'full-access'
     const ready = this.readyPromise
     const ok = ready ? await ready : false
     if (this.disposed || this.turnSettled) return
@@ -7095,10 +7117,25 @@ class AcpSession implements BotSession {
    * never auto-approved.
    */
   private handlePermissionRequest(params: unknown): Promise<unknown> {
-    if (this.workspace?.available) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
     const request = isRecord(params) ? params : {}
     const toolCall = isRecord(request['toolCall']) ? request['toolCall'] : {}
     const options = parseAcpOptions(request['options'])
+    if (this.workspace?.available) {
+      // Workspace access (issue #96): the dedicated MCP tools are
+      // the isolated path — the Seatbelt launcher re-checks scope,
+      // secrets and links at execution time, so a permission
+      // request that reaches the host for one of the registered
+      // workspace_<name> tools is answered allow-once instead of
+      // being cancelled into a retry loop. The registered list is
+      // shared with the CLI settings grant (goWorkspaceToolOnce /
+      // GO_WORKSPACE_TOOLS): an unregistered or merely similar
+      // workspace_* name is not answered here. Every other request
+      // is a builtin tool, which runs unsandboxed inside the CLI
+      // process: it stays cancelled, never parked as an approval.
+      const optionId = goWorkspaceToolOnce(this.sessionId, request, toolCall, options)
+      if (optionId) return Promise.resolve({ outcome: { outcome: 'selected', optionId } })
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    }
     const toolCallId =
       typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : ''
     if (!toolCallId || options.length === 0) {
@@ -8108,10 +8145,23 @@ export class SessionManager {
       ? this.permissionChoices.get(bot.name) : undefined
   }
 
+  /**
+   * The choice a bot record itself carries, for every site that
+   * applies the record to a live session (issue #96): a Go record
+   * resolves through goRecordMode, so a mode string without its
+   * explicit flag — however it reached this in-memory copy — can
+   * never re-grant Workspace or Full access at launch or resume.
+   * The composer's own pick is not a record choice and stays in
+   * permissionChoices (setPermissionChoice).
+   */
+  private recordPermissionChoice(bot: BotDefinition): PermissionChoice {
+    return bot.agent === 'opencode-go' ? goRecordMode(bot) : bot.permissionMode
+  }
+
   /** A main conversation's current permission choice. */
   permissionChoiceFor(bot: BotDefinition): PermissionChoice {
-    if (this.permissionOverrides.has(bot.name) && !this.hasPermissionOverride(bot)) return bot.permissionMode
-    if (bot.agent === 'opencode-go') return this.goHomeOverride(bot) ?? bot.permissionMode
+    if (this.permissionOverrides.has(bot.name) && !this.hasPermissionOverride(bot)) return this.recordPermissionChoice(bot)
+    if (bot.agent === 'opencode-go') return this.goHomeOverride(bot) ?? this.recordPermissionChoice(bot)
     return this.permissionChoices.get(bot.name) ?? bot.permissionMode
   }
 
@@ -8135,7 +8185,7 @@ export class SessionManager {
   clearPermissionChoice(bot: BotDefinition): void {
     this.permissionChoices.delete(bot.name)
     this.permissionOverrides.delete(bot.name)
-    this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+    this.sessions.get(bot.name)?.applyPermissionChoice?.(this.permissionChoiceFor(bot))
   }
 
   /**
@@ -8145,8 +8195,9 @@ export class SessionManager {
    */
   noteBotPermissionChanged(bot: BotDefinition): void {
     if (this.hasPermissionOverride(bot)) return
-    this.permissionChoices.set(bot.name, bot.permissionMode)
-    this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+    const choice = this.recordPermissionChoice(bot)
+    this.permissionChoices.set(bot.name, choice)
+    this.sessions.get(bot.name)?.applyPermissionChoice?.(choice)
   }
 
   /**
@@ -8158,7 +8209,7 @@ export class SessionManager {
   refreshPermissionChoices(bots: BotDefinition[]): void {
     for (const bot of bots) {
       if (this.hasPermissionOverride(bot)) continue
-      this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
+      this.sessions.get(bot.name)?.applyPermissionChoice?.(this.recordPermissionChoice(bot))
     }
   }
 

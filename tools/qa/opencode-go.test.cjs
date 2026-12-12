@@ -87,6 +87,22 @@ function fakeCli() {
         return finish('end_turn')
       }
       if (params.prompt[0].text === 'hold') return
+      const wsAsk = params.prompt[0].text.match(/workspace-ask(?:-(unknown|similar|ambiguous|question|othersession))?$/)
+      if (wsAsk) {
+        if (!workspace) process.exit(3)
+        const variant = wsAsk[1] || ''
+        const name = variant === 'unknown' ? 'workspace_unknown'
+          : variant === 'similar' ? 'workspace_read2'
+          : variant === 'question' ? 'question' : 'workspace_read'
+        const options = variant === 'ambiguous'
+          ? [{kind:'allow_once',name:'a',optionId:'a'},{kind:'allow_once',name:'b',optionId:'b'},{kind:'reject_once',name:'r',optionId:'r'}]
+          : ['allow_once','reject_once'].map(kind=>({kind,name:kind,optionId:kind}))
+        return send({id:77,method:'session/request_permission',
+          params:{sessionId:variant==='othersession'?'other-session':'sid',
+            toolCall:{toolCallId:'call-ws',name,title:'Read',kind:variant==='question'?'question':'read',
+            rawInput:{path:'doc.md'}},
+            options}})
+      }
       if (params.prompt[0].text.endsWith('askread') || params.prompt[0].text.endsWith('askoutside')) {
         const outside = params.prompt[0].text.endsWith('askoutside')
         return send({id:77,method:'session/request_permission',
@@ -366,6 +382,30 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     assert.equal(checked.result,'four reads verified')
     assert.deepEqual(prompts,[])
     assert.equal(trace().match(/policy .*/g).at(-1),'policy load workspace')
+    // Issue #96: the worker's dedicated workspace_* path answers
+    // allow-once at the host too, with no owner prompt parked.
+    const wsWorkerBefore=trace().length
+    settled=Promise.withResolvers()
+    await isolatedWorker.sendToWorker(bots.getBot(bot.name),runner.id,'workspace-ask')
+    const wsChecked=await settled.promise
+    assert.equal(wsChecked.status,'done',wsChecked.errorMessage)
+    assert.deepEqual(prompts,[])
+    assert.match(trace().slice(wsWorkerBefore),/allow_once/)
+    // Review follow-up: only the registered workspace_<name> list
+    // may be answered. Unregistered/similar names, ambiguous
+    // options, a question tool and another session's request all
+    // stay cancelled on the worker path too.
+    for (const scenario of ['workspace-ask-unknown','workspace-ask-similar',
+      'workspace-ask-ambiguous','workspace-ask-question','workspace-ask-othersession']) {
+      const before=trace().length
+      settled=Promise.withResolvers()
+      await isolatedWorker.sendToWorker(bots.getBot(bot.name),runner.id,scenario)
+      const result=await settled.promise
+      assert.equal(result.status,'done',scenario+' '+(result.errorMessage||''))
+      assert.deepEqual(prompts,[],scenario)
+      assert.match(trace().slice(before),/cancelled/,scenario)
+      assert.doesNotMatch(trace().slice(before),/allow_once/,scenario)
+    }
   }
   bots.updateBotWorkers(bot.name,definitions)
   const instructions = fs.readFileSync(managed ? join(dir, 'bots', bot.id, 'AGENTS.md') : join(bots.botDir(bot.name),'.manta-opencode','AGENTS.md'), 'utf8')
@@ -385,6 +425,11 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   assert.equal(manager.permissionChoiceFor(full),'ask')
   manager.clearPermissionChoice(full)
   assert.equal(manager.permissionChoiceFor(full),'full-access')
+  // Issue #96: a mode string without its explicit flag resolves to
+  // Ask through the record rule, however the in-memory record was
+  // produced — launch/resume re-application must not re-grant it.
+  assert.equal(manager.permissionChoiceFor({...full,goFullAccess:undefined}),'ask')
+  assert.equal(manager.permissionChoiceFor({...full,permissionMode:'workspace',goWorkspaceAccess:true,goFullAccess:true}),'ask')
   session=open()
   events.length=0
   session.send('ask')
@@ -407,6 +452,12 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   session.respondApproval(side.requestId,'deny')
   await next('turn_end')
   session.dispose()
+  // Issue #96: scoped creation sites apply the bot record's mode to
+  // the new session; a scoped Go session must stay at Ask anyway.
+  session=manager.createSession(full,e=>events.push(e),{threadId:'scoped-apply'})
+  session.applyPermissionChoice(full.permissionMode)
+  assert.equal(session.choice,'ask')
+  session.dispose()
   const restricted=bots.updateBotPermissionMode(bot.name,'workspace')
   assert.equal(workers.defaultWorkerDef(restricted).permissionMode,'ask')
   manager.setPermissionChoice(restricted,'workspace')
@@ -424,6 +475,41 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     await next('turn_end')
     assert.match(trace(),/policy load workspace[\s\S]*cancelled/)
     assert.ok(!events.some(e=>e.type==='approval_request'))
+  }
+  // Issue #96: in Workspace access a permission request for a
+  // dedicated workspace_* tool is answered allow-once by the host
+  // (the isolated launcher still re-checks scope at execution), so
+  // read/grep/edit/shell through the dedicated path never park an
+  // approval card; builtin requests stay cancelled (above).
+  events.length=0
+  const wsBefore=trace().length
+  session.send('workspace-ask')
+  await next('turn_end')
+  if (events.some(e=>e.type==='error')) {
+    assert.match(events.find(e=>e.type==='error').message,/Workspace access/)
+    assert.equal(events.filter(e=>e.type==='approval_request').length,0)
+  } else {
+    assert.ok(!events.some(e=>e.type==='approval_request'))
+    assert.match(trace().slice(wsBefore),/allow_once/)
+  }
+  // Review follow-up: unregistered workspace_* names, similar
+  // names, ambiguous options, a question tool and another
+  // session's request are never auto-answered on the home path
+  // either — each stays cancelled with no approval card.
+  for (const scenario of ['workspace-ask-unknown','workspace-ask-similar',
+    'workspace-ask-ambiguous','workspace-ask-question','workspace-ask-othersession']) {
+    events.length=0
+    const before=trace().length
+    session.send(scenario)
+    await next('turn_end')
+    if (events.some(e=>e.type==='error')) {
+      assert.match(events.find(e=>e.type==='error').message,/Workspace access/,scenario)
+      assert.equal(events.filter(e=>e.type==='approval_request').length,0,scenario)
+    } else {
+      assert.ok(!events.some(e=>e.type==='approval_request'),scenario)
+      assert.match(trace().slice(before),/cancelled/,scenario)
+      assert.doesNotMatch(trace().slice(before),/allow_once/,scenario)
+    }
   }
   session.applyPermissionChoice('ask')
   events.length=0
@@ -478,6 +564,29 @@ test('Go preambles are distinct from concise reports and requested literal repli
   }
 })
 
+test('Go record mode requires the exact explicit flag combination', () => {
+  const {goRecordMode} = require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-permission.ts')
+  assert.equal(goRecordMode({permissionMode:'workspace',goWorkspaceAccess:true}),'workspace')
+  assert.equal(goRecordMode({permissionMode:'full-access',goFullAccess:true}),'full-access')
+  for (const record of [
+    {permissionMode:'workspace'},
+    {permissionMode:'workspace',goWorkspaceAccess:true,goFullAccess:true},
+    {permissionMode:'workspace',goWorkspaceAccess:'true'},
+    {permissionMode:'workspace',goWorkspaceAccess:true,goFullAccess:false},
+    {permissionMode:'full-access'},
+    {permissionMode:'full-access',goFullAccess:true,goWorkspaceAccess:true},
+    {permissionMode:'full-access',goFullAccess:true,goWorkspaceAccess:false},
+    {permissionMode:'full-access',goFullAccess:'true'},
+    {permissionMode:'full',goFullAccess:true},
+    {permissionMode:'own'},
+    {permissionMode:'accept-edits'},
+    {permissionMode:'auto'},
+    {permissionMode:'ask',goWorkspaceAccess:true},
+    {permissionMode:'ask',goFullAccess:true},
+    {}
+  ]) assert.equal(goRecordMode(record),'ask',JSON.stringify(record))
+})
+
 test('Go only selects a unique allow-once for an ordinary tool in the active session', () => {
   const {goToolOnce}=require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-permission.ts')
   const call={toolCallId:'one',name:'read'}
@@ -491,4 +600,37 @@ test('Go only selects a unique allow-once for an ordinary tool in the active ses
   for(const fields of [{toolCallId:'interaction_1'},{name:'question'},{kind:'question'},{name:''}]) {
     assert.equal(decide({...call,...fields}),undefined)
   }
+})
+
+test('Go workspace answer requires an exact registered workspace tool name', () => {
+  const {GO_WORKSPACE_TOOLS,goWorkspaceToolOnce} =
+    require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-permission.ts')
+  // The shared list is the one opencode-workspace.ts grants.
+  assert.deepEqual([...GO_WORKSPACE_TOOLS],
+    ['read','list','grep','glob','write','edit','shell','diff','headless_check','headless_usage_check'])
+  const once={kind:'allow_once',optionId:'once'}
+  const reject={kind:'reject_once',optionId:'reject'}
+  const decide=(tool,options=[once,reject],sessionId='one')=>
+    goWorkspaceToolOnce('one',{sessionId},tool,options)
+  const call={toolCallId:'call-ws'}
+  // Every registered dedicated tool keeps its allow-once answer.
+  for (const name of GO_WORKSPACE_TOOLS) {
+    assert.equal(decide({...call,name:'workspace_'+name}),'once',name)
+  }
+  // Unregistered, merely similar, builtin and question names never do.
+  for (const name of ['workspace_unknown','workspace_read2','workspace_reads',
+    'workspace_','workspace_Read','Workspace_read','workspace_question',
+    'workspace_read ',' workspace_read','read','shell','question']) {
+    assert.equal(decide({...call,name}),undefined,name)
+  }
+  assert.equal(decide({...call,name:'workspace_read',kind:'question'}),undefined)
+  assert.equal(decide({...call,name:'workspace_read',toolCallId:'interaction_1'}),undefined)
+  // Another session, and ambiguous or missing allow-once choices, never do.
+  assert.equal(decide({...call,name:'workspace_read'},[once,reject],'other'),undefined)
+  assert.equal(decide({...call,name:'workspace_read'},[once,once]),undefined)
+  assert.equal(decide({...call,name:'workspace_read'},
+    [once,{kind:'allow_once',optionId:'second'},reject]),undefined)
+  assert.equal(decide({...call,name:'workspace_read'},[reject]),undefined)
+  assert.equal(decide({...call,name:'workspace_read'},
+    [{kind:'allow_always',optionId:'always'},reject]),undefined)
 })

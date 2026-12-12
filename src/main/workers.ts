@@ -1,7 +1,7 @@
 import { canConsumeLineageApproval, integrationSpecSha, shouldMintLineageApproval } from './integration-authorization'
 import { testPublicKey } from './integration-tests'
 import { goWorkspace } from './opencode-workspace'
-import { goToolOnce } from './opencode-permission'
+import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
 import { ensureWorktreeSetup } from './worktree-setup'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
@@ -1995,7 +1995,6 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') {
-          if (workspace?.available) return { outcome: { outcome: 'cancelled' } }
           // The bot session's flow in worker form
           // (AcpSession.handlePermissionRequest): a question request
           // rides the question channel; full mode (and accept-edits
@@ -2005,6 +2004,18 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
           const request = isRecord(params) ? params : {}
           const toolCall = isRecord(request['toolCall']) ? request['toolCall'] : {}
           const options = parseAcpOptions(request['options'])
+          if (workspace?.available) {
+            // Issue #96, the home session's workspace rule: a
+            // request for a registered dedicated workspace_<name>
+            // tool (the list shared with the CLI settings grant) is
+            // answered allow-once (the Seatbelt launcher re-checks
+            // scope and secrets at execution); an unregistered or
+            // similar workspace_* name, and every builtin, stays
+            // cancelled, never parked.
+            const optionId = goWorkspaceToolOnce(sessionId, request, toolCall, options)
+            if (optionId) return { outcome: { outcome: 'selected', optionId } }
+            return { outcome: { outcome: 'cancelled' } }
+          }
           const toolCallId =
             typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : ''
           if (!toolCallId || options.length === 0) {
@@ -3697,6 +3708,18 @@ export class WorkerManager {
     } = {}
   ): DispatchSummary {
     this.assertCapacity(bot, worker.depth)
+    // Issue #96: a Go definition resolves through the one record
+    // rule at dispatch, so a mode downgraded by a manual-resume or
+    // decision continuation (mode 'ask' over a definition still
+    // carrying an old grant flag) can never launch as Workspace or
+    // Full, and a flagless Workspace/Full definition launches as
+    // 'ask' instead of resurrecting a grant from its mode string.
+    if (def.agent === 'opencode-go') {
+      const mode = goRecordMode(def)
+      def = { ...def, permissionMode: mode }
+      if (mode !== 'workspace') delete def.goWorkspaceAccess
+      if (mode !== 'full-access') delete def.goFullAccess
+    }
     let brief = spec
     if (lineage.briefOverride !== undefined) {
       brief = lineage.briefOverride
@@ -3995,7 +4018,7 @@ export class WorkerManager {
         : undefined
       if (control.interrupted) throw new Error('Worker interrupted.')
       let goWorkspaceBase: RunOptions['goWorkspaceBase']
-      if (def.agent === 'opencode-go' && def.permissionMode === 'workspace' && def.goWorkspaceAccess === true) {
+      if (def.agent === 'opencode-go' && goRecordMode(def) === 'workspace') {
         // Missing or unverified Git ownership cannot be treated as a plain folder.
         goWorkspaceBase = scope ? await goWorkspaceIndex(scope).catch(() => null)
           : root || record.effectivePlacement === 'worktree' ? null : new Map()
@@ -4011,7 +4034,9 @@ export class WorkerManager {
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
-        permissionMode: def.agent === 'opencode-go' && def.goFullAccess !== true ? 'ask' : run.permissionMode,
+        permissionMode: def.agent === 'opencode-go'
+          ? (goRecordMode(def) === 'full-access' ? run.permissionMode : 'ask')
+          : run.permissionMode,
         beginCodexTurn: () => {
           const next = run.homeMode?.()
           // A turn override cannot safely change sandbox class.
