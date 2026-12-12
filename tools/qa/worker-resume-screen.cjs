@@ -38,6 +38,22 @@ function mocks() {
     task.id='expiring'
     task.finishedAt=new Date(Date.now()-4*3600_000+2500).toISOString()
   }
+  if(location.search==='?lineage'){
+    // #94: an explicit successor is running, so the original failure
+    // is history （失敗（再開中）), and a third failure whose lineage
+    // cannot be told apart reads 要確認 instead of a plain failure.
+    const d2={...task,id:'d2',status:'running',retryOf:'d1',continuedByTaskId:undefined,
+      errorMessage:undefined,task:'リリースノートの下書きを仕上げ直す'}
+    task.continuedByTaskId='d2'
+    tasks.push(d2)
+    const d3={...task,id:'d3',workerId:'wk-other',task:'翻訳の確認',
+      continuedByTaskId:undefined,needsConfirmation:true,finishedAt:new Date().toISOString()}
+    tasks.push(d3)
+    // The dock pill renders only when a worker row is dock-visible:
+    // d3's failure is dock-visible only through its own worker
+    // instance, so the mock lists it like the real store would.
+    extra.push({...d3,id:'wk-other',lastTask:d3,status:'idle',updatedAt:d3.finishedAt})
+  }
   const worker = () => ({...task,id:task.workerId,lastTask:tasks.at(-1),updatedAt:bot.createdAt,
     chat:{kind:'home'},status:tasks.length===1?'closed':tasks.at(-1).status==='failed'?'idle':'running',resumableTaskId:tasks.length===1?'d1':undefined})
   const handlers = {}
@@ -60,6 +76,7 @@ function mocks() {
     toolName:'Read',summary:'承認待ち',questions:[{question:'質問待ち',options:[],multiSelect:false}]
   }})
   window.showFailure = () => emit(task)
+  window.showDispatch = id => emit(tasks.find(entry=>entry.id===id))
   const data = {listBots:[bot],listItems:{items:[],corruptCount:0},getBotsEnabled:true,getPanelWidth:320,
     getSidebarWidth:220,getLanguage:{language:'ja',locale:'ja'},getChatPermission:'ask',getPermissionRules:[],
     getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getBotMemory:null,getMemoryUpkeep:null,
@@ -204,13 +221,24 @@ async function run() {
     assert.match(await pill.innerText(),/失敗 2 件/)
     assert.deepEqual(await clear.evaluateAll(nodes=>nodes.map(node=>node.dataset.clearFailure)),['limit-5','limit-6'])
     await shot('12-refill')
+    await page.goto('https://manta.invalid/index.html?lineage')
+    await page.locator('[data-worker-dock-pill]').waitFor()
+    await page.evaluate(()=>window.showDispatch('d1'))
+    card=page.locator('[data-dispatch-id=d1]')
+    await card.getByText('失敗（再開中）').waitFor()
+    assert.equal(await card.locator('[data-resume-task]').count(),0)
+    await card.locator('[data-dispatch-toggle]').click()
+    await card.getByText('App is quitting.').waitFor()
+    await page.evaluate(()=>window.showDispatch('d3'))
+    await page.locator('[data-dispatch-id=d3]').getByText('要確認').waitFor()
+    await shot('13-lineage')
     await page.goto('https://manta.invalid/index.html?expiry')
     await pill.waitFor()
     await pill.waitFor({state:'detached',timeout:5000})
     await shot('13-expired')
     assert.deepEqual(await page.evaluate(()=>window.calls),[])
     assert.deepEqual(errors,[])
-    console.log('PASS closed failure, list, double click, refusal, detail, start, individual and bulk clear, gate, restart, history, retry start, refailure, four-row limit, refill and timed expiry')
+    console.log('PASS closed failure, list, double click, refusal, detail, start, individual and bulk clear, gate, restart, history, retry start, refailure, four-row limit, refill, lineage latest-state and timed expiry')
   } catch(error) {
     if (page && !page.isClosed()) await shot('failure').catch(() => {})
     throw error

@@ -89,6 +89,7 @@ import {
 import type { ClaudeCanUseTool } from './claude-sdk'
 import { appendJournal, JournalIntegrityError, type JournalMessage } from './journal'
 import {
+  encodeDispatchChat,
   HOME_DISPATCH_CHAT,
   isDispatchChat,
   type DispatchChat
@@ -285,6 +286,14 @@ export interface DispatchRecord {
   interruptedByRestart?: boolean
   /** On an interrupted original: the continuation task that replaced it. */
   continuedByTaskId?: string
+  /**
+   * The boot settle could not tell whether a continuation started
+   * (a claimed resume with no continuation on disk, or a worker with
+   * more than one running record). The failure stays visible as
+   * 要確認 instead of a plain interruption; a manual resume, when
+   * eligible, still applies on top of it.
+   */
+  needsConfirmation?: boolean
   /**
    * The durable resume claim (batch L): written BEFORE the
    * continuation starts, so a crash inside the resume itself cannot
@@ -3645,7 +3654,7 @@ export class WorkerManager {
       const brief = decisions.map(decisionText).join('\n') +
         '\nContinue the original task from its current state. Do not repeat completed work.\n\n' + source.task
       this.beginTask(bot, { ...def, permissionMode }, worker, source.task, undefined, {
-        decisions, briefOverride: brief
+        decisions, retryOf: source.id, briefOverride: brief
       })
       return
     }
@@ -3684,6 +3693,35 @@ export class WorkerManager {
       }
     }
     return null
+  }
+
+  /**
+   * Record the reverse half of an explicit resume link (#94):
+   * `retryOf` on the continuation is written by beginTask itself, so
+   * a crash inside the resume can never lose the lineage forward;
+   * this stamps `continuedByTaskId` on a settled source the same
+   * way, first writer wins. Only a settled source of the same bot,
+   * project and conversation may be linked — an unrelated follow-up
+   * never passes a `retryOf`, so it never reaches here. The stamp is
+   * written silently: emitting the settled source here would read
+   * as that task settling again inside the continuation's start
+   * (surfaces derive the lineage from the continuation's `retryOf`
+   * and pick the stamp up on their next refresh).
+   */
+  private linkSourceContinuation(
+    bot: BotDefinition,
+    continuation: DispatchRecord,
+    sourceId: string
+  ): void {
+    if (sourceId === continuation.id) return
+    const source = readRecord(bot.name, sourceId)
+    if (!source || source.id !== sourceId || source.botId !== bot.id ||
+        source.status === 'running' || source.discarded || source.continuedByTaskId ||
+        source.projectPath !== continuation.projectPath) return
+    if (!isDispatchChat(source.chat) || !isDispatchChat(continuation.chat) ||
+        encodeDispatchChat(source.chat) !== encodeDispatchChat(continuation.chat)) return
+    source.continuedByTaskId = continuation.id
+    writeRecord(source)
   }
 
   /** Create the task record on a worker and start its run in the background. */
@@ -3790,6 +3828,11 @@ export class WorkerManager {
       workerStatus: 'running',
       at: record.createdAt
     })
+    // An explicit resume source inherits its link to this task at
+    // once (manual resume, CLI retry, decision continuation) — the
+    // source's failure becomes history from this moment, not a
+    // competing latest state.
+    if (lineage.retryOf) this.linkSourceContinuation(bot, record, lineage.retryOf)
     const control = new RunControl()
     // A torn-down run (interrupt, dispose) settles its parked
     // prompts at once: the worker's wait ends with its run.
@@ -4491,9 +4534,11 @@ export class WorkerManager {
    *   its workdir still exists, no decision gate is parked on it,
    *   and the bot is not paused;
    * - the original record settles as interrupted-then-continued and
-   *   names its continuation (`continuedByTaskId`) — nothing
-   *   vanishes silently, and a task that cannot resume is left for
-   *   the ordinary stale settle, which fails it in place.
+   *   names its continuation (`continuedByTaskId`), and the
+   *   continuation names its source (`retryOf`) — nothing vanishes
+   *   silently. A task that deterministically cannot resume settles
+   *   here as interrupted (#94); only capacity/depth refusals wait,
+   *   unclaimed, for a later boot.
    *
    * Runs at boot (index.ts) BEFORE the first listing settles stale
    * records the ordinary way.
@@ -4530,30 +4575,107 @@ export class WorkerManager {
     }
   }
 
-  /** Continue one interrupted task, or leave it for the stale settle. */
+  /**
+   * Continue one interrupted task, or settle it deterministically.
+   * A record that can never honestly continue (no worker, a stopped
+   * or discarded worker, no provider session, a gone workdir, a
+   * host operation, an already-continued continuation) settles here
+   * as interrupted — the same settle a listing would apply — instead
+   * of sitting `running` until some surface happens to list it. Two
+   * cases stay unsettled on purpose: a capacity/depth refusal (the
+   * claim must not burn, so a later boot can resume it — the throw
+   * propagates to the caller's per-record catch), and a claimed
+   * record whose continuation is on disk (settled below naming it).
+   * Where lineage cannot be told apart — a claim with no
+   * continuation found, or a worker that moved past this record —
+   * the settle is flagged `needsConfirmation` for the owner.
+   */
   private resumeOneInterrupted(bot: BotDefinition, record: DispatchRecord): void {
-    if (record.localIntegration || record.manualResume || record.restartClaimedAt) return
-    if (!record.workerId) return
+    if (record.restartClaimedAt) {
+      const named = record.continuedByTaskId
+        ? readRecord(bot.name, record.continuedByTaskId)
+        : null
+      const linked = named ??
+        (record.workerId
+          ? this.taskRecordsOf(bot.name, record.workerId).find((task) => task.retryOf === record.id)
+          : undefined)
+      // A continuation is on disk: settle naming it. None found: a
+      // corrupt continuation file reads the same as a missing one,
+      // so the lineage is indeterminate — never resume twice, and
+      // never leave the record running forever either.
+      this.settleStaleTask(bot.name, record, {
+        needsConfirmation: !linked, wakeBot: !linked, bot
+      })
+      return
+    }
+    if (record.localIntegration) {
+      // A host operation never wakes the bot as an agent failure.
+      this.settleStaleTask(bot.name, record, { bot })
+      return
+    }
+    if (record.manualResume) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
+    if (!record.workerId) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
     const worker = readInstance(bot.name, record.workerId)
-    if (!worker || worker.status === 'discarded') return
-    if (worker.stopped || (worker.latestTaskId && worker.latestTaskId !== record.id)) return
+    if (!worker || worker.status === 'discarded') {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
+    if (worker.stopped) {
+      // An explicit stop is the owner's state: settle, never wake.
+      this.settleStaleTask(bot.name, record, { bot })
+      return
+    }
+    if (worker.latestTaskId && worker.latestTaskId !== record.id) {
+      // The worker already has a newer latest task: this running
+      // record is an orphan of a broken invariant, not the task to
+      // resume. Settle it flagged for confirmation rather than
+      // guessing silently.
+      this.settleStaleTask(bot.name, record, {
+        needsConfirmation: true, wakeBot: true, bot
+      })
+      return
+    }
     if (this.decisions(bot, worker).length || this.pendingGateFor(bot.name, worker.id)?.taskId === record.id) {
       // This dispatch has no live provider. Let the decision continuation
       // take the restart slot instead of resuming the original without it.
-      this.settleStaleTask(bot.name, record)
+      this.settleStaleTask(bot.name, record, { bot })
       return
     }
-    if (bot.paused || record.restartContinuation || record.gateIds?.length) return
-    if (!worker.sessionId && !record.sessionId) return
-    if (!existsSync(worker.workdir)) return
-    if (this.pendingGateFor(bot.name, worker.id)) return
+    if (bot.paused) {
+      this.settleStaleTask(bot.name, record, { bot })
+      return
+    }
+    if (record.restartContinuation || record.gateIds?.length) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
+    if (!worker.sessionId && !record.sessionId) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
+    if (!existsSync(worker.workdir)) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
+    if (this.pendingGateFor(bot.name, worker.id)) {
+      this.settleStaleTask(bot.name, record, { wakeBot: true, bot })
+      return
+    }
     this.assertCapacity(bot, worker.depth)
-    // The durable claim goes first (Orca writes its claim before
-    // starting the resume): if the app dies inside this resume, the
-    // next launch settles the record instead of resuming it twice.
+    // Resolve the definition before the claim (a deleted definition
+    // must not burn the one resume), then the durable claim goes
+    // first (Orca writes its claim before starting the resume): if
+    // the app dies inside this resume, the next launch settles the
+    // record instead of resuming it twice.
+    const def = this.resolveWorkerDef(bot, worker)
     record.restartClaimedAt = new Date().toISOString()
     writeRecord(record)
-    const def = this.resolveWorkerDef(bot, worker)
     if (record.sessionId) worker.sessionId = record.sessionId
     worker.status = 'running'
     writeInstance(worker)
@@ -4564,6 +4686,10 @@ export class WorkerManager {
       record.task
     const continuation = this.beginTask(bot, def, worker, record.task, undefined, {
       restartContinuation: true,
+      // The continuation names its source (T3 Code's
+      // restartContinuationOfRunId): the link survives even if the
+      // app dies before the source settle below is written.
+      retryOf: record.id,
       briefOverride: brief,
       ...(record.sentBy ? { sentBy: record.sentBy } : {})
     })
@@ -4886,10 +5012,30 @@ export class WorkerManager {
     }
   }
 
-  private settleStaleTask(botName: string, record: DispatchRecord): void {
+  /**
+   * Settle an interrupted record as failed, once. `wakeBot` mirrors
+   * the live settle path for bot-origin tasks (#94 board audit): a
+   * task the bot dispatched that dies with the app must still wake
+   * the bot — otherwise the bot's board item stays In progress with
+   * nothing running under it. Deliberate states never wake: a
+   * paused bot, a stopped/discarded worker, a host integration, or
+   * a settle whose continuation/decision machinery owns the wake.
+   * The item's own status stays manual either way — the wake only
+   * tells the bot, it never rewrites the item.
+   */
+  private settleStaleTask(
+    botName: string,
+    record: DispatchRecord,
+    opts: {
+      needsConfirmation?: boolean
+      wakeBot?: boolean
+      bot?: BotDefinition | null
+    } = {}
+  ): void {
     record.status = 'failed'
     record.finishedAt = new Date().toISOString()
     record.interruptedByRestart = true
+    if (opts.needsConfirmation) record.needsConfirmation = true
     record.errorMessage = t('アプリの再起動で中断されました。')
     record.failure = { kind: 'unknown' }
     writeRecord(record)
@@ -4902,6 +5048,19 @@ export class WorkerManager {
       at: record.finishedAt
     })
     this.emit(record)
+    if (opts.wakeBot && record.origin === 'bot' && !record.localIntegration &&
+        record.workerId) {
+      const bot = opts.bot ?? getBot(botName)
+      const worker = bot ? readInstance(botName, record.workerId) : null
+      if (bot && !bot.paused && worker && worker.botId === bot.id &&
+          worker.status !== 'discarded' && !worker.stopped) {
+        try {
+          this.hooks.onBotTaskSettled?.(bot, worker, toSummary(record))
+        } catch {
+          // A failing wake hook must not lose the settle.
+        }
+      }
+    }
   }
 
   /**
@@ -4912,17 +5071,17 @@ export class WorkerManager {
   private settleStaleTasks(botName: string): void {
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return
+    const bot = getBot(botName)
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
       if (!record) continue
       if (record.status !== 'running') continue
       if (this.liveRuns.has(this.key(botName, record.id))) continue
-      this.settleStaleTask(botName, record)
+      this.settleStaleTask(botName, record, { wakeBot: true, bot })
     }
     // A stale settle can free a worker whose owner briefs were
     // queued behind the lost run (batch AF): start the head brief.
-    const bot = getBot(botName)
     if (bot) {
       for (const worker of listInstanceRecords(botName)) {
         if (worker.queuedBriefs?.length) {
@@ -4967,7 +5126,7 @@ export class WorkerManager {
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     for (const record of records) {
       if (record.status === 'running' && !this.liveRuns.has(this.key(botName, record.id))) {
-        this.settleStaleTask(botName, record)
+        this.settleStaleTask(botName, record, { wakeBot: true, bot: getBot(botName) })
       }
     }
     const summaries = [...records.map(toSummary), ...markers]

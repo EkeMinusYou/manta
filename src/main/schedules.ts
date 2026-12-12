@@ -211,6 +211,13 @@ export interface ScheduleRunRecord {
   threadId?: string
   /** This record's run was a post-restart continuation (batch L). */
   restartContinuation?: boolean
+  /**
+   * On a continuation record: the `firedAt` of the interrupted run
+   * it continues (#94 — the explicit resume source, so the pair
+   * reads as one case in history instead of a bare failure and an
+   * unrelated-looking run).
+   */
+  continuedFromFiredAt?: string
 }
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -1011,6 +1018,10 @@ function scanRunHistory(path: string): { records: ScheduleRunRecord[]; corruptCo
           : {}),
         ...(parsed['restartContinuation'] === true
           ? { restartContinuation: true }
+          : {}),
+        ...(typeof parsed['continuedFromFiredAt'] === 'string' &&
+        parsed['continuedFromFiredAt']
+          ? { continuedFromFiredAt: parsed['continuedFromFiredAt'] }
           : {})
       })
     } else {
@@ -1064,6 +1075,8 @@ interface PendingRun {
   threadId: string
   /** This run is a post-restart continuation (batch L). */
   restartContinuation?: boolean
+  /** On a continuation: the interrupted run's `firedAt` (#94). */
+  continuedFromFiredAt?: string
   /** Where the run's result is delivered, as fired (batch AH). */
   resultsTo: 'chat' | 'none'
 }
@@ -1231,7 +1244,8 @@ export class Scheduler {
                 '[アプリの再起動で中断された実行の継続]\n' +
                 '前回の実行はアプリの再起動で中断されました。途中までの状態を確認し、残りを実行してください。\n\n元の指示:\n' +
                 schedule.prompt,
-              restartContinuation: true
+              restartContinuation: true,
+              continuedFromFiredAt: interruptedAt
             })
           }
         }
@@ -1448,7 +1462,11 @@ export class Scheduler {
     slot: Date,
     now: Date,
     manual = false,
-    opts: { promptOverride?: string; restartContinuation?: boolean } = {}
+    opts: {
+      promptOverride?: string
+      restartContinuation?: boolean
+      continuedFromFiredAt?: string
+    } = {}
   ): void {
     if (!manual) {
       schedule.lastRunAt = now.toISOString()
@@ -1480,7 +1498,10 @@ export class Scheduler {
       slotAt: slot.toISOString(),
       threadId,
       resultsTo: schedule.resultsTo ?? 'chat',
-      ...(opts.restartContinuation ? { restartContinuation: true } : {})
+      ...(opts.restartContinuation ? { restartContinuation: true } : {}),
+      ...(opts.continuedFromFiredAt
+        ? { continuedFromFiredAt: opts.continuedFromFiredAt }
+        : {})
     })
     writeSchedules(bot.name, schedules)
     this.emit(bot.name, schedules)
@@ -1518,7 +1539,10 @@ export class Scheduler {
       status: outcome,
       ...(outcome === 'cancelled' ? { detail: t('所有者が取り消しました。') } : {}),
       threadId: run.threadId,
-      ...(run.restartContinuation ? { restartContinuation: true } : {})
+      ...(run.restartContinuation ? { restartContinuation: true } : {}),
+      ...(run.continuedFromFiredAt
+        ? { continuedFromFiredAt: run.continuedFromFiredAt }
+        : {})
     })
     const schedules = listSchedules(run.botName)
     const schedule = schedules.find((s) => s.id === run.scheduleId)

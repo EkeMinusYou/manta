@@ -534,6 +534,7 @@ import type {
 import { RegisteredProjects } from '@renderer/components/RegisteredProjects'
 import { dockFailures, FAILURE_PREFIX } from './lib/worker-failures'
 import { mergeDispatches, reconcileProgress, recoveredDispatches } from './lib/worker-progress'
+import { dispatchLineageStates } from './lib/worker-lineage'
 
 /**
  * A bot template the creation dialog can seed from (G14). Orca's
@@ -4918,6 +4919,12 @@ function placementLabel(placement: WorkerPlacement): string {
  */
 function WorkerCard(props: {
   recovered: boolean
+  /** An explicit successor is still running (#94): history, not the latest state. */
+  resuming?: boolean
+  /** The latest explicit successor already failed (#94): its card carries the failure. */
+  superseded?: boolean
+  /** The lineage cannot be told apart (#94): ask the owner to confirm. */
+  indeterminate?: boolean
   reports?: string[]
   dispatch: DispatchSummary
   /** The dispatch account as the owner names it (batch W): display label or slug. */
@@ -4932,7 +4939,11 @@ function WorkerCard(props: {
     dispatch.status === 'running'
       ? translate('実行中')
       : dispatch.status === 'failed'
-        ? props.recovered ? translate('失敗（後続の依頼は成功）') : translate('失敗')
+        ? props.recovered ? translate('失敗（後続の依頼は成功）')
+          : props.resuming ? translate('失敗（再開中）')
+          : props.superseded ? translate('失敗（後続も失敗）')
+          : props.indeterminate ? translate('要確認')
+          : translate('失敗')
         : translate('完了')
   return (
     <div
@@ -4947,7 +4958,7 @@ function WorkerCard(props: {
         {dispatch.status === 'running' && (
           <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin" />
         )}
-        {dispatch.status === 'failed' && !props.recovered && (
+        {dispatch.status === 'failed' && !props.recovered && !props.resuming && !props.superseded && (
           <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
             <X className="size-1.5 text-white" strokeWidth={3.5} />
           </span>
@@ -4985,7 +4996,7 @@ function WorkerCard(props: {
                 'max-w-[70%] shrink-0 truncate rounded-full px-1.5 py-0.5 text-xs',
                 dispatch.status === 'running' ? 'bg-primary/10 text-primary'
                   : dispatch.status === 'done' ? 'bg-status-success/10 text-status-success'
-                    : props.recovered ? 'bg-muted text-muted-foreground'
+                    : props.recovered || props.resuming || props.superseded ? 'bg-muted text-muted-foreground'
                       : 'bg-destructive/10 text-destructive'
               )}
             >
@@ -8783,6 +8794,7 @@ function BotPanel(props: {
     }
   ]
   const recovered = recoveredDispatches(props.dispatches)
+  const lineage = dispatchLineageStates(props.dispatches)
   const dispatches = [...props.dispatches].sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
   )
@@ -9246,13 +9258,20 @@ function BotPanel(props: {
               {dispatches.map((dispatch) => (
                 <div key={dispatch.id} className="flex items-center gap-1 [&>button:first-child]:min-w-0 [&>button:first-child]:flex-1">
                   <PanelRow
-                    glyph={recovered.has(dispatch.id)
+                    glyph={recovered.has(dispatch.id) || lineage.resuming.has(dispatch.id) ||
+                      lineage.superseded.has(dispatch.id)
                       ? <History className="size-3.5 text-muted-foreground" />
                       : dispatchGlyph(dispatch.status)}
                     title={dispatch.task}
                     detail={recovered.has(dispatch.id)
                       ? `${translate('失敗（後続の依頼は成功）')} · ${dispatch.workerName} · ${dispatch.projectName}`
-                      : `${dispatch.workerName} · ${dispatch.projectName}`}
+                      : lineage.resuming.has(dispatch.id)
+                        ? `${translate('失敗（再開中）')} · ${dispatch.workerName} · ${dispatch.projectName}`
+                        : lineage.superseded.has(dispatch.id)
+                          ? `${translate('失敗（後続も失敗）')} · ${dispatch.workerName} · ${dispatch.projectName}`
+                          : lineage.indeterminate.has(dispatch.id)
+                            ? `${translate('要確認')} · ${dispatch.workerName} · ${dispatch.projectName}`
+                            : `${dispatch.workerName} · ${dispatch.projectName}`}
                     trailing={relativeAge(
                       Date.parse(dispatch.finishedAt ?? dispatch.createdAt)
                     )}
@@ -19492,6 +19511,7 @@ function AutomationsView(props: {
                         {scheduleRunStatusLabel(run.status)}
                         {run.finishedAt &&
                           ` · ${formatElapsedDuration(new Date(run.firedAt).getTime(), new Date(run.finishedAt).getTime())}`}
+                        {run.restartContinuation && ` · ${translate('再起動後の継続')}`}
                         {run.detail && ` · ${run.detail}`}
                       </div>
                     </div>
@@ -22875,6 +22895,7 @@ export default function App(): React.JSX.Element {
     return () => clearInterval(timer)
   }, [progressBot, currentDispatches, checkProgress])
   const recovered = useMemo(() => recoveredDispatches(currentDispatches), [currentDispatches])
+  const lineage = useMemo(() => dispatchLineageStates(currentDispatches), [currentDispatches])
   const dispatchById = new Map(currentDispatches.map((entry) => [entry.id, entry]))
   const currentSchedules = current ? (schedules[current.name] ?? []) : []
   const schedModelOptions = [
@@ -27329,6 +27350,11 @@ export default function App(): React.JSX.Element {
                                   ? translate('一時停止のためスキップ')
                                   : translate('アプリ停止中に経過')}
                         </span>
+                        {run.restartContinuation && (
+                          <span className="text-muted-foreground">
+                            {translate('再起動後の継続')}
+                          </span>
+                        )}
                       </>
                     )}
                     {run.threadId && (
@@ -30692,6 +30718,9 @@ export default function App(): React.JSX.Element {
                         <WorkerCard
                           key={dispatch.id}
                           recovered={recovered.has(dispatch.id)}
+                          resuming={lineage.resuming.has(dispatch.id)}
+                          superseded={lineage.superseded.has(dispatch.id)}
+                          indeterminate={lineage.indeterminate.has(dispatch.id)}
                           dispatch={dispatch}
                           reports={merged?.reports}
                           accountLabel={accountLabel(dispatch.agent, dispatch.account)}

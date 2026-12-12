@@ -129,6 +129,7 @@ export interface AutomationRunLike {
   detail?: string
   threadId?: string
   restartContinuation?: boolean
+  continuedFromFiredAt?: string
 }
 
 export interface AutomationRunListingLike {
