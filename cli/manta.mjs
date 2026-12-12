@@ -28,7 +28,8 @@ const SOCKET_PATH = join(MANTA_HOME, 'manta.sock')
 const RPC_TIMEOUT_MS = 120_000
 
 const USAGE = `Usage:
-  manta orchestration worker-start --worker <definition> [--project <name-or-path>] --spec <text> | --spec-file <file> [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>]
+  manta orchestration worker-start [--worker <definition>] (--spec <text> | --spec-file <file>) [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>]
+    Runs in the bot's bound project. Omit --worker to use default (the bot's agent, account and permissions unless a definition named default exists).
   manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt]
   manta orchestration worker-list
   manta orchestration worker-read --worker <id> [--task <task-id>]
@@ -620,11 +621,14 @@ async function main() {
   }
   switch (command) {
     case 'worker-start': {
+      if ([...flags.keys()].some((key) => key === 'project' || key.startsWith('project='))) {
+        fail("--project is no longer supported. Workers run in the bot's bound project.")
+      }
+      const workerName = flags.has('worker') ? requiredFlag(flags, 'worker', USAGE) : undefined
       const spec = readTextArg(flags, 'spec', 'spec-file', USAGE)
       const result = await rpc('worker.start', {
         botId,
-        workerName: requiredFlag(flags, 'worker', USAGE),
-        project: flagText(flags, 'project'),
+        workerName,
         spec,
         oneShot: flags.has('one-shot'),
         model: flagText(flags, 'model'),

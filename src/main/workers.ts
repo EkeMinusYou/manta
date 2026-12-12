@@ -1,4 +1,7 @@
 import { t } from './i18n'
+import {
+  createWorkerTree, offerLocalCommit, verifyWorkerTree, workerTreeMaintenance
+} from './worker-git'
 import { sliceAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -800,20 +803,26 @@ function toSummary(record: DispatchRecord): DispatchSummary {
 
 const execFileAsync = promisify(execFile)
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    maxBuffer: 4 * 1024 * 1024
-  })
-  return stdout
-}
-
-/** The top level of the git repository a folder belongs to, or null. */
-async function gitRepoRoot(path: string): Promise<string | null> {
+/** Only a positive non-repository diagnosis permits in-place execution. */
+async function gitRepoRoot(project: ProjectRef): Promise<string | null> {
   try {
-    const out = await git(path, ['rev-parse', '--show-toplevel'])
-    return out.trim() || null
-  } catch {
-    return null
+    const { stdout } = await execFileAsync('/usr/bin/git', ['-C', project.path, 'rev-parse', '--show-toplevel'], {
+      env: {
+        PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES
+      }
+    })
+    const root = stdout.trimEnd()
+    if (!root) throw new Error('Git returned no repository root.')
+    return root
+  } catch (err) {
+    if (
+      project.kind === 'folder' &&
+      isRecord(err) && err.code === 128 &&
+      typeof err.stderr === 'string' && /^fatal: not a git repository \(/m.test(err.stderr) &&
+      !existsSync(join(project.path, '.git'))
+    ) return null
+    throw err
   }
 }
 
@@ -2181,7 +2190,8 @@ function workerBriefText(
   bot: BotDefinition,
   worker: WorkerInstance,
   record: DispatchRecord,
-  brief: string
+  brief: string,
+  commitInstruction?: string
 ): string {
   const launcher = join(botDir(bot.name), 'manta')
   const depth = worker.depth ?? 1
@@ -2191,6 +2201,12 @@ function workerBriefText(
       `Your working folder is ${record.workdir}. The bot's command line is ${launcher} ` +
       '(it talks to the Manta app as the bot).]'
   ]
+  if (record.effectivePlacement === 'worktree') {
+    lines.push(
+      'Manta prepared this dedicated worktree. Work here. Do not create another worktree, change branches, run git add/commit, push or merge.',
+      commitInstruction ?? 'Host local commits are unavailable for this run. Leave changes in this worktree and report them.'
+    )
+  }
   if (depth < maxDepth) {
     lines.push(
       `You may delegate a sub-piece to a helper worker: \`${launcher} orchestration worker-start [--worker <definition>] --spec "<brief>"\` (without \`--worker\`, the helper runs on the bot's default worker). ` +
@@ -2610,12 +2626,13 @@ export class WorkerManager {
   }
 
   private resolveWorkerDef(bot: BotDefinition, workerName: string): WorkerDefinition {
-    const worker = bot.workers.find((candidate) => candidate.name === workerName)
+    const name = workerName || DEFAULT_WORKER_NAME
+    const worker = bot.workers.find((candidate) => candidate.name === name)
     if (worker) return worker
     // The reserved default name (and an empty name from a caller that
     // picked nothing) resolves to the derived default — a defined
     // worker literally named 'default' wins above, by the find.
-    if (workerName === DEFAULT_WORKER_NAME || workerName === '') {
+    if (name === DEFAULT_WORKER_NAME) {
       return this.defaultWorkerDef(bot)
     }
     throw new Error(`Unknown worker: ${workerName}`)
@@ -2672,7 +2689,8 @@ export class WorkerManager {
     options: StartWorkerOptions
   ): { worker: WorkerSummary; task?: DispatchSummary; gate?: DecisionGate } {
     const spec = this.validateTask(options.task)
-    if (options.retryOf) return this.startRetry(bot, options, spec)
+    const project = this.resolveProject(bot, options.project)
+    if (options.retryOf) return this.startRetry(bot, options, spec, project)
     // Nesting (batch K, F2): a start from inside a worker run nests
     // under that worker, one level deeper, up to the host's cap.
     let parentWorker: WorkerInstance | null = null
@@ -2691,7 +2709,6 @@ export class WorkerManager {
       }
     }
     const def = this.resolveWorkerDef(bot, options.workerName)
-    const project = this.resolveProject(bot, options.project)
     this.assertCapacity(bot.name)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
@@ -2746,7 +2763,8 @@ export class WorkerManager {
   private startRetry(
     bot: BotDefinition,
     options: StartWorkerOptions,
-    spec: string
+    spec: string,
+    project: ProjectRef
   ): { worker: WorkerSummary; task: DispatchSummary } {
     const source = readRecord(bot.name, options.retryOf!)
     if (!source || !source.workerId) {
@@ -2765,6 +2783,9 @@ export class WorkerManager {
       throw new Error(
         `The worker of dispatch ${source.id} was discarded (its worktree is gone); start a new worker instead.`
       )
+    }
+    if (sourceWorker.projectPath !== project.path) {
+      throw new Error('The original workspace is outside the current bound project. Start a new worker.')
     }
     const def = this.resolveWorkerDef(bot, sourceWorker.workerName)
     this.assertCapacity(bot.name)
@@ -2805,8 +2826,7 @@ export class WorkerManager {
         : {}),
       ...(options.keepOpen || sourceWorker.keepOpen ? { keepOpen: true } : {}),
       status: 'running',
-      // The workspace already exists (taskCount > 0 keeps runTask
-      // from cutting a second worktree); no sessionId — fresh session.
+      // Inherit the task history. Only a prepared worktree can be reused.
       taskCount: sourceWorker.taskCount,
       createdAt: now,
       updatedAt: now
@@ -3093,7 +3113,7 @@ export class WorkerManager {
     return toSummary(record)
   }
 
-  /** Prepare the execution context (first task only), run the task, settle the records. */
+  /** Verify or prepare the workspace before every agent launch. */
   private async runTask(
     bot: BotDefinition,
     def: WorkerDefinition,
@@ -3105,48 +3125,52 @@ export class WorkerManager {
     brief: string
   ): Promise<void> {
     try {
-      if (worker.taskCount === 0) {
-        const root = await gitRepoRoot(record.projectPath)
-        if (root) {
-          // Repository work always cuts a fresh worktree (DESIGN.md §7).
-          // `current` cannot take effect for a repository; it resolves to
-          // new-top-level, and the record keeps both the requested and
-          // the effective placement.
-          const child = def.placement === 'new-child'
-          const base = child
-            ? join(botDir(bot.name), 'worktrees')
-            : join(mantaHome(), 'worktrees', bot.id)
-          mkdirSync(base, { recursive: true })
-          const workdir = join(base, worker.id)
-          const branch = `manta/${bot.name}/${worker.id}`
-          // A previous run of this worker may have cut the tree and
-          // then died with the app before its first settle (batch L
-          // restart resume re-enters here): an existing tree is the
-          // worker's, not a collision.
-          if (!existsSync(workdir)) {
-            // The project's base ref (batch R; Orca's §18
-            // `worktreeBaseRef`) names where the tree is cut from;
-            // absent, the project's current HEAD — the default the
-            // host always used.
-            const bound = resolveBoundProject(bot)
-            const baseRef =
-              bound && bound.path === record.projectPath
-                ? (bound.worktreeBaseRef ?? 'HEAD')
-                : 'HEAD'
-            await git(root, ['worktree', 'add', '-b', branch, workdir, baseRef])
-          }
-          worker.workdir = workdir
-          worker.branch = branch
-          worker.repoRoot = root
-          worker.effectivePlacement = 'worktree'
-          record.workdir = workdir
-          record.branch = branch
-          record.repoRoot = root
-          record.effectivePlacement = 'worktree'
-          writeInstance(worker)
-          writeRecord(record)
-          this.emit(record)
+      // A follow-up, gate or restart can outlive the original binding.
+      const project = this.resolveProject(bot, undefined)
+      if (project.path !== record.projectPath) {
+        throw new Error('This worker belongs to a different project. Start a new worker.')
+      }
+      // Failed setup also settles a task. taskCount cannot prove readiness.
+      const root = await gitRepoRoot(project)
+      if (worker.effectivePlacement === 'worktree') {
+        if (!root) throw new Error('The worker repository is no longer available.')
+        await verifyWorkerTree(root, worker.workdir)
+      } else if (root) {
+        // Repository work always cuts a fresh worktree (DESIGN.md §7).
+        // `current` cannot take effect for a repository; it resolves to
+        // new-top-level, and the record keeps both the requested and
+        // the effective placement.
+        const child = def.placement === 'new-child'
+        const base = child
+          ? join(botDir(bot.name), 'worktrees')
+          : join(mantaHome(), 'worktrees', bot.id)
+        mkdirSync(base, { recursive: true })
+        const workdir = join(base, worker.id)
+        // The stable folder slug is safe in Git refs even after a display rename.
+        const branch = `manta/${bot.folder}/${worker.id}`
+        // A previous run of this worker may have cut the tree and
+        // then died with the app before its first settle (batch L
+        // restart resume re-enters here). Verify it before reuse.
+        if (!existsSync(workdir)) {
+          // The project's base ref (batch R; Orca's §18
+          // `worktreeBaseRef`) names where the tree is cut from;
+          // absent, the project's current HEAD — the default the
+          // host always used.
+          const baseRef = project.worktreeBaseRef ?? 'HEAD'
+          await createWorkerTree(root, workdir, branch, baseRef)
         }
+        await verifyWorkerTree(root, workdir, branch)
+        worker.workdir = workdir
+        worker.branch = branch
+        worker.repoRoot = root
+        worker.effectivePlacement = 'worktree'
+        record.workdir = workdir
+        record.branch = branch
+        record.repoRoot = root
+        record.effectivePlacement = 'worktree'
+        writeInstance(worker)
+        writeRecord(record)
+        this.emit(record)
       }
       // The registered project's environment (batch L, F8): literal
       // values plus Keychain secrets, resolved here in main and
@@ -3156,12 +3180,7 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      const boundForEnv = resolveBoundProject(bot)
-      const project =
-        boundForEnv && boundForEnv.path === record.projectPath
-          ? boundForEnv
-          : null
-      if (project && (project.env || project.secrets)) {
+      if (project.env || project.secrets) {
         const resolved = await resolveProjectEnv(project)
         projectEnv = resolved.env
         for (const note of resolved.notes) {
@@ -3174,6 +3193,13 @@ export class WorkerManager {
           })
         }
       }
+      const ticket = root && record.branch && project.path === root && worker.botId === bot.id
+        ? await offerLocalCommit({
+            home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
+            worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
+            child: worker.placement === 'new-child'
+          })
+        : undefined
       const text = await runWorkerOnce({
         agent: def.agent,
         account: def.account,
@@ -3181,7 +3207,7 @@ export class WorkerManager {
         permissionMode: def.permissionMode,
         cwd: record.workdir,
         projectEnv,
-        task: workerBriefText(bot, worker, record, brief),
+        task: workerBriefText(bot, worker, record, brief, ticket?.instruction),
         botName: bot.name,
         taskId: record.id,
         workerId: worker.id,
@@ -3205,9 +3231,14 @@ export class WorkerManager {
           { kind: 'unknown' }
         )
       }
+      const result = ticket ? (await ticket.finish(text, () => {
+        const current = getBotById(bot.id)
+        const bound = current && resolveBoundProject(current)
+        return !control.interrupted && bound?.ref === project.ref && bound.path === root &&
+          this.liveRuns.get(this.key(bot.name, record.id))?.control === control
+      })).trim() : text.trim()
       record.status = 'done'
       record.finishedAt = new Date().toISOString()
-      const result = text.trim()
       if (result.length <= RESULT_INLINE_CAP) {
         record.result = result
       } else {
@@ -3351,7 +3382,7 @@ export class WorkerManager {
     }
     let status: string
     try {
-      status = await git(worker.workdir, ['status', '--porcelain'])
+      status = await workerTreeMaintenance(worker.workdir, ['status', '--porcelain'])
     } catch {
       keep(t('作業ツリーの状態を確認できなかったため残しました。'))
       return
@@ -3361,7 +3392,7 @@ export class WorkerManager {
       return
     }
     try {
-      await git(worker.repoRoot, ['worktree', 'remove', worker.workdir])
+      await workerTreeMaintenance(worker.repoRoot, ['worktree', 'remove', worker.workdir])
     } catch {
       keep(t('作業ツリーを削除できなかったため残しました。'))
       return
@@ -3754,14 +3785,14 @@ export class WorkerManager {
     }
     if (worker.effectivePlacement === 'worktree' && worker.repoRoot) {
       try {
-        await git(worker.repoRoot, ['worktree', 'remove', '--force', worker.workdir])
+        await workerTreeMaintenance(worker.repoRoot, ['worktree', 'remove', '--force', worker.workdir])
       } catch {
         // Already gone (removed by hand, or the repo moved): the branch
         // cleanup below still applies, and the discard still records.
       }
       if (worker.branch) {
         try {
-          await git(worker.repoRoot, ['branch', '-D', worker.branch])
+          await workerTreeMaintenance(worker.repoRoot, ['branch', '-D', worker.branch])
         } catch {
           // A branch that is already gone needs nothing.
         }
@@ -3987,14 +4018,14 @@ export class WorkerManager {
       throw new Error('The worker is still running; wait for it to finish before discarding.')
     }
     try {
-      await git(record.repoRoot, ['worktree', 'remove', '--force', record.workdir])
+      await workerTreeMaintenance(record.repoRoot, ['worktree', 'remove', '--force', record.workdir])
     } catch {
       // Already gone (removed by hand, or the repo moved): the branch
       // cleanup below still applies, and the discard still records.
     }
     if (record.branch) {
       try {
-        await git(record.repoRoot, ['branch', '-D', record.branch])
+        await workerTreeMaintenance(record.repoRoot, ['branch', '-D', record.branch])
       } catch {
         // A branch that is already gone needs nothing.
       }
