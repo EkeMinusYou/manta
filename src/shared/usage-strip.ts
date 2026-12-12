@@ -34,6 +34,16 @@
  * The used/remaining transform and the bar tones stay in
  * usage-display.ts (batch AQ/AY); this module only decides WHICH
  * windows stand in the strip and what they are called.
+ *
+ * Manta-only addition (owner request, 2026-12-12): Orca has no
+ * per-pool visibility toggle — its nearest equivalents are the
+ * verbose/compact mode, the used/remaining choice, and the
+ * free-form status-bar usage template. Manta lets the owner hide
+ * Antigravity's Claude/GPT pool ("Claude and GPT models") from the
+ * bottom strip alone (BENCHMARK §63): the Gemini pool, every other
+ * provider, the popover/details listings (usageWindowSections,
+ * untouched here), and the headline's rollup windows are unaffected.
+ * The preference defaults to showing the pool.
  */
 
 /** The window fields the strip reads (main/usage's UsageWindow shape). */
@@ -59,6 +69,35 @@ function isPoolWindow(window: UsageStripWindow): boolean {
   return typeof window.group === 'string' && window.group.length > 0
 }
 
+/** The Antigravity pool group the owner can hide from the bottom strip. */
+export const ANTIGRAVITY_CLAUDE_GPT_POOL_GROUP = 'Claude and GPT models'
+
+/** The Claude/GPT pool shows unless the owner turned it off (the factory default is shown). */
+export const DEFAULT_SHOW_ANTIGRAVITY_CLAUDE_GPT_POOL = true
+
+export function normalizeShowAntigravityClaudeGptPool(value: unknown): boolean {
+  return value !== false
+}
+
+/**
+ * Whether a window is an Antigravity Claude/GPT pool bucket. Matched
+ * on the pool group's shortened label ("Claude/GPT"), so the raw
+ * group agy names ("Claude and GPT models") and any already-short
+ * spelling are the same pool.
+ */
+export function isAntigravityClaudeGptPoolWindow(window: UsageStripWindow): boolean {
+  return (
+    isPoolWindow(window) &&
+    shortenUsagePoolGroup(window.group as string) === 'Claude/GPT'
+  )
+}
+
+/** The strip options the Claude/GPT pool visibility preference drives. */
+export interface UsageStripPoolVisibility {
+  /** False hides the Claude/GPT pool; anything else (incl. absent) shows it. */
+  showClaudeGptPool?: boolean
+}
+
 /**
  * The strip's headline window (Orca's getUsageHeadlineSection as
  * the status bar calls it, scope 'all'): Antigravity prefers its
@@ -70,7 +109,8 @@ function isPoolWindow(window: UsageStripWindow): boolean {
  */
 export function usageStripHeadline(
   provider: string,
-  windows: readonly UsageStripWindow[]
+  windows: readonly UsageStripWindow[],
+  options?: UsageStripPoolVisibility
 ): UsageStripWindow | null {
   const pick = (pool: readonly UsageStripWindow[]): UsageStripWindow | null => {
     let best: UsageStripWindow | null = null
@@ -88,10 +128,18 @@ export function usageStripHeadline(
     }
     return best
   }
+  // A hidden Claude/GPT pool never headlines the strip: its buckets
+  // leave the candidate set, so the mini bar / compact density fall
+  // back to the remaining (rolled-up or Gemini) windows. An account
+  // that has a Gemini pool already headlines there either way.
+  const candidates =
+    provider === 'antigravity' && options?.showClaudeGptPool === false
+      ? windows.filter((window) => !isAntigravityClaudeGptPoolWindow(window))
+      : windows
   if (provider === 'antigravity') {
-    return pick(windows.filter((window) => !window.scoped)) ?? pick(windows)
+    return pick(candidates.filter((window) => !window.scoped)) ?? pick(candidates)
   }
-  return pick(windows)
+  return pick(candidates)
 }
 
 // ---------------------------------------------------------------------------
@@ -189,7 +237,7 @@ export interface UsageStripPool {
 }
 
 export interface UsageStripVerbose {
-  /** Pool groups in first-appearance order; empty when the account has no pool buckets. */
+  /** Pool groups in first-appearance order; empty when the account has no pool buckets (or all are hidden). */
   pools: UsageStripPool[]
   /**
    * The windows the classic segment form renders: every window
@@ -197,19 +245,36 @@ export interface UsageStripVerbose {
    * branch replaces the rollup sections outright).
    */
   plain: UsageStripWindow[]
+  /**
+   * Whether the account carries pool buckets at all — true even
+   * when every pool is hidden by the Claude/GPT preference, so the
+   * renderer keeps the pools branch (rendering nothing for that
+   * account) instead of falling back to the plain windows.
+   */
+  hasPools: boolean
 }
 
 /** The verbose strip's sections for one account (Orca's getStatusBarUsageSections, verbose). */
 export function usageStripVerboseSections(
-  windows: readonly UsageStripWindow[]
+  windows: readonly UsageStripWindow[],
+  options?: UsageStripPoolVisibility
 ): UsageStripVerbose {
   const poolWindows = windows.filter(isPoolWindow)
   if (poolWindows.length === 0) {
-    return { pools: [], plain: [...windows] }
+    return { pools: [], plain: [...windows], hasPools: false }
   }
+  // The hidden Claude/GPT pool leaves the visible sections (and with
+  // it the divider/whitespace the renderer places between pool
+  // groups); group labels still resolve against every pool the
+  // account carries, so a visible pool's label never changes shape
+  // because a sibling was hidden (Orca's visible/allBuckets split).
+  const visiblePoolWindows =
+    options?.showClaudeGptPool === false
+      ? poolWindows.filter((window) => !isAntigravityClaudeGptPoolWindow(window))
+      : poolWindows
   const allGroups = [...new Set(poolWindows.map((window) => window.group as string))]
   const byGroup = new Map<string, UsageStripWindow[]>()
-  for (const window of poolWindows) {
+  for (const window of visiblePoolWindows) {
     const group = window.group as string
     const list = byGroup.get(group) ?? []
     list.push(window)
@@ -234,7 +299,7 @@ export function usageStripVerboseSections(
       }))
     })
   }
-  return { pools, plain: [] }
+  return { pools, plain: [], hasPools: true }
 }
 
 /**

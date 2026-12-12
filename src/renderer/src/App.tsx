@@ -11437,6 +11437,8 @@ function UsageAccountSegments(props: {
   display: UsagePercentageDisplay
   mode: UsagePopoverMode
   showAccountName: boolean
+  /** The strip-only Claude/GPT pool preference (owner request, 2026-12-12). */
+  showAntigravityClaudeGptPool: boolean
 }): React.JSX.Element {
   const { entry, now, display } = props
   const usage = entry.usage
@@ -11446,7 +11448,9 @@ function UsageAccountSegments(props: {
   // pool never headlines over Gemini; other providers rank every
   // window. AZ/AY ranked all windows for every provider, which
   // only stayed invisible while Antigravity reported nothing.
-  const headline = usageStripHeadline(entry.account.provider, usage.windows)
+  const headline = usageStripHeadline(entry.account.provider, usage.windows, {
+    showClaudeGptPool: props.showAntigravityClaudeGptPool
+  })
   // Batch AZ: the strip form follows Orca's StatusBarUsageMode for
   // real (getStatusBarUsageSections): VERBOSE renders the headline
   // mini bar plus every window's section with its reset label;
@@ -11461,7 +11465,11 @@ function UsageAccountSegments(props: {
   // in verbose, ONLY its pools in Orca's grouped form — the
   // rollup windows do not stand beside them, and no family name
   // repeats per window (BENCHMARK §63).
-  const verbose = compact ? null : usageStripVerboseSections(usage.windows)
+  const verbose = compact
+    ? null
+    : usageStripVerboseSections(usage.windows, {
+        showClaudeGptPool: props.showAntigravityClaudeGptPool
+      })
   return (
     <span className="flex shrink-0 items-center gap-1.5">
       <ProviderIcon provider={entry.account.provider} size={12} />
@@ -11487,7 +11495,11 @@ function UsageAccountSegments(props: {
             compactLabel={usageStripCompactLabel(usage.windows, headline)}
           />
         )
-      ) : verbose && verbose.pools.length > 0 ? (
+      ) : verbose && verbose.hasPools ? (
+        // A pool account whose every pool is hidden (a Claude/GPT-only
+        // account with the preference off) renders no segment at all —
+        // no divider, no gap item, and no fall-back to the plain form.
+        verbose.pools.length > 0 ? (
         <span className="flex shrink-0 items-center gap-1.5">
           {verbose.pools.map((pool, groupIndex) => (
             <Fragment key={pool.group}>
@@ -11520,6 +11532,7 @@ function UsageAccountSegments(props: {
             </Fragment>
           ))}
         </span>
+        ) : null
       ) : (
         <span className="flex shrink-0 items-center gap-1.5">
           {usage.windows.map((window, index) => (
@@ -11979,6 +11992,8 @@ function UsageStrip(props: {
   bot: BotSummary
   /** The bot's account as the owner names it (batch W): display label or slug. */
   accountLabel: string
+  /** The strip-only Claude/GPT pool preference (owner request, 2026-12-12). */
+  showAntigravityClaudeGptPool: boolean
   onOpenUsage: () => void
   onOpenHost: () => void
   onSignInAccount: (account: AccountSummary) => void
@@ -12043,6 +12058,7 @@ function UsageStrip(props: {
                       display={display}
                       mode={mode}
                       showAccountName={(providerCounts.get(entry.account.provider) ?? 0) > 1}
+                      showAntigravityClaudeGptPool={props.showAntigravityClaudeGptPool}
                     />
                   ))}
                 </>
@@ -20460,6 +20476,13 @@ export default function App(): React.JSX.Element {
    * UsageDisplayContext.
    */
   const [usageDisplay, setUsageDisplay] = useState<UsagePercentageDisplay>('used')
+  /**
+   * Whether the bottom usage strip shows Antigravity's Claude/GPT
+   * pool beside Gemini (owner request, 2026-12-12). Strip-only:
+   * the popover/details listings keep every pool. Default shown.
+   */
+  const [showAntigravityClaudeGptPool, setShowAntigravityClaudeGptPool] =
+    useState(true)
   /** The chat behaviour toggles (batch R), shared through context. */
   const [chatBehavior, setChatBehaviorState] =
     useState<ChatBehaviorSettings>(DEFAULT_CHAT_BEHAVIOR)
@@ -20832,6 +20855,10 @@ export default function App(): React.JSX.Element {
       .then(setUsageDisplay)
       .catch(() => undefined)
     void window.manta
+      .getShowAntigravityClaudeGptPool()
+      .then(setShowAntigravityClaudeGptPool)
+      .catch(() => undefined)
+    void window.manta
       .getHostAppearance()
       .then(setHostAppearance)
       .catch(() => undefined)
@@ -20859,6 +20886,15 @@ export default function App(): React.JSX.Element {
     void window.manta
       .setUsagePercentageDisplay(mode)
       .then(setUsageDisplay)
+      .catch(() => undefined)
+  }
+
+  /** The Claude/GPT pool visibility handler: optimistic + persisted. */
+  const handleShowAntigravityClaudeGptPoolChange = (show: boolean): void => {
+    setShowAntigravityClaudeGptPool(show)
+    void window.manta
+      .setShowAntigravityClaudeGptPool(show)
+      .then(setShowAntigravityClaudeGptPool)
       .catch(() => undefined)
   }
 
@@ -29098,6 +29134,16 @@ export default function App(): React.JSX.Element {
                         ]}
                       />
                     </SettingsRow>
+                    <SettingsRow
+                      label={translate('Antigravity の Claude/GPT 使用量を表示')}
+                      description={translate('下部の使用量バーで Claude/GPT プールを表示するかを選択します。Gemini プールはそのまま表示されます。')}
+                    >
+                      <Switch
+                        checked={showAntigravityClaudeGptPool}
+                        onCheckedChange={handleShowAntigravityClaudeGptPoolChange}
+                        aria-label={translate('Antigravity の Claude/GPT 使用量を表示')}
+                      />
+                    </SettingsRow>
                     <SettingsRow label={translate('サイドバーの見た目')} description={translate('左サイドバーの背景の扱いです')}>
                       {/* Batch BN-2: Orca's left-sidebar row is a
                           segmented control, not a select. */}
@@ -31896,6 +31942,7 @@ export default function App(): React.JSX.Element {
         <UsageStrip
           bot={current}
           accountLabel={accountLabel(current.agent, current.account)}
+          showAntigravityClaudeGptPool={showAntigravityClaudeGptPool}
           onOpenUsage={() => {
             setSettingsPage('accounts')
             setView('settings')

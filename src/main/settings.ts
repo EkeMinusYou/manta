@@ -18,6 +18,10 @@ import {
   normalizeUsagePercentageDisplay,
   type UsagePercentageDisplay
 } from '../shared/usage-display'
+import {
+  DEFAULT_SHOW_ANTIGRAVITY_CLAUDE_GPT_POOL,
+  normalizeShowAntigravityClaudeGptPool
+} from '../shared/usage-strip'
 import { normalizeThemeMode, type ThemeMode } from '../shared/theme'
 import { normalizeUpdateDelayDays } from '../shared/update-delay'
 import {
@@ -61,6 +65,15 @@ export interface HostSettings {
    * tones always follow consumption. Default 'used' (Orca's).
    */
   usagePercentageDisplay: UsagePercentageDisplay
+  /**
+   * Whether the bottom usage strip shows Antigravity's Claude/GPT
+   * pool ("Claude and GPT models") beside the Gemini pool
+   * (owner request, 2026-12-12; BENCHMARK §63). A strip-only
+   * display preference: the Gemini pool, other providers, the
+   * popover/details listings and every read are unaffected.
+   * Default true (shown) — a missing field reads as shown.
+   */
+  showAntigravityClaudeGptPool: boolean
   chatPermissionChoice: PermissionChoice
   chatAppearance: ChatAppearance
   orchestration: OrchestrationSettings
@@ -670,6 +683,7 @@ export function normalizeChatAppearance(raw: unknown): ChatAppearance {
 const DEFAULT_SETTINGS: HostSettings = {
   language: LANGUAGE_SETTING_DEFAULT,
   usagePercentageDisplay: DEFAULT_USAGE_PERCENTAGE_DISPLAY,
+  showAntigravityClaudeGptPool: DEFAULT_SHOW_ANTIGRAVITY_CLAUDE_GPT_POOL,
   chatPermissionChoice: 'ask',
   chatAppearance: { ...DEFAULT_CHAT_APPEARANCE },
   orchestration: { ...DEFAULT_ORCHESTRATION },
@@ -721,6 +735,9 @@ export function loadHostSettings(): HostSettings {
       language: normalizeLanguageSetting(parsed.language),
       usagePercentageDisplay: normalizeUsagePercentageDisplay(
         parsed.usagePercentageDisplay
+      ),
+      showAntigravityClaudeGptPool: normalizeShowAntigravityClaudeGptPool(
+        parsed.showAntigravityClaudeGptPool
       ),
       chatPermissionChoice: isPermissionChoice(parsed.chatPermissionChoice)
         ? parsed.chatPermissionChoice
@@ -782,6 +799,19 @@ export function getUsagePercentageDisplay(): UsagePercentageDisplay {
 export function setUsagePercentageDisplay(mode: UsagePercentageDisplay): HostSettings {
   const settings = loadHostSettings()
   settings.usagePercentageDisplay = normalizeUsagePercentageDisplay(mode)
+  writeJsonFileAtomic(settingsPath(), settings)
+  return settings
+}
+
+/** The stored Claude/GPT pool visibility for the bottom usage strip. */
+export function getShowAntigravityClaudeGptPool(): boolean {
+  return loadHostSettings().showAntigravityClaudeGptPool
+}
+
+/** Set the Claude/GPT pool visibility; returns the stored settings. */
+export function setShowAntigravityClaudeGptPool(show: boolean): HostSettings {
+  const settings = loadHostSettings()
+  settings.showAntigravityClaudeGptPool = normalizeShowAntigravityClaudeGptPool(show)
   writeJsonFileAtomic(settingsPath(), settings)
   return settings
 }

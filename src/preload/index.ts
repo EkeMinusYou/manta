@@ -417,6 +417,9 @@ export interface MantaApi {
   setUsagePercentageDisplay: (
     mode: UsagePercentageDisplay
   ) => Promise<UsagePercentageDisplay>
+  /** Whether the bottom strip shows Antigravity's Claude/GPT pool. */
+  getShowAntigravityClaudeGptPool: () => Promise<boolean>
+  setShowAntigravityClaudeGptPool: (show: boolean) => Promise<boolean>
   getProxySettings: () => Promise<ProxySettings>
   setProxySettings: (patch: Partial<ProxySettings>) => Promise<ProxySettings>
   getPromptCacheSettings: () => Promise<PromptCacheSettings>
@@ -939,6 +942,13 @@ const api: MantaApi = {
       'app:setUsagePercentageDisplay',
       mode
     ) as Promise<UsagePercentageDisplay>,
+  getShowAntigravityClaudeGptPool: () =>
+    ipcRenderer.invoke('app:getShowAntigravityClaudeGptPool') as Promise<boolean>,
+  setShowAntigravityClaudeGptPool: (show) =>
+    ipcRenderer.invoke(
+      'app:setShowAntigravityClaudeGptPool',
+      show
+    ) as Promise<boolean>,
   getProxySettings: () =>
     ipcRenderer.invoke('app:getProxySettings') as Promise<ProxySettings>,
   setProxySettings: (patch) =>

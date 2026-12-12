@@ -142,6 +142,7 @@ import {
   getIdleStopMinutes,
   getKeybindings,
   getLanguage,
+  getShowAntigravityClaudeGptPool,
   getUsagePercentageDisplay,
   getNotificationSettings,
   getUpdateDelayDays,
@@ -159,6 +160,7 @@ import {
   setIdleStopMinutes,
   setKeybindingBindings,
   setLanguage,
+  setShowAntigravityClaudeGptPool,
   setUsagePercentageDisplay,
   setNotificationSettings,
   setUpdateDelayDays,
@@ -2539,6 +2541,18 @@ void app.whenReady().then(() => {
     'app:setUsagePercentageDisplay',
     (_event, mode: UsagePercentageDisplay): UsagePercentageDisplay =>
       setUsagePercentageDisplay(mode).usagePercentageDisplay
+  )
+  // The bottom strip's Antigravity Claude/GPT pool visibility: the
+  // same pure display-preference shape (no broadcast — the renderer
+  // that changes it re-renders, others read it on open).
+  ipcMain.handle(
+    'app:getShowAntigravityClaudeGptPool',
+    (): boolean => getShowAntigravityClaudeGptPool()
+  )
+  ipcMain.handle(
+    'app:setShowAntigravityClaudeGptPool',
+    (_event, show: boolean): boolean =>
+      setShowAntigravityClaudeGptPool(show).showAntigravityClaudeGptPool
   )
   ipcMain.handle('app:getHostAppearance', (): HostAppearanceSettings => getHostAppearance())
   // Batch BL: the app font control's installed-font enumeration
