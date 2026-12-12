@@ -2,10 +2,10 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   renameSync
 } from 'node:fs'
 import { join } from 'node:path'
+import { DISABLED_DIR, parseSkillFile, skillRoots } from './bundled-skills'
 import { accountDir } from './accounts'
 import { botDir, type BotDefinition } from './bots'
 import { findProjectByPath, resolveBoundProject } from './projects'
@@ -33,49 +33,6 @@ export interface SkillInfo {
   invoke: string
 }
 
-function skillRoots(bot: BotDefinition): string[] {
-  const account = accountDir(bot.agent, bot.account)
-  const home = botDir(bot.name)
-  switch (bot.agent) {
-    case 'claude-code':
-      return [join(account, 'skills'), join(home, '.claude', 'skills')]
-    case 'codex':
-      return [join(account, 'skills'), join(home, '.codex', 'skills')]
-    case 'antigravity':
-      return [
-        join(account, '.gemini', 'antigravity-cli', 'skills'),
-        join(account, '.gemini', 'skills'),
-        join(home, '.gemini', 'skills')
-      ]
-    default:
-      return []
-  }
-}
-
-function parseSkillFile(
-  path: string,
-  fallbackName: string
-): Omit<SkillInfo, 'invoke'> | null {
-  let name = fallbackName
-  let description: string | undefined
-  try {
-    const raw = readFileSync(path, 'utf8').slice(0, 4096)
-    if (raw.startsWith('---')) {
-      const end = raw.indexOf('\n---', 3)
-      const front = end > 0 ? raw.slice(3, end) : raw.slice(3)
-      for (const line of front.split('\n')) {
-        const nameMatch = /^name:\s*(.+)$/.exec(line.trim())
-        if (nameMatch) name = nameMatch[1].trim().replace(/^["']|["']$/g, '')
-        const descMatch = /^description:\s*(.+)$/.exec(line.trim())
-        if (descMatch) description = descMatch[1].trim().replace(/^["']|["']$/g, '')
-      }
-    }
-  } catch {
-    return null
-  }
-  return { name, ...(description ? { description } : {}) }
-}
-
 /**
  * One skill row for the bot's Skills surface (batch K, G11 — Orca's
  * BotSkillsSection): where the skill lives decides what switching it
@@ -97,13 +54,11 @@ export interface SkillSurfaceRow extends SkillInfo {
   enabled: boolean
 }
 
-const DISABLED_DIR = '.disabled'
-
 function discoverSkillRows(bot: BotDefinition): SkillSurfaceRow[] {
   const home = botDir(bot.name)
   const rows: SkillSurfaceRow[] = []
   const seen = new Set<string>()
-  for (const root of skillRoots(bot)) {
+  for (const root of skillRoots(bot.agent, accountDir(bot.agent, bot.account), home)) {
     const source: 'bot' | 'account' = root.startsWith(home) ? 'bot' : 'account'
     const spots: { dir: string; enabled: boolean }[] = [
       { dir: root, enabled: true },

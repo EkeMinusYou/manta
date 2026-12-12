@@ -481,3 +481,328 @@ test('an owner already queued behind a wake joins it and a late receipt cannot r
   assert.deepEqual(f.users().map(e=>e.text),['wake','first','second'])
   assert.deepEqual(f.queued(),[])
 })
+
+function compactError(kind = 'compact', code = -32600) {
+  return new AcpRpcError(code, 'cannot steer a compact turn', {
+    codexErrorInfo: { activeTurnNotSteerable: { turnKind: kind } }
+  })
+}
+
+function compactDone(f, turnId = 'active', threadId = 'thread') {
+  f.session.handleNotification('item/completed', {
+    threadId, turnId, item: { type: 'contextCompaction', id: 'compact' }
+  })
+}
+
+async function settle(f) {
+  await new Promise(resolve => setImmediate(resolve))
+  await f.state.pendingBatch?.promise
+}
+
+test('direct Compact refusal survives completion before reply and duplicate signals', async () => {
+  const f = fixture('compact-direct')
+  const image = staged(f.bot,'direct.png','image/png')
+  const ack = Promise.withResolvers()
+  const calls = []
+  f.session.peer = {call: async (_, p) => { calls.push(p); if (calls.length === 1) return ack.promise; return {} }}
+  f.manager.send(f.bot,'normal')
+  const sending = f.send('direct',[image])
+  compactDone(f)
+  ack.reject(compactError())
+  await sending
+  f.session.handleNotification('thread/compacted',{threadId:'thread',turnId:'active'})
+  await settle(f)
+  assert.equal(calls.length,2)
+  assert.deepEqual(calls[0].input,calls[1].input)
+  assert.deepEqual(f.users().map(row=>row.text),['direct'])
+  assert.deepEqual(f.queued().map(row=>row.text),['normal'])
+})
+
+test('send-all retries only the selected unsent suffix, preserving edits, order and files', async () => {
+  const f = fixture('compact-all')
+  const image = staged(f.bot,'shot.png','image/png')
+  const calls = []
+  f.session.peer = {call:async(_,p)=>{
+    calls.push(p.input)
+    if (calls.length === 2) throw compactError()
+  }}
+  for (const text of ['first','second','third']) f.manager.send(f.bot,text,{attachments:[image]})
+  await f.manager.sendAllQueued(f.bot)
+  const [second,third] = f.queued()
+  f.manager.send(f.bot,'later')
+  const later = f.queued().at(-1)
+  f.manager.editQueued(f.bot,third.id,'edited')
+  f.manager.reorderQueued(f.bot,[third.id,second.id,later.id])
+  await f.manager.steerQueued(f.bot,second.id)
+  compactDone(f,'other')
+  compactDone(f,'active','other')
+  await settle(f)
+  assert.equal(calls.length,2)
+  assert.equal(loadSendQueue(f.bot.name).held,false)
+  compactDone(f)
+  compactDone(f)
+  await settle(f)
+  assert.deepEqual(calls.map(input=>input[0].text.split('\n')[0]),['first','second','edited','second'])
+  assert.ok(calls.every(input=>input[1].path===image.path))
+  assert.deepEqual(f.users().map(row=>row.text),['first','edited','second'])
+  assert.deepEqual(f.queued(),[later])
+})
+
+test('send-now retries once on legacy completion, then waits for ordinary FIFO', async () => {
+  const f = fixture('compact-now')
+  let calls = 0
+  f.session.peer = {call:async()=>{calls++; throw compactError()}}
+  f.manager.send(f.bot,'one')
+  f.manager.send(f.bot,'two')
+  const id = f.queued()[1].id
+  await f.manager.steerQueued(f.bot,id)
+  f.session.handleNotification('thread/compacted',{threadId:'thread',turnId:'active'})
+  await settle(f)
+  compactDone(f)
+  await settle(f)
+  assert.equal(calls,2)
+  assert.deepEqual(f.users(),[])
+  for (let i=0;i<2;i++) {
+    f.state.busy=false
+    f.manager.dispatchNext(f.bot.name)
+  }
+  assert.deepEqual(f.sent,['one','two'])
+})
+
+test('a lookalike message, review or wrong error code cannot arm automatic steering', async () => {
+  const f = fixture('compact-shape')
+  const errors = [new AcpRpcError(-32600,'cannot steer a compact turn'),compactError('review'),compactError('compact',-32601)]
+  let calls = 0
+  f.session.peer = {call:async()=>{throw errors[calls++]}}
+  for (const text of ['one','two','three']) await f.send(text)
+  compactDone(f)
+  await settle(f)
+  assert.equal(calls,3)
+  assert.equal(f.queued().length,3)
+})
+
+for (const mode of ['stop','removed','ended','restart','lost']) {
+  test('Compact during worker wake handles '+mode+' without replay',async()=>{
+    const f = notification('compact-'+mode)
+    let calls = 0
+    f.session.peer = {call:async()=>{
+      if (++calls===1) throw compactError()
+      throw new Error('lost receipt')
+    }}
+    const image = staged(f.bot,'wake.png','image/png')
+    f.manager.send(f.bot,'owner',{attachments:[image]})
+    await settle(f)
+    const id = f.queued()[0].id
+    if (mode==='stop') {
+      f.session.stop=()=>{}
+      f.manager.stop(f.bot)
+    }
+    if (mode==='removed') f.manager.removeQueuedById(f.bot,id)
+    if (mode==='ended') {
+      f.state.busy=false
+      f.manager.dispatchNext(f.bot.name)
+    }
+    if (mode!=='restart') compactDone(f)
+    await settle(f)
+    assert.equal(calls,mode==='lost'?2:1)
+    assert.deepEqual(f.sent,mode==='ended'?['report','owner']:['report'])
+    const restored = new SessionManager(()=>{})
+    const sent = []
+    restored.getSession=()=>({send:(...args)=>sent.push(args)})
+    restored.syncQueue(f.bot)
+    restored.syncQueue(f.bot)
+    assert.deepEqual(sent,mode==='restart'?[['owner',[image]]]:[])
+    if (mode==='lost') {
+      assert.equal(loadSendQueue(f.bot.name).uncertainBatch,id)
+      assert.deepEqual(f.queued()[0].attachments,[image])
+    }
+  })
+}
+
+test('independent selections use the displayed order on one completion',async()=>{
+  const f = fixture('compact-order')
+  const sent = []
+  f.session.peer = {call:async(_,p)=>{
+    sent.push(p.input[0].text)
+    if (sent.length === 1) throw compactError()
+  }}
+  f.manager.send(f.bot,'first')
+  f.manager.send(f.bot,'second')
+  const [a,b] = f.queued()
+  await f.manager.steerQueued(f.bot,b.id)
+  await f.manager.steerQueued(f.bot,a.id)
+  compactDone(f)
+  await settle(f)
+  assert.deepEqual(sent,['second','first','second'])
+  assert.deepEqual(f.queued(),[])
+})
+
+test('send-now racing direct receipt waits, conflicting retry receipt stays held',async()=>{
+  const f = fixture('compact-target')
+  const ack = Promise.withResolvers()
+  const calls = []
+  f.session.peer = {call:async(_,p)=>{
+    calls.push(p.input[0].text)
+    if (calls.length===1) return ack.promise
+    if (calls.length===2) throw compactError()
+    return {turnId:'other'}
+  }}
+  const direct = f.send('direct')
+  f.manager.send(f.bot,'next')
+  const id = f.queued()[0].id
+  const now = f.manager.steerQueued(f.bot,id)
+  assert.deepEqual(calls,['direct'])
+  ack.resolve({turnId:'active'})
+  await Promise.all([direct, now])
+  compactDone(f)
+  await settle(f)
+  assert.deepEqual(calls,['direct','next','next'])
+  assert.equal(loadSendQueue(f.bot.name).uncertainBatch,id)
+  assert.deepEqual(f.users().map(row=>row.text),['direct'])
+})
+
+const startRefusal = () => new AcpRpcError(-32603,
+  'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }')
+const tick = () => new Promise(resolve => setImmediate(resolve))
+const compactItem = { threadId: 'thread', turnId: 'active', item: { type: 'contextCompaction', id: 'c' } }
+
+test('Compact steer refusal resumes the unsent suffix once, including a concurrent follow-up', async () => {
+  const f = fixture('compact-suffix')
+  const image = staged(f.bot, 'image.png', 'image/png')
+  const calls = []
+  const block = Promise.withResolvers()
+  f.session.peer = { call: async (_, params) => {
+    calls.push(params.input)
+    if (calls.length === 2) return block.promise
+  }}
+  f.manager.send(f.bot, 'one')
+  f.manager.send(f.bot, 'two', { attachments:[image] })
+  f.manager.send(f.bot, 'three')
+  const ids = f.queued().map(item => item.id)
+  const batch = f.manager.sendAllQueued(f.bot, ids)
+  await tick()
+  const next = f.send('four')
+  await f.manager.steerQueued(f.bot, ids[1])
+  block.reject(startRefusal())
+  await Promise.all([batch, next])
+  assert.deepEqual(f.users().map(e => e.text), ['one'])
+  assert.deepEqual(f.queued().map(e => e.text), ['two','three','four'])
+  assert.equal(loadSendQueue(f.bot.name).held, false)
+  f.session.handleNotification('thread/compacted', {threadId:'foreign'})
+  assert.equal(calls.length, 2)
+  f.session.handleNotification('item/completed', compactItem)
+  f.session.handleNotification('thread/compacted', compactItem)
+  await tick()
+  assert.deepEqual(f.users().map(e => e.text), ['one','two','three','four'])
+  assert.deepEqual(calls[1], calls[2])
+  assert.equal(calls[2][1].path, image.path)
+  assert.equal(calls.length, 5)
+  assert.deepEqual(f.queued(), [])
+})
+
+test('send now and wake steering never spin on repeated Compact or replay unknown delivery', async () => {
+  for (const mode of ['refused','lost']) {
+    const f = notification('compact-old-' + mode)
+    let attempts = 0
+    f.session.peer = { call: async () => {
+      if (++attempts === 2 && mode === 'lost') throw new Error(startRefusal().message)
+      throw startRefusal()
+    }}
+    f.manager.send(f.bot, 'first')
+    await tick()
+    await f.manager.steerQueued(f.bot, f.queued()[0].id)
+    for (let i = 0; i < 3; i++) {
+      f.session.handleNotification('thread/compacted', compactItem)
+      await tick()
+    }
+    assert.equal(attempts, 2)
+    assert.equal(loadSendQueue(f.bot.name).held, mode === 'lost')
+    const restored = new SessionManager(() => {})
+    const starts = []
+    restored.getSession = () => ({send: text => starts.push(text)})
+    restored.syncQueue(f.bot)
+    restored.syncQueue(f.bot)
+    assert.deepEqual(starts, mode === 'lost' ? [] : ['first'])
+  }
+})
+
+test('completion preceding a steer refusal cannot strand the draft', async () => {
+  const f = fixture('compact-late-old')
+  let attempts = 0
+  f.session.peer = {call: async () => {
+    if (++attempts === 1) {
+      f.session.handleNotification('thread/compacted', compactItem)
+      throw startRefusal()
+    }
+  }}
+  await f.send('once')
+  await tick()
+  assert.equal(attempts, 2)
+  assert.deepEqual(f.users().map(e => e.text), ['once'])
+  assert.deepEqual(f.queued(), [])
+})
+
+function compactStart(name, call) {
+  mkdirSync(join(home,'bots',name), {recursive:true})
+  const bot = { name, folder:name, id:name, agent:'codex', account:'test', workers:[], tools:[] }
+  const events = []
+  const manager = new SessionManager((_, event) => events.push(event))
+  const session = manager.getSession(bot)
+  Object.assign(session, { ensure: () => ({}), readyPromise: Promise.resolve(true),
+    threadId:'thread', modelsRequested:true, peer:{call} })
+  return { manager, bot, session, events }
+}
+
+test('turn/start refused by Compact restores the original before later arrivals and records it once', async () => {
+  const calls = []
+  const f = compactStart('start-compact', async (method, params) => {
+    assert.equal(method, 'turn/start')
+    calls.push(params.input)
+    if (calls.length === 1) throw startRefusal()
+    return {turn:{id:'new'}}
+  })
+  const image = staged(f.bot, 'a.png', 'image/png')
+  f.manager.send(f.bot, 'first', {attachments:[image]})
+  f.manager.send(f.bot, 'second')
+  await tick()
+  assert.deepEqual(loadSendQueue(f.bot.name).items.map(i => i.text), ['first','second'])
+  assert.equal(f.events.some(e => e.type === 'error'), false)
+  f.session.handleNotification('thread/compacted', compactItem)
+  await tick()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], calls[1])
+  f.session.handleNotification('turn/completed', {turn:{id:'active',status:'completed'}})
+  await tick()
+  assert.equal(calls.length, 2)
+  f.session.handleNotification('turn/completed', {turn:{id:'new',status:'completed'}})
+  await tick()
+  assert.equal(calls[2][0].text, 'second')
+  assert.deepEqual(f.events.filter(e => e.type === 'user_message').map(e => e.text), ['first','second'])
+  assert.deepEqual(loadSendQueue(f.bot.name).items, [])
+})
+
+test('restarted start retry holds after a second refusal, transport loss never auto-retries', async () => {
+  for (const mode of ['repeated','transport']) {
+    const name = 'compact-start-' + mode
+    let calls = 0
+    const call = async () => {
+      calls++
+      if (mode === 'transport') throw new Error(startRefusal().message)
+      throw startRefusal()
+    }
+    const first = compactStart(name, call)
+    first.manager.send(first.bot, 'keep')
+    await tick()
+    const f = compactStart(name, call)
+    f.manager.syncQueue(f.bot)
+    await tick()
+    f.session.handleNotification('thread/compacted', compactItem)
+    await tick()
+    const restarted = compactStart(name, call)
+    restarted.manager.syncQueue(f.bot)
+    await tick()
+    assert.equal(calls, mode === 'transport' ? 1 : 2)
+    assert.equal(loadSendQueue(name).held, mode === 'repeated')
+    assert.deepEqual(loadJournal(name).filter(e => e.role === 'user').map(e => e.text), ['keep'])
+  }
+})

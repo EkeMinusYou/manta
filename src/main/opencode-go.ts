@@ -54,7 +54,12 @@ export function goHome(dir: string | null): Record<string, string> {
 
 // Pin after the project's environment. Never inherit a project server, DB, auth
 // override, inline config or permission bypass.
-export function goEnv(dir: string | null, base: NodeJS.ProcessEnv = {}, instructionsDir?: string): NodeJS.ProcessEnv {
+export function goEnv(
+  dir: string | null,
+  base: NodeJS.ProcessEnv = {},
+  instructionsDir?: string,
+  access: readonly string[] | 'auto-tools' = []
+): NodeJS.ProcessEnv {
   const env = { ...base }
   for (const key of Object.keys(env)) {
     if (/^(OPENCODE|XDG_|ORCA_|MODELS_DEV|BUN_|NODE_OPTIONS|CODEX_HOME|CLAUDE_CONFIG_DIR)|_(API_KEY|AUTH_TOKEN)$/i.test(key)) delete env[key]
@@ -64,7 +69,17 @@ export function goEnv(dir: string | null, base: NodeJS.ProcessEnv = {}, instruct
     ...(instructionsDir ? { OPENCODE_CONFIG_DIR: instructionsDir } : {}),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       model: GO_DEFAULT, update: 'disable',
-      permissions: [{ action: '*', resource: '*', effect: 'ask' }],
+      permissions: [
+        { action: '*', resource: '*', effect: 'ask' },
+        // V2 uses ordered rules. Leave external_directory and unrelated tools
+        // on Ask. Shell commands themselves are not confined to the workspace.
+        ...(access === 'auto-tools' ? [
+          ...['read', 'edit', 'shell'].map(action => ({ action, resource: '*', effect: 'allow' })),
+          ...['read', 'edit'].flatMap(action =>
+            ['/*', '.*', '*/.*', '*.env', '*.env.*', '*.pem', '*.key', '*credentials*', '*secret*']
+              .map(resource => ({ action, resource, effect: 'ask' })))
+        ] : access.map(resource => ({ action: 'read', resource, effect: 'allow' })))
+      ],
       policies: [
         { action: 'provider.use', resource: '*', effect: 'deny' },
         { action: 'provider.use', resource: 'opencode-go', effect: 'allow' }

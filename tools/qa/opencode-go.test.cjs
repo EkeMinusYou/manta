@@ -14,6 +14,9 @@ function fakeCli() {
   if (env.OPENCODE_AUTH_CONTENT || env.OPENCODE_SERVER || env.OPENCODE_DB ||
       env.XDG_DATA_HOME !== env.HOME + '/data' || config.permissions[0].effect !== 'ask' ||
       process.argv.includes('--dangerously-skip-permissions')) process.exit(1)
+  const allowed = config.permissions.filter(r=>r.effect==='allow').map(r=>r.action).join(',')
+  if (allowed && (!env.MANTA_WORKER_ID || allowed !== 'read,edit,shell')) process.exit(1)
+  if (!allowed && config.permissions.length !== 1) process.exit(1)
   const mode = fs.existsSync(env.HOME + '/mode') ? fs.readFileSync(env.HOME + '/mode','utf8') : 'console'
   if (process.argv[2] === 'auth') {
     if (process.argv.slice(3).join(' ') !== 'list --format json --standalone') process.exit(1)
@@ -33,6 +36,7 @@ function fakeCli() {
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
     const {id, method, params, result} = JSON.parse(line)
     log(method || result.outcome.optionId)
+    if (method === 'session/new' || method === 'session/load') log('policy '+method.slice(8)+' '+(allowed||'ask'))
     if (method === 'initialize') return send({id,result:{agentInfo:{name:'OpenCode',version:'2.5.1'},agentCapabilities:{loadSession:true}}})
     if (method === 'session/new') return send({id,result:{sessionId:'sid'}})
     if (method === 'session/load') {
@@ -92,6 +96,24 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   const dir = bots.agentEnv(bot).HOME
   const trace = () => fs.readFileSync(join(dir,'trace'),'utf8')
   assert.equal(bots.getBot(bot.name).agent,agent)
+  const reader = {name:'reader',agent,account:bot.account,permissionMode:'ask'}
+  const tools = {...reader,name:'tools',goAutoTools:true}
+  load('../../src/main/accounts.ts').createAccount({provider:'codex',name:'other'})
+  bots.updateBotWorkers(bot.name,[reader,{...reader,name:'opt-in',goWorktreeRead:true},tools,
+    {...tools,name:'conflict',goWorktreeRead:true},
+    {...tools,name:'invalid',goAutoTools:'true'},
+    {...tools,name:'legacy',permissionMode:'full-access'},
+    {...tools,name:'other',agent:'codex',account:'other',permissionMode:'auto'}])
+  const definitions = bots.getBot(bot.name).workers
+  assert.equal(definitions[0].goWorktreeRead,undefined)
+  assert.equal(definitions[1].goWorktreeRead,true)
+  assert.equal(definitions[1].permissionMode,'ask')
+  assert.deepEqual(definitions.filter(w=>w.goAutoTools).map(w=>w.name),['tools'])
+  assert.equal(definitions[2].permissionMode,'ask')
+  assert.equal(definitions[3].goWorktreeRead,true)
+  assert.equal(definitions.at(-1).permissionMode,'auto')
+  bots.setBotDefaultWorker(bot.id,'opt-in')
+  assert.equal(bots.getBot(bot.name).defaultWorker,'opt-in')
   const second = bots.createBot({agent,name:'Second',account:managed?GO_SYSTEM:GO_CREATE})
   assert.notEqual(dir,bots.agentEnv(second).HOME)
   assert.equal(dir === home,!managed)
@@ -111,18 +133,25 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     fs.writeFileSync(join(dir,'mode'),mode)
     assert.deepEqual(await goStatus(store),expected)
   }
-  const {LoginManager} = load('../../src/main/login.ts')
+  const {LoginManager,checkGoLogin} = load('../../src/main/login.ts')
+  const other = bots.agentEnv(second).HOME
+  fs.writeFileSync(join(other,'mode'),'other')
+  assert.equal((await checkGoLogin(second.account)).status.loggedIn,false)
+  assert.equal((await checkGoLogin(second.account)).message,goLoginCommand(managed?null:other,join(home,'opencode')))
+  assert.deepEqual(await checkGoLogin(bot.account),{status:{loggedIn:true,goCredential:'console'},message:''})
+  assert.equal((await checkGoLogin(GO_SYSTEM)).status.loggedIn,!managed)
+  assert.equal(fs.existsSync(join(home,'accounts',agent,GO_SYSTEM)),false)
   const checked = Promise.withResolvers()
   new LoginManager((target,event)=>checked.resolve({target,event})).startForBot(bot)
   const {target,event} = await checked.promise
   assert.deepEqual(target,{provider:agent,name:bot.account})
   assert.equal(event.status.goCredential,'console')
-  assert.equal(event.message,goLoginCommand(store,join(home,'opencode')))
+  assert.equal(event.message,'')
   assert(!event.message.includes('forbidden'))
   assert.deepEqual((await resolveAccountModels(agent,bot.account)).models.map(m=>m.id),['opencode-go/kimi-k3','opencode-go/glm-5.3'])
   const manager = new SessionManager(()=>{})
   const events = []
-  const open = () => manager.createSession(bot,e=>events.push(e))
+  const open = () => manager.createSession(bots.getBot(bot.name),e=>events.push(e))
   let session = open()
   t.after(()=>session.dispose())
   async function next(type) {
@@ -165,7 +194,12 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   let settled=Promise.withResolvers()
   const approvalReady = Promise.withResolvers()
   const workers=new WorkerManager((_,task)=>{if(task.status!=='running')settled.resolve(task)},{onPrompt:approvalReady.resolve})
-  const {worker}=workers.startWorker(bound,{workerName:'default',task:'ask',origin:'ui'})
+  // An explicitly selected Go default must still launch with Ask in a plain folder.
+  const {worker}=workers.startWorker(bound,{workerName:'',task:'ask',origin:'ui'})
+  assert.equal(worker.workerName,'opt-in')
+  assert.equal(worker.inheritsBot,false)
+  bots.setBotDefaultWorker(bot.id,null)
+  assert.equal(bots.getBot(bot.name).defaultWorker,null)
   const workerApproval = await approvalReady.promise
   assert.equal(workerApproval.ownerOnly,true)
   assert.equal(workers.respondApproval(workerApproval.requestId,'allow_always'),false)
@@ -173,17 +207,48 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   const first=await settled.promise
   assert.equal(first.status,'done',first.errorMessage)
   settled=Promise.withResolvers()
-  await workers.sendToWorker(bound,worker.id,'again')
+  await workers.sendToWorker(bots.getBot(bot.name),worker.id,'again')
   assert.equal((await settled.promise).status,'done')
   assert.equal(trace().match(/session\/load/g).length,2)
+  assert.doesNotMatch(trace(),/policy .*read,edit,shell/)
+  settled=Promise.withResolvers()
+  const pending=Promise.withResolvers()
+  const auto=new WorkerManager((_,task)=>{if(task.status!=='running')settled.resolve(task)},{onPrompt:pending.resolve})
+  bots.setBotDefaultWorker(bot.id,'tools')
+  const {worker: runner}=auto.startWorker(bots.getBot(bot.name),{workerName:'',task:'ask',origin:'ui'})
+  assert.equal(runner.workerName,'tools')
+  assert.equal(runner.inheritsBot,false)
+  bots.setBotDefaultWorker(bot.id,null)
+  // Even in automatic mode, any remaining ACP request must reach the owner.
+  const extra=await pending.promise
+  assert.equal(extra.ownerOnly,true)
+  assert.equal(auto.respondApproval(extra.requestId,'allow_always'),false)
+  assert(auto.respondApproval(extra.requestId,'deny'))
+  assert.equal((await settled.promise).status,'done')
+  settled=Promise.withResolvers()
+  await auto.sendToWorker(bots.getBot(bot.name),runner.id,'resume')
+  assert.equal((await settled.promise).status,'done')
+  assert.deepEqual(trace().match(/policy .*read,edit,shell/g),['policy new read,edit,shell','policy load read,edit,shell'])
+  bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'?{...reader,name:'tools'}:w))
+  settled=Promise.withResolvers()
+  await auto.sendToWorker(bots.getBot(bot.name),runner.id,'back to default')
+  assert.equal((await settled.promise).status,'done')
+  assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
   const instructions = fs.readFileSync(managed ? join(dir, 'bots', bot.id, 'AGENTS.md') : join(bots.botDir(bot.name),'.manta-opencode','AGENTS.md'), 'utf8')
   assert.match(instructions, /manta orchestration worker-start/)
   assert.doesNotMatch(instructions, /\.\/manta /)
   session.dispose()
+  settled = Promise.withResolvers()
+  const derived = workers.startWorker(bots.getBot(bot.name),{workerName:'',task:'inherit',origin:'ui'}).worker
+  assert.equal(derived.inheritsBot,true)
+  assert.equal((await settled.promise).status,'done')
   const switched = bots.updateBotAccount(bot.name,second.account)
   events.length=0
   settled = Promise.withResolvers()
-  await workers.sendToWorker(switched,worker.id,'different account')
+  await workers.sendToWorker(switched,worker.id,'keep explicit account')
+  assert.equal((await settled.promise).status,'done')
+  settled = Promise.withResolvers()
+  await workers.sendToWorker(switched,derived.id,'different account')
   assert.equal((await settled.promise).status,'failed')
   session = manager.createSession(switched,e=>events.push(e))
   session.send('switched')
@@ -192,4 +257,56 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   assert.doesNotMatch(fs.readFileSync(join(bots.agentEnv(switched).HOME,'trace'),'utf8'),/session\/load/)
   const launcher = join(bots.botCliEnv(bot).PATH.split(':')[0], 'manta')
   for (const role of ['bot', 'worker']) assert.ok(trace().includes(role + ' cli ' + bot.id + ' ' + launcher), trace())
+})
+
+test('Go worktree read rules only name clean, tracked, non-sensitive regular sources', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(),'go-read-')))
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
+  const load = require('jiti').createJiti(__filename,{fsCache:false})
+  const {goReadFiles,goWorktreeReads} = load('../../src/main/worker-git.ts')
+  const {goEnv} = load('../../src/main/opencode-go.ts')
+  const dir = join(root,'tree')
+  fs.mkdirSync(join(dir,'src'),{recursive:true})
+  const names = ['src/main.ts','README.md','.env','.env.ts','secret.py','credentials.md',
+    'token.js','config.json','*.ts','q?.ts','dirty.ts','ignored.ts','new.ts','binary.ts','keys.ts','local.go']
+  for (const name of names) fs.writeFileSync(join(dir,name),'ordinary')
+  fs.writeFileSync(join(dir,'binary.ts'),Buffer.from([0]))
+  const id = require('node:crypto').randomUUID()
+  const credentialFixture = JSON.stringify({ token: id })
+  fs.writeFileSync(join(dir,'keys.ts'),'export default ' + credentialFixture)
+  fs.writeFileSync(join(dir,'local.go'),'project-secret-value')
+  fs.writeFileSync(join(root,'outside.ts'),'outside')
+  fs.symlinkSync(root,join(dir,'linked'))
+  fs.symlinkSync('../outside.ts',join(dir,'alias.ts'))
+  fs.linkSync(join(root,'outside.ts'),join(dir,'hard.ts'))
+  const tracked = [...names.filter(n=>n!=='new.ts'),'alias.ts','linked/outside.ts','hard.ts',
+    '../outside.ts',join(root,'outside.ts'),'missing.ts'].map(n=>'H '+n).join('\0')
+  const files = await goReadFiles(dir,tracked,new Set(['dirty.ts','ignored.ts']),['project-secret-value'])
+  assert.deepEqual(files,['src/main.ts','README.md'])
+  assert.deepEqual(await goWorktreeReads({workdir:dir,home:root,botId:'demo'}),[])
+  const rules = paths => JSON.parse(goEnv(root,{PATH:'/bin'},undefined,paths).OPENCODE_CONFIG_CONTENT).permissions
+  const ask = {action:'*',resource:'*',effect:'ask'}
+  assert.deepEqual(rules(),[ask])
+  assert.deepEqual(rules(files),[ask,...files.map(resource=>({action:'read',resource,effect:'allow'}))])
+})
+
+test('Go automatic tools keep provider, external paths, hidden files and other actions guarded', () => {
+  const {goEnv} = require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-go.ts')
+  const base = {PATH:'/bin', OPENCODE_CONFIG_CONTENT:'{}', OPENCODE_PERMISSION:'allow'}
+  const env = goEnv('/fixture',base,undefined,'auto-tools')
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT)
+  assert.equal(env.OPENCODE_PERMISSION,undefined)
+  assert.deepEqual(config.policies,[
+    {action:'provider.use',resource:'*',effect:'deny'},
+    {action:'provider.use',resource:'opencode-go',effect:'allow'}
+  ])
+  assert.deepEqual(config.permissions[0],{action:'*',resource:'*',effect:'ask'})
+  assert.deepEqual(config.permissions.filter(r=>r.effect!=='ask'),
+    ['read','edit','shell'].map(action=>({action,resource:'*',effect:'allow'})))
+  for (const action of ['read','edit']) {
+    const rest = config.permissions.slice(1+config.permissions.findIndex(r=>r.action===action && r.effect==='allow'))
+    for (const resource of ['/*','.*','*/.*','*.env','*.key','*secret*']) {
+      assert.ok(rest.some(r=>r.action===action && r.resource===resource && r.effect==='ask'))
+    }
+  }
 })

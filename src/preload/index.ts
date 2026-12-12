@@ -93,6 +93,7 @@ export interface HostIntegration {
   keepAwakeActive: boolean
 }
 import type {
+  HomeIntegrationChoice,
   DecisionGate,
   DispatchStatus,
   DispatchSummary,
@@ -472,6 +473,7 @@ export interface MantaApi {
   startLogin: (botName: string) => Promise<void>
   sendLoginInput: (botName: string, text: string) => Promise<void>
   cancelLogin: (botName: string) => Promise<void>
+  checkDefaultOpenCode: () => Promise<{ status: LoginStatus; message: string }>
   listAccounts: () => Promise<AccountSummary[]>
   createAccount: (input: CreateAccountInput) => Promise<AccountSummary>
   deleteAccount: (target: LoginTarget) => Promise<void>
@@ -653,6 +655,7 @@ export interface MantaApi {
     grants: string[]
   ) => Promise<BotSummary>
   setBotWorkerLimit: (botId: string, key: WorkerLimit, value: number | null) => Promise<void>
+  setBotDefaultWorker: (id: string, name: string | null) => Promise<void>
   setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
   dispatchWorker: (
     botName: string,
@@ -666,8 +669,16 @@ export interface MantaApi {
     action: 'check' | 'stop'
   ) => Promise<DispatchSummary | null>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
+  homeAuto: (botName: string) => Promise<{
+    root?: string; account: string; context: string; enabled: boolean; publicKey: string; applied: boolean
+  }>
+  setHomeAuto: (botName: string, context: string, publicKey: string | null) => Promise<void>
+  integrationChoices: (botName: string) => Promise<HomeIntegrationChoice[]>
+  dismissChoices: (selections: string[]) => Promise<void>
+  integrateChoice: (botName: string, selection: string) => Promise<string>
   listWorkers: (botName: string) => Promise<WorkerSummary[]>
   readWorker: (botName: string, workerId: string) => Promise<WorkerReadResult>
+  resumeFailedWorker: (botName: string, workerId: string, taskId: string) => Promise<DispatchSummary>
   sendWorkerMessage: (
     botName: string,
     workerId: string,
@@ -1022,6 +1033,7 @@ const api: MantaApi = {
   sendLoginInput: (botName, text) =>
     ipcRenderer.invoke('bots:loginInput', botName, text) as Promise<void>,
   cancelLogin: (botName) => ipcRenderer.invoke('bots:loginCancel', botName) as Promise<void>,
+  checkDefaultOpenCode: () => ipcRenderer.invoke('accounts:defaultOpenCode'),
   listAccounts: () => ipcRenderer.invoke('accounts:list') as Promise<AccountSummary[]>,
   createAccount: (input) =>
     ipcRenderer.invoke('accounts:create', input) as Promise<AccountSummary>,
@@ -1211,6 +1223,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:setBoundProjectGrants', botName, grants) as Promise<BotSummary>,
   setBotWorkerLimit: (botId, key, value) =>
     ipcRenderer.invoke('bots:setWorkerLimit', botId, key, value) as Promise<void>,
+  setBotDefaultWorker: (id, name) =>
+    ipcRenderer.invoke('bots:setDefaultWorker', id, name) as Promise<void>,
   setBotWorkers: (botName, workers) =>
     ipcRenderer.invoke('bots:setWorkers', botName, workers) as Promise<BotSummary>,
   dispatchWorker: (botName, workerName, task) =>
@@ -1226,10 +1240,23 @@ const api: MantaApi = {
     ipcRenderer.invoke('workers:progress', botName, id, action) as Promise<DispatchSummary | null>,
   discardDispatch: (botName, dispatchId) =>
     ipcRenderer.invoke('workers:discard', botName, dispatchId) as Promise<DispatchSummary>,
+  homeAuto: (botName) => ipcRenderer.invoke('session:homeAuto', botName),
+  setHomeAuto: (botName, context, key) => {
+    if (!navigator.userActivation.isActive) return Promise.reject(new Error('Owner action required.'))
+    return ipcRenderer.invoke('session:setHomeAuto', botName, context, key)
+  },
+  integrationChoices: (botName) => ipcRenderer.invoke('session:integrationChoices', botName),
+  dismissChoices: (selections) => ipcRenderer.invoke('session:dismissChoices', selections),
+  integrateChoice: (botName, selection) => {
+    if (!navigator.userActivation.isActive) return Promise.reject(new Error('Owner action required.'))
+    return ipcRenderer.invoke('session:integrateChoice', botName, selection)
+  },
   listWorkers: (botName) =>
     ipcRenderer.invoke('workers:listWorkers', botName) as Promise<WorkerSummary[]>,
   readWorker: (botName, workerId) =>
     ipcRenderer.invoke('workers:read', botName, workerId) as Promise<WorkerReadResult>,
+  resumeFailedWorker: (botName, workerId, taskId) =>
+    ipcRenderer.invoke('workers:resumeFailed', botName, workerId, taskId),
   sendWorkerMessage: (botName, workerId, text) =>
     ipcRenderer.invoke('workers:sendMessage', botName, workerId, text) as Promise<{
       queued: boolean

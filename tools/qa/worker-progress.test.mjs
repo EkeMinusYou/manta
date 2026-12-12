@@ -103,3 +103,117 @@ test('owner follow-ups wait for active work and gates, then drain in order', asy
   for (let i = 0; i < 3; i++) manager.drainQueuedBriefs(bot, 'wk')
   assert.deepEqual(sent, [['a','owner'],['b','owner']])
 })
+
+function resumeFixture(name) {
+  const folder = join(home, 'bots', name)
+  const project = join(home, 'projects', name)
+  for (const dir of [project, join(folder, 'workers'), join(folder, 'dispatches')]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  const save = (file, value) => writeFileSync(join(folder, file + '.json'), JSON.stringify(value))
+  const bot = {
+    id: name, name, folder: name, agent: 'codex', account: 'demo', workers: [],
+    boundProject: name, permissionMode: 'full-access'
+  }
+  save('bot', bot)
+  writeFileSync(join(project, 'project.json'), JSON.stringify({ name, path: project }))
+  const identity = {
+    botName: name, botId: name, workerName: 'default', agent: bot.agent, account: bot.account,
+    projectPath: project, workdir: folder, effectivePlacement: 'worktree', branch: 'fixture',
+    chat: { kind: 'home' }, origin: 'bot', createdAt: '2026-01-01'
+  }
+  const worker = { ...identity, id: 'wk', status: 'closed', latestTaskId: 'old', taskCount: 1 }
+  const task = {
+    ...identity, workerId: 'wk', id: 'old', task: 'finish the report', status: 'failed',
+    permissionMode: 'ask', sentBy: 'owner', errorMessage: 'App is quitting.', sessionId: 'thread'
+  }
+  save('workers/wk', worker)
+  save('dispatches/old', task)
+  const launches = []
+  const manager = new WorkerManager(() => {}, { homeWorkerPermission: () => 'full-access' })
+  manager.runTask = async (_, def, instance, record, model, run, brief) => {
+    launches.push({ def, instance, record, run, brief })
+  }
+  const resume = () => manager.sendToWorker(bot, 'wk', { resumeTaskId: 'old' })
+  return { manager, bot, worker, task, save, launches, resume }
+}
+
+test('closed quit failure resumes once on the original worker without a Home permission upgrade', async () => {
+  const { manager, bot, task, launches, resume } = resumeFixture('resume')
+  assert.equal(manager.listWorkers(bot.name)[0].resumableTaskId, task.id)
+  const [first, duplicate] = await Promise.allSettled([resume(), resume()])
+  assert.equal(first.status, 'fulfilled', first.reason?.message)
+  assert.equal(duplicate.status, 'rejected')
+  assert.equal(launches.length, 1)
+  const [{ instance, record, run, brief }] = launches
+  assert.equal(instance.sessionId, task.sessionId)
+  assert.equal(record.workerId, task.workerId)
+  assert.equal(record.workdir, task.workdir)
+  assert.equal(record.task, task.task)
+  assert.equal(record.retryOf, task.id)
+  assert.equal(record.manualResume, true)
+  assert.equal(record.permissionMode, 'ask')
+  assert.equal(run.permissionMode, 'ask')
+  assert.equal(run.homeMode, undefined)
+  assert.match(brief, /partial results.*unfinished work/)
+  assert.ok(brief.endsWith(task.task))
+  assert.equal(manager.taskRecordsOf(bot.name, 'wk')[0].errorMessage, task.errorMessage)
+  await assert.rejects(resume())
+})
+
+test('stale, busy, removed and special operations cannot resume or enqueue', async () => {
+  const { manager, bot, worker, task, save, launches, resume } = resumeFixture('ineligible')
+  for (const change of [
+    { status: 'discarded' }, { stopped: true }, { status: 'running' }, { worktreeCleanedAt: 'today' },
+    { queuedBriefs: [{ text: 'later' }] }, { latestTaskId: 'other' }, { account: 'other' }
+  ]) {
+    save('workers/wk', { ...worker, ...change })
+    await assert.rejects(resume())
+  }
+  save('workers/wk', worker)
+  for (const change of [
+    { status: 'done' }, { discarded: true }, { worktreeCleaned: true }, { continuedByTaskId: 'other' },
+    { localIntegration: true }, { task: '/integrate-local main fake' }, { workdir: '/other' }
+  ]) {
+    save('dispatches/old', { ...task, ...change })
+    await assert.rejects(resume())
+  }
+  save('dispatches/old', task)
+  save('dispatches/new', { ...task, id: 'new', createdAt: '2026-02-01' })
+  await assert.rejects(resume())
+  save('dispatches/new', { ...task, id: 'new', workerId: 'wk2', retryOf: task.id })
+  await assert.rejects(resume())
+  assert.equal(manager.listWorkers(bot.name)[0].resumableTaskId, undefined)
+  assert.equal(launches.length, 0)
+})
+
+test('launch cleanup retains failed worktrees and idle sessions for manual resume', async () => {
+  const { manager, bot, worker, save } = resumeFixture('retained')
+  let cleaned = false
+  manager.maybeAutoCleanWorktree = () => { cleaned = true }
+  await manager.sweepFinishedWorktrees([bot])
+  assert.equal(cleaned, false)
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ orchestration: { workerAutoReleaseEnabled: true } }))
+  save('workers/wk', { ...worker, status: 'idle', sessionId: 'original' })
+  await manager.autoReleaseIdleWorkers([bot])
+  assert.equal(manager.listWorkers(bot.name)[0].sessionId, 'original')
+})
+
+test('resume respects live decisions, capacity, project binding and account ownership', async () => {
+  const { manager, bot, resume, launches } = resumeFixture('blocked')
+  bot.paused = true
+  await assert.rejects(resume())
+  bot.paused = false
+  bot.account = 'changed'
+  await assert.rejects(resume())
+  bot.account = 'demo'
+  bot.boundProject = null
+  await assert.rejects(resume())
+  bot.boundProject = bot.name
+  for (let i = 0; i < 16; i++) manager.liveRuns.set('other/' + i, { botId: bot.id })
+  await assert.rejects(resume(), /Too many workers/)
+  manager.liveRuns.clear()
+  manager.createGate(bot, { workerId: 'wk', question: 'Which draft?' })
+  await assert.rejects(resume())
+  assert.equal(launches.length, 0)
+})

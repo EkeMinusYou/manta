@@ -30,6 +30,8 @@ files:
 # The bot-facing CLI (cli/manta.mjs) ships as a resource, outside the
 # asar: the bots' generated `./manta` launchers run it with the app
 # binary (ELECTRON_RUN_AS_NODE), so it must be a real file on disk.
+# Keep skills.mjs and skills/ beside it for version-matched offline guides
+# and the bot-home discovery stubs.
 extraResources:
   - from: cli
     to: cli

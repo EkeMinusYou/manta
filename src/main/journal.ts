@@ -845,6 +845,7 @@ export function loadProviderSession(
  * integrity contract above belongs to the conversation journal).
  */
 export interface PersistedQueuedMessage {
+  compactRetry?: string
   id: string
   text: string
   /** The schedule that fired this message, when it came from one. */
@@ -918,6 +919,7 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     }
     if (event.message.autoContinue) row['autoContinue'] = true
     if (event.message.hostTurn) row['hostTurn'] = event.message.hostTurn
+    if (event.message.compactRetry) row['compactRetry'] = event.message.compactRetry
     if (event.message.steered) row['steered'] = true
     if (event.message.attachments && event.message.attachments.length > 0) {
       row['attachments'] = event.message.attachments
@@ -1105,7 +1107,12 @@ export function loadSendQueue(
           if (preceding.message.worker) message.worker = preceding.message.worker
           if (preceding.message.item) message.item = preceding.message.item
         }
-        result.items.push(message)
+        if (typeof parsed['compactRetry'] === 'string' && parsed['compactRetry']) {
+          message.compactRetry = parsed['compactRetry']
+          result.items.unshift(message)
+        } else {
+          result.items.push(message)
+        }
         break
       }
       case 'sending':
@@ -1126,7 +1133,10 @@ export function loadSendQueue(
       case 'edited': {
         const text = parsed['text']
         const item = result.items.find((entry) => entry.id === id)
-        if (item && typeof text === 'string') item.text = text
+        if (item && typeof text === 'string') {
+          item.text = text
+          delete item.compactRetry
+        }
         break
       }
       case 'reordered': {

@@ -11,6 +11,7 @@ import {
 } from 'electron'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
 import { basename, extname, join } from 'node:path'
 import {
   createAccount,
@@ -79,6 +80,7 @@ import {
   updateBotBoundProject,
   updateBotBoundProjectGrants,
   updateBotTools,
+  setBotDefaultWorker,
   updateBotWorkers,
   type AgentKind,
   type BotDefinition,
@@ -251,7 +253,8 @@ import {
 } from './project-scan'
 import { getAccountUsage } from './usage'
 import { isValidThreadId, latestAssistantLine, loadHomeHistory, loadJournal, type JournalMessage } from './journal'
-import { LoginManager, type LoginTarget } from './login'
+import { GO_SYSTEM } from '../shared/opencode-account'
+import { checkGoLogin, LoginManager, type LoginTarget } from './login'
 import { loadPermissionRules, removePermissionRule, type PermissionRule } from './permissions'
 import {
   Scheduler,
@@ -601,6 +604,7 @@ const workers = new WorkerManager(
     }
   },
   {
+    appliedHomeAuto: (bot) => sessions.appliedHomeAuto(bot),
     homeWorkerPermission: (bot) => sessions.homeWorkerPermission(bot),
     coordinatorPermission: (bot, context) => sessions.coordinatorPermission(bot, context),
     // A task the bot itself dispatched settled: wake the bot with the
@@ -910,6 +914,15 @@ function applyWindowTitle(window: BrowserWindow, selectedBotName?: string | null
 /** Set once the owner confirms closing over running work (batch R). */
 let closeConfirmed = false
 
+function assertHomeSender(event: Electron.IpcMainInvokeEvent): void {
+  const expected = process.env['ELECTRON_RENDERER_URL'] || pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  if (event.senderFrame !== event.sender.mainFrame ||
+      BrowserWindow.getFocusedWindow()?.webContents !== event.sender ||
+      event.sender.getURL() !== new URL(expected).href) {
+    throw new Error('Local integration requires the active Manta window.')
+  }
+}
+
 function createWindow(): void {
   const saved = loadWindowState()
   applyNativeAppearance()
@@ -1085,6 +1098,7 @@ void app.whenReady().then(() => {
       // No session drop: pausing refuses new sends and leaves a running
       // turn (and the session) exactly as it is.
       const bot = updateBotPaused(botName, paused)
+      if (paused) workers.setHomeAuto(bot, null)
       sessions.syncQueue(bot)
       return botSummary(bot)
     }
@@ -1223,6 +1237,7 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
     const bot = updateBotAccount(botName, accountName)
+    workers.setHomeAuto(bot, null)
     // The live session still runs with the old account's environment.
     sessions.disposeBot(botName)
     return botSummary(bot)
@@ -1238,6 +1253,7 @@ void app.whenReady().then(() => {
   ipcMain.handle('bots:loginCancel', (_event, botName: string) => {
     logins.cancel(botTarget(botName))
   })
+  ipcMain.handle('accounts:defaultOpenCode', () => checkGoLogin(GO_SYSTEM))
   ipcMain.handle('accounts:list', (): Promise<AccountSummary[]> =>
     Promise.all(
       // The owner's stored per-provider order (batch R) dresses the
@@ -1420,6 +1436,31 @@ void app.whenReady().then(() => {
   ipcMain.handle('accounts:loginCancel', (_event, target: LoginTarget) => {
     logins.cancel(target)
   })
+  ipcMain.handle('session:homeAuto', (event, name: string) => {
+    assertBotsEnabled()
+    assertHomeSender(event)
+    return workers.homeAutoStatus(findBot(name))
+  })
+  ipcMain.handle('session:setHomeAuto', (event, name: string, context: string, publicKey: string | null) => {
+    assertBotsEnabled()
+    assertHomeSender(event)
+    const bot = findBot(name)
+    if (workers.homeAutoStatus(bot).context !== context) throw new Error('Home target changed.')
+    workers.setHomeAuto(bot, publicKey)
+  })
+  ipcMain.handle('session:integrationChoices', (event, name: string) => {
+    assertBotsEnabled()
+    assertHomeSender(event)
+    return workers.homeIntegrationChoices(findBot(name))
+  })
+  ipcMain.handle('session:dismissChoices', (_event, selections: string[]) => {
+    workers.dismissHomeChoices(selections)
+  })
+  ipcMain.handle('session:integrateChoice', (event, name: string, selection: string) => {
+    assertBotsEnabled()
+    assertHomeSender(event)
+    return workers.integrateHomeChoice(findBot(name), selection).id
+  })
   ipcMain.handle(
     'session:send',
     (_event, botName: string, text: string, attachments?: SessionAttachment[], queue = true) => {
@@ -1437,6 +1478,7 @@ void app.whenReady().then(() => {
         sessions.send(bot, message, staged ? { attachments: staged } : undefined)
       }
       if (text.trim().startsWith('/integrate-local')) {
+        assertHomeSender(_event)
         if (staged?.length) throw new Error('Local integration does not accept attachments.')
         return workers.sendHomeIntegration(bot, text, deliver)
       }
@@ -1830,6 +1872,7 @@ void app.whenReady().then(() => {
     'bots:setBoundProject',
     (_event, botName: string, ref: string | null): Promise<BotSummary> => {
       const bot = updateBotBoundProject(botName, ref)
+      workers.setHomeAuto(bot, null)
       sessions.disposeBot(botName)
       return botSummary(bot)
     }
@@ -1838,6 +1881,7 @@ void app.whenReady().then(() => {
     'bots:setBoundProjectGrants',
     (_event, botName: string, grants: string[]): Promise<BotSummary> => {
       const bot = updateBotBoundProjectGrants(botName, grants)
+      workers.setHomeAuto(bot, null)
       sessions.disposeBot(botName)
       return botSummary(bot)
     }
@@ -1849,6 +1893,8 @@ void app.whenReady().then(() => {
       workers.retryWaitingBriefs(bot)
     }
   )
+  ipcMain.handle('bots:setDefaultWorker', (_event, id: string, name: string | null) =>
+    setBotDefaultWorker(id, name))
   ipcMain.handle(
     'bots:setWorkers',
     (_event, botName: string, input: WorkerDefinitionInput[]): Promise<BotSummary> =>
@@ -1884,6 +1930,13 @@ void app.whenReady().then(() => {
     (_event, botName: string, workerId: string): WorkerReadResult => {
       findBot(botName)
       return workers.readWorker(botName, workerId)
+    }
+  )
+  ipcMain.handle(
+    'workers:resumeFailed',
+    (_event, botName: string, workerId: string, resumeTaskId: string): Promise<DispatchSummary> => {
+      assertBotsEnabled()
+      return workers.sendToWorker(findBot(botName), workerId, { resumeTaskId })
     }
   )
   ipcMain.handle(

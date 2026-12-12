@@ -1,8 +1,9 @@
+import { testPublicKey } from './integration-tests'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
-  createWorkerTree, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
+  checkIntegrationContent, createWorkerTree, goWorktreeReads, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
   verifyLocalIntegration, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
@@ -96,6 +97,7 @@ import {
 } from './permission-modes'
 import {
   DEFAULT_WORKER_NAME,
+  selectedWorker,
   defaultWorkerFields
 } from '../shared/worker-default'
 import {
@@ -205,6 +207,7 @@ export type WorkerStatus = 'running' | 'idle' | 'closed' | 'discarded'
 export interface DispatchRecord {
   /** A host operation must never resume as an agent task. */
   localIntegration?: true
+  manualResume?: true
   id: string
   /** The persistent worker this task ran on (absent on pre-worker-layer records). */
   workerId?: string
@@ -305,10 +308,13 @@ export interface DispatchSummary extends DispatchRecord {
 export interface WorkerInstance {
   /** Written only by the host after updating this worker branch. */
   localCommit?: LocalCommitReceipt
+  localCommitTaskId?: string
   id: string
   /** The owning bot's stable UUID. */
   botId: string
   botName: string
+  /** Distinguish Bot inheritance from a registered worker called default. */
+  inheritsBot?: boolean
   /** The worker definition this worker was started from. */
   workerName: string
   agent: AgentKind
@@ -389,6 +395,7 @@ export interface WorkerInstance {
 
 /** A worker instance dressed with its most recent task, for listings. */
 export interface WorkerSummary extends WorkerInstance {
+  resumableTaskId?: string
   /** Live host state only. No reviewer is active during setup or between tasks. */
   approvalMode?: { active?: PermissionMode; next: PermissionMode }
   /** The most recent task on this worker, when any. */
@@ -415,6 +422,7 @@ type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
 
 /** Hooks the host wires around the manager (the bot wake in index.ts). */
 export interface WorkerHooks {
+  appliedHomeAuto?: (bot: BotDefinition) => symbol | undefined
   homeWorkerPermission?: (bot: BotDefinition) => 'ask' | 'auto' | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   /**
@@ -968,6 +976,7 @@ export interface WorkerPromptChannel {
 }
 
 interface RunOptions {
+  goAccess?: string[] | 'auto-tools'
   agent: AgentKind
   account: string
   model: string | null
@@ -1928,7 +1937,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   const env = runEnv(opts)
   const child = spawn(binary, args, {
     cwd: opts.cwd,
-    env: go ? goEnv(goAccountHome(opts.account), env) : env,
+    env: go ? goEnv(goAccountHome(opts.account), env, undefined, opts.goAccess) : env,
     detached: true
   })
   watch.child = child
@@ -2309,6 +2318,7 @@ export function workerBriefText(
     )
   }
   lines.push(
+    'For helper or decision details use `manta skills get manta-orchestration --reference follow-up` if available. The current brief and host limits still apply.',
     'Your final answer goes to Manta automatically. Finish the turn after reporting. Do not poll for a receipt or another brief.',
     `Use a gate only for a missing decision by the bot or owner. Never repeat an answered question or duplicate an approval. To park a decision, run ` +
       `\`manta orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
@@ -2345,7 +2355,35 @@ export function homeIntegrationPrompt(id: string, sha: string, key: string): str
     `[Manta: delegate once with manta orchestration send --to worker:${id} --body "/integrate-local main ${sha} approved:${key}"]`
 }
 
+export interface HomeIntegrationChoice extends LocalCommitReceipt {
+  selection: string
+  workerId: string
+  taskId: string
+  root: string
+  branch: string
+}
+
+interface IntegrationGrant {
+  target: string
+  policy: string
+  expires: number
+}
+
+interface HomeAutoSetting {
+  binding: string
+  publicKey: string
+}
+
+interface HomeChoice extends IntegrationGrant {
+  workerId: string
+  sha: string
+  setting?: HomeAutoSetting
+  reviewer?: symbol
+}
+
 interface IntegrationRequest {
+  choice?: HomeChoice
+  hostCommit?: boolean
   receipt: LocalCommitReceipt
   ask: boolean
   expires: number
@@ -2354,10 +2392,13 @@ interface IntegrationRequest {
 
 function integrationIdentity(bot: BotDefinition, worker: WorkerInstance, receipt: LocalCommitReceipt): string {
   return JSON.stringify([bot.id, bot.folder, bot.agent, bot.account, worker.id, worker.workerName,
-    worker.projectPath, worker.workdir, worker.branch, worker.placement, worker.chat, worker.parentWorkerId, receipt])
+    worker.agent, worker.account, worker.projectPath, worker.workdir, worker.branch, worker.placement,
+    worker.effectivePlacement, worker.chat, worker.origin, worker.depth, worker.parentWorkerId,
+    worker.parentTaskId, worker.localCommitTaskId, receipt])
 }
 
 interface LiveRun {
+  verifiedHome?: boolean
   botId: string
   agent: AgentKind
   account: string
@@ -2741,7 +2782,7 @@ export class WorkerManager {
     // Check the held start before recording an answer. A full bot must
     // leave the gate pending so the owner can retry without losing work.
     const held = gate.pendingTask && !worker.stopped && worker.status !== 'discarded'
-      ? { bot, worker, def: this.resolveWorkerDef(bot, worker.workerName) }
+      ? { bot, worker, def: this.resolveWorkerDef(bot, worker) }
       : null
     if (held) this.assertCapacity(held.bot, held.worker.depth)
     gate.status = 'resolved'
@@ -2826,8 +2867,8 @@ export class WorkerManager {
   }
 
   /**
-   * The default worker (batch BM): the definition a dispatch runs on
-   * when it names none — derived from the bot itself (its agent,
+   * The fallback when no definition is selected (batch BM),
+   * derived from the bot itself (its agent,
    * account and model; its permission choice resolved through the
    * host chat default exactly as its own sessions resolve it, with
    * 'own' reading as 'ask' because a worker has no conversation to
@@ -2845,28 +2886,34 @@ export class WorkerManager {
     return defaultWorkerFields(bot, effective === 'own' ? 'ask' : effective)
   }
 
-  private resolveWorkerDef(bot: BotDefinition, workerName: string, context?: string): WorkerDefinition {
-    const name = workerName || DEFAULT_WORKER_NAME
-    const worker = bot.workers.find((candidate) => candidate.name === name)
-    if (worker) return worker
-    // The reserved default name (and an empty name from a caller that
-    // picked nothing) resolves to the derived default — a defined
-    // worker literally named 'default' wins above, by the find.
-    if (name === DEFAULT_WORKER_NAME) {
-      const derived = this.defaultWorkerDef(bot)
-      if (!context || bot.agent !== 'codex') return derived
-      // Orca's coordinator snapshot, scoped to this provider and account.
-      // A composer or parent cannot grant a child Full access.
-      const parent = [...this.liveRuns.values()].find(run =>
-        run.botId === bot.id && run.control.coordinator === context)
-      const mode = parent
-        ? (!parent.control.interrupted && parent.agent === bot.agent && parent.account === bot.account
-            ? parent.permissionMode : 'ask')
-        : this.hooks.coordinatorPermission?.(bot, context)
-      if (mode === 'full-access') return derived
-      return { ...derived, permissionMode: mode === 'auto' ? 'auto' : 'ask' }
+  private resolveWorkerDef(
+    bot: BotDefinition, request: string | WorkerInstance, context?: string
+  ): WorkerDefinition {
+    // Only a fresh, unnamed start consults today's default. Follow-ups
+    // and retries use the original source, including after a reload.
+    const name = typeof request === 'string'
+      ? request || selectedWorker(bot)
+      : request.inheritsBot ? null : request.workerName
+    if (name !== null) {
+      const worker = bot.workers.find(candidate => candidate.name === name)
+      if (worker) return worker
+      if (name !== DEFAULT_WORKER_NAME ||
+          (typeof request !== 'string' && request.inheritsBot === false)) {
+        throw new Error(`Unknown worker: ${name}`)
+      }
     }
-    throw new Error(`Unknown worker: ${workerName}`)
+    const derived = this.defaultWorkerDef(bot)
+    if (!context || bot.agent !== 'codex') return derived
+    // Orca's coordinator snapshot, scoped to this provider and account.
+    // A composer or parent cannot grant a child Full access.
+    const parent = [...this.liveRuns.values()].find(run =>
+      run.botId === bot.id && run.control.coordinator === context)
+    const mode = parent
+      ? (!parent.control.interrupted && parent.agent === bot.agent && parent.account === bot.account
+          ? parent.permissionMode : 'ask')
+      : this.hooks.coordinatorPermission?.(bot, context)
+    if (mode === 'full-access') return derived
+    return { ...derived, permissionMode: mode === 'auto' ? 'auto' : 'ask' }
   }
 
   /**
@@ -2940,6 +2987,7 @@ export class WorkerManager {
       botId: bot.id,
       botName: bot.name,
       workerName: def.name,
+      inheritsBot: !bot.workers.includes(def),
       agent: def.agent,
       account: def.account,
       projectPath: project.path,
@@ -3012,7 +3060,7 @@ export class WorkerManager {
     if (sourceWorker.projectPath !== project.path) {
       throw new Error('The original workspace is outside the current bound project. Start a new worker.')
     }
-    const def = this.resolveWorkerDef(bot, sourceWorker.workerName, options.coordinator)
+    const def = this.resolveWorkerDef(bot, sourceWorker, options.coordinator)
     // Retrying a shallower task must not reset a helper's nesting budget.
     const depth = Math.max(sourceWorker.depth ?? 1, callerDepth)
     this.assertCapacity(bot, depth)
@@ -3022,6 +3070,7 @@ export class WorkerManager {
       botId: bot.id,
       botName: bot.name,
       workerName: sourceWorker.workerName,
+      inheritsBot: !bot.workers.includes(def),
       agent: sourceWorker.agent,
       account: sourceWorker.account,
       projectPath: sourceWorker.projectPath,
@@ -3098,9 +3147,16 @@ export class WorkerManager {
   async sendToWorker(
     bot: BotDefinition,
     workerId: string,
-    brief: string,
+    brief: string | { resumeTaskId: string },
     options: { interrupt?: boolean; sentBy?: TaskSender; coordinator?: string } = {}
   ): Promise<DispatchSummary> {
+    const resume = typeof brief !== 'string'
+    if (resume && (!/^[\w-]+$/.test(workerId) || !brief.resumeTaskId)) {
+      throw new Error('Invalid worker or task ID.')
+    }
+    if (resume && (this.disposing || bot.paused)) {
+      throw new Error(t('Bot の一時停止中やアプリの終了中は再開できません。'))
+    }
     let worker = readInstance(bot.name, workerId)
     if (!worker || worker.botId !== bot.id) {
       throw new Error(`Unknown worker: ${workerId}`)
@@ -3110,7 +3166,17 @@ export class WorkerManager {
         `Worker ${workerId} was discarded (its worktree is gone); start a new worker instead.`
       )
     }
-    const spec = this.validateTask(brief)
+    // Compare the clicked failure against disk and claim the next task in
+    // beginTask without yielding. A stale click must never queue or interrupt.
+    let source: DispatchRecord | undefined
+    if (resume) {
+      source = this.resumableFailure(bot, worker)
+      if (!source || source.id !== brief.resumeTaskId || worker.id !== workerId ||
+          this.liveRuns.has(this.key(bot.name, source.id))) {
+        throw new Error(t('再開できる最新の失敗ではありません。後続の依頼や回答待ち、作業場所の状態を確認してください。'))
+      }
+    }
+    const spec = this.validateTask(typeof brief === 'string' ? brief : source?.task ?? '')
     if (spec.startsWith('/integrate-local')) {
       if (bot.agent !== 'codex' || bot.paused || options.sentBy !== 'bot' || options.interrupt || !options.coordinator ||
           this.hooks.coordinatorPermission?.(bot, options.coordinator) === undefined) {
@@ -3120,7 +3186,7 @@ export class WorkerManager {
     }
     const liveTask = this.liveTaskOf(bot.name, worker)
     if (liveTask) {
-      if (!options.interrupt) {
+      if (resume || !options.interrupt) {
         throw new Error(
           `Worker ${workerId} is busy with task ${liveTask.id}; wait for it to finish, or send with --interrupt.`
         )
@@ -3140,16 +3206,147 @@ export class WorkerManager {
       worker = readInstance(bot.name, workerId) ?? worker
     }
     this.assertCapacity(bot, worker.depth)
-    const def = this.resolveWorkerDef(bot, worker.workerName, options.coordinator)
+    const def = this.resolveWorkerDef(bot, worker, options.coordinator)
+    if (source) {
+      if (this.resolveProject(bot, undefined).path !== source.projectPath || !existsSync(worker.workdir)) {
+        throw new Error(t('元の作業場所が見つからないか、現在のプロジェクトと異なります。'))
+      }
+      if (def.agent !== source.agent || def.account !== source.account) {
+        throw new Error(t('ワーカーのエージェントまたはアカウントが変更されています。'))
+      }
+      if (source.sessionId) worker.sessionId = source.sessionId
+      // Preserve the original sender without treating a click as a fresh
+      // Home permission grant or a request to repeat a host operation.
+      const permissionMode = def.permissionMode === source.permissionMode ? def.permissionMode : 'ask'
+      return this.beginTask(bot, { ...def, permissionMode }, worker, spec, undefined, {
+        manualResume: true, retryOf: source.id, sentBy: source.sentBy,
+        briefOverride: '[Manual continuation after failure] Inspect the current workspace and partial results first. ' +
+          'Continue only unfinished work. Do not repeat completed actions, reuse approvals or replay host commands.\n\n' + spec
+      })
+    }
     return this.beginTask(bot, def, worker, spec, undefined, {
       coordinator: options.coordinator,
       sentBy: options.sentBy ?? 'bot'
     })
   }
 
-  // Only session:send (owner IPC) reaches this method. A normal message is
-  // just text. An exact directive pins a short-lived grant to one checkout.
-  private homeIntegrations = new Map<string, { target: string; policy: string; expires: number }>()
+  // The originating task changes when another brief or even a denied
+  // integration runs. Never carry an earlier decision across that boundary.
+  private approvalTarget(bot: BotDefinition, worker: WorkerInstance, receipt: LocalCommitReceipt): string {
+    return JSON.stringify([worker.latestTaskId, integrationIdentity(bot, worker, receipt)])
+  }
+
+  private homeIntegrations = new Map<string, IntegrationGrant>()
+  // A preview is not an approved: token. Only the owner IPC can consume it.
+  private homeChoices = new Map<string, HomeChoice>()
+  private autoSettings = new Map<string, HomeAutoSetting>()
+  private hostCommits = new Map<string, string>()
+  private integrating = new Set<string>()
+
+  private autoBinding(bot: BotDefinition): string {
+    const project = resolveBoundProject(bot)
+    return JSON.stringify([bot.id, bot.folder, bot.account, bot.agent, project?.ref, project?.path, project?.secrets])
+  }
+
+  private autoSetting(bot: BotDefinition): HomeAutoSetting | undefined {
+    const setting = this.autoSettings.get(bot.id)
+    if (setting && setting.binding === this.autoBinding(bot)) return setting
+    if (setting) this.autoSettings.delete(bot.id)
+  }
+
+  homeAutoStatus(bot: BotDefinition) {
+    const setting = this.autoSetting(bot)
+    const root = resolveBoundProject(bot)?.path
+    return {
+      root, account: bot.account, context: JSON.stringify([bot.id, bot.account, bot.boundProject, root]),
+      enabled: !!setting, publicKey: setting?.publicKey ?? '', applied: !!this.hooks.appliedHomeAuto?.(bot)
+    }
+  }
+
+  // Only the trusted Home IPC writes this opt-in. Keep it out of the bot's
+  // writable configuration and never accept a reviewer or a verdict via IPC.
+  setHomeAuto(bot: BotDefinition, publicKey: string | null): void {
+    if (publicKey !== null) {
+      if (bot.paused || bot.agent !== 'codex' || !resolveBoundProject(bot) || typeof publicKey !== 'string') {
+        throw new Error('Expected an active, bound Codex Home.')
+      }
+      if (publicKey) testPublicKey(publicKey)
+      this.autoSettings.set(bot.id, { binding: this.autoBinding(bot), publicKey })
+    } else {
+      this.autoSettings.delete(bot.id)
+    }
+  }
+
+  private rememberHostCommit(bot: BotDefinition, worker: WorkerInstance, receipt: LocalCommitReceipt): void {
+    this.hostCommits.set(this.key(bot.id, worker.id), this.approvalTarget(bot, worker, receipt))
+  }
+
+  private completedCommitTask(bot: BotDefinition, worker: WorkerInstance): string | undefined {
+    const id = worker.latestTaskId
+    if (!id || worker.localCommitTaskId !== id || !/^w-\d{14}-[0-9a-f]{4}$/.test(id)) return
+    const task = readRecord(bot.name, id)
+    if (task && task.id === id && task.botId === bot.id && task.workerId === worker.id &&
+        task.status === 'done' && !task.localIntegration && task.branch === worker.branch &&
+        task.workdir === worker.workdir && task.projectPath === worker.projectPath &&
+        task.chat?.kind === 'home' && !task.parentWorkerId) return id
+  }
+
+  async homeIntegrationChoices(bot: BotDefinition): Promise<HomeIntegrationChoice[]> {
+    const project = resolveBoundProject(bot)
+    if (bot.paused || bot.agent !== 'codex' || !project) return []
+    const candidates = listInstanceRecords(bot.name).reverse().filter(w =>
+      w.localCommit?.project === project.ref && w.projectPath === project.path &&
+      w.botId === bot.id && w.chat?.kind === 'home' && !w.parentWorkerId && !w.worktreeCleanedAt)
+    if (!candidates.length) return []
+    const setting = this.autoSetting(bot)
+    const reviewer = this.hooks.appliedHomeAuto?.(bot)
+    const base = await localMainHead(project.path)
+    const choices: HomeIntegrationChoice[] = []
+    for (const worker of candidates) {
+      const { id, branch, localCommit } = worker
+      if (!branch || !localCommit || localCommit.base !== base || !/^wk-\d{14}-[0-9a-f]{4}$/.test(id)) continue
+      const taskId = this.completedCommitTask(bot, worker)
+      if (!taskId) continue
+      try {
+        const grant = await this.prepareHomeIntegration(bot, worker, localCommit.sha)
+        const selection = randomUUID()
+        this.homeChoices.set(selection, { ...grant, workerId: id, sha: localCommit.sha, setting, reviewer })
+        setTimeout(() => this.homeChoices.delete(selection), INTEGRATION_TTL).unref()
+        choices.push({ ...localCommit, selection, workerId: id, taskId, root: project.path, branch })
+      } catch {
+        // Historical receipts may no longer have a clean, owned checkout.
+      }
+    }
+    return choices
+  }
+
+  dismissHomeChoices(selections: string[]): void {
+    for (const selection of selections) this.homeChoices.delete(selection)
+  }
+
+  integrateHomeChoice(bot: BotDefinition, selection: string): DispatchSummary {
+    const grant = this.homeChoices.get(selection)
+    this.homeChoices.delete(selection)
+    if (!grant || bot.paused || bot.agent !== 'codex') throw new Error('Invalid or expired selection.')
+    if (grant.setting !== this.autoSetting(bot) ||
+        (grant.setting && grant.reviewer && grant.reviewer !== this.hooks.appliedHomeAuto?.(bot))) {
+      throw new Error('Local integration setting or reviewer changed.')
+    }
+    const worker = readInstance(bot.name, grant.workerId)
+    if (!worker || !this.completedCommitTask(bot, worker)) throw new Error('Integration target changed.')
+    return this.startIntegration(bot, worker, grant.workerId, '/integrate-local main ' + grant.sha, true, grant)
+  }
+
+  private async prepareHomeIntegration(bot: BotDefinition, worker: WorkerInstance, sha: string): Promise<IntegrationGrant> {
+    const receipt = this.integrationTarget(bot, worker, sha, true)
+    const target = this.approvalTarget(bot, worker, receipt)
+    const policy = await verifyLocalIntegration({
+      home: mantaHome(), botId: bot.id, folder: bot.folder, project: receipt.project, root: worker.projectPath,
+      worker: worker.workerName, id: worker.id, branch: worker.branch!, workdir: worker.workdir,
+      child: worker.placement === 'new-child'
+    }, receipt)
+    return { target, policy, expires: Date.now() + INTEGRATION_TTL }
+  }
 
   async sendHomeIntegration(
     bot: BotDefinition, text: string, deliver: (message: string) => void | Promise<void>
@@ -3161,16 +3358,9 @@ export class WorkerManager {
     const [, id, sha] = match
     const worker = readInstance(bot.name, id)
     if (!worker?.branch || worker.id !== id) throw new Error('Unknown integration worker.')
-    const receipt = this.integrationTarget(bot, worker, sha, true)
-    const scope = {
-      home: mantaHome(), botId: bot.id, folder: bot.folder, project: receipt.project, root: worker.projectPath,
-      worker: worker.workerName, id, branch: worker.branch, workdir: worker.workdir,
-      child: worker.placement === 'new-child'
-    }
-    const policy = await verifyLocalIntegration(scope, receipt)
+    const grant = await this.prepareHomeIntegration(bot, worker, sha)
     const key = randomUUID()
-    const target = integrationIdentity(bot, worker, receipt)
-    this.homeIntegrations.set(key, { target, policy, expires: Date.now() + INTEGRATION_TTL })
+    this.homeIntegrations.set(key, grant)
     setTimeout(() => this.homeIntegrations.delete(key), INTEGRATION_TTL).unref()
     try {
       await deliver(homeIntegrationPrompt(id, sha, key))
@@ -3188,7 +3378,8 @@ export class WorkerManager {
         project.path !== worker.projectPath || (home && (worker.chat.kind !== 'home' || worker.parentWorkerId))) {
       throw new Error('Expected /integrate-local main <full SHA of this worker’s latest host commit>.')
     }
-    if (this.liveTaskOf(bot.name, worker) || worker.queuedBriefs?.length ||
+    if (worker.status === 'running' || worker.stopped || worker.worktreeCleanedAt ||
+        this.liveTaskOf(bot.name, worker) || worker.queuedBriefs?.length ||
         this.pendingGateFor(bot.name, worker.id) || this.unconsumedGateFor(bot.name, worker.id)) {
       throw new Error('Integration requires an idle worker with no outstanding decisions or messages.')
     }
@@ -3196,7 +3387,7 @@ export class WorkerManager {
   }
 
   private startIntegration(
-    bot: BotDefinition, worker: WorkerInstance, workerId: string, spec: string, home = false
+    bot: BotDefinition, worker: WorkerInstance, workerId: string, spec: string, home = false, choice?: HomeChoice
   ): DispatchSummary {
     const match = /^\/integrate-local main ([0-9a-f]{40}(?:[0-9a-f]{24})?)(?: approved:([0-9a-f-]{36}))?$/.exec(spec)
     if (!match || worker.id !== workerId || (!home && match[2])) {
@@ -3205,19 +3396,21 @@ export class WorkerManager {
     const [, sha, key] = match
     // Consume before any async work. An invalid reference must never fall
     // back to a fresh question, even after expiry or process restart.
-    const grant = this.homeIntegrations.get(key)
+    const grant = choice ?? this.homeIntegrations.get(key)
     if (key) this.homeIntegrations.delete(key)
     const receipt = this.integrationTarget(bot, worker, sha, home)
-    if (key && (!grant || grant.expires <= Date.now() || grant.target !== integrationIdentity(bot, worker, receipt))) {
+    if ((key || choice) && (!grant || grant.expires <= Date.now() || grant.target !== this.approvalTarget(bot, worker, receipt))) {
       throw new Error('Invalid, expired or consumed home approval.')
     }
-    const def = this.resolveWorkerDef(bot, worker.workerName)
+    if (this.integrating.has(worker.projectPath)) throw new Error('Local integration already in progress.')
+    const def = this.resolveWorkerDef(bot, worker)
     this.assertCapacity(bot, worker.depth)
-    worker.status = 'running'
-    writeInstance(worker)
     return this.beginTask(bot, def, worker, '/integrate-local main ' + sha, undefined, {
-      sentBy: home ? 'bot' : 'owner',
-      integration: { receipt, ask: home && !grant, expires: grant?.expires ?? Date.now() + INTEGRATION_TTL, policy: grant?.policy }
+      sentBy: home && !choice ? 'bot' : 'owner',
+      integration: {
+        receipt, choice, ask: home && (!grant || !!choice),
+        expires: grant?.expires ?? Date.now() + INTEGRATION_TTL, policy: grant?.policy
+      }
     })
   }
 
@@ -3303,9 +3496,9 @@ export class WorkerManager {
           (source.status !== 'done' && !source.interruptedByRestart) ||
           source.projectPath !== worker.projectPath || source.workdir !== worker.workdir ||
           resolveBoundProject(bot)?.path !== worker.projectPath) return
-      if (worker.workerName !== DEFAULT_WORKER_NAME &&
+      if ((worker.workerName !== DEFAULT_WORKER_NAME || worker.inheritsBot === false) &&
           !bot.workers.some(candidate => candidate.name === worker.workerName)) return
-      const def = this.resolveWorkerDef(bot, worker.workerName)
+      const def = this.resolveWorkerDef(bot, worker)
       if (def.agent !== source.agent || def.account !== source.account) return
       // A decision is never an approval or permission upgrade.
       const permissionMode = def.permissionMode === source.permissionMode ? def.permissionMode : 'ask'
@@ -3323,7 +3516,7 @@ export class WorkerManager {
     worker.status = 'running'
     writeInstance(worker)
     try {
-      const def = this.resolveWorkerDef(bot, worker.workerName)
+      const def = this.resolveWorkerDef(bot, worker)
       this.beginTask(bot, def, worker, next.text, undefined, { sentBy: 'owner' })
     } catch {
       // The brief could not start (its definition is gone, say): put
@@ -3364,6 +3557,7 @@ export class WorkerManager {
     lineage: {
       coordinator?: string
       retryOf?: string
+      manualResume?: boolean
       integration?: IntegrationRequest
       gateResolution?: DecisionGate
       decisions?: DecisionGate[]
@@ -3415,6 +3609,7 @@ export class WorkerManager {
       depth: worker.depth ?? 1,
       ...(worker.parentWorkerId ? { parentWorkerId: worker.parentWorkerId } : {}),
       ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
+      ...(lineage.manualResume ? { manualResume: true as const } : {}),
       ...(lineage.integration ? { localIntegration: true as const } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
@@ -3458,10 +3653,13 @@ export class WorkerManager {
       ? this.hooks.coordinatorPermission?.(bot, lineage.coordinator) !== undefined
       : lineage.sentBy === 'owner'
     const derived = def.name === DEFAULT_WORKER_NAME && bot.agent === 'codex' &&
-      !bot.workers.some(candidate => candidate.name === def.name)
-    const home = derived && fromHome && this.isHomeWorker(worker, bot)
+      (worker.inheritsBot ?? !bot.workers.some(candidate => candidate.name === def.name))
+    const home = !lineage.manualResume && derived && fromHome && this.isHomeWorker(worker, bot)
     const run: LiveRun = {
       control, settled, botId: bot.id, agent: def.agent, account: def.account,
+      verifiedHome: !lineage.manualResume && fromHome && this.isHomeWorker(worker, bot) && def.account === worker.account &&
+        def.agent === worker.agent && !lineage.restartContinuation &&
+        !lineage.retryOf && !worker.parentTaskId && (worker.depth ?? 1) === 1,
       // A home caller sending to another conversation cannot carry Auto across.
       permissionMode: derived && fromHome && lineage.coordinator && !home ? 'ask' : def.permissionMode
     }
@@ -3471,6 +3669,15 @@ export class WorkerManager {
       run.homeMode = () => this.hooks.homeWorkerPermission?.(bot) ??
         (initial ? this.defaultWorkerDef(bot).permissionMode : def.permissionMode)
     }
+    // Every new task supersedes the previous commit's eligibility, including a
+    // rejected integration or an unrelated follow-up with no new commit.
+    const commitKey = this.key(bot.id, worker.id)
+    if (lineage.integration) {
+      const { choice } = lineage.integration
+      lineage.integration.hostCommit = !!choice && this.hostCommits.get(commitKey) === choice.target
+      this.integrating.add(worker.projectPath)
+    }
+    this.hostCommits.delete(commitKey)
     this.liveRuns.set(this.key(bot.name, record.id), run)
     this.emit(record)
     try {
@@ -3574,8 +3781,9 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      if (!integration && (project.env || project.secrets)) {
+      if ((!integration && project.env) || project.secrets?.length) {
         const resolved = await resolveProjectEnv(project)
+        if (integration && resolved.notes.length) throw new Error('Cannot verify project secrets.')
         projectEnv = resolved.env
         for (const note of resolved.notes) {
           journalWorkerLine(bot.name, {
@@ -3606,14 +3814,27 @@ export class WorkerManager {
           }
         : undefined
       if (integration && !scope) throw new Error('Integration requires the original repository.')
-      const ticket = scope && !integration
-        ? await offerLocalCommit(scope, receipt => { worker.localCommit = receipt })
+      const ticket = scope && !integration && !record.manualResume
+        ? await offerLocalCommit(scope, receipt => {
+            worker.localCommit = receipt
+            worker.localCommitTaskId = record.id
+          })
         : undefined
+      if (control.interrupted) throw new Error('Worker interrupted.')
+      let goAccess: RunOptions['goAccess']
+      if (def.agent === 'opencode-go') {
+        if (def.goWorktreeRead === true && scope && record.effectivePlacement === 'worktree') {
+          goAccess = await goWorktreeReads(scope)
+        } else if (def.goWorktreeRead === undefined && def.goAutoTools === true && def.permissionMode === 'ask') {
+          goAccess = 'auto-tools'
+        }
+      }
       if (control.interrupted) throw new Error('Worker interrupted.')
       const confirm = () => {
         for (const gate of decisions) this.receipt(gate, record.id, true)
       }
       const runAgent = () => runWorkerOnce({
+        goAccess,
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
@@ -3660,18 +3881,31 @@ export class WorkerManager {
       })
       let text: string
       if (integration && scope) {
-        const { receipt, expires } = integration
+        const { receipt, expires, choice } = integration
+        const setting = choice?.setting
+        const auto = setting && choice.reviewer && integration.hostCommit && this.isHomeWorker(worker, bot) &&
+          def.account === worker.account && def.agent === worker.agent
+        const projectSecrets = JSON.stringify(project.secrets)
         const valid = () => {
           const current = getBotById(bot.id)
           const latest = current && readInstance(current.name, worker.id)
           return Date.now() < expires && active() && !!current && !current.paused &&
-            !!latest?.localCommit && latest.status === 'running' &&
+            !this.pendingGateFor(current.name, worker.id) && !this.unconsumedGateFor(current.name, worker.id) &&
+            JSON.stringify(resolveBoundProject(current)?.secrets) === projectSecrets &&
+            (!choice || (setting === this.autoSetting(current) &&
+              (!auto || choice.reviewer === this.hooks.appliedHomeAuto?.(current)))) &&
+            !!latest?.localCommit && latest.status === 'running' && latest.latestTaskId === record.id &&
+            !latest.stopped && !latest.queuedBriefs?.length &&
             integrationIdentity(current, latest, latest.localCommit) === integrationIdentity(bot, worker, receipt)
         }
-        let policy = integration.policy
-        if (integration.ask) {
-          policy = await verifyLocalIntegration(scope, receipt)
-          if (!valid()) throw new Error('Integration request expired or changed.')
+        const policy = await verifyLocalIntegration(scope, receipt)
+        if (!valid() || (integration.policy !== undefined && integration.policy !== policy)) {
+          throw new Error('Integration request expired or changed.')
+        }
+        const passed = await checkIntegrationContent(scope, receipt, worker.localCommitTaskId ?? '',
+          auto ? setting.publicKey : undefined)
+        if (!valid()) throw new Error('Integration request expired or changed.')
+        if (integration.ask && !(auto && passed)) {
           const timer = setTimeout(() => this.settlePromptsForTask(bot.name, record.id), expires - Date.now())
           try {
             const decision = await this.promptChannel(bot, worker, record, run).approval({
@@ -3688,6 +3922,7 @@ export class WorkerManager {
           }
         }
         text = await integrateLocalCommit(scope, receipt, valid, policy)
+        if (auto && passed) text += '\nManta verified tests: ' + passed + ' ' + receipt.sha
       } else {
         text = await runAgent()
       }
@@ -3746,6 +3981,8 @@ export class WorkerManager {
         at: record.finishedAt
       })
     } finally {
+      // A settle listener can immediately start a new, separately authorized request.
+      if (integration) this.integrating.delete(worker.projectPath)
       if (occupied) this.occupiedTrees.delete(occupied)
       // The worker takes the run's outcome: its session handle is the
       // one this task opened or resumed, and its status settles to
@@ -3768,6 +4005,9 @@ export class WorkerManager {
         worker.queuedBriefs = freshInstance.queuedBriefs
       }
       writeInstance(worker)
+      if (run.verifiedHome && record.status === 'done' && worker.localCommit && worker.localCommitTaskId === record.id) {
+        this.rememberHostCommit(bot, worker, worker.localCommit)
+      }
       const summary = toSummary(record)
       this.emit(record)
       // No prompt outlives its run (the teardown already settled the
@@ -3886,9 +4126,11 @@ export class WorkerManager {
         if (worker.effectivePlacement !== 'worktree' || worker.worktreeCleanedAt) {
           continue
         }
-        const tasks = this.taskRecordsOf(bot.name, worker.id)
-        const last = tasks[tasks.length - 1]
-        if (!last || last.status === 'running') continue
+        const retries = new Set<string>()
+        const tasks = this.taskRecordsOf(bot.name, worker.id, retries)
+        const last = tasks.at(-1)
+        // A failed one-shot can still own the session and partial work.
+        if (!last || last.status === 'running' || this.resumableFailure(bot, worker, { tasks, retries })) continue
         try {
           await this.maybeAutoCleanWorktree(bot, worker, last)
         } catch {
@@ -3913,7 +4155,7 @@ export class WorkerManager {
     for (const bot of bots) {
       for (const worker of listInstanceRecords(bot.name)) {
         if (worker.status !== 'idle' || worker.keepOpen) continue
-        if (this.liveTaskOf(bot.name, worker)) continue
+        if (this.liveTaskOf(bot.name, worker) || this.resumableFailure(bot, worker)) continue
         try {
           await this.releaseWorker(bot.name, worker.id)
         } catch {
@@ -4086,7 +4328,7 @@ export class WorkerManager {
 
   /** Continue one interrupted task, or leave it for the stale settle. */
   private resumeOneInterrupted(bot: BotDefinition, record: DispatchRecord): void {
-    if (record.localIntegration || record.restartClaimedAt) return
+    if (record.localIntegration || record.manualResume || record.restartClaimedAt) return
     if (!record.workerId) return
     const worker = readInstance(bot.name, record.workerId)
     if (!worker || worker.status === 'discarded') return
@@ -4107,7 +4349,7 @@ export class WorkerManager {
     // next launch settles the record instead of resuming it twice.
     record.restartClaimedAt = new Date().toISOString()
     writeRecord(record)
-    const def = this.resolveWorkerDef(bot, worker.workerName)
+    const def = this.resolveWorkerDef(bot, worker)
     if (record.sessionId) worker.sessionId = record.sessionId
     worker.status = 'running'
     writeInstance(worker)
@@ -4319,13 +4561,14 @@ export class WorkerManager {
   }
 
   /** All task records that ran on one worker, oldest first. */
-  private taskRecordsOf(botName: string, workerId: string): DispatchRecord[] {
+  private taskRecordsOf(botName: string, workerId: string, retries?: Set<string>): DispatchRecord[] {
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
+      if (record?.retryOf) retries?.add(record.retryOf)
       if (record && record.workerId === workerId) records.push(record)
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -4337,8 +4580,30 @@ export class WorkerManager {
       worker.agent === 'codex' && worker.account === bot.account
   }
 
+  private resumableFailure(bot: BotDefinition, worker: WorkerInstance, history?: {
+    tasks: DispatchRecord[]
+    retries: Set<string>
+  }): DispatchRecord | undefined {
+    if (worker.botId !== bot.id || worker.stopped || worker.worktreeCleanedAt ||
+        worker.queuedBriefs?.length || (worker.status !== 'closed' && worker.status !== 'idle')) return
+    const retries = history?.retries ?? new Set<string>()
+    const tasks = history?.tasks ?? this.taskRecordsOf(bot.name, worker.id, retries)
+    const last = tasks.at(-1)
+    if (!last || last.status !== 'failed' || last.botId !== bot.id || last.workerId !== worker.id ||
+        (worker.latestTaskId && worker.latestTaskId !== last.id) || tasks.some(task => task.status === 'running') ||
+        last.discarded || last.worktreeCleaned || last.continuedByTaskId || retries.has(last.id) ||
+        last.localIntegration || last.task.trimStart().startsWith('/integrate-local') ||
+        last.workerName !== worker.workerName || last.agent !== worker.agent || last.account !== worker.account ||
+        last.projectPath !== worker.projectPath || last.workdir !== worker.workdir ||
+        last.effectivePlacement !== worker.effectivePlacement || last.branch !== worker.branch ||
+        this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) return
+    return last
+  }
+
   private toWorkerSummary(worker: WorkerInstance, owner?: BotDefinition | null): WorkerSummary {
-    const tasks = this.taskRecordsOf(worker.botName, worker.id)
+    const retries = new Set<string>()
+    const tasks = this.taskRecordsOf(worker.botName, worker.id, retries)
+    const resumableTaskId = owner ? this.resumableFailure(owner, worker, { tasks, retries })?.id : undefined
     const last = tasks[tasks.length - 1]
     const run = last?.status === 'running' ? this.liveRuns.get(this.key(worker.botName, last.id)) : undefined
     let approvalMode: WorkerSummary['approvalMode'] = run?.agent === 'codex' ? {
@@ -4346,11 +4611,11 @@ export class WorkerManager {
       next: run.homeMode?.() ?? run.permissionMode
     } : undefined
     if (!run && owner && worker.status === 'idle' && worker.workerName === DEFAULT_WORKER_NAME &&
-        this.isHomeWorker(worker, owner) && !owner.workers.some(def => def.name === worker.workerName)) {
+        this.isHomeWorker(worker, owner) && (worker.inheritsBot ?? !owner.workers.some(def => def.name === worker.workerName))) {
       const next = this.hooks.homeWorkerPermission?.(owner)
       if (next) approvalMode = { next }
     }
-    return { ...worker, approvalMode, ...(last ? { lastTask: toSummary(last) } : {}) }
+    return { ...worker, resumableTaskId, approvalMode, ...(last ? { lastTask: toSummary(last) } : {}) }
   }
 
   /**

@@ -13,10 +13,11 @@ const core = process.env.PLAYWRIGHT_CORE || fs.readdirSync(join(cache,'.links'))
   b => b.name === 'chromium-headless-shell' && shell.includes('shell-'+b.revision)))
 const {chromium} = require(core || 'playwright-core')
 
-module.exports = function launchHeadlessShell() {
-  return chromium.launch({
+module.exports = function launchHeadlessShell(profile) {
+  const options = {
     executablePath: shell,
     headless: true,
     args: ['--disable-background-networking', '--disable-sync', '--disable-extensions']
-  })
+  }
+  return profile ? chromium.launchPersistentContext(profile, options) : chromium.launch(options)
 }

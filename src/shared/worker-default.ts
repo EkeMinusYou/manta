@@ -6,17 +6,21 @@
  * workers page (settings-view/bot-settings-place.ts BotSettingsPage).
  * Manta keeps named definitions (DESIGN.md §7: a worker may run on a
  * different agent/account than the bot), but a bot must never NEED
- * one: a dispatch that names no definition — or names the reserved
- * default — runs on a definition derived from the bot itself (its
- * agent, account and model; its permission choice resolved the same
- * way its own sessions resolve it). This module is the one copy of
- * that derivation's shape; main/workers.ts resolves the permission
- * chain (it owns the host chat default) and the renderer uses the
- * name for the dispatch card's default option.
+ * one. Omission follows the bot's selection. An explicit name
+ * always addresses that definition, even when named "default".
  */
 
-/** The reserved worker name a definition-less dispatch runs under. */
+/** Historical name of a Bot-derived worker. */
 export const DEFAULT_WORKER_NAME = 'default'
+
+/** Only legacy records without the field infer a choice from the name. */
+export function selectedWorker(bot: {
+  defaultWorker?: string | null
+  workers: { name: string }[]
+}): string | null {
+  const choice = bot.defaultWorker === undefined ? DEFAULT_WORKER_NAME : bot.defaultWorker
+  return bot.workers.some(worker => worker.name === choice) ? choice : null
+}
 
 export type DefaultWorkerPlacement = 'current' | 'new-child' | 'new-top-level'
 

@@ -1,7 +1,9 @@
+import { hasBundledBotGuide, skillRoots, syncBundledSkills } from './bundled-skills'
 import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
 import { ASCII_CONTROLS } from './ascii-controls'
 import { BOT_MASCOT_IDS } from '../shared/bot-mascots'
 import { validWorkerLimit, type WorkerLimit } from '../shared/worker-limits'
+import { selectedWorker } from '../shared/worker-default'
 import { isGoModel } from './opencode-go'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -127,6 +129,8 @@ export interface WorkerDefinition {
    * the provider's own approval reviewer.
    */
   permissionMode: PermissionMode
+  goWorktreeRead?: boolean
+  goAutoTools?: boolean
   placement: WorkerPlacement
 }
 
@@ -321,6 +325,7 @@ export interface BotDefinition {
    */
   boundProjectSecretGrants: string[]
   workers: WorkerDefinition[]
+  defaultWorker?: string | null
   maxConcurrentWorkers?: number
   maxWorkerDepth?: number
   /**
@@ -653,7 +658,28 @@ function writeLauncher(path: string, script: string): void {
   chmodSync(path, 0o755)
 }
 
+// Compact only the optional reference material. A missing guide, collision,
+// disabled stub or unsupported agent keeps the full in-session instructions.
+export function hasBotGuide(bot: BotDefinition): boolean {
+  const name = 'manta-cli'
+  if (bot.disabledSkills?.includes(name) || !bot.account) return false
+  const home = botDir(bot.name)
+  const root = skillRoots(bot.agent, accountDir(bot.agent, bot.account), home).at(-1)
+  return !!root && hasBundledBotGuide(currentCliRuntime().scriptPath, root, name)
+}
+
+export function refreshBotSkills(bot: BotDefinition): void {
+  try {
+    const home = botDir(bot.name)
+    const roots = skillRoots(bot.agent, accountDir(bot.agent, bot.account), home)
+    syncBundledSkills(currentCliRuntime().scriptPath, home, roots, bot.disabledSkills ?? [])
+  } catch {
+    // Skills are optional. A missing bundle or unreadable root cannot block launch.
+  }
+}
+
 export function ensureCliLauncher(bot: BotDefinition): void {
+  refreshBotSkills(bot)
   ensureCliBin(bot)
   writeLauncher(cliLauncherPath(bot), cliLauncherScript(bot)) // Existing ./manta scripts.
 }
@@ -974,6 +1000,7 @@ function readBotFolder(folder: string): BotDefinition | null {
     delete rawRecord['projects']
     delete rawRecord['defaultProject']
     parsed.workers = normalizeWorkers(parsed, parsed.workers)
+    parsed.defaultWorker = selectedWorker(parsed)
     if (migrated) writeBot(parsed)
     return parsed
   } catch {
@@ -1180,6 +1207,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     boundProject: null,
     boundProjectSecretGrants: [],
     workers: [],
+    defaultWorker: null,
     tools: [],
     hostMcpServers: false,
     disabledSkills: [],
@@ -1275,6 +1303,15 @@ function normalizeStringList(raw: unknown): string[] {
   return out
 }
 
+// Go tool grants are independent of the host's approval mode. Never infer
+// them from legacy full access, defaults, or a malformed combination.
+function goWorkerGrants(agent: AgentKind, mode: unknown, read: unknown, tools: unknown) {
+  if (agent !== 'opencode-go') return {}
+  if (read === true) return { goWorktreeRead: true }
+  if (read === undefined && tools === true && mode === 'ask') return { goAutoTools: true }
+  return {}
+}
+
 /**
  * Worker entries read back with defaults, the way the other bot fields
  * are read: a worker written before accounts were part of the shape
@@ -1301,6 +1338,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
       agent,
       account: typeof account === 'string' && account ? account : bot.account,
       model: typeof model === 'string' && model ? model : null,
+      ...goWorkerGrants(agent, entry['permissionMode'], entry['goWorktreeRead'], entry['goAutoTools']),
       permissionMode: agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
       placement:
         placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
@@ -1389,7 +1427,19 @@ export interface WorkerDefinitionInput {
   account: string
   model?: string | null
   permissionMode?: PermissionMode
+  goWorktreeRead?: boolean
+  goAutoTools?: boolean
   placement?: WorkerPlacement
+}
+
+export function setBotDefaultWorker(id: string, name: string | null): void {
+  const bot = getBotById(id)
+  if (!bot) throw new Error(`Unknown bot: ${id}`)
+  if (name !== null && !bot.workers.some(worker => worker.name === name)) {
+    throw new Error(`Unknown worker: ${name}`)
+  }
+  bot.defaultWorker = name
+  writeBot(bot)
 }
 
 /**
@@ -1428,6 +1478,7 @@ export function updateBotWorkers(
       agent: entry.agent,
       account: entry.account,
       model: validateModelId(entry.model, entry.agent),
+      ...goWorkerGrants(entry.agent, entry.permissionMode, entry.goWorktreeRead, entry.goAutoTools),
       permissionMode: entry.agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
       placement:
         entry.placement === 'current' ||
@@ -1438,6 +1489,7 @@ export function updateBotWorkers(
     })
   }
   bot.workers = workers
+  bot.defaultWorker = selectedWorker(bot)
   writeBot(bot)
   return bot
 }

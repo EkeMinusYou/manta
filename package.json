@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Bot host app for resident coding-agent bots",
   "scripts": {
+    "prepare": "npm ci --prefix src/main/integration-runtime --ignore-scripts --no-audit --no-fund",
     "dev": "electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",

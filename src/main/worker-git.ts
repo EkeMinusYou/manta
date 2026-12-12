@@ -1,3 +1,5 @@
+import { testLocalTypescript } from './integration-local'
+import { catalogPath, testCatalog, verifyTestPass } from './integration-tests'
 import { sensitive } from './worker-content'
 import { ASCII_CONTROLS } from './ascii-controls'
 import { execFile } from 'node:child_process'
@@ -7,19 +9,23 @@ import {
   closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync,
   realpathSync, renameSync, unlinkSync, writeFileSync
 } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 const execute = promisify(execFile)
 
 // Only the host supplies arguments. Never use a provider's PATH, Git overrides,
 // credentials, signing tools or template directory for workspace operations.
 async function git(cwd: string, args: string[], input?: Buffer, index?: string): Promise<string> {
+  return (await gitBytes(cwd, args, input, index)).toString('utf8')
+}
+
+async function gitBytes(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
   const pending = execute('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'submodule.recurse=false',
     '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args
   ], {
-    cwd, timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+    cwd, encoding: 'buffer', timeout: 30000, maxBuffer: 8 * 1024 * 1024,
     env: {
       PATH: '/usr/bin:/bin', LC_ALL: 'C', HOME: '/dev/null',
       GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -194,7 +200,7 @@ async function changes(s: Scope, dir: string) {
     dirty.add(path.toLowerCase())
     candidates.delete(path)
   }
-  return { dirty, candidates }
+  return { dirty, candidates, tracked }
 }
 
 function protectedPath(path: string): boolean {
@@ -208,6 +214,43 @@ function permitted(file: string, dirty: Set<string>, rule: string[] | null): boo
     if (dirty.has(p)) return false
   }
   return true
+}
+
+// OpenCode v2 matches internal reads against location-relative paths. Use
+// literal names only (validPath excludes wildcards, expansion and dot paths).
+// Bound both host inspection and the size of the inline CLI configuration.
+export async function goReadFiles(workdir: string, tracked: string, dirty: Set<string>, secrets?: string[]): Promise<string[]> {
+  const files: string[] = []
+  let bytes = 0
+  let inspected = 0
+  for (const row of tracked.split('\0')) {
+    if (!row.startsWith('H ')) continue
+    const file = row.slice(2)
+    if (!permitted(file, dirty, null) ||
+        !/\.(?:[cm]?[jt]sx?|mdx?|py|rs|go|java|kt|swift|rb|php|c|cpp|h|hpp|css|html|vue|svelte|sh)$/i.test(file)) continue
+    if (++inspected > 512 || files.length >= 256 || bytes >= 8 * 1024 * 1024) break
+    if (inspected % 16 === 0) await new Promise<void>(resolve => setImmediate(resolve))
+    try {
+      const path = join(workdir, file)
+      if (realpathSync.native(path) !== path || !lstatSync(path).isFile()) continue
+      const data = readRegular(path)
+      bytes += data.length
+      if (!sensitive(data, secrets)) files.push(file)
+    } catch {
+      // Missing, changed or inaccessible files still require approval.
+    }
+  }
+  return files
+}
+
+export async function goWorktreeReads(s: Scope): Promise<string[]> {
+  try {
+    const { dir } = await verify(s)
+    const { tracked, dirty } = await changes(s, dir)
+    return await goReadFiles(s.workdir, tracked, dirty, s.secrets)
+  } catch {
+    return []
+  }
 }
 
 // The ticket lives in the host's run closure. No RPC accepts a checkout,
@@ -336,6 +379,11 @@ function checkIdle(dir: string): void {
     .some(name => existsSync(join(dir, name))), 'operation in progress')
 }
 
+// Cheap filter for historical receipts. This is never an authorization check.
+export async function localMainHead(root: string): Promise<string> {
+  return (await git(root, ['rev-parse', '--verify', 'refs/heads/main'])).trim()
+}
+
 // Preflight before asking the owner, then repeat at use. The SHA binds the entire
 // change, including its single parent. Never take a ref or options from chat.
 export async function verifyLocalIntegration(
@@ -367,7 +415,7 @@ export async function verifyLocalIntegration(
     check(tracked.split('\0').every(row => !row || row.startsWith('H ')), 'unsupported index flags')
   }
   const latest = await verify(s)
-  check(latest.head === sha && (await run(['rev-parse', '--verify', 'refs/heads/main'])).trim() === base &&
+  check(latest.head === sha && await localMainHead(s.root) === base &&
     (await run(['symbolic-ref', 'HEAD'])).trim() === 'refs/heads/main' &&
     readRegular(join(common, 'HEAD')).toString().trim() === 'ref: refs/heads/main',
     'main or worker branch changed')
@@ -377,6 +425,50 @@ export async function verifyLocalIntegration(
   check(changed.every(path => validPath(path) && !protectedPath(path) && (!rule || rule.includes(path))),
     'revoked file permission')
   return JSON.stringify(rule)
+}
+
+// Check committed blobs, not the working copies or a worker-supplied result.
+// Missing coverage can go to the owner. A failed check must never do so.
+export async function checkIntegrationContent(
+  s: Scope, receipt: LocalCommitReceipt, taskId: string, key?: string
+): Promise<'catalog' | 'signed' | 'typescript' | undefined> {
+  const { sha, base, files } = receipt
+  const raw = await git(s.root, ['ls-tree', '-z', sha, '--', ...files])
+  const rows = raw.split('\0').filter(Boolean)
+  check(rows.length === files.length && rows.length > 0 && rows.length <= 64, 'unexpected tree entries')
+  let bytes = 0
+  const changed = new Map<string, Buffer>()
+  for (const row of rows) {
+    const match = /^100(644|755) blob ([a-f0-9]+)\t(.+)$/.exec(row)
+    check(match && files.includes(match[3]) && match[2].length === sha.length, 'unexpected blob or link')
+    const [, mode, oid, file] = match
+    const data = await gitBytes(s.root, ['cat-file', 'blob', oid])
+    bytes += data.length
+    const hash = createHash(sha.length === 40 ? 'sha1' : 'sha256')
+      .update('blob ' + data.length + '\0').update(data).digest('hex')
+    check(hash === oid && bytes <= 16 * 1024 * 1024 && data.length <= 4 * 1024 * 1024 &&
+      !sensitive(data, s.secrets, file), 'changed, oversized or sensitive content')
+    if (mode === '644') changed.set(file, data)
+  }
+  if (key === undefined) return
+  if (key) {
+    const proof = join(s.home, 'integration-tests', sha + '.sig')
+    if (!lstatSync(proof, { throwIfNoEntry: false })) return
+    verifyTestPass(key, readRegular(proof), s.botId, s.project, s.id, taskId, base, sha)
+    return 'signed'
+  }
+  if (changed.size !== files.length) return
+  const candidate = changed.get(catalogPath)
+  if (candidate && changed.size === 1) {
+    testCatalog(await gitBytes(s.root, ['cat-file', 'blob', base + ':' + catalogPath]), candidate)
+    return 'catalog'
+  }
+  const passed = await testLocalTypescript(changed, async (revision, path) => {
+    const data = await gitBytes(s.root, ['cat-file', 'blob', (revision === 'sha' ? sha : base) + ':' + path])
+    check(!sensitive(data, s.secrets, path), 'sensitive fixture')
+    return data
+  })
+  if (passed) return 'typescript'
 }
 
 export async function integrateLocalCommit(

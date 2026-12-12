@@ -28,8 +28,10 @@ const SOCKET_PATH = join(MANTA_HOME, 'manta.sock')
 const RPC_TIMEOUT_MS = 120_000
 
 const USAGE = `Usage:
+  manta skills list
+  manta skills get <name> [--reference <name> | --references | --full]
   manta orchestration worker-start [--worker <definition>] (--spec <text> | --spec-file <file>) [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>]
-    Runs in the bot's bound project. Omit --worker to use default (the bot's agent, account and permissions unless a definition named default exists).
+    Runs in the bot's bound project. Omit --worker to use the bot's selected worker or inherit its agent, account, model and permissions if unset. --worker selects a definition by name.
   manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt]
   manta orchestration worker-list
   manta orchestration worker-read --worker <id> [--task <task-id>]
@@ -591,6 +593,10 @@ async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2))
   const asJson = flags.has('json')
   const [area, command] = positionals
+  if (area === 'skills') {
+    const { skillGuide } = await import('./skills.mjs')
+    return skillGuide(positionals, flags)
+  }
   const orchestrationCommands = new Set([
     'worker-start',
     'send',

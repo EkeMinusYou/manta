@@ -3,17 +3,18 @@ import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { createJiti } from 'jiti'
 
 function fixture(t, plain = false) {
-  const home = mkdtempSync(join(realpathSync('/tmp'), 'manta-worker-'))
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'manta-worker-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   // Keep Git discovery inside this fixture even for the plain folder.
   process.env.GIT_CEILING_DIRECTORIES = home
   process.env.MANTA_HOME = home
-  process.env.MANTA_BOT_ID = 'test-bot'
+  process.env.MANTA_SESSION_BOT_ID = process.env.MANTA_BOT_ID = 'test-bot'
   delete process.env.MANTA_WORKER_ID
   delete process.env.MANTA_TASK_ID
   process.env.PATH = home + ':' + process.env.PATH
@@ -397,7 +398,7 @@ test('Codex home Auto follows the live caller on start and resume without granti
   assert.equal(sessions.coordinatorPermission(bot, coordinator), 'auto')
   assert.equal(workers.resolveWorkerDef(bot, '', 'unknown').permissionMode, 'ask')
   assert.equal(workers.resolveWorkerDef(bot, '', coordinator).permissionMode, 'auto')
-  const explicit = { ...bot, workers: [{ ...workers.defaultWorkerDef(bot), permissionMode: 'ask' }] }
+  const explicit = { ...bot, defaultWorker: 'default', workers: [{ ...workers.defaultWorkerDef(bot), permissionMode: 'ask' }] }
   assert.equal(workers.resolveWorkerDef(explicit, '', coordinator).permissionMode, 'ask')
   const homeAnswer = session.handleCommandApproval({ itemId: 'test', command: 'fixture command' })
   const homePrompt = events.find(event => event.type === 'approval_request')
@@ -493,7 +494,16 @@ test('Codex home Auto follows the live caller on start and resume without granti
     assert.equal(wire().at(-1).approvalsReviewer, 'user')
   }
   f.reset()
-  await workers.sendOwnerMessage(explicit, worker.id, 'explicit')
+  // Adding a namesake must not replace an inherited worker's source.
+  await workers.sendOwnerMessage(explicit, worker.id, 'inherited')
+  assert.equal((await f.settled).status, 'done')
+  assert.equal(wire().at(-1).approvalsReviewer, 'auto_review')
+  f.reset()
+  const named = workers.startWorker(explicit, { origin: 'ui', workerName: 'default', task: 'explicit' })
+  assert.equal((await f.settled).status, 'done')
+  assert.equal(wire().at(-1).approvalsReviewer, 'user')
+  f.reset()
+  await workers.sendOwnerMessage(explicit, named.worker.id, 'explicit')
   assert.equal((await f.settled).status, 'done')
   assert.equal(wire().at(-1).approvalsReviewer, 'user')
   sessions.clearPermissionChoice(bot)
@@ -513,7 +523,8 @@ test('Codex home Auto follows the live caller on start and resume without granti
 })
 
 test('CLI forwards process identity on start and send without accepting a permission flag', async t => {
-  const { home } = fixture(t, true)
+  const f = limitFixture(t)
+  const { home } = f
   // Capture the actual CLI's serialized request without opening a socket.
   const transport = `
     import net from 'node:net'
@@ -528,15 +539,24 @@ test('CLI forwards process identity on start and send without accepting a permis
     }
     syncBuiltinESMExports()
   `
-  for (const args of [['worker-start', '--spec', 'test'], ['send', '--to', 'worker:w', '--body', 'test']]) {
+  f.bot.workers = ['default', 'review'].map(name => ({ ...f.workers.defaultWorkerDef(f.bot), name }))
+  f.bot.defaultWorker = 'review'
+  f.saveBot()
+  for (const args of [['worker-start', '--spec', 'test'], ['worker-start', '--worker', 'default', '--spec', 'test'], ['send', '--to', 'worker:w', '--body', 'test']]) {
     const { stdout } = await promisify(execFile)(process.execPath, [
       '--import', 'data:text/javascript,' + encodeURIComponent(transport), 'cli/manta.mjs',
       'orchestration', ...args, '--json', '--permission', 'full-access'
     ], { env: { ...process.env, MANTA_HOME: home, MANTA_CHAT: 'home', MANTA_COORDINATOR: 'fixture' } })
-    const { params } = JSON.parse(stdout)
+    const request = JSON.parse(stdout)
+    const { params } = request
     assert.equal(params.coordinator, 'fixture')
     assert.equal(params.permissionMode, undefined)
-    if (args[0] === 'worker-start') assert.equal(params.chat, 'home')
+    if (args[0] === 'worker-start') {
+      assert.equal(params.chat, 'home')
+      const result = await f.server.dispatch(request)
+      assert.equal(result.worker.workerName, args.includes('--worker') ? 'default' : 'review')
+      await f.finish(result.task)
+    }
   }
 })
 
@@ -831,4 +851,69 @@ test('restart reserves the original task for its pending answer and never repeat
   workers.resumeInterruptedWork([bot])
   assert.equal(answer().consumedAt, undefined)
   assert.equal(slots.size, 2)
+})
+
+test('per-bot defaults preserve legacy selection, explicit inheritance and existing workers', async t => {
+  const f = limitFixture(t)
+  const { bot, workers, server, hooks, slots, save, saveBot, finish, getBotById } = f
+  const { setBotDefaultWorker, updateBotWorkers } = f.load('../../src/main/bots.ts')
+  const account = join(f.home, 'accounts/codex/review')
+  mkdirSync(account, { recursive: true })
+  writeFileSync(join(account, 'account.json'), JSON.stringify({ provider: 'codex', name: 'review' }))
+  const legacy = { ...workers.defaultWorkerDef(bot), account: 'review', permissionMode: 'ask' }
+  const reviewer = { ...legacy, name: 'reviewer', model: 'review-model' }
+  bot.workers = [legacy, reviewer]
+  bot.permissionMode = 'ask'
+  saveBot()
+  save('bots/second', { ...bot, name: 'Second', folder: 'second', id: 'other' })
+  const read = () => getBotById(bot.id)
+  const select = name => setBotDefaultWorker(bot.id, name)
+  hooks.coordinatorPermission = () => 'auto'
+  const start = workerName => server.dispatch({
+    method: 'worker.start', params: { botId: bot.id, coordinator: 'home', spec: 'test', workerName }
+  })
+  assert.equal(read().defaultWorker, 'default')
+  assert.equal(workers.resolveWorkerDef(read(), '').account, 'review')
+  assert.throws(() => select('missing'), /Unknown worker/)
+  select('reviewer')
+  assert.equal(getBotById('other').defaultWorker, 'default')
+  assert.equal(workers.resolveWorkerDef(read(), '').model, reviewer.model)
+  const named = await start()
+  assert.equal(named.worker.workerName, 'reviewer')
+  assert.equal(slots.get(named.task.id).run.permissionMode, 'ask')
+  const ui = workers.dispatch(read(), '', 'from UI')
+  assert.equal(ui.workerName, 'reviewer')
+  await finish(ui)
+  select(null)
+  assert.equal(read().defaultWorker, null)
+  assert.equal(slots.get(named.task.id).record.workerName, 'reviewer')
+  await finish(named.task)
+  const follow = await workers.sendToWorker(read(), named.worker.id, 'continue')
+  assert.equal(follow.workerName, 'reviewer')
+  await finish(follow)
+  const inherited = await start()
+  assert.equal(inherited.worker.account, bot.account)
+  assert.equal(slots.get(inherited.task.id).run.permissionMode, 'auto')
+  const explicit = await start('default')
+  assert.equal(explicit.worker.account, 'review')
+  assert.equal(slots.get(explicit.task.id).run.permissionMode, 'ask')
+  await finish(explicit.task)
+  await finish(inherited.task)
+  select('reviewer')
+  const retry = workers.startWorker(read(), {
+    origin: 'bot', workerName: '', task: 'retry', retryOf: inherited.task.id, coordinator: 'home'
+  })
+  assert.equal(retry.worker.account, bot.account)
+  assert.equal(slots.get(retry.task.id).run.permissionMode, 'auto')
+  await finish(retry.task)
+  const again = await workers.sendToWorker(read(), inherited.worker.id, 'continue', { coordinator: 'home' })
+  assert.equal(slots.get(again.id).record.account, bot.account)
+  assert.equal(slots.get(again.id).run.permissionMode, 'auto')
+  await finish(again)
+  updateBotWorkers(bot.name, [legacy])
+  assert.equal(read().defaultWorker, null)
+  updateBotWorkers(bot.name, [legacy, reviewer])
+  assert.equal(read().defaultWorker, null)
+  assert.equal(workers.resolveWorkerDef(read(), '').account, bot.account)
+  assert.throws(() => workers.resolveWorkerDef(read(), 'missing'), /Unknown worker/)
 })

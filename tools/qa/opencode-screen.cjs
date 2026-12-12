@@ -7,7 +7,8 @@ async function check() {
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 820 } })
     page.setDefaultTimeout(4000)
-    page.on('pageerror', e => console.error(e.message))
+    const errors = []
+    page.on('pageerror', e => { errors.push(e.message); console.error(e.message) })
     await page.route('**/*', route => {
       const url = new URL(route.request().url())
       const file = resolve('out/renderer', '.' + url.pathname)
@@ -23,29 +24,53 @@ async function check() {
       const data = {
         getPermissionRules:[],getBotMemory:null,getLookAround:null,getMemoryUpkeep:null,listBots:[bot], getBotsEnabled:true, getPanelWidth:340, getSidebarWidth:220,
         getLanguage:{language:'ja',locale:'ja'}, getChatPermission:'ask', getHostAppearance:{theme:'dark'},
-        getAgentAvailability:{installed:true}, getHistory:[], listItems:{items:[],corruptCount:0},
+        getDefaultAgent:'codex',getHistory:[], listItems:{items:[],corruptCount:0},
         getComposerCatalog:{models:['opencode-go/kimi-k3','opencode-go/glm-5.3'].map(id=>({id,label:id})),
           efforts:[],modelChoice:null,commands:[],skills:[]}
       }
       const handlers = {}
+      const system = '__opencode_system__'
+      window.probes = 0
+      window.starts = []
+      window.logins = []
+      window.ready = true
+      const status = ok => ({loggedIn:ok,goCredential:ok?'console':undefined})
+      const command = 'cd /tmp/demo && opencode auth login --standalone'
       window.manta = new Proxy({}, {get(_,key) {
         if (key.startsWith('on')) return fn => {handlers[key]=fn;return ()=>{}}
         return async (...args) => {
+          if (key === 'getAgentAvailability') {
+            if (args[0] !== agent) return {installed:true}
+            window.availabilityChecks = (window.availabilityChecks || 0) + 1
+            return {installed:window.availabilityChecks>1}
+          }
+          if (key === 'checkDefaultOpenCode') {
+            window.probes++
+            if (window.zen) return {status:{loggedIn:false,goCredential:'console'},message:command}
+            return {status:status(window.ready),message:window.ready?'':command}
+          }
+          if (key === 'kickoffBot') {
+            const current = data.listBots.find(b=>b.name===args[0])
+            window.starts.push([current.name,current.account,current.loginStatus.loggedIn])
+            current.firstRun = false
+            handlers.onSessionEvent({botName:current.name,event:{type:'text',text:'Ready '+current.name}})
+            return
+          }
           if (key === 'getModelCatalog') return args[0]===agent ? data.getComposerCatalog : {models:[],efforts:[]}
           if (key === 'createBot') {
             window.created = args[0]
             const account = args[0].account === '__opencode_create__' ? 'isolated' : args[0].account
-            const created = {...bot,...args[0],account,id:account,folder:account,loginStatus:{loggedIn:false}}
-            data.listBots.push(created)
+            const created = {...bot,...args[0],account,id:account,folder:account,firstRun:true,loginStatus:status(account===system && window.ready)}
+            data.listBots = [...data.listBots,created]
             return created
           }
           if (key === 'startLogin' || key === 'startAccountLogin') {
-            const name = key === 'startLogin' ? data.listBots.at(-1).account : args[0].name
-            window.checkedAccount = name
-            const ok = !!window.checked
-            window.checked = true
-            handlers.onLoginEvent({account:{provider:agent,name},event:{type:'done',ok,status:{loggedIn:ok,goCredential:'console'},
-              message:'cd /tmp/demo && opencode auth login --standalone'}})
+            const name = key === 'startLogin' ? data.listBots.find(b=>b.name===args[0]).account : args[0].name
+            window.logins.push(name)
+            const ok = name===system ? window.ready : !!window.managedReady
+            data.listBots = data.listBots.map(b=>b.account===name?{...b,loginStatus:status(ok)}:b)
+            handlers.onLoginEvent({account:{provider:agent,name},event:{type:'done',ok,status:status(ok),
+              message:ok?'':command}})
             return
           }
           if (key in data) return data[key]
@@ -72,44 +97,88 @@ async function check() {
       assert.match(await chip.innerText(), /glm-5.3/)
       console.log('PASS OpenCode Go model selection, send and reply')
       await page.screenshot({path:'out/opencode-go.png'})
-      for (const managed of [false,true]) {
-        await page.evaluate(()=>{window.checked=false})
-        await page.getByLabel('新規ボットまたはグループ').click()
-        await page.getByText('新規ボット',{exact:true}).click()
-        await page.getByLabel('ボット名',{exact:true}).fill(managed?'Isolated Go':'New Go')
-        await page.locator('.create-agent-picker-trigger').click()
-        await page.locator('[data-create-agent-tab="opencode-go"]').click()
-        assert.equal(await page.locator('[data-create-permission-row="full-access"]').count(),0)
-        await page.locator('[data-create-model-row="opencode-go/kimi-k3"]').click()
-        if (await page.locator('.create-agent-picker').isVisible()) await page.keyboard.press('Escape')
-        const account = page.getByText('通常の OpenCode',{exact:true}).last()
-        await account.waitFor()
-        if (managed) {
-          await account.click()
-          await page.getByText('新しい専用アカウント',{exact:true}).last().click()
-        }
-        await page.getByRole('button',{name:'作成',exact:true}).click()
-        await page.getByRole('button',{name:'コマンドをコピー',exact:true}).waitFor()
-        assert.match(await page.locator('[data-login-panel]').first().innerText(),/auth login --standalone/)
-        const created = await page.evaluate(()=>window.created)
-        assert.equal(created.agent,'opencode-go')
-        assert.equal(created.model,'opencode-go/kimi-k3')
-        assert.equal(await page.locator('[data-login-panel] input').count(),0)
-        assert.equal(created.account,managed?'__opencode_create__':'__opencode_system__')
-        await page.getByText(/Go モデルがありません/).first().waitFor()
-        await page.getByRole('button',{name:'コマンドをコピー',exact:true}).click()
-        assert.match(await page.evaluate(()=>window.copied),/auth login --standalone$/)
-        await page.getByRole('button',{name:/キー用コマンド/}).first().click()
-        assert.match(await page.evaluate(()=>window.copied),/auth login opencode-go --standalone$/)
-        await page.getByRole('button',{name:'認証を再確認'}).first().click()
-        await page.getByText('OpenCode アカウントで Go を確認しました。').first().waitFor()
-        console.log('PASS create, Console login, recheck, optional key, managed=' + managed)
+      const card = page.locator('[data-default-opencode]')
+      const settings = async () => {
+        const count = await page.evaluate(()=>window.probes)
+        await page.getByRole('button',{name:'設定',exact:true}).first().click()
+        await card.evaluate(el=>el.scrollIntoView({block:'center'}))
+        await page.waitForFunction(n=>window.probes>n,count)
       }
+      const ready = async () => {
+        await card.getByText('OpenCode Go を利用できます',{exact:true}).waitFor()
+        assert.equal(await card.locator('details,code,input').count(),0)
+        assert.doesNotMatch(await card.locator('..').innerText(),/アカウントはまだありません|auth login|キー用/)
+      }
+      await settings()
+      await ready()
+      await card.getByText('認証を再確認').click()
+      await page.waitForFunction(()=>window.probes===2)
+      await ready()
+      await card.locator('..').screenshot({path:'out/go-ready.png'})
+      await page.getByText('チャットに戻る',{exact:true}).click()
+      await page.evaluate(()=>{window.ready=false})
+      await settings()
+      await card.getByText('未ログイン',{exact:true}).waitFor()
+      assert.doesNotMatch(await card.innerText(),/キー用|auth login|コマンドをコピー/)
+      await card.locator('..').screenshot({path:'out/go-signed-out.png'})
+      await card.getByText('ログイン手順を表示').click()
+      await card.getByText('コマンドをコピー',{exact:true}).click()
+      assert.match(await page.evaluate(()=>window.copied),/auth login --standalone$/)
+      assert.doesNotMatch(await card.innerText(),/キー用|auth login/)
+      await card.getByText('Go キーを使う（任意）').click()
+      await card.getByRole('button',{name:/キー用コマンド/}).click()
+      assert.match(await page.evaluate(()=>window.copied),/auth login opencode-go --standalone$/)
+      await page.evaluate(()=>{window.zen=true})
+      await card.getByText('認証を再確認').click()
+      await card.getByText(/Go モデルがありません/).waitFor()
+      assert.equal(await card.getByText('OpenCode Go でボットを作成').count(),0)
+      await page.evaluate(()=>{window.ready=true;window.zen=false})
+      await card.getByText('認証を再確認').click()
+      await ready()
+      await card.getByText('OpenCode Go でボットを作成').click()
+      await page.getByLabel('ボット名',{exact:true}).fill('New Go')
+      await page.getByText('通常の OpenCode',{exact:true}).last().waitFor()
+      await page.screenshot({path:'out/go-create.png'})
+      await page.getByRole('button',{name:'作成',exact:true}).click()
+      await page.waitForFunction(()=>window.starts.length>0)
+      assert.deepEqual(await page.evaluate(()=>window.starts),[['New Go','__opencode_system__',true]])
+      assert.deepEqual(await page.evaluate(()=>window.logins),[])
+      assert.equal(await page.evaluate(()=>window.created.agent),'opencode-go')
+      assert.equal(await page.evaluate(()=>window.created.account),'__opencode_system__')
+      await settings()
+      await ready()
+      await card.locator('..').screenshot({path:'out/go-existing.png'})
+      await card.getByText('「New Go」を開く').click()
+      await card.waitFor({state:'hidden'})
+      await page.screenshot({path:'out/go-open.png'})
+      console.log('PASS first check, recheck, settings reopen, optional steps, create, startup, open')
+      await page.getByLabel('新規ボットまたはグループ').click()
+      await page.getByText('新規ボット',{exact:true}).click()
+      await page.getByLabel('ボット名',{exact:true}).fill('Isolated Go')
+      await page.locator('.create-agent-picker-trigger').click()
+      await page.locator('[data-create-agent-tab="opencode-go"]').click()
+      assert.equal(await page.locator('[data-create-permission-row="full-access"]').count(),0)
+      await page.locator('[data-create-model-row="opencode-go/kimi-k3"]').click()
+      if (await page.locator('.create-agent-picker').isVisible()) await page.keyboard.press('Escape')
+      await page.getByText('通常の OpenCode',{exact:true}).last().click()
+      await page.getByText('新しい専用アカウント',{exact:true}).last().click()
+      await page.getByRole('button',{name:'作成',exact:true}).click()
+      const panel = page.locator('[data-login-panel]')
+      await panel.getByText('ログイン手順を表示').waitFor()
+      assert.deepEqual(await page.evaluate(()=>window.logins),['isolated'])
+      assert.equal(await page.evaluate(()=>window.starts.length),1)
+      assert.equal(await panel.locator('input').count(),0)
       await page.screenshot({path:'out/opencode-login.png'})
-      await page.getByRole('button',{name:'設定',exact:true}).first().click()
-      await page.getByRole('button',{name:'通常の OpenCode のログインを確認'}).click()
-      await page.waitForFunction(()=>window.checkedAccount==='__opencode_system__')
-      console.log('PASS settings normal OpenCode login')
+      await page.evaluate(()=>{window.managedReady=true})
+      await panel.getByText('認証を再確認').click()
+      await panel.waitFor({state:'hidden'})
+      await page.waitForFunction(()=>window.starts.length===2)
+      assert.deepEqual(await page.evaluate(()=>window.starts[1]),['Isolated Go','isolated',true])
+      await settings()
+      await ready()
+      assert.doesNotMatch(await card.innerText(),/Isolated Go/)
+      assert.deepEqual(errors,[])
+      console.log('PASS isolated login, no early kickoff, successful recheck closes steps')
     } finally {
       await page.screenshot({path:'out/opencode-settings.png'})
     }

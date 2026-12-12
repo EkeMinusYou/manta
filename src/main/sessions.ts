@@ -17,6 +17,8 @@ import {
   botIdleStopMinutes,
   clearFirstRun,
   markKickoffSent,
+  hasBotGuide,
+  refreshBotSkills,
   writeBotHomePointers,
   type BotDefinition
 } from './bots'
@@ -229,6 +231,7 @@ export interface PlanEntry {
 /** A waiting queue message as the chat shows it (batch F: ids, so a row
  * can be edited, reordered, removed and steered individually). */
 export interface QueuedItemView {
+  afterCompact?: boolean
   id: string
   text: string
   attachments?: { name: string; mimeType: string }[]
@@ -405,6 +408,7 @@ export type SessionEvent =
       held: boolean
       busy?: boolean
       uncertainId?: string
+      compacting?: boolean
       /**
        * Batch BB: the pending usage-limit auto-continue's fire time,
        * when one is scheduled — the limit dock's clock tool renders
@@ -640,6 +644,7 @@ type Listener = (
 ) => void
 
 function baseEnv(bot: BotDefinition, scope?: ConversationScope): NodeJS.ProcessEnv {
+  if (!scope?.lookRunId) refreshBotSkills(bot)
   // The bound project's env (batch BX, bound-project.ts) rides as
   // defaults UNDER the provider base and the account pinning — the
   // Orca merge order (mergeProjectEnvDefaults): a project value
@@ -715,6 +720,7 @@ function botFilesSection(bot: BotDefinition): string {
 export function botInstructions(bot: BotDefinition): string {
   const dir = botDir(bot.name)
   const soul = readHomeFile(bot, 'SOUL.md')
+  const compact = hasBotGuide(bot)
   let memory = readHomeFile(bot, 'MEMORY.md')
   if (memory) {
     const lines = memory.split('\n')
@@ -732,8 +738,8 @@ export function botInstructions(bot: BotDefinition): string {
     botFilesSection(bot),
     ...(botSkillProjectsSection(bot) ? [botSkillProjectsSection(bot)] : []),
     botWorkersSection(bot),
-    botItemsSection(bot),
-    botAutomationsSection(bot),
+    botItemsSection(bot, compact),
+    botAutomationsSection(bot, compact),
     botProposeSection(),
     ...(bot.importedFrom && !botImportIsDone(bot)
       ? [botImportSection(bot)]
@@ -782,7 +788,7 @@ function botSkillProjectsSection(bot: BotDefinition): string {
  * tagged with the item. The listing below is the snapshot at session
  * start; `manta orchestration item-list` is the live board.
  */
-function botItemsSection(bot: BotDefinition): string {
+function botItemsSection(bot: BotDefinition, compact: boolean): string {
   const lines = [
     '## Your items',
     '',
@@ -790,14 +796,18 @@ function botItemsSection(bot: BotDefinition): string {
     '',
     '- `manta orchestration item-list` — your open items (`--all` includes closed ones).',
     '- `manta orchestration item-show --item <number>` — one item in full, with its history.',
-    '- `manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them in Home.',
-    '- `manta orchestration item-set --item <number> --status working|waiting|planned` — move an item. Waiting needs `--note "<what it waits on>"`.',
-    '- `manta orchestration item-set --item <number> --status needs_you --ask "<question>"` — ask the owner one unresolved question, with optional `--comment "<context>"`. Answers arrive in Home. Do not duplicate a pending gate or approval here.',
-    '- `manta orchestration item-comment --item <number> --text "<text>"` — leave a note on an item (progress, a finding, a blocker).',
-    '- `manta orchestration item-link --item <number> <ref>` — attach a link: a dispatch id (`dispatch:<id>`), a PR (its GitHub URL, or `pr:owner/repo#123`), a URL, or a file path.',
-    '- `manta orchestration item-done --item <number> [--note "<how it ended>"]` — close an item as done. An item with a worker still running refuses to close; `--force --reason "<why>"` overrides.',
-    '- `manta orchestration item-cancel --item <number> --reason "<why>"` — close an item as canceled.',
-    '- `manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note "<handoff note>"]` — hand an item over. Reassigning to another bot wakes them in Home; the item moves to their board.'
+    ...(compact ? [
+      'For item commands use `manta skills get manta-cli --reference bots`. Ask only unresolved owner decisions with `manta orchestration item-set --item <n> --status needs_you --ask "<question>"`. Answers arrive in Home. Never duplicate a pending gate or approval.'
+    ] : [
+      '- `manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them in Home.',
+      '- `manta orchestration item-set --item <number> --status working|waiting|planned` — move an item. Waiting needs `--note "<what it waits on>"`.',
+      '- `manta orchestration item-set --item <number> --status needs_you --ask "<question>"` — ask the owner one unresolved question, with optional `--comment "<context>"`. Answers arrive in Home. Do not duplicate a pending gate or approval here.',
+      '- `manta orchestration item-comment --item <number> --text "<text>"` — leave a note on an item (progress, a finding, a blocker).',
+      '- `manta orchestration item-link --item <number> <ref>` — attach a link: a dispatch id (`dispatch:<id>`), a PR (its GitHub URL, or `pr:owner/repo#123`), a URL, or a file path.',
+      '- `manta orchestration item-done --item <number> [--note "<how it ended>"]` — close an item as done. An item with a worker still running refuses to close; `--force --reason "<why>"` overrides.',
+      '- `manta orchestration item-cancel --item <number> --reason "<why>"` — close an item as canceled.',
+      '- `manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note "<handoff note>"]` — hand an item over. Reassigning to another bot wakes them in Home; the item moves to their board.'
+    ])
   ]
   let open: ReturnType<typeof readBotItems> = []
   try {
@@ -858,17 +868,21 @@ function scheduleTriggerText(schedule: ScheduleDefinition): string {
  * one (marked as bot-created). One-time timers are the `once`
  * trigger: --in for a short timer from now, --once-at for a moment.
  */
-function botAutomationsSection(bot: BotDefinition): string {
+function botAutomationsSection(bot: BotDefinition, compact: boolean): string {
   const lines = [
     '## Your automations',
     '',
     'Automations are how you do something on a schedule: at the set time Manta starts a turn for you in a separate thread with the automation\u2019s prompt. When your owner asks you to do something regularly, or to remind them later, set it up yourself — do not send them to a settings form.',
     '',
     '- `manta orchestration automation-list` — your automations, with their ids and next runs.',
-    '- `manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused. CLI-created runs post results to Home by default. The app can turn off result delivery.',
-    '- `manta orchestration automation-edit --id <id> [--name "<name>"] [--prompt "<text>"] [trigger flags] [--enable|--disable]` — change one. Giving any trigger flag replaces the trigger.',
-    '- `manta orchestration automation-delete --id <id>` — remove one.',
-    '- `manta orchestration automation-run --id <id>` — run one now, without disturbing its schedule.',
+    ...(compact ? [
+      'For automation-add, edits and triggers read `manta skills get manta-cli --reference automations`. Runs post results to Home by default unless disabled in the app.'
+    ] : [
+      '- `manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused. CLI-created runs post results to Home by default. The app can turn off result delivery.',
+      '- `manta orchestration automation-edit --id <id> [--name "<name>"] [--prompt "<text>"] [trigger flags] [--enable|--disable]` — change one. Giving any trigger flag replaces the trigger.',
+      '- `manta orchestration automation-delete --id <id>` — remove one.',
+      '- `manta orchestration automation-run --id <id>` — run one now, without disturbing its schedule.'
+    ]),
     '',
     'Use an automation for later work instead of sleeping. After creating or editing one, report its timing, separate run thread and result destination. An automation result shown in Home does not start a new turn. Automations you create are your owner\u2019s too: they can pause, edit or delete them in the app at any time.'
   ]
@@ -955,8 +969,9 @@ function botWorkersSection(bot: BotDefinition): string {
     'After dispatching, briefly acknowledge the work if needed. When only workers or a decision gate remain, end your turn. Do not sleep or poll. For each notice use its exact worker and task IDs. Record relevant results on the item and reply when an answer or decision is due.',
     '',
     'The `manta` command on your PATH connects to the local Manta app as this bot.',
+    'Outside read-only patrols, for additional steps use `manta skills get manta-orchestration` for delegation or `manta skills get manta-cli` for bot operations. Load only the reference you need. If unavailable, follow these instructions and check `manta --help`. Never guess a write or expand permissions.',
     '',
-    '- `manta orchestration worker-start [--worker <definition>] --spec "<brief>"` — start a worker and give it its first task. It works only in your bound project (below). Omit `--worker` to use the definition named `default`. If no such definition exists, the default worker inherits your agent, account, model and permissions. The receipt names the worker\u2019s id.',
+    '- `manta orchestration worker-start [--worker <definition>] --spec "<brief>"` — start a worker and give it its first task. It works only in your bound project (below). Omit `--worker` to use your selected default worker or inherit your agent, account, model and permissions if unset. Use `--worker <definition>` only to request a specific name. The receipt names the worker\u2019s id.',
     '- `manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. Reuse the workspace and resume the session when possible. If busy, defer until completion. Use `--interrupt` only to deliberately stop the current task.',
     '- `manta orchestration worker-list` — your workers and what each is doing.',
     '- `manta orchestration worker-read --worker <id> --task <task-id>` — read that task in full. Omitting `--task` shows only the latest task.',
@@ -967,6 +982,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
   ]
+  lines.push('', `Default worker: ${bot.defaultWorker ?? 'inherit from this bot'}.`)
   if (bot.workers.length === 0) {
     lines.push(
       '',
@@ -1040,8 +1056,9 @@ function firstRunSection(): string {
 
 interface BotSession {
   send: (text: string, attachments?: SessionAttachment[]) => void
+  readonly compacting?: boolean
   /** Native injection with no interrupt or provider-managed retry. */
-  tryFollowUp?: (text: string, attachments?: SessionAttachment[]) => boolean | Promise<boolean>
+  tryFollowUp?: (text: string, attachments?: SessionAttachment[]) => boolean | Promise<boolean | 'compact'>
   /**
    * End the turn in flight WITHOUT the stop semantics: no stop
    * notice, no queue hold. Used by interrupt-steer, where ending the
@@ -1189,6 +1206,7 @@ interface BotSession {
    */
   applyPermissionChoice?: (choice: PermissionChoice) => void
   activeCodexMode?: () => PermissionMode | undefined
+  appliedHomeAuto?: (bot: BotDefinition) => symbol | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   dispose: () => void
 }
@@ -3210,6 +3228,19 @@ export function codexMcpApprovalReply(
   }
 }
 
+// Only a negative RPC reply establishes non-delivery. A timeout, a lost
+// connection or a diagnostic containing similar words is not a receipt.
+function compactRefusal(error: unknown): boolean {
+  if (!(error instanceof AcpRpcError)) return false
+  // Codex 0.177.1 uses a structured refusal for turn/steer and an
+  // exact Rust variant for turn/start. Never infer refusal from a substring.
+  const info = isRecord(error.data) && error.data.codexErrorInfo
+  const reason = isRecord(info) && info.activeTurnNotSteerable
+  if (isRecord(reason)) return error.code === -32600 && reason.turnKind === 'compact'
+  return error.code === -32603 &&
+    /^(?:failed to submit turn input:\s*)?ActiveTurnNotSteerable\s*\{\s*turn_kind:\s*Compact\s*\}$/.test(error.message.trim())
+}
+
 /** thread/resume's "the provider no longer knows this thread" shape (Orca's isCodexNoRolloutError). */
 function isCodexNoRolloutError(error: unknown, threadId: string): boolean {
   return (
@@ -3263,6 +3294,18 @@ class CodexSession implements BotSession {
   // A process-local identity, never a permission value supplied by the CLI.
   private coordinator = ''
   private reviewerMismatch = false
+  private confirmedAuto?: symbol
+
+  // A settled Home turn can still have an open, applied thread. A picker
+  // change or a new process cannot inherit that thread's authority.
+  appliedHomeAuto(bot: BotDefinition): symbol | undefined {
+    if (this.scope || this.launch?.lookRunId || !this.child || this.child !== this.readyChild ||
+        this.child.killed || this.child.exitCode !== null || this.disposed || this.stopping ||
+        !this.peer || !this.threadId || this.permissionDirty || this.reviewerMismatch ||
+        bot.id !== this.bot.id || bot.account !== this.bot.account || bot.agent !== 'codex' ||
+        this.launchedMode !== 'auto' || this.resolvedMode() !== 'auto') return
+    return this.confirmedAuto
+  }
 
   activeCodexMode(): PermissionMode | undefined {
     if (!this.turnActive || this.turnSettled || this.scope || this.reviewerMismatch ||
@@ -3281,9 +3324,15 @@ class CodexSession implements BotSession {
   }
 
   private noteReviewer(result: unknown): void {
+    this.confirmedAuto = undefined
     if (!isRecord(result)) return
     const reviewer = result.approvalsReviewer ?? result.approvals_reviewer
     this.reviewerMismatch = this.launchedMode === 'auto' && reviewer !== undefined && reviewer !== 'auto_review'
+    // Orca's reportedCodexPermissionMode accepts both reply dialects.
+    const policy = result.approvalPolicy ?? result.approval_policy
+    const sandbox = isRecord(result.sandbox) ? result.sandbox.type : result.sandbox
+    if (this.launchedMode === 'auto' && reviewer === 'auto_review' && policy === 'on-request' &&
+        (sandbox === 'workspaceWrite' || sandbox === 'workspace-write')) this.confirmedAuto = Symbol()
   }
 
   private turnActive = false
@@ -3328,6 +3377,17 @@ class CodexSession implements BotSession {
   /** True between interruptTurn() and its finalization (no stop notice). */
   private interrupting = false
   private turnReady?: Deferred<void>
+  compacting = false
+  onCompactChange?: () => void
+  private compactEpoch = 0
+  private compactTurn?: string
+
+  private setCompacting(active: boolean): void {
+    if (!active) this.compactEpoch++
+    if (this.compacting === active) return
+    this.compacting = active
+    this.onCompactChange?.()
+  }
   /** This conversation's model choice from the composer picker. */
   private modelChoice: string | null = null
   private modelChoiceSet = false
@@ -3583,15 +3643,26 @@ class CodexSession implements BotSession {
   private requestSteer(text: string, attachments?: SessionAttachment[], timeoutMs?: number) {
     if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return null
     if (!this.peer || !this.threadId || !this.turnId) return null
+    const threadId = this.threadId
+    const expectedTurnId = this.turnId
+    const clientUserMessageId = `manta-${randomUUID()}`
     return this.peer.call('turn/steer', {
-      threadId: this.threadId,
-      expectedTurnId: this.turnId,
-      clientUserMessageId: `manta-${randomUUID()}`,
+      threadId, expectedTurnId, clientUserMessageId,
       input: codexTurnInput(text, attachments)
-    }, { timeoutMs })
+    }, { timeoutMs }).then(reply => {
+      // As for worker gate receipts, a conflicting target is ambiguous.
+      if (!isRecord(reply)) return
+      const target = isRecord(reply.turn) ? reply.turn.id : reply.turnId
+      if ((target !== undefined && target !== expectedTurnId) ||
+          (reply.threadId !== undefined && reply.threadId !== threadId) ||
+          (reply.clientUserMessageId !== undefined && reply.clientUserMessageId !== clientUserMessageId)) {
+        throw new Error(t('送信結果を確認できません。再送前に会話を確認してください。'))
+      }
+    })
   }
 
-  async tryFollowUp(text: string, attachments?: SessionAttachment[]): Promise<boolean> {
+  async tryFollowUp(text: string, attachments?: SessionAttachment[]): Promise<boolean | 'compact'> {
+    if (this.compacting) return 'compact'
     // A send can arrive while turn/start is still in flight. Never retarget
     // it to a different turn or interrupt a pending approval.
     const starting = this.turnReady
@@ -3604,6 +3675,8 @@ class CodexSession implements BotSession {
       }
       if (starting !== this.turnReady) return false
     }
+    if (this.compacting) return 'compact'
+    const epoch = this.compactEpoch
     const request = this.requestSteer(text, attachments, 15_000)
     if (!request) return false
     try {
@@ -3612,6 +3685,11 @@ class CodexSession implements BotSession {
     } catch (error) {
       // Only an explicit refusal proves that it is safe to queue this input.
       // A lost reply may mean the server already accepted it.
+      if (compactRefusal(error)) {
+        // The completion notification can precede this promise's rejection.
+        if (epoch === this.compactEpoch && starting === this.turnReady && !this.turnSettled) this.setCompacting(true)
+        return 'compact'
+      }
       if (error instanceof AcpRpcError) return false
       throw error
     }
@@ -3769,7 +3847,9 @@ class CodexSession implements BotSession {
   async compactConversation(): Promise<boolean> {
     if (this.disposed || !this.peer || !this.threadId) return false
     try {
+      const epoch = this.compactEpoch
       await this.peer.call('thread/compact/start', { threadId: this.threadId })
+      if (epoch === this.compactEpoch) this.setCompacting(true)
       return true
     } catch {
       return false
@@ -3811,6 +3891,7 @@ class CodexSession implements BotSession {
       : []
     this.coordinator = this.scope || this.launch?.lookRunId ? '' : randomUUID()
     this.launchedMode = null
+    this.confirmedAuto = undefined
     this.reviewerMismatch = false
     const child = spawn(binary, [...launchTokens, 'app-server'], {
       cwd: botDir(this.bot.name),
@@ -3843,6 +3924,7 @@ class CodexSession implements BotSession {
     child.on('exit', (code) => {
       if (this.silenced.has(child)) return
       if (this.child === child) this.child = null
+      this.setCompacting(false)
       this.settlePendingsDismissed()
       this.peer?.close()
       this.peer = null
@@ -4017,10 +4099,10 @@ class CodexSession implements BotSession {
             })
           }
           if (this.disposed || this.child !== child) return false
-          this.noteReviewer(result)
           const id = readCodexThreadId(result)
           if (!id) throw new Error('Codex app-server did not name the thread it opened.')
           this.learnThreadId(id)
+          this.noteReviewer(result)
         }
         // Permission changes during the open apply on the next turn.
         this.permissionDirty = this.launchedMode !== null && this.launchedMode !== this.resolvedMode()
@@ -4059,11 +4141,13 @@ class CodexSession implements BotSession {
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
-      this.noteReviewer(result)
+      if (this.peer !== peer || this.disposed) return
       const id = readCodexThreadId(result)
       if (id && id !== threadId) {
         throw new Error(t('Codex app-server が想定と違うスレッドを再開しました（{id}）', { id: id }))
       }
+      this.noteReviewer(result)
+      if (!id) this.confirmedAuto = undefined
     }
     let unarchived = false
     let waits = 0
@@ -4134,7 +4218,7 @@ class CodexSession implements BotSession {
     }
   }
 
-  send(text: string, attachments?: SessionAttachment[]): void {
+  send(text: string, attachments?: SessionAttachment[], onCompactRefusal?: () => void): void {
     // A permission change is applied between turns: drop the process
     // so the handshake re-resumes the stored thread under the new
     // policy (the thread id is kept; only the process is replaced).
@@ -4166,10 +4250,10 @@ class CodexSession implements BotSession {
     }
     const starting = deferred<void>()
     this.turnReady = starting
-    void this.runTurn(text, attachments).finally(() => starting.resolve())
+    void this.runTurn(text, attachments, onCompactRefusal).finally(() => starting.resolve())
   }
 
-  private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
+  private async runTurn(text: string, attachments?: SessionAttachment[], onCompactRefusal?: () => void): Promise<void> {
     const starting = this.turnReady
     const ready = this.readyPromise
     const ok = ready ? await ready : false
@@ -4256,6 +4340,7 @@ class CodexSession implements BotSession {
       this.pendingModelNotice = null
       this.emit({ type: 'notice', message: notice })
     }
+    let epoch = this.compactEpoch
     try {
       let model = this.turnModel()
       let effort = this.turnEffort(model)
@@ -4286,6 +4371,7 @@ class CodexSession implements BotSession {
         // chosen — the default tier adds nothing, as Orca's compiler
         // does.
         const serviceTier = this.turnServiceTier()
+        epoch = this.compactEpoch
         return peer.call('turn/start', {
           threadId,
           clientUserMessageId: `manta-${randomUUID()}`,
@@ -4340,7 +4426,15 @@ class CodexSession implements BotSession {
       }
       // The turn now runs on notifications; turn/completed settles it.
     } catch (error) {
-      if (starting === this.turnReady) this.failTurn(error)
+      if (starting !== this.turnReady || this.disposed || this.turnSettled) return
+      if (onCompactRefusal && compactRefusal(error) && !this.stopping && !this.interrupting) {
+        this.turnActive = false
+        this.turnSettled = true
+        if (epoch === this.compactEpoch) this.setCompacting(true)
+        onCompactRefusal()
+        return
+      }
+      this.failTurn(error)
     }
   }
 
@@ -4396,6 +4490,33 @@ class CodexSession implements BotSession {
     ) {
       return
     }
+    // Codex sends either the structured item or the legacy compacted
+    // notification, sometimes both. Never settle a new submission with
+    // the completion of a standalone compaction.
+    if ((method === 'thread/compacted' ||
+        (isRecord(p.item) && p.item.type === 'contextCompaction')) &&
+        this.turnActive && this.turnId && p.turnId && p.turnId !== this.turnId &&
+        p.turnId !== this.compactTurn) return
+    if (method === 'item/started' && isRecord(p.item) && p.item.type === 'contextCompaction') {
+      if (typeof p.turnId === 'string') this.compactTurn = p.turnId
+      this.setCompacting(true)
+    }
+    if (method === 'thread/compacted' ||
+        (method === 'item/completed' && isRecord(p.item) && p.item.type === 'contextCompaction')) {
+      if (this.compactTurn && p.turnId && p.turnId !== this.compactTurn && this.compacting) return
+      if (typeof p.turnId === 'string') this.compactTurn = p.turnId
+      this.setCompacting(false)
+    }
+    if (method === 'turn/completed') {
+      const id = isRecord(p.turn) ? p.turn.id : undefined
+      if (this.compacting && this.compactTurn && id && id !== this.compactTurn && id !== this.turnId) return
+      if (this.turnActive && id && this.turnId && id !== this.turnId && id !== this.compactTurn) return
+      this.setCompacting(false)
+      if (id && id === this.compactTurn) {
+        this.compactTurn = undefined
+        if (id !== this.turnId) return
+      }
+    }
     // Composer predictions observe the turn lifecycle (batch BP):
     // a started turn clears the standing guess, a completed one is
     // sampled for the next.
@@ -4407,6 +4528,7 @@ class CodexSession implements BotSession {
         return
       }
       case 'turn/started': {
+        if (!this.turnActive) return
         const turn = isRecord(p['turn']) ? p['turn'] : {}
         if (typeof turn['id'] === 'string' && !this.turnId) {
           this.turnId = turn['id']
@@ -7338,6 +7460,8 @@ class AcpSession implements BotSession {
  */
 /** One message waiting in a bot's send queue, with its origin tag. */
 interface QueuedMessage {
+  /** Original user line already exists for a compact-refused turn/start. */
+  compactRetry?: string
   /** Stable id; the key the persisted queue events address. */
   id: string
   text: string
@@ -7367,7 +7491,9 @@ interface BotRunState {
   busy: boolean
   queue: QueuedMessage[]
   pendingBatch?: Deferred<void>
+  pendingDirect?: Deferred<void>
   uncertainBatch?: string
+  compactSteers?: { ids: Set<string>; session: BotSession; turnId: string }
   holdQueue: boolean
   stopRequested: boolean
   /**
@@ -7899,6 +8025,10 @@ export class SessionManager {
     return mode === 'ask' || mode === 'auto' ? mode : undefined
   }
 
+  appliedHomeAuto(bot: BotDefinition): symbol | undefined {
+    return this.sessions.get(bot.name)?.appliedHomeAuto?.(bot)
+  }
+
   activeCodexMode(bot: BotDefinition): PermissionMode | undefined {
     return this.sessions.get(bot.name)?.activeCodexMode?.()
   }
@@ -7967,6 +8097,7 @@ export class SessionManager {
         busy: false,
         queue: persisted.items.map((item) => ({
           id: item.id,
+          ...(item.compactRetry ? { compactRetry: item.compactRetry } : {}),
           text: item.text,
           ...(item.schedule ? { schedule: item.schedule } : {}),
           ...(item.worker ? { worker: item.worker } : {}),
@@ -8100,6 +8231,8 @@ export class SessionManager {
       items: state.queue.filter(isOwnerMessage).map((item) => ({
         id: item.id,
         text: item.text,
+        ...(!state.holdQueue && this.sessions.get(botName)?.compacting &&
+          (!state.busy || state.compactSteers?.ids.has(item.id)) ? { afterCompact: true } : {}),
         ...(item.attachments
           ? {
               attachments: item.attachments.map((attachment) => ({
@@ -8112,6 +8245,7 @@ export class SessionManager {
       held: state.holdQueue,
       busy: state.busy,
       uncertainId: state.uncertainBatch,
+      compacting: this.sessions.get(botName)?.compacting,
       pendingContinue: this.pendingContinues.get(botName)
         ? { fireAt: this.pendingContinues.get(botName)!.fireAt }
         : null
@@ -8494,7 +8628,7 @@ export class SessionManager {
       appendQueueEvent(bot.name, { kind: 'released' })
       state.holdQueue = false
     }
-    if (state.busy || state.queue.length > 0 || !owner) {
+    if (state.busy || state.pendingDirect || state.pendingBatch || state.queue.length > 0 || !owner || this.sessions.get(bot.name)?.compacting) {
       appendQueueEvent(bot.name, { kind: 'queued', message: item })
       state.queue.push(item)
       if (owner) this.emitQueue(bot.name)
@@ -8535,11 +8669,18 @@ export class SessionManager {
     // so the resolution starts now, ahead of the first send. Claude's
     // launch awaits the same prime itself.
     void primeBoundSessionEnv(bot).catch(() => undefined)
-    return bot.agent === 'claude-code'
-      ? new ClaudeSession(bot, emit, scope, merged)
-      : bot.agent === 'codex'
-        ? new CodexSession(bot, emit, scope, merged)
-        : new AcpSession(bot, emit, scope, merged)
+    if (bot.agent === 'claude-code') return new ClaudeSession(bot, emit, scope, merged)
+    if (bot.agent !== 'codex') return new AcpSession(bot, emit, scope, merged)
+    const session = new CodexSession(bot, emit, scope, merged)
+    if (!scope) session.onCompactChange = () => {
+      if (this.sessions.get(bot.name) !== session) return
+      this.emitQueue(bot.name)
+      // Let the provider finish processing the current notification first.
+      if (!session.compacting) queueMicrotask(() => {
+        if (this.sessions.get(bot.name) === session) this.dispatchNext(bot.name)
+      })
+    }
+    return session
   }
 
   private getSession(bot: BotDefinition): BotSession {
@@ -8573,6 +8714,7 @@ export class SessionManager {
               this.noteMemoryGuard(state.bot, guardBotMemory(state.bot, source, bot.name))
             }
             state.busy = false
+            state.compactSteers = undefined
             state.stopRequested = false
             this.dispatchNext(bot.name)
           }
@@ -9410,7 +9552,8 @@ export class SessionManager {
     const text = messages.map((entry) => entry.text).join('\n')
     state.lastDeliveredText = text
     seedBotMemoryRecord(state.bot)
-    const turnId = this.beginTurn(state.bot, state.bot.name, undefined)
+    const turnId = item.compactRetry && item.compactRetry === this.openTurnId(state.bot.name)
+      ? item.compactRetry : this.beginTurn(state.bot, state.bot.name, undefined)
     const open = this.openTurns.get(state.bot.name)!
     open.notificationOnly = !!(item.worker || item.item)
     state.memorySource = item.schedule
@@ -9422,8 +9565,35 @@ export class SessionManager {
           : item.hostTurn
             ? `host "${item.hostTurn}"`
             : null
-    for (const entry of messages) this.recordDelivery(state, entry, turnId)
-    this.getSession(state.bot).send(text, item.attachments)
+    for (const entry of messages) {
+      if (!entry.compactRetry) this.recordDelivery(state, entry, turnId)
+    }
+    const name = state.bot.name
+    const session = this.getSession(state.bot)
+    const restoreRefused = () => {
+      if (this.sessions.get(name) !== session || this.runStates.get(name) !== state ||
+          this.openTurns.get(name) !== open) return
+      // Restore the exact rejected prefix ahead of arrivals during turn/start.
+      // It already has a history line. A second refusal requires manual release.
+      state.busy = false
+      if (item.compactRetry) {
+        state.holdQueue = true
+        appendQueueEvent(name, { kind: 'held' })
+      }
+      for (const entry of [...messages].reverse()) {
+        entry.compactRetry = turnId
+        appendQueueEvent(name, { kind: 'queued', message: entry })
+        state.queue.unshift(entry)
+      }
+      this.emitQueue(name)
+      this.dispatchNext(name)
+    }
+    if (session instanceof CodexSession && (!item.compactRetry || isOwnerMessage(item))) {
+      session.send(text, item.attachments, restoreRefused)
+    } else {
+      session.send(text, item.attachments)
+    }
+    if (item.compactRetry) this.emitQueue(name)
     // The owner may already be queued behind this notification. Let the
     // provider enqueue its opener first (Claude pushes it in a microtask).
     if (open.notificationOnly && state.queue.length) {
@@ -9500,10 +9670,20 @@ export class SessionManager {
   /** Dispatch the first eligible message when the bot is free. */
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
-    if (state?.pendingBatch) return
-    if (!state || state.bot.paused || !state.queue.length) return
-    if (!getBotsEnabled()) return
+    if (state?.pendingBatch || state?.pendingDirect || this.sessions.get(botName)?.compacting) return
+    if (!state || state.bot.paused || !getBotsEnabled()) return
+    const deferredSteers = state.compactSteers
+    state.compactSteers = undefined
+    if (!state.queue.length) return
     if (state.busy) {
+      if (deferredSteers && deferredSteers.session === this.sessions.get(botName) &&
+          deferredSteers.turnId === this.openTurnId(botName) && !state.holdQueue && !state.stopRequested) {
+        const ids = state.queue.filter(row => isOwnerMessage(row) && deferredSteers.ids.has(row.id)).map(row => row.id)
+        void this.sendQueuedRows(state.bot, ids, true).catch((error: Error) => {
+          this.listener(botName, { type: 'notice', message: error.message })
+        })
+        return
+      }
       // A worker/item wake owns the provider but has no owner request yet.
       // Admit only the FIFO head, once, through the durable receipt path.
       // Worker counts and gate state never change a real owner's Enter.
@@ -9533,10 +9713,10 @@ export class SessionManager {
     // turn an old queue of inline results into an unbounded provider input.
     let count = 1
     let size = next.text.length
-    if (next.worker && !next.attachments) {
+    if (next.worker && !next.attachments && !next.compactRetry) {
       for (let i = index + 1; i < state.queue.length; i++) {
         const candidate = state.queue[i]!
-        if (!candidate.worker || candidate.attachments) break
+        if (!candidate.worker || candidate.attachments || candidate.compactRetry) break
         size += 1 + candidate.text.length
         if (size > 2000) break
         count++
@@ -9560,6 +9740,7 @@ export class SessionManager {
     state.holdQueue = true
     appendQueueEvent(bot.name, { kind: 'held' })
     state.stopRequested = true
+    state.compactSteers = undefined
     this.emitQueue(bot.name)
     this.sessions.get(bot.name)?.stop?.()
   }
@@ -9610,8 +9791,8 @@ export class SessionManager {
     if (bot.paused) throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
     // A fresh Enter during send-all follows the selected rows, without
     // waiting for the parent turn to end or joining the batch snapshot.
-    while (state?.pendingBatch) {
-      await state.pendingBatch.promise
+    while (state?.pendingBatch || state?.pendingDirect) {
+      await (state.pendingBatch ?? state.pendingDirect)!.promise
       if (this.runStates.get(bot.name) !== state || state.bot.paused || state.holdQueue ||
           !getBotsEnabled()) throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
     }
@@ -9620,13 +9801,32 @@ export class SessionManager {
       const open = this.openTurns.get(bot.name)
       if (open) open.notificationOnly = false
       const turnId = open?.turnId
-      const accepted = await session.tryFollowUp(text, attachments)
-      if (accepted) {
-        this.recordFollowUp(state, turnId, text, attachments)
-        return
-      }
-      if (this.runStates.get(bot.name) !== state || state.bot.paused || state.holdQueue) {
-        throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
+      const pending = deferred<void>()
+      state.pendingDirect = pending
+      try {
+        const accepted = await session.tryFollowUp(text, attachments)
+        if (accepted === true) {
+          this.recordFollowUp(state, turnId, text, attachments)
+          return
+        }
+        if (this.runStates.get(bot.name) !== state || state.bot.paused || state.holdQueue) {
+          throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
+        }
+        if (accepted === 'compact') {
+          const message = { id: randomUUID(), text, attachments }
+          appendQueueEvent(bot.name, { kind: 'queued', message })
+          state.queue.push(message)
+          if (turnId && turnId === this.openTurnId(bot.name)) {
+            state.compactSteers ??= { ids: new Set(), session, turnId }
+            state.compactSteers.ids.add(message.id)
+          }
+          this.emitQueue(bot.name)
+          return
+        }
+      } finally {
+        pending.resolve()
+        state.pendingDirect = undefined
+        if (this.runStates.get(bot.name) === state) this.dispatchNext(bot.name)
       }
     }
     // Unsupported provider, turn not ready, or explicit refusal. Use the
@@ -9646,6 +9846,7 @@ export class SessionManager {
     if (!item || !isOwnerMessage(item) || item.text === text) return
     appendQueueEvent(bot.name, { kind: 'edited', id, text })
     item.text = text
+    delete item.compactRetry
     this.emitQueue(bot.name)
   }
 
@@ -9694,8 +9895,15 @@ export class SessionManager {
 
   /** One receipt per original row. Keep the queue locked across awaits so
    * turn_end, another window and a double click cannot replay the same row. */
-  private async sendQueuedRows(bot: BotDefinition, ids: string[]): Promise<void> {
+  private async sendQueuedRows(bot: BotDefinition, ids: string[], afterCompact = false): Promise<void> {
     const state = this.runStates.get(bot.name)
+    const originalTurn = this.openTurnId(bot.name)
+    // A fresh steer has no queued row. An explicit queue action arriving
+    // behind it must wait for its receipt rather than discard the click.
+    while (state?.pendingDirect) {
+      await state.pendingDirect.promise
+      if (this.runStates.get(bot.name) !== state || originalTurn !== this.openTurnId(bot.name)) return
+    }
     if (!state || !ids.length || state.pendingBatch || state.holdQueue || state.stopRequested ||
         state.bot.paused || bot.paused || !getBotsEnabled()) return
     const session = this.sessions.get(bot.name)
@@ -9704,6 +9912,13 @@ export class SessionManager {
     // fall back to FIFO without dispatchNext attempting the same row again.
     if (open) open.notificationOnly = false
     const turnId = open?.turnId
+    if (state.busy && session?.compacting && turnId && !afterCompact) {
+      // Nothing has crossed the wire. Do not journal an uncertain receipt.
+      state.compactSteers ??= { ids: new Set(), session, turnId }
+      for (const id of ids) state.compactSteers.ids.add(id)
+      this.emitQueue(bot.name)
+      return
+    }
     const pending = deferred<void>()
     state.pendingBatch = pending
     try {
@@ -9718,7 +9933,7 @@ export class SessionManager {
           throw new Error(t('添付ファイルを確認できないため、送信待ちに残しました。'))
         }
         appendQueueEvent(bot.name, { kind: 'sending', id })
-        let accepted: boolean
+        let accepted: boolean | 'compact'
         try {
           accepted = await session.tryFollowUp(text, attachments)
         } catch {
@@ -9729,8 +9944,12 @@ export class SessionManager {
           throw new Error(t('送信結果を確認できません。再送前に会話を確認してください。'))
         }
         if (this.runStates.get(bot.name) !== state) return
-        if (!accepted) {
+        if (accepted !== true) {
           appendQueueEvent(bot.name, { kind: 'refused', id })
+          if (accepted === 'compact' && !afterCompact && turnId && turnId === this.openTurnId(bot.name)) {
+            state.compactSteers ??= { ids: new Set(), session, turnId }
+            for (const remaining of ids.slice(ids.indexOf(id))) state.compactSteers.ids.add(remaining)
+          }
           break // The unsent suffix remains in FIFO order for the next turn.
         }
         appendQueueEvent(bot.name, { kind: 'handed-over', id })

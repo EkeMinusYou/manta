@@ -1,0 +1,8 @@
+{
+  "name": "manta-integration-runtime",
+  "private": true,
+  "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0"
+  }
+}

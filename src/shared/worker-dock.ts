@@ -9,19 +9,21 @@
  *
  * Manta's shape differences (BENCHMARK §53): the roster carries
  * workers only (Orca also docks background commands — Manta has no
- * such surface), and a row's hover action is Stop only — Orca's Clear
- * acknowledges a settled failure, while Manta's worker discard is a
- * worktree teardown, not an acknowledgement, so it stays in the
- * panel's lifecycle controls.
+ * such surface). Clear acknowledges a single failed dispatch. Discard
+ * remains a separate worktree lifecycle action.
  */
-import { workerParentKey, type DispatchChat } from './dispatch-chat'
+import { dispatchChatKey, workerParentKey, type DispatchChat } from './dispatch-chat'
 import type { LocaleKey, LocaleVars } from './locales'
+
+export const WORKER_DOCK_FAILURE_MS = 4 * 60 * 60_000
+export const WORKER_DOCK_FAILURE_LIMIT = 4
 
 export type WorkerDockGlyph = 'ask' | 'failed' | 'running' | 'queued' | 'done'
 
 /** The fields of a worker the dock derives its display from. */
 export interface WorkerDockWorkerView {
   id: string
+  failure?: { key: string; taskId: string; expiresAt: number }
   workerName: string
   projectName: string
   /** The worker instance's status (WorkerStatus). */
@@ -81,6 +83,10 @@ export function compareWorkerDockRows(
   if (tier !== 0) return tier
   const recency = b.updatedAt.localeCompare(a.updatedAt)
   if (recency !== 0) return recency
+  if (a.failure && b.failure) {
+    // Dispatch IDs are ASCII. Match Orca's binary tie break.
+    return a.failure.taskId < b.failure.taskId ? -1 : a.failure.taskId > b.failure.taskId ? 1 : 0
+  }
   return a.id.localeCompare(b.id)
 }
 
@@ -135,9 +141,7 @@ export function workerDockChipLabel(
       label =
         attention === summary.total
           ? t('{count} 件の対応待ち', { count: attention })
-          : `${t('{count} 件の対応待ち', { count: attention })} · ${summary.running
-              ? t('実行中 {count} 件', { count: summary.running })
-              : t('{count} 件のワーカー', { count: summary.total })}`
+          : `${t('{count} 件の対応待ち', { count: attention })} · ${t('{count} 件のワーカー', { count: summary.total })}`
     } else if (summary.running > 0) {
       label = t('実行中 {count} 件', { count: summary.running })
     } else {
@@ -204,7 +208,9 @@ export function workerDockGroups(
   for (const view of views) {
     // Settled instances remain addressable in worker history.
     if (workerDockGlyphOf(view) === 'done') continue
-    const key = workerParentKey(view.chat, known)
+    // Conversation lists can still be loading. Never offer a side chat's
+    // settlement to Home's bulk action during the temporary fallback.
+    const key = view.failure ? dispatchChatKey(view.chat) : workerParentKey(view.chat, known)
     if (key === currentKey) {
       own.push(view)
       continue
@@ -220,7 +226,12 @@ export function workerDockGroups(
     .map(([key, group]) => ({ key, running: group.running, latest: group.latest }))
     .sort((a, b) => b.latest.localeCompare(a.latest))
     .map(({ key, running }) => ({ key, running }))
-  return { own, elsewhere }
+  // Limit after scope, acknowledgments and owner prompts. A clear may
+  // reveal older rows. Only the rendered identities enter the count.
+  let failed = 0
+  const visible = own.filter(view =>
+    workerDockGlyphOf(view) !== 'failed' || ++failed <= WORKER_DOCK_FAILURE_LIMIT)
+  return { own: visible, elsewhere }
 }
 
 /**

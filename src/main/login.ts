@@ -1,3 +1,4 @@
+import { GO_SYSTEM } from '../shared/opencode-account'
 import { goMissingMessage, goLoginCommand } from './opencode-go'
 import { invalidateAccountModels } from './model-resolution'
 import { t } from './i18n'
@@ -17,6 +18,16 @@ import {
 } from './auth'
 import type { AgentKind, BotDefinition } from './bots'
 import { sliceTailAtCodeUnitLimit } from './text-slice'
+
+// The settings probe also works before a bot or managed account exists.
+// A successful check never sends a shell command to the renderer.
+export async function checkGoLogin(name: string): Promise<{ status: LoginStatus; message: string }> {
+  const status = await getLoginStatus('opencode-go', name)
+  invalidateAccountModels('opencode-go', name)
+  if (status.loggedIn) return { status, message: '' }
+  const binary = resolveAgentBinary('opencode-go')
+  return { status, message: binary ? goLoginCommand(goAccountHome(name), binary) : goMissingMessage() }
+}
 
 export type LoginEvent =
   | { type: 'output'; text: string }
@@ -291,16 +302,13 @@ export class LoginManager {
     const key = loginKey(target)
     if (this.processes.has(key) || this.preparing.has(key)) return
     if (target.provider === 'opencode-go') {
-      const dir = goAccountHome(target.name)
-      const binary = resolveAgentBinary(target.provider)
-      const message = binary ? goLoginCommand(dir, binary) : goMissingMessage()
-      void getLoginStatus(target.provider, target.name).then(status => {
+      void checkGoLogin(target.name).then(({ status, message }) => {
         if (this.disposed) return
-        invalidateAccountModels(target.provider, target.name)
-        if (status.loggedIn && dir) markAccountAuthenticated(target.provider, target.name)
-        this.emit(target, {
-          type: 'done', ok: status.loggedIn, status,
-          message
+        if (status.loggedIn && target.name !== GO_SYSTEM) markAccountAuthenticated(target.provider, target.name)
+        this.emit(target, { type: 'done', ok: status.loggedIn, status, message })
+      }).catch(() => {
+        if (!this.disposed) this.emit(target, {
+          type: 'done', ok: false, status: { loggedIn: false }, message: t('認証を確認できませんでした')
         })
       })
       return

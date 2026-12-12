@@ -6,6 +6,7 @@ const launchHeadlessShell = require('./headless-shell.cjs')
 const out = resolve(process.argv[2] || 'out/screen-check')
 fs.mkdirSync(out, {recursive:true})
 const fake = fs.mkdtempSync(join(tmpdir(),'manta-screens-'))
+process.env.GIT_CEILING_DIRECTORIES = fs.realpathSync(fake)
 process.env.MANTA_HOME = process.env.HOME = fake
 const load = require('jiti').createJiti(__filename, {fsCache:false})
 const {SessionManager} = load('../../src/main/sessions.ts')
@@ -43,7 +44,7 @@ Object.assign(session,{turnActive:true,turnSettled:false,turnId:'active',threadI
   peer:{call:async(method,params)=>{assert.equal(method,'turn/steer');inputs.push(params.input);sent.push(params.input[0].text);await new Promise(r=>setTimeout(r,170))}},
   send:text=>sent.push(text),stop:()=>assert.fail('unexpected stop'),interruptTurn:()=>assert.fail('unexpected interrupt')})
 const report='[Manta: worker "default" done] Read: manta orchestration worker-read --worker w1 --task t1'
-function mocks({bot,tasks,items,width,photo}){
+function mocks({bot,tasks,items,width,photo,accounts}){
   const handlers={}
   window.changeLocale = locale => handlers.onLocaleChanged(locale)
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})
@@ -51,7 +52,7 @@ function mocks({bot,tasks,items,width,photo}){
   window.workerPrompt=prompt=>handlers.onWorkerPrompt({prompt:{...prompt,botName:bot.name}})
   const surface={items,corruptCount:0}
   window.calls=[]
-  const data={listBots:[bot],listAccounts:[],listDispatches:tasks,
+  const data={listBots:[bot],listAccounts:accounts,listDispatches:tasks,
     listWorkers:tasks.slice(1).map(lastTask=>({...lastTask,id:lastTask.workerId,lastTask,
       updatedAt:lastTask.createdAt,chat:{kind:'home'},status:lastTask.status==='running'?'running':'idle'})),listItems:surface,getBotsEnabled:true,
     getPanelWidth:width,getSidebarWidth:220,getLanguage:{language:'ja',locale:'ja'},getChatPermission:'ask',
@@ -61,7 +62,16 @@ function mocks({bot,tasks,items,width,photo}){
   const running=tasks.at(-1)
   let active='ask', next='ask'
   window.startNext=()=>{active=next;handlers.onWorkerEvent({botName:bot.name,dispatch:running})}
+  let autoKey=null
   const api={
+    homeAuto:async()=>({root:'/demo',account:'demo',context:'ctx',enabled:autoKey!==null,publicKey:autoKey??'',applied:true}),
+    setHomeAuto:async(_,context,key)=>{if(context==='ctx')autoKey=key},
+    integrationChoices:async()=>[{
+      selection:'owner-choice',root:'/demo',workerId:'wk-example',branch:'manta/studio/wk-example',
+      taskId:'w-complete',base:'b'.repeat(40),sha:'a'.repeat(40),files:['sample.ts']
+    }],
+    dismissChoices:async()=>{},
+    integrateChoice:async()=> 'dispatch',
     pickFolder:async()=>window.folderChoice??null,
     listProjects:()=>window.backend('projects',[]),
     importProjects:paths=>window.backend('import',paths),
@@ -77,6 +87,13 @@ function mocks({bot,tasks,items,width,photo}){
     },
     getOrchestrationSettings:async()=>({maxWorkerDepth:6}),
     listBots:async()=>[{...bot,...await window.backend('limits',[])}],
+    getModelCatalog:async()=>({models:[],efforts:[]}),
+    setBotWorkers:async(_,workers)=>{
+      bot.workers=workers
+      if(!workers.some(w=>w.name===bot.defaultWorker))bot.defaultWorker=null
+    },
+    dispatchWorker:async()=>{},
+    setBotDefaultWorker:async(_,name)=>{bot.defaultWorker=name},
     setBotWorkerLimit:(...args)=>window.backend('limit',args),
     listWorkers:async()=>data.listWorkers.map(w=>w.id===running?.workerId?{...w,approvalMode:{active,next}}:w),
     readWorker:async(_,id)=>({worker:(await api.listWorkers()).find(w=>w.id===id),tasks:tasks.filter(t=>t.workerId===id)}),
@@ -123,7 +140,7 @@ async function run(){
    await page.screenshot({path:join(out,label+'.png'),animations:'disabled'})
  }
  const flush=async()=>{for(const e of events.splice(0)) await page.evaluate(event=>window.emit(event),e)}
- async function open(width,height,dispatches=tasks){
+ async function open(width,height,dispatches=tasks,accounts=[]){
    if(page)await page.close()
    page=await browser.newPage({viewport:{width:1280,height},colorScheme:'dark',locale:'ja-JP'})
    page.setDefaultTimeout(2800)
@@ -177,7 +194,7 @@ async function run(){
      }
      await flush()
    })
-   await page.addInitScript(mocks,{bot,tasks:dispatches,items,width,photo})
+   await page.addInitScript(mocks,{bot,tasks:dispatches,items,width,photo,accounts})
    await page.goto('https://manta.invalid/index.html')
    await page.locator('.composer textarea').first().waitFor()
    await page.waitForTimeout(320)
@@ -185,7 +202,136 @@ async function run(){
  try{
    await open(350,800)
    await shot('01-home')
+   await check('home-local-main',async()=>{
+     const button=page.getByRole('button',{name:'ローカル main に統合',exact:true})
+     await button.click()
+     const dialog=page.getByRole('dialog')
+     const send=dialog.getByRole('button',{name:'このコミットの統合を依頼'})
+     assert.equal(await send.isDisabled(),true)
+     await dialog.getByRole('radio').check()
+     const content=await dialog.innerText()
+     for(const value of ['main','push','w-complete','sample.ts','a'.repeat(40),'b'.repeat(40)])
+       assert.ok(content.includes(value),value)
+     const toggle=dialog.getByRole('switch',{name:/自動承認/})
+     assert.equal(await toggle.isChecked(),false)
+     await toggle.click()
+     await dialog.locator('[role=switch][aria-checked=true]').waitFor()
+     await dialog.getByRole('radio').waitFor()
+     assert.equal(await send.isDisabled(),true)
+     await dialog.locator('summary').click()
+     assert.ok((await dialog.innerText()).includes('TypeScript の回帰テスト'))
+     assert.equal(await dialog.getByPlaceholder('Ed25519 SPKI · Base64').isDisabled(),true)
+     await shot('home-local-main')
+     await dialog.getByRole('button',{name:'キャンセル'}).click()
+     await dialog.waitFor({state:'hidden'})
+     const actions=()=>page.evaluate(()=>window.calls.filter(([k])=>k==='integrateChoice'||k==='sendMessage'))
+     assert.deepEqual(await actions(),[])
+     assert.deepEqual(await page.evaluate(()=>window.calls.find(([key])=>key==='dismissChoices')),
+       ['dismissChoices',['owner-choice']])
+     await button.click()
+     await dialog.getByRole('radio').waitFor()
+     assert.equal(await send.isDisabled(),true)
+     await dialog.getByRole('radio').check()
+     await send.click()
+     await dialog.waitFor({state:'hidden'})
+     assert.deepEqual(await actions(),[['integrateChoice','Studio','owner-choice']])
+     await button.click()
+     assert.equal(await toggle.isChecked(),true)
+     await toggle.click()
+     await dialog.locator('[role=switch][aria-checked=false]').waitFor()
+     assert.deepEqual(await page.evaluate(()=>window.calls.filter(([key])=>key==='setHomeAuto')),
+       [['setHomeAuto','Studio','ctx',''],['setHomeAuto','Studio','ctx',null]])
+     await dialog.getByRole('button',{name:'キャンセル'}).click()
+     await dialog.waitFor({state:'hidden'})
+   })
 
+   for(const narrow of [false,true])await check(narrow?'worker-panel':'worker-page',async()=>{
+     await open(330,1024,tasks,[{
+       provider:'codex',name:'demo',displayName:'Demo',loginStatus:{loggedIn:true},referencingBots:[]
+     }])
+     if(narrow)await page.locator('[data-bot-panel-gear]').click()
+     else{
+       await page.getByRole('button',{name:'設定',exact:true}).first().click()
+       await page.locator('.settings-view-shell aside').getByText(name,{exact:true}).click()
+     }
+     await page.locator('[data-settings-page=workers]').click()
+     const screen=page.locator('[data-settings-screen=workers]')
+     const input=screen.getByLabel('ワーカー名')
+     const model=screen.getByLabel('モデル（任意）')
+     const add=screen.getByRole('button',{name:'ワーカーを追加'})
+     await add.scrollIntoViewIfNeeded()
+     await shot(narrow?'worker-panel-empty':'worker-page-empty')
+     assert.equal(await input.evaluate(el=>getComputedStyle(el).borderLeftWidth),'1px')
+     const boxes=await screen.locator('label').filter({has:page.locator('input,[role=combobox]')}).evaluateAll(
+       els=>els.map(el=>el.getBoundingClientRect().left))
+     assert.equal(new Set(boxes).size,narrow?1:3)
+     await screen.getByRole('status').filter({hasText:'別のエージェント'}).waitFor()
+     await input.fill(' reviewer ')
+     assert.ok(await add.isDisabled())
+     await screen.getByRole('combobox',{name:'エージェント'}).click()
+     await page.getByRole('option',{name:'Codex',exact:true}).click()
+     await screen.getByText('Demo',{exact:true}).waitFor()
+     await model.fill('test-model')
+     assert.ok(await add.isEnabled())
+     assert.ok(await screen.evaluate(el=>el.scrollWidth<=el.clientWidth))
+     await shot(narrow?'worker-panel-ready':'worker-page-ready')
+     await add.click()
+     const remove=screen.getByRole('button',{name:'削除'})
+     await remove.waitFor()
+     assert.deepEqual(await page.evaluate(()=>window.calls.find(c=>c[0]==='setBotWorkers').slice(1)),
+       [name,[{name:'reviewer',model:'test-model',agent:'codex',account:'demo',permissionMode:'ask',placement:'new-top-level'}]])
+     assert.equal(await input.inputValue(),'')
+     assert.equal(await model.inputValue(),'')
+     const choose=screen.getByRole('button',{name:'デフォルトに設定'})
+     const reset=screen.getByRole('button',{name:'Bot 継承に戻す'})
+     const badge=screen.getByText('デフォルト',{exact:true})
+     await screen.getByText(/デフォルト未設定/).waitFor()
+     await choose.click()
+     await badge.waitFor()
+     assert.deepEqual(await page.evaluate(()=>window.calls.find(c=>c[0]==='setBotDefaultWorker').slice(1)),
+       [bot.id,'reviewer'])
+     await reset.scrollIntoViewIfNeeded()
+     await shot(narrow?'default-panel':'default-page')
+     assert.ok(await screen.evaluate(el=>el.scrollWidth<=el.clientWidth))
+     await reset.click()
+     await badge.waitFor({state:'hidden'})
+     await screen.getByText(/デフォルト未設定/).waitFor()
+     await shot(narrow?'inherit-panel':'inherit-page')
+     await choose.click()
+     await badge.waitFor()
+     await remove.click()
+     await screen.getByText(/デフォルト未設定/).waitFor()
+     await remove.waitFor({state:'hidden'})
+   })
+   await check('dispatch-default',async()=>{
+     const definition={agent:'codex',account:'demo',permissionMode:'ask',placement:'new-top-level'}
+     bot.workers=['default','reviewer'].map(name=>({...definition,name}))
+     bot.boundProject={name:'Sample',path:'/demo',kind:'folder'}
+     for(const choice of ['reviewer',null]){
+       bot.defaultWorker=choice
+       await open(330,820)
+       for(const explicit of [true,false]){
+         await page.locator('.dispatch-toggle').click()
+         const panel=page.locator('.dispatch-panel')
+         const picker=panel.getByRole('combobox')
+         await picker.filter({hasText:choice || 'Bot から継承'}).waitFor()
+         if(explicit){
+           await picker.click()
+           await page.getByRole('option',{name:/^default/}).click()
+         }
+         await panel.locator('textarea').fill('sample')
+         if(!explicit)await shot(choice?'dispatch-selected':'dispatch-inherit')
+         await panel.getByRole('button',{name:'依頼する'}).click()
+         await panel.waitFor({state:'hidden'})
+         assert.deepEqual(await page.evaluate(()=>window.calls.filter(c=>c[0]==='dispatchWorker').at(-1).slice(1)),
+           [name,explicit?'default':choice || '','sample'])
+       }
+     }
+   })
+   bot.workers=[]
+   bot.defaultWorker=null
+   bot.boundProject=null
+   await open(350,800)
    await tests({open,shot,check,flush,getPage:()=>page})
    await check("approval-settings",()=>approvalAndSettings({open,shot,getPage:()=>page}))
  }finally{
@@ -318,6 +464,44 @@ async function approvalAndSettings({open,shot,getPage}){
  await panel.waitFor()
  await panel.locator('[data-settings-page=workers]').click()
  const workers=p.locator('[data-bot-settings-view=panel] [data-settings-screen=workers]')
+ const form=workers.getByLabel('ワーカー名')
+ await form.fill('reader')
+ await workers.getByRole('combobox').filter({hasText:'Claude Code'}).click()
+ await p.getByRole('option',{name:'OpenCode Go'}).click()
+ const permission=workers.getByRole('combobox').filter({hasText:'Ask for approval'})
+ await permission.click()
+ const readLabel='専用ツリーのソース読取を許可'
+ await p.getByRole('option',{name:readLabel}).waitFor()
+ await shot('go-worker-select')
+ await p.getByRole('option',{name:readLabel}).click()
+ await button(workers,'ワーカーを追加').click()
+ await permission.waitFor()
+ const added=await p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').at(-1)[2].at(-1))
+ assert.equal(added.goWorktreeRead,true)
+ assert.equal(added.permissionMode,'ask')
+ await workers.getByText(new RegExp(readLabel)).first().scrollIntoViewIfNeeded()
+ await shot('go-worker-read')
+ const reader=workers.locator('[data-inset-row]').filter({hasText:readLabel})
+ await button(reader,'デフォルトに設定').click()
+ await button(reader,'Bot 継承に戻す').waitFor()
+ await shot('go-default')
+ await button(reader,'Bot 継承に戻す').click()
+ await button(reader,'デフォルトに設定').waitFor()
+ await form.fill('tools')
+ await permission.click()
+ await p.getByRole('option',{name:'読取・編集・シェルを自動許可'}).click()
+ const warning=workers.getByRole('alert')
+ await warning.scrollIntoViewIfNeeded()
+ assert.match(await warning.innerText(),/作業先の外.*機密情報.*削除.*外部通信/)
+ await shot('go-tools-warning')
+ await button(workers,'ワーカーを追加').click()
+ await permission.waitFor()
+ const saved=await p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').at(-1)[2])
+ assert.equal(saved.at(-1).goAutoTools,true)
+ assert.equal(saved.at(-1).goWorktreeRead,undefined)
+ assert.equal(saved.at(-2).goWorktreeRead,true)
+ await workers.getByText(/作業先の外/).scrollIntoViewIfNeeded()
+ await shot('go-tools-saved')
  await scroll(workers,95)
  await p.locator('[data-bot-settings-back]').click()
  await panel.locator('[data-settings-page=workers]').click()
@@ -529,7 +713,7 @@ async function tests({open,shot,check,flush,getPage}){
  })
  await check('dock-and-send-now',async()=>{
    const dock=page.locator('[data-worker-dock-pill]')
-   assert.match(await dock.innerText(),/1 件の対応待ち.*実行中 1 件/)
+   assert.match(await dock.innerText(),/1 件の対応待ち.*2 件のワーカー/)
    await dock.click()
    assert.equal(await page.locator('.worker-dock-row').count(),2)
    await shot('06-roster')
@@ -681,7 +865,9 @@ async function tests({open,shot,check,flush,getPage}){
    const dock=p.locator('[data-worker-dock-pill]')
    await dock.click()
    await p.getByText('判断待ちの確認',{exact:false}).first().waitFor()
-   assert.match(await dock.innerText(),/実行中 1 件/)
+   assert.match(await dock.innerText(),/2 件の対応待ち.*3 件のワーカー/)
+   assert.equal(await p.locator('.worker-dock-row').count(),3)
+   assert.equal(await p.locator('.worker-dock-roster').getByRole('button',{name:/画面の調整 を停止/}).count(),1)
    await dock.click()
    manager.send(bot,'完了通知',{worker:{id:'w4',name:'default',taskId:'t4'}})
    await flush()
@@ -702,6 +888,30 @@ async function tests({open,shot,check,flush,getPage}){
    assert.equal(await p.getByText('…',{exact:true}).count(),0)
    assert.equal(await p.locator('[data-quote-source]:empty').count(),0)
    assert.match(await p.locator('body').innerText(),/表示確認ツール/)
+ })
+ await check('compact-follow-up',async()=>{
+   const page=getPage()
+   const input=page.locator('.composer textarea').first()
+   const {AcpRpcError}=load('../../src/main/acp.ts')
+   const original=session.peer.call
+   session.peer.call=async()=>{throw new AcpRpcError(-32600,'cannot steer a compact turn',{
+     codexErrorInfo:{activeTurnNotSteerable:{turnKind:'compact'}}
+   })}
+   try {
+     await input.fill('圧縮後の追送')
+     await input.press('Meta+Enter')
+     await page.getByText('圧縮が終わると自動で送信します。',{exact:true}).waitFor()
+     await page.locator('.queued-row').getByText('圧縮待ち',{exact:true}).waitFor()
+     await shot('12-compact-wait')
+   } finally {session.peer.call=original}
+   session.handleNotification('item/completed',{threadId:'thread',turnId:'active',item:{type:'contextCompaction'}})
+   await new Promise(resolve=>setImmediate(resolve))
+   await state.pendingBatch?.promise
+   await flush()
+   await page.locator('.queued-bar').waitFor({state:'detached'})
+   await page.getByText('圧縮後の追送',{exact:true}).waitFor()
+   assert.equal(sent.filter(text=>text==='圧縮後の追送').length,1)
+   await shot('13-compact-sent')
  })
  for(const [label,width,height] of [['normal',560,850],['narrow',240,720],['short',350,480]]){
    await check(label,async()=>{

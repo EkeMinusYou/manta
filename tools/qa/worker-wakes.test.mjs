@@ -33,6 +33,15 @@ const { workerWakeText, workerBriefText, homeIntegrationPrompt } = (await import
 const { loadSendQueue, loadJournal } = (await import(join(bundleDir, 'journal.cjs'))).default
 const worker = { id: 'wk', workerName: 'default' }
 
+// The mock socket and its CLI must share the fixture bot's identity even
+// when this suite was launched inside another Manta worker.
+function fixtureEnv(bot) {
+  return {
+    ...process.env, MANTA_BOT_ID: bot.id, MANTA_SESSION_BOT_ID: bot.id,
+    MANTA_WORKER_ID: '', MANTA_TASK_ID: '', MANTA_COORDINATOR: '', MANTA_LOOK_RUN: ''
+  }
+}
+
 function fixture(name) {
   const bot = { id: name, name }
   mkdirSync(join(home, 'bots', name), { recursive: true })
@@ -118,7 +127,7 @@ test('compact pointers retrieve exact earlier results and errors through the CLI
     assert.ok(text.includes(task.status))
     const args = text.split('Read: manta ')[1].split(' ')
     const { stdout } = await promisify(execFile)(process.execPath, ['cli/manta.mjs', ...args], {
-      env: { ...process.env, MANTA_BOT_ID: bot.id }
+      env: fixtureEnv(bot)
     })
     assert.ok(stdout.includes('task ' + task.id + ' ('))
     assert.ok(stdout.includes(long))
@@ -147,7 +156,7 @@ test('parent receipts end worker and gate waits without asking for a poll', asyn
     ['gate-create', '--worker', 'wk', '--question', 'Decision?']
   ]) {
     const { stdout } = await promisify(execFile)(process.execPath, ['cli/manta.mjs', 'orchestration', ...args], {
-      env: { ...process.env, MANTA_BOT_ID: bot.id, MANTA_WORKER_ID: '' }
+      env: fixtureEnv(bot)
     })
     assert.match(stdout, /end your turn\. Do not poll/)
     assert.doesNotMatch(stdout, /next: manta orchestration (worker-read|gate-list)/)
@@ -215,7 +224,7 @@ test('CLI routes look commands and reports the actual destination for asynchrono
   t.after(() => server.close())
   await once(server, 'listening')
   async function run(args, extra) {
-    const env = { ...process.env, MANTA_BOT_ID: bot.id, MANTA_WORKER_ID: '', MANTA_LOOK_RUN: '', ...extra }
+    const env = { ...fixtureEnv(bot), ...extra }
     return (await promisify(execFile)(process.execPath, ['cli/manta.mjs', ...args], { env })).stdout
   }
   const args = ['bot', 'suggest', '--title', 'check', '--why', 'now', '--ask', 'please check']

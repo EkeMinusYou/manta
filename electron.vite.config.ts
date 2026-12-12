@@ -4,7 +4,16 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  main: {},
+  main: {
+    build: {
+      rolldownOptions: {
+        input: {
+          index: resolve('src/main/index.ts'),
+          'integration-runner': resolve('src/main/integration-runtime/integration-runner.ts')
+        }
+      }
+    }
+  },
   preload: {},
   renderer: {
     resolve: {
