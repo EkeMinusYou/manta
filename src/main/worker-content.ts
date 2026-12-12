@@ -10,24 +10,47 @@ function member(node: Node): boolean {
     (node.object.type === 'Identifier' || member(node.object))
 }
 
-function runtimeValue(node: Node): boolean {
-  if (member(node)) return true
-  if (node.type === 'LogicalExpression' && node.operator === '??') {
-    return member(node.left) && node.right.type === 'StringLiteral' && node.right.value === ''
+// True when an expression can only yield a value that already exists at
+// runtime: no string or template literal in it can be the assigned value
+// (a computed member key is a lookup name, not the result). Anything else
+// keeps the fail-closed behaviour.
+function nonLiteral(node: Node): boolean {
+  if (node.type === 'Identifier') return true
+  if (node.type === 'TSAsExpression') return nonLiteral(node.expression)
+  if (node.type === 'AwaitExpression') return nonLiteral(node.argument)
+  if (node.type === 'MemberExpression') {
+    return nonLiteral(node.object) &&
+      (!node.computed || node.property.type === 'StringLiteral' || nonLiteral(node.property))
   }
-  if (node.type === 'CallExpression' && node.arguments.length === 0 &&
-      node.callee.type === 'MemberExpression' && !node.callee.computed &&
-      node.callee.property.type === 'Identifier' && /^trim(?:Start|End)?$/.test(node.callee.property.name)) {
-    return member(node.callee.object)
+  if (node.type === 'CallExpression') {
+    return nonLiteral(node.callee) && node.arguments.every(arg => nonLiteral(arg))
+  }
+  if (node.type === 'LogicalExpression') {
+    if (node.operator === '??') {
+      return nonLiteral(node.left) &&
+        (nonLiteral(node.right) || (node.right.type === 'StringLiteral' && node.right.value === ''))
+    }
+    return nonLiteral(node.left) && nonLiteral(node.right)
   }
   if (node.type === 'TemplateLiteral') {
-    return node.expressions.length === 1 && member(node.expressions[0]) &&
-      /^\/?$/.test(node.quasis[0].value.raw) && node.quasis[1].value.raw === ''
+    return node.quasis.every(quasi => /^\/?$/.test(quasi.value.raw)) &&
+      node.expressions.every(expression => nonLiteral(expression))
   }
   if (node.type !== 'ConditionalExpression') return false
   const test = node.test
   return test.type === 'BinaryExpression' && test.operator === '===' && member(test.left) &&
-    test.right.type === 'StringLiteral' && runtimeValue(node.consequent) && runtimeValue(node.alternate)
+    test.right.type === 'StringLiteral' && nonLiteral(node.consequent) && nonLiteral(node.alternate)
+}
+
+// A type annotation carrying a string/template literal type keeps its
+// literal text in the file, so it is never merely a type name.
+function containsLiteralType(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(containsLiteralType)
+  if (!node || typeof node !== 'object') return false
+  const record = node as { type?: unknown }
+  if (record.type === 'StringLiteral' || record.type === 'TemplateLiteral') return true
+  return Object.entries(node).some(([key, value]) =>
+    key !== 'loc' && key !== 'range' && key !== 'comments' && containsLiteralType(value))
 }
 
 function forwardsIpc(node: Node): boolean {
@@ -52,15 +75,38 @@ function nonLiteralEnds(text: string, tsx: boolean): Set<number> {
   const ends = new Set<number>()
   traverseFast(tree, node => {
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' &&
-        node.id.end != null && node.init && runtimeValue(node.init)) {
+        node.id.end != null && node.init && nonLiteral(node.init)) {
       ends.add(node.id.end)
     }
-    if ((node.type === 'TSPropertySignature' || node.type === 'ObjectProperty') &&
+    if (node.type === 'ObjectProperty' &&
         !node.computed && node.key.type === 'Identifier' && node.key.end != null &&
-        (node.type === 'TSPropertySignature'
-          ? node.typeAnnotation?.typeAnnotation.type === 'TSFunctionType'
-          : forwardsIpc(node.value))) {
+        forwardsIpc(node.value)) {
       ends.add(node.key.end)
+    }
+    // Type positions never hold a runtime value: a parameter's type, a
+    // type member or a type alias name. A default or initializer beside
+    // a type keeps the fail-closed behaviour above/worker tests pin.
+    if (node.type === 'TSPropertySignature' &&
+        !node.computed && node.key.type === 'Identifier' && node.key.end != null &&
+        (node.typeAnnotation == null || !containsLiteralType(node.typeAnnotation))) {
+      ends.add(node.key.end)
+    }
+    if (node.type === 'TSTypeAliasDeclaration' && node.id.type === 'Identifier' &&
+        node.id.end != null && !containsLiteralType(node.typeAnnotation)) {
+      ends.add(node.id.end)
+    }
+    if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' ||
+        node.type === 'ArrowFunctionExpression' || node.type === 'TSFunctionType' ||
+        node.type === 'TSDeclareFunction') {
+      const params = node.type === 'TSFunctionType' ? node.parameters : node.params
+      for (const param of params) {
+        // An identifier's span includes its type annotation, so the
+        // name end the scanner matches is start plus the name length.
+        if (param.type === 'Identifier' && param.start != null && param.typeAnnotation &&
+            !containsLiteralType(param.typeAnnotation)) {
+          ends.add(param.start + param.name.length)
+        }
+      }
     }
   })
   return ends

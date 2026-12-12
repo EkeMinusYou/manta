@@ -84,3 +84,45 @@ test('scan the full buffer independently for each protection', () => {
   }
   assert.equal(blocked(source + '\n' + ' '.repeat(100000) + assignment), true)
 })
+
+// Regression (#87): legitimate token-handling source was read as a secret
+// assignment. Sources are built from placeholders so this file itself
+// carries no literal keyword assignment for the scanner to find.
+test('typed parameters, type members and non-literal calls are not secret assignments', () => {
+  const typedParam = (name, ty) => `function probe(${name}: ${ty}): unknown {}`
+  const typeMember = (name, ty) => `type Probe = { ${name}: ${ty} }`
+  const fromCallMember = name => `const ${name} = readProbe(probe.payload)`
+  const fromCallPlain = name => `const ${name} = readProbe(accountName)`
+  const fromComputedCall = name =>
+    `const ${name} = readProbe(data[${JSON.stringify('SOME_KEY')}])`
+  const fromLogicalCall = name =>
+    `const ${name} = isRecord(tokens) && readProbe(tokens[${JSON.stringify('access_token')}])`
+  for (const source of [
+    typedParam('token', 'unknown'),
+    typedParam('apiKey', 'string'),
+    typedParam('secret', 'string'),
+    typeMember('token', 'LongTypeName'),
+    fromCallMember('token'),
+    fromCallPlain('password'),
+    fromComputedCall('apiKey'),
+    fromLogicalCall('accessToken')
+  ]) assert.equal(blocked(source), false, source)
+})
+
+test('literal arguments, literal defaults and literal types stay blocked', () => {
+  const fromCallLiteral = name => `const ${name} = readProbe(${JSON.stringify(synthetic)})`
+  const paramDefault = (name, ty) =>
+    `function probe(${name}: ${ty} = ${JSON.stringify(synthetic)}): unknown {}`
+  const literalTypeMember = name => `interface Probe { ${name}: ${JSON.stringify(synthetic)} }`
+  for (const source of [
+    fromCallLiteral('token'),
+    paramDefault('token', 'LongTypeName'),
+    literalTypeMember('secret')
+  ]) assert.equal(blocked(source), true, source)
+  // The reviewed allowance is TS/TSX only; the same bytes in other
+  // formats still fail closed, as before.
+  const typed = `function probe(${'token'}: unknown): unknown {}`
+  for (const file of ['sample.js', 'sample.mjs', 'sample.txt', '']) {
+    assert.equal(blocked(typed, file), true, file)
+  }
+})
