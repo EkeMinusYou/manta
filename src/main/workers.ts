@@ -1,9 +1,11 @@
+import { goWorkspace } from './opencode-workspace'
+import { goToolOnce } from './opencode-permission'
 import { testPublicKey } from './integration-tests'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
-  checkIntegrationContent, createWorkerTree, goWorktreeReads, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
+  checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
   verifyLocalIntegration, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
@@ -977,7 +979,8 @@ export interface WorkerPromptChannel {
 
 interface RunOptions {
   brief: string
-  goAccess?: string[] | 'auto-tools'
+  goWorkspaceBase?: Map<string, Buffer> | null
+  onWorkspaceFallback?: () => void
   agent: AgentKind
   account: string
   model: string | null
@@ -1935,12 +1938,17 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
     args.push(...parseExtraAgentArgs(agentDefaultArgs('antigravity')))
   }
   const watch: ChildWatch = { child: null }
-  const env = runEnv(opts)
+  const workspace = go && opts.goWorkspaceBase !== undefined
+    ? goWorkspace(opts.cwd, goAccountHome(opts.account), undefined, opts.goWorkspaceBase) : null
+  if (workspace && !workspace.available) opts.onWorkspaceFallback?.()
+  const cwd = workspace?.cwd ?? opts.cwd
+  const env = workspace?.env ?? runEnv(opts)
   const child = spawn(binary, args, {
-    cwd: opts.cwd,
-    env: go ? goEnv(goAccountHome(opts.account), env, undefined, opts.goAccess) : env,
+    cwd,
+    env: go && !workspace ? goEnv(goAccountHome(opts.account), env) : env,
     detached: true
   })
+  if (workspace) child.once('close', workspace.close)
   watch.child = child
   opts.onChild?.(child)
   let stderrTail = ''
@@ -1949,6 +1957,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   })
   let text = ''
   let reportStart = 0
+  let promptActive = false
   // A session/load replays the session's history as updates; they are
   // swallowed while the load is in flight (the sessions' rule) — the
   // replay is not this task's reply.
@@ -1979,6 +1988,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') {
+          if (workspace?.available) return { outcome: { outcome: 'cancelled' } }
           // The bot session's flow in worker form
           // (AcpSession.handlePermissionRequest): a question request
           // rides the question channel; full mode (and accept-edits
@@ -2025,6 +2035,10 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
             option
               ? { outcome: { outcome: 'selected', optionId: option.optionId } }
               : { outcome: { outcome: 'cancelled' } }
+          if (go && opts.permissionMode === 'full-access' && promptActive && !opts.control.interrupted) {
+            const optionId = goToolOnce(sessionId, request, toolCall, options)
+            if (optionId) return pick({ optionId })
+          }
           if (!go && opts.permissionMode === 'full-access') return pick(allowOnce ?? allowAlways)
           if (!go && opts.permissionMode === 'accept-edits' && vocab.ruleToolName === 'Edit') {
             const pickEdit = allowOnce ?? allowAlways
@@ -2239,10 +2253,12 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
         // Continue on the agent's default model.
       }
     }
+    promptActive = true
     const prompted = await peer.call('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: opts.task }]
     })
+    promptActive = false
     const stopReason =
       isRecord(prompted) && typeof prompted['stopReason'] === 'string'
         ? prompted['stopReason']
@@ -2896,7 +2912,8 @@ export class WorkerManager {
       bot.permissionMode,
       getChatPermissionChoice()
     )
-    const effective = effectivePermissionMode(bot.agent, resolved)
+    // A Go home grant never authorizes a derived project worker.
+    const effective = bot.agent === 'opencode-go' ? 'ask' : effectivePermissionMode(bot.agent, resolved)
     return defaultWorkerFields(bot, effective === 'own' ? 'ask' : effective)
   }
 
@@ -3835,13 +3852,11 @@ export class WorkerManager {
           })
         : undefined
       if (control.interrupted) throw new Error('Worker interrupted.')
-      let goAccess: RunOptions['goAccess']
-      if (def.agent === 'opencode-go') {
-        if (def.goWorktreeRead === true && scope && record.effectivePlacement === 'worktree') {
-          goAccess = await goWorktreeReads(scope)
-        } else if (def.goWorktreeRead === undefined && def.goAutoTools === true && def.permissionMode === 'ask') {
-          goAccess = 'auto-tools'
-        }
+      let goWorkspaceBase: RunOptions['goWorkspaceBase']
+      if (def.agent === 'opencode-go' && def.permissionMode === 'workspace' && def.goWorkspaceAccess === true) {
+        // Missing or unverified Git ownership cannot be treated as a plain folder.
+        goWorkspaceBase = scope ? await goWorkspaceIndex(scope).catch(() => null)
+          : root || record.effectivePlacement === 'worktree' ? null : new Map()
       }
       if (control.interrupted) throw new Error('Worker interrupted.')
       const confirm = () => {
@@ -3849,11 +3864,20 @@ export class WorkerManager {
       }
       const runAgent = () => runWorkerOnce({
         brief,
-        goAccess,
+        goWorkspaceBase,
+        onWorkspaceFallback: () => {
+          record.permissionMode = run.permissionMode = 'ask'
+          writeRecord(record)
+          this.emit(record)
+          journalWorkerLine(bot.name, {
+            role: 'system', text: t('Workspace access の隔離を開始できないため、Ask に切り替えました。'),
+            dispatchId: record.id, workerId: worker.id, at: new Date().toISOString()
+          })
+        },
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
-        permissionMode: run.permissionMode,
+        permissionMode: def.agent === 'opencode-go' && def.goFullAccess !== true ? 'ask' : run.permissionMode,
         beginCodexTurn: () => {
           const next = run.homeMode?.()
           // A turn override cannot safely change sandbox class.

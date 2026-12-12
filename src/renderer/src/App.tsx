@@ -1833,7 +1833,7 @@ const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity', 'openco
 const PERMISSION_MODES: PermissionMode[] = ['ask', 'accept-edits', 'auto', 'full-access']
 
 function supportedPermissionModes(agent: AgentKind): PermissionMode[] {
-  if (agent === 'opencode-go') return ['ask']
+  if (agent === 'opencode-go') return ['ask', 'workspace', 'full-access']
   return agent === 'codex'
     ? PERMISSION_MODES.filter((mode) => mode !== 'accept-edits')
     : PERMISSION_MODES
@@ -1844,7 +1844,24 @@ const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
   ask: 'Ask for approval',
   'accept-edits': 'Accept edits',
   auto: 'Approve for me',
+  workspace: 'Workspace access',
   'full-access': 'Full access'
+}
+
+function goFullWarning(): string {
+  return translate('OpenCode のツールを確認なしで許可します。機密情報の読み取り、作業先外の変更、シェルでの削除や外部通信も可能です。Manta の承認は別です。')
+}
+
+function goWorkerOptions() {
+  return supportedPermissionModes('opencode-go').map(value => ({ value, label: PERMISSION_MODE_LABELS[value] }))
+}
+
+function goWorkerPermission(value: string) {
+  return {
+    permissionMode: value === 'workspace' ? 'workspace' as const : value === 'full-access' ? 'full-access' as const : 'ask' as const,
+    ...(value === 'workspace' ? { goWorkspaceAccess: true } : {}),
+    ...(value === 'full-access' ? { goFullAccess: true } : {})
+  }
 }
 
 function ApprovalModeStatus({ mode }: { mode?: WorkerSummary['approvalMode'] }): React.JSX.Element | null {
@@ -1869,6 +1886,7 @@ function permissionModeDescriptions(): Record<PermissionMode, string> {
     ask: translate('編集やコマンドの前に確認します'),
     'accept-edits': translate('ファイル編集は自動で許可し、それ以外は確認します'),
     auto: translate('承認リクエストをエージェント側のレビューで自動判断します'),
+    workspace: translate('作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は Ask で毎回確認します。'),
     'full-access': translate('確認なしで全て許可します')
   }
 }
@@ -1880,6 +1898,7 @@ const PERMISSION_MODE_ICONS: Record<
   ask: Hand,
   'accept-edits': FilePenLine,
   auto: ShieldCheck,
+  workspace: ShieldCheck,
   'full-access': ShieldAlert
 }
 
@@ -14190,7 +14209,7 @@ function CreateAgentLaunchPicker(props: {
         )}
         {permOpen && (
           <div className="border-t border-border p-1">
-            <button
+            {props.agent !== 'opencode-go' && <button
               type="button"
               data-create-permission-row="own"
               className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
@@ -14207,7 +14226,7 @@ function CreateAgentLaunchPicker(props: {
               {props.permissionMode === 'own' && (
                 <Check className="size-4 shrink-0" />
               )}
-            </button>
+            </button>}
             {supportedPermissionModes(props.agent).map((mode) => (
               <button
                 key={mode}
@@ -14224,6 +14243,7 @@ function CreateAgentLaunchPicker(props: {
                 )}
               </button>
             ))}
+            {props.agent === 'opencode-go' && <p className="p-2 text-xs text-destructive">Workspace access · {permissionModeDescriptions().workspace}<br />Full access · {goFullWarning()}</p>}
           </div>
         )}
         <button
@@ -19421,6 +19441,9 @@ export default function App(): React.JSX.Element {
     }
   })
   const [permissionMode, setPermissionMode] = useState<PermissionChoice>('own')
+  // Never reuse another agent's Full access selection for a new Go bot.
+  const [createGoMode, setCreateGoMode] = useState<PermissionChoice>('ask')
+  const creationPermission = agent === 'opencode-go' ? createGoMode : permissionMode
   /** Providers the host settings disable (batch R): out of the creation picker. */
   const [disabledAgents, setDisabledAgents] = useState<AgentKind[]>([])
   useEffect(() => {
@@ -19896,7 +19919,7 @@ export default function App(): React.JSX.Element {
   const [workerAgent, setWorkerAgent] = useState<AgentKind>('claude-code')
   const [workerAccount, setWorkerAccount] = useState('')
   const [workerModel, setWorkerModel] = useState<WorkerModelChoice | null>(null)
-  const [workerPermission, setWorkerPermission] = useState<PermissionMode | 'go-read' | 'go-tools'>('ask')
+  const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
   const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
   /**
    * Composer drafts, per CONVERSATION (batch F scoped them per bot;
@@ -21199,6 +21222,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'plan') {
         setPlans((prev) => ({ ...prev, [botName]: event.entries }))
       } else if (event.type === 'conversation_cleared') {
+        if (botsRef.current.some(bot => bot.name === botName && bot.agent === 'opencode-go')) void refresh()
         // `/clear`: the pane starts fresh; the old conversation is
         // archived on disk in the bot's folder.
         delete streamTextRef.current[botName]
@@ -22483,7 +22507,10 @@ export default function App(): React.JSX.Element {
     : (workerAccounts[0]?.name ?? '')
 
   const workerModelKey = JSON.stringify([current?.id, workerAgent, effectiveWorkerAccount])
-  useEffect(() => { setWorkerModel(null) }, [workerModelKey])
+  useEffect(() => {
+    setWorkerModel(null)
+    if (workerAgent === 'opencode-go') setWorkerPermission('ask')
+  }, [workerModelKey, workerAgent])
   const workerModelId = workerModel
     ? ('custom' in workerModel ? workerModel.custom.trim() : workerModel.id)
     : null
@@ -22707,7 +22734,9 @@ export default function App(): React.JSX.Element {
       const bot = await window.manta.createBot({
         name: name.trim(),
         agent,
-        permissionMode,
+        permissionMode: creationPermission,
+        ...(agent === 'opencode-go' && createGoMode === 'workspace' ? { goWorkspaceAccess: true } : {}),
+        ...(agent === 'opencode-go' && createGoMode === 'full-access' ? { goFullAccess: true } : {}),
         ...(createModel ? { model: createModel } : {}),
         ...(createEffort ? { effort: createEffort } : {}),
         ...(createAccountName ? { account: createAccountName } : agent === 'opencode-go' ? { account: GO_CREATE } : {}),
@@ -22961,6 +22990,7 @@ export default function App(): React.JSX.Element {
    * is a deliberate act inside the dialog, not a leftover.
    */
   const openNewBotDialog = (importMode: boolean): void => {
+    setCreateGoMode('ask')
     setAccountChoice(NEW_ACCOUNT)
     setNewAvatar(null)
     setCreateMode('create')
@@ -23495,6 +23525,10 @@ export default function App(): React.JSX.Element {
   const handleComposerPermission = async (choice: PermissionChoice): Promise<void> => {
     if (!current) return
     const botName = current.name
+    if (current.agent === 'opencode-go') {
+      await window.manta.setSessionPermissionMode(botName, choice)
+      return refresh()
+    }
     setComposerChoices((prev) => ({ ...prev, [botName]: choice }))
     await refreshApprovalModes(botName, await window.manta.setSessionPermissionMode(botName, choice))
   }
@@ -23503,6 +23537,10 @@ export default function App(): React.JSX.Element {
   const handleComposerReset = async (): Promise<void> => {
     if (!current) return
     const botName = current.name
+    if (current.agent === 'opencode-go') {
+      await window.manta.clearSessionPermissionMode(botName)
+      return refresh()
+    }
     setComposerChoices((prev) => {
       const next = { ...prev }
       delete next[botName]
@@ -23828,15 +23866,30 @@ export default function App(): React.JSX.Element {
           agent: workerAgent,
           account: effectiveWorkerAccount,
           model: workerModelId,
-          permissionMode: workerPermission === 'go-read' || workerPermission === 'go-tools' ? 'ask' : workerPermission,
-          ...(workerAgent === 'opencode-go' && workerPermission === 'go-read' ? { goWorktreeRead: true } : {}),
-          ...(workerAgent === 'opencode-go' && workerPermission === 'go-tools' ? { goAutoTools: true } : {}),
+          ...(workerAgent === 'opencode-go'
+            ? goWorkerPermission(workerPermission)
+            : { permissionMode: workerPermission }),
           placement: workerPlacement
         }
       ])
       setWorkerName('')
       setWorkerModel(null)
-      if (workerPermission === 'go-read' || workerPermission === 'go-tools') setWorkerPermission('ask')
+      if (workerAgent === 'opencode-go') setWorkerPermission('ask')
+      await refresh()
+    } catch (err) {
+      settingsFail(err)
+    }
+  }
+
+  const changeGoWorkerPermission = async (name: string, value: string): Promise<void> => {
+    if (!current) return
+    setSettingsError(null)
+    try {
+      await window.manta.setBotWorkers(current.name, current.workers.map(worker => {
+        if (worker.name !== name || worker.agent !== 'opencode-go') return worker
+        const { goFullAccess: _full, goWorkspaceAccess: _workspace, ...rest } = worker
+        return { ...rest, ...goWorkerPermission(value) }
+      }))
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -25474,9 +25527,9 @@ export default function App(): React.JSX.Element {
         }
       : null
   /** The current conversation's permission choice (composer override, else the record). */
-  const currentPermissionChoice: PermissionChoice = current
-    ? (composerChoices[current.name] ?? current.permissionMode)
-    : 'own'
+  const conversationMode = current?.agent === 'opencode-go'
+    ? current.goHomeOverride : current && composerChoices[current.name]
+  const currentPermissionChoice: PermissionChoice = conversationMode ?? current?.permissionMode ?? 'own'
 
   const nextHomeMode = current && current.agent === 'codex'
     ? resolveBotDefaultPermission(supportedPermissionModes(current.agent), currentPermissionChoice, chatPermission).choice
@@ -26233,12 +26286,11 @@ export default function App(): React.JSX.Element {
       />
     )
     const workerSelectClass = 'w-full min-w-0 data-[size=sm]:h-7 text-[13px]'
-    const goToolsWarning = translate('読み取り、ファイル変更、コマンド実行を確認なしで許可します。シェルは作業先の外にも影響し、機密情報へのアクセス、削除、外部通信が可能です。')
     const workerDefinitions = (
       <SettingsInsetGroup title={translate('登録済みのワーカー')}>
         {!defaultName && (
           <p data-inset-row="" className="px-3 py-2 text-[13px] leading-relaxed text-muted-foreground">
-            {translate('デフォルト未設定。指定がない場合は Bot のエージェント、アカウント、モデル、権限を継承します。')}
+            {current.agent === 'opencode-go' ? translate('デフォルト未設定。OpenCode Go の派生ワーカーは Ask で動きます。') : translate('デフォルト未設定。指定がない場合は Bot のエージェント、アカウント、モデル、権限を継承します。')}
           </p>
         )}
         {current.workers.map((worker) => (
@@ -26255,12 +26307,24 @@ export default function App(): React.JSX.Element {
               </span>
             }
             wrapEnd
-            detail={worker.goAutoTools
-              ? `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${placementLabel(worker.placement)}${worker.model ? ' · ' + workerModelLabel(worker) : ''} · ${translate('読取・編集・シェルを自動許可')}。 ${goToolsWarning}`
-              : `${worker.goWorktreeRead ? translate('専用ツリーのソース読取を許可') + ' · ' : ''}${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
+            className={worker.agent === 'opencode-go' ? '[&>div:last-child]:min-w-0 [&>div:last-child]:max-w-64 @max-[420px]/bot-settings-view:[&>div:last-child]:max-w-full @max-[420px]/bot-settings-view:[&>div:last-child]:pl-0' : undefined}
+            detail={`${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`}
             wrapDetail
             end={
-              <>
+              <div className="flex max-w-full flex-wrap items-center gap-1.5">
+                {worker.agent === 'opencode-go' && (
+                  <div className="w-full min-w-0 space-y-1">
+                    <FormSelect
+                      aria-label={worker.name + ' · ' + translate('権限')}
+                      className={workerSelectClass}
+                      value={worker.permissionMode}
+                      options={goWorkerOptions()}
+                      onValueChange={value => void changeGoWorkerPermission(worker.name, value)}
+                    />
+                    {worker.goWorkspaceAccess && <p className="whitespace-normal text-xs leading-relaxed">{permissionModeDescriptions().workspace}</p>}
+                    {worker.goFullAccess && <p role="alert" className="whitespace-normal text-xs leading-relaxed text-destructive">{goFullWarning()}</p>}
+                  </div>
+                )}
                 <Button size="xs" variant="secondary"
                   onClick={() => void chooseDefaultWorker(worker.name === defaultName ? null : worker.name)}
                 >
@@ -26274,7 +26338,7 @@ export default function App(): React.JSX.Element {
                 >
                   {translate('削除')}
                 </Button>
-              </>
+              </div>
             }
           />
         ))}
@@ -26319,7 +26383,7 @@ export default function App(): React.JSX.Element {
                 value={effectiveWorkerAccount}
                 onValueChange={(value) => {
                   setWorkerAccount(value)
-                  if (workerPermission === 'go-read' || workerPermission === 'go-tools') setWorkerPermission('ask')
+                  if (workerAgent === 'opencode-go') setWorkerPermission('ask')
                 }}
                 disabled={workerAccounts.length === 0}
                 placeholder={
@@ -26349,11 +26413,7 @@ export default function App(): React.JSX.Element {
                 onValueChange={(value) =>
                   setWorkerPermission(value as typeof workerPermission)
                 }
-                options={workerAgent === 'opencode-go' ? [
-                  { value: 'ask', label: PERMISSION_MODE_LABELS.ask },
-                  { value: 'go-read', label: translate('専用ツリーのソース読取を許可') },
-                  { value: 'go-tools', label: translate('読取・編集・シェルを自動許可') }
-                ] : supportedPermissionModes(workerAgent).map(
+                options={workerAgent === 'opencode-go' ? goWorkerOptions() : supportedPermissionModes(workerAgent).map(
                   (mode) => ({
                     value: mode,
                     label: PERMISSION_MODE_LABELS[mode]
@@ -26377,8 +26437,11 @@ export default function App(): React.JSX.Element {
               />
             </label>
           </div>
-          {workerAgent === 'opencode-go' && workerPermission === 'go-tools' && (
-            <p role="alert" className="w-full text-xs leading-relaxed text-destructive">{goToolsWarning}</p>
+          {workerAgent === 'opencode-go' && workerPermission === 'workspace' && (
+            <p className="text-xs leading-relaxed">{permissionModeDescriptions().workspace}</p>
+          )}
+          {workerAgent === 'opencode-go' && workerPermission === 'full-access' && (
+            <p role="alert" className="text-xs leading-relaxed text-destructive">{goFullWarning()}</p>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
             {!effectiveWorkerAccount && (
@@ -26624,7 +26687,8 @@ export default function App(): React.JSX.Element {
       <SettingsInsetGroup
         foot={translate('新しいセッションの開始時の権限です。それ以上の操作はセッション内で確認されます。変更は次のターンから反映されます（実行中のターンは開始時のモードのまま終わります）。コンポーザーでこの会話だけのモードを選んだ場合、その会話はここでの変更の影響を受けません。')}
       >
-      {(['own', ...supportedPermissionModes(current.agent)] as PermissionChoice[]).map(
+      {current.agent === 'opencode-go' && <p className="p-3 text-xs text-muted-foreground">{translate('OpenCode Go の設定はホームだけに適用されます。派生ワーカー、別会話、定期実行は Ask です。')}</p>}
+      {([...(current.agent === 'opencode-go' ? [] : ['own']), ...supportedPermissionModes(current.agent)] as PermissionChoice[]).map(
         (choice) => {
           const active = current.permissionMode === choice
           const Icon =
@@ -26687,7 +26751,8 @@ export default function App(): React.JSX.Element {
                 detail={
                   choice === 'own'
                     ? botPermissionDefaultDetail(current.agent, chatPermission, chatPermissionLoaded)
-                    : permissionModeDescriptions()[choice as PermissionMode]
+                    : current.agent === 'opencode-go' && choice === 'full-access'
+                      ? goFullWarning() : permissionModeDescriptions()[choice as PermissionMode]
                 }
                 wrapDetail
               />
@@ -26696,7 +26761,7 @@ export default function App(): React.JSX.Element {
           )
         }
       )}
-      <SettingsInsetRow
+      {current.agent !== 'opencode-go' && <SettingsInsetRow
         title={translate('チャットの既定')}
         detail={translate('アプリ全体の既定です。「チャットの既定と同じ」を選んだ Bot と会話に影響します')}
         wrapDetail
@@ -26715,8 +26780,8 @@ export default function App(): React.JSX.Element {
           ]}
         />
         </>)}
-      />
-      {currentRules.map((rule, index) => (
+      />}
+      {current.agent !== 'opencode-go' && currentRules.map((rule, index) => (
         <SettingsInsetRow
           key={index}
           title={rule.toolName}
@@ -26732,7 +26797,7 @@ export default function App(): React.JSX.Element {
           </>)}
         />
       ))}
-      {currentRules.length === 0 && (
+      {current.agent !== 'opencode-go' && currentRules.length === 0 && (
         <SettingsInsetRow
           title={translate('常に許可')}
           detail={translate('まだありません。承認カードの「常に許可」で追加されます')}
@@ -27927,6 +27992,7 @@ export default function App(): React.JSX.Element {
                                 <Button size="xs" disabled={disabledAgents.includes('opencode-go')} onClick={() => {
                                   setActiveGroupId(null)
                                   setView('chat')
+                                  setCreateGoMode('ask')
                                   setAgent('opencode-go')
                                   setCreateModel('')
                                   setCreateEffort('')
@@ -30898,7 +30964,7 @@ export default function App(): React.JSX.Element {
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="start" className="w-72">
                           <DropdownMenuLabel>{translate('この会話の権限')}</DropdownMenuLabel>
-                          {composerChoices[current.name] !== undefined && (
+                          {conversationMode !== undefined && (
                             <>
                               <DropdownMenuItem onSelect={() => void handleComposerReset()}>
                                 <span className="flex flex-col">
@@ -30937,7 +31003,7 @@ export default function App(): React.JSX.Element {
                                         {PERMISSION_MODE_LABELS[mode]}
                                       </span>
                                       <span className="text-xs text-muted-foreground">
-                                        {permissionModeDescriptions()[mode]}
+                                        {current.agent === 'opencode-go' && mode === 'full-access' ? goFullWarning() : permissionModeDescriptions()[mode]}
                                       </span>
                                     </span>
                                   </span>
@@ -31019,6 +31085,7 @@ export default function App(): React.JSX.Element {
               size="sm"
               className="mt-2"
               onClick={() => {
+                setCreateGoMode('ask')
                 setAccountChoice(NEW_ACCOUNT)
                 setNewAvatar(null)
                 setShowForm(true)
@@ -31697,11 +31764,12 @@ export default function App(): React.JSX.Element {
               effort={createEffort}
               models={createModelRows}
               effortOptions={createEffortOptions}
-              permissionMode={permissionMode}
+              permissionMode={creationPermission}
               chatPermission={chatPermission}
               chatPermissionLoaded={chatPermissionLoaded}
               onAgent={(next) => {
                 if (next !== agent) {
+                  setCreateGoMode('ask')
                   setAccountChoice(NEW_ACCOUNT)
                   setCreateModel('')
                 }
@@ -31719,7 +31787,10 @@ export default function App(): React.JSX.Element {
               }}
               onModel={setCreateModel}
               onEffort={setCreateEffort}
-              onPermission={(choice) => setPermissionMode(choice)}
+              onPermission={choice => {
+                if (agent === 'opencode-go') setCreateGoMode(choice)
+                else setPermissionMode(choice)
+              }}
               onChatDefault={() => {
                 if (agent !== createDefaultAgent) {
                   setAgent(createDefaultAgent)
@@ -31728,8 +31799,15 @@ export default function App(): React.JSX.Element {
                 setCreateModel('')
                 setCreateEffort('')
                 setPermissionMode('own')
+                setCreateGoMode('ask')
               }}
             />
+            {agent === 'opencode-go' && createGoMode === 'workspace' && (
+              <p className="text-xs">{permissionModeDescriptions().workspace}</p>
+            )}
+            {agent === 'opencode-go' && createGoMode === 'full-access' && (
+              <p role="alert" className="text-xs text-destructive">{goFullWarning()} {translate('OpenCode Go の設定はホームだけに適用されます。派生ワーカー、別会話、定期実行は Ask です。')}</p>
+            )}
             <p className="text-xs leading-relaxed text-muted-foreground">
               {translate('推論の深さです。あとから Bot の設定や会話のチップでも変えられます。')}</p>
           </div>
@@ -31738,7 +31816,10 @@ export default function App(): React.JSX.Element {
             <FormSelect
               className="w-full"
               value={effectiveAccountChoice}
-              onValueChange={setAccountChoice}
+              onValueChange={value => {
+                setCreateGoMode('ask')
+                setAccountChoice(value)
+              }}
               options={[
                 ...(agent === 'opencode-go' ? [systemGoOption] : []),
                 ...agentAccounts.map((account) => ({

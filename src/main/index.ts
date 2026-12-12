@@ -796,6 +796,7 @@ function botTarget(botName: string): LoginTarget {
 async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> {
   return {
     ...bot,
+    ...(bot.agent === 'opencode-go' ? { goHomeOverride: sessions.goHomeOverride(bot) } : {}),
     // The record stores the bound project's slug (batch BX); every
     // surface consumes the resolved registry entry, with the slug
     // kept beside it for pickers.

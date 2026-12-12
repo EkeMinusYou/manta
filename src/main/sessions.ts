@@ -1,3 +1,5 @@
+import { goWorkspace } from './opencode-workspace'
+import { goToolOnce } from './opencode-permission'
 import { goAccountHome } from './accounts'
 import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage, isGoModel } from './opencode-go'
 import { t } from './i18n'
@@ -5866,6 +5868,8 @@ export function buildAcpFormContent(
  * on its behalf.
  */
 class AcpSession implements BotSession {
+  private workspace: ReturnType<typeof goWorkspace> | null = null
+  private goFullPrompt = false
   private get go(): boolean { return this.bot.agent === 'opencode-go' }
   private get sessionKey(): 'goSessionId' | 'agyConversationId' {
     return this.go ? 'goSessionId' : 'agyConversationId'
@@ -5980,7 +5984,11 @@ class AcpSession implements BotSession {
     /** Launch extras (a scheduled run's extra agent args); see SessionLaunchExtras. */
     private launch?: SessionLaunchExtras
   ) {
-    this.choice = bot.permissionMode
+    this.choice = !this.go ? bot.permissionMode
+      : scope ? 'ask'
+      : bot.permissionMode === 'workspace' && bot.goWorkspaceAccess === true && bot.goFullAccess === undefined ? 'workspace'
+      : bot.permissionMode === 'full-access' && bot.goFullAccess === true && bot.goWorkspaceAccess === undefined ? 'full-access'
+      : 'ask'
   }
 
   /** The mode this conversation runs under for its current choice. */
@@ -5999,6 +6007,11 @@ class AcpSession implements BotSession {
    */
   applyPermissionChoice(choice: PermissionChoice): void {
     this.choice = choice
+    if (this.go) {
+      // Only Workspace changes the CLI environment and tool inventory.
+      this.permissionDirty = !!this.workspace !== (!this.scope && choice === 'workspace')
+      return
+    }
     if (!this.child || this.launchedMode === null) return
     const target = this.resolvedMode()
     if (target === this.launchedMode) {
@@ -6341,20 +6354,27 @@ class AcpSession implements BotSession {
     // A scheduled run's extra agent args append to the launch line.
     if (!this.go && this.launch?.extraArgs) args.push(...parseExtraAgentArgs(this.launch.extraArgs))
     this.stderrTail = ''
-    const env = baseEnv(this.bot, this.scope)
     const dir = this.go ? goAccountHome(this.bot.account) : null
+    if (this.go) this.permissionDirty = false
+    const workspace = this.workspace = this.go && !this.scope && this.choice === 'workspace'
+      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot)) : null
+    if (workspace && !workspace.available) {
+      this.emit({ type: 'notice', message: t('Workspace access の隔離を開始できないため、Ask に切り替えました。') })
+    }
+    const env = workspace?.env ?? baseEnv(this.bot, this.scope)
     const instructionsDir = this.go
       ? dir ? join(dir, 'bots', this.bot.id) : join(botDir(this.bot.name), '.manta-opencode')
       : undefined
-    if (instructionsDir) {
+    if (!workspace && instructionsDir) {
       mkdirSync(instructionsDir, { recursive: true })
       writeFileSync(join(instructionsDir, 'AGENTS.md'), botInstructions(this.bot) + '\n')
     }
     const child = spawn(binary, args, {
-      cwd: botDir(this.bot.name),
-      env: this.go ? goEnv(dir, env, instructionsDir) : env,
+      cwd: workspace?.cwd ?? botDir(this.bot.name),
+      env: this.go && !workspace ? goEnv(dir, env, instructionsDir) : env,
       detached: true
     })
+    if (workspace) child.once('close', workspace.close)
     // stderr is drained (an unread pipe can fill and block the child) and
     // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -6518,7 +6538,7 @@ class AcpSession implements BotSession {
             cwd: botDir(this.bot.name),
             // The conversation's MCP servers (batch K, mcp.ts) ride
             // the ACP session open, as the protocol carries them.
-            mcpServers: toAcpMcpServers(effectiveMcpServers(this.bot))
+            mcpServers: this.workspace ? [] : toAcpMcpServers(effectiveMcpServers(this.bot))
           }
           if (takesSystemPrompt && instructions) {
             params['_meta'] = { antigravity: { systemPrompt: { append: instructions } } }
@@ -6602,7 +6622,7 @@ class AcpSession implements BotSession {
           cwd: botDir(this.bot.name),
           // The bot's current MCP set rides a reopen too (batch K),
           // so a revoked server does not survive on a resumed session.
-          mcpServers: toAcpMcpServers(effectiveMcpServers(this.bot))
+          mcpServers: this.workspace ? [] : toAcpMcpServers(effectiveMcpServers(this.bot))
         },
         { timeoutMs: ACP_OPEN_TIMEOUT_MS }
       )
@@ -6740,6 +6760,7 @@ class AcpSession implements BotSession {
   }
 
   private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
+    const full = this.go && !this.scope && this.choice === 'full-access'
     const ready = this.readyPromise
     const ok = ready ? await ready : false
     if (this.disposed || this.turnSettled) return
@@ -6796,10 +6817,11 @@ class AcpSession implements BotSession {
         if (this.stopping) return this.finishStop()
         if (this.interrupting) return this.finishInterrupt()
       }
+      this.goFullPrompt = full
       const result = await peer.call('session/prompt', {
         sessionId,
         prompt: this.promptBlocks(text, attachments)
-      })
+      }).finally(() => { this.goFullPrompt = false })
       this.finishTurn(result)
     } catch (error) {
       this.failTurn(error)
@@ -7043,6 +7065,7 @@ class AcpSession implements BotSession {
    * never auto-approved.
    */
   private handlePermissionRequest(params: unknown): Promise<unknown> {
+    if (this.workspace?.available) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
     const request = isRecord(params) ? params : {}
     const toolCall = isRecord(request['toolCall']) ? request['toolCall'] : {}
     const options = parseAcpOptions(request['options'])
@@ -7087,6 +7110,11 @@ class AcpSession implements BotSession {
     }
 
     const vocab = acpToolVocabulary(toolCall)
+    if (this.goFullPrompt && this.turnActive && !this.turnSettled && !this.replaying &&
+        !this.disposed && !this.interrupting && !this.stopping) {
+      const optionId = goToolOnce(this.sessionId, request, toolCall, options)
+      if (optionId) return Promise.resolve({ outcome: { outcome: 'selected', optionId } })
+    }
     const allowOnce = options.find((option) => option.kind === 'allow_once')
     const allowAlways = this.go ? undefined : options.find((option) => option.kind === 'allow_always')
     const reject =
@@ -8033,9 +8061,15 @@ export class SessionManager {
     return this.sessions.get(bot.name)?.activeCodexMode?.()
   }
 
+  goHomeOverride(bot: BotDefinition): PermissionChoice | undefined {
+    return bot.agent === 'opencode-go' && this.hasPermissionOverride(bot)
+      ? this.permissionChoices.get(bot.name) : undefined
+  }
+
   /** A main conversation's current permission choice. */
   permissionChoiceFor(bot: BotDefinition): PermissionChoice {
     if (this.permissionOverrides.has(bot.name) && !this.hasPermissionOverride(bot)) return bot.permissionMode
+    if (bot.agent === 'opencode-go') return this.goHomeOverride(bot) ?? bot.permissionMode
     return this.permissionChoices.get(bot.name) ?? bot.permissionMode
   }
 
@@ -9988,6 +10022,7 @@ export class SessionManager {
     }
     this.cancelPendingContinue(bot.name, false)
     this.dropSession(bot.name)
+    if (bot.agent === 'opencode-go') this.clearPermissionChoice(bot)
     this.runStates.delete(bot.name)
     archiveConversation(bot.name)
     this.listener(bot.name, { type: 'conversation_cleared' })
@@ -10814,6 +10849,10 @@ export class SessionManager {
    * message must respawn it against the new account.
    */
   disposeBot(botName: string): void {
+    if (this.permissionOverrides.get(botName)?.agent === 'opencode-go') {
+      this.permissionChoices.delete(botName)
+      this.permissionOverrides.delete(botName)
+    }
     // A pending auto-continue belongs to the dropped session too:
     // cancel it (its own log row, so the drop survives a restart —
     // the 'cleared' row below only folds when the queue is non-empty).

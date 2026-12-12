@@ -15,9 +15,9 @@ import type { AgentKind } from './bots'
  * each provider launch then defers to the CLI's own default, the way
  * Orca's per-provider launch functions map the choice.
  */
-export type PermissionMode = 'ask' | 'accept-edits' | 'auto' | 'full-access'
+export type PermissionMode = 'ask' | 'accept-edits' | 'auto' | 'workspace' | 'full-access'
 
-/** A permission choice: one of the four modes, or 'own' (inherit / the agent's own). */
+/** Workspace is provider-specific and requires an explicit Go grant. */
 export type PermissionChoice = PermissionMode | 'own'
 
 /** The four modes in picker order, least to most access (Orca's order). */
@@ -28,6 +28,7 @@ export const PERMISSION_MODES: readonly PermissionMode[] = [
   'full-access'
 ]
 
+// Generic defaults and migrations deliberately exclude Go-only Workspace.
 export function isPermissionMode(value: unknown): value is PermissionMode {
   return (
     value === 'ask' ||
@@ -54,7 +55,7 @@ export function supportedPermissionModes(agent: AgentKind): readonly PermissionM
     case 'codex':
       return ['ask', 'auto', 'full-access']
     case 'opencode-go':
-      return ['ask']
+      return ['ask', 'workspace', 'full-access']
     case 'antigravity':
       return PERMISSION_MODES
   }

@@ -39,6 +39,12 @@ async function check() {
       window.manta = new Proxy({}, {get(_,key) {
         if (key.startsWith('on')) return fn => {handlers[key]=fn;return ()=>{}}
         return async (...args) => {
+          if (key === 'setBotPermissionMode') {
+            bot.permissionMode=args[1]
+            return {...bot}
+          }
+          if (key === 'setSessionPermissionMode') { bot.goHomeOverride=window.goMode=args[1]; return }
+          if (key === 'clearSessionPermissionMode') { delete bot.goHomeOverride; window.goMode=null; return }
           if (key === 'getAgentAvailability') {
             if (args[0] !== agent) return {installed:true}
             window.availabilityChecks = (window.availabilityChecks || 0) + 1
@@ -97,6 +103,39 @@ async function check() {
       assert.match(await chip.innerText(), /glm-5.3/)
       console.log('PASS OpenCode Go model selection, send and reply')
       await page.screenshot({path:'out/opencode-go.png'})
+      await page.locator('.permission-chip').click()
+      const workspace=page.getByRole('menuitemradio',{name:/Workspace access/})
+      const choices=['ask','workspace','full-access']
+      assert.equal(await page.getByRole('menuitemradio').count(),3)
+      assert.match(await workspace.innerText(),/隔離できない場合/)
+      await page.screenshot({path:'out/go-workspace-home.png'})
+      await workspace.click()
+      await page.waitForFunction(()=>window.goMode==='workspace')
+      await page.locator('.permission-chip').filter({hasText:'Workspace access'}).click()
+      const full=page.getByRole('menuitemradio',{name:/Full access/})
+      assert.match(await full.innerText(),/機密情報.*作業先外.*シェル/)
+      await page.screenshot({path:'out/go-full-home.png'})
+      await full.click()
+      await page.waitForFunction(()=>window.goMode==='full-access')
+      await page.locator('.permission-chip').filter({hasText:'Full access'}).waitFor()
+      await page.locator('.permission-chip').click()
+      await page.getByText('ボットの設定に戻す',{exact:true}).click()
+      await page.waitForFunction(()=>window.goMode===null)
+      await page.locator('[data-bot-panel-gear]').click()
+      await page.locator('[data-settings-page=permissions]').click()
+      await page.locator('[data-permission-choice=workspace]').waitFor()
+      assert.deepEqual(await page.locator('[data-permission-choice]').evaluateAll(rows=>rows.map(row=>row.dataset.permissionChoice)),choices)
+      await page.locator('[data-permission-choice=workspace]').click()
+      await page.locator('[data-permission-choice=workspace][aria-checked=true]').waitFor()
+      await page.screenshot({path:'out/go-workspace-bot.png'})
+      const row=page.locator('[data-permission-choice="full-access"]')
+      await row.click()
+      await page.locator('[data-permission-choice="full-access"][aria-checked=true]').waitFor()
+      await page.screenshot({path:'out/go-full-bot.png'})
+      await page.locator('[data-permission-choice=ask]').click()
+      await page.locator('[data-permission-choice=ask][aria-checked=true]').waitFor()
+      await page.locator("[data-bot-settings-back]").click()
+      await page.locator("[data-bot-settings-back]").click()
       const card = page.locator('[data-default-opencode]')
       const settings = async () => {
         const count = await page.evaluate(()=>window.probes)
@@ -144,6 +183,7 @@ async function check() {
       assert.deepEqual(await page.evaluate(()=>window.starts),[['New Go','__opencode_system__',true]])
       assert.deepEqual(await page.evaluate(()=>window.logins),[])
       assert.equal(await page.evaluate(()=>window.created.agent),'opencode-go')
+      assert.equal(await page.evaluate(()=>window.created.permissionMode),'ask')
       assert.equal(await page.evaluate(()=>window.created.account),'__opencode_system__')
       await settings()
       await ready()
@@ -157,14 +197,34 @@ async function check() {
       await page.getByLabel('ボット名',{exact:true}).fill('Isolated Go')
       await page.locator('.create-agent-picker-trigger').click()
       await page.locator('[data-create-agent-tab="opencode-go"]').click()
-      assert.equal(await page.locator('[data-create-permission-row="full-access"]').count(),0)
+      await page.locator('.create-agent-picker').getByRole('button',{name:/権限/}).click()
+      await page.locator('[data-create-permission-row=workspace]').waitFor()
+      assert.deepEqual(await page.locator('[data-create-permission-row]').evaluateAll(rows=>rows.map(row=>row.dataset.createPermissionRow)),choices)
+      await page.locator('[data-create-permission-row=workspace]').click()
+      await page.screenshot({path:'out/go-workspace-create.png'})
+      await page.locator('[data-create-permission-row="full-access"]').click()
+      await page.screenshot({path:'out/go-full-create.png'})
       await page.locator('[data-create-model-row="opencode-go/kimi-k3"]').click()
       if (await page.locator('.create-agent-picker').isVisible()) await page.keyboard.press('Escape')
       await page.getByText('通常の OpenCode',{exact:true}).last().click()
       await page.getByText('新しい専用アカウント',{exact:true}).last().click()
+      assert.equal(await page.getByRole('alert').filter({hasText:'機密情報'}).count(),0)
+      await page.locator('.create-agent-picker-trigger').click()
+      if (!await page.locator('[data-create-permission-row=ask]').isVisible()) {
+        await page.locator('.create-agent-picker').getByRole('button',{name:/権限/}).click()
+      }
+      await page.locator('[data-create-permission-row=workspace]').waitFor()
+      assert.deepEqual(await page.locator('[data-create-permission-row]').evaluateAll(rows=>rows.map(row=>row.dataset.createPermissionRow)),choices)
+      await page.locator('[data-create-permission-row=workspace]').click()
+      await page.screenshot({path:'out/go-workspace-create.png'})
+      await page.locator('[data-create-permission-row="full-access"]').click()
+      await page.keyboard.press('Escape')
+      await page.getByRole('alert').filter({hasText:'機密情報'}).waitFor()
       await page.getByRole('button',{name:'作成',exact:true}).click()
       const panel = page.locator('[data-login-panel]')
       await panel.getByText('ログイン手順を表示').waitFor()
+      assert.equal(await page.evaluate(()=>window.created.permissionMode),'full-access')
+      assert.equal(await page.evaluate(()=>window.created.goFullAccess),true)
       assert.deepEqual(await page.evaluate(()=>window.logins),['isolated'])
       assert.equal(await page.evaluate(()=>window.starts.length),1)
       assert.equal(await panel.locator('input').count(),0)

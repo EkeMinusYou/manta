@@ -10,6 +10,11 @@
 // a silent fallback.
 
 export const ja: Record<string, string> = {
+  "作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は Ask で毎回確認します。": "作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は Ask で毎回確認します。",
+  "Workspace access の隔離を開始できないため、Ask に切り替えました。": "Workspace access の隔離を開始できないため、Ask に切り替えました。",
+  "OpenCode のツールを確認なしで許可します。機密情報の読み取り、作業先外の変更、シェルでの削除や外部通信も可能です。Manta の承認は別です。": "OpenCode のツールを確認なしで許可します。機密情報の読み取り、作業先外の変更、シェルでの削除や外部通信も可能です。Manta の承認は別です。",
+  "OpenCode Go の設定はホームだけに適用されます。派生ワーカー、別会話、定期実行は Ask です。": "OpenCode Go の設定はホームだけに適用されます。派生ワーカー、別会話、定期実行は Ask です。",
+  "デフォルト未設定。OpenCode Go の派生ワーカーは Ask で動きます。": "デフォルト未設定。OpenCode Go の派生ワーカーは Ask で動きます。",
   "昨日": "昨日",
   "さらに表示": "さらに表示",
   "ホームチャット": "ホームチャット",
@@ -1016,9 +1021,6 @@ export const ja: Record<string, string> = {
   "ワーカーを破棄": "ワーカーを破棄",
   "ワーカーを解放": "ワーカーを解放",
   "ワーカーを追加": "ワーカーを追加",
-  "読取・編集・シェルを自動許可": "読取・編集・シェルを自動許可",
-  "読み取り、ファイル変更、コマンド実行を確認なしで許可します。シェルは作業先の外にも影響し、機密情報へのアクセス、削除、外部通信が可能です。": "読み取り、ファイル変更、コマンド実行を確認なしで許可します。シェルは作業先の外にも影響し、機密情報へのアクセス、削除、外部通信が可能です。",
-  "専用ツリーのソース読取を許可": "専用ツリーのソース読取を許可",
   "ワーカー名": "ワーカー名",
   "子ワーカー": "子ワーカー",
   "このワーカーから他のワーカーへの依頼はまだありません。": "このワーカーから他のワーカーへの依頼はまだありません。",
@@ -1737,6 +1739,11 @@ export const ja: Record<string, string> = {
 }
 
 export const en: Record<string, string> = {
+  "作業先内の読み取り・編集・シェルは確認不要です。機密ファイルと外部通信を制限します。隔離できない場合は Ask で毎回確認します。": "Allow reads, edits and shell commands in the workspace. Sensitive files and networking are restricted. If isolation is unavailable, each action requires approval.",
+  "Workspace access の隔離を開始できないため、Ask に切り替えました。": "Workspace isolation is unavailable. Switched to Ask for approval.",
+  "OpenCode のツールを確認なしで許可します。機密情報の読み取り、作業先外の変更、シェルでの削除や外部通信も可能です。Manta の承認は別です。": "Allow OpenCode tools without asking. They can read secrets, change files outside the working folder, delete files and send data over the network via the shell. Manta approvals remain separate.",
+  "OpenCode Go の設定はホームだけに適用されます。派生ワーカー、別会話、定期実行は Ask です。": "This OpenCode Go setting applies only to Home. Derived workers, other chats and scheduled runs use Ask.",
+  "デフォルト未設定。OpenCode Go の派生ワーカーは Ask で動きます。": "No default selected. Derived OpenCode Go workers use Ask.",
   "昨日": "Yesterday",
   "さらに表示": "Show more",
   "ホームチャット": "Home chat",
@@ -2743,9 +2750,6 @@ export const en: Record<string, string> = {
   "ワーカーを破棄": "Discard worker",
   "ワーカーを解放": "Release worker",
   "ワーカーを追加": "Add worker",
-  "読取・編集・シェルを自動許可": "Auto-allow reads, edits and shell",
-  "読み取り、ファイル変更、コマンド実行を確認なしで許可します。シェルは作業先の外にも影響し、機密情報へのアクセス、削除、外部通信が可能です。": "Reads, file changes and commands can run without confirmation. The shell can affect files outside the working directory, access secrets, delete data and communicate over the network.",
-  "専用ツリーのソース読取を許可": "Allow source reads in dedicated worktree",
   "ワーカー名": "Worker name",
   "子ワーカー": "Child workers",
   "このワーカーから他のワーカーへの依頼はまだありません。": "This worker hasn’t delegated any tasks yet.",

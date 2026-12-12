@@ -55,7 +55,7 @@ const bundle = await rolldown({
         export { checkIntegrationContent } from ${JSON.stringify(join(root, 'src/main/worker-git.ts'))}
         export function localMainHead() { return '${base}' }
         export function verifyWorkerTree() {}
-        export function goWorktreeReads() { throw Error('unexpected Go read grant') }
+        export function goWorkspaceIndex() { throw Error('unexpected Go workspace grant') }
         export function verifyLocalIntegration() { return 'policy' }
         export function integrateLocalCommit(scope, receipt, active, policy) {
           if (!active() || policy !== 'policy') throw Error('inactive or policy changed')

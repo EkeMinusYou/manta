@@ -11,11 +11,13 @@ function fakeCli() {
   const env = process.env
   const log = text => fs.appendFileSync(env.HOME + '/trace', text + '\n')
   const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT)
+  const workspace = config.permissions[0].effect==='deny'
+  if (workspace && (env.MANTA_WORKER_ID || config.permissions.slice(1).some(r=>!r.action.startsWith('workspace_')))) process.exit(2)
   if (env.OPENCODE_AUTH_CONTENT || env.OPENCODE_SERVER || env.OPENCODE_DB ||
-      env.XDG_DATA_HOME !== env.HOME + '/data' || config.permissions[0].effect !== 'ask' ||
+      env.XDG_DATA_HOME !== env.HOME + '/data' || (!workspace && config.permissions[0].effect !== 'ask') ||
       process.argv.includes('--dangerously-skip-permissions')) process.exit(1)
   const allowed = config.permissions.filter(r=>r.effect==='allow' && r.resource==='*').map(r=>r.action).join(',')
-  if (allowed && (!env.MANTA_WORKER_ID || allowed !== 'read,edit,shell' || config.permissions.at(-1).resource !== '.')) process.exit(1)
+  if (allowed && !workspace) process.exit(1)
   if (!allowed && config.permissions.length !== 1) process.exit(1)
   const mode = fs.existsSync(env.HOME + '/mode') ? fs.readFileSync(env.HOME + '/mode','utf8') : 'console'
   if (process.argv[2] === 'auth') {
@@ -35,8 +37,8 @@ function fakeCli() {
   let pending
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
     const {id, method, params, result} = JSON.parse(line)
-    log(method || result.outcome.optionId)
-    if (method === 'session/new' || method === 'session/load') log('policy '+method.slice(8)+' '+(allowed||'ask'))
+    log(method || result.outcome.optionId || result.outcome.outcome)
+    if (method === 'session/new' || method === 'session/load') log('policy '+method.slice(8)+' '+(workspace?'workspace':allowed||'ask'))
     if (method === 'initialize') return send({id,result:{agentInfo:{name:'OpenCode',version:'2.5.1'},agentCapabilities:{loadSession:true}}})
     if (method === 'session/new') return send({id,result:{sessionId:'sid'}})
     if (method === 'session/load') {
@@ -71,7 +73,7 @@ function fakeCli() {
       }
       if (params.prompt[0].text === 'hold') return
       if (params.prompt[0].text.endsWith('ask')) return send({id:77,method:'session/request_permission',
-        params:{sessionId:'sid',toolCall:{toolCallId:'call',title:'Test',kind:'execute'},
+        params:{sessionId:'sid',toolCall:{toolCallId:'call',name:'shell',title:'Test',kind:'execute'},
           options:['allow_once','allow_always','reject_once'].map(kind=>({kind,name:kind,optionId:kind}))}})
     }
     text('reply')
@@ -120,15 +122,29 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     {...tools,name:'conflict',goWorktreeRead:true},
     {...tools,name:'invalid',goAutoTools:'true'},
     {...tools,name:'legacy',permissionMode:'full-access'},
+    {...reader,name:'explicit',permissionMode:'full-access',goFullAccess:true},
+    {...reader,name:'old',permissionMode:'full-access'},
+    {...reader,name:'malformed',permissionMode:'full-access',goFullAccess:'true'},
+    {...tools,name:'ambiguous',permissionMode:'full-access',goFullAccess:true},
     {...tools,name:'other',agent:'codex',account:'other',permissionMode:'auto'}])
   const definitions = bots.getBot(bot.name).workers
   assert.equal(definitions[0].goWorktreeRead,undefined)
-  assert.equal(definitions[1].goWorktreeRead,true)
+  assert.equal(definitions[1].goWorktreeRead,undefined)
   assert.equal(definitions[1].permissionMode,'ask')
-  assert.deepEqual(definitions.filter(w=>w.goAutoTools).map(w=>w.name),['tools'])
+  assert.deepEqual(definitions.filter(w=>w.goAutoTools || w.goWorkspaceAccess),[])
   assert.equal(definitions[2].permissionMode,'ask')
-  assert.equal(definitions[3].goWorktreeRead,true)
+  assert.equal(definitions[3].goWorktreeRead,undefined)
   assert.equal(definitions.at(-1).permissionMode,'auto')
+  assert.deepEqual(definitions.filter(w=>w.permissionMode==='full-access').map(w=>w.name),['explicit'])
+  assert.deepEqual(definitions.filter(w=>w.goFullAccess).map(w=>w.name),['explicit'])
+  const isolated = bots.createBot({agent,name:'Isolated',account:bot.account,permissionMode:'workspace',goWorkspaceAccess:true})
+  assert.equal(bots.getBot(isolated.name).goWorkspaceAccess,true)
+  assert.equal(bots.getBot(isolated.name).permissionMode,'workspace')
+  assert.equal(bots.updateBotPermissionMode(isolated.name,'ask').goWorkspaceAccess,undefined)
+  const fresh=bots.createBot({agent,name:'Explicit',account:bot.account,permissionMode:'full-access',goFullAccess:true})
+  assert.equal(bots.getBot(fresh.name).permissionMode,'full-access')
+  assert.equal(bots.updateBotPermissionMode(fresh.name,'own').permissionMode,'ask')
+  assert.equal(bots.getBot(fresh.name).goFullAccess,undefined)
   bots.setBotDefaultWorker(bot.id,'opt-in')
   assert.equal(bots.getBot(bot.name).defaultWorker,'opt-in')
   const second = bots.createBot({agent,name:'Second',account:managed?GO_SYSTEM:GO_CREATE})
@@ -236,7 +252,7 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   assert.equal(runner.workerName,'tools')
   assert.equal(runner.inheritsBot,false)
   bots.setBotDefaultWorker(bot.id,null)
-  // Even in automatic mode, any remaining ACP request must reach the owner.
+  // A stale settings submission cannot revive automatic shell grants.
   const extra=await pending.promise
   assert.equal(extra.ownerOnly,true)
   assert.equal(auto.respondApproval(extra.requestId,'allow_always'),false)
@@ -245,7 +261,19 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   settled=Promise.withResolvers()
   await auto.sendToWorker(bots.getBot(bot.name),runner.id,'resume')
   assert.equal((await settled.promise).status,'done')
-  assert.deepEqual(trace().match(/policy .*read,edit,shell/g),['policy new read,edit,shell','policy load read,edit,shell'])
+  assert.deepEqual(trace().match(/policy .*/g).slice(-2),['policy new ask','policy load ask'])
+  // Changing the model and revoking Full access must both reach the same resumed worker.
+  const selected = {...reader,name:'tools',model:'opencode-go/glm-5.3',permissionMode:'full-access',goFullAccess:true}
+  bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'?selected:w))
+  settled=Promise.withResolvers()
+  await auto.sendToWorker(bots.getBot(bot.name),runner.id,'ask')
+  assert.equal((await settled.promise).status,'done')
+  assert.ok(trace().endsWith('opencode-go/glm-5.3\nsession/prompt\nallow_once\n'))
+  bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'?{...selected,model:null}:w))
+  settled=Promise.withResolvers()
+  await auto.sendToWorker(bots.getBot(bot.name),runner.id,'ask')
+  assert.equal((await settled.promise).status,'done')
+  assert.ok(trace().endsWith('opencode-go/kimi-k3\nsession/prompt\nallow_once\n'))
   bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'?{...reader,name:'tools'}:w))
   settled=Promise.withResolvers()
   await auto.sendToWorker(bots.getBot(bot.name),runner.id,'back to default')
@@ -271,7 +299,68 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   const derived = workers.startWorker(bots.getBot(bot.name),{workerName:'',task:'inherit',origin:'ui'}).worker
   assert.equal(derived.inheritsBot,true)
   assert.equal((await settled.promise).status,'done')
+  const full=bots.updateBotPermissionMode(bot.name,'full-access')
+  assert.equal(bots.getBot(bot.name).goFullAccess,true)
+  assert.equal(workers.defaultWorkerDef(full).permissionMode,'ask')
+  assert.equal(workers.resolveWorkerDef(full,'explicit').permissionMode,'full-access')
+  manager.setPermissionChoice(full,'ask')
+  manager.noteBotPermissionChanged(full)
+  assert.equal(manager.permissionChoiceFor(full),'ask')
+  manager.clearPermissionChoice(full)
+  assert.equal(manager.permissionChoiceFor(full),'full-access')
+  session=open()
+  events.length=0
+  session.send('ask')
+  session.applyPermissionChoice('ask')
+  await next('turn_end')
+  assert.equal(session.spawnResumed,true)
+  assert.ok(!events.some(e=>e.type==='approval_request'))
+  assert.match(trace(),/allow_once/)
+  events.length=0
+  session.send('ask')
+  session.applyPermissionChoice('full-access')
+  const held=await next('approval_request')
+  session.respondApproval(held.requestId,'deny')
+  await next('turn_end')
+  session.dispose()
+  session=manager.createSession(full,e=>events.push(e),{threadId:'other'})
+  events.length=0
+  session.send('ask')
+  const side=await next('approval_request')
+  session.respondApproval(side.requestId,'deny')
+  await next('turn_end')
+  session.dispose()
+  const restricted=bots.updateBotPermissionMode(bot.name,'workspace')
+  assert.equal(workers.defaultWorkerDef(restricted).permissionMode,'ask')
+  manager.setPermissionChoice(restricted,'workspace')
+  assert.equal(manager.goHomeOverride(restricted),'workspace')
+  manager.clearPermissionChoice(restricted)
+  assert.equal(manager.goHomeOverride(restricted),undefined)
+  session=open()
+  events.length=0
+  session.send('ask')
+  if (events.some(e=>e.type==='notice' && e.message.includes('Ask'))) {
+    const fallback=await next('approval_request')
+    session.respondApproval(fallback.requestId,'deny')
+    await next('turn_end')
+    assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
+  } else {
+    await next('turn_end')
+    assert.match(trace(),/policy load workspace[\s\S]*cancelled/)
+    assert.ok(!events.some(e=>e.type==='approval_request'))
+  }
+  session.applyPermissionChoice('ask')
+  events.length=0
+  session.send('ask')
+  const revoked=await next('approval_request')
+  session.respondApproval(revoked.requestId,'deny')
+  await next('turn_end')
+  assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
+  session.dispose()
   const switched = bots.updateBotAccount(bot.name,second.account)
+  assert.equal(switched.permissionMode,'ask')
+  assert.equal(switched.goFullAccess,undefined)
+  assert.equal(switched.goWorkspaceAccess,undefined)
   events.length=0
   settled = Promise.withResolvers()
   await workers.sendToWorker(switched,worker.id,'keep explicit account')
@@ -288,38 +377,7 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   for (const role of ['bot', 'worker']) assert.ok(trace().includes(role + ' cli ' + bot.id + ' ' + launcher), trace())
 })
 
-test('Go worktree read rules only name clean, tracked, non-sensitive regular sources', async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(),'go-read-')))
-  t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
-  const load = require('jiti').createJiti(__filename,{fsCache:false})
-  const {goReadFiles,goWorktreeReads} = load('../../src/main/worker-git.ts')
-  const {goEnv} = load('../../src/main/opencode-go.ts')
-  const dir = join(root,'tree')
-  fs.mkdirSync(join(dir,'src'),{recursive:true})
-  const names = ['src/main.ts','README.md','.env','.env.ts','secret.py','credentials.md',
-    'token.js','config.json','*.ts','q?.ts','dirty.ts','ignored.ts','new.ts','binary.ts','keys.ts','local.go']
-  for (const name of names) fs.writeFileSync(join(dir,name),'ordinary')
-  fs.writeFileSync(join(dir,'binary.ts'),Buffer.from([0]))
-  const id = require('node:crypto').randomUUID()
-  const credentialFixture = JSON.stringify({ token: id })
-  fs.writeFileSync(join(dir,'keys.ts'),'export default ' + credentialFixture)
-  fs.writeFileSync(join(dir,'local.go'),'project-secret-value')
-  fs.writeFileSync(join(root,'outside.ts'),'outside')
-  fs.symlinkSync(root,join(dir,'linked'))
-  fs.symlinkSync('../outside.ts',join(dir,'alias.ts'))
-  fs.linkSync(join(root,'outside.ts'),join(dir,'hard.ts'))
-  const tracked = [...names.filter(n=>n!=='new.ts'),'alias.ts','linked/outside.ts','hard.ts',
-    '../outside.ts',join(root,'outside.ts'),'missing.ts'].map(n=>'H '+n).join('\0')
-  const files = await goReadFiles(dir,tracked,new Set(['dirty.ts','ignored.ts']),['project-secret-value'])
-  assert.deepEqual(files,['src/main.ts','README.md'])
-  assert.deepEqual(await goWorktreeReads({workdir:dir,home:root,botId:'demo'}),[])
-  const rules = paths => JSON.parse(goEnv(root,{PATH:'/bin'},undefined,paths).OPENCODE_CONFIG_CONTENT).permissions
-  const ask = {action:'*',resource:'*',effect:'ask'}
-  assert.deepEqual(rules(),[ask])
-  assert.deepEqual(rules(files),[ask,...files.map(resource=>({action:'read',resource,effect:'allow'}))])
-})
-
-test('Go automatic tools keep provider, external paths, hidden files and other actions guarded', () => {
+test('Go no longer accepts legacy permission lists or automatic tools', () => {
   const {goEnv} = require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-go.ts')
   const base = {PATH:'/bin', OPENCODE_CONFIG_CONTENT:'{}', OPENCODE_PERMISSION:'allow'}
   const env = goEnv('/fixture',base,undefined,'auto-tools')
@@ -329,17 +387,8 @@ test('Go automatic tools keep provider, external paths, hidden files and other a
     {action:'provider.use',resource:'*',effect:'deny'},
     {action:'provider.use',resource:'opencode-go',effect:'allow'}
   ])
-  assert.deepEqual(config.permissions[0],{action:'*',resource:'*',effect:'ask'})
-  assert.deepEqual(config.permissions.filter(r=>r.effect!=='ask'),
-    [...['read','edit','shell'].map(action=>({action,resource:'*',effect:'allow'})),
-      {action:'read',resource:'.',effect:'allow'}])
-  assert.deepEqual(config.permissions.at(-1),{action:'read',resource:'.',effect:'allow'})
-  for (const action of ['read','edit']) {
-    const rest = config.permissions.slice(1+config.permissions.findIndex(r=>r.action===action && r.effect==='allow'))
-    for (const resource of ['/*','.*','*/.*','*.env','*.key','*secret*']) {
-      assert.ok(rest.some(r=>r.action===action && r.resource===resource && r.effect==='ask'))
-    }
-  }
+  assert.deepEqual(config.permissions,[{action:'*',resource:'*',effect:'ask'}])
+  assert.deepEqual(JSON.parse(goEnv('/fixture',base,undefined,['a.ts']).OPENCODE_CONFIG_CONTENT).permissions,config.permissions)
 })
 
 test('Go preambles are distinct from concise reports and requested literal replies', () => {
@@ -350,5 +399,20 @@ test('Go preambles are distinct from concise reports and requested literal repli
   }
   for (const reply of ['OK','42','異常なし。','確認しました。','この関数は入力を検証します。','まず確認します。問題はありません。','I checked it.']) {
     assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
+  }
+})
+
+test('Go only selects a unique allow-once for an ordinary tool in the active session', () => {
+  const {goToolOnce}=require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-permission.ts')
+  const call={toolCallId:'one',name:'read'}
+  const once={kind:'allow_once',optionId:'once'}
+  const always={kind:'allow_always',optionId:'always'}
+  const decide=(tool,options=[once,always],sessionId='one')=>goToolOnce('one',{sessionId},tool,options)
+  assert.equal(decide(call),'once')
+  assert.equal(decide(call,[always]),undefined)
+  assert.equal(decide(call,[once,once]),undefined)
+  assert.equal(decide(call,[once],'other'),undefined)
+  for(const fields of [{toolCallId:'interaction_1'},{name:'question'},{kind:'question'},{name:''}]) {
+    assert.equal(decide({...call,...fields}),undefined)
   }
 })

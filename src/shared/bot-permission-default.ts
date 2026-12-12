@@ -19,7 +19,7 @@
  * launch rule on purpose: the renderer cannot import main, and the
  * two must agree — the driver pins the shared cases for both.
  */
-export type BotPermissionMode = 'ask' | 'accept-edits' | 'auto' | 'full-access'
+export type BotPermissionMode = 'ask' | 'accept-edits' | 'auto' | 'workspace' | 'full-access'
 
 /** A permission choice: one of the four modes, or 'own' (inherit / the agent's own). */
 export type BotPermissionChoice = BotPermissionMode | 'own'

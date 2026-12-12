@@ -1,3 +1,5 @@
+import { canMigrateGoTools } from './opencode-workspace'
+import { goFullAccess } from './opencode-permission'
 import { hasBundledBotGuide, skillRoots, syncBundledSkills } from './bundled-skills'
 import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
 import { validModelId } from '../shared/model-id'
@@ -129,8 +131,8 @@ export interface WorkerDefinition {
    * the provider's own approval reviewer.
    */
   permissionMode: PermissionMode
-  goWorktreeRead?: boolean
-  goAutoTools?: boolean
+  goFullAccess?: boolean
+  goWorkspaceAccess?: boolean
   placement: WorkerPlacement
 }
 
@@ -199,6 +201,8 @@ export interface BotDefinition {
    * by SessionManager, not in this record).
    */
   permissionMode: PermissionChoice
+  goFullAccess?: boolean
+  goWorkspaceAccess?: boolean
   /**
    * Which of this bot's news may raise a desktop notification
    * (opt-in per bot; all off unless the owner enables them).
@@ -373,6 +377,8 @@ export interface CreateBotInput {
   name: string
   agent: AgentKind
   permissionMode: PermissionChoice
+  goFullAccess?: boolean
+  goWorkspaceAccess?: boolean
   /**
    * Existing account name to use, or a new name to create on the spot.
    * OpenCode Go defaults to the CLI store. GO_CREATE requests a fresh
@@ -435,6 +441,7 @@ export function normalizeImportedFrom(raw: unknown): BotImportedFrom | null {
 /** A bot definition plus its current login state, as shown in the UI. */
 export interface BotSummary
   extends Omit<BotDefinition, 'boundProject'> {
+  goHomeOverride?: PermissionChoice
   /**
    * The bot's bound project, resolved through the registry (batch
    * BX): the record stores the slug (and keeps it on the summary as
@@ -835,6 +842,11 @@ function migrateLegacyAccount(bot: BotDefinition): void {
       // Leftovers that stayed behind keep the folder; it is inert now.
     }
   }
+  if (bot.agent === 'opencode-go' && bot.account !== accountName) {
+    bot.permissionMode = 'ask'
+    delete bot.goFullAccess
+    delete bot.goWorkspaceAccess
+  }
   bot.account = accountName
   writeBot(bot)
 }
@@ -869,8 +881,15 @@ function readBotFolder(folder: string): BotDefinition | null {
     // value migrates ('full' → 'full-access'); anything unusable
     // reads as 'own' — Orca's bot default, "same as chats" — rather
     // than inventing a grant the record never named.
-    if (parsed.agent === 'opencode-go') parsed.permissionMode = 'ask'
-    if (!isPermissionChoice(parsed.permissionMode)) {
+    const workspace = parsed.agent === 'opencode-go' && parsed.permissionMode === 'workspace' &&
+      parsed.goWorkspaceAccess === true && parsed.goFullAccess === undefined
+    if (parsed.agent === 'opencode-go' && !workspace &&
+        (parsed.goWorkspaceAccess !== undefined || !goFullAccess(parsed.permissionMode, parsed.goFullAccess))) {
+      parsed.permissionMode = 'ask'
+      delete parsed.goFullAccess
+      delete parsed.goWorkspaceAccess
+    }
+    if (!workspace && !isPermissionChoice(parsed.permissionMode)) {
       parsed.permissionMode = migrateLegacyPermissionMode(parsed.permissionMode) ?? 'own'
     }
     if (!validWorkerLimit('maxConcurrentWorkers', parsed.maxConcurrentWorkers)) delete parsed.maxConcurrentWorkers
@@ -1188,7 +1207,11 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder,
     agent: input.agent,
     ...(importedFrom ? { importedFrom } : {}),
-    permissionMode: input.agent === 'opencode-go' ? 'ask' : isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
+    ...(go && input.permissionMode === 'workspace' && input.goWorkspaceAccess === true && input.goFullAccess === undefined
+      ? { permissionMode: 'workspace', goWorkspaceAccess: true }
+      : go && input.goWorkspaceAccess === undefined && goFullAccess(input.permissionMode, input.goFullAccess)
+      ? { permissionMode: 'full-access', goFullAccess: true }
+      : { permissionMode: go ? 'ask' : isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own' }),
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     notificationsMuted: false,
     account: accountName,
@@ -1263,6 +1286,11 @@ export function updateBotAccount(name: string, accountName: string): BotDefiniti
   if (!canUseAccount(bot.agent, accountName)) {
     throw new Error(`Unknown account: ${bot.agent}/${accountName}`)
   }
+  if (bot.agent === 'opencode-go' && bot.account !== accountName) {
+    bot.permissionMode = 'ask'
+    delete bot.goFullAccess
+    delete bot.goWorkspaceAccess
+  }
   bot.account = accountName
   writeBot(bot)
   return bot
@@ -1303,12 +1331,24 @@ function normalizeStringList(raw: unknown): string[] {
   return out
 }
 
-// Go tool grants are independent of the host's approval mode. Never infer
-// them from legacy full access, defaults, or a malformed combination.
-function goWorkerGrants(agent: AgentKind, mode: unknown, read: unknown, tools: unknown) {
-  if (agent !== 'opencode-go') return {}
-  if (read === true) return { goWorktreeRead: true }
-  if (read === undefined && tools === true && mode === 'ask') return { goAutoTools: true }
+// Only the persisted pre-Workspace worker format used Ask plus goAutoTools.
+// Never accept that combination as a grant from a new settings submission.
+function goWorkerGrants(entry: WorkerDefinitionInput | Record<string, unknown>, stored = false) {
+  const { agent, account, permissionMode, goFullAccess: full, goWorkspaceAccess: workspace } = entry
+  if (agent !== 'opencode-go' || typeof account !== 'string' || !account.trim()) return {}
+  if ('goWorktreeRead' in entry) return {} // Read-only must never acquire edit or shell.
+  if ('goAutoTools' in entry) {
+    if (!stored || entry.goAutoTools !== true || permissionMode !== 'ask' ||
+        workspace !== undefined || full !== undefined || !canUseAccount(agent, account) ||
+        !canMigrateGoTools()) return {}
+    return { permissionMode: 'workspace' as const, goWorkspaceAccess: true }
+  }
+  if (workspace === true && permissionMode === 'workspace' && full === undefined) {
+    return { permissionMode: 'workspace' as const, goWorkspaceAccess: true }
+  }
+  if (workspace === undefined && goFullAccess(permissionMode, full)) {
+    return { permissionMode: 'full-access' as const, goFullAccess: true }
+  }
   return {}
 }
 
@@ -1338,8 +1378,8 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
       agent,
       account: typeof account === 'string' && account ? account : bot.account,
       model: typeof model === 'string' && model ? model : null,
-      ...goWorkerGrants(agent, entry['permissionMode'], entry['goWorktreeRead'], entry['goAutoTools']),
       permissionMode: agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
+      ...goWorkerGrants(entry, true),
       placement:
         placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
           ? placement
@@ -1427,8 +1467,8 @@ export interface WorkerDefinitionInput {
   account: string
   model?: string | null
   permissionMode?: PermissionMode
-  goWorktreeRead?: boolean
-  goAutoTools?: boolean
+  goFullAccess?: boolean
+  goWorkspaceAccess?: boolean
   placement?: WorkerPlacement
 }
 
@@ -1479,7 +1519,8 @@ export function updateBotWorkers(
     const unchanged = previous && previous.agent === entry.agent &&
       previous.account === entry.account && previous.model === entry.model &&
       previous.permissionMode === entry.permissionMode && previous.placement === entry.placement &&
-      previous.goWorktreeRead === entry.goWorktreeRead && previous.goAutoTools === entry.goAutoTools
+      !('goWorktreeRead' in entry) && !('goAutoTools' in entry) &&
+      previous.goFullAccess === entry.goFullAccess && previous.goWorkspaceAccess === entry.goWorkspaceAccess
     if (unchanged) {
       workers.push(previous)
       continue
@@ -1489,8 +1530,8 @@ export function updateBotWorkers(
       agent: entry.agent,
       account: entry.account,
       model: validateModelId(entry.model, entry.agent),
-      ...goWorkerGrants(entry.agent, entry.permissionMode, entry.goWorktreeRead, entry.goAutoTools),
       permissionMode: entry.agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
+      ...goWorkerGrants(entry),
       placement:
         entry.placement === 'current' ||
         entry.placement === 'new-child' ||
@@ -1648,7 +1689,13 @@ export function updateBotPermissionMode(
 ): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  bot.permissionMode = bot.agent === 'opencode-go' ? 'ask' : isPermissionChoice(choice) ? choice : 'own'
+  if (bot.agent === 'opencode-go') {
+    bot.permissionMode = choice === 'full-access' || choice === 'workspace' ? choice : 'ask'
+    if (choice === 'workspace') bot.goWorkspaceAccess = true
+    else delete bot.goWorkspaceAccess
+    if (choice === 'full-access') bot.goFullAccess = true
+    else delete bot.goFullAccess
+  } else bot.permissionMode = isPermissionChoice(choice) ? choice : 'own'
   writeBot(bot)
   return bot
 }

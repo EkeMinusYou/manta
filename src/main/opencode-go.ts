@@ -75,8 +75,7 @@ export function goHome(dir: string | null): Record<string, string> {
 export function goEnv(
   dir: string | null,
   base: NodeJS.ProcessEnv = {},
-  instructionsDir?: string,
-  access: readonly string[] | 'auto-tools' = []
+  instructionsDir?: string
 ): NodeJS.ProcessEnv {
   const env = { ...base }
   for (const key of Object.keys(env)) {
@@ -87,20 +86,7 @@ export function goEnv(
     ...(instructionsDir ? { OPENCODE_CONFIG_DIR: instructionsDir } : {}),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       model: GO_DEFAULT, update: 'disable',
-      permissions: [
-        { action: '*', resource: '*', effect: 'ask' },
-        // V2 uses ordered rules. Leave external_directory and unrelated tools
-        // on Ask. Shell commands themselves are not confined to the workspace.
-        ...(access === 'auto-tools' ? [
-          ...['read', 'edit', 'shell'].map(action => ({ action, resource: '*', effect: 'allow' })),
-          ...['read', 'edit'].flatMap(action =>
-            ['/*', '.*', '*/.*', '*.env', '*.env.*', '*.pem', '*.key', '*credentials*', '*secret*']
-              .map(resource => ({ action, resource, effect: 'ask' }))),
-          // V2 resolves even an absolute cwd to ".". Override the hidden
-          // path rule for that directory listing alone, never for edits.
-          { action: 'read', resource: '.', effect: 'allow' }
-        ] : access.map(resource => ({ action: 'read', resource, effect: 'allow' })))
-      ],
+      permissions: [{ action: '*', resource: '*', effect: 'ask' }],
       policies: [
         { action: 'provider.use', resource: '*', effect: 'deny' },
         { action: 'provider.use', resource: 'opencode-go', effect: 'allow' }

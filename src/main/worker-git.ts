@@ -200,7 +200,7 @@ async function changes(s: Scope, dir: string) {
     dirty.add(path.toLowerCase())
     candidates.delete(path)
   }
-  return { dirty, candidates, tracked }
+  return { dirty, candidates }
 }
 
 function protectedPath(path: string): boolean {
@@ -214,43 +214,6 @@ function permitted(file: string, dirty: Set<string>, rule: string[] | null): boo
     if (dirty.has(p)) return false
   }
   return true
-}
-
-// OpenCode v2 matches internal reads against location-relative paths. Use
-// literal names only (validPath excludes wildcards, expansion and dot paths).
-// Bound both host inspection and the size of the inline CLI configuration.
-export async function goReadFiles(workdir: string, tracked: string, dirty: Set<string>, secrets?: string[]): Promise<string[]> {
-  const files: string[] = []
-  let bytes = 0
-  let inspected = 0
-  for (const row of tracked.split('\0')) {
-    if (!row.startsWith('H ')) continue
-    const file = row.slice(2)
-    if (!permitted(file, dirty, null) ||
-        !/\.(?:[cm]?[jt]sx?|mdx?|py|rs|go|java|kt|swift|rb|php|c|cpp|h|hpp|css|html|vue|svelte|sh)$/i.test(file)) continue
-    if (++inspected > 512 || files.length >= 256 || bytes >= 8 * 1024 * 1024) break
-    if (inspected % 16 === 0) await new Promise<void>(resolve => setImmediate(resolve))
-    try {
-      const path = join(workdir, file)
-      if (realpathSync.native(path) !== path || !lstatSync(path).isFile()) continue
-      const data = readRegular(path)
-      bytes += data.length
-      if (!sensitive(data, secrets)) files.push(file)
-    } catch {
-      // Missing, changed or inaccessible files still require approval.
-    }
-  }
-  return files
-}
-
-export async function goWorktreeReads(s: Scope): Promise<string[]> {
-  try {
-    const { dir } = await verify(s)
-    const { tracked, dirty } = await changes(s, dir)
-    return await goReadFiles(s.workdir, tracked, dirty, s.secrets)
-  } catch {
-    return []
-  }
 }
 
 // The ticket lives in the host's run closure. No RPC accepts a checkout,
@@ -482,4 +445,40 @@ export async function integrateLocalCommit(
     '--no-edit', '--no-stat', sha])
   check((await run(['rev-parse', '--verify', 'refs/heads/main'])).trim() === sha, 'main did not advance')
   return 'Manta local fast-forward main ' + base + ' -> ' + sha
+}
+
+// Provide a bounded read-only index snapshot for workspace_diff. Never
+// mount the repository's object database, config or admin paths in a tool.
+export async function goWorkspaceIndex(s: Scope): Promise<Map<string, Buffer>> {
+  const { dir } = await verify(s)
+  const args = ['--git-dir=' + dir, '--work-tree=' + s.workdir]
+  const entries = (await git(s.workdir, [...args, 'ls-files', '--stage', '-z']))
+    .split('\0').map(row => /^100(?:644|755) ([a-f0-9]{40,64}) 0\t(.+)$/.exec(row))
+    .filter((row): row is RegExpExecArray => !!row && validPath(row[2]) && !protectedPath(row[2]))
+  const files = new Map<string, Buffer>()
+  if (!entries.length) return files
+  // Large or binary files are not part of this source-only view.
+  const input = Buffer.from(entries.map(row => row[1] + '\n').join(''))
+  const sizes = (await git(s.workdir, [...args, 'cat-file', '--batch-check=%(objectsize)'], input)).split('\n')
+  let total = 0
+  const selected = entries.filter((_, i) => {
+    const size = Number(sizes[i])
+    if (!Number.isSafeInteger(size) || size < 0 || size > 1024 * 1024 || total + size + 100 > 8000000) return false
+    total += size + 100
+    return true
+  })
+  if (!selected.length) return files
+  const data = await gitBytes(s.workdir, [...args, 'cat-file', '--batch'],
+    Buffer.from(selected.map(row => row[1] + '\n').join('')))
+  let offset = 0
+  for (const [, oid, name] of selected) {
+    const end = data.indexOf(10, offset)
+    const header = data.toString('ascii', offset, end)
+    check(end > offset && header.startsWith(oid + ' blob '), 'invalid index snapshot')
+    offset = end + 1
+    const bytes = data.subarray(offset, offset + Number(header.split(' ')[2]))
+    offset += bytes.length + 1
+    if (!sensitive(bytes, s.secrets, name)) files.set(name, bytes)
+  }
+  return files
 }
