@@ -231,6 +231,7 @@ import {
   unseenSuggestionCount,
   type LookAroundView
 } from './look-around'
+import { suggestProjectSetup } from './setup-suggestion'
 import { updateBotLookAround } from './bots'
 import {
   createProject,
@@ -1839,6 +1840,7 @@ void app.whenReady().then(() => {
     ...project,
     referencingBots: referencingBots(project.name)
   })
+  ipcMain.handle('projects:suggestSetup', (_event, name: string) => suggestProjectSetup(name))
   ipcMain.handle('projects:list', (): ProjectSummary[] =>
     listProjects().map(projectSummary)
   )

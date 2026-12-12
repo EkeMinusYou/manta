@@ -2222,3 +2222,9 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - #68 Orca の sortable-account-rows と同様の並べ替えを Manta のワーカー定義に適用。編集、キーボード操作、ドラッグイベントと再読込後の順序を確認した。
 - #70 Orca の resolveUnattendedSetupDecision と worker-worktree-creation を比較。所有者の隔離要件から Manta ではホスト登録のコマンドだけを許し、完了を待つ。Workspace の専用 read/list/glob/grep は再開時も承認0件。隔離不能時は理由を示して停止する。Ask は読取も確認する。外部読取専用領域、機密、リンク、セットアップの中断・再試行を検査した。
 - #71 Orca の commit-changes.ts の runCommit はステージ済み内容を Git に渡す。Manta は所有者が許可した範囲をホストで選ぶため、全候補の検査を先に完了する。模擬 Git で不適格ファイル混在時の書込なし、成功通知なし、報告保持を確認した。
+
+## 97. #73 ワークツリーのセットアップ候補（2026-12-12、部分）
+
+- Orca 7c0b0db3 の `src/shared/workspace-setup/setup-script-imports.ts` は作業環境設定、パッケージ管理、CI・コンテナ設定の順で候補を集める。`setup-script-package-manager-suggestion.ts` は有効な package.json を必須とし、packageManager の pnpm・bun・yarn・npm 指定を優先。指定を判別できなければ直下のロック6種を確認し、同一ツールなら install、異種混在なら候補なし、ロックなしなら npm install。`SetupScriptPromptCard.tsx` ではリポジトリ別の下書きを編集して明示保存する。
+- Manta は §96 #70 の所有者設定の信頼境界を維持するため、外部ツールの任意スクリプト取込を省き、固定の install 4種だけを既存のプロジェクト設定で提示。登録済み Git の空欄で根拠を示し、「候補を入力」で下書きに反映、編集後に「セットアップを保存」で確定。候補取得は識別名だけを受け、外部読取先を走査せず、リンクや過大な manifest を除外する。実行経路は変更なし。
+- 型検査込みビルド、Oxlint、設定・候補の Node 回帰5件、専用 Headless Shell 1255 の home-screen と追加の `node tools/qa/home-screen.cjs out/setup-screen --setup-only` で未検出、競合、複数プロジェクトの下書き分離、採用・編集・保存を確認。模擬 IPC と架空の登録を使用。実アカウントと実 CLI は未検証。

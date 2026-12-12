@@ -17791,6 +17791,37 @@ function ProjectDisplayEditor(props: {
   )
 }
 
+function SetupCandidate({ name, onUse }: {
+  name: string
+  onUse: (command: string) => void
+}): React.JSX.Element {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof window.manta.suggestProjectSetup>>>()
+  useEffect(() => {
+    let active = true
+    void window.manta.suggestProjectSetup(name).then(
+      (value) => { if (active) setResult(value) },
+      () => { if (active) setResult({ status: 'unavailable' }) }
+    )
+    return () => { active = false }
+  }, [name])
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-2">
+      {result?.status === 'found' ? (
+        <>
+          <code className="text-foreground">{result.command}</code>
+          <span className="break-all">{result.source}</span>
+          <Button size="xs" variant="outline" onClick={() => onUse(result.command)}>
+            {translate('候補を入力')}
+          </Button>
+        </>
+      ) : !result ? translate('候補を確認中…')
+        : result.status === 'conflict' ? translate('複数のパッケージ管理ツールのロックファイルがあります。手動で入力してください。')
+        : result.status === 'unavailable' ? translate('候補を確認できませんでした。')
+        : translate('セットアップ候補は見つかりませんでした。')}
+    </div>
+  )
+}
+
 /**
  * One project's access editor (issue #70): the owner-configured
  * worktree setup command and the external read-only directories a
@@ -17830,11 +17861,13 @@ function ProjectAccessEditor(props: {
           value={setupDraft}
           disabled={busy}
           rows={3}
-          placeholder="npm ci"
           aria-label={translate('ワークツリーのセットアップ')}
           onChange={(event) => setSetupDraft(event.target.value)}
         />
       </label>
+      {project.kind === 'git' && !project.setupCommand && !setupDraft && !busy && (
+        <SetupCandidate name={project.ref} onUse={setSetupDraft} />
+      )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <p className="flex-auto basis-56 leading-relaxed">
           {translate('Git ワークツリーで実行し、完了を待ちます。空欄なら実行しません。失敗後やコマンド変更後は再実行します。外部通信が可能で、依存パッケージのスクリプトも動くため、信頼できるプロジェクトに限ってください。')}
@@ -28798,6 +28831,7 @@ export default function App(): React.JSX.Element {
                             }
                           />
                           <ProjectAccessEditor
+                            key={project.path}
                             project={shape}
                             onSave={(patch) =>
                               handleSaveProjectAccess(project.name, patch)

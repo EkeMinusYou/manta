@@ -283,13 +283,31 @@ function projectFile(name: string): string {
   return join(projectDir(name), 'project.json')
 }
 
-function readProject(name: string): HostProject | null {
+function readProjectRecord(name: string): HostProject | null {
   const file = projectFile(name)
   if (!existsSync(file)) return null
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as HostProject
     if (parsed.name !== name) return null
     if (typeof parsed.path !== 'string' || !parsed.path) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+// Suggestion lookup must not stat or resolve external read-only directories.
+export function setupSuggestionRoot(name: string): string | null {
+  if (typeof name !== 'string' || !isValidProjectName(name)) return null
+  const project = readProjectRecord(name)
+  return project?.kind === 'git' && !project.setupCommand && isAbsolute(project.path)
+    ? project.path : null
+}
+
+function readProject(name: string): HostProject | null {
+  const parsed = readProjectRecord(name)
+  if (!parsed) return null
+  try {
     const project: HostProject = {
       ...parsed,
       kind: parsed.kind === 'git' ? 'git' : 'folder',

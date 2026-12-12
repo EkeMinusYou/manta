@@ -73,6 +73,7 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
     dismissChoices:async()=>{},
     integrateChoice:async()=> 'dispatch',
     pickFolder:async()=>window.folderChoice??null,
+    suggestProjectSetup:ref=>window.backend('suggest',[ref]),
     listProjects:()=>window.backend('projects',[]),
     importProjects:paths=>window.backend('import',paths),
     async setBotBoundProject(target,ref){
@@ -202,6 +203,7 @@ async function run(){
        const {maxConcurrentWorkers,maxWorkerDepth}=getBotById(bot.id)
        return {maxConcurrentWorkers,maxWorkerDepth}
      }
+     if(action==='suggest')return load('../../src/main/setup-suggestion.ts').suggestProjectSetup(args[0])
      if(action==='projects')return projects.listProjects().map(project=>({
        ...project,referencingBots:projects.referencingBots(project.name)
      }))
@@ -245,6 +247,44 @@ async function run(){
    await page.waitForTimeout(320)
  }
  try{
+   if(process.argv.includes('--setup-only')){
+     for(const ref of ['alpha','beta','conflict','empty']){
+       const path=join(fake,ref)
+       fs.mkdirSync(path)
+       fs.mkdirSync(projects.projectDir(ref),{recursive:true})
+       fs.writeFileSync(join(projects.projectDir(ref),'project.json'),JSON.stringify({name:ref,path,kind:'git'}))
+       if(ref!=='empty')fs.writeFileSync(join(path,'package.json'),'{}')
+       if(ref!=='empty')fs.writeFileSync(join(path,ref==='alpha'?'yarn.lock':'pnpm-lock.yaml'),'')
+       if(ref==='conflict')fs.writeFileSync(join(path,'bun.lock'),'')
+     }
+     await open(1100,800)
+     const button=(root,name)=>root.getByRole('button',{name,exact:true})
+     await button(page,'設定').first().click()
+     await button(page.locator('.settings-view-shell aside'),'プロジェクト').click()
+     const row=ref=>page.locator('[data-project-access="'+ref+'"]')
+     const draft=ref=>row(ref).getByLabel('ワークツリーのセットアップ')
+     await row('empty').getByText('セットアップ候補は見つかりませんでした。').waitFor()
+     await row('conflict').getByText(/複数のパッケージ管理ツール/).waitFor()
+     await row('alpha').getByText('yarn install',{exact:true}).waitFor()
+     await row('beta').getByText('pnpm install',{exact:true}).waitFor()
+     await row('alpha').scrollIntoViewIfNeeded()
+     await shot('setup-candidates')
+     await draft('alpha').fill('manual')
+     await button(row('beta'),'候補を入力').click()
+     assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.equal(await draft('beta').inputValue(),'pnpm install')
+     assert.equal(await button(row('alpha'),'候補を入力').count(),0)
+     assert.equal(projects.getProject('beta').setupCommand,undefined)
+     await draft('beta').fill('pnpm install --offline')
+     await button(row('beta'),'セットアップを保存').click()
+     await page.waitForFunction(()=>window.calls.some(c=>c[0]==='updateProject'))
+     await page.waitForSelector('[data-project-access="beta"] textarea:enabled')
+     assert.equal(projects.getProject('beta').setupCommand,'pnpm install --offline')
+     assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.deepEqual(errors,[])
+     console.log('PASS setup-only')
+     return
+   }
    await open(350,800)
    await shot('01-home')
    await check('home-local-main',async()=>{
@@ -455,6 +495,7 @@ async function approvalAndSettings({open,shot,getPage}){
  const otherPath=join(fake,'new-folder')
  fs.mkdirSync(sharedPath,{recursive:true})
  fs.mkdirSync(otherPath)
+ fs.writeFileSync(join(sharedPath,'package.json'),JSON.stringify({packageManager:'pnpm@9'}))
  const project=projects.createProject({path:sharedPath,displayName:'Manta Studio'})
  const projectFile=join(projects.projectDir(project.name),'project.json')
  const shared={...project,kind:'git',icon:'star',color:'#123456',env:{LANGUAGE:'ja'},
@@ -745,12 +786,25 @@ async function approvalAndSettings({open,shot,getPage}){
  // save through projects:update like every other project field.
  const extDir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-ext-'))
  const accessRow=shell.locator('[data-project-access="'+project.name+'"]')
- await accessRow.getByLabel('ワークツリーのセットアップ').fill('npm ci')
+ const draft=accessRow.getByLabel('ワークツリーのセットアップ')
+ const useCandidate=button(accessRow,'候補を入力')
+ await useCandidate.scrollIntoViewIfNeeded()
+ await accessRow.getByText('pnpm install',{exact:true}).waitFor()
+ assert.equal(await draft.inputValue(),'')
+ await shot('setup-suggestion')
+ await useCandidate.click()
+ assert.equal(await draft.inputValue(),'pnpm install')
+ assert.equal(await useCandidate.count(),0)
+ assert.equal(projects.getProject(project.name).setupCommand,undefined)
+ await draft.fill('npm ci')
  await shot('project-access')
  await button(accessRow,'セットアップを保存').click()
  await wait()
  assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{setupCommand:'npm ci'}])
  assert.equal(projects.getProject(project.name).setupCommand,'npm ci')
+ await draft.fill('')
+ assert.equal(await useCandidate.count(),0)
+ await draft.fill('npm ci')
  await accessRow.getByLabel('外部読取専用ディレクトリ').fill(extDir)
  await button(accessRow,'追加').click()
  await wait()

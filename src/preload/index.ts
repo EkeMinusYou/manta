@@ -640,6 +640,7 @@ export interface MantaApi {
   ) => Promise<{ models: ModelOption[]; efforts: EffortOption[]; source: ModelListSource }>
   listProjects: () => Promise<ProjectSummary[]>
   createProject: (input: CreateProjectInput) => Promise<ProjectSummary>
+  suggestProjectSetup: (name: string) => Promise<import('../main/setup-suggestion').SetupSuggestion>
   updateProject: (name: string, patch: UpdateProjectPatch) => Promise<ProjectSummary>
   deleteProject: (name: string) => Promise<ProjectSummary[]>
   scanProjectFolder: (
@@ -1212,6 +1213,7 @@ const api: MantaApi = {
     ipcRenderer.invoke('projects:list') as Promise<ProjectSummary[]>,
   createProject: (input) =>
     ipcRenderer.invoke('projects:create', input) as Promise<ProjectSummary>,
+  suggestProjectSetup: (name) => ipcRenderer.invoke('projects:suggestSetup', name),
   updateProject: (name, patch) =>
     ipcRenderer.invoke('projects:update', name, patch) as Promise<ProjectSummary>,
   deleteProject: (name) =>

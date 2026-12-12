@@ -24,6 +24,7 @@ function fixture(t) {
   return {
     dir, home, projectPath, extDir,
     projects: load('../../src/main/projects.ts'),
+    suggest: load('../../src/main/setup-suggestion.ts').suggestProjectSetup,
     setup: load('../../src/main/worktree-setup.ts')
   }
 }
@@ -213,4 +214,81 @@ test('interrupted setup retries, rejects a cache alias and refuses a timeout eve
   assert.equal(JSON.parse(fs.readFileSync(marker)).status,'failed')
   assert.equal((await setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir,
     run:async()=>({code:0,output:''})})).status,'ran')
+})
+
+function candidateFixture(t) {
+  const { projects, projectPath, suggest, dir } = fixture(t)
+  const name = 'sample'
+  const registry = join(projects.projectDir(name), 'project.json')
+  fs.mkdirSync(projects.projectDir(name), {recursive:true})
+  const register = patch => fs.writeFileSync(registry, JSON.stringify({
+    name, path: projectPath, kind: 'git', ...patch
+  }))
+  register({})
+  const write = (file, contents = '') => fs.writeFileSync(join(projectPath, file), contents)
+  return { projectPath, dir, write, register, suggest, inspect: () => suggest(name), registry }
+}
+
+test('suggestions use only registered Git projects without a saved setup', async t => {
+  const {write, register, suggest, inspect} = candidateFixture(t)
+  write('package.json','{}')
+  for (const name of ['../sample', '/sample', 'missing', null, ['sample']]) {
+    assert.equal((await suggest(name)).status, 'none')
+  }
+  register({kind:'folder'})
+  assert.equal((await inspect()).status, 'none')
+  register({setupCommand:'npm ci'})
+  assert.equal((await inspect()).status, 'none')
+})
+
+test('suggestions follow Orca manager precedence without importing or executing scripts', async t => {
+  const {write, inspect, registry, dir} = candidateFixture(t)
+  const before = fs.readFileSync(registry,'utf8')
+  const sentinel = join(dir,'executed')
+  write('package.json','{}')
+  assert.deepEqual(await inspect(),{status:'found',command:'npm install',source:'package.json'})
+  write('bun.lockb')
+  write('bun.lock')
+  assert.equal((await inspect()).command,'bun install')
+  write('npm-shrinkwrap.json')
+  assert.deepEqual(await inspect(),{status:'conflict'})
+  for (const manager of ['pnpm','bun','yarn','npm']) {
+    write('package.json',JSON.stringify({
+      packageManager: manager+'@1; touch '+sentinel, scripts:{setup:'touch '+sentinel}
+    }))
+    assert.deepEqual(await inspect(), {
+      status:'found',command:manager+' install',source:'package.json · packageManager'
+    })
+  }
+  assert.equal(fs.existsSync(sentinel),false)
+  assert.equal(fs.readFileSync(registry,'utf8'),before)
+})
+
+test('suggestions require a bounded regular manifest and reject links', async t => {
+  const {projectPath, dir, write, inspect, register} = candidateFixture(t)
+  write('yarn.lock')
+  assert.equal((await inspect()).status,'none')
+  for (const data of ['null','[]','{','{}'.padEnd(262145)]) {
+    write('package.json',data)
+    assert.equal((await inspect()).status,'none')
+  }
+  const external = join(dir,'outside')
+  fs.writeFileSync(external,'{}')
+  const pkg = join(projectPath,'package.json')
+  fs.unlinkSync(pkg)
+  fs.symlinkSync(external,pkg)
+  assert.equal((await inspect()).status,'none')
+  fs.unlinkSync(pkg)
+  fs.linkSync(external,pkg)
+  assert.equal((await inspect()).status,'none')
+  fs.unlinkSync(pkg)
+  write('package.json','{}')
+  assert.deepEqual(await inspect(),{status:'found',command:'yarn install',source:'yarn.lock'})
+  const alias = join(dir,'alias')
+  fs.symlinkSync(projectPath,alias)
+  register({path:alias})
+  assert.equal((await inspect()).status,'none')
+  register({})
+  fs.symlinkSync(external,join(projectPath,'package-lock.json'))
+  assert.equal((await inspect()).status,'none')
 })
