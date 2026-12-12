@@ -18,7 +18,8 @@
 // non-zero only when a layer itself failed to run.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -27,36 +28,45 @@ const scaffoldRoot = resolve(here, '..', '..')
 const qaDocs = join(scaffoldRoot, 'docs', 'qa')
 const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo' }).format(new Date())
 
-const run = (script, args = []) => {
-  const r = spawnSync(process.execPath, [join(here, script), ...args], {
-    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 15 * 60 * 1000
-  })
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.error }
+// A crashed layer can exit 1 just like a successful scan with findings.
+// Require output from this invocation before accepting that exit status.
+function run(script, report, args = []) {
+  const dir = mkdtempSync(join(tmpdir(), 'manta-qa-'))
+  try {
+    const path = report && join(dir, report)
+    const result = spawnSync(process.execPath, [join(here, script), ...args, ...(path ? ['--json', path] : [])], {
+      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 15 * 60 * 1000
+    })
+    if (result.error) throw result.error
+    if (result.stderr) process.stderr.write(result.stderr)
+    if (report) process.stdout.write(result.stdout)
+    else console.log(result.stdout.trim().split('\n').pop())
+    if (result.status !== 0 && !(report && result.status === 1)) {
+      throw new Error(`${script} failed (${result.signal ?? result.status})`)
+    }
+    if (!report) return
+    const raw = readFileSync(path, 'utf8')
+    const data = JSON.parse(raw)
+    const findings = data.unexplained ?? data.holes
+    if (data.harnessError || (result.status === 1 && !findings?.length)) {
+      throw new Error(`${script} failed: ${data.harnessError || 'no findings reported'}`)
+    }
+    if (script !== 'surface-rules.mjs') writeFileSync(join(here, report), raw)
+    return data
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
-const readJson = (p) => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null)
 
-// ------------------------------------------------------------ layer 1
 console.log('=== layer 1: surface rules')
-const findingsPath = join(here, '.findings.tmp.json')
-const l1 = run('surface-rules.mjs', ['--json', findingsPath])
-process.stdout.write(l1.stdout)
-const findings = readJson(findingsPath) ?? { unexplained: [], explained: [] }
+const findings = run('surface-rules.mjs', 'findings.json')
+run('surface-rules.mjs', null, ['--self-test'])
 
-const selfTest = run('surface-rules.mjs', ['--self-test'])
-console.log(selfTest.stdout.trim().split('\n').pop())
-
-// ------------------------------------------------------------ layer 2
 console.log('=== layer 2: journeys')
-const l2 = run('journeys.mjs')
-process.stdout.write(l2.stdout)
-if (l2.stderr) process.stderr.write(l2.stderr.slice(-2000))
-const journeyData = readJson(join(here, 'journeys-results.json'))
+const journeyData = run('journeys.mjs', 'journeys-results.json')
 
-// ------------------------------------------------------------ layer 3
 console.log('=== layer 3: Orca comparison')
-const l3 = run('compare-orca.mjs')
-process.stdout.write(l3.stdout)
-const compareData = readJson(join(here, 'compare-results.json'))
+const compareData = run('compare-orca.mjs', 'compare-results.json')
 
 // ------------------------------------------------------- classification
 const holes = []

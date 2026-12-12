@@ -503,6 +503,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 - G15： `src/main/groups.ts`（MANTA_HOME/groups/<id>/ に group.json + journal.jsonl、削除は groups-archive へ）。GroupManager がラウンドをメンバー順に逐次配送し、各メンバーのターンは `grp-<groupId>` スレッドスコープで本人のアカウントで走る。メンバーの承認・質問プロンプトは groupId タグ付きでルームに転送され、ルームで回答する（main の routeAnswer が main → thread → chat → group の順に解決）。**途中で直した実バグ**： グループの返答テキストが空で確定していた — journalEvent のターン終了フラッシュが turnText バッファを先に消費し、settleGroupTurn が空を読んでいた。グループの emit ラッパがフラッシュ前に GroupTurnState.settledText へ捕捉する形に修正。
 - G11： `src/main/mcp.ts`（Orca の BotToolServer 形： name パターン、http url | stdio command）。ホスト登録簿は MANTA_HOME/mcp-servers.json、Bot レコードは tools[] と hostMcpServers トグル（既定オフ）。配送は起動時： Claude は SDK の mcpServers オプション、Codex はスレッド設定のフラットキー `mcp_servers.<name>.*`（Orca の threadConfig 形）、agy は ACP の mcpServers パラメータ。変更・取り消しは `bots:setTools` / `bots:setHostMcpServers` が SessionManager.refreshSessions でその Bot の会話セッション（ホーム・サイド・グループ）を落とし、次のターンが新しい集合で再起動する。スキル面は skills.ts の surface（source = bot | account）： Bot フォルダのスキルは `.disabled/` へ退避して無効化、アカウントのスキルはアカウントの所有物なので動かさず、レコードの disabledSkills でこの Bot から隠す（composer の候補からも消える）。
 - F2： WorkerInstance / DispatchRecord に depth・parentWorkerId / parentTaskId・keepOpen・releasedAt・retryOf を追加。ワーカーの実行は MANTA_WORKER_ID / MANTA_TASK_ID を環境に持ち、生成ランチャーが素通しするため、ワーカー内の CLI 呼び出しは親付きの開始になる（サーバが settings の maxWorkerDepth、既定4、を強制）。ワーカーへのブリーフの前文には委任とゲートの案内が入る（バッチKで拡張。stage2workers ドライバの結果検証はこの形に合わせて更新済み）。ゲートは Bot ごとの gates/<id>.json： 開始時に保留（--gate）するか、既存ワーカーの次のタスクを塞ぐ。解決は最初の回答が勝ち（同答の再送は冪等、異答は answer_conflict）。所有者はパネルのアクティビティタブのゲートカードからも答えられる。調整役の承認代行はホスト設定 coordinatorApproveWorkerPrompts（既定オフ）： オンだとワーカーの保留承認が Bot のチャットにも届き、`worker-prompt-answer` で先に答えた方が勝つ。質問は常時所有者だけ。ライフサイクル： retry-of は同じワークスペース（worktree・ブランチ）で新規セッション、release は閉じてセッションハンドルを落とすが記録と worktree は残す、keep-open は one-shot を常駐化する。停止・破棄はヘルパーへ連鎖する。**途中で直した実バグ**： CLI の printStartReceipt がゲート保留の開始（task が無い）で落ちていた — ゲートと解決ヒントを出す形に修正。
+- **F2 通常判断ゲートの回答配送（部分）**　Orca の `orchestration/gates/gates.ts` と同じくゲートをタスクに結び付ける。Codex は `codex-structured-turn-steer.ts` に合わせ、対象ターンを指定して追送する。Manta はタスクごとにプロバイダーを起動するため、終了後・明示拒否・追送非対応時は元のワーカーで回答専用の継続を先に起動する。所有者の次の依頼には回答を付けない。開始前の `--gate` は従来どおり。通常回答は配送先を保存し、受理確認後に消費する。応答不明・照合不一致なら未確認のまま保存し、自動再送しない。停止・解放・破棄後や、対象タスクを特定できない旧記録からは自動起動しない。`tools/qa/worker-binding.mjs` で終了と追送応答の競合、重複・異答、配送先、開始失敗、順序、同時実行上限、再起動を検証。模擬 Codex と一時フォルダを使用し、実アカウントは未検証。
 - 検証： driver-batchK.js 69/69（会話分離、/side の主経路、2 Bot のグループ往復とメンション絞り込み、MCP 追加→起動→取り消し→再起動、深さ1–4と5の拒否、ゲート両形と answer_conflict、ライフサイクル3動詞、CLI 動詞のソケット越し一式）。capture は run.sh に 47–51 を追加（サイド会話、グループ、MCP ページ、オーケストレーションページ、Bot のツール面）。回帰は全ドライバ（stage2workers は前文拡張に合わせて検証を更新）＋capture 群（run.sh / first-run / batchF 14 / batchH 14 / batchI 17）緑。状態は全て「部分」： 実機での実アカウント・実 MCP サーバー・実グループ往復は未確認。
 
 ## 13. ホスト連携（docs 精査 F3/F4/F5/F8/F9、D7 拡張、docs 1.4.288、2026-12-07）
@@ -1911,6 +1912,7 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - **CLI と派遣の補正（部分）**：`worker-start [--worker <definition>] --spec "<brief>"`。省略は `--worker default` と同じで、同名の定義が優先され、無ければ BM の導出を使う。CLI は廃止した `--project` をエラーにし、旧 RPC の `project` は上記の一致検証に通す。追送・ゲート解除・再開も実行時に紐付け先のパスを確認する。新規ブランチは `manta/<Bot の固定フォルダ名>/<worker-id>`。作成直後の中断からの復旧時は、既存ツリーのブランチがそのワーカーの予定名と一致することを確認する。`node --test tools/qa/worker-binding.mjs` で実 CLI・ソケット・Git を通し、空白入り表示名、既定と明示定義、旧 RPC の識別名・パス・表示名、別プロジェクト・未紐付け・紐付け変更後のリトライ拒否を検証。Codex は模擬、実アカウント未検証。
 - **作業場所の準備（部分）**：通常はホストがエージェント起動前に Git ワークツリーを作成する。作成失敗でもタスク数が増えるため、旧実装では追送・リトライが準備を飛ばし元のチェックアウトで起動できた。タスク数による判定を廃止し、未準備ならホストが再度作成し、既存ツリーも Git の登録と実パスを確認する。Git 登録先の判定失敗・作成失敗時は起動しない。非 Git と確認した通常フォルダだけその場で実行する。`node --test --test-name-pattern="host prepares" tools/qa/worker-binding.mjs` で元のチェックアウトへの追送を修正前に再現し、修正後に初回・追送・リトライの失敗と復旧を実 Git と模擬 Codex で検証。実アカウント未検証。
 - **専用ツリーのローカルコミット（部分）**：所有者の追加要望により、Manta 作成記録を持つ専用ツリーで、タスクごとの明示依頼を受けたホストが開始時に変更済みのパスを除いて選ぶ。事前列挙・個別承認・ソケット権限の追加は不要。従来の制限・拒否が優先。隔離 Git と模擬 Codex の workspace-write で設定なしの依頼、既存変更、無視対象、秘密ファイル、手動作成ツリー、明示制限・失効、リンク、ステージ、フック・フィルタを検証。実アカウント未検証。制約は [WORKER-COMMITS.md](WORKER-COMMITS.md)。
+- **所有者承認済みのローカル統合（部分）**：Orca の PR 運用と異なり、Manta は専用ツリーの成果をローカルだけで反映する。Codex ホームからの委任では既存の所有者専用カードで 1 回承認し、明示事前承認があれば再利用。ワーカー直送も維持。ホストが 1 コミットの fast-forward だけを実行する。隔離 Git と模擬 Codex で自然文のホーム依頼からの委任、承認 1 回、事前承認時の再質問なし、拒否・対象変更・失効・再使用・Bot 自己申告・別ブランチ・既存変更・無視ファイル衝突・許可撤回を検証。実アカウント、実リポジトリ、実画面は未検証。
 - **画面**：Bot 設定の Project 節は1節に再構成（Orca の BotProjectPicker の骨格＝ピル型トリガー＋検索ポップオーバー＋「なし（スタンドアロン）」＋管理導線を持つ新規 `BotProjectPicker`、紐付け先の表示/env エディタ、シークレットごとの許可スイッチ、積み重ね形の登録フォーム、取り込み行、管理行）。BW のレイアウト mandate（inset イディオム、350px と設定幅で欠け・はみ出しゼロ）を全体に適用——初回キャプチャで見つけた env エディタ説明文の truncate と取り込み行のタイトル欠けは本バッチで修正（説明文は折り返しへ、取り込み行はブロック行へ）。パネルには Orca の BotProjectContextChip を移植（アクティビティタブの項目の後・自動化の前。ポップオーバーにフォルダ／env キー／許可数／スキル数と Bot 設定・プロジェクト設定への導線。Orca の summary が持つメンバーリポジトリ・指示パス・MCP の行は、レジストリに対応フィールドが無いため「空で出す」のではなく行ごと不在）。作成ダイアログのプロジェクト欄は紐付けとして着地する。
 - **カタログ**：＋17キー → **1591/側**（ja/en 対、プレースホルダ一致をドライバで検証）。
 - **検証**：driver-batchBX 55/55（移行の全分岐＋バイト不変ピン、env 解決（無紐付け／リテラルのみ／許可・未許可／許可済みが読めない場合の fail-closed とエラー記録）、スキルの並びと重複排除、記録関数の拒否系、派遣ゲート（未紐付け拒否・紐付け先での着地と env/シークレット到達・他プロジェクト名の拒否・リトライのワークスペース保持）、配線、カタログ 1591 対）。capture-batchBX（チップ＋ポップオーバー実描画、Project 節 @350px／@540px とも欠陥0。BW の before 状態＝旧節の欠陥11件が比較基準）。strict tsc（node＋web）＋ electron-vite ビルド緑。**全ドライバ回帰 84本**：BX 由来は (1) カタログ総数ピン 1574→1591 の各本（出荷時リピン対象）、(2) BN3 の F10（作成ダイアログの着地が setBotProjects 前提のピン → setBotBoundProject へのリピン対象）、(3) 廃止 API のクラッシュクラスに BT と stage1b-uuid が合流（updateBotProjects をピンする各本：E・L・Z・AO・AF・AH・BM・K・stage2workers・BN4・BT・stage1b-uuid ＝ BT 時代の旧 API クラスの次世代分、リピン作業として記録）。それ以外は既知と同構成（AV の ⌘F、W の2件、AY のクレジット期待値＝ドライバ側入力桁ずれ、Q の package.json、N のダイアログ stale ピン、BN1・BF・BP・BR・BN6 の束パス環境要因、codex・test の既定ホーム残存状態）。BX 由来の新規の振る舞い退行は0件。**QA run-all**：small-fix 0／needs-batch 0／real-machine-only 1（journey e 最終段＝従来からのフィクスチャ制限）／explained 25、layer3 の Orca 対照は 0 differs。**キャプチャ環境の注意（追加）**：capture を同一フィクスチャホームで重ねて走らせると CDP ポートと移行書き換えを取り合って固まる。1回ずつ走らせること（本バッチで2回の重なりを実際に踏み、フィクスチャの Bot 群は BX 移行済みの形に進んだ——親セッションが想定していた「フィクスチャ艦隊の初回起動で claude-main が移行する」状態そのもの。BX のシード（propo の env/シークレット）は除去済み）。**状態は 部分**：所有者の実 Bot が実機で移行し、実プロジェクトを紐付けて一周するまで閉じない。
@@ -2015,3 +2017,45 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - Bot の AGENTS.md・セッション指示・ワーカーの依頼と完了通知・アイテム通知・CLI の次の操作例を `manta orchestration …` に統一。提案と移行は既存の `manta bot …` を使う。ホームの `./manta` と見回りの読み取り許可は維持する。
 - Orca の `prependOrcaCliDirToChildPath` に合わせ、子プロセスだけで同梱 CLI を優先する。Manta は Bot ごとの接続先を固定するため、Bot ID ごとに専用の bin を用意する。ホーム全体を PATH に加えず、親の派遣情報を消し、セッションと異なる Bot への呼び出しは RPC 前に拒否する。
 - `bot-cli.test.mjs` と `worker-wakes.test.mjs` で隔離したホーム・模擬ソケット・実際の Manta CLI を使用。PATH 未設定・同名コマンド・別 Bot の作業場所とランチャー・旧形式・通知からの結果取得を検証。`opencode-go.test.cjs` で模擬プロバイダーの Bot とワーカーの PATH と生成指示を確認。実アカウントでの動作は未検証。
+
+## 93. コードと検証経路の整理（2026-12-12、部分）
+
+- 基点は #26 反映後の cc0f853。CLI 本体・ランチャー・PATH の契約を維持。ローカルの隔離テストと専用 Headless Shell で確認。実アカウントでのプロバイダー検証と署名・配布は未実施。
+- 配布設定は out 配下と package.json、追加リソースは cli。ルートの旧バンドル index.js は起動・ビルド・署名の入力に無く削除。追跡されていた tsconfig.node.tsbuildinfo は node_modules/.cache に再生成する。静的 QA の .findings.tmp.json も実行単位の一時出力に変更。
+- TypeScript の未使用検査、ソース・テストの参照、実行経路を照合。ACP は最初のコンテナで接頭辞走査を終えるので未参照の skipJsonContainer を削除。CodexSession の pendingText と textThisTurn は書き込みのみ。再送判断に読む ClaudeSession と AcpSession は維持。更新停止時の未使用式も除去。
+- App の未使用ラベル関数3個、参照のない ButtonKeyHint、suggestionLinkLabel、initialLocale、起動時の重複 getBotsEnabled を除去。設定画面の読み書きと main の判定を維持。マスコット19個の順序を共有し、既存 S2 は引き続き読める。About の翻訳キーと OpenCode Go のエラー生成を修正し、起動後の言語変更を検証。
+- preload の invoke と main の handle は文字列リテラル227件ずつ一致。renderer から直接参照のない sendLoginInput、cancelLogin、createItem、updateHostMcpServer は外部ドライバ互換を確認するまで保留。テスト用の認証・鍵・SDK 注入関数、永続データの移行、Orca 由来の共有関数はリポジトリ内の参照数だけで削除しない。
+- 直接依存の削除なし。electron-updater は動的読み込み。QA が直接使う jiti と rolldown はロック済みの版を開発依存に明記し、解決済みツリーを維持。
+- 画面3本の起動処理と専用バイナリ検査を共通化。home-screen は子ページから戻った直後の復元フレームとサイズ変更を待ってから操作し、221px の一致を引き続き検査。長い mirror-capture、journeys、home-screen は比較用撮影・初回導線・操作回帰で役割が異なるため維持。
+- §16 の run-all が前回の JSON を読み、検査自体の失敗を成功扱いする事例を再現。今回の出力がある指摘と実行失敗を区別し、自己テスト失敗も伝播。集計は代替スクリプトで検証し、Electron を起動する journeys 全体は未実行。
+- 変更前65件、変更後66件通過（node --test tools/qa/*.test.* tools/qa/worker-{binding,commit}.mjs）。npm run build、Node/Web の noUnusedLocals・noUnusedParameters、静的 QA と構造検査の自己テスト、home・side・opencode の各画面検証を通過。静的 QA の未説明3→0件。専用 lint スクリプトがないため Oxlint 1.79.0 で src、tools、cli、electron.vite.config.ts を検査。エラー0件、警告40→28件。制御文字の検査、反復中の Map の複製などは一律に自動修正していない。
+
+### §93 追補　Oxlint 指摘の解消（2026-12-12、部分）
+
+- 前回と同じ Oxlint 1.79.0 で `oxlint src tools cli electron.vite.config.ts` を再実行。警告28件を再現し、修正後は警告0件・エラー0件。追加の `--deny-warnings` も通過。ルール、対象、抑制指定は変更していない。保留した IPC 4件は維持。
+- no-useless-spread 12件と no-useless-fallback-in-spread 6件。質問・ワーカー・セッションはコールバック中に追加された要素まで処理しないよう、処理開始時点の対象を配列で確定する。ツール入力の削除は同じ Map の現在のキーだけを削除するため直接走査する。使用量上限時のリセット時刻が不明なら従来どおり空オブジェクトを渡す。
+- no-control-regex 4件、no-useless-escape 5件。Bot 名は C0・DEL・C1、モデル ID、コミット件名、エラー表示の制御文字は C0・DEL。U+0000〜U+10FFFF を文字列の中に挿入して旧判定と照合し、制御文字の範囲、Bot 名、モデル ID の差異ゼロ。URL と保護パスの文字クラスの余分なエスケープを除去。
+- no-this-alias 1件。Codex の予測は要求時点のスレッドと接続を読む。スレッド切替、再入時の終了処理、入力検証の回帰を追加。非 GUI テスト72件、Node/Web の未使用検査、npm run build、静的 QA を通過。専用 Headless Shell の3本でビルド済み画面を確認し、サイドバーの完了ワーカー表示が2件→5件→2件と切り替わる検査を追加。実アカウントは未使用。
+
+## ホームの通知中の入力と空の応答行（#28、部分）
+
+- Orca の `bot-preamble.ts` と `orchestration/receipt-next.ts` に合わせ、派遣後は必要な報告を済ませ、ワーカーや判断だけを待つならポーリングせずターンを終えるよう親の指示と CLI の受付文を変更。ゲートで進めないワーカーにも終了を促す。回答の権限、次回依頼への回答の引き継ぎ、完了通知は従来どおり。
+- Manta はメールボックスを持たず、ワーカー完了・アイテム通知がホームのターンを開始する（§84・86）。このため通知だけで開始したターンに限り、永続キュー先頭の最初の所有者入力を既存の非中断追送で一度だけ試みる。先行する別の通知を追い越さない。受領後は通常の応答中と同じく Enter はキュー、⌘Enter は追送。非対応・拒否は次ターンへ、結果不明は保留する。ワーカー数やゲートの有無から親の稼働状態を推定しない。所有者の依頼で始まった応答を強制終了しない。
+- ホームとサイドは本文の到着時に応答行を作る。空の行を追送ごとに追加していたため、画像 6ceb95bb の「…」と余白が残っていた。本文、ツール行、承認、実行中件数を維持。
+- cc0f853 の既存回帰48件は通過。追加・更新した検証のうち修正前に6件が失敗。修正後は `node --test tools/qa/*.test.cjs tools/qa/worker-{progress,wakes}.test.mjs` 52件、型チェックを含む `npm run build` が通過。変更コードの Oxlint 1.79.0 は既存の警告26件と一致。専用 Headless Shell の `home-screen.cjs` で通知中の通常送信、追送、判断待ちと稼働の混在、本文・ツール、空行の有無を含む画面操作と画像を確認。実アカウントでのターン終了と追送は未検証。
+
+## 94. OpenCode Go の Console 認証と通常環境（2026-12-12、部分）
+
+- [利用手順](OPENCODE-GO.md)。Orca の `opencode-structured-account-home.ts` と `agent-session-setup-commands.ts` に合わせ、通常環境の再利用と専用保存先を分け、認証は CLI に委譲。新規ログインを明示した Bot 提案は専用を維持する。Go に限定するため、Orca の使用量取得用の設定キーや DB 直接参照は採用せず、CLI の認証一覧と Go モデル一覧を使う。
+- 通常・専用の模擬認証、旧キー、Console の Go 未提供、別アカウントの再開防止、許可・停止・ワーカーをテスト。隔離した CLI v2.5.1 とローカル模擬 Console で送信・再開・ワーカーを確認。専用 Chromium Headless Shell と模擬 IPC で作成、モデル選択、送受信、ログイン案内と再確認を操作。実アカウントと課金を伴う推論は未検証。
+
+## 設定のスケジュール入力（2026-12-12、部分）
+
+- Orca の AutomationEditorPromptSection、AutomationEditorSettingsSidebar、AutomationEditorDialogFooter と照合。名前・プロンプトを独立させ、各項目にラベルを付け、検証と追加・保存を下端にまとめた。Manta は最小幅 240px の右ペインに追加フォームが常設されるため、固定の設定サイドバーを置かず、フォーム幅で列を切り替え、任意項目を折りたたむ。取りこぼしの説明は猶予設定のそばに移した。
+- 設定の追加・編集と自動化のダイアログで同じフォームを使う。モデル継承の空文字は Radix 内だけ選択用の値に変換し、保存時の null と既存の実行仕様を維持。式の構文エラーがトリガーの正規化で返った場合も式欄に示す。
+- ビルド後の tools/qa/schedule-screen.cjs は専用 Chromium Headless Shell と隔離した架空の Bot で、日英それぞれ右ペイン 240・350・560px と全画面設定を操作する。添付画像相当は時刻欄の幅から 560×425 CSS px と推定。全6種の検証、cron のエラーと RRULE の自動検証、週次の追加・編集、モデル継承への切り替え、猶予・届け先の保存を本体の検証・保存処理で確認。実アカウントでの定時実行は未確認。
+
+## 95. #27〜32・34 統合検証（2026-12-12、部分）
+
+- 通常ゲートの回答を対象タスクか継続へ届ける。未回答・未消費の判断が残るワーカーはローカル統合を開始できず、統合の中断時にプロバイダーを自動再開しない。統合の承認文は日英カタログで管理する。
+- 型検査・ビルド、非 GUI 回帰92件、Oxlint の警告ゼロ、静的 QA の未説明ゼロを確認。保留4件を維持し、IPC の文字列リテラルは双方227件一致。専用 Headless Shell のホーム・サイド・OpenCode Go・スケジュールの操作が通過。スケジュールは日英の240・350・560pxと全画面設定で確認した。実契約による推論と実アカウントでの定時実行は未検証。

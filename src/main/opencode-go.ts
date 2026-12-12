@@ -1,5 +1,7 @@
+import { t } from './i18n'
 import { execFile } from 'node:child_process'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import type { AcpPeer } from './acp'
 import { resolveAgentBinary, spawnPath } from './agents'
 
@@ -9,29 +11,50 @@ export const GO_DEFAULT = 'opencode-go/kimi-k3'
 export const GO_MODELS = [GO_DEFAULT, 'opencode-go/glm-5.3', 'opencode-go/minimax-m3'].map(
   id => ({ id, label: id, isDefault: id === GO_DEFAULT })
 )
-export const GO_MISSING = 'OpenCode CLI v2 が必要です。ターミナルで brew install opencode-v2 を実行してください。'
-export const GO_ERROR = 'OpenCode Go の処理に失敗しました。CLI v2、ログイン、モデルと利用上限を確認してください。'
+
+export function goMissingMessage(): string {
+  return t('OpenCode CLI v2 が必要です。ターミナルで brew install opencode-v2 を実行してください。')
+}
+
+export function goErrorMessage(): string {
+  return t('OpenCode Go の処理に失敗しました。CLI v2、ログイン、モデルと利用上限を確認してください。')
+}
 
 export function isGoModel(id: string): boolean {
   return /^opencode-go\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)
 }
 
-export function goHome(dir: string): Record<string, string> {
-  return {
-    HOME: dir,
-    XDG_DATA_HOME: join(dir, 'data'),
-    XDG_CONFIG_HOME: join(dir, 'config'),
-    XDG_STATE_HOME: join(dir, 'state'),
-    XDG_CACHE_HOME: join(dir, 'cache'),
+// Only null means the user selected the normal CLI store. Restore its
+// storage locations from the host, never from a bot or project overlay.
+export function goHome(dir: string | null): Record<string, string> {
+  const home = dir ?? homedir()
+  const result: Record<string, string> = {
+    HOME: home,
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
     OPENCODE_DISABLE_CLAUDE_CODE: '1',
     OPENCODE_DISABLE_AUTOUPDATE: '1'
   }
+  if (dir !== null) {
+    return {
+      ...result,
+      XDG_DATA_HOME: join(dir, 'data'),
+      XDG_CONFIG_HOME: join(dir, 'config'),
+      XDG_STATE_HOME: join(dir, 'state'),
+      XDG_CACHE_HOME: join(dir, 'cache')
+    }
+  }
+  for (const key of ['XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'OPENCODE_DB']) {
+    const value = process.env[key]
+    if (!value) continue
+    if (!isAbsolute(value)) throw new Error('OpenCode storage paths must be absolute')
+    result[key] = value
+  }
+  return result
 }
 
-// Pin after the project's environment. Never inherit a server, DB, auth
+// Pin after the project's environment. Never inherit a project server, DB, auth
 // override, inline config or permission bypass.
-export function goEnv(dir: string, base: NodeJS.ProcessEnv = {}, instructionsDir?: string): NodeJS.ProcessEnv {
+export function goEnv(dir: string | null, base: NodeJS.ProcessEnv = {}, instructionsDir?: string): NodeJS.ProcessEnv {
   const env = { ...base }
   for (const key of Object.keys(env)) {
     if (/^(OPENCODE|XDG_|ORCA_|MODELS_DEV|BUN_|NODE_OPTIONS|CODEX_HOME|CLAUDE_CONFIG_DIR)|_(API_KEY|AUTH_TOKEN)$/i.test(key)) delete env[key]
@@ -50,32 +73,64 @@ export function goEnv(dir: string, base: NodeJS.ProcessEnv = {}, instructionsDir
   }
 }
 
-export function goLoginCommand(dir: string, binary: string): string {
+export function goLoginCommand(dir: string | null, binary: string): string {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
   const vars = Object.entries(goHome(dir)).map(([key, value]) => key + '=' + quote(value))
-  return 'cd ' + quote(dir) + ' && /usr/bin/env -i ' + vars.join(' ') +
-    ' PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ' + quote(binary) + ' auth login opencode-go --standalone'
+  return 'cd ' + quote(dir ?? homedir()) + ' && /usr/bin/env -i ' + vars.join(' ') +
+    ' PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ' + quote(binary) + ' auth login --standalone'
 }
 
 // v2 owns the credential. Only inspect CLI summaries from a private server.
-export function goListing(dir: string, args: string[]): Promise<string[]> {
+export async function goListing(dir: string | null, args: string[]): Promise<string[]> {
   const binary = resolveAgentBinary('opencode-go')
-  if (!binary) return Promise.resolve([])
+  if (!binary) return []
+  const env = goEnv(dir)
   return new Promise(resolve => {
     execFile(binary, [...args, '--standalone'], {
-      cwd: dir, env: goEnv(dir), timeout: 15000, maxBuffer: 256 * 1024
+      cwd: env.HOME, env, timeout: 15000, maxBuffer: 256 * 1024
     }, (error, stdout) => resolve(error ? [] : stdout.split(/\r?\n/).map(line => line.trim())))
   })
 }
 
-const pendingStatus = new Map<string, Promise<boolean>>()
+type GoStatus = { loggedIn: boolean; goCredential?: 'console' | 'key' }
 
-export function goSignedIn(dir: string): Promise<boolean> {
+// Use structured integration IDs, never a credential's user-editable label.
+// auth list exposes connection metadata. Do not read auth.json or the DB.
+async function detectGo(dir: string | null): Promise<GoStatus> {
+  const lines = await goListing(dir, ['auth', 'list', '--format', 'json'])
+  let integrations: unknown
+  try {
+    integrations = JSON.parse(lines.join('\n'))
+  } catch {
+    return { loggedIn: false }
+  }
+  if (!Array.isArray(integrations)) return { loggedIn: false }
+  let consoleLogin = false
+  for (const row of integrations) {
+    if (!Array.isArray(row?.connections)) continue
+    for (const connection of row.connections) {
+      if (connection?.type !== 'credential') continue
+      if (row.id === 'opencode-go' && connection.method === 'key') {
+        return { loggedIn: true, goCredential: 'key' }
+      }
+      if (row.id === 'opencode' && ['oauth', 'device', 'key'].includes(connection.method)) {
+        consoleLogin = true
+      }
+    }
+  }
+  if (!consoleLogin) return { loggedIn: false }
+  // A Console connection on its own can be Zen-only. Hold the first-run
+  // kickoff until the account actually advertises the Go provider.
+  const available = (await goListing(dir, ['models'])).some(isGoModel)
+  return { loggedIn: available, goCredential: 'console' }
+}
+
+const pendingStatus = new Map<string | null, Promise<GoStatus>>()
+
+export function goStatus(dir: string | null): Promise<GoStatus> {
   const pending = pendingStatus.get(dir)
   if (pending) return pending
-  const status = goListing(dir, ['auth', 'list'])
-    .then(lines => lines.some(line => /^OpenCode Go\s+OpenCode Go\s+stored$/i.test(line)))
-    .finally(() => pendingStatus.delete(dir))
+  const status = detectGo(dir).catch(() => ({ loggedIn: false })).finally(() => pendingStatus.delete(dir))
   pendingStatus.set(dir, status)
   return status
 }
@@ -83,17 +138,17 @@ export function goSignedIn(dir: string): Promise<boolean> {
 // 1.x uses a different permission schema. Do not open a session on it.
 export function requireGoV2(initialized: unknown): void {
   const info = (initialized as { agentInfo?: { name?: string; version?: string } })?.agentInfo
-  if (info?.name !== 'OpenCode' || !/^v?2\./.test(info.version ?? '')) throw new Error(GO_ERROR)
+  if (info?.name !== 'OpenCode' || !/^v?2\./.test(info.version ?? '')) throw new Error(goErrorMessage())
 }
 
 // Require positive confirmation before every prompt, including after a load.
 export async function confirmGoModel(peer: AcpPeer, sessionId: string, choice?: string | null): Promise<void> {
   const value = choice ?? GO_DEFAULT
-  if (!isGoModel(value)) throw new Error(GO_ERROR)
+  if (!isGoModel(value)) throw new Error(goErrorMessage())
   const reply = await peer.call('session/set_config_option', {
     sessionId, configId: 'model', value
   }, { timeoutMs: 15000 }) as { configOptions?: { id: string; currentValue: string }[] }
   if (!reply?.configOptions?.some(row => row.id === 'model' && row.currentValue === value)) {
-    throw new Error(GO_ERROR)
+    throw new Error(goErrorMessage())
   }
 }

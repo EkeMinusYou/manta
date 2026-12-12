@@ -11,7 +11,8 @@ import { t } from '../lib/i18n'
  */
 import { Check, ImagePlus, Loader2 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
-import { BOT_MASCOT_IDS, BOT_MASCOT_URLS, parseBotAvatar } from '@renderer/components/bot-avatar'
+import { BOT_MASCOT_IDS } from '@shared/bot-mascots'
+import { BOT_MASCOT_URLS, parseBotAvatar } from '@renderer/components/bot-avatar'
 import { cn } from '@renderer/lib/class-names'
 
 export function BotPicturePicker(props: {

@@ -163,8 +163,8 @@ export class UpdateService {
 
   stop(): void {
     if (this.timer !== null) {
-      this.deps.timers ?? realTimers
-      ;(this.deps.timers ?? realTimers).clearTimeout(this.timer)
+      const timers = this.deps.timers ?? realTimers
+      timers.clearTimeout(this.timer)
       this.timer = null
     }
     this.started = false

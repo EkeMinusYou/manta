@@ -25,6 +25,8 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
+const jsonIndex = process.argv.indexOf('--json')
+const reportPath = jsonIndex >= 0 ? resolve(process.argv[jsonIndex + 1]) : join(here, 'compare-results.json')
 const scaffoldRoot = resolve(here, '..', '..')
 const qaDocs = join(scaffoldRoot, 'docs', 'qa')
 const uiShots = resolve(scaffoldRoot, '..', 'ui-check', 'shots')
@@ -439,7 +441,7 @@ for (const s of surfaces) {
 }
 html += '</table>\n'
 writeFileSync(join(qaDocs, 'contact-sheet.html'), html)
-writeFileSync(join(here, 'compare-results.json'), JSON.stringify({ generatedAt: new Date().toISOString(), facts, structuralFindings }, null, 2) + '\n')
+writeFileSync(reportPath, JSON.stringify({ generatedAt: new Date().toISOString(), facts, structuralFindings }, null, 2) + '\n')
 
 const differs = facts.filter((f) => f.verdict === 'differs')
 console.log(`[compare] ${facts.length} facts, ${differs.length} plain differs`)

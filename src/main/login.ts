@@ -1,9 +1,9 @@
-import { GO_MISSING, goLoginCommand } from './opencode-go'
+import { goMissingMessage, goLoginCommand } from './opencode-go'
 import { invalidateAccountModels } from './model-resolution'
 import { t } from './i18n'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
-import { accountDir, accountEnv, markAccountAuthenticated } from './accounts'
+import { accountDir, accountEnv, goAccountHome, markAccountAuthenticated } from './accounts'
 import { getAgyAuth } from './agy-auth'
 import { ensureAgyKeychain } from './agy-keychain'
 import { agyKeychainFailureMessage } from './agy-keychain-message'
@@ -291,14 +291,16 @@ export class LoginManager {
     const key = loginKey(target)
     if (this.processes.has(key) || this.preparing.has(key)) return
     if (target.provider === 'opencode-go') {
+      const dir = goAccountHome(target.name)
       const binary = resolveAgentBinary(target.provider)
+      const message = binary ? goLoginCommand(dir, binary) : goMissingMessage()
       void getLoginStatus(target.provider, target.name).then(status => {
         if (this.disposed) return
         invalidateAccountModels(target.provider, target.name)
-        if (status.loggedIn) markAccountAuthenticated(target.provider, target.name)
+        if (status.loggedIn && dir) markAccountAuthenticated(target.provider, target.name)
         this.emit(target, {
           type: 'done', ok: status.loggedIn, status,
-          message: binary ? goLoginCommand(accountDir(target.provider, target.name), binary) : t(GO_MISSING)
+          message
         })
       })
       return

@@ -733,6 +733,7 @@ export interface ProviderSessionState {
    */
   agyConversationId?: string
   goSessionId?: string
+  goAccount?: string
   /**
    * A legacy side chat's fork seed (batch AG, AE #5): the HOME
    * conversation's provider session this chat branches from. The
@@ -776,6 +777,7 @@ export function loadProviderSession(
     }
     if (typeof parsed['goSessionId'] === 'string' && parsed['goSessionId']) {
       state.goSessionId = parsed['goSessionId']
+      if (typeof parsed['goAccount'] === 'string') state.goAccount = parsed['goAccount']
     }
     if (typeof parsed['agyConversationId'] === 'string' && parsed['agyConversationId']) {
       state.agyConversationId = parsed['agyConversationId']
@@ -1251,6 +1253,8 @@ export function saveProviderSession(
   if ('goSessionId' in patch) {
     if (patch.goSessionId) next.goSessionId = patch.goSessionId
     else delete next.goSessionId
+    if (patch.goSessionId && patch.goAccount) next.goAccount = patch.goAccount
+    else delete next.goAccount
   }
   if ('forkFromClaudeSessionId' in patch) {
     if (patch.forkFromClaudeSessionId) {

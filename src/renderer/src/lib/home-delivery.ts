@@ -25,18 +25,16 @@ function deliveryNotice(input: Delivery): DeliveryNotice | undefined {
 
 /** Append to a fresh history array or a shallow copy of live rows. Main
  * records each worker separately even when they share one provider turn.
- * Keep one expandable row and one streaming target for that batch. */
-export function appendDelivery(rows: ChatItem[], input: Delivery, live: boolean): void {
+ * The first actual text delta creates the assistant row. */
+export function appendDelivery(rows: ChatItem[], input: Delivery): void {
   const notice = deliveryNotice(input)
   if (notice?.kind === 'worker' && input.turnId) {
-    const index = rows.length - (live ? 2 : 1)
+    const index = rows.length - 1
     const previous = rows[index]
-    const tail = rows.at(-1)
     if (
       previous?.kind === 'message' &&
       previous.notice?.kind === 'worker' &&
-      previous.turnId === input.turnId &&
-      (!live || (tail?.kind === 'message' && tail.role === 'assistant' && tail.text === ''))
+      previous.turnId === input.turnId
     ) {
       rows[index] = {
         ...previous,
@@ -58,5 +56,4 @@ export function appendDelivery(rows: ChatItem[], input: Delivery, live: boolean)
     ...(input.steered && !notice && !input.hostTurn ? { steered: true } : {}),
     ...(input.attachments ? { attachments: input.attachments } : {})
   })
-  if (live) rows.push({ kind: 'message', role: 'assistant', text: '' })
 }

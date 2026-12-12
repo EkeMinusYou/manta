@@ -585,7 +585,7 @@ const logins = new LoginManager((target, event) => {
   // A completed login is a config-inheritance refresh point (batch
   // L, F3): the owner's real config may have moved with the sign-in,
   // and the mirror follows it while the flow is fresh.
-  if (event.type === 'done' && event.ok) {
+  if (event.type === 'done' && event.ok && target.provider !== 'opencode-go') {
     try {
       syncAccountConfig(target.provider, target.name)
     } catch {
@@ -1021,11 +1021,11 @@ void app.whenReady().then(() => {
     // config too (batch L, F3); for an existing account this is a
     // cheap refresh.
     try {
-      syncAccountConfig(bot.agent, bot.account)
+      if (bot.agent !== 'opencode-go') syncAccountConfig(bot.agent, bot.account)
     } catch {
       // The mirror records its own failures as account warnings.
     }
-    return bot
+    return bot.agent === 'opencode-go' ? botSummary(bot) : bot
   })
   // Bot administration (BENCHMARK §1): delete archives the bot's folder
   // under the trash dir (the account is untouched) and removes its
@@ -1430,10 +1430,17 @@ void app.whenReady().then(() => {
         throw new Error(t('添付ファイルを確認できないため、下書きに戻しました。'))
       }
       const bot = findBot(botName)
-      if (!queue) {
-        return sessions.sendOwnerMessage(bot, text, staged)
+      const deliver = (message: string) => {
+        if (!queue) {
+          return sessions.sendOwnerMessage(bot, message, staged)
+        }
+        sessions.send(bot, message, staged ? { attachments: staged } : undefined)
       }
-      sessions.send(bot, text, staged ? { attachments: staged } : undefined)
+      if (text.trim().startsWith('/integrate-local')) {
+        if (staged?.length) throw new Error('Local integration does not accept attachments.')
+        return workers.sendHomeIntegration(bot, text, deliver)
+      }
+      return deliver(text)
     }
   )
   ipcMain.handle('session:stop', (_event, botName: string) => {
@@ -1552,7 +1559,7 @@ void app.whenReady().then(() => {
       liveList = true
     } else {
       const resolved = await resolveAccountModels(bot.agent, bot.account)
-      models = resolved.models.length > 0 ? resolved.models : catalogModels(bot.agent)
+      models = bot.agent === 'opencode-go' || resolved.models.length > 0 ? resolved.models : catalogModels(bot.agent)
       liveList = resolved.source === 'live'
     }
     // The conversation's own choices (batch N): a scoped catalog
@@ -1925,6 +1932,7 @@ void app.whenReady().then(() => {
     'workers:respondApproval',
     (_event, botName: string, requestId: string, decision: ApprovalDecision) => {
       findBot(botName)
+      if (!workers.listPendingPrompts(botName).some(prompt => prompt.requestId === requestId)) return
       workers.respondApproval(
         requestId,
         decision === 'allow' || decision === 'allow_always' ? decision : 'deny'
@@ -2300,7 +2308,7 @@ void app.whenReady().then(() => {
       if (!account) return { models: catalogModels(agent), efforts }
       const resolved = await resolveAccountModels(agent, account)
       return {
-        models: resolved.models.length > 0 ? resolved.models : catalogModels(agent),
+        models: agent === 'opencode-go' || resolved.models.length > 0 ? resolved.models : catalogModels(agent),
         efforts
       }
     }

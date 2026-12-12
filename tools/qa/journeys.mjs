@@ -32,6 +32,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
+const jsonIndex = process.argv.indexOf('--json')
+const reportPath = jsonIndex >= 0 ? resolve(process.argv[jsonIndex + 1]) : join(here, 'journeys-results.json')
 const scaffoldRoot = resolve(here, '..', '..')
 const UI_CHECK = resolve(scaffoldRoot, '..', 'ui-check')
 const APP_DIR = process.env['MANTA_UI_APP'] ?? join(UI_CHECK, 'app')
@@ -758,7 +760,7 @@ async function main() {
   }
 
   const out = { generatedAt: new Date().toISOString(), harnessError, journeys: journeyResults, holes }
-  writeFileSync(join(here, 'journeys-results.json'), JSON.stringify(out, null, 2) + '\n')
+  writeFileSync(reportPath, JSON.stringify(out, null, 2) + '\n')
   log(`${holes.length} hole(s) across ${journeyResults.length} journey(ies)`)
   process.exit(harnessError ? 2 : holes.length ? 1 : 0)
 }

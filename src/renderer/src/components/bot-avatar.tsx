@@ -4,10 +4,9 @@
  * kept in its home (`upload:<version>`), or nothing, in which case
  * the tile shows the name's initial (shared/bots/bot-avatar-fallback).
  * The mascot artwork is Orca's, reused verbatim under MIT — see
- * THIRD-PARTY-NOTICES.md. The id list mirrors main's BOT_MASCOT_IDS
- * (src/main/bots.ts); the record vocabulary lives in the main
- * process, the URLs live here, and the two lists must stay in step.
+ * THIRD-PARTY-NOTICES.md.
  */
+import type { BOT_MASCOT_IDS } from '@shared/bot-mascots'
 import { cn } from '@renderer/lib/class-names'
 import A1 from '@renderer/assets/bot-mascots/A1.svg?url'
 import B1 from '@renderer/assets/bot-mascots/B1.svg?url'
@@ -30,30 +29,7 @@ import R3 from '@renderer/assets/bot-mascots/R3.svg?url'
 import S2 from '@renderer/assets/bot-mascots/S2.svg?url'
 import T1 from '@renderer/assets/bot-mascots/T1.svg?url'
 
-/** The mascots a new picture is picked from, in picker order (S2 retired). */
-export const BOT_MASCOT_IDS = [
-  'A1',
-  'B1',
-  'D1',
-  'E1',
-  'F1',
-  'G1',
-  'H1',
-  'H2',
-  'I1',
-  'J1',
-  'K2',
-  'L2',
-  'M1',
-  'N1',
-  'O1',
-  'P3',
-  'Q1',
-  'R3',
-  'T1'
-] as const
-
-export const BOT_MASCOT_URLS: Record<string, string> = {
+export const BOT_MASCOT_URLS: Record<string, string> & Record<(typeof BOT_MASCOT_IDS)[number] | 'S2', string> = {
   A1,
   B1,
   D1,

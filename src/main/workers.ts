@@ -1,8 +1,9 @@
 import { workerLimitBounds } from '../shared/worker-limits'
-import { confirmGoModel, requireGoV2, goEnv, GO_ERROR, GO_MISSING } from './opencode-go'
+import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
-  createWorkerTree, offerLocalCommit, verifyWorkerTree, workerTreeMaintenance
+  createWorkerTree, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
+  verifyLocalIntegration, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -17,7 +18,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { accountDir, accountEnv, writeJsonFileAtomic } from './accounts'
+import { accountDir, accountEnv, goAccountHome, writeJsonFileAtomic } from './accounts'
 import { AcpPeer, AcpRpcError } from './acp'
 import {
   claudeTranscriptExists,
@@ -202,6 +203,8 @@ export type TaskSender = 'owner' | 'bot' | 'worker'
 export type WorkerStatus = 'running' | 'idle' | 'closed' | 'discarded'
 
 export interface DispatchRecord {
+  /** A host operation must never resume as an agent task. */
+  localIntegration?: true
   id: string
   /** The persistent worker this task ran on (absent on pre-worker-layer records). */
   workerId?: string
@@ -237,6 +240,8 @@ export interface DispatchRecord {
   /** The repository the worktree was cut from, when a worktree was cut. */
   repoRoot?: string
   task: string
+  permissionMode?: PermissionMode
+  gateIds?: string[]
   status: DispatchStatus
   createdAt: string
   finishedAt?: string
@@ -270,6 +275,7 @@ export interface DispatchRecord {
    * Orca resumes a lost worker once; a second loss settles.
    */
   restartContinuation?: boolean
+  interruptedByRestart?: boolean
   /** On an interrupted original: the continuation task that replaced it. */
   continuedByTaskId?: string
   /**
@@ -297,6 +303,8 @@ export interface DispatchSummary extends DispatchRecord {
  * provider session, many tasks. Stored per bot under `workers/`.
  */
 export interface WorkerInstance {
+  /** Written only by the host after updating this worker branch. */
+  localCommit?: LocalCommitReceipt
   id: string
   /** The owning bot's stable UUID. */
   botId: string
@@ -371,6 +379,10 @@ export interface WorkerInstance {
   sessionId?: string
   /** How many tasks this worker has taken. */
   taskCount: number
+  /** Stable delivery target even when two tasks share a timestamp. */
+  latestTaskId?: string
+  /** Explicit stop, release or teardown. A one-shot close alone permits continuation. */
+  stopped?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -463,10 +475,9 @@ export interface WorkerHooks {
  * refused with the gate's question, so the decision is made BEFORE
  * more work piles onto a wrong assumption. Resolving keeps the
  * FIRST resolution (Orca's rule): repeating the same resolution
- * succeeds, a different one fails with `answer_conflict`. The
- * resolution is prepended to the next brief the worker takes, so
- * the worker reads the decision as part of its task. A gate created
- * with a pending task (worker-start --gate-…) holds that task: it
+ * succeeds, a different one fails with `answer_conflict`. Ordinary
+ * answers belong to the issuing task or its dedicated continuation.
+ * A gate created with a pending task (worker-start --gate-…) holds it and
  * begins the moment the gate resolves, with the resolution in front.
  *
  * Gates live in the bot's folder (`gates/<id>.json`), beside the
@@ -489,10 +500,18 @@ export interface DecisionGate {
   resolvedBy?: 'owner' | 'coordinator'
   createdAt: string
   resolvedAt?: string
-  /** The gate's resolution was delivered into a brief (consumed). */
+  /** Ordinary decisions belong to a specific dispatch, never the next unrelated brief. */
+  taskId?: string
+  /** Durable send claim. An ambiguous transport failure must not replay it. */
+  deliveryTaskId?: string
+  /** Provider acknowledged delivery (held starts retain their start semantics). */
   consumedAt?: string
   /** A first task held by this gate (worker-start --gate), begun at resolution. */
   pendingTask?: { spec: string; model?: string | null; sentBy?: TaskSender }
+}
+
+function decisionText(gate: DecisionGate): string {
+  return `[Decision gate ${gate.id} resolved: "${gate.question}" → ${gate.resolution}]`
 }
 
 export function gatesDir(botName: string): string {
@@ -520,8 +539,9 @@ function isDecisionGate(value: unknown): value is DecisionGate {
 }
 
 function readGate(botName: string, id: string): DecisionGate | null {
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null
   const result = readRecordFile(gatePath(botName, id), isDecisionGate)
-  return result.state === 'ok' ? result.value : null
+  return result.state === 'ok' && result.value.id === id ? result.value : null
 }
 
 function writeGate(gate: DecisionGate): void {
@@ -913,7 +933,7 @@ export interface WorkerApprovalPrompt {
   toolName: string
   summary: string
   detail: string
-  /** Codex Auto escalations require an individual owner decision. */
+  /** Includes host integration and Codex Auto escalations. */
   ownerOnly?: boolean
   /** Present when an allow-always answer can store a bot rule. */
   alwaysAllowLabel?: string
@@ -953,7 +973,7 @@ interface RunOptions {
   model: string | null
   permissionMode: PermissionMode
   beginCodexTurn?: () => PermissionMode
-  onCodexTurnStarted?: () => void
+  onCodexTurnStarted?: (steer: LiveRun['steer']) => void
   cwd: string
   task: string
   /** The owning bot (its folder carries the stored rules and name). */
@@ -996,7 +1016,7 @@ function runEnv(opts: RunOptions): NodeJS.ProcessEnv {
     // means it can never carry PATH or the provider-routing names,
     // so the account pinning above and the PATH below always win
     // their own names.
-    ...(opts.projectEnv ?? {}),
+    ...opts.projectEnv,
     ...opts.cliEnv,
     // The run's own identity (batch K, F2): the `manta` CLI a worker
     // shells out to reads these to attribute its calls — a
@@ -1798,13 +1818,38 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       clientUserMessageId: `manta-worker-${randomUUID()}`,
       input: [{ type: 'text', text: opts.task }]
     })
-    opts.onCodexTurnStarted?.()
     const turn = isRecord(started) ? started['turn'] : undefined
     if (isRecord(turn) && typeof turn['id'] === 'string' && !turnId) {
       turnId = turn['id']
     }
+    // A completion can arrive before the steer reply. Keep the peer
+    // open for outstanding receipts, without accepting any more input.
+    const receipts = new Set<Promise<boolean>>()
+    opts.onCodexTurnStarted?.((gate) => {
+      if (turnOutcome || !turnId || opts.control.interrupted) return Promise.resolve(false)
+      const expectedTurnId = turnId
+      const receipt = peer!.call('turn/steer', {
+        threadId, expectedTurnId, clientUserMessageId: gate.id,
+        input: [{ type: 'text', text: decisionText(gate) }]
+      }, { timeoutMs: 15_000 }).then(result => {
+        const reply = isRecord(result) ? result : {}
+        const target = isRecord(reply.turn) ? reply.turn.id : reply.turnId
+        if ((target !== undefined && target !== expectedTurnId) ||
+            (reply.threadId !== undefined && reply.threadId !== threadId) ||
+            (reply.clientUserMessageId !== undefined && reply.clientUserMessageId !== gate.id)) {
+          throw new Error('Unexpected Codex steer target.')
+        }
+        return true
+      }, error => {
+        if (error instanceof AcpRpcError) return false
+        throw error
+      })
+      receipts.add(receipt)
+      return receipt
+    })
     await turnDone
-      const outcome = turnOutcome ?? { status: 'exited', message: 'unknown' }
+    await Promise.allSettled(receipts)
+    const outcome = turnOutcome ?? { status: 'exited', message: 'unknown' }
     if (outcome.status === 'completed' || outcome.status === 'interrupted') {
       if (outcome.status === 'interrupted' && !opts.control.interrupted) {
         throw new WorkerFailure('Codex turn was interrupted.', { kind: 'unknown' })
@@ -1859,7 +1904,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   const go = opts.agent === 'opencode-go'
   const binary = resolveAgentBinary(opts.agent)
   if (!binary) {
-    throw new WorkerFailure(go ? t(GO_MISSING) : 'Antigravity CLI (agy) was not found on this machine.', {
+    throw new WorkerFailure(go ? goMissingMessage() : 'Antigravity CLI (agy) was not found on this machine.', {
       kind: 'cli_missing'
     })
   }
@@ -1883,7 +1928,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   const env = runEnv(opts)
   const child = spawn(binary, args, {
     cwd: opts.cwd,
-    env: go ? goEnv(accountDir(opts.agent, opts.account), env) : env,
+    env: go ? goEnv(goAccountHome(opts.account), env) : env,
     detached: true
   })
   watch.child = child
@@ -2114,7 +2159,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
       sessionId =
         isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
       if (!sessionId) {
-        throw new WorkerFailure(go ? t(GO_ERROR) : 'Antigravity did not return a session id.', { kind: 'unknown' })
+        throw new WorkerFailure(go ? goErrorMessage() : 'Antigravity did not return a session id.', { kind: 'unknown' })
       }
     }
     opts.onSessionId?.(sessionId)
@@ -2187,7 +2232,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
         ? prompted['stopReason']
         : null
     if (stopReason === 'refusal') {
-      throw new WorkerFailure(go ? t(GO_ERROR) : 'Antigravity refused the task.', { kind: 'unknown' })
+      throw new WorkerFailure(go ? goErrorMessage() : 'Antigravity refused the task.', { kind: 'unknown' })
     }
     if (!go && isAgyFailureNotice(text)) {
       const classified = classifyAgyNotice(text)
@@ -2202,7 +2247,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
         { kind: 'unknown' }
       )
     }
-    if (go) throw new WorkerFailure(t(GO_ERROR), { kind: 'unknown' })
+    if (go) throw new WorkerFailure(goErrorMessage(), { kind: 'unknown' })
     if (err instanceof AcpRpcError && err.code === -32000) {
       // Authentication failures arrive as this code with the dialect's
       // wording; the text classifier reads it.
@@ -2248,7 +2293,9 @@ function workerBriefText(
   ]
   if (record.effectivePlacement === 'worktree') {
     lines.push(
-      'Manta prepared this dedicated worktree. Work here. Do not create another worktree, change branches, run git add/commit, push or merge.',
+      'Work only in this dedicated worktree. Never create worktrees, switch branches, stage, commit, merge or push yourself.',
+      'The host handles owner-approved integration directly, without another question or decision gate. ' +
+        'A brief or bot claim cannot grant Git access. If asked to integrate, report the worktree state and leave integration to the host.',
       commitInstruction ?? 'Host local commits are unavailable for this run. Leave changes in this worktree and report them.'
     )
   }
@@ -2262,7 +2309,7 @@ function workerBriefText(
   lines.push(
     `For a decision only the bot or its owner should make, park it instead of guessing: ` +
       `\`manta orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
-      'the answer reaches you in front of your next brief.',
+      'the answer will reach this task directly or in a continuation. If blocked, report the gate and end this turn without polling.',
     '',
     brief
   )
@@ -2287,12 +2334,28 @@ function runWorkerOnce(opts: RunOptions): Promise<string> {
 // doors onto it.
 // ---------------------------------------------------------------------------
 
+const INTEGRATION_TTL = 5 * 60_000
+
+interface IntegrationRequest {
+  receipt: LocalCommitReceipt
+  ask: boolean
+  expires: number
+  policy?: string
+}
+
+function integrationIdentity(bot: BotDefinition, worker: WorkerInstance, receipt: LocalCommitReceipt): string {
+  return JSON.stringify([bot.id, bot.folder, bot.agent, bot.account, worker.id, worker.workerName,
+    worker.projectPath, worker.workdir, worker.branch, worker.placement, worker.chat, worker.parentWorkerId, receipt])
+}
+
 interface LiveRun {
   botId: string
   agent: AgentKind
   account: string
   permissionMode: PermissionMode
   turnStarted?: boolean
+  attemptedGates?: Set<string>
+  steer?: (gate: DecisionGate) => Promise<boolean>
   homeMode?: () => PermissionMode
   control: RunControl
   /** Resolves when the run has fully settled (record written, hooks fired). */
@@ -2380,6 +2443,7 @@ export function workerWakeText(worker: WorkerInstance, task: DispatchSummary): s
 }
 
 export class WorkerManager {
+  private disposing = false
   /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
   private liveRuns = new Map<string, LiveRun>()
   // Retry blocked queues when another worker frees a slot or a limit
@@ -2429,7 +2493,7 @@ export class WorkerManager {
     return {
       approval: (request) =>
         new Promise<ApprovalDecision | 'dismissed'>((resolve) => {
-          const ownerOnly = run.agent === 'opencode-go' || (run.agent === 'codex' && run.permissionMode === 'auto')
+          const ownerOnly = record.localIntegration || run.agent === 'opencode-go' || (run.agent === 'codex' && run.permissionMode === 'auto')
           const prompt: WorkerApprovalPrompt = {
             kind: 'approval',
             ...(ownerOnly ? { ownerOnly: true } : {}),
@@ -2529,7 +2593,6 @@ export class WorkerManager {
     )
   }
 
-  /** A worker's resolved gate whose answer no brief has carried yet. */
   private unconsumedGateFor(botName: string, workerId: string): DecisionGate | null {
     return (
       listGateRecords(botName).find(
@@ -2540,6 +2603,46 @@ export class WorkerManager {
           !gate.pendingTask
       ) ?? null
     )
+  }
+
+  private decisions(bot: BotDefinition, worker: WorkerInstance): DecisionGate[] {
+    if (!worker.latestTaskId || worker.stopped || worker.status === 'discarded' ||
+        worker.botId !== bot.id || worker.worktreeCleanedAt) return []
+    return listGateRecords(bot.name).filter(gate =>
+      gate.botId === bot.id && gate.workerId === worker.id && gate.taskId === worker.latestTaskId &&
+      !gate.pendingTask && gate.status === 'resolved' && gate.resolution &&
+      !gate.consumedAt && !gate.deliveryTaskId)
+  }
+
+  private receipt(gate: DecisionGate, taskId: string, accepted: boolean): void {
+    const bot = getBotById(gate.botId)
+    if (!bot) return
+    const current = readGate(bot.name, gate.id)
+    if (!current || current.botId !== gate.botId || current.workerId !== gate.workerId ||
+        current.taskId !== gate.taskId || current.deliveryTaskId !== taskId ||
+        current.status !== 'resolved' || current.resolution !== gate.resolution || current.consumedAt) return
+    if (accepted) current.consumedAt = new Date().toISOString()
+    else delete current.deliveryTaskId
+    writeGate(current)
+  }
+
+  private steerDecisions(bot: BotDefinition, worker: WorkerInstance, run: LiveRun): void {
+    const taskId = worker.latestTaskId
+    if (!taskId || !run.steer || run.control.interrupted || this.disposing ||
+        this.liveRuns.get(this.key(bot.name, taskId)) !== run || run.botId !== bot.id) return
+    const source = readRecord(bot.name, taskId)
+    if (source?.id !== taskId || source.botId !== bot.id || source.workerId !== worker.id) return
+    for (const gate of this.decisions(bot, worker)) {
+      run.attemptedGates ??= new Set()
+      if (run.attemptedGates.has(gate.id)) continue
+      run.attemptedGates.add(gate.id)
+      gate.deliveryTaskId = taskId
+      writeGate(gate)
+      void run.steer(gate).then(accepted => this.receipt(gate, taskId, accepted))
+        .catch(() => {
+          // A lost reply is not a refusal. Keep the durable, unconfirmed claim.
+        })
+    }
   }
 
   /** Every gate recorded for a bot, oldest first. */
@@ -2558,7 +2661,7 @@ export class WorkerManager {
     }
   ): DecisionGate {
     const worker = readInstance(bot.name, options.workerId)
-    if (!worker || worker.botId !== bot.id) {
+    if (!worker || worker.id !== options.workerId || worker.botId !== bot.id) {
       throw new Error(`Unknown worker: ${options.workerId}`)
     }
     if (worker.status === 'discarded') {
@@ -2571,6 +2674,7 @@ export class WorkerManager {
       botId: bot.id,
       botName: bot.name,
       workerId: worker.id,
+      ...(!options.pendingTask && worker.latestTaskId ? { taskId: worker.latestTaskId } : {}),
       question,
       ...(options.options && options.options.length > 0
         ? { options: options.options }
@@ -2602,11 +2706,24 @@ export class WorkerManager {
     resolvedBy: 'owner' | 'coordinator'
   ): DecisionGate {
     const gate = readGate(botName, gateId)
-    if (!gate) throw new Error(`Unknown gate: ${gateId}`)
+    const bot = getBot(botName)
+    const worker = gate && readInstance(botName, gate.workerId)
+    if (!gate || !bot || gate.botId !== bot.id || !worker || worker.id !== gate.workerId ||
+        worker.botId !== bot.id) throw new Error(`Unknown gate: ${gateId}`)
+    if (gate.taskId) {
+      const source = readRecord(botName, gate.taskId)
+      if (source?.id !== gate.taskId || source.workerId !== worker.id || source.botId !== bot.id) {
+        throw new Error(`Invalid target for gate: ${gateId}`)
+      }
+    }
     const answer = resolution.trim()
     if (!answer) throw new Error('A gate resolution is required.')
     if (gate.status === 'resolved') {
-      if (gate.resolution === answer) return gate
+      if (gate.resolution === answer) {
+        if (!gate.pendingTask && !gate.deliveryTaskId && !gate.consumedAt &&
+            gate.taskId === worker.latestTaskId) this.drainQueuedBriefs(bot, worker.id)
+        return gate
+      }
       throw new Error(
         `answer_conflict: gate ${gateId} was already resolved with "${gate.resolution ?? ''}"; ` +
           'the first resolution is kept.'
@@ -2614,9 +2731,7 @@ export class WorkerManager {
     }
     // Check the held start before recording an answer. A full bot must
     // leave the gate pending so the owner can retry without losing work.
-    const bot = getBot(botName)
-    const worker = gate.pendingTask ? readInstance(botName, gate.workerId) : null
-    const held = bot && worker && worker.status !== 'discarded'
+    const held = gate.pendingTask && !worker.stopped && worker.status !== 'discarded'
       ? { bot, worker, def: this.resolveWorkerDef(bot, worker.workerName) }
       : null
     if (held) this.assertCapacity(held.bot, held.worker.depth)
@@ -2640,7 +2755,7 @@ export class WorkerManager {
     } catch {
       // As with creation: the record is the truth, hooks are surfaces.
     }
-    if (bot) this.drainQueuedBriefs(bot, gate.workerId)
+    this.drainQueuedBriefs(bot, gate.workerId)
     return gate
   }
 
@@ -2650,7 +2765,9 @@ export class WorkerManager {
    * dismissed, questions as unanswered.
    */
   private settlePromptsForTask(botName: string, taskId: string): void {
-    for (const [requestId, pending] of [...this.pendingPrompts]) {
+    // A resolution hook can register another prompt during this pass.
+    const promptsAtExit = [...this.pendingPrompts]
+    for (const [requestId, pending] of promptsAtExit) {
       if (pending.prompt.botName !== botName || pending.prompt.taskId !== taskId) {
         continue
       }
@@ -2794,6 +2911,7 @@ export class WorkerManager {
     options: StartWorkerOptions
   ): { worker: WorkerSummary; task?: DispatchSummary; gate?: DecisionGate } {
     const spec = this.validateTask(options.task)
+    if (spec.startsWith('/integrate-local')) throw new Error('Integration requires a direct owner message.')
     const project = this.resolveProject(bot, options.project)
     let parentWorker: WorkerInstance | null = null
     let depth = 1
@@ -2984,12 +3102,22 @@ export class WorkerManager {
       )
     }
     const spec = this.validateTask(brief)
+    if (spec.startsWith('/integrate-local')) {
+      if (bot.agent !== 'codex' || bot.paused || options.sentBy !== 'bot' || options.interrupt || !options.coordinator ||
+          this.hooks.coordinatorPermission?.(bot, options.coordinator) === undefined) {
+        throw new Error('Integration requires a direct owner message or a verified home coordinator.')
+      }
+      return this.startIntegration(bot, worker, workerId, spec, true)
+    }
     const liveTask = this.liveTaskOf(bot.name, worker)
     if (liveTask) {
       if (!options.interrupt) {
         throw new Error(
           `Worker ${workerId} is busy with task ${liveTask.id}; wait for it to finish, or send with --interrupt.`
         )
+      }
+      if (this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) {
+        throw new Error('Worker is waiting for a decision.')
       }
       this.assertCapacity(bot, worker.depth, true)
       await this.interruptLiveTask(
@@ -3004,11 +3132,84 @@ export class WorkerManager {
     }
     this.assertCapacity(bot, worker.depth)
     const def = this.resolveWorkerDef(bot, worker.workerName, options.coordinator)
-    worker.status = 'running'
-    writeInstance(worker)
     return this.beginTask(bot, def, worker, spec, undefined, {
       coordinator: options.coordinator,
       sentBy: options.sentBy ?? 'bot'
+    })
+  }
+
+  // Only session:send (owner IPC) reaches this method. A normal message is
+  // just text. An exact directive pins a short-lived grant to one checkout.
+  private homeIntegrations = new Map<string, { target: string; policy: string; expires: number }>()
+
+  async sendHomeIntegration(
+    bot: BotDefinition, text: string, deliver: (message: string) => void | Promise<void>
+  ): Promise<void> {
+    const match = /^\/integrate-local (wk-\d{14}-[0-9a-f]{4}) main ([a-f0-9]{40}(?:[a-f0-9]{24})?)$/.exec(text.trim())
+    if (!match || bot.paused || bot.agent !== 'codex') {
+      throw new Error('Expected /integrate-local <worker ID> main <full SHA> in an active Codex home.')
+    }
+    const [, id, sha] = match
+    const worker = readInstance(bot.name, id)
+    if (!worker?.branch || worker.id !== id) throw new Error('Unknown integration worker.')
+    const receipt = this.integrationTarget(bot, worker, sha, true)
+    const scope = {
+      home: mantaHome(), botId: bot.id, folder: bot.folder, project: receipt.project, root: worker.projectPath,
+      worker: worker.workerName, id, branch: worker.branch, workdir: worker.workdir,
+      child: worker.placement === 'new-child'
+    }
+    const policy = await verifyLocalIntegration(scope, receipt)
+    const key = randomUUID()
+    const target = integrationIdentity(bot, worker, receipt)
+    this.homeIntegrations.set(key, { target, policy, expires: Date.now() + INTEGRATION_TTL })
+    setTimeout(() => this.homeIntegrations.delete(key), INTEGRATION_TTL).unref()
+    try {
+      await deliver(text.trim() + '\n[Manta: delegate via worker.send to ' + id +
+        ' with this exact body: /integrate-local main ' + sha + ' approved:' + key + ']')
+    } catch (error) {
+      this.homeIntegrations.delete(key)
+      throw error
+    }
+  }
+
+  private integrationTarget(bot: BotDefinition, worker: WorkerInstance, sha: string, home: boolean): LocalCommitReceipt {
+    const receipt = worker.localCommit
+    const project = resolveBoundProject(bot)
+    if (!receipt || receipt.sha !== sha || worker.botId !== bot.id || worker.status === 'discarded' ||
+        !worker.branch || worker.effectivePlacement !== 'worktree' || project?.ref !== receipt.project ||
+        project.path !== worker.projectPath || (home && (worker.chat.kind !== 'home' || worker.parentWorkerId))) {
+      throw new Error('Expected /integrate-local main <full SHA of this worker’s latest host commit>.')
+    }
+    if (this.liveTaskOf(bot.name, worker) || worker.queuedBriefs?.length ||
+        this.pendingGateFor(bot.name, worker.id) || this.unconsumedGateFor(bot.name, worker.id)) {
+      throw new Error('Integration requires an idle worker with no outstanding decisions or messages.')
+    }
+    return receipt
+  }
+
+  private startIntegration(
+    bot: BotDefinition, worker: WorkerInstance, workerId: string, spec: string, home = false
+  ): DispatchSummary {
+    const match = /^\/integrate-local main ([0-9a-f]{40}(?:[0-9a-f]{24})?)(?: approved:([0-9a-f-]{36}))?$/.exec(spec)
+    if (!match || worker.id !== workerId || (!home && match[2])) {
+      throw new Error('Expected /integrate-local main <full SHA of this worker’s latest host commit>.')
+    }
+    const [, sha, key] = match
+    // Consume before any async work. An invalid reference must never fall
+    // back to a fresh question, even after expiry or process restart.
+    const grant = this.homeIntegrations.get(key)
+    if (key) this.homeIntegrations.delete(key)
+    const receipt = this.integrationTarget(bot, worker, sha, home)
+    if (key && (!grant || grant.expires <= Date.now() || grant.target !== integrationIdentity(bot, worker, receipt))) {
+      throw new Error('Invalid, expired or consumed home approval.')
+    }
+    const def = this.resolveWorkerDef(bot, worker.workerName)
+    this.assertCapacity(bot, worker.depth)
+    worker.status = 'running'
+    writeInstance(worker)
+    return this.beginTask(bot, def, worker, '/integrate-local main ' + sha, undefined, {
+      sentBy: home ? 'bot' : 'owner',
+      integration: { receipt, ask: home && !grant, expires: grant?.expires ?? Date.now() + INTEGRATION_TTL, policy: grant?.policy }
     })
   }
 
@@ -3038,8 +3239,11 @@ export class WorkerManager {
       )
     }
     const spec = this.validateTask(text)
+    if (spec.startsWith('/integrate-local')) {
+      return { queued: false, task: this.startIntegration(bot, worker, workerId, spec) }
+    }
     if (this.liveTaskOf(bot.name, worker) || this.pendingGateFor(bot.name, workerId) ||
-        worker.queuedBriefs?.length) {
+        worker.queuedBriefs?.length || this.decisions(bot, worker).length) {
       worker.queuedBriefs = [
         ...(worker.queuedBriefs ?? []),
         { text: spec, at: new Date().toISOString() }
@@ -3061,7 +3265,9 @@ export class WorkerManager {
    */
   drainQueuedBriefs(bot: BotDefinition, workerId: string): void {
     const worker = readInstance(bot.name, workerId)
-    if (!worker || !(worker.queuedBriefs?.length)) return
+    if (this.disposing || !worker || worker.id !== workerId || worker.stopped || worker.botId !== bot.id) return
+    const decisions = this.decisions(bot, worker)
+    if (!worker.queuedBriefs?.length && !decisions.length) return
     if (worker.status === 'discarded') {
       // Teardown already settled everything this worker had; the
       // queued words have nowhere to go and do not outlive it.
@@ -3069,7 +3275,12 @@ export class WorkerManager {
       writeInstance(worker)
       return
     }
-    if (this.liveTaskOf(bot.name, worker)) return
+    const run = worker.latestTaskId && this.liveRuns.get(this.key(bot.name, worker.latestTaskId))
+    if (run) {
+      if (decisions.length && run.botId === bot.id) this.steerDecisions(bot, worker, run)
+      return
+    }
+    if (this.liveTaskOf(bot.name, worker) || (decisions.length && bot.paused)) return
     if (this.pendingGateFor(bot.name, worker.id)) return
     if (this.admissionError(bot, worker.depth)) {
       const waiting = this.waitingBriefs.get(bot.id) ?? new Set<string>()
@@ -3077,6 +3288,28 @@ export class WorkerManager {
       this.waitingBriefs.set(bot.id, waiting)
       return
     }
+    if (decisions.length) {
+      const source = readRecord(bot.name, worker.latestTaskId!)
+      if (!source || source.id !== worker.latestTaskId || source.botId !== bot.id ||
+          source.workerId !== worker.id || source.discarded || source.worktreeCleaned ||
+          (source.status !== 'done' && !source.interruptedByRestart) ||
+          source.projectPath !== worker.projectPath || source.workdir !== worker.workdir ||
+          resolveBoundProject(bot)?.path !== worker.projectPath) return
+      if (worker.workerName !== DEFAULT_WORKER_NAME &&
+          !bot.workers.some(candidate => candidate.name === worker.workerName)) return
+      const def = this.resolveWorkerDef(bot, worker.workerName)
+      if (def.agent !== source.agent || def.account !== source.account) return
+      // A decision is never an approval or permission upgrade.
+      const permissionMode = def.permissionMode === source.permissionMode ? def.permissionMode : 'ask'
+      if (source.sessionId) worker.sessionId = source.sessionId
+      const brief = decisions.map(decisionText).join('\n') +
+        '\nContinue the original task from its current state. Do not repeat completed work.\n\n' + source.task
+      this.beginTask(bot, { ...def, permissionMode }, worker, source.task, undefined, {
+        decisions, briefOverride: brief
+      })
+      return
+    }
+    if (!worker.queuedBriefs?.length) return
     const [next, ...rest] = worker.queuedBriefs
     worker.queuedBriefs = rest
     worker.status = 'running'
@@ -3123,7 +3356,9 @@ export class WorkerManager {
     lineage: {
       coordinator?: string
       retryOf?: string
+      integration?: IntegrationRequest
       gateResolution?: DecisionGate
+      decisions?: DecisionGate[]
       /** A post-restart continuation (batch L): the brief override carries the interruption note. */
       restartContinuation?: boolean
       briefOverride?: string
@@ -3132,11 +3367,6 @@ export class WorkerManager {
     } = {}
   ): DispatchSummary {
     this.assertCapacity(bot, worker.depth)
-    // Decision gates (batch K): a pending gate on this worker blocks
-    // the brief outright — the decision comes first. A resolved,
-    // not-yet-consumed gate delivers its resolution in front of the
-    // brief instead. A gate's own held task (gateResolution) skips
-    // both: its resolution IS the delivery.
     let brief = spec
     if (lineage.briefOverride !== undefined) {
       brief = lineage.briefOverride
@@ -3153,13 +3383,8 @@ export class WorkerManager {
             'Resolve the gate first (gate-resolve); the worker takes no new task until then.'
         )
       }
-      const decided = this.unconsumedGateFor(bot.name, worker.id)
-      if (decided?.resolution) {
-        brief =
-          `[Decision gate resolved: "${decided.question}" → ${decided.resolution}]\n\n` +
-          spec
-        decided.consumedAt = new Date().toISOString()
-        writeGate(decided)
+      if (this.decisions(bot, worker).length) {
+        throw new Error('Worker is waiting for decision delivery.')
       }
     }
     const record: DispatchRecord = {
@@ -3182,6 +3407,7 @@ export class WorkerManager {
       depth: worker.depth ?? 1,
       ...(worker.parentWorkerId ? { parentWorkerId: worker.parentWorkerId } : {}),
       ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
+      ...(lineage.integration ? { localIntegration: true as const } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
       ...(lineage.sentBy ? { sentBy: lineage.sentBy } : {}),
@@ -3189,7 +3415,19 @@ export class WorkerManager {
       status: 'running',
       createdAt: new Date().toISOString()
     }
+    if (lineage.decisions) {
+      record.gateIds = lineage.decisions.map(gate => gate.id)
+      for (const gate of lineage.decisions) {
+        gate.deliveryTaskId = record.id
+        writeGate(gate)
+      }
+    }
+    record.permissionMode = def.permissionMode
     writeRecord(record)
+    worker.latestTaskId = record.id
+    worker.status = 'running'
+    delete worker.stopped
+    writeInstance(worker)
     journalWorkerLine(bot.name, {
       role: 'worker',
       text: spec,
@@ -3232,7 +3470,7 @@ export class WorkerManager {
     } catch {
       // A failing host hook must not break the run it announces.
     }
-    void this.runTask(bot, def, worker, record, modelOverride, run, brief).finally(
+    void this.runTask(bot, def, worker, record, modelOverride, run, brief, lineage.decisions, lineage.integration).finally(
       () => {
         this.liveRuns.delete(this.key(bot.name, record.id))
         markSettled()
@@ -3255,7 +3493,9 @@ export class WorkerManager {
     modelOverride: string | null | undefined,
     run: LiveRun,
     /** The brief the agent reads: the spec, with any gate resolution in front. */
-    brief: string
+    brief: string,
+    decisions: DecisionGate[] = [],
+    integration?: IntegrationRequest
   ): Promise<void> {
     const { control } = run
     let occupied: string | undefined
@@ -3304,7 +3544,9 @@ export class WorkerManager {
         record.repoRoot = root
         record.effectivePlacement = 'worktree'
         // Tree preparation awaits Git. Owner messages may already be on disk.
-        worker.queuedBriefs = readInstance(bot.name, worker.id)?.queuedBriefs
+        const fresh = readInstance(bot.name, worker.id)
+        worker.queuedBriefs = fresh?.queuedBriefs
+        worker.stopped = fresh?.stopped
         writeInstance(worker)
         writeRecord(record)
         this.emit(record)
@@ -3324,7 +3566,7 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      if (project.env || project.secrets) {
+      if (!integration && (project.env || project.secrets)) {
         const resolved = await resolveProjectEnv(project)
         projectEnv = resolved.env
         for (const note of resolved.notes) {
@@ -3337,15 +3579,33 @@ export class WorkerManager {
           })
         }
       }
-      const ticket = root && record.branch && project.path === root && worker.botId === bot.id
-        ? await offerLocalCommit({
+      if ((def.agent === 'opencode-go' || worker.agent === 'opencode-go') &&
+          (def.account !== worker.account || def.agent !== worker.agent)) {
+        throw new Error('OpenCode account changed. Start a new worker.')
+      }
+      const active = () => {
+        const current = getBotById(bot.id)
+        const bound = current && resolveBoundProject(current)
+        return !control.interrupted && bound?.ref === project.ref && bound.path === root &&
+          this.liveRuns.get(this.key(bot.name, record.id))?.control === control
+      }
+      const scope = root && record.branch && project.path === root && worker.botId === bot.id
+        ? {
             home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
             worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
             child: worker.placement === 'new-child',
             secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)
-          })
+          }
         : undefined
-      const text = await runWorkerOnce({
+      if (integration && !scope) throw new Error('Integration requires the original repository.')
+      const ticket = scope && !integration
+        ? await offerLocalCommit(scope, receipt => { worker.localCommit = receipt })
+        : undefined
+      if (control.interrupted) throw new Error('Worker interrupted.')
+      const confirm = () => {
+        for (const gate of decisions) this.receipt(gate, record.id, true)
+      }
+      const runAgent = () => runWorkerOnce({
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
@@ -3358,8 +3618,12 @@ export class WorkerManager {
           }
           return run.permissionMode
         },
-        onCodexTurnStarted: () => {
+        onCodexTurnStarted: (steer) => {
+          record.permissionMode = run.permissionMode
           run.turnStarted = true
+          run.steer = steer
+          confirm()
+          this.steerDecisions(bot, worker, run)
           this.emit(record)
         },
         cwd: record.workdir,
@@ -3383,8 +3647,42 @@ export class WorkerManager {
       }).finally(() => {
         // Revoke the process identity before publishing results or running
         // the host-side commit. The task stays live until settlement ends.
+        run.steer = undefined
         control.coordinator = ''
       })
+      let text: string
+      if (integration && scope) {
+        const { receipt, expires } = integration
+        const valid = () => {
+          const current = getBotById(bot.id)
+          const latest = current && readInstance(current.name, worker.id)
+          return Date.now() < expires && active() && !!current && !current.paused &&
+            !!latest?.localCommit && latest.status === 'running' &&
+            integrationIdentity(current, latest, latest.localCommit) === integrationIdentity(bot, worker, receipt)
+        }
+        let policy = integration.policy
+        if (integration.ask) {
+          policy = await verifyLocalIntegration(scope, receipt)
+          if (!valid()) throw new Error('Integration request expired or changed.')
+          const timer = setTimeout(() => this.settlePromptsForTask(bot.name, record.id), expires - Date.now())
+          try {
+            const decision = await this.promptChannel(bot, worker, record, run).approval({
+              toolName: t('ローカル統合（今回のみ）'),
+              summary: [
+                t('main を 1 コミットだけ fast-forward します。push は行いません。'),
+                JSON.stringify(scope.root), scope.branch, 'main ' + receipt.base + ' → ' + receipt.sha
+              ].join('\n'),
+              detail: receipt.files.join('\n')
+            })
+            if (decision !== 'allow') throw new Error('Local integration denied, cancelled or expired.')
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+        text = await integrateLocalCommit(scope, receipt, valid, policy)
+      } else {
+        text = await runAgent()
+      }
       if (control.interrupted) {
         // The run returned text after its interrupt landed (a graceful
         // provider stop): the interrupt still owns the outcome.
@@ -3393,12 +3691,8 @@ export class WorkerManager {
           { kind: 'unknown' }
         )
       }
-      const result = ticket ? (await ticket.finish(text, () => {
-        const current = getBotById(bot.id)
-        const bound = current && resolveBoundProject(current)
-        return !control.interrupted && bound?.ref === project.ref && bound.path === root &&
-          this.liveRuns.get(this.key(bot.name, record.id))?.control === control
-      })).trim() : text.trim()
+      if (def.agent !== 'codex') confirm()
+      const result = ticket ? (await ticket.finish(text, active)).trim() : text.trim()
       record.status = 'done'
       record.finishedAt = new Date().toISOString()
       if (result.length <= RESULT_INLINE_CAP) {
@@ -3424,6 +3718,7 @@ export class WorkerManager {
       record.status = 'failed'
       record.finishedAt = new Date().toISOString()
       if (control.interrupted) {
+        if (this.disposing) record.interruptedByRestart = true
         record.errorMessage = control.interruptMessage ?? 'Worker run interrupted.'
         record.failure = { kind: 'unknown' }
       } else if (err instanceof WorkerFailure) {
@@ -3460,6 +3755,7 @@ export class WorkerManager {
       // silently drop the owner's words, so the queue is re-read
       // from disk and carried over before this write lands.
       const freshInstance = readInstance(bot.name, worker.id)
+      if (freshInstance?.stopped) worker.stopped = true
       if (freshInstance?.queuedBriefs?.length) {
         worker.queuedBriefs = freshInstance.queuedBriefs
       }
@@ -3535,6 +3831,7 @@ export class WorkerManager {
         this.emit(record)
       }
     }
+    if (this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) return
     if (worker.queuedBriefs?.length) {
       keep(t('所有者からの送信待ちのメッセージがあるため、作業ツリーを残しました。'))
       return
@@ -3768,7 +4065,7 @@ export class WorkerManager {
       // task settled (or was settled stale) while the app was down,
       // so the drain that would have started them never ran.
       for (const worker of listInstanceRecords(bot.name)) {
-        if (worker.queuedBriefs?.length) {
+        if (worker.queuedBriefs?.length || this.decisions(bot, worker).length) {
           try {
             this.drainQueuedBriefs(bot, worker.id)
           } catch {
@@ -3781,11 +4078,18 @@ export class WorkerManager {
 
   /** Continue one interrupted task, or leave it for the stale settle. */
   private resumeOneInterrupted(bot: BotDefinition, record: DispatchRecord): void {
-    if (record.restartContinuation || record.restartClaimedAt) return
-    if (bot.paused) return
+    if (record.localIntegration || record.restartClaimedAt) return
     if (!record.workerId) return
     const worker = readInstance(bot.name, record.workerId)
     if (!worker || worker.status === 'discarded') return
+    if (worker.stopped || (worker.latestTaskId && worker.latestTaskId !== record.id)) return
+    if (this.decisions(bot, worker).length || this.pendingGateFor(bot.name, worker.id)?.taskId === record.id) {
+      // This dispatch has no live provider. Let the decision continuation
+      // take the restart slot instead of resuming the original without it.
+      this.settleStaleTask(bot.name, record)
+      return
+    }
+    if (bot.paused || record.restartContinuation || record.gateIds?.length) return
     if (!worker.sessionId && !record.sessionId) return
     if (!existsSync(worker.workdir)) return
     if (this.pendingGateFor(bot.name, worker.id)) return
@@ -3875,6 +4179,8 @@ export class WorkerManager {
       throw new Error(`Worker ${workerId} was already discarded.`)
     }
     const liveTask = this.liveTaskOf(botName, worker)
+    worker.stopped = true
+    writeInstance(worker)
     if (liveTask) {
       await this.interruptLiveTask(botName, liveTask, 'Stopped.')
       // Re-read past the settle's own instance write (see sendToWorker).
@@ -3914,6 +4220,8 @@ export class WorkerManager {
       throw new Error(`Worker ${workerId} was already discarded.`)
     }
     const liveTask = this.liveTaskOf(botName, worker)
+    worker.stopped = true
+    writeInstance(worker)
     if (liveTask) {
       await this.interruptLiveTask(botName, liveTask, 'Released.')
       worker = readInstance(botName, workerId) ?? worker
@@ -3958,10 +4266,12 @@ export class WorkerManager {
     if (!worker) throw new Error(`Unknown worker: ${workerId}`)
     if (worker.status === 'discarded') return this.toWorkerSummary(worker)
     const liveTask = this.liveTaskOf(botName, worker)
+    if (liveTask && !options.interruptLive) {
+      throw new Error('The worker is still running; wait for it to finish before discarding.')
+    }
+    worker.stopped = true
+    writeInstance(worker)
     if (liveTask) {
-      if (!options.interruptLive) {
-        throw new Error('The worker is still running; wait for it to finish before discarding.')
-      }
       await this.interruptLiveTask(botName, liveTask, 'Discarded while running.')
       // Re-read past the settle's own instance write (see sendToWorker).
       worker = readInstance(botName, workerId) ?? worker
@@ -4096,6 +4406,24 @@ export class WorkerManager {
     }
   }
 
+  private settleStaleTask(botName: string, record: DispatchRecord): void {
+    record.status = 'failed'
+    record.finishedAt = new Date().toISOString()
+    record.interruptedByRestart = true
+    record.errorMessage = t('アプリの再起動で中断されました。')
+    record.failure = { kind: 'unknown' }
+    writeRecord(record)
+    journalWorkerLine(botName, {
+      role: 'worker',
+      text: record.errorMessage,
+      dispatchId: record.id,
+      ...(record.workerId ? { workerId: record.workerId } : {}),
+      workerStatus: 'failed',
+      at: record.finishedAt
+    })
+    this.emit(record)
+  }
+
   /**
    * Settle task records still marked `running` that this process is
    * not running: an app restart interrupted them, so they fail once,
@@ -4110,20 +4438,7 @@ export class WorkerManager {
       if (!record) continue
       if (record.status !== 'running') continue
       if (this.liveRuns.has(this.key(botName, record.id))) continue
-      record.status = 'failed'
-      record.finishedAt = new Date().toISOString()
-      record.errorMessage = t('アプリの再起動で中断されました。')
-      record.failure = { kind: 'unknown' }
-      writeRecord(record)
-      journalWorkerLine(botName, {
-        role: 'worker',
-        text: record.errorMessage,
-        dispatchId: record.id,
-        ...(record.workerId ? { workerId: record.workerId } : {}),
-        workerStatus: 'failed',
-        at: record.finishedAt
-      })
-      this.emit(record)
+      this.settleStaleTask(botName, record)
     }
     // A stale settle can free a worker whose owner briefs were
     // queued behind the lost run (batch AF): start the head brief.
@@ -4172,20 +4487,7 @@ export class WorkerManager {
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     for (const record of records) {
       if (record.status === 'running' && !this.liveRuns.has(this.key(botName, record.id))) {
-        record.status = 'failed'
-        record.finishedAt = new Date().toISOString()
-        record.errorMessage = t('アプリの再起動で中断されました。')
-        record.failure = { kind: 'unknown' }
-        writeRecord(record)
-        journalWorkerLine(botName, {
-          role: 'worker',
-          text: record.errorMessage,
-          dispatchId: record.id,
-          ...(record.workerId ? { workerId: record.workerId } : {}),
-          workerStatus: 'failed',
-          at: record.finishedAt
-        })
-        this.emit(record)
+        this.settleStaleTask(botName, record)
       }
     }
     const summaries = [...records.map(toSummary), ...markers]
@@ -4237,6 +4539,7 @@ export class WorkerManager {
 
   /** Kill live runs' process trees at app quit; records settle on next launch. */
   disposeAll(): void {
+    this.disposing = true
     for (const run of this.liveRuns.values()) {
       run.control.interrupt('App is quitting.')
     }

@@ -1,3 +1,6 @@
+import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
+import { ASCII_CONTROLS } from './ascii-controls'
+import { BOT_MASCOT_IDS } from '../shared/bot-mascots'
 import { validWorkerLimit, type WorkerLimit } from '../shared/worker-limits'
 import { isGoModel } from './opencode-go'
 import { createHash, randomUUID } from 'node:crypto'
@@ -19,6 +22,7 @@ import {
   accountDir,
   accountEnv,
   accountExists,
+  canUseAccount,
   createAccount,
   createAutoAccount,
   isValidAccountName,
@@ -366,7 +370,8 @@ export interface CreateBotInput {
   permissionMode: PermissionChoice
   /**
    * Existing account name to use, or a new name to create on the spot.
-   * Omit it for the creation flow's "new login" choice: the app then
+   * OpenCode Go defaults to the CLI store. GO_CREATE requests a fresh
+   * isolated login. For other agents, omit it for the creation flow's "new login" choice: the app then
    * allocates and creates a fresh account for the provider itself
    * (accounts.ts createAutoAccount), so the owner never has to invent
    * an account name to make a bot.
@@ -689,7 +694,7 @@ export function botCliEnv(bot: BotDefinition): Record<string, string> {
  * an exact match, so "Test" and "test" are two different bots.
  * Creation, rename and proposals all store the trimmed name.
  */
-const NAME_FORBIDDEN_RE = /[/\\\u0000-\u001f\u007f-\u009f]/
+const NAME_FORBIDDEN_RE = /[/\\\p{Cc}]/u
 
 export function isValidBotName(name: string): boolean {
   if (typeof name !== 'string') return false
@@ -1002,34 +1007,6 @@ export function listBots(): BotDefinition[] {
 }
 
 /**
- * Orca's pickable bot mascots (shared/bots/bot-avatar.ts's
- * BOT_MASCOT_IDS): the faces the avatar picker offers. S2 is retired
- * from the pickable set but stays a valid stored value — a bot that
- * already wears it keeps it.
- */
-export const BOT_MASCOT_IDS = [
-  'A1',
-  'B1',
-  'D1',
-  'E1',
-  'F1',
-  'G1',
-  'H1',
-  'H2',
-  'I1',
-  'J1',
-  'K2',
-  'L2',
-  'M1',
-  'N1',
-  'O1',
-  'P3',
-  'Q1',
-  'R3',
-  'T1'
-]
-
-/**
  * Whether a value is a usable bot avatar: null (the initial tile),
  * `mascot:<id>` for a pickable mascot or the retired S2, or
  * `upload:<version>` with a non-empty version.
@@ -1039,7 +1016,7 @@ export function isBotAvatarValue(value: unknown): value is string | null {
   if (typeof value !== 'string') return false
   if (value.startsWith('mascot:')) {
     const id = value.slice('mascot:'.length)
-    return BOT_MASCOT_IDS.includes(id) || id === 'S2'
+    return BOT_MASCOT_IDS.some((candidate) => candidate === id) || id === 'S2'
   }
   if (value.startsWith('upload:')) return value.length > 'upload:'.length
   return false
@@ -1127,8 +1104,11 @@ export function createBot(input: CreateBotInput): BotDefinition {
   // record is still created explicitly, here, before the bot that
   // references it; only the naming moved from the owner to the app.
   const model = validateModelId(input.model, input.agent)
-  let accountName = input.account
-  if (accountName !== undefined && !isValidAccountName(accountName)) {
+  const go = input.agent === 'opencode-go'
+  let accountName = go ? (input.account ?? GO_SYSTEM) : input.account
+  if (go && accountName === GO_CREATE) accountName = undefined
+  const unmanaged = go && accountName === GO_SYSTEM
+  if (!unmanaged && accountName !== undefined && !isValidAccountName(accountName)) {
     throw new Error(
       'Choose an account for this bot: an existing account name, or a new name to create one'
     )
@@ -1154,7 +1134,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder = `${slug}-${suffix}`
   }
   const dir = botFolderPath(folder)
-  if (!accountExists(input.agent, accountName)) {
+  if (!unmanaged && !accountExists(input.agent, accountName)) {
     createAccount({ provider: input.agent, name: accountName })
   }
   const existing = listBots()
@@ -1252,7 +1232,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
 export function updateBotAccount(name: string, accountName: string): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  if (!accountExists(bot.agent, accountName)) {
+  if (!canUseAccount(bot.agent, accountName)) {
     throw new Error(`Unknown account: ${bot.agent}/${accountName}`)
   }
   bot.account = accountName
@@ -1395,7 +1375,7 @@ export function validateModelId(model: string | null | undefined, agent?: AgentK
   if (agent === 'opencode-go' && trimmed && !isGoModel(trimmed)) {
     throw new Error('OpenCode Go requires opencode-go/<model-id>')
   }
-  if (trimmed && (trimmed.length > 200 || /[\s\u0000-\u001f\u007f]/.test(trimmed))) {
+  if (trimmed && (trimmed.length > 200 || /\s/.test(trimmed) || trimmed.search(ASCII_CONTROLS) !== -1)) {
     throw new Error(
       'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
     )
@@ -1440,7 +1420,7 @@ export function updateBotWorkers(
     ) {
       throw new Error(`Unknown agent for worker ${entry.name}: ${String(entry.agent)}`)
     }
-    if (!entry.account || !accountExists(entry.agent, entry.account)) {
+    if (!entry.account || !canUseAccount(entry.agent, entry.account)) {
       throw new Error(`Unknown account: ${entry.agent}/${entry.account ?? ''}`)
     }
     workers.push({

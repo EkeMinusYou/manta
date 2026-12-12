@@ -1,1 +1,1 @@
-{"compilerOptions":{"composite":true,"module":"ESNext","moduleResolution":"bundler","skipLibCheck":true,"strict":true,"target":"ES2022","types":["node"]},"include":["electron.vite.config.*","src/main/**/*","src/preload/**/*","src/shared/**/*"]}
+{"compilerOptions":{"composite":true,"tsBuildInfoFile":"./node_modules/.cache/tsconfig.node.tsbuildinfo","module":"ESNext","moduleResolution":"bundler","skipLibCheck":true,"strict":true,"target":"ES2022","types":["node"]},"include":["electron.vite.config.*","src/main/**/*","src/preload/**/*","src/shared/**/*"]}

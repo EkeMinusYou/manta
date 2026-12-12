@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic } from './accounts'
 import { accountExists } from './accounts'
+import { GO_CREATE } from '../shared/opencode-account'
 import {
   createBot,
   getBot,
@@ -235,7 +236,9 @@ export class ProposalManager {
       name: proposal.name,
       agent: proposal.agent,
       permissionMode: proposal.permissionMode,
-      ...(proposal.account ? { account: proposal.account } : {}),
+      // The approval card explicitly promises a new login when omitted.
+      ...(proposal.account ? { account: proposal.account }
+        : proposal.agent === 'opencode-go' ? { account: GO_CREATE } : {}),
       ...(proposal.purpose ? { purpose: proposal.purpose } : {})
     })
     proposal.status = 'created'

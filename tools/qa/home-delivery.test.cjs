@@ -15,16 +15,19 @@ const text = '[Manta: worker "default" (wk-1) settled task task-1 — done.]\nRe
 const at = '2026-12-12T01:53:00.000Z'
 const worker = { text, workerWakeId: 'wk-1', workerWakeName: 'default', turnId: 'turn1', at }
 function project(inputs, live) {
-  const rows = []
-  for (const input of inputs) appendDelivery(rows, input, live)
+  let rows = []
+  for (const input of inputs) {
+    if (live) rows = [...rows]
+    appendDelivery(rows, input)
+  }
   return rows
 }
 
-test('same-turn worker delivery folds once, including the live assistant slot', () => {
+test('same-turn worker delivery folds once without empty assistant rows', () => {
   const inputs = [worker, { ...worker, workerWakeName: 'other', text: 'short pointer' }]
   const live = project(inputs, true)
   const history = project(inputs, false)
-  assert.deepEqual(live, [...history, { kind: 'message', role: 'assistant', text: '' }])
+  assert.deepEqual(live, history)
   assert.equal(history.length, 1)
   assert.deepEqual(history[0].notice.names, ['default', 'other'])
   assert.equal(history[0].text, text + '\nshort pointer')
@@ -45,6 +48,7 @@ test('user text, including identical steered pastes, remains the owner’s', () 
       { text: 'host', hostTurn: 'import-update' },
       { text: 'plain' }
     ], live)
+    assert.equal(rows.some(row => row.role === 'assistant'), false)
     assert.deepEqual(sentPromptsFromItems(rows), [text, 'plain'])
     assert.deepEqual(rows.filter(r => r.notice).map(r => r.notice.kind),
       ['worker', 'worker', 'item', 'schedule', 'continue'])
@@ -117,6 +121,7 @@ test('actual session delivery keeps both reports and the owner input across relo
   const history = loadHomeHistory(name).filter(row => row.role === 'user')
   assert.deepEqual(history.map(row => row.text), ['report 1', 'report 2', text])
   for (const rows of [project(events, true), project(history, false)]) {
+    assert.equal(rows.some(row => row.role === 'assistant'), false)
     assert.deepEqual(sentPromptsFromItems(rows), [text])
     assert.equal(rows.filter(row => row.notice).length, sent.length - 1)
   }

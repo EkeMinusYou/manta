@@ -296,7 +296,7 @@ const SECRET_LINE =
 const SECRET_SHAPE =
   /\b(sk-[\w-]{8,}|sk-ant-[\w-]{8,}|xox[abprse]-[\w-]{8,}|xapp-[\w-]{8,}|gh[opsu]_[\w]{8,}|github_pat_\w{8,}|AKIA[0-9A-Z]{12,}|AIza[\w-]{20,}|tvly-[\w-]{8,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,})/
 // A URL's query and sign-in part (user:pass@) often carry its key, as MCP addresses do.
-const URL_QUERY = /\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/@\"'`<>]+@)?([^\s?#\"'`<>]*)\?[^\s#\"'`<>]*/gi
+const URL_QUERY = /\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/@"'`<>]+@)?([^\s?#"'`<>]*)\?[^\s#"'`<>]*/gi
 const KEY_BLOCK_START = /-----BEGIN [A-Z0-9 ]+-----/
 const KEY_BLOCK_END = /-----END [A-Z0-9 ]+-----/
 

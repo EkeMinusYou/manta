@@ -1,7 +1,7 @@
-import { goSignedIn } from './opencode-go'
+import { goStatus } from './opencode-go'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { accountDir, listAccounts } from './accounts'
+import { accountDir, goAccountHome, listAccounts } from './accounts'
 import { agyMethodIdentityEmail, agyMethodLoggedIn } from './agy-auth'
 import { agyKeychainHoldsAgyItem, readAgyKeychainCredential } from './agy-keychain'
 import type { AgentKind } from './bots'
@@ -10,6 +10,7 @@ import { stripBom } from '../shared/text-truncate'
 
 export interface LoginStatus {
   loggedIn: boolean
+  goCredential?: 'console' | 'key'
 }
 
 const NOT_LOGGED_IN: LoginStatus = { loggedIn: false }
@@ -253,7 +254,7 @@ export async function getLoginStatus(
     case 'codex':
       return codexStatus(dir)
     case 'opencode-go':
-      return { loggedIn: await goSignedIn(dir) }
+      return goStatus(goAccountHome(accountName))
     case 'antigravity': {
       // A method account (batch L, F9 — Gemini API key / Agent
       // Platform) is judged by its own store, not the OAuth token

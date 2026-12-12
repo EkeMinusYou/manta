@@ -1,3 +1,4 @@
+import { ASCII_CONTROLS } from './ascii-controls'
 import { t } from './i18n'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
@@ -1142,7 +1143,7 @@ function classifyAgyFailure(output: string): AgyFailureKind | null {
 /** One bounded line of agy's error text, safe to show (Orca's formatAgyErrorForDisplay). */
 function formatAgyErrorForDisplay(text: string): string | null {
   const line = text
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(ASCII_CONTROLS, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/(^|[\s@])[^\s@]+@[^\s@]+\.[^\s@]+/g, '$1[email]')

@@ -179,33 +179,6 @@ function readJsonStringEnd(text: string, start: number): number | null {
   return null
 }
 
-function skipJsonContainer(text: string, start: number): number | null {
-  const stack: string[] = []
-  let cursor = start
-  while (cursor < text.length) {
-    const char = text[cursor]
-    if (char === '"') {
-      const end = readJsonStringEnd(text, cursor)
-      if (end === null) return null
-      cursor = end
-      continue
-    }
-    if (char === '{' || char === '[') {
-      stack.push(char === '{' ? '}' : ']')
-      cursor += 1
-      continue
-    }
-    if (char === '}' || char === ']') {
-      if (stack.pop() !== char) return null
-      cursor += 1
-      if (stack.length === 0) return cursor
-      continue
-    }
-    cursor += 1
-  }
-  return null
-}
-
 function skipJsonLiteral(text: string, start: number): number | null {
   for (const literal of ['true', 'false', 'null'] as const) {
     if (!text.startsWith(literal, start)) continue

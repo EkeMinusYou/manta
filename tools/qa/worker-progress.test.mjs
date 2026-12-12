@@ -65,7 +65,7 @@ test('missed completion and stale × reconcile only the old dispatch, live × st
   assert.equal(control.interruptMessage, 'Stopped.')
   const { updatedAt, ...closed } = JSON.parse(readFileSync(instance))
   assert.ok(updatedAt)
-  assert.deepEqual(closed, { ...worker, status: 'closed' })
+  assert.deepEqual(closed, { ...worker, status: 'closed', stopped: true })
   assert.equal((await manager.dispatchProgress('bot', old.id, 'check')).resultText, 'report')
 })
 
@@ -81,6 +81,7 @@ test('owner follow-ups wait for active work and gates, then drain in order', asy
   const bot = { name: 'follow', id: 'follow' }
   const folder = join(home, 'bots', bot.name)
   for (const sub of ['dispatches', 'workers']) mkdirSync(join(folder, sub), { recursive: true })
+  writeFileSync(join(folder, 'bot.json'), JSON.stringify({ ...bot, agent: 'codex', account: 'fixture' }))
   const worker = { id: 'wk', botName: bot.name, botId: bot.id, workdir: folder, workerName: 'default', status: 'running' }
   const instance = join(folder, 'workers', 'wk.json')
   writeFileSync(instance, JSON.stringify(worker))

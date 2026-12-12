@@ -9,4 +9,4 @@ src/**/*.js
 src/main/**/*.d.ts
 src/shared/**/*.d.ts
 src/preload/**/*.d.ts
-*.tsbuildinfo
+/index.js

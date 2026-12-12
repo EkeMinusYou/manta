@@ -11,7 +11,6 @@
 // known yet) — they stay lazy accessors instead.
 import { useSyncExternalStore } from 'react'
 import {
-  resolveLocale,
   translate,
   type Locale,
   type LocaleVars
@@ -54,14 +53,6 @@ export function isDefaultSideChatTitle(title: string): boolean {
       .join('\\d+')
     return new RegExp(`^${pattern}$`).test(title)
   })
-}
-
-/** Resolve the startup locale from the stored setting + OS locale. */
-export function initialLocale(
-  setting: 'system' | Locale,
-  systemLocale: string | null | undefined
-): Locale {
-  return resolveLocale(setting, systemLocale)
 }
 
 /** Translate a catalog key with the current locale. */

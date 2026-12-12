@@ -31,7 +31,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { GO_DEFAULT, goListing, isGoModel } from './opencode-go'
-import { accountDir, accountEnv } from './accounts'
+import { goAccountHome, accountEnv } from './accounts'
 import { AcpPeer } from './acp'
 import { resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychainSync } from './agy-keychain'
@@ -252,7 +252,7 @@ async function probeAgyModels(account: string): Promise<ModelOption[] | null> {
 
 async function probe(provider: AgentKind, account: string): Promise<ResolvedModels> {
   if (provider === 'opencode-go') {
-    const lines = await goListing(accountDir(provider, account), ['models'])
+    const lines = await goListing(goAccountHome(account), ['models'])
     const models = lines.filter(isGoModel).map(id => ({ id, label: id, isDefault: id === GO_DEFAULT }))
     return { models, source: models.length ? 'live' : 'session', probedAt: Date.now() }
   }
@@ -288,7 +288,7 @@ export function resolveAccountModels(
   if (pending && !opts?.force) return pending
   const run = probe(provider, account)
     .then((result) => {
-      cache.set(key, result)
+      if (inflight.get(key) === run) cache.set(key, result)
       return result
     })
     .finally(() => {
@@ -309,5 +309,6 @@ export function peekResolvedModels(provider: AgentKind, account: string): Resolv
 
 /** Drop a cached resolution (an account's login state changed). */
 export function invalidateAccountModels(provider: AgentKind, account: string): void {
+  inflight.delete(cacheKey(provider, account))
   cache.delete(cacheKey(provider, account))
 }

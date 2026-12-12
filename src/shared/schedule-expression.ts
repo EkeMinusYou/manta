@@ -35,6 +35,9 @@ export function scheduleExpressionShape(expression: string): ScheduleExpressionS
  */
 export function isExpressionPrecheckError(error: string): boolean {
   return (
+    // In the custom editor this is the parser rejecting the trigger
+    // before strict expression validation.
+    error.startsWith('Invalid schedule trigger:') ||
     error.startsWith('Invalid schedule expression:') ||
     error.startsWith('Schedule expression can never occur:') ||
     error.startsWith('Schedule expression has a part the scheduler does not run:')

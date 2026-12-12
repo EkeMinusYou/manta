@@ -407,3 +407,77 @@ test('explicit steer during a batch follows its receipts without waiting for tur
   assert.deepEqual(sent, ['one','two','next'])
   assert.deepEqual(f.queued(), [])
 })
+
+function notification(name, origin = {worker:{id:'wk',name:'default',taskId:'task'}}) {
+  const f = fixture(name)
+  f.state.busy = false
+  f.manager.send(f.bot, 'report', origin)
+  return f
+}
+
+test('ordinary Enter joins a worker wake once, then queues behind the real owner response', async () => {
+  const f = notification('wake-owner')
+  const calls = []
+  const ack = Promise.withResolvers()
+  f.session.peer = {call(method,params) { calls.push([method,params]); return ack.promise }}
+  const image = staged(f.bot,'photo.png','image/png')
+  f.manager.send(f.bot,'owner',{attachments:[image]})
+  f.manager.send(f.bot,'next')
+  f.manager.send(f.bot,'another report',{worker:{id:'other',name:'default'}})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0][0],'turn/steer')
+  assert.equal(calls[0][1].input[1].path,image.path)
+  assert.deepEqual(f.sent,['report'])
+  ack.resolve()
+  await f.state.pendingBatch.promise
+  assert.deepEqual(f.users().map(e=>e.text),['report','owner'])
+  assert.equal(f.users()[0].turnId,f.users()[1].turnId)
+  assert.deepEqual(f.users()[1].attachments,['photo.png'])
+  f.manager.send(f.bot,'third')
+  assert.deepEqual(f.queued().map(e=>e.text),['next','another report','third'])
+  assert.equal(calls.length,1)
+})
+
+test('a wake cannot overtake earlier mail, retry a refused steer, or replay a lost receipt', async () => {
+  const f = notification('wake-refusal',{item:{uid:'i',number:1,title:'item'}})
+  let attempts = 0
+  f.session.peer = {call:async()=>{ attempts++; throw new AcpRpcError(-32600,'refused') }}
+  f.manager.send(f.bot,'one')
+  await f.state.pendingBatch?.promise
+  f.manager.send(f.bot,'two')
+  assert.equal(attempts,1)
+  assert.deepEqual(f.queued().map(e=>e.text),['one','two'])
+  const g = notification('wake-unknown')
+  g.session.peer = {call:async()=>{throw new Error('lost')}}
+  g.manager.send(g.bot,'uncertain')
+  await g.state.pendingBatch?.promise
+  assert.equal(loadSendQueue(g.bot.name).held,true)
+  assert.deepEqual(g.queued().map(e=>e.text),['uncertain'])
+  const h = notification('wake-order')
+  h.session.peer = {call:()=>assert.fail('skipped the earlier report')}
+  h.manager.send(h.bot,'prior',{worker:{id:'other',name:'default'}})
+  h.manager.send(h.bot,'owner')
+  assert.deepEqual(h.queued().map(e=>e.text),['prior','owner'])
+})
+
+test('an owner already queued behind a wake joins it and a late receipt cannot replay the row', async () => {
+  const f = fixture('wake-race')
+  const ack = Promise.withResolvers()
+  let calls = 0
+  f.session.peer = {call(){ calls++; return ack.promise }}
+  f.manager.send(f.bot,'wake',{worker:{id:'one',name:'default'}})
+  f.manager.send(f.bot,'first')
+  f.manager.send(f.bot,'second')
+  f.state.busy = false
+  f.manager.dispatchNext(f.bot.name)
+  await Promise.resolve()
+  assert.equal(calls,1)
+  f.state.busy = false
+  f.manager.dispatchNext(f.bot.name)
+  assert.deepEqual(f.sent,['wake'])
+  ack.resolve()
+  await f.state.pendingBatch.promise
+  assert.deepEqual(f.sent,['wake','second'])
+  assert.deepEqual(f.users().map(e=>e.text),['wake','first','second'])
+  assert.deepEqual(f.queued(),[])
+})

@@ -241,6 +241,7 @@ import {
 } from '@shared/app-font'
 import { truncateGraphemes } from '@shared/text-truncate'
 import { chatFoldCounts, chatFoldKey, chatFoldSummary } from '@shared/chat-fold'
+import { GO_CREATE, GO_SYSTEM } from '@shared/opencode-account'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { workerLimitBounds, type WorkerLimit } from '@shared/worker-limits'
@@ -310,10 +311,8 @@ import {
 } from '@shared/panel-automations'
 import {
   LOOK_AROUND_EVERY_CHOICES,
-  SUGGESTION_LIMITS,
   lookAroundSupported,
   lookedDay,
-  suggestionLinkLabel,
   type LookAroundEvery
 } from '@shared/look-around'
 import {
@@ -1308,7 +1307,7 @@ function journalToChatItems(history: JournalMessage[]): ChatItem[] {
   const seenDispatches = new Set<string>()
   history.forEach((entry, index) => {
     if (entry.role === 'user') {
-      appendDelivery(items, entry, false)
+      appendDelivery(items, entry)
     } else if (entry.role === 'tool') {
       items.push({
         kind: 'tool',
@@ -1550,12 +1549,8 @@ interface PendingQuestion {
   questions: QuestionPrompt[]
 }
 
-/** One-line scope label for a stored always-allow rule. */
-function permissionRuleLabel(rule: PermissionRule): string {
-  return rule.ruleContent ? `${rule.toolName}: ${rule.ruleContent}` : translate('{toolName}（全体）', { toolName: rule.toolName })
-}
-
 interface LoginRun {
+  goCredential?: 'console' | 'key'
   target: LoginTarget
   active: boolean
   url: string | null
@@ -2804,6 +2799,7 @@ function ProxySettingsGroup(): React.JSX.Element {
 }
 
 function LoginPanel(props: {
+  onCheck: () => void
   run: LoginRun
   code: string
   onCodeChange: (value: string) => void
@@ -2817,17 +2813,29 @@ function LoginPanel(props: {
   const [codeCopied, setCodeCopied] = useState(false)
 
   if (target.provider === 'opencode-go') {
+    const command = run.message?.startsWith('cd ') ? run.message : null
+    const status = run.active ? translate('OpenCode Go を確認中…')
+      : run.goCredential === 'console'
+        ? run.ok ? translate('OpenCode アカウントで Go を確認しました。')
+          : translate('OpenCode に接続済みですが Go モデルがありません。契約先と接続を確認してください。')
+        : run.ok ? translate('OpenCode Go の認証情報を検出しました。') : translate('OpenCode Go の設定')
     return (
       <div className="login-panel space-y-2 rounded-md border p-3 text-xs" data-login-panel={loginKeyOf(target)} tabIndex={-1}>
         <Button size="xs" variant="ghost" onClick={() => props.onDismiss(target)}>{translate('閉じる')}</Button>
-        <p role="status">{run.active ? translate('OpenCode Go を確認中…') : run.ok ? translate('OpenCode Go の認証情報を検出しました。') : translate('OpenCode Go の設定')}</p>
-        {run.message?.startsWith('cd ') && <p>{translate('下のコマンドをターミナルで実行し、Go のキーは CLI の入力欄にだけ入力してください。終了後にもう一度ログインを押すと確認できます。再認証にも使えます。')}</p>}
+        <p role="status">{status}</p>
+        {command && <p>{translate('ターミナルで実行し、OpenCode → OpenCode account を選んでブラウザでログインしてください。完了後に再確認を押してください。')}</p>}
         <code className="block select-text break-all">{run.message}</code>
-        {run.message?.startsWith('cd ') && (
+        {command && <>
           <Button size="xs" variant="outline" onClick={() => {
-            void navigator.clipboard.writeText(run.message ?? '').then(() => setCopied(true)).catch(() => setCopied(false))
+            void navigator.clipboard.writeText(command).then(() => setCopied(true)).catch(() => setCopied(false))
           }}>{copied ? translate('コピーしました') : translate('コマンドをコピー')}</Button>
-        )}
+          <Button size="xs" disabled={run.active} onClick={props.onCheck}>{translate('認証を再確認')}</Button>
+          <p>{translate('既存の Go キーを使う場合だけ、専用コマンドを実行して CLI の入力欄に入力してください。')}</p>
+          <Button size="xs" variant="ghost" onClick={() => {
+            const legacy = command.replace(/auth login --standalone$/, 'auth login opencode-go --standalone')
+            void navigator.clipboard.writeText(legacy).then(() => setCodeCopied(true)).catch(() => setCodeCopied(false))
+          }}>{codeCopied ? translate('コピーしました') : translate('キー用コマンドをコピー（任意）')}</Button>
+        </>}
       </div>
     )
   }
@@ -3751,7 +3759,7 @@ function QuestionPanel(props: {
       return
     }
     // The last question, with every question answered, submits.
-    const allAnswered = pending.questions.every((q, i) =>
+    const allAnswered = pending.questions.every((_, i) =>
       i === index ? nowAnswered : isAnswered(i)
     )
     if (allAnswered) submitWith({ ...selected, [index]: next })
@@ -4016,60 +4024,125 @@ function ScheduleFormFields(props: {
     props.kind === 'weekly' ||
     props.kind === 'custom'
   const expressionShape = scheduleExpressionShape(props.expression)
+  // A malformed expression can fail trigger normalization before the
+  // scheduler reaches its more specific expression checks.
+  const precheck: SchedulePrecheckResult | null =
+    props.kind === 'custom' &&
+    props.precheck && !props.precheck.ok &&
+    props.precheck.error.startsWith('Invalid schedule trigger:')
+      ? { ok: false, error: translate('式を指定してください（cron 5フィールド、または RRULE）。') }
+      : props.precheck
+  // Radix reserves the empty string for a cleared selection. Prefix every
+  // option so inheriting the bot model is a visible, selectable choice.
+  const modelKey = (id: string): string => `model:${id}`
+  const models = props.modelOptions.some((option) => option.value === props.model)
+    ? props.modelOptions
+    : [...props.modelOptions, { value: props.model, label: props.model }]
+  const incomplete = !props.name.trim() || !props.prompt.trim()
+  const field = 'flex min-w-0 flex-col gap-1 text-[13px] font-medium'
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
+    <div data-schedule-form="" className="@container flex min-w-0 flex-col gap-2 [overflow-wrap:anywhere]">
+      <label className={field}>
+        {translate('名前')}
         <Input
-          className="min-w-32 flex-1"
           value={props.name}
           onChange={(e) => props.onName(e.target.value)}
           placeholder={translate('スケジュールの名前')}
         />
-        <FormSelect
-          value={props.kind}
-          onValueChange={(value) => props.onKind(value as ScheduleTrigger['kind'])}
-          options={[
-            { value: 'interval', label: translate('間隔') },
-            { value: 'daily', label: translate('毎日') },
-            { value: 'weekdays', label: translate('平日') },
-            { value: 'weekly', label: translate('毎週') },
-            { value: 'once', label: translate('一回限り') },
-            { value: 'custom', label: translate('式') }
-          ]}
-        />
+      </label>
+      <div
+        className={cn(
+          'grid grid-cols-1 items-start gap-3 [&_[data-slot=select-trigger]]:h-9!',
+          props.kind === 'weekly'
+            ? '@[384px]:grid-cols-2 @[680px]:grid-cols-[1fr_1fr_184px_1.4fr]'
+            : props.kind === 'daily' || props.kind === 'weekdays'
+              ? '@[340px]:grid-cols-[1fr_184px] @[494px]:grid-cols-[1fr_184px_1.4fr]'
+              : '@[400px]:grid-cols-[1fr_2fr]'
+        )}
+      >
+        <label className={field}>
+          {translate('繰り返し')}
+          <FormSelect
+            className="w-full"
+            value={props.kind}
+            onValueChange={(value) => props.onKind(value as ScheduleTrigger['kind'])}
+            options={[
+              { value: 'interval', label: translate('間隔') },
+              { value: 'daily', label: translate('毎日') },
+              { value: 'weekdays', label: translate('平日') },
+              { value: 'weekly', label: translate('毎週') },
+              { value: 'once', label: translate('一回限り') },
+              { value: 'custom', label: translate('式') }
+            ]}
+          />
+        </label>
         {props.kind === 'interval' && (
-          <>
+          <label className={field}>
+            {translate('間隔（分）')}
             <Input
-              className="w-20"
               value={props.interval}
               onChange={(e) => props.onInterval(e.target.value)}
-              placeholder={translate('分')}
               inputMode="numeric"
             />
-            <span className="text-[13px] text-foreground">{translate('分ごと')}</span>
-          </>
+          </label>
+        )}
+        {props.kind === 'weekly' && (
+          <label className={field}>
+            {translate('曜日')}
+            <FormSelect
+              className="w-full"
+              value={props.day}
+              onValueChange={props.onDay}
+              options={weekdayLabels().map((label, day) => ({
+                value: String(day),
+                label: translate('{label}曜', { label })
+              }))}
+            />
+          </label>
         )}
         {(props.kind === 'daily' || props.kind === 'weekdays' || props.kind === 'weekly') && (
-          <AutomationTimeField
-            className="w-44"
-            time={props.time}
-            onTimeChange={props.onTime}
-          />
+          <div className={field} role="group" aria-label={translate('時刻')}>
+            {translate('時刻')}
+            <AutomationTimeField time={props.time} onTimeChange={props.onTime} />
+          </div>
+        )}
+        {props.kind === 'once' && (
+          <label className={field}>
+            {translate('実行日時')}
+            <Input
+              type="datetime-local"
+              className="@max-[220px]:px-1! @max-[220px]:text-xs!"
+              value={props.onceAt}
+              onChange={(e) => props.onOnceAt(e.target.value)}
+            />
+          </label>
+        )}
+        {zoned && (
+          <label className={cn(field, props.kind !== 'weekly' && props.kind !== 'custom' && 'col-span-full @[494px]:col-auto')}>
+            {translate('タイムゾーン（任意）')}
+            <Input
+              value={props.timezone}
+              onChange={(e) => props.onTimezone(e.target.value)}
+              placeholder={translate('Asia/Tokyo')}
+            />
+          </label>
         )}
         {props.kind === 'custom' && (
-          <div className="flex min-w-0 flex-col gap-1">
-            <Input
-              className="w-64"
-              value={props.expression}
-              onChange={(e) => props.onExpression(e.target.value)}
-              placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
-              spellCheck={false}
-              aria-invalid={
-                props.precheck !== null &&
-                !props.precheck.ok &&
-                isExpressionPrecheckError(props.precheck.error)
-              }
-            />
+          <div className="col-span-full flex min-w-0 flex-col gap-1">
+            <label className={field}>
+              {translate('式')}
+              <Input
+                value={props.expression}
+                onChange={(e) => props.onExpression(e.target.value)}
+                placeholder="30 9 * * *"
+                spellCheck={false}
+                aria-invalid={
+                  props.precheck !== null &&
+                  !props.precheck.ok &&
+                  isExpressionPrecheckError(props.precheck.error)
+                }
+              />
+            </label>
             {/* The expression's live reading (batch BN-5, cluster
                 C §6; the settings form's BN-3 shape): five field
                 chips echo the cron shape as typed, and the status
@@ -4080,7 +4153,7 @@ function ScheduleFormFields(props: {
                 {expressionShape.fields.map((field, index) => (
                   <span
                     key={index}
-                    className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    className="min-w-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
                   >
                     {
                       [
@@ -4097,136 +4170,109 @@ function ScheduleFormFields(props: {
                 ))}
               </div>
             )}
-            <div aria-live="polite" className="text-xs text-muted-foreground">
-              {expressionShape.kind === 'empty'
-                ? translate('5 項目の cron 式を入力してください')
-                : props.precheck && !props.precheck.ok && isExpressionPrecheckError(props.precheck.error)
-                  ? props.precheck.error
-                  : props.precheck?.ok
-                    ? translate('次回：{value}', { value: props.precheck.nextRunAt ? formatDateTime(props.precheck.nextRunAt) : translate('（なし）') })
-                    : null}
-            </div>
+            {expressionShape.kind === 'empty' && (
+              <p className="text-xs text-muted-foreground">
+                {translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
+              </p>
+            )}
           </div>
         )}
-        {zoned && (
-          <Input
-            className="w-40"
-            value={props.timezone}
-            onChange={(e) => props.onTimezone(e.target.value)}
-            placeholder={translate('Asia/Tokyo（任意）')}
-          />
-        )}
-        {props.kind === 'weekly' && (
-          <FormSelect
-            value={props.day}
-            onValueChange={props.onDay}
-            options={weekdayLabels().map((label, day) => ({
-              value: String(day),
-              label: translate('{label}曜', { label: label })
-            }))}
-          />
-        )}
-        {props.kind === 'once' && (
-          <Input
-            className="w-52"
-            type="datetime-local"
-            value={props.onceAt}
-            onChange={(e) => props.onOnceAt(e.target.value)}
-          />
-        )}
       </div>
-      <div className="flex items-start gap-2">
+      <label className={field}>
+        {translate('プロンプト')}
         <Textarea
-          className="min-w-0 flex-1 resize-none"
+          className="resize-y"
           rows={3}
           value={props.prompt}
           onChange={(e) => props.onPrompt(e.target.value)}
           placeholder={translate('実行するプロンプト')}
-          aria-label={translate('実行するプロンプト')}
         />
-        <Button
-          size="xs"
-          variant="ghost"
-          className="text-muted-foreground"
-          onClick={props.onPrecheck}
-          disabled={!props.name.trim() || !props.prompt.trim()}
-        >
-          {translate('検証')}</Button>
-        <Button
-          size="xs"
-          variant="secondary"
-          onClick={props.onSubmit}
-          disabled={!props.name.trim() || !props.prompt.trim()}
-        >
+      </label>
+      <details className="text-[13px]">
+        <summary className="cursor-pointer font-medium">{translate('詳細設定（任意）')}</summary>
+        <div className="mt-3 grid grid-cols-1 gap-3 @[400px]:grid-cols-2">
+          <label className={cn(field, 'col-span-full')}>
+            {translate('モデル')}
+            <FormSelect
+              className="h-auto! min-h-8 w-full whitespace-normal"
+              value={modelKey(props.model)}
+              onValueChange={(value) => props.onModel(value.slice('model:'.length))}
+              options={models.map(({ value, label }) => ({ value: modelKey(value), label }))}
+              title={translate('このスケジュールの実行に使うモデル')}
+            />
+          </label>
+          <label className={cn(field, 'col-span-full')}>
+            {translate('追加のエージェント引数')}
+            <Textarea
+              className="resize-y"
+              rows={2}
+              value={props.extraArgs}
+              onChange={(e) => props.onExtraArgs(e.target.value)}
+            />
+          </label>
+          <label className={field}>
+            {translate('取りこぼしの猶予')}
+            <FormSelect
+              className="w-full"
+              value={props.grace || '720'}
+              onValueChange={props.onGrace}
+              options={[
+                { value: '0', label: translate('猶予なし') },
+                { value: '30', label: translate('30 分') },
+                { value: '60', label: translate('1 時間') },
+                { value: '180', label: translate('3 時間') },
+                { value: '720', label: translate('12 時間') },
+                { value: '1440', label: translate('24 時間') },
+                { value: '2880', label: translate('48 時間') },
+                // A stored value the fixed list does not carry (written
+                // before the select, or by the CLI) stays selectable so
+                // opening the form never silently rewrites it.
+                ...(props.grace &&
+                !['0', '30', '60', '180', '720', '1440', '2880'].includes(props.grace)
+                  ? [
+                      {
+                        value: props.grace,
+                        label: translate('{value} 分', { value: props.grace })
+                      }
+                    ]
+                  : [])
+              ]}
+              aria-label={translate('取りこぼしの猶予（分）')}
+            />
+          </label>
+          <label className={field}>
+            {translate('結果の届け先')}
+            <FormSelect
+              className="w-full"
+              value={props.resultsTo}
+              onValueChange={(value) => props.onResultsTo(value as 'chat' | 'none')}
+              options={[
+                { value: 'chat', label: translate('チャットに届ける') },
+                { value: 'none', label: translate('届けない') }
+              ]}
+              title={translate('実行結果をこの Bot のメインチャットに届けるか')}
+            />
+          </label>
+          <p className="col-span-full text-xs text-muted-foreground">
+            {translate('アプリを閉じていた間の実行は、猶予（既定12時間）内の最新の1回だけ再開時に実行し、残りはスキップとして記録します。')}
+          </p>
+        </div>
+      </details>
+      {precheck && (
+        <div role="status" className={cn('text-[13px]', precheck.ok ? 'text-muted-foreground' : 'text-destructive')}>
+          {precheck.ok
+            ? translate('検証 OK：次回は {value}', { value: precheck.nextRunAt ? formatDateTime(precheck.nextRunAt) : translate('（なし）') })
+            : translate('検証エラー：{error}', { error: precheck.error })}
+        </div>
+      )}
+      <div className="flex flex-wrap justify-end gap-2 border-t border-border/50 pt-2">
+        <Button size="sm" variant="outline" onClick={props.onPrecheck} disabled={incomplete}>
+          {translate('検証')}
+        </Button>
+        <Button size="sm" onClick={props.onSubmit} disabled={incomplete}>
           {props.submitLabel}
         </Button>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <FormSelect
-          size="sm"
-          value={props.model}
-          onValueChange={props.onModel}
-          options={props.modelOptions}
-          title={translate('このスケジュールの実行に使うモデル')}
-        />
-        <Input
-          className="min-w-48 flex-1"
-          value={props.extraArgs}
-          onChange={(e) => props.onExtraArgs(e.target.value)}
-          placeholder={translate('追加のエージェント引数（任意）')}
-          aria-label={translate('追加のエージェント引数')}
-        />
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[13px] text-foreground">{translate('取りこぼしの猶予')}</span>
-        <FormSelect
-          size="sm"
-          value={props.grace || '720'}
-          onValueChange={props.onGrace}
-          options={[
-            { value: '0', label: translate('猶予なし') },
-            { value: '30', label: translate('30 分') },
-            { value: '60', label: translate('1 時間') },
-            { value: '180', label: translate('3 時間') },
-            { value: '720', label: translate('12 時間') },
-            { value: '1440', label: translate('24 時間') },
-            { value: '2880', label: translate('48 時間') },
-            // A stored value the fixed list does not carry (written
-            // before the select, or by the CLI) stays selectable so
-            // opening the form never silently rewrites it.
-            ...(props.grace &&
-            !['0', '30', '60', '180', '720', '1440', '2880'].includes(props.grace)
-              ? [
-                  {
-                    value: props.grace,
-                    label: translate('{value} 分', { value: props.grace })
-                  }
-                ]
-              : [])
-          ]}
-          aria-label={translate('取りこぼしの猶予（分）')}
-        />
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[13px] text-foreground">{translate('結果の届け先')}</span>
-        <FormSelect
-          size="sm"
-          value={props.resultsTo}
-          onValueChange={(value) => props.onResultsTo(value as 'chat' | 'none')}
-          options={[
-            { value: 'chat', label: translate('チャットに届ける') },
-            { value: 'none', label: translate('届けない') }
-          ]}
-          title={translate('実行結果をこの Bot のメインチャットに届けるか')}
-        />
-      </div>
-      {props.precheck && (
-        <div className="text-[13px] text-muted-foreground">
-          {props.precheck.ok
-            ? translate('検証 OK：次回は {value}', { value: props.precheck.nextRunAt ? formatDateTime(props.precheck.nextRunAt) : translate('（なし）') })
-            : translate('検証エラー：{error}', { error: props.precheck.error })}
-        </div>
-      )}
     </div>
   )
 }
@@ -5810,17 +5856,6 @@ function PanelRow(props: {
   )
 }
 
-/** A schedule's next run in Orca's short form ("12分後" / time / date). */
-function nextRunShort(iso: string): string {
-  const diff = Date.parse(iso) - Date.now()
-  if (Number.isNaN(diff) || diff <= 0) return translate('まもなく')
-  const minutes = Math.floor(diff / 60000)
-  if (minutes < 60) return translate('{value}分後', { value: Math.max(1, minutes) })
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return translate('{hours}時間後', { hours: hours })
-  return formatDateTime(iso)
-}
-
 /** A dispatch's state glyph, Orca's event-row status set. */
 function dispatchGlyph(status: DispatchSummary['status']): React.JSX.Element {
   switch (status) {
@@ -6075,7 +6110,7 @@ function ItemAskDecisions(props: {
       if (question.recommended !== undefined) choose(qIndex, question.recommended)
       return
     }
-    setEntries((prev) =>
+    setEntries(
       ask.questions.map((_, i) =>
         i === qIndex ? { picks: entryOf(i).picks, other: draft } : entryOf(i)
       )
@@ -9820,13 +9855,14 @@ function SettingsGroup(props: {
  * padding and scales the label/detail text.
  */
 function SettingsRow(props: {
+  wrapActions?: boolean
   label: string
   description?: string
   children: React.ReactNode
 }): React.JSX.Element {
   return (
-    <div data-settings-row="" className="flex items-center gap-4">
-      <div className="min-w-0 flex-1">
+    <div data-settings-row="" className={cn('flex items-center gap-4', props.wrapActions && 'flex-wrap gap-y-1')}>
+      <div className={cn('min-w-0 flex-1', props.wrapActions && 'basis-40')}>
         <div data-slot="label" className="truncate font-medium">
           {props.label}
         </div>
@@ -9836,7 +9872,9 @@ function SettingsRow(props: {
           </p>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{props.children}</div>
+      <div className={cn('flex shrink-0 items-center gap-2', props.wrapActions && 'max-w-full flex-wrap')}>
+        {props.children}
+      </div>
     </div>
   )
 }
@@ -12953,7 +12991,10 @@ function AccountCard(props: {
             attention ? 'text-destructive' : 'text-muted-foreground'
           )}
         >
-          {account.loginStatus.loggedIn
+          {account.loginStatus.goCredential === 'console'
+            ? account.loginStatus.loggedIn ? translate('OpenCode アカウントで Go を確認しました。')
+              : translate('OpenCode に接続済みですが Go モデルがありません。契約先と接続を確認してください。')
+            : account.loginStatus.loggedIn
             ? account.identity
               ? `${account.identity.email}${account.identity.organizationName ? ` · ${account.identity.organizationName}` : ''}`
               : translate('ログイン済み')
@@ -13181,7 +13222,6 @@ function ApprovalCard(props: {
 /** A transcript for a side chat: the main chat's row shapes, compact. */
 function SideChatTranscript(props: {
   items: ChatItem[]
-  busy: boolean
   onToggleTool: (id: string) => void
   /** Set a message as this chat's reply target (batch AM). */
   onReply?: (item: ChatItem) => void
@@ -13222,6 +13262,7 @@ function SideChatTranscript(props: {
   return (
     <>
       {props.items.map((item, index) => {
+        if (item.kind === 'message' && item.role === 'assistant' && !item.text.trim() && !item.scheduleResult) return null
         const findCurrent = props.findCurrentRow === index
         // Batch BJ: record rows never render; a collapsed settled
         // turn's detail rows hide behind its header.
@@ -13419,8 +13460,6 @@ function SideChatTranscript(props: {
                     }
                   />
                 </>
-              ) : props.busy ? (
-                <span className="text-chat-foreground-faint">…</span>
               ) : null}
             </div>
           )
@@ -13437,21 +13476,6 @@ function SideChatTranscript(props: {
       })}
     </>
   )
-}
-
-/**
- * A stored model id's display label through the resolved catalog
- * (batch Q): the live row's label, the fallback row's label when
- * the stored id is unknown to the account, and 「既定のモデル」
- * when nothing resolves it — the raw id is never rendered.
- */
-function modelDisplayLabel(
-  catalog: ComposerCatalog | null | undefined,
-  model: string | null
-): string | null {
-  if (!model) return null
-  if (catalog?.modelFallback) return catalog.modelFallback.using ?? translate('既定のモデル')
-  return catalog?.models.find((row) => row.id === model)?.label ?? translate('既定のモデル')
 }
 
 /**
@@ -14987,7 +15011,6 @@ function SideChatView(props: {
             )}
             <SideChatTranscript
               items={props.items}
-              busy={props.busy}
               onToggleTool={props.onToggleTool}
               onOpenMemory={props.onOpenMemory}
               onOpenTidyReview={props.onOpenTidyReview}
@@ -18201,6 +18224,7 @@ function ScheduleEditorDialog(props: {
   const [precheck, setPrecheck] = useState<SchedulePrecheckResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const set = (patch: Partial<ScheduleFormValues>): void => {
+    setPrecheck(null)
     setValues((prev) => ({ ...prev, ...patch }))
   }
   const editing = props.schedule
@@ -18248,7 +18272,7 @@ function ScheduleEditorDialog(props: {
         if (!open) props.onClose()
       }}
     >
-      <DialogContent className="max-w-xl">
+      <DialogContent scrollable className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>
             {editing ? translate('スケジュールを編集') : translate('新しい自動化')}</DialogTitle>
@@ -19627,8 +19651,6 @@ export default function App(): React.JSX.Element {
   if (!keybindingDoubleTapRef.current) {
     keybindingDoubleTapRef.current = new ModifierDoubleTapDetector()
   }
-  /** The Bots master switch's current value (batch R). */
-  const [botsEnabled, setBotsEnabledState] = useState(true)
   /** The prompt-cache countdown settings (batch R). */
   const [promptCache, setPromptCacheState] = useState<PromptCacheSettings | null>(null)
   /** Whether the quit-over-running-work confirmation is showing (batch R). */
@@ -19992,10 +20014,6 @@ export default function App(): React.JSX.Element {
       .then(setChatBehaviorState)
       .catch(() => undefined)
     void window.manta
-      .getBotsEnabled()
-      .then(setBotsEnabledState)
-      .catch(() => undefined)
-    void window.manta
       .getPromptCacheSettings()
       .then(setPromptCacheState)
       .catch(() => undefined)
@@ -20307,8 +20325,7 @@ export default function App(): React.JSX.Element {
                 ...(event.turnId ? { turnId: event.turnId } : {}),
                 ...(event.hostTurn ? { hostTurn: event.hostTurn } : {}),
                 ...(event.attachments ? { attachments: event.attachments } : {})
-              },
-              { kind: 'message', role: 'assistant', text: '' }
+              }
             ]
           }))
           setChatBusy((prev) => ({ ...prev, [key]: true }))
@@ -20548,7 +20565,7 @@ export default function App(): React.JSX.Element {
         })
         setMessages((prev) => {
           const rows = [...(prev[botName] ?? [])]
-          appendDelivery(rows, event, true)
+          appendDelivery(rows, event)
           return { ...prev, [botName]: rows }
         })
         // A steer receipt can arrive after turn_end. Only new turns start the clock.
@@ -20886,6 +20903,16 @@ export default function App(): React.JSX.Element {
     return off
   }, [])
 
+  /** Load (or refresh) one bot's composer catalog. */
+  const loadCatalog = useCallback(async (botName: string): Promise<void> => {
+    try {
+      const catalog = await window.manta.getComposerCatalog(botName)
+      setCatalogs((prev) => ({ ...prev, [botName]: catalog }))
+    } catch {
+      // The composer still works without a catalog (defaults only).
+    }
+  }, [])
+
   useEffect(() => {
     const off = window.manta.onLoginEvent(({ account, event }) => {
       const key = loginKeyOf(account)
@@ -20934,7 +20961,7 @@ export default function App(): React.JSX.Element {
             }
           return {
             ...prev,
-            [key]: { ...run, active: false, message: event.message, ok: event.ok }
+            [key]: { ...run, active: false, message: event.message, ok: event.ok, goCredential: event.status?.goCredential }
           }
         })
         // The result message goes to every bot that uses this account.
@@ -20950,21 +20977,19 @@ export default function App(): React.JSX.Element {
             return next
           })
         }
-        if (event.ok) void refresh()
+        if (event.ok || account.provider === 'opencode-go') void refresh()
+        if (account.provider === 'opencode-go') {
+          for (const bot of users) void loadCatalog(bot.name)
+          setWorkerModelCatalogs((prev) => {
+            const next = { ...prev }
+            delete next[`${account.provider}\n${account.name}`]
+            return next
+          })
+        }
       }
     })
     return off
-  }, [refresh])
-
-  /** Load (or refresh) one bot's composer catalog. */
-  const loadCatalog = useCallback(async (botName: string): Promise<void> => {
-    try {
-      const catalog = await window.manta.getComposerCatalog(botName)
-      setCatalogs((prev) => ({ ...prev, [botName]: catalog }))
-    } catch {
-      // The composer still works without a catalog (defaults only).
-    }
-  }, [])
+  }, [refresh, loadCatalog])
 
   useEffect(() => {
     if (selected) void loadCatalog(selected)
@@ -21842,6 +21867,9 @@ export default function App(): React.JSX.Element {
     mainTextareaRef.current?.focus()
   }
   const currentTurnStartedAt = current ? turnStartedAt[current.name] : undefined
+  const systemGo: LoginTarget = { provider: 'opencode-go', name: GO_SYSTEM }
+  const systemGoRun = loginRuns[loginKeyOf(systemGo)]
+  const systemGoOption = { value: GO_SYSTEM, label: translate('通常の OpenCode') }
   const currentAccounts = current ? accounts.filter((a) => a.provider === current.agent) : []
   /**
    * The owner's name for an account (batch W): its display label when
@@ -21849,6 +21877,7 @@ export default function App(): React.JSX.Element {
    * every reference keep using the slug.
    */
   const accountLabel = (provider: AgentKind, name: string): string =>
+    provider === 'opencode-go' && name === GO_SYSTEM ? systemGoOption.label :
     accounts.find((a) => a.provider === provider && a.name === name)?.displayName ?? name
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
   /** Dispatches still running for the background-task strip (batch F). */
@@ -21907,12 +21936,27 @@ export default function App(): React.JSX.Element {
         ? DEFAULT_WORKER_NAME
         : (current?.workers[0]?.name ?? '')
   /** Accounts the worker form's agent can use, and its effective choice. */
-  const workerAccounts = accounts.filter((account) => account.provider === workerAgent)
+  const workerAccounts = [
+    ...(workerAgent === 'opencode-go' ? [{ name: GO_SYSTEM }] : []),
+    ...accounts.filter((account) => account.provider === workerAgent)
+  ]
   const effectiveWorkerAccount = workerAccounts.some(
     (account) => account.name === workerAccount
   )
     ? workerAccount
     : (workerAccounts[0]?.name ?? '')
+
+  const workerGoKey = workerAgent === 'opencode-go' ? `${workerAgent}\n${effectiveWorkerAccount}` : ''
+  const workerGoRows = workerModelCatalogs[workerGoKey]
+  useEffect(() => {
+    if (!workerGoKey || workerGoRows) return
+    let live = true
+    void window.manta.getModelCatalog('opencode-go', effectiveWorkerAccount)
+      .then(({ models }) => {
+        if (live) setWorkerModelCatalogs((prev) => ({ ...prev, [workerGoKey]: models }))
+      }).catch(() => undefined)
+    return () => { live = false }
+  }, [workerGoKey, workerGoRows, effectiveWorkerAccount])
 
   // Opening a first-run bot's chat sends its creation kickoff. The main
   // process guards every repeat (paused, busy, already answered, both
@@ -21981,7 +22025,9 @@ export default function App(): React.JSX.Element {
 
   const agentAccounts = accounts.filter((a) => a.provider === agent)
   const effectiveAccountChoice =
-    accountChoice === NEW_ACCOUNT || agentAccounts.some((a) => a.name === accountChoice)
+    agent === 'opencode-go' && !agentAccounts.some((a) => a.name === accountChoice)
+      ? accountChoice === GO_CREATE ? GO_CREATE : GO_SYSTEM
+      : accountChoice === NEW_ACCOUNT || agentAccounts.some((a) => a.name === accountChoice)
       ? accountChoice
       : (agentAccounts[0]?.name ?? NEW_ACCOUNT)
   // The dialog's account choice: an existing account's name, or null for
@@ -21992,7 +22038,7 @@ export default function App(): React.JSX.Element {
   // because Manta's accounts are named records (DESIGN.md §2), and the
   // new-login choice is its default.
   const createAccountName =
-    effectiveAccountChoice === NEW_ACCOUNT ? null : effectiveAccountChoice
+    effectiveAccountChoice === NEW_ACCOUNT || effectiveAccountChoice === GO_CREATE ? null : effectiveAccountChoice
 
   const importCandidateKey = (
     source: BotImportSource,
@@ -22054,8 +22100,8 @@ export default function App(): React.JSX.Element {
   // account's home), so the dialog offers only models that account
   // can actually run. The "new login" choice has no account yet and
   // keeps the static catalog; a stored pick is validated against
-  // the live list from the first turn on, with a fallback — never a
-  // hard failure — if it turns out unknown.
+  // the live list from the first turn on. Go requires explicit ACP
+  // confirmation and must not silently replace the selected model.
   useEffect(() => {
     if (!showForm) return
     let live = true
@@ -22065,10 +22111,9 @@ export default function App(): React.JSX.Element {
         if (live) {
           setCreateModelRows(models)
           setCreateEffortLadder(efforts)
-          // A pick the new list does not offer is not silently kept:
-          // return to the default rather than storing a dead model.
+          // Preserve explicit Go choices across transient listing failures.
           setCreateModel((previous) =>
-            previous && !models.some((model) => model.id === previous) ? '' : previous
+            previous && agent !== 'opencode-go' && !models.some((model) => model.id === previous) ? '' : previous
           )
         }
       })
@@ -22134,7 +22179,7 @@ export default function App(): React.JSX.Element {
         permissionMode,
         ...(createModel ? { model: createModel } : {}),
         ...(createEffort ? { effort: createEffort } : {}),
-        ...(createAccountName ? { account: createAccountName } : {}),
+        ...(createAccountName ? { account: createAccountName } : agent === 'opencode-go' ? { account: GO_CREATE } : {}),
         ...(purpose.trim() ? { purpose: purpose.trim() } : {}),
         ...(newAvatar ? { avatar: newAvatar } : {}),
         ...(createMode === 'import' && selectedImport
@@ -22148,7 +22193,8 @@ export default function App(): React.JSX.Element {
             }
           : {})
       })
-      const freshLogin = createAccountName === null
+      const freshLogin = createAccountName === null ||
+        (bot.account === GO_SYSTEM && !bot.loginStatus?.loggedIn)
       try {
         window.localStorage.setItem('manta.bots.lastAgent', agent)
       } catch {
@@ -22550,7 +22596,7 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleAccountLogin = async (account: AccountSummary): Promise<void> => {
+  const handleAccountLogin = async (account: LoginTarget): Promise<void> => {
     const target: LoginTarget = { provider: account.provider, name: account.name }
     if (loginRuns[loginKeyOf(target)]?.active) {
       focusLoginPanel(target)
@@ -22627,6 +22673,7 @@ export default function App(): React.JSX.Element {
     const botName = current.name
     try {
       await window.manta.setBotAccount(botName, accountName)
+      void loadCatalog(botName)
       await refresh()
     } catch (err) {
       setMessages((prev) => ({
@@ -23490,6 +23537,14 @@ export default function App(): React.JSX.Element {
       settingsFail(err)
     }
   }
+
+  // A previous next-run time no longer describes a changed definition.
+  useEffect(() => {
+    setSchedPrecheck(null)
+  }, [
+    schedName, schedPrompt, schedKind, schedInterval, schedTime, schedDay, schedOnceAt,
+    schedExpression, schedTimezone, schedModel, schedExtraArgs, schedGrace, schedResultsTo
+  ])
 
   /** Validate the form's definition before saving (main's precheck: save-time rules + first firing). */
   const handlePrecheckSchedule = async (): Promise<void> => {
@@ -25086,6 +25141,7 @@ export default function App(): React.JSX.Element {
       run = []
     }
     for (const item of currentMessages) {
+      if (item.kind === 'message' && item.role === 'assistant' && !item.text.trim() && !item.scheduleResult) continue
       if (item.kind === 'tool') {
         run.push(item)
       } else {
@@ -25466,11 +25522,12 @@ export default function App(): React.JSX.Element {
           value={current.account}
           onValueChange={(value) => void handleSetAccount(value)}
           options={[
+            ...(current.agent === 'opencode-go' ? [systemGoOption] : []),
             ...currentAccounts.map((account) => ({
               value: account.name,
               label: account.displayName ?? account.name
             })),
-            ...(currentAccounts.some((a) => a.name === current.account)
+            ...(current.account === GO_SYSTEM || currentAccounts.some((a) => a.name === current.account)
               ? []
               : [
                   {
@@ -25615,7 +25672,12 @@ export default function App(): React.JSX.Element {
           />
           <FormSelect
             value={workerAgent}
-            onValueChange={(value) => setWorkerAgent(value as AgentKind)}
+            onValueChange={(value) => {
+              setWorkerAgent(value as AgentKind)
+              setWorkerAccount('')
+              setWorkerModel('')
+              setWorkerPermission('ask')
+            }}
             options={AGENT_KINDS.map((kind) => ({
               value: kind,
               label: agentLabel(kind)
@@ -25623,7 +25685,10 @@ export default function App(): React.JSX.Element {
           />
           <FormSelect
             value={effectiveWorkerAccount}
-            onValueChange={setWorkerAccount}
+            onValueChange={(value) => {
+              setWorkerAccount(value)
+              if (workerAgent === 'opencode-go') setWorkerModel('')
+            }}
             disabled={workerAccounts.length === 0}
             placeholder={
               workerAccounts.length === 0
@@ -25632,17 +25697,28 @@ export default function App(): React.JSX.Element {
             }
             options={workerAccounts.map((account) => ({
               value: account.name,
-              label: account.name
+              label: accountLabel(workerAgent, account.name)
             }))}
           />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Input
-            className="min-w-44 flex-1"
-            value={workerModel}
-            onChange={(e) => setWorkerModel(e.target.value)}
-            placeholder={translate('モデル（任意）')}
-          />
+          {workerAgent === 'opencode-go' ? (
+            <FormSelect
+              value={workerModel || '__default__'}
+              onValueChange={(id) => setWorkerModel(id === '__default__' ? '' : id)}
+              options={[
+                { value: '__default__', label: translate('既定のモデル') },
+                ...(workerGoRows ?? []).map(({ id, label }) => ({ value: id, label }))
+              ]}
+            />
+          ) : (
+            <Input
+              className="min-w-44 flex-1"
+              value={workerModel}
+              onChange={(e) => setWorkerModel(e.target.value)}
+              placeholder={translate('モデル（任意）')}
+            />
+          )}
           <FormSelect
             value={workerPermission}
             onValueChange={(value) =>
@@ -25696,11 +25772,46 @@ export default function App(): React.JSX.Element {
       </div>
     )
 
+    const scheduleForm = (
+      <ScheduleFormFields
+        name={schedName}
+        prompt={schedPrompt}
+        kind={schedKind}
+        interval={schedInterval}
+        time={schedTime}
+        day={schedDay}
+        onceAt={schedOnceAt}
+        expression={schedExpression}
+        timezone={schedTimezone}
+        model={schedModel}
+        extraArgs={schedExtraArgs}
+        grace={schedGrace}
+        resultsTo={schedResultsTo}
+        modelOptions={schedModelOptions}
+        precheck={schedPrecheck}
+        onName={setSchedName}
+        onPrompt={setSchedPrompt}
+        onKind={setSchedKind}
+        onInterval={setSchedInterval}
+        onTime={setSchedTime}
+        onDay={setSchedDay}
+        onOnceAt={setSchedOnceAt}
+        onExpression={setSchedExpression}
+        onTimezone={setSchedTimezone}
+        onModel={setSchedModel}
+        onExtraArgs={setSchedExtraArgs}
+        onGrace={setSchedGrace}
+        onResultsTo={setSchedResultsTo}
+        onPrecheck={() => void handlePrecheckSchedule()}
+        onSubmit={() => void (schedEditingId ? handleSaveScheduleEdit() : handleAddSchedule())}
+        submitLabel={schedEditingId ? translate('保存') : translate('スケジュールを追加')}
+      />
+    )
     const schedulesPage = (
       <SettingsInsetGroup
-        foot={translate('時刻になると、その Bot の専用スレッドでプロンプトが実行されます（チャット本体には入りません）。一時停止中の Bot では実行されずスキップが記録されます。アプリを閉じていた間に過ぎた分は、猶予（既定12時間）以内なら最新の1回だけ実行し、それより古い分はスキップとして記録されます。')}
+        foot={translate('プロンプトは Bot の専用スレッドで実行します。Bot が一時停止中の場合はスキップとして記録します。')}
       >
-        <div className={blockPad}>
+        <div className="px-3 py-1.5">
       {schedActionError && (
         <div className="px-3 pb-1 text-[13px] text-destructive">
           {schedActionError}
@@ -25709,6 +25820,7 @@ export default function App(): React.JSX.Element {
       {currentSchedules.map((schedule) => (
         <div key={schedule.id} className="flex flex-col">
           <SettingsRow
+            wrapActions
             label={schedule.name}
             description={translate('{value}{value2}{value3} · 前回：{value4} · 次回：{value5} · {prompt}', { value: scheduleTriggerLabel(schedule.trigger), value2: schedule.timezone ? ` · ${schedule.timezone}` : '', value3: scheduleOriginLabel(schedule) ? ` · ${scheduleOriginLabel(schedule)}` : '', value4: schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)}（${scheduleStatusLabel(schedule)}）` : translate('未実行'), value5: schedule.enabled && schedule.nextRunAt ? formatDateTime(schedule.nextRunAt) : '—', prompt: schedule.prompt })}
           >
@@ -25840,258 +25952,21 @@ export default function App(): React.JSX.Element {
           )}
         </div>
       ))}
-      <div data-settings-row="" className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <Input
-            className="flex-1"
-            value={schedName}
-            onChange={(e) => setSchedName(e.target.value)}
-            placeholder={translate('スケジュールの名前')}
-          />
-          <FormSelect
-            value={schedKind}
-            onValueChange={(value) =>
-              setSchedKind(value as ScheduleTrigger['kind'])
-            }
-            options={[
-              { value: 'interval', label: translate('間隔') },
-              { value: 'daily', label: translate('毎日') },
-              { value: 'weekdays', label: translate('平日') },
-              { value: 'weekly', label: translate('毎週') },
-              { value: 'once', label: translate('一回限り') },
-              { value: 'custom', label: translate('式') }
-            ]}
-          />
-          {schedKind === 'interval' && (
-            <>
-              <Input
-                className="w-20"
-                value={schedInterval}
-                onChange={(e) => setSchedInterval(e.target.value)}
-                placeholder={translate('分')}
-                inputMode="numeric"
-              />
-              <span className="text-[13px] text-foreground">{translate('分ごと')}</span>
-            </>
-          )}
-          {(schedKind === 'daily' ||
-            schedKind === 'weekdays' ||
-            schedKind === 'weekly') && (
-            <AutomationTimeField
-              className="w-44"
-              time={schedTime}
-              onTimeChange={setSchedTime}
-            />
-          )}
-          {schedKind === 'custom' && (
-            <div className="flex min-w-0 flex-col gap-1">
-              <Input
-                className="w-64"
-                value={schedExpression}
-                onChange={(e) => setSchedExpression(e.target.value)}
-                placeholder={translate('30 9 * * * または FREQ=DAILY;BYHOUR=9;BYMINUTE=30')}
-              />
-              {/* The expression's live reading (batch BN-3, Orca's
-                  AutomationCustomCronPanel): five field chips echo
-                  the cron shape as typed, and the status line
-                  carries the scheduler's own verdict — the chips
-                  alone never claim validity. */}
-              {scheduleExpressionShape(schedExpression).kind === 'cron' && (
-                <div className="flex flex-wrap gap-1">
-                  {scheduleExpressionShape(schedExpression).kind === 'cron' &&
-                    (
-                      scheduleExpressionShape(schedExpression) as {
-                        kind: 'cron'
-                        fields: [string, string, string, string, string]
-                      }
-                    ).fields.map((field, index) => (
-                      <span
-                        key={index}
-                        className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
-                      >
-                        {
-                          [
-                            translate('分'),
-                            translate('時'),
-                            translate('日'),
-                            translate('月'),
-                            translate('曜日')
-                          ][index]
-                        }
-                        {': '}
-                        <span className="font-mono text-foreground">{field}</span>
-                      </span>
-                    ))}
-                </div>
-              )}
-              <div aria-live="polite" className="text-xs text-muted-foreground">
-                {scheduleExpressionShape(schedExpression).kind === 'empty'
-                  ? translate('5 項目の cron 式を入力してください')
-                  : schedPrecheck && !schedPrecheck.ok && isExpressionPrecheckError(schedPrecheck.error)
-                    ? schedPrecheck.error
-                    : schedPrecheck?.ok
-                      ? translate('次回：{value}', { value: schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : translate('（なし）') })
-                      : null}
-              </div>
-            </div>
-          )}
-          {(schedKind === 'daily' ||
-            schedKind === 'weekdays' ||
-            schedKind === 'weekly' ||
-            schedKind === 'custom') && (
-            <Input
-              className="w-40"
-              value={schedTimezone}
-              onChange={(e) => setSchedTimezone(e.target.value)}
-              placeholder={translate('Asia/Tokyo（任意）')}
-            />
-          )}
-          {schedKind === 'weekly' && (
-            <FormSelect
-              value={schedDay}
-              onValueChange={setSchedDay}
-              options={weekdayLabels().map((label, day) => ({
-                value: String(day),
-                label: translate('{label}曜', { label: label })
-              }))}
-            />
-          )}
-          {schedKind === 'once' && (
-            <Input
-              className="w-52"
-              type="datetime-local"
-              value={schedOnceAt}
-              onChange={(e) => setSchedOnceAt(e.target.value)}
-            />
-          )}
-        </div>
-        <div className="flex items-start gap-2">
-          <Textarea
-            className="min-w-0 flex-1 resize-none"
-            rows={2}
-            value={schedPrompt}
-            onChange={(e) => setSchedPrompt(e.target.value)}
-            placeholder={translate('実行するプロンプト')}
-          />
-          <Button
-            size="xs"
-            variant="ghost"
-            className="text-muted-foreground"
-            onClick={() => void handlePrecheckSchedule()}
-            disabled={!schedName.trim() || !schedPrompt.trim()}
-          >
-            {translate('検証')}</Button>
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => void handleAddSchedule()}
-            disabled={!schedName.trim() || !schedPrompt.trim()}
-          >
-            {translate('スケジュールを追加')}</Button>
-        </div>
-        <div className="flex flex-wrap items-start gap-2">
-          <FormSelect
-            size="sm"
-            value={schedModel}
-            onValueChange={setSchedModel}
-            options={schedModelOptions}
-            title={translate('このスケジュールの実行に使うモデル')}
-          />
-          <Textarea
-            className="min-w-48 flex-1 resize-none"
-            rows={2}
-            value={schedExtraArgs}
-            onChange={(e) => setSchedExtraArgs(e.target.value)}
-            placeholder={translate('追加のエージェント引数（任意）')}
-            aria-label={translate('追加のエージェント引数')}
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] text-foreground">
-            {translate('取りこぼしの猶予')}</span>
-          <FormSelect
-            size="sm"
-            value={schedGrace || '720'}
-            onValueChange={setSchedGrace}
-            options={[
-              { value: '0', label: translate('猶予なし') },
-              { value: '30', label: translate('30 分') },
-              { value: '60', label: translate('1 時間') },
-              { value: '180', label: translate('3 時間') },
-              { value: '720', label: translate('12 時間') },
-              { value: '1440', label: translate('24 時間') },
-              { value: '2880', label: translate('48 時間') }
-            ]}
-            aria-label={translate('取りこぼしの猶予（分）')}
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] text-foreground">
-            {translate('結果の届け先')}</span>
-          <FormSelect
-            size="sm"
-            value={schedResultsTo}
-            onValueChange={(value) => setSchedResultsTo(value as 'chat' | 'none')}
-            options={[
-              { value: 'chat', label: translate('チャットに届ける') },
-              { value: 'none', label: translate('届けない') }
-            ]}
-            title={translate('実行結果をこの Bot のメインチャットに届けるか')}
-          />
-        </div>
-        {schedPrecheck && (
-          <div className="text-[13px] text-muted-foreground">
-            {schedPrecheck.ok
-              ? translate('検証 OK：次回は {value}', { value: schedPrecheck.nextRunAt ? formatDateTime(schedPrecheck.nextRunAt) : translate('（なし）') })
-              : translate('検証エラー：{error}', { error: schedPrecheck.error })}
-          </div>
-        )}
-      </div>
+      <div data-settings-row="" className="py-2">{scheduleForm}</div>
       <Dialog
         open={schedEditingId !== null}
         onOpenChange={(open) => {
           if (!open) resetScheduleForm()
         }}
       >
-        <DialogContent className="max-w-xl">
+        <DialogContent scrollable className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{translate('スケジュールを編集')}</DialogTitle>
             <DialogDescription>
               {translate('実行中の状態や履歴はそのままに、定義だけを書き換えます。')}</DialogDescription>
           </DialogHeader>
-          <ScheduleFormFields
-            name={schedName}
-            prompt={schedPrompt}
-            kind={schedKind}
-            interval={schedInterval}
-            time={schedTime}
-            day={schedDay}
-            onceAt={schedOnceAt}
-            expression={schedExpression}
-            timezone={schedTimezone}
-            model={schedModel}
-            extraArgs={schedExtraArgs}
-            grace={schedGrace}
-            resultsTo={schedResultsTo}
-            modelOptions={schedModelOptions}
-            precheck={schedPrecheck}
-            onName={setSchedName}
-            onPrompt={setSchedPrompt}
-            onKind={setSchedKind}
-            onInterval={setSchedInterval}
-            onTime={setSchedTime}
-            onDay={setSchedDay}
-            onOnceAt={setSchedOnceAt}
-            onExpression={setSchedExpression}
-            onTimezone={setSchedTimezone}
-            onModel={setSchedModel}
-            onExtraArgs={setSchedExtraArgs}
-            onGrace={setSchedGrace}
-            onResultsTo={setSchedResultsTo}
-            onPrecheck={() => void handlePrecheckSchedule()}
-            onSubmit={() => void handleSaveScheduleEdit()}
-            submitLabel={translate('保存')}
-          />
+          {scheduleForm}
+          {settingsError && <p role="alert" className="text-xs text-destructive">{settingsError}</p>}
         </DialogContent>
       </Dialog>
         </div>
@@ -27383,6 +27258,15 @@ export default function App(): React.JSX.Element {
                           >
                             {agentLabel(provider)} {translate('のログインを保持するアカウントです。')}</p>
                         </div>
+                        {provider === 'opencode-go' && <>
+                          <Button size="sm" variant="outline" onClick={() => void handleAccountLogin(systemGo)}>
+                            {translate('通常の OpenCode のログインを確認')}
+                          </Button>
+                          {systemGoRun && <LoginPanel run={systemGoRun} code={loginCode}
+                            onCheck={() => void handleAccountLogin(systemGo)}
+                            onCodeChange={setLoginCode} onSend={handleLoginInput}
+                            onCancel={handleLoginCancel} onDismiss={dismissLogin} />}
+                        </>}
                         {providerAccounts.length > 1 && (
                           <div className="flex items-center gap-2">
                             <Input
@@ -27410,7 +27294,7 @@ export default function App(): React.JSX.Element {
                           </div>
                         )}
                         <div className="space-y-2">
-                          {shownAccounts.map((account, accountIndex) => {
+                          {shownAccounts.map((account) => {
                             const target: LoginTarget = {
                               provider: account.provider,
                               name: account.name
@@ -27496,6 +27380,7 @@ export default function App(): React.JSX.Element {
                                 {run && (
                                   <div className="pt-2">
                                     <LoginPanel
+                                      onCheck={() => void handleAccountLogin(run.target)}
                                       run={run}
                                       code={loginCode}
                                       onCodeChange={setLoginCode}
@@ -28612,15 +28497,15 @@ export default function App(): React.JSX.Element {
                   setTreeWorkerCounts((prev) => ({
                     ...prev,
                     [bot.name]: {
-                      ...(prev[bot.name] ?? {}),
-                      [parentKey]: ((prev[bot.name] ?? {})[parentKey] ?? 0) + 1
+                      ...prev[bot.name],
+                      [parentKey]: (prev[bot.name]?.[parentKey] ?? 0) + 1
                     }
                   }))
                 }
                 onShowFewerWorkers={(parentKey) =>
                   setTreeWorkerCounts((prev) => ({
                     ...prev,
-                    [bot.name]: { ...(prev[bot.name] ?? {}), [parentKey]: 0 }
+                    [bot.name]: { ...prev[bot.name], [parentKey]: 0 }
                   }))
                 }
                 onActivate={(tab) => {
@@ -29492,8 +29377,6 @@ export default function App(): React.JSX.Element {
                               }
                             />
                           </>
-                        ) : currentBusy ? (
-                          <span className="text-chat-foreground-faint">…</span>
                         ) : null}
                       </div>
                     ) : (
@@ -29874,6 +29757,7 @@ export default function App(): React.JSX.Element {
                 )}
                 {currentLogin && currentTarget && (
                   <LoginPanel
+                    onCheck={() => void handleLogin()}
                     run={currentLogin}
                     code={loginCode}
                     onCodeChange={setLoginCode}
@@ -31193,8 +31077,11 @@ export default function App(): React.JSX.Element {
               chatPermission={chatPermission}
               chatPermissionLoaded={chatPermissionLoaded}
               onAgent={(next) => {
+                if (next !== agent) {
+                  setAccountChoice(NEW_ACCOUNT)
+                  setCreateModel('')
+                }
                 setAgent(next)
-                setAccountChoice(NEW_ACCOUNT)
                 // A mode the new agent does not offer falls back to
                 // the inherit choice rather than a hidden fallback.
                 if (
@@ -31229,13 +31116,19 @@ export default function App(): React.JSX.Element {
               value={effectiveAccountChoice}
               onValueChange={setAccountChoice}
               options={[
+                ...(agent === 'opencode-go' ? [systemGoOption] : []),
                 ...agentAccounts.map((account) => ({
                   value: account.name,
                   label: `${account.displayName ?? account.name}${account.loginStatus.loggedIn ? translate('（ログイン済み）') : translate('（未ログイン）')}`
                 })),
-                { value: NEW_ACCOUNT, label: translate('新規ログイン') }
+                agent === 'opencode-go'
+                  ? { value: GO_CREATE, label: translate('新しい専用アカウント') }
+                  : { value: NEW_ACCOUNT, label: translate('新規ログイン') }
               ]}
             />
+            {agent === 'opencode-go' && (
+              <p className="text-xs text-muted-foreground">{translate('通常の OpenCode は端末の既存ログインを共有します。専用アカウントは別の保存先を使います。')}</p>
+            )}
             {effectiveAccountChoice === NEW_ACCOUNT && (
               <p className="text-xs leading-relaxed text-muted-foreground">
                 {translate('新しいアカウントを作り、作成後そのままログインに進みます。アカウント名はアプリが自動で付けます。')}</p>

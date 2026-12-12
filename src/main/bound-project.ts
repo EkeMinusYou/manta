@@ -109,7 +109,7 @@ export function boundSessionEnvCached(bot: BotDefinition): Record<string, string
   const bound = resolveBoundProject(bot)
   const fresh: BoundEnvEntry = {
     fingerprint: fp,
-    env: { ...(bound?.env ?? {}) },
+    env: { ...bound?.env },
     error: null,
     prime: null
   }
@@ -133,7 +133,7 @@ export function primeBoundSessionEnv(
     const bound = resolveBoundProject(bot)
     entry = {
       fingerprint: fp,
-      env: { ...(bound?.env ?? {}) },
+      env: { ...bound?.env },
       error: null,
       prime: null
     }

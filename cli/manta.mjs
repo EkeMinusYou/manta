@@ -245,6 +245,14 @@ function head(text, limit = 72) {
   return oneLine.length > limit ? oneLine.slice(0, limit - 1) + '…' : oneLine
 }
 
+function printWorkerWait() {
+  if (!process.env.MANTA_WORKER_ID) {
+    process.stdout.write(
+      'Manta reports completion automatically. If only waiting for workers or a decision, end your turn. Do not poll.\n'
+    )
+  }
+}
+
 function printStartReceipt(result) {
   const { worker, task, gate } = result
   process.stdout.write(
@@ -256,28 +264,23 @@ function printStartReceipt(result) {
       `Decision gate ${gate.id} is parked: "${gate.question}". The first task starts when the gate is resolved.\n`
     )
     process.stdout.write(
-      `next: manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
+      `Only if authorized to decide: manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
     )
+    printWorkerWait()
     return
   }
   process.stdout.write(
     `Task ${task.id} is ${task.status} in ${task.workdir}${task.branch ? ` (branch ${task.branch})` : ''}.\n`
   )
-  process.stdout.write(
-    `Manta will report back here when the task settles; nothing is merged automatically.\n`
-  )
-  process.stdout.write(
-    `next: manta orchestration worker-read --worker ${worker.id}\n`
-  )
+  process.stdout.write('Nothing is merged automatically.\n')
+  printWorkerWait()
 }
 
 function printSendReceipt(workerId, task) {
   process.stdout.write(
     `Sent to worker ${workerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n`
   )
-  process.stdout.write(
-    `next: manta orchestration worker-read --worker ${workerId}\n`
-  )
+  printWorkerWait()
 }
 
 function printList(result) {
@@ -740,8 +743,8 @@ async function main() {
       print(result, (gate) =>
         process.stdout.write(
           `Gate ${gate.id} parked on worker ${gate.workerId}: "${head(gate.question)}"\n` +
-            `The worker's next brief waits for the answer; the first answer (yours or your owner's) wins.\n` +
-            `next: manta orchestration gate-list\n`
+            `The first answer wins and goes to this task directly or in a continuation.\n` +
+            'If this decision blocks you, end your turn. Do not poll.\n'
         )
       )
       break

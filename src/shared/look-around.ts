@@ -217,26 +217,6 @@ export function normalizedLink(link: string): string | null {
   }
 }
 
-/** A short name for a suggestion's link: `repo#12` or `repo` for GitHub,
- *  the issue key for Linear, else the host. */
-export function suggestionLinkLabel(link: string): string {
-  try {
-    const url = new URL(link)
-    const parts = url.pathname.split('/').filter(Boolean)
-    const github = /^(pull|issues)$/.test(parts[2] ?? '') && /^\d+$/.test(parts[3] ?? '')
-    if (suggestionSource(link) === 'github' && parts[1]) {
-      return github ? `${parts[1]}#${parts[3]}` : parts[1]
-    }
-    const linearIssue = parts.indexOf('issue')
-    if (suggestionSource(link) === 'linear' && linearIssue !== -1 && parts[linearIssue + 1]) {
-      return parts[linearIssue + 1]
-    }
-    return url.hostname.replace(/^www\./, '')
-  } catch {
-    return link
-  }
-}
-
 /** Which day a look was, on the viewer's wall clock, for "Looked yesterday 4:12 PM". */
 export function lookedDay(at: number, now: number): 'today' | 'yesterday' | 'earlier' {
   const startOfDay = (value: number) => {

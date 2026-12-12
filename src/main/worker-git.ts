@@ -1,3 +1,4 @@
+import { ASCII_CONTROLS } from './ascii-controls'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename, dirname, join } from 'node:path'
@@ -196,7 +197,7 @@ async function changes(s: Scope, dir: string) {
 }
 
 function protectedPath(path: string): boolean {
-  return /(?:^|[\/._ -])(?:secrets?|credentials?|passwords?|passwd|tokens?|api[-_]?keys?|private[-_]?keys?|auth|oauth|service[-_]?accounts?|google-services|GoogleService-Info|keytab|id_(?:rsa|dsa|ecdsa|ed25519)|kubeconfig|keychain|env)(?:[\/._ -]|$)/i.test(path) ||
+  return /(?:^|[/._ -])(?:secrets?|credentials?|passwords?|passwd|tokens?|api[-_]?keys?|private[-_]?keys?|auth|oauth|service[-_]?accounts?|google-services|GoogleService-Info|keytab|id_(?:rsa|dsa|ecdsa|ed25519)|kubeconfig|keychain|env)(?:[/._ -]|$)/i.test(path) ||
     /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|cer|mobileprovision|sqlite3?|db|kubeconfig|tfstate|tfvars)$/i.test(path)
 }
 
@@ -215,7 +216,14 @@ function permitted(file: string, dirty: Set<string>, rule: string[] | null): boo
 
 // The ticket lives in the host's run closure. No RPC accepts a checkout,
 // branch, worker id, Git arguments or executable from the model.
-export async function offerLocalCommit(s: Scope) {
+export interface LocalCommitReceipt {
+  project: string
+  base: string
+  sha: string
+  files: string[]
+}
+
+export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitReceipt) => void) {
   let rule: string[] | null
   let initial: { dir: string; head: string }
   let dirty: Set<string>
@@ -240,7 +248,7 @@ export async function offerLocalCommit(s: Scope) {
       const request = JSON.parse(line.slice(marker.length))
       check(request && Object.keys(request).every(key => key === 'message' || key === 'files') &&
         typeof request.message === 'string' && request.message.trim() && request.message.length <= 200 &&
-        !/[\x00-\x1f\x7f]/.test(request.message) && !sensitive(Buffer.from(request.message), s),
+        request.message.search(ASCII_CONTROLS) === -1 && !sensitive(Buffer.from(request.message), s),
         'invalid commit request')
       policyUnchanged()
       const { dir, head } = await verify(s)
@@ -257,6 +265,7 @@ export async function offerLocalCommit(s: Scope) {
         new Set(files).size === files.length &&
         files.every(path => candidates.has(path) && permitted(path, dirty, rule)), 'no eligible changes or invalid file selection')
       const sha = await commit(s, dir, head, request.message, files, active, policyUnchanged)
+      record?.({ project: s.project, base: head, sha, files })
       return text.slice(0, text.lastIndexOf(marker)) + 'Manta local commit ' + sha + '\n' + files.join('\n')
     }
   }
@@ -275,8 +284,7 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
   const tmp = join(dir, 'manta-index-' + randomUUID())
   let installed = false
   try {
-    check(!['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']
-      .some(name => existsSync(join(dir, name))), 'operation in progress')
+    checkIdle(dir)
     // Keep the real index locked and refuse pre-staged content.
     await run(['diff-index', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', head, '--'])
     await run(['read-tree', head], undefined, tmp)
@@ -314,4 +322,65 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
     if (!installed) unlinkSync(lock)
     if (existsSync(tmp)) unlinkSync(tmp)
   }
+}
+
+function checkIdle(dir: string): void {
+  check(!['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START']
+    .some(name => existsSync(join(dir, name))), 'operation in progress')
+}
+
+// Preflight before asking the owner, then repeat at use. The SHA binds the entire
+// change, including its single parent. Never take a ref or options from chat.
+export async function verifyLocalIntegration(
+  s: Scope, receipt: LocalCommitReceipt
+): Promise<string> {
+  const { base, sha, files } = receipt
+  const { dir, head } = await verify(s)
+  const common = join(s.root, '.git')
+  const run = (args: string[]) => git(s.root, args)
+  check(receipt.project === s.project && head === sha && /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(base) &&
+    /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(sha) &&
+    (await run(['rev-list', '--parents', '-1', sha])).trim() === sha + ' ' + base,
+    'expected the approved worker commit and its single parent')
+  const changed = (await run(['diff-tree', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '-r', '--name-only', '-z', base, sha])).split('\0').filter(Boolean)
+  check(Array.isArray(files) && changed.length > 0 && changed.length === files.length &&
+    changed.every(path => files.includes(path)), 'commit paths differ from receipt')
+  const keys = (await run(['config', '--null', '--name-only', '--list'])).split('\0')
+  check(!keys.some(key => /^(branch\.main\.mergeoptions|core\.sparsecheckout|merge\.autostash)$/i.test(key)),
+    'unsupported merge or checkout settings')
+  const entries = (await run(['worktree', 'list', '--porcelain', '-z'])).split('\0\0')
+  check(entries[0].startsWith('worktree ' + s.root + '\0') &&
+    entries.filter(e => e.split('\0').includes('branch refs/heads/main')).length === 1,
+    'expected a unique main checkout')
+  for (const cwd of [s.workdir, s.root]) {
+    const status = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'])
+    check(!status, 'local changes in checkout')
+    const tracked = await git(cwd, ['ls-files', '-v', '-z'])
+    check(tracked.split('\0').every(row => !row || row.startsWith('H ')), 'unsupported index flags')
+  }
+  const latest = await verify(s)
+  check(latest.head === sha && (await run(['rev-parse', '--verify', 'refs/heads/main'])).trim() === base &&
+    (await run(['symbolic-ref', 'HEAD'])).trim() === 'refs/heads/main' &&
+    readRegular(join(common, 'HEAD')).toString().trim() === 'ref: refs/heads/main',
+    'main or worker branch changed')
+  checkIdle(common)
+  checkIdle(dir)
+  const rule = grant(s)
+  check(changed.every(path => validPath(path) && !protectedPath(path) && (!rule || rule.includes(path))),
+    'revoked file permission')
+  return JSON.stringify(rule)
+}
+
+export async function integrateLocalCommit(
+  s: Scope, receipt: LocalCommitReceipt, active: () => boolean, approvedPolicy?: string
+): Promise<string> {
+  const policy = await verifyLocalIntegration(s, receipt)
+  check(active() && (approvedPolicy === undefined || policy === approvedPolicy), 'inactive task or changed permission')
+  const { base, sha } = receipt
+  const run = (args: string[]) => git(s.root, args)
+  await run(['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-verify-signatures',
+    '--no-edit', '--no-stat', sha])
+  check((await run(['rev-parse', '--verify', 'refs/heads/main'])).trim() === sha, 'main did not advance')
+  return 'Manta local fast-forward main ' + base + ' -> ' + sha
 }

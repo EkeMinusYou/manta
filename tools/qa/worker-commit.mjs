@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
-  existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, linkSync
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, linkSync
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { createJiti } from 'jiti'
 
 const load = createJiti(import.meta.url, { fsCache: false })
-const { offerLocalCommit, createWorkerTree } = load('../../src/main/worker-git.ts')
+const { offerLocalCommit, createWorkerTree, integrateLocalCommit } = load('../../src/main/worker-git.ts')
 const git = (cwd, ...args) => execFileSync('/usr/bin/git', [
   '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args
 ], { cwd, stdio: 'pipe', encoding: 'utf8', env: {
@@ -80,7 +80,7 @@ test('dedicated worktree and exact file commit without shell, hooks or signing',
 })
 
 test('reject foreign identity, unsafe paths, extra operations, stale grants and staged changes', async t => {
-  const { scope, root, home, allow, initial, marker, create, cwd } = fixture(t)
+  const { scope, root, allow, initial, marker, create, cwd } = fixture(t)
   await create()
   allow()
   for (const patch of [
@@ -91,6 +91,10 @@ test('reject foreign identity, unsafe paths, extra operations, stale grants and 
   writeFileSync(join(cwd, 'one.txt'), 'changed')
   for (const path of ['../one.txt', '/etc/passwd', '.git/config', 'unlisted', '*', '--all', 'one.txt\n']) {
     await assert.rejects(finish(ticket, [path]))
+  }
+  for (const code of [0, 9, 10, 31, 127]) {
+    const message = 'before' + String.fromCharCode(code) + 'after'
+    await assert.rejects(finish(ticket, ['one.txt'], { message }), /invalid commit request/)
   }
   for (const key of ['args', 'push', 'merge', 'branch', 'cwd', 'command']) {
     await assert.rejects(finish(ticket, ['one.txt'], { [key]: 'main' }))
@@ -220,4 +224,50 @@ test('a matching manually created checkout has no host proof, and a staged index
   assert.equal(await offerLocalCommit(scope), undefined)
   assert.equal(git(cwd, 'show', ':one.txt'), 'staged')
   assert.equal(git(root, 'rev-parse', other.branch), initial)
+})
+
+test('local integration preserves other branches, dirty files and restrictions', async t => {
+  const { scope, root, allow, initial, marker, create, cwd } = fixture(t)
+  git(root, 'branch', 'other')
+  await create()
+  let receipt
+  const ticket = await offerLocalCommit(scope, value => { receipt = value })
+  writeFileSync(join(cwd, 'one.txt'), 'approved')
+  writeFileSync(join(cwd, 'two.txt'), 'new')
+  await finish(ticket, ['one.txt', 'two.txt'])
+  const integrate = (active = true) => integrateLocalCommit(scope, receipt, () => active)
+  await assert.rejects(integrate(false), /inactive/)
+  await assert.rejects(integrateLocalCommit(scope, { ...receipt, files: ['one.txt'] }, () => true), /paths/)
+  writeFileSync(join(cwd, 'untracked'), 'other work')
+  await assert.rejects(integrate(), /local changes/)
+  rmSync(join(cwd, 'untracked'))
+  await assert.rejects(integrateLocalCommit(scope, { ...receipt, project: 'other' }, () => true), /approved/)
+  git(root, 'switch', 'other')
+  await assert.rejects(integrate(), /unique main checkout/)
+  git(root, 'switch', 'main')
+  writeFileSync(join(root, 'one.txt'), 'mine')
+  await assert.rejects(integrate(), /local changes/)
+  git(root, 'add', 'one.txt')
+  await assert.rejects(integrate(), /local changes/)
+  assert.equal(git(root, 'show', ':one.txt'), 'mine')
+  git(root, 'restore', '--staged', '--worktree', 'one.txt')
+  writeFileSync(join(root, '.git', 'info', 'exclude'), 'two.txt\n')
+  writeFileSync(join(root, 'two.txt'), 'ignored')
+  await assert.rejects(integrate())
+  assert.equal(git(root, 'rev-parse', 'main'), initial)
+  assert.equal(readFileSync(join(root, 'two.txt'), 'utf8'), 'ignored')
+  rmSync(join(root, 'two.txt'))
+  writeFileSync(join(root, '.git', 'info', 'exclude'), '')
+  allow({ files: ['one.txt'] })
+  await assert.rejects(integrate(), /revoked/)
+  allow({ enabled: false })
+  await assert.rejects(integrate(), /grant/)
+  allow()
+  assert.equal(git(root, 'rev-parse', 'main'), initial)
+  await integrate()
+  await assert.rejects(integrate(), /branch changed/)
+  assert.equal(git(root, 'rev-parse', 'other'), initial)
+  assert.equal(git(root, 'rev-parse', 'main'), receipt.sha)
+  assert.equal(git(root, 'status', '--porcelain'), '')
+  assert.equal(existsSync(marker), false)
 })

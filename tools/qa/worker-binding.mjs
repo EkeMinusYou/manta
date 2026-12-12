@@ -28,7 +28,7 @@ function fixture(t, plain = false) {
   const repo = join(home, 'repo')
   mkdirSync(repo)
   if (!plain) {
-    git(repo, 'init', '-q')
+    git(repo, 'init', '-q', '-b', 'main')
     git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-qm', 'seed', '--allow-empty')
   }
   function save(path, value) {
@@ -104,7 +104,7 @@ test('host prepares a worktree after setup failure', { timeout: 30000 }, async (
   assert.equal(readFileSync(join(plain, 'launched'), 'utf8').trim(), plain)
 })
 
-test('host prepares and commits an explicit worker request without a grant or file list', { timeout: 30000 }, async t => {
+async function committedWorker(t) {
   const f = fixture(t)
   const { home, repo, bot, server, git } = f
   const initial = git(repo, 'rev-parse', 'HEAD')
@@ -120,6 +120,7 @@ test('host prepares and commits an explicit worker request without a grant or fi
       }
       if (method !== 'turn/start') return send({ id, result: {} })
       const prompt = params.input[0].text
+      if (!prompt.includes('without another question or decision gate')) process.exit(4)
       const marker = prompt.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
       require('node:fs').writeFileSync('result.txt', 'local')
       const text = marker + JSON.stringify({ message: 'fixture' })
@@ -135,6 +136,166 @@ test('host prepares and commits an explicit worker request without a grant or fi
   assert.equal(git(result.workdir, 'show', 'HEAD:result.txt'), 'local')
   assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
   assert.equal(existsSync(join(repo, 'result.txt')), false)
+
+  const sha = git(result.workdir, 'rev-parse', 'HEAD')
+  const command = '/integrate-local main ' + sha
+  const id = result.workerId
+  return Object.assign(f, { id, command, initial, sha })
+}
+
+async function homeIntegration(t, request) {
+  const f = await committedWorker(t)
+  const { load, hooks, home, workers, server, command, id } = f
+  const { SessionManager } = load('../../src/main/sessions.ts')
+  const bot = load('../../src/main/bots.ts').getBotById(f.bot.id)
+  load('../../src/main/settings.ts').setOrchestrationSettings({ coordinatorApproveWorkerPrompts: true })
+  const sessions = new SessionManager(() => {})
+  hooks.coordinatorPermission = (bot, context) => sessions.coordinatorPermission(bot, context)
+  const trace = join(home, 'delegate.json')
+  writeFileSync(join(home, 'codex'), `#!${process.execPath}
+    if (process.env.MANTA_WORKER_ID) process.exit(99)
+    const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}))
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id, method, params} = JSON.parse(line)
+      if (id == null) return
+      if (method === 'thread/start') return send({id, result:{thread:{id:'home'}}})
+      if (method !== 'turn/start') return send({id,result:{}})
+      send({id,result:{turn:{id:'home-turn'}}})
+      const text = params.input[0].text
+      const approved = text.match(/approved:[0-9a-f-]{36}/)
+      const body = ${JSON.stringify(command)} + (approved ? ' ' + approved[0] : '')
+      require('node:fs').writeFileSync(${JSON.stringify(trace)}, JSON.stringify({
+        text, body, workerId:${JSON.stringify(id)}, coordinator:process.env.MANTA_COORDINATOR
+      }))
+    })
+  `)
+  const session = sessions.getSession(bot)
+  t.after(() => session.dispose())
+  const messages = []
+  hooks.onPrompt = p => messages.push(p)
+  const deliver = text => sessions.sendOwnerMessage(bot, text)
+  if (request) await workers.sendHomeIntegration(bot, '/integrate-local ' + id + ' main ' + f.sha, deliver)
+  else await deliver('先ほどの修正をローカルの main に統合して')
+  for (let i=0; !existsSync(trace) && i<150; i++) await new Promise(resolve => setTimeout(resolve, 20))
+  const { text, ...params } = JSON.parse(readFileSync(trace, 'utf8'))
+  assert.ok(text.includes(request ? '/integrate-local' : '先ほどの修正'))
+  const delegate = (patch = {}) => server.dispatch({
+    method:'worker.send', params:{botId:bot.id, ...params, ...patch}
+  })
+  f.reset()
+  return { f, bot, messages, delegate, params }
+}
+
+test('home request delegates once, uses only the owner answer and never launches a second agent', { timeout: 30000 }, async t => {
+  const { f, bot, messages, delegate, params } = await homeIntegration(t, false)
+  const { git, repo, initial, workers, sha, server } = f
+  await assert.rejects(delegate({ coordinator: 'claimed', approved: true }), /verified home/)
+  await assert.rejects(delegate({ parentWorkerId: f.id }), /verified home/)
+  await assert.rejects(delegate({ body: params.body + ' approved:' + 'a'.repeat(36) }), /consumed/)
+  const task = await delegate({ sentBy: 'owner', approved: true })
+  for (let i=0; !messages.length && i<150; i++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(messages.length, 1)
+  const [prompt] = messages
+  assert.equal(prompt.ownerOnly, true)
+  assert.equal(prompt.taskId, task.id)
+  assert.ok([repo, f.id, initial, sha].every(value => prompt.summary.includes(value)))
+  assert.equal(prompt.detail, 'result.txt')
+  await assert.rejects(delegate(), /idle/)
+  await assert.rejects(server.dispatch({ method: 'worker.promptAnswer', params: {
+    botId: bot.id, requestId: prompt.requestId, decision: 'allow'
+  } }), /Only the owner/)
+  assert.equal(workers.respondApproval(prompt.requestId, 'allow_always'), false)
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
+  assert.equal(workers.respondApproval(prompt.requestId, 'allow'), true)
+  assert.equal(workers.respondApproval(prompt.requestId, 'allow'), false)
+  const done = await f.settled
+  assert.equal(done.status, 'done', done.errorMessage)
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), sha)
+  assert.equal(messages.length, 1)
+  assert.equal(workers.listGates(bot.name).length, 0)
+})
+
+test('home denial and changes while waiting invalidate the individual decision', { timeout: 30000 }, async t => {
+  const { f, bot, delegate } = await homeIntegration(t, false)
+  const { git, repo, initial, workers, hooks } = f
+  const park = async () => {
+    f.reset()
+    const pending = Promise.withResolvers()
+    hooks.onPrompt = pending.resolve
+    await delegate()
+    const prompt = await Promise.race([pending.promise, f.settled])
+    assert.equal(prompt.ownerOnly, true, prompt.errorMessage)
+    return prompt.requestId
+  }
+  const denied = await park()
+  assert.equal(workers.respondApproval(denied, 'deny'), true)
+  assert.equal((await f.settled).status, 'failed')
+  assert.equal(workers.respondApproval(denied, 'allow'), false)
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
+  const changed = await park()
+  git(repo, 'switch', '-c', 'other')
+  assert.equal(workers.respondApproval(changed, 'allow'), true)
+  assert.equal((await f.settled).status, 'failed')
+  assert.equal(workers.respondApproval(changed, 'allow'), false)
+  assert.deepEqual(workers.listPendingPrompts(bot.name), [])
+  assert.equal(git(repo, 'rev-parse', 'main'), initial)
+  assert.equal(git(repo, 'rev-parse', 'other'), initial)
+})
+
+test('explicit home approval is used once without another prompt', { timeout: 30000 }, async t => {
+  const { f, messages, delegate } = await homeIntegration(t, true)
+  await delegate()
+  const done = await f.settled
+  assert.equal(done.status, 'done', done.errorMessage)
+  assert.equal(f.git(f.repo, 'rev-parse', 'HEAD'), f.sha)
+  await assert.rejects(delegate(), /consumed/)
+  assert.equal(messages.length, 0)
+})
+
+test('stale home approvals do not fall back to a question or change Git', { timeout: 30000 }, async t => {
+  const { f, bot, messages, delegate, params } = await homeIntegration(t, true)
+  const { workers, repo, git, initial } = f
+  const key = params.body.split('approved:')[1]
+  workers.homeIntegrations.get(key).expires = Date.now() - 1
+  await assert.rejects(delegate(), /expired/)
+  const issue = async () => {
+    let body
+    await workers.sendHomeIntegration(bot, '/integrate-local ' + f.id + ' main ' + f.sha,
+      text => { body = text.match(/\/integrate-local main [^\]]+/)[0] })
+    return body
+  }
+  const changed = await issue()
+  await assert.rejects(delegate({ body: changed.replace(f.sha, initial) }), /Expected/)
+  await assert.rejects(delegate({ body: changed }), /consumed/)
+  const body = await issue()
+  writeFileSync(join(repo, 'mine'), 'existing work')
+  await delegate({ body })
+  assert.equal((await f.settled).status, 'failed')
+  await assert.rejects(delegate({ body }), /consumed/)
+  assert.equal(messages.length, 0)
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
+})
+
+test('host prepares and commits an explicit worker request without a grant or file list', { timeout: 30000 }, async t => {
+  const f = await committedWorker(t)
+  const { bot, git, repo, home, server, id, command, initial, sha } = f
+  await assert.rejects(server.dispatch({
+    method: 'worker.send', params: { botId: bot.id, workerId: id, body: command, sentBy: 'owner', approved: true }
+  }), /direct owner/)
+  for (const invalid of [command.replace('main', 'other'), command + ' push', '/integrate-local main ' + initial]) {
+    await assert.rejects(f.workers.sendOwnerMessage(bot, id, invalid), /Expected/)
+  }
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
+  // No second provider turn, question or gate can complete this operation.
+  writeFileSync(join(home, 'codex'), '#!/bin/sh\nexit 99\n')
+  f.reset()
+  assert.equal((await f.workers.sendOwnerMessage(bot, id, command)).queued, false)
+  const integrated = await f.settled
+  assert.equal(integrated.status, 'done', integrated.errorMessage)
+  assert.equal(integrated.resultText, 'Manta local fast-forward main ' + initial + ' -> ' + sha)
+  assert.equal(git(repo, 'rev-parse', 'main'), sha)
+  assert.equal(readFileSync(join(repo, 'result.txt'), 'utf8'), 'local')
+  assert.equal(git(repo, 'status', '--porcelain'), '')
 })
 
 test('worker-start through the CLI, orchestration socket and Git', { timeout: 30000 }, async (t) => {
@@ -536,4 +697,138 @@ test('worker limits recheck queued depth and resume exactly once after raising i
   workers.retryWaitingBriefs(updated)
   assert.equal(slots.size, 3)
   assert.equal([...slots.values()].at(-1).record.task, 'next')
+})
+
+for (const mode of ['accept', 'reject', 'late', 'unknown', 'wrong-id', 'stop', 'release', 'start-failure']) {
+  test('ordinary decision delivery ' + mode, { timeout: 15000 }, async t => {
+    const f = fixture(t, true)
+    const { workers, bot, home, repo } = f
+    t.after(() => workers.disposeAll())
+    const log = join(repo, 'inputs')
+    const inputs = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []
+    const wait = async check => {
+      for (let i = 0; i < 300; i++) {
+        if (check()) return
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.fail('timed out waiting for ' + check)
+    }
+    writeFileSync(join(home, 'codex'), `#!${process.execPath}
+      const fs = require('node:fs')
+      const mode = '${mode}'
+      const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
+      const done = () => send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line)
+        if (id == null) return
+        if (method.startsWith('thread/')) return send({ id, result: { thread: { id: 'fixture' } } })
+        if (!params?.input) return send({ id, result: {} })
+        const first = !fs.existsSync('inputs')
+        fs.appendFileSync('inputs', JSON.stringify({ method, params }) + '\\n')
+        if (method === 'turn/start') {
+          if (!first && mode === 'start-failure' && params.input[0].text.includes('specific-answer')) {
+            return send({ id, error: { code: -32602, message: 'rejected' } })
+          }
+          send({ id, result: { turn: { id: 'turn' } } })
+          if (!first || ['late', 'start-failure'].includes(mode)) done()
+        } else {
+          done()
+          if (mode === 'unknown') return process.exit(0)
+          if (mode === 'wrong-id') return send({ id, result: { turnId: 'turn', clientUserMessageId: 'other' } })
+          setTimeout(() => send(mode === 'reject'
+            ? { id, error: { code: -32601, message: 'unsupported' } }
+            : { id, result: { turnId: 'turn' } }), 50)
+        }
+      })
+    `)
+    const { worker } = workers.startWorker(bot, { origin: 'bot', workerName: '', task: 'original' })
+    const gate = await f.server.dispatch({ method: 'gate.create',
+      params: { botId: bot.id, workerId: worker.id, question: 'Which?' } })
+    const answer = () => workers.resolveGate(bot.name, gate.id, 'specific-answer', 'owner')
+    const current = () => workers.listGates(bot.name).find(g => g.id === gate.id)
+    await wait(() => inputs().length)
+    if (['late', 'start-failure'].includes(mode)) await f.settled
+    if (mode === 'release') await workers.releaseWorker(bot.name, worker.id)
+    if (mode === 'stop') await workers.stopWorker(bot.name, worker.id)
+    assert.equal(answer().consumedAt, undefined)
+    answer()
+    assert.throws(() => workers.resolveGate(bot.name, gate.id, 'other', 'owner'), /answer_conflict/)
+    if (mode === 'stop' || mode === 'release') {
+      assert.equal(workers.liveRuns.size, 0)
+      assert.equal(inputs().length, 1)
+      return
+    }
+    await wait(() => inputs().length >= 2 && !workers.liveRuns.size)
+    assert.equal(Boolean(current().consumedAt), !['unknown', 'wrong-id', 'start-failure'].includes(mode))
+    const calls = inputs()
+    assert.equal(calls.length, mode === 'reject' ? 3 : 2)
+    if (!['late', 'start-failure'].includes(mode)) {
+      assert.equal(calls[1].params.clientUserMessageId, gate.id)
+      assert.equal(calls[1].method, 'turn/steer')
+      assert.equal(calls[1].params.expectedTurnId, 'turn')
+      assert.equal(calls[1].params.threadId, 'fixture')
+    }
+    if (mode === 'reject' || mode === 'late') assert.equal(calls.at(-1).method, 'turn/start')
+    assert.match(calls.at(-1).params.input[0].text, /specific-answer/)
+    answer()
+    await workers.sendToWorker(bot, worker.id, 'unrelated')
+    await wait(() => !workers.liveRuns.size)
+    assert.equal(inputs().length, calls.length + 1)
+    assert.doesNotMatch(inputs().at(-1).params.input[0].text, /specific-answer/)
+  })
+}
+
+test('ordinary decisions resume before queued owner work, respecting capacity and gate identity', async t => {
+  const { start, bot, workers, limit, finish, slots, home } = limitFixture(t)
+  const first = start()
+  const other = start()
+  const workerId = first.worker.id
+  const ask = question => workers.createGate(bot, { workerId, question })
+  const a = ask('A?')
+  const b = ask('B?')
+  const answer = gate => workers.resolveGate(bot.name, gate.id, 'yes', 'coordinator')
+  const file = join(home, 'bots/original-slug/gates', a.id + '.json')
+  writeFileSync(file, JSON.stringify({ ...a, id: b.id }))
+  assert.throws(() => answer(a), /Unknown gate/)
+  writeFileSync(file, JSON.stringify({ ...a, workerId: other.worker.id }))
+  assert.throws(() => answer(a), /Invalid target/)
+  writeFileSync(file, JSON.stringify(a))
+  await workers.sendOwnerMessage(bot, workerId, 'later')
+  answer(a)
+  await finish(first.task)
+  assert.equal(slots.size, 2)
+  limit('maxConcurrentWorkers', 1)
+  answer(b)
+  assert.equal(slots.size, 2)
+  await finish(other.task)
+  const continuation = [...slots.values()].at(-1).record
+  assert.equal(continuation.workerId, workerId)
+  assert.deepEqual(new Set(continuation.gateIds), new Set([a.id, b.id]))
+  assert.equal(continuation.task, 'test')
+  assert.ok(workers.listGates(bot.name).every(g => !g.consumedAt && g.deliveryTaskId === continuation.id))
+  await finish(continuation)
+  const later = [...slots.values()].at(-1).record
+  assert.equal(later.task, 'later')
+  assert.equal(later.gateIds, undefined)
+  await finish(later)
+  assert.equal(slots.size, 4)
+})
+
+test('restart reserves the original task for its pending answer and never repeats a claimed delivery', async t => {
+  const { start, bot, workers, slots } = limitFixture(t)
+  const original = start()
+  const workerId = original.worker.id
+  const gate = workers.createGate(bot, { workerId, question: 'Continue?' })
+  workers.liveRuns.clear()
+  workers.resumeInterruptedWork([bot])
+  assert.equal(slots.size, 1)
+  const answer = () => workers.resolveGate(bot.name, gate.id, 'yes', 'owner')
+  answer()
+  const continuation = [...slots.values()].at(-1).record
+  assert.equal(continuation.workerId, workerId)
+  assert.deepEqual(continuation.gateIds, [gate.id])
+  workers.liveRuns.clear()
+  workers.resumeInterruptedWork([bot])
+  assert.equal(answer().consumedAt, undefined)
+  assert.equal(slots.size, 2)
 })

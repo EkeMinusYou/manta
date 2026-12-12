@@ -1,17 +1,8 @@
-// Run after npm run build. Only the dedicated Playwright Chromium headless shell is allowed.
-// Set PLAYWRIGHT_CORE and HEADLESS_SHELL for installations outside the macOS Playwright cache.
 const fs = require('node:fs')
-const { join, resolve, basename } = require('node:path')
-const { homedir, tmpdir } = require('node:os')
+const { join, resolve } = require('node:path')
+const { tmpdir } = require('node:os')
 const assert = require('node:assert/strict')
-const cache = join(homedir(), 'Library/Caches/ms-playwright')
-const shell = process.env.HEADLESS_SHELL || join(cache, 'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell')
-assert.equal(basename(fs.realpathSync(shell)), 'chrome-headless-shell')
-const core = process.env.PLAYWRIGHT_CORE || fs.readdirSync(join(cache,'.links')).map(name =>
-  fs.readFileSync(join(cache,'.links',name),'utf8').trim()
-).find(path => fs.existsSync(join(path,'browsers.json')) && require(join(path,'browsers.json')).browsers.some(
-  b => b.name === 'chromium-headless-shell' && shell.includes('shell-'+b.revision)))
-const {chromium} = require(core || 'playwright-core')
+const launchHeadlessShell = require('./headless-shell.cjs')
 const out = resolve(process.argv[2] || 'out/screen-check')
 fs.mkdirSync(out, {recursive:true})
 const fake = fs.mkdtempSync(join(tmpdir(),'manta-screens-'))
@@ -48,7 +39,7 @@ function mocks({bot,tasks,items,width}){
     getAgentAvailability:{available:true},getBotAvatarData:null,
     pickAttachments:[{name:'デザイン案.png',path:'/demo/design.png',mimeType:'image/png'}]}
   const api={
-    ...Object.fromEntries(['listChats','createChat','getThreadHistory','renameChat','sendChatMessage','clearConversation'].map(k=>[k,(_, ...args)=>window.backend(k,args)])),
+    ...Object.fromEntries(['listChats','createChat','getThreadHistory','renameChat','sendChatMessage','clearConversation'].map(k=>[k,(...args)=>window.backend(k,args.slice(1))])),
     getHistory:()=>window.backend('history',[])
   }
   window.manta=new Proxy({}, {get(_,key){
@@ -63,7 +54,7 @@ function mocks({bot,tasks,items,width}){
   }})
 }
 async function run(){
- const browser=await chromium.launch({executablePath:shell,headless:true,args:['--disable-background-networking','--disable-sync','--disable-extensions']})
+ const browser=await launchHeadlessShell()
  const errors=[]
  let page
  const shot=async label=>{

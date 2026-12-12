@@ -151,7 +151,7 @@ export function setProjectSecretReader(next: SecretReader | null): void {
 export async function resolveProjectEnv(
   source: ProjectEnvSource
 ): Promise<ResolvedProjectEnv> {
-  const env: Record<string, string> = { ...(source.env ?? {}) }
+  const env: Record<string, string> = { ...source.env }
   const notes: string[] = []
   for (const secret of source.secrets ?? []) {
     let value: string | null = null

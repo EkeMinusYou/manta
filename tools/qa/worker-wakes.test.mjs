@@ -123,3 +123,31 @@ test('compact pointers retrieve exact earlier results and errors through the CLI
     assert.match(stdout, /next: manta orchestration send --to worker:wk /)
   }
 })
+
+test('parent receipts end worker and gate waits without asking for a poll', async (t) => {
+  const { bot } = fixture('receipts')
+  writeFileSync(join(home, 'bots', bot.name, 'bot.json'), JSON.stringify(bot))
+  const task = { id: 'task', status: 'running', workdir: '/fixture' }
+  const gate = { id: 'gate', workerId: worker.id, question: 'Decision?' }
+  const server = createServer(socket => socket.once('data', data => {
+    const { method, params } = JSON.parse(data)
+    const result = method === 'worker.start' ? { worker, task, gate: params.gate && gate }
+      : method === 'worker.send' ? task : gate
+    socket.end(JSON.stringify({ ok: true, result }) + '\n')
+  }))
+  server.listen(join(home, 'manta.sock'))
+  t.after(() => server.close())
+  await once(server, 'listening')
+  for (const args of [
+    ['worker-start', '--spec', 'check'],
+    ['worker-start', '--spec', 'check', '--gate', 'Decision?'],
+    ['send', '--to', 'worker:wk', '--body', 'follow up'],
+    ['gate-create', '--worker', 'wk', '--question', 'Decision?']
+  ]) {
+    const { stdout } = await promisify(execFile)(process.execPath, ['cli/manta.mjs', 'orchestration', ...args], {
+      env: { ...process.env, MANTA_BOT_ID: bot.id, MANTA_WORKER_ID: '' }
+    })
+    assert.match(stdout, /end your turn\. Do not poll/)
+    assert.doesNotMatch(stdout, /next: manta orchestration (worker-read|gate-list)/)
+  }
+})

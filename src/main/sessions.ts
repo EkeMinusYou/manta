@@ -1,4 +1,5 @@
-import { confirmGoModel, requireGoV2, goEnv, GO_ERROR, GO_MISSING, isGoModel } from './opencode-go'
+import { goAccountHome } from './accounts'
+import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage, isGoModel } from './opencode-go'
 import { t } from './i18n'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -950,6 +951,8 @@ function botWorkersSection(bot: BotDefinition): string {
     '',
     'You do not work in projects yourself. Work in a project goes to a worker: a separate agent run in a fresh Git worktree or directly in a non-Git folder. You brief it, and when its task settles Manta tells you here, in this conversation, with the worker\u2019s name on the message.',
     '',
+    'After dispatching, briefly acknowledge the work if needed. When only workers or a decision gate remain, end your turn. Do not sleep or poll. Handle completion reports when delivered, and end the turn again if there is nothing else to do.',
+    '',
     'The `manta` command on your PATH connects to the local Manta app as this bot.',
     '',
     '- `manta orchestration worker-start [--worker <definition>] --spec "<brief>"` — start a worker and give it its first task. It works only in your bound project (below). Omit `--worker` to use the definition named `default`. If no such definition exists, the default worker inherits your agent, account, model and permissions. The receipt names the worker\u2019s id.',
@@ -957,9 +960,10 @@ function botWorkersSection(bot: BotDefinition): string {
     '- `manta orchestration worker-list` — your workers and what each is doing.',
     '- `manta orchestration worker-read --worker <id>` — a worker\u2019s task history and its latest result in full.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
+    '- In a Codex home conversation, when asked to integrate a direct worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Preserve any host-supplied approved:<id> suffix exactly. The host validates it or asks the owner once in Home. Never ask again, open a decision gate, retry a refusal, run Git yourself, or claim success before the host fast-forward receipt. If the target is ambiguous, clarify the target first.',
     '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Its results are never merged automatically; if work should be kept, say so to your owner instead of merging it yourself.',
     '',
-    'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if a start is refused for that reason, wait for one to settle.'
+    'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
   ]
   if (bot.workers.length === 0) {
     lines.push(
@@ -2807,6 +2811,12 @@ class ClaudeSession implements BotSession {
     return true
   }
 
+  private dropPendingQuestions(): void {
+    // Settling a question may synchronously register another one.
+    const ids = [...this.pendingQuestions.keys()]
+    for (const id of ids) this.dropQuestion(id)
+  }
+
   /** Drop a pending question without answering it (stop / exit / cancel paths). */
   private dropQuestion(requestId: string): void {
     const pending = this.pendingQuestions.get(requestId)
@@ -2908,9 +2918,7 @@ class ClaudeSession implements BotSession {
       this.emit({ type: 'approval_resolved', requestId, decision: 'dismissed' })
     }
     this.pendingApprovals.clear()
-    for (const requestId of [...this.pendingQuestions.keys()]) {
-      this.dropQuestion(requestId)
-    }
+    this.dropPendingQuestions()
     const query = this.sdkQuery
     if (!query) {
       this.finishInterrupt()
@@ -2961,9 +2969,7 @@ class ClaudeSession implements BotSession {
     // A pending question is superseded by the interrupt the same way
     // (Orca routes a question's cancel to Stop); no response is
     // written for it — the CLI cancels the request as the turn ends.
-    for (const requestId of [...this.pendingQuestions.keys()]) {
-      this.dropQuestion(requestId)
-    }
+    this.dropPendingQuestions()
     const query = this.sdkQuery
     if (!query) {
       this.finishStop()
@@ -3301,10 +3307,6 @@ class CodexSession implements BotSession {
   private handshakeError: unknown = null
   /** The id of the turn in flight, once turn/start (or turn/started) names it. */
   private turnId: string | null = null
-  /** The user text of the turn in flight, kept for parity with the other sessions. */
-  private pendingText: string | null = null
-  /** Whether any assistant text has been emitted for the turn in flight. */
-  private textThisTurn = false
   /** A terminal error notification seen this turn, applied when the turn settles. */
   private turnFailure: string | null = null
   /** Item ids that already streamed agentMessage deltas (their completed text is not re-emitted). */
@@ -3658,7 +3660,6 @@ class CodexSession implements BotSession {
     this.interrupting = false
     this.turnActive = false
     this.turnSettled = true
-    this.pendingText = null
     this.turnFailure = null
     this.emit({ type: 'turn_end' })
   }
@@ -4150,8 +4151,6 @@ class CodexSession implements BotSession {
     if (!child) return
     this.turnActive = true
     this.turnSettled = false
-    this.pendingText = text
-    this.textThisTurn = false
     this.turnFailure = null
     this.turnId = null
     this.lastActivityKey = ''
@@ -4356,21 +4355,21 @@ class CodexSession implements BotSession {
   /** The prediction sampler over this session (batch BP). */
   private prediction(): CodexComposerPrediction {
     if (!this.predictionSampler) {
-      const session = this
+      const currentThreadId = () => this.threadId
       const host: CodexPredictionHost = {
         get threadId() {
-          return session.threadId
+          return currentThreadId()
         },
         isPredictionIdle: () =>
-          !session.disposed && !session.turnActive && session.peer !== null,
+          !this.disposed && !this.turnActive && this.peer !== null,
         requestSample: (params, timeoutMs) => {
-          if (!session.peer) {
+          if (!this.peer) {
             return Promise.reject(new Error('no app-server connection'))
           }
-          return session.peer.call('thread/sample', params, { timeoutMs })
+          return this.peer.call('thread/sample', params, { timeoutMs })
         },
         setPromptSuggestion: (suggestion) =>
-          session.emit({ type: 'prompt_suggestion', suggestion })
+          this.emit({ type: 'prompt_suggestion', suggestion })
       }
       this.predictionSampler = new CodexComposerPrediction(
         host,
@@ -4424,7 +4423,6 @@ class CodexSession implements BotSession {
         const delta = typeof p['delta'] === 'string' ? p['delta'] : ''
         if (delta) {
           if (itemId) this.deltaItems.add(itemId)
-          this.textThisTurn = true
           this.emitActivity({ kind: 'working' })
           this.emit({ type: 'text', text: delta })
         }
@@ -4512,7 +4510,6 @@ class CodexSession implements BotSession {
       this.emit({ type: 'notice', message: turnStoppedNotice() })
     }
     this.turnFailure = null
-    this.pendingText = null
     this.emit({ type: 'turn_end' })
   }
 
@@ -4553,7 +4550,6 @@ class CodexSession implements BotSession {
         item.text &&
         !(typeof item.id === 'string' && this.deltaItems.has(item.id))
       ) {
-        this.textThisTurn = true
         this.emit({ type: 'text', text: item.text })
       }
       return
@@ -5177,7 +5173,6 @@ class CodexSession implements BotSession {
     this.stopping = false
     this.turnActive = false
     this.turnSettled = true
-    this.pendingText = null
     this.turnFailure = null
     this.emit({ type: 'notice', message: turnStoppedNotice() })
     this.emit({ type: 'turn_end' })
@@ -6190,7 +6185,7 @@ class AcpSession implements BotSession {
     if (!binary) {
       this.emit({
         type: 'error',
-        message: this.go ? t(GO_MISSING) : t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
+        message: this.go ? goMissingMessage() : t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -6223,8 +6218,10 @@ class AcpSession implements BotSession {
     if (!this.go && this.launch?.extraArgs) args.push(...parseExtraAgentArgs(this.launch.extraArgs))
     this.stderrTail = ''
     const env = baseEnv(this.bot, this.scope)
-    const dir = env.HOME!
-    const instructionsDir = this.go ? join(dir, 'bots', this.bot.id) : undefined
+    const dir = this.go ? goAccountHome(this.bot.account) : null
+    const instructionsDir = this.go
+      ? dir ? join(dir, 'bots', this.bot.id) : join(botDir(this.bot.name), '.manta-opencode')
+      : undefined
     if (instructionsDir) {
       mkdirSync(instructionsDir, { recursive: true })
       writeFileSync(join(instructionsDir, 'AGENTS.md'), botInstructions(this.bot) + '\n')
@@ -6293,7 +6290,7 @@ class AcpSession implements BotSession {
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
-          message: this.go ? t(GO_ERROR) : t('Antigravity CLI のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
+          message: this.go ? goErrorMessage() : t('Antigravity CLI のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
           failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
         })
       }
@@ -6363,7 +6360,12 @@ class AcpSession implements BotSession {
         }
 
         if (!this.sessionIdLoaded) {
-          this.sessionId = loadProviderSession(this.bot.name, this.scope)[this.sessionKey] ?? null
+          const saved = loadProviderSession(this.bot.name, this.scope)
+          // Legacy untagged IDs were created only in dedicated homes.
+          const accountChanged = this.go && (saved.goAccount === undefined
+            ? goAccountHome(this.bot.account) === null
+            : saved.goAccount !== this.bot.account)
+          this.sessionId = accountChanged ? null : saved[this.sessionKey] ?? null
           this.sessionIdLoaded = true
         }
         const storedId = this.sessionId
@@ -6494,7 +6496,7 @@ class AcpSession implements BotSession {
     if (this.sessionId === id) return
     this.sessionId = id
     this.sessionIdLoaded = true
-    saveProviderSession(this.bot.name, { [this.sessionKey]: id }, this.scope)
+    saveProviderSession(this.bot.name, { [this.sessionKey]: id, ...(this.go ? { goAccount: this.bot.account } : {}) }, this.scope)
   }
 
   /**
@@ -6526,7 +6528,7 @@ class AcpSession implements BotSession {
         : error instanceof Error
           ? error.message
           : String(error)
-    if (this.go) return { message: t(GO_ERROR), failure: { kind: classifyFailureText(words).kind } }
+    if (this.go) return { message: goErrorMessage(), failure: { kind: classifyFailureText(words).kind } }
     // agy answers "Authentication required" alone (error -32000): the
     // account behind this bot is not signed in.
     if (
@@ -6657,7 +6659,7 @@ class AcpSession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: this.go ? t(GO_ERROR) : t('Antigravity セッションを開けませんでした。'),
+        message: this.go ? goErrorMessage() : t('Antigravity セッションを開けませんでした。'),
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
@@ -6708,7 +6710,7 @@ class AcpSession implements BotSession {
     if (stopReason === 'refusal') {
       this.emit({
         type: 'error',
-        message: this.go ? t(GO_ERROR) : t('Antigravity がこのメッセージへの回答を拒否しました。'),
+        message: this.go ? goErrorMessage() : t('Antigravity がこのメッセージへの回答を拒否しました。'),
         failure: { kind: 'unknown' }
       })
       if (this.sessionLost) this.dropSession()
@@ -7487,6 +7489,7 @@ export class SessionManager {
       startedAtMs: number
       failed: boolean
       steered: boolean
+      notificationOnly?: boolean
       providerTurnId?: string
     }
   >()
@@ -8369,7 +8372,7 @@ export class SessionManager {
       case 'turn_end': {
         flushAssistant()
         // Tool starts whose end never arrived leave their stash here.
-        for (const key of [...this.toolInputs.keys()]) {
+        for (const key of this.toolInputs.keys()) {
           if (key.startsWith(`${convKey}|`)) this.toolInputs.delete(key)
         }
         return this.closeTurn(bot, convKey, scope, undefined, event.providerTurnId)
@@ -8944,7 +8947,7 @@ export class SessionManager {
         silent: true
       })
       try {
-        onSettled(outcome, { ...(usageLimited ? { usageLimited } : {}) })
+        onSettled(outcome, usageLimited ? { usageLimited } : {})
       } finally {
         session.dispose()
       }
@@ -8955,11 +8958,8 @@ export class SessionManager {
         case 'error':
           failed = true
           if (event.failure?.kind === 'usage_limit') {
-            usageLimited = {
-              ...(typeof event.failure.resetsAt === 'number'
-                ? { resetsAt: event.failure.resetsAt }
-                : {})
-            }
+            const { resetsAt } = event.failure
+            usageLimited = typeof resetsAt === 'number' ? { resetsAt } : {}
           }
           break
         case 'exit':
@@ -9375,8 +9375,10 @@ export class SessionManager {
    */
   refreshSessions(botName: string): void {
     this.dropSession(botName)
+    // Snapshot each collection before invoking disposal or settlement callbacks.
     for (const map of [this.chatSessions, this.groupSessions]) {
-      for (const [key, session] of [...map]) {
+      const sessionsAtRefresh = [...map]
+      for (const [key, session] of sessionsAtRefresh) {
         if (key.startsWith(this.threadKey(botName, ''))) {
           map.delete(key)
           session.dispose()
@@ -9387,7 +9389,8 @@ export class SessionManager {
     for (const [key, state] of this.chatStates) {
       if (key.startsWith(this.threadKey(botName, ''))) state.busy = false
     }
-    for (const [key, state] of [...this.groupTurns]) {
+    const turnsAtRefresh = [...this.groupTurns]
+    for (const [key, state] of turnsAtRefresh) {
       if (!key.startsWith(this.threadKey(botName, ''))) continue
       const pending = [...state.queue]
       if (state.current) pending.unshift(state.current)
@@ -9406,6 +9409,8 @@ export class SessionManager {
     state.lastDeliveredText = text
     seedBotMemoryRecord(state.bot)
     const turnId = this.beginTurn(state.bot, state.bot.name, undefined)
+    const open = this.openTurns.get(state.bot.name)!
+    open.notificationOnly = !!(item.worker || item.item)
     state.memorySource = item.schedule
       ? `schedule "${item.schedule.name}"`
       : item.worker
@@ -9417,6 +9422,13 @@ export class SessionManager {
             : null
     for (const entry of messages) this.recordDelivery(state, entry, turnId)
     this.getSession(state.bot).send(text, item.attachments)
+    // The owner may already be queued behind this notification. Let the
+    // provider enqueue its opener first (Claude pushes it in a microtask).
+    if (open.notificationOnly && state.queue.length) {
+      queueMicrotask(() => {
+        if (this.openTurns.get(state.bot.name) === open) this.dispatchNext(state.bot.name)
+      })
+    }
   }
 
   private recordDelivery(state: BotRunState, item: Omit<QueuedMessage, 'id'>, turnId?: string): void {
@@ -9486,8 +9498,24 @@ export class SessionManager {
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
     if (state?.pendingBatch) return
-    if (!state || state.busy || state.bot.paused || !state.queue.length) return
+    if (!state || state.bot.paused || !state.queue.length) return
     if (!getBotsEnabled()) return
+    if (state.busy) {
+      // A worker/item wake owns the provider but has no owner request yet.
+      // Admit only the FIFO head, once, through the durable receipt path.
+      // Worker counts and gate state never change a real owner's Enter.
+      const open = this.openTurns.get(botName)
+      const head = state.queue[0]!
+      if (open?.notificationOnly && !state.holdQueue && !state.stopRequested && isOwnerMessage(head)) {
+        void this.sendQueuedRows(state.bot, [head.id]).catch((error: Error) => {
+          // The row stays in the queue on failure. Do not restore a second draft.
+          if (this.runStates.get(botName) === state) {
+            this.listener(botName, { type: 'notice', message: error.message })
+          }
+        })
+      }
+      return
+    }
     // Stop holds the owner's drafts only. Internal reports keep their order
     // without releasing those drafts or becoming stranded behind them.
     const index = state.holdQueue ? state.queue.findIndex((item) => !isOwnerMessage(item)) : 0
@@ -9586,7 +9614,9 @@ export class SessionManager {
     }
     if (state?.busy && !state.holdQueue && !state.stopRequested &&
         session === this.sessions.get(bot.name) && session?.tryFollowUp) {
-      const turnId = this.openTurnId(bot.name)
+      const open = this.openTurns.get(bot.name)
+      if (open) open.notificationOnly = false
+      const turnId = open?.turnId
       const accepted = await session.tryFollowUp(text, attachments)
       if (accepted) {
         this.recordFollowUp(state, turnId, text, attachments)
@@ -9666,7 +9696,11 @@ export class SessionManager {
     if (!state || !ids.length || state.pendingBatch || state.holdQueue || state.stopRequested ||
         state.bot.paused || bot.paused || !getBotsEnabled()) return
     const session = this.sessions.get(bot.name)
-    const turnId = this.openTurnId(bot.name)
+    const open = this.openTurns.get(bot.name)
+    // Consume before awaiting, including explicit sends. A refusal must
+    // fall back to FIFO without dispatchNext attempting the same row again.
+    if (open) open.notificationOnly = false
+    const turnId = open?.turnId
     const pending = deferred<void>()
     state.pendingBatch = pending
     try {
@@ -10262,7 +10296,8 @@ export class SessionManager {
       )
     }
     // Group threads: stopped, never compacted (rounds are the room's).
-    for (const key of [...this.groupSessions.keys()]) {
+    const groupKeys = [...this.groupSessions.keys()]
+    for (const key of groupKeys) {
       if (!key.startsWith(this.threadKey(bot.name, ''))) continue
       const threadId = key.slice(bot.name.length + 1)
       if (!threadId.startsWith('grp-')) continue
@@ -10583,7 +10618,8 @@ export class SessionManager {
     // settle callbacks never fire (the session is gone), so the
     // scheduler's boot settle closes their records on the next start,
     // like any run cut off by the app closing.
-    for (const [key, session] of [...this.threadSessions]) {
+    const scheduledSessions = [...this.threadSessions]
+    for (const [key, session] of scheduledSessions) {
       if (key.startsWith(this.threadKey(botName, ''))) {
         session.dispose()
         this.threadSessions.delete(key)
@@ -10595,7 +10631,8 @@ export class SessionManager {
     // too (batch K): their provider processes still carry the old
     // account's environment. Group deliveries in flight settle as
     // failed so a round never hangs on a dropped member.
-    for (const [key, session] of [...this.chatSessions]) {
+    const sideSessions = [...this.chatSessions]
+    for (const [key, session] of sideSessions) {
       if (key.startsWith(this.threadKey(botName, ''))) {
         this.chatSessions.delete(key)
         session.dispose()
@@ -10603,7 +10640,8 @@ export class SessionManager {
         this.turnText.delete(key)
       }
     }
-    for (const [key, session] of [...this.groupSessions]) {
+    const groupSessions = [...this.groupSessions]
+    for (const [key, session] of groupSessions) {
       if (key.startsWith(this.threadKey(botName, ''))) {
         session.dispose()
         this.groupSessions.delete(key)

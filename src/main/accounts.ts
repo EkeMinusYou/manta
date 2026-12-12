@@ -1,3 +1,4 @@
+import { GO_SYSTEM } from '../shared/opencode-account'
 import { goHome } from './opencode-go'
 import {
   existsSync,
@@ -178,6 +179,19 @@ export function updateAccountRecord(
   const updated: AccountDefinition = { ...account, ...patch }
   writeJsonFileAtomic(join(accountDir(provider, name), 'account.json'), updated)
   return updated
+}
+
+// null means unmanaged. A missing or malformed managed name must never
+// turn into a request for the machine's default OpenCode identity.
+export function goAccountHome(name: string): string | null {
+  if (name === GO_SYSTEM) return null
+  if (!isValidAccountName(name)) throw new Error('Invalid OpenCode account')
+  return accountDir('opencode-go', name)
+}
+
+export function canUseAccount(provider: AgentKind, name: string): boolean {
+  return (provider === 'opencode-go' && name === GO_SYSTEM) ||
+    (isValidAccountName(name) && accountExists(provider, name))
 }
 
 export function accountExists(provider: AgentKind, name: string): boolean {
@@ -401,7 +415,7 @@ export function accountEnv(provider: AgentKind, name: string): Record<string, st
     case 'codex':
       return { CODEX_HOME: dir }
     case 'opencode-go':
-      return goHome(dir)
+      return goHome(goAccountHome(name))
     case 'antigravity':
       // agy has no config-dir variable of its own: its state lives under
       // $HOME/.gemini/, so the process HOME itself is redirected to the

@@ -1,17 +1,8 @@
-// Run after npm run build. Only the dedicated Playwright Chromium headless shell is allowed.
-// Set PLAYWRIGHT_CORE and HEADLESS_SHELL for installations outside the macOS Playwright cache.
 const fs = require('node:fs')
-const { join, resolve, basename } = require('node:path')
-const { homedir, tmpdir } = require('node:os')
+const { join, resolve } = require('node:path')
+const { tmpdir } = require('node:os')
 const assert = require('node:assert/strict')
-const cache = join(homedir(), 'Library/Caches/ms-playwright')
-const shell = process.env.HEADLESS_SHELL || join(cache, 'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell')
-assert.equal(basename(fs.realpathSync(shell)), 'chrome-headless-shell')
-const core = process.env.PLAYWRIGHT_CORE || fs.readdirSync(join(cache,'.links')).map(name =>
-  fs.readFileSync(join(cache,'.links',name),'utf8').trim()
-).find(path => fs.existsSync(join(path,'browsers.json')) && require(join(path,'browsers.json')).browsers.some(
-  b => b.name === 'chromium-headless-shell' && shell.includes('shell-'+b.revision)))
-const {chromium} = require(core || 'playwright-core')
+const launchHeadlessShell = require('./headless-shell.cjs')
 const out = resolve(process.argv[2] || 'out/screen-check')
 fs.mkdirSync(out, {recursive:true})
 const fake = fs.mkdtempSync(join(tmpdir(),'manta-screens-'))
@@ -54,7 +45,9 @@ Object.assign(session,{turnActive:true,turnSettled:false,turnId:'active',threadI
 const report='[Manta: worker "default" done] Read: manta orchestration worker-read --worker w1 --task t1'
 function mocks({bot,tasks,items,width,photo}){
   const handlers={}
+  window.changeLocale = locale => handlers.onLocaleChanged(locale)
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})
+  window.gateEvent=gate=>handlers.onGateEvent({botName:bot.name,gate})
   window.workerPrompt=prompt=>handlers.onWorkerPrompt({prompt:{...prompt,botName:bot.name}})
   const surface={items,corruptCount:0}
   window.calls=[]
@@ -113,7 +106,7 @@ function mocks({bot,tasks,items,width,photo}){
   }})
 }
 async function run(){
- const browser=await chromium.launch({executablePath:shell,headless:true,args:['--disable-background-networking','--disable-sync','--disable-extensions']})
+ const browser=await launchHeadlessShell()
  const errors=[]
  let page
  const check=async(label,fn)=>{
@@ -165,7 +158,14 @@ async function run(){
      if(action==='history')return loadHomeHistory(name)
      calls.push([action,args])
      if(action==='send'){
-       if(args[1])manager.send(bot,args[0],{attachments:args[2]})
+       if(args[1]){
+         manager.send(bot,args[0],{attachments:args[2]})
+         // Native delivery of a wake follow-up settles asynchronously.
+         if(state.pendingBatch){
+           await flush()
+           await state.pendingBatch?.promise
+         }
+       }
        else await manager.sendOwnerMessage(bot,args[0],args[2])
      }
      if(action==='now')await manager.steerQueued(bot,args[0])
@@ -325,6 +325,9 @@ async function approvalAndSettings({open,shot,getPage}){
  assert.equal(await top(workers),95)
  await p.locator('[data-bot-settings-back]').click()
  await p.setViewportSize({width:1280,height:680})
+ // The ref restores the saved offset on the first frame after remount.
+ // Start the next user scroll after that frame and the viewport resize.
+ await panel.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
  await scroll(panel,221)
  await button(p,'設定').first().click()
  const nav=p.locator('.settings-view-shell aside')
@@ -364,6 +367,12 @@ async function approvalAndSettings({open,shot,getPage}){
  await button(p,'最新のメッセージへ').click()
  await atEnd()
  await button(p,'設定').first().click()
+ await button(nav,'Manta について').click()
+ await p.evaluate(()=>window.changeLocale('en'))
+ await shell.getByText(/Manta is a host app for resident bots.*OpenCode Go/).waitFor()
+ await shot('about-en')
+ await p.evaluate(()=>window.changeLocale('ja'))
+ await shell.getByText(/Manta は常駐 Bot.*OpenCode Go/).waitFor()
  await line()
  await button(nav,'チャットに戻る').click()
  await atEnd()
@@ -516,6 +525,7 @@ async function tests({open,shot,check,flush,getPage}){
    await page.waitForFunction(()=>document.querySelectorAll('.message-steered').length===2)
    assert.equal(sent.at(-1),'送信ボタンの確認')
    await shot('06-owner')
+   assert.equal(await page.getByText('…',{exact:true}).count(),0)
  })
  await check('dock-and-send-now',async()=>{
    const dock=page.locator('[data-worker-dock-pill]')
@@ -612,6 +622,26 @@ async function tests({open,shot,check,flush,getPage}){
    await p.evaluate(()=>window.emit({type:'user_message',text:'遅延した受領',steered:true}))
    await p.locator('.composer button[title="送信"]').waitFor()
  })
+ await check('sidebar-worker-window',async()=>{
+   const finished=Array.from({length:5},(_,i)=>({
+     ...tasks[1],id:'finished'+i,workerId:'past'+i,task:'完了した作業 '+i
+   }))
+   await open(350,800,[tasks[0],...finished])
+   const p=getPage()
+   await p.getByRole('button',{name:/Home Chat/}).getByLabel('展開',{exact:true}).click()
+   const rows=p.locator('button.group\\/worker')
+   const more=p.getByRole('button',{name:'さらに 3 件のワーカーを表示'})
+   await more.waitFor()
+   assert.equal(await rows.count(),2)
+   await more.click()
+   const fewer=p.getByRole('button',{name:'表示数を減らす',exact:true})
+   await fewer.waitFor()
+   assert.equal(await rows.count(),5)
+   await shot('sidebar-workers-expanded')
+   await fewer.click()
+   await more.waitFor()
+   assert.equal(await rows.count(),2)
+ })
  await check('no-workers',async()=>{
    await open(350,800,[])
    const p=getPage()
@@ -641,6 +671,37 @@ async function tests({open,shot,check,flush,getPage}){
    await input.press('Meta+Enter')
    await p.locator('.queued-row').waitFor({state:'detached'})
    assert.equal(inputs.at(-1)[1].path,photo.path)
+ })
+ await check('wake-enter',async()=>{
+   state.busy=false
+   await open(350,800)
+   const p=getPage()
+   const input=p.locator('.composer textarea').first()
+   await p.evaluate(()=>window.gateEvent({id:'gate1',workerId:'first',status:'pending',question:'判断待ちの確認'}))
+   const dock=p.locator('[data-worker-dock-pill]')
+   await dock.click()
+   await p.getByText('判断待ちの確認',{exact:false}).first().waitFor()
+   assert.match(await dock.innerText(),/実行中 1 件/)
+   await dock.click()
+   manager.send(bot,'完了通知',{worker:{id:'w4',name:'default',taskId:'t4'}})
+   await flush()
+   await input.fill('通知中の通常入力')
+   await input.press('Enter')
+   await p.locator('.message-steered').last().locator('..').getByText('通知中の通常入力',{exact:true}).waitFor()
+   assert.equal(state.queue.length,0)
+   assert.equal(sent.at(-1),'通知中の通常入力')
+   await input.fill('追送の確認')
+   await input.press('Meta+Enter')
+   await p.locator('.message-steered').last().locator('..').getByText('追送の確認',{exact:true}).waitFor()
+   await p.evaluate(()=>{
+     window.emit({type:'tool',phase:'start',id:'tool-test',tool:'Shell',summary:'表示確認ツール'})
+     window.emit({type:'text',text:'本文を保持しています。'})
+   })
+   await p.getByText('本文を保持しています。',{exact:true}).waitFor()
+   await shot('11-wake-enter')
+   assert.equal(await p.getByText('…',{exact:true}).count(),0)
+   assert.equal(await p.locator('[data-quote-source]:empty').count(),0)
+   assert.match(await p.locator('body').innerText(),/表示確認ツール/)
  })
  for(const [label,width,height] of [['normal',560,850],['narrow',240,720],['short',350,480]]){
    await check(label,async()=>{

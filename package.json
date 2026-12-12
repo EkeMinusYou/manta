@@ -47,6 +47,8 @@
     "electron": "^45.5.0",
     "electron-builder": "26.15.3",
     "electron-vite": "^6.0.0",
+    "jiti": "2.7.0",
+    "rolldown": "1.2.19",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
