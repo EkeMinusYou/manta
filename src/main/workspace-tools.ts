@@ -42,11 +42,17 @@ const tools = Object.entries(fields).map(([name,keys])=>({
 // directory under the job temp dir, and Chromium's own sandbox is
 // mandatory (never retry without it).
 function usageCheckMock(percent) {
+  // The strip's default density is compact, which renders NO bar at
+  // all (batch AZ: only verbose mounts UsageBar). Seed the app's own
+  // persisted preference -- the same key the QA drivers seed -- so
+  // the real bar renders. This is preference seeding, not a fake bar.
+  try{window.localStorage.setItem('manta.usage.popoverMode','verbose')}catch{}
   var bot={id:'b1',name:'Studio',folder:'Studio',agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,avatar:null,purpose:'check',latestLine:null,paused:false,firstRun:false,createdAt:new Date(0).toISOString(),workers:[],tools:[],boundProject:null,boundProjectRef:null,disabledSkills:[],skillProjects:[],notifications:{},permissionMode:'ask',model:null,effort:null}
   var account={provider:'codex',name:'demo',displayName:'DEMO',loginStatus:{loggedIn:true},referencingBots:[]}
   var usage={provider:'codex',account:'demo',readAt:new Date().toISOString(),source:'live',windows:[{label:'5時間',usedPercent:percent,resetsAt:new Date(Date.now()+3600000).toISOString(),status:null,scoped:false}],plan:'demo',resetCredits:null,resetCreditExpiresAt:null,creditBalance:null,spendBalance:null,error:null}
   var data={listBots:[bot],listAccounts:[account],getLanguage:{language:'ja',locale:'ja-JP'},getUsagePercentageDisplay:'used',getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getPanelWidth:220,getSidebarWidth:220,getChatPermission:'ask',getBotsEnabled:true,getPermissionRules:[],getBotMemory:null,getMemoryUpkeep:null,getLookAround:null,getAgentAvailability:{available:true},getBotAvatarData:null,getComposerCatalog:{models:[],efforts:[],modelChoice:null,commands:[],skills:[]},getHistory:[],getModelCatalog:{models:[],source:'live',efforts:[]},getOrchestrationSettings:{maxWorkerDepth:4},listDispatches:[],listWorkers:[],listItems:{items:[],corruptCount:0}}
   window.manta=new Proxy({},{get:function(_,k){
+    if(k==='version')return '0.0.1'
     if(typeof k==='string'&&k.indexOf('on')===0)return function(){return function(){}}
     return function(){ if(k==='getAccountUsage')return Promise.resolve(usage); if(k in data)return Promise.resolve(data[k]); if(typeof k==='string'&&k.indexOf('list')===0)return Promise.resolve([]); return new Promise(function(){}) }
   }})
@@ -130,20 +136,29 @@ async function cdpEvaluate(cdp,sessionId,expression){
   if(!res||!res.result||res.exceptionDetails)throw Error('page evaluation failed')
   return res.result.value
 }
-async function waitForValue(cdp,sessionId,expression,timeoutMs,test){
+// Safe diagnostics for host verification: stage names and counts
+// only -- never page text, exception messages, or file contents.
+function diagSummary(diag){
+  if(!diag)return ''
+  return ' [stage='+diag.stage+' fulfilled='+diag.fulfilled+' abortedExternal='+diag.abortedExternal+' missingAsset='+diag.missingAsset+' handlerErrors='+diag.handlerErrors+' evaluateFailures='+diag.evaluateFailures+' consoleErrors='+diag.consoleErrors+' jsExceptions='+JSON.stringify(diag.jsExceptions)+']'
+}
+function newDiag(){
+  return {stage:'launch',fulfilled:0,abortedExternal:0,missingAsset:0,handlerErrors:0,evaluateFailures:0,consoleErrors:0,jsExceptions:{}}
+}
+async function waitForValue(cdp,sessionId,expression,timeoutMs,test,label,diag){
   const deadline=Date.now()+timeoutMs
   for(;;){
     let value
-    try{value=await cdpEvaluate(cdp,sessionId,expression)}catch{value=undefined}
+    try{value=await cdpEvaluate(cdp,sessionId,expression)}catch{value=undefined;if(diag)diag.evaluateFailures++}
     if(test(value))return value
-    if(Date.now()>deadline)throw Error('timed out waiting for the page')
+    if(Date.now()>deadline)throw Error('timed out waiting for '+(label||'page')+diagSummary(diag))
     await delay(100)
   }
 }
-async function cdpNavigate(cdp,sessionId,url){
+async function cdpNavigate(cdp,sessionId,url,diag){
   const res=await cdp.send('Page.navigate',{url},sessionId)
-  if(res&&res.errorText)throw Error('navigation failed: '+res.errorText)
-  await waitForValue(cdp,sessionId,'document.readyState',15000,v=>v==='complete'||v==='interactive')
+  if(res&&res.errorText)throw Error('navigation failed: '+res.errorText+diagSummary(diag))
+  await waitForValue(cdp,sessionId,'document.readyState',15000,v=>v==='complete'||v==='interactive','navigation-ready',diag)
 }
 async function cdpScreenshot(cdp,sessionId){
   const res=await cdp.send('Page.captureScreenshot',{format:'png'},sessionId)
@@ -210,7 +225,7 @@ async function headlessCheck(text,tmp){
     await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1},sessionId)
     const state=await cdpEvaluate(cdp,sessionId,'document.getElementById("box").textContent')
     const png=await cdpScreenshot(cdp,sessionId)
-    return JSON.stringify({state,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
+    return {text:JSON.stringify({state,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
   }finally{await shell.close().catch(()=>{})}
 }
 async function headlessUsageCheck(percentText,tmp){
@@ -218,28 +233,47 @@ async function headlessUsageCheck(percentText,tmp){
   if(percentText!==undefined&&!/^\d{1,3}$/.test(percentText))throw Error('Invalid usage percent')
   const percent=percentText===undefined?85:Number(percentText)
   if(percent>100)throw Error('Invalid usage percent')
+  // Fail fast with the real reason when the built renderer is absent:
+  // without this check the intercepted first request is aborted and
+  // Chromium reports only net::ERR_ABORTED for the navigation.
+  var hasRenderer=false
+  try{hasRenderer=!!rendererAsset('index.html')}catch{hasRenderer=false}
+  if(!hasRenderer)throw Error('built renderer not found under the workspace out/renderer: run npm run build first')
   const shell=await launchDedicated(tmp)
   const {cdp,sessionId}=shell
+  const diag=newDiag()
   try{
+    cdp.on('Runtime.exceptionThrown',params=>{
+      const details=params.exceptionDetails||{}
+      const cls=(details.exception&&details.exception.className)||'error'
+      const kind=String(cls).replace(/[^A-Za-z0-9_.$-]/g,'_').slice(0,40)||'error'
+      diag.jsExceptions[kind]=(diag.jsExceptions[kind]||0)+1
+    })
+    cdp.on('Runtime.consoleAPICalled',params=>{
+      if(params.type==='error')diag.consoleErrors++
+    })
     cdp.on('Fetch.requestPaused',async(params)=>{
-      const fail=()=>cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{})
+      const fail=external=>cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{}).then(()=>{if(external)diag.abortedExternal++;else diag.missingAsset++})
       try{
         const url=new URL(params.request&&params.request.url)
-        if(url.hostname!=='manta.invalid')return fail()
+        if(url.hostname!=='manta.invalid')return fail(true)
         const rel=url.pathname.replace(/^\//,'')
         const file=rendererAsset(rel)
-        if(!file)return fail()
+        if(!file)return fail(false)
         const type=rel.endsWith('.html')?'text/html':rel.endsWith('.js')?'text/javascript':rel.endsWith('.css')?'text/css':rel.endsWith('.svg')?'image/svg+xml':rel.endsWith('.png')?'image/png':rel.endsWith('.woff2')?'font/woff2':'application/octet-stream'
         await cdp.send('Fetch.fulfillRequest',{requestId:params.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:type}],body:fs.readFileSync(file).toString('base64')},sessionId)
-      }catch{fail()}
+        diag.fulfilled++
+      }catch{diag.handlerErrors++;cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{})}
     })
     await cdp.send('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId)
     await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},sessionId)
     await cdp.send('Page.addScriptToEvaluateOnNewDocument',{source:'('+usageCheckMock.toString()+')('+percent+');'},sessionId)
-    await cdpNavigate(cdp,sessionId,'https://manta.invalid/index.html')
-    const usage=await waitForValue(cdp,sessionId,'('+usageExtract.toString()+')()',15000,v=>!!v&&v.bars>=1)
+    diag.stage='navigation'
+    await cdpNavigate(cdp,sessionId,'https://manta.invalid/index.html',diag)
+    diag.stage='usage-bar'
+    const usage=await waitForValue(cdp,sessionId,'('+usageExtract.toString()+')()',15000,v=>!!v&&v.bars>=1,'usage-bar',diag)
     const png=await cdpScreenshot(cdp,sessionId)
-    return JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
+    return {text:JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
   }finally{await shell.close().catch(()=>{})}
 }
 async function call(name,a) {
@@ -284,7 +318,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
       if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'workspace',version:'2'}}
       else if(method==='tools/list') result={tools}
       else if(method==='ping') result={}
-      else if(method==='tools/call') result={content:[{type:'text',text:(await call(params.name,params.arguments||{})).slice(0,64000)||'OK'}]}
+      else if(method==='tools/call'){
+        const out=await call(params.name,params.arguments||{})
+        // Headless results carry the screenshot as a separate MCP
+        // image part: embedding its base64 in the text JSON and then
+        // slicing at 64000 cut the JSON mid-string on real
+        // screenshots. The text part alone is always valid JSON.
+        if(out&&typeof out==='object'&&typeof out.image==='string')result={content:[{type:'text',text:out.text.slice(0,64000)},{type:'image',data:out.image,mimeType:'image/png'}]}
+        else result={content:[{type:'text',text:String(out).slice(0,64000)||'OK'}]}
+      }
       else throw Error('Unsupported workspace method')
     } catch(e) { result={isError:true,content:[{type:'text',text:String(e).slice(0,64000)}]} }
     console.log(JSON.stringify({id,jsonrpc:'2.0',result}))

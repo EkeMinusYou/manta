@@ -327,7 +327,7 @@ const input=fs.createReadStream(null,{fd:3})
 const output=fs.createWriteStream(null,{fd:4})
 let buffer=Buffer.alloc(0)
 const state={filled:null,width:1280,height:800}
-function png(w,h){const b=Buffer.alloc(32);b.set([137,80,78,71,13,10,26,10],0);b.writeUInt32BE(w,16);b.writeUInt32BE(h,20);return b}
+function png(w,h){const b=Buffer.alloc(60000);b.set([137,80,78,71,13,10,26,10],0);b.writeUInt32BE(w,16);b.writeUInt32BE(h,20);return b}
 function send(obj){output.write(Buffer.from(JSON.stringify(obj)+'\0'))}
 function respond(msg,result){send({id:msg.id,result:result===undefined?{}:result})}
 function pause(sessionId,url,i){send({method:'Fetch.requestPaused',sessionId,params:{requestId:'r'+i,request:{url}}})}
@@ -401,8 +401,13 @@ input.on('data',chunk=>{
   const data = JSON.parse(ok.content[0].text)
   assert.equal(data.state,'clicked:hi-83')
   assert.equal(data.width,800); assert.equal(data.height,480)
-  const png = Buffer.from(data.png,'base64')
+  assert.equal(data.png, undefined, 'image is a separate content part, not text JSON')
+  const checkImg = ok.content.find(p=>p.type==='image')
+  assert.ok(checkImg && checkImg.mimeType==='image/png')
+  const png = Buffer.from(checkImg.data,'base64')
+  assert.equal(png.length,60000, 'image larger than the old 64000-char text slice still arrives intact')
   assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10])
+  assert.equal(png.readUInt32BE(16),800); assert.equal(png.readUInt32BE(20),480)
   const records = readRecords()
   const launched = records.find(r=>r.argv)
   assert.ok(launched,'fake shell was spawned')
@@ -430,10 +435,17 @@ input.on('data',chunk=>{
   assert.equal(usageData.usage.widthPercent,'85%')
   assert.equal(usageData.usage.bars,1)
   assert.equal(usageData.width,1280); assert.equal(usageData.height,800)
-  assert.deepEqual([...Buffer.from(usageData.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
+  assert.equal(usageData.png, undefined)
+  const usageImg = usageOk.content.find(p=>p.type==='image')
+  assert.ok(usageImg && usageImg.mimeType==='image/png')
+  const usagePng = Buffer.from(usageImg.data,'base64')
+  assert.equal(usagePng.length,60000)
+  assert.deepEqual([...usagePng.subarray(0,8)],[137,80,78,71,13,10,26,10])
+  assert.equal(usagePng.readUInt32BE(16),1280); assert.equal(usagePng.readUInt32BE(20),800)
   const all = readRecords()
   const init = all.filter(r=>r.cdp==='Page.addScriptToEvaluateOnNewDocument')
   assert.ok(init.length && init.at(-1).params.source.includes('usageCheckMock') && init.at(-1).params.source.includes('(85)'))
+  assert.ok(init.at(-1).params.source.includes("manta.usage.popoverMode"),'mock seeds verbose density so the real bar renders (compact has no bar)')
   assert.ok(all.some(r=>r.cdp==='Page.navigate'&&r.params.url==='https://manta.invalid/index.html'))
   assert.ok(all.some(r=>r.cdp==='Runtime.evaluate'&&String(r.params.expression).includes('[data-usage-bar]')))
   const fulfilled = all.filter(r=>r.cdp==='Fetch.fulfillRequest').map(r=>r.params.requestId).sort()
@@ -442,6 +454,12 @@ input.on('data',chunk=>{
   assert.deepEqual(failedReq,['r2','r3'])
   const badPercent = runTool({percent:'101'},policy,'headless_usage_check')
   assert.equal(badPercent.isError,true)
+  // A workspace root without a built renderer fails fast with the
+  // real reason instead of an aborted navigation (host PR5 finding).
+  const emptyRoot = join(dir,'empty-root'); fs.mkdirSync(emptyRoot)
+  const noRenderer = runTool({percent:'85'},{roots:[{path:emptyRoot,dev:rootStat.dev,ino:rootStat.ino}],base,temp,reader:[],records:[],browser:{shell:fakeShell}},'headless_usage_check')
+  assert.equal(noRenderer.isError,true)
+  assert.match(noRenderer.content[0].text,/built renderer not found/)
   // Invalid text and a missing browser both fail closed, with no launch.
   const before = readRecords().length
   const bad = runTool({text:'a\nb'})
@@ -461,14 +479,19 @@ test('dedicated headless_check renders the fixed page on a host with a verified 
   assert.equal(w.available,true,w.reason)
   const [r] = invoke(w,[['headless_check',{text:'rendered-83'}]])
   if (r.isError) {
-    // No verified dedicated shell on this host: fail closed, no fallback.
-    assert.match(r.content[0].text,/unavailable|headless/i)
-    return
+    // Only a missing dedicated shell may skip; any other failure
+    // (navigation, rendering, protocol) fails the test.
+    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: npm run qa:install-headless-shell')
+    throw new Error(r.content[0].text)
   }
   const data = JSON.parse(r.content[0].text)
   assert.equal(data.state,'clicked:rendered-83')
   assert.equal(data.width,800); assert.equal(data.height,480)
-  assert.deepEqual([...Buffer.from(data.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
+  const img = r.content.find(p=>p.type==='image')
+  assert.ok(img && img.mimeType==='image/png', 'screenshot arrives as an image content part')
+  const png = Buffer.from(img.data,'base64')
+  assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10])
+  assert.equal(png.readUInt32BE(16),800); assert.equal(png.readUInt32BE(20),480)
 })
 
 test('dedicated browser resolution trusts only owned install and Playwright cache shells', t=>{
@@ -531,17 +554,32 @@ test('dedicated browser resolution trusts only owned install and Playwright cach
 test('dedicated headless_usage_check renders the actual usage bar on a host with a verified shell',
  {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
   const {root,dir} = fixture(t)
+  // The tool serves the checked built renderer from the workspace
+  // root's out/renderer (Orca's fixture server needs no build because
+  // Vite serves its sources; Manta's fixed tool serves no dev server).
+  // Stage this checkout's build into the fixture root, exactly as a
+  // built worker tree would contain it.
+  const repoRenderer = join(__dirname,'..','..','out','renderer')
+  if (!fs.existsSync(join(repoRenderer,'index.html'))) throw new Error('built renderer not found at '+repoRenderer+': run npm run build first')
+  fs.mkdirSync(join(root,'out'),{recursive:true})
+  fs.cpSync(repoRenderer, join(root,'out','renderer'), {recursive:true})
   const w = goWorkspace(root,join(dir,'account'),undefined,new Map())
   t.after(w.close)
   assert.equal(w.available,true,w.reason)
   const [r] = invoke(w,[['headless_usage_check',{percent:'85'}]])
   if (r.isError) {
-    assert.match(r.content[0].text,/unavailable|headless/i)
-    return
+    // Only a missing dedicated shell may skip; any other failure
+    // (navigation, rendering, protocol) fails the test.
+    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: npm run qa:install-headless-shell')
+    throw new Error(r.content[0].text)
   }
   const data = JSON.parse(r.content[0].text)
   assert.equal(data.percent,85)
   assert.ok(data.usage.bars>=1)
   assert.equal(data.usage.widthPercent,'85%')
-  assert.deepEqual([...Buffer.from(data.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
+  const img = r.content.find(p=>p.type==='image')
+  assert.ok(img && img.mimeType==='image/png', 'screenshot arrives as an image content part')
+  const png = Buffer.from(img.data,'base64')
+  assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10])
+  assert.equal(png.readUInt32BE(16),1280); assert.equal(png.readUInt32BE(20),800)
 })
