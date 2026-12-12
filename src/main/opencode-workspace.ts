@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, parse, relative, isAbsolute } from 'node:path'
 import { goEnv } from './opencode-go'
+import { GO_WORKSPACE_TOOLS } from './opencode-permission'
 import { toolLauncher } from './workspace-tools'
 import { externalReadGuards, externalWriteDenies, seatbeltProfile } from './seatbelt-profile'
 
@@ -254,7 +255,10 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
         'HOME=' + temp, 'TMPDIR=' + temp, 'OPENSSL_CONF=/dev/null', 'npm_config_offline=true',
         '/opt/homebrew/bin/node', launcher]
       settings.mcp = { workspace: { type: 'local', command } }
-      for (const name of ['read','list','grep','glob','write','edit','shell','diff','headless_check','headless_usage_check']) {
+      // The grant list is shared with the host permission helper
+      // (opencode-permission.ts GO_WORKSPACE_TOOLS): exactly these
+      // workspace_<name> actions are allowed, nothing wider.
+      for (const name of GO_WORKSPACE_TOOLS) {
         settings.permissions.push({ action: 'workspace_' + name, resource: '*', effect: 'allow' })
       }
       available = true

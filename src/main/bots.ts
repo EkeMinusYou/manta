@@ -1,5 +1,5 @@
 import { canMigrateGoTools } from './opencode-workspace'
-import { goFullAccess } from './opencode-permission'
+import { goRecordMode } from './opencode-permission'
 import { hasBundledBotGuide, skillRoots, syncBundledSkills } from './bundled-skills'
 import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
 import { validModelId } from '../shared/model-id'
@@ -881,10 +881,14 @@ function readBotFolder(folder: string): BotDefinition | null {
     // value migrates ('full' → 'full-access'); anything unusable
     // reads as 'own' — Orca's bot default, "same as chats" — rather
     // than inventing a grant the record never named.
-    const workspace = parsed.agent === 'opencode-go' && parsed.permissionMode === 'workspace' &&
-      parsed.goWorkspaceAccess === true && parsed.goFullAccess === undefined
-    if (parsed.agent === 'opencode-go' && !workspace &&
-        (parsed.goWorkspaceAccess !== undefined || !goFullAccess(parsed.permissionMode, parsed.goFullAccess))) {
+    // Issue #96: the stored Go record resolves through the one
+    // record rule (goRecordMode) — Workspace/Full survive only with
+    // their exact explicit flag combination; everything else,
+    // including a flagless or conflicting grant, reads as 'ask'
+    // with the flags dropped.
+    const goMode = parsed.agent === 'opencode-go' ? goRecordMode(parsed) : null
+    const workspace = goMode === 'workspace'
+    if (parsed.agent === 'opencode-go' && goMode !== 'workspace' && goMode !== 'full-access') {
       parsed.permissionMode = 'ask'
       delete parsed.goFullAccess
       delete parsed.goWorkspaceAccess
@@ -1198,6 +1202,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
     throw new Error('Invalid import source for this bot')
   }
 
+  const goMode = go ? goRecordMode(input) : 'ask'
   const bot: BotDefinition = {
     id,
     name,
@@ -1207,11 +1212,13 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder,
     agent: input.agent,
     ...(importedFrom ? { importedFrom } : {}),
-    ...(go && input.permissionMode === 'workspace' && input.goWorkspaceAccess === true && input.goFullAccess === undefined
-      ? { permissionMode: 'workspace', goWorkspaceAccess: true }
-      : go && input.goWorkspaceAccess === undefined && goFullAccess(input.permissionMode, input.goFullAccess)
-      ? { permissionMode: 'full-access', goFullAccess: true }
-      : { permissionMode: go ? 'ask' : isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own' }),
+    ...(go
+      ? {
+          permissionMode: goMode,
+          ...(goMode === 'workspace' ? { goWorkspaceAccess: true } : {}),
+          ...(goMode === 'full-access' ? { goFullAccess: true } : {})
+        }
+      : { permissionMode: isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own' }),
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     notificationsMuted: false,
     account: accountName,
@@ -1343,10 +1350,11 @@ function goWorkerGrants(entry: WorkerDefinitionInput | Record<string, unknown>, 
         !canMigrateGoTools()) return {}
     return { permissionMode: 'workspace' as const, goWorkspaceAccess: true }
   }
-  if (workspace === true && permissionMode === 'workspace' && full === undefined) {
+  const mode = goRecordMode(entry)
+  if (mode === 'workspace') {
     return { permissionMode: 'workspace' as const, goWorkspaceAccess: true }
   }
-  if (workspace === undefined && goFullAccess(permissionMode, full)) {
+  if (mode === 'full-access') {
     return { permissionMode: 'full-access' as const, goFullAccess: true }
   }
   return {}
