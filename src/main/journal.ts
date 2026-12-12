@@ -119,6 +119,7 @@ export interface JournalMessage {
    */
   workerWakeId?: string
   workerWakeName?: string
+  workerWakeTaskId?: string
   /**
    * User entries that are a bot-item wake (items.ts) only: the item
    * whose handoff or owner comment woke the bot, by uid, its number
@@ -580,6 +581,9 @@ function toJournalMessage(parsed: unknown): JournalMessage | null {
   }
   if (typeof parsed.workerWakeId === 'string' && parsed.workerWakeId) {
     message.workerWakeId = parsed.workerWakeId
+    if (typeof parsed.workerWakeTaskId === 'string' && parsed.workerWakeTaskId) {
+      message.workerWakeTaskId = parsed.workerWakeTaskId
+    }
   }
   if (typeof parsed.workerWakeName === 'string' && parsed.workerWakeName) {
     message.workerWakeName = parsed.workerWakeName
@@ -846,7 +850,7 @@ export interface PersistedQueuedMessage {
   /** The schedule that fired this message, when it came from one. */
   schedule?: { id: string; name: string }
   /** The worker whose completion woke the bot with this message, when it is one. */
-  worker?: { id: string; name: string }
+  worker?: { id: string; name: string; taskId?: string }
   /** The bot item whose handoff or owner comment woke the bot, when it is one. */
   item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
@@ -905,6 +909,7 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     if (event.message.worker) {
       row['workerId'] = event.message.worker.id
       row['workerName'] = event.message.worker.name
+      if (event.message.worker.taskId) row['workerTaskId'] = event.message.worker.taskId
     }
     if (event.message.item) {
       row['itemUid'] = event.message.item.uid
@@ -998,6 +1003,7 @@ export function loadHomeHistory(botName: string): JournalMessage[] {
       if (message.worker) {
         row.workerWakeId = message.worker.id
         row.workerWakeName = message.worker.name
+        if (message.worker.taskId) row.workerWakeTaskId = message.worker.taskId
       } else if (message.item) {
         row.itemWakeUid = message.item.uid
         row.itemWakeNumber = message.item.number
@@ -1060,6 +1066,7 @@ export function loadSendQueue(
           typeof parsed['workerName'] === 'string'
         ) {
           message.worker = { id: parsed['workerId'], name: parsed['workerName'] }
+          if (typeof parsed['workerTaskId'] === 'string') message.worker.taskId = parsed['workerTaskId']
         }
         if (
           typeof parsed['itemUid'] === 'string' &&

@@ -57,6 +57,8 @@ const USAGE = `Usage:
   manta orchestration automation-run --id <id>
       <trigger> is exactly one of: --every <minutes> | --daily <HH:MM> | --weekdays <HH:MM> |
       --weekly <0-6> --time <HH:MM> | --once-at <ISO datetime> | --in <minutes> | --expr <expression>
+  manta bot look-around
+  manta bot suggest --title <text> --why <text> --ask <text> [--link <url>] (look-around runs only)
   manta bot propose --name <bot-name> [--purpose <text>] [--agent claude-code|codex|antigravity|opencode-go] [--account <account-name>] [--permission <mode>]
   manta bot import-sources
   manta bot import-read --path <path>
@@ -245,10 +247,14 @@ function head(text, limit = 72) {
   return oneLine.length > limit ? oneLine.slice(0, limit - 1) + '…' : oneLine
 }
 
-function printWorkerWait() {
-  if (!process.env.MANTA_WORKER_ID) {
+function printWorkerWait(origin) {
+  if (origin === 'ui') {
+    process.stdout.write('This worker reports on its card. No automatic Home wake. Do not poll.\n')
+  } else if (process.env.MANTA_WORKER_ID) {
+    process.stdout.write('Completion goes to the bot in Home. Report outstanding work and end your turn. Do not poll.\n')
+  } else {
     process.stdout.write(
-      'Manta reports completion automatically. If only waiting for workers or a decision, end your turn. Do not poll.\n'
+      'Manta reports completion in Home. If only waiting for workers or a decision, end your turn. Do not poll.\n'
     )
   }
 }
@@ -266,21 +272,21 @@ function printStartReceipt(result) {
     process.stdout.write(
       `Only if authorized to decide: manta orchestration gate-resolve --gate ${gate.id} --resolution <answer>\n`
     )
-    printWorkerWait()
+    printWorkerWait(worker.origin)
     return
   }
   process.stdout.write(
     `Task ${task.id} is ${task.status} in ${task.workdir}${task.branch ? ` (branch ${task.branch})` : ''}.\n`
   )
   process.stdout.write('Nothing is merged automatically.\n')
-  printWorkerWait()
+  printWorkerWait(worker.origin)
 }
 
 function printSendReceipt(workerId, task) {
   process.stdout.write(
     `Sent to worker ${workerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n`
   )
-  printWorkerWait()
+  printWorkerWait(task.origin)
 }
 
 function printList(result) {
@@ -336,9 +342,9 @@ function printRead(result, wantedTaskId) {
       process.stdout.write(text ? `Result:\n${text}\n` : 'Result: (none recorded)\n')
     }
   }
-  if (worker.status !== 'discarded') {
+  if (worker.status !== 'discarded' && worker.status !== 'running') {
     process.stdout.write(
-      `\nnext: manta orchestration send --to worker:${worker.id} --body "<follow-up brief>"\n`
+      `\nOnly if more work is needed: manta orchestration send --to worker:${worker.id} --body "<follow-up brief>"\n`
     )
   }
 }
@@ -514,6 +520,11 @@ function printAutomationLine(schedule) {
   )
 }
 
+function printAutomationDelivery(schedule) {
+  const delivery = schedule.resultsTo === 'none' ? 'Results stay in the run thread.' : 'Results post to Home.'
+  process.stdout.write(`${delivery} Do not poll for completion.\n`)
+}
+
 function printAutomationReceipt(verb, schedule) {
   process.stdout.write(
     `${verb} automation ${schedule.id} "${schedule.name}" — ${triggerText(schedule.trigger)}${schedule.timezone ? ` (${schedule.timezone})` : ''}, ${schedule.enabled ? 'enabled' : 'paused'}.\n`
@@ -521,7 +532,7 @@ function printAutomationReceipt(verb, schedule) {
   process.stdout.write(
     `It runs in its own thread in this bot, and shows in the app next to your owner's own automations.\n`
   )
-  process.stdout.write(`next: manta orchestration automation-list\n`)
+  printAutomationDelivery(schedule)
 }
 
 function printProposalReceipt(result) {
@@ -609,6 +620,8 @@ async function main() {
     'automation-run'
   ])
   const botCommands = new Set([
+    'look-around',
+    'suggest',
     'propose',
     'import-sources',
     'import-read',
@@ -976,13 +989,31 @@ async function main() {
         const schedule = (schedules ?? []).find((entry) => entry.id === scheduleId)
         if (schedule) {
           process.stdout.write(
-            `Ran automation ${schedule.id} "${schedule.name}" now; its regular schedule is unchanged.\n`
+            `Requested a run of ${schedule.id} "${schedule.name}".\n`
           )
         } else {
-          process.stdout.write(`Ran automation ${scheduleId} now.\n`)
+          process.stdout.write(`Requested a run of ${scheduleId}.\n`)
         }
-        process.stdout.write(`next: manta orchestration automation-list\n`)
+        if (schedule) printAutomationDelivery(schedule)
       })
+      break
+    }
+    case 'look-around': {
+      const view = await rpc('bots.lookAround.get', { botId })
+      process.stdout.write(JSON.stringify(view, null, 2) + '\n')
+      break
+    }
+    case 'suggest': {
+      const lookRunId = process.env.MANTA_LOOK_RUN
+      if (!lookRunId) fail('Suggestions require an active look-around run.')
+      const result = await rpc('bots.suggest', {
+        botId, lookRunId,
+        title: requiredFlag(flags, 'title', USAGE),
+        why: requiredFlag(flags, 'why', USAGE),
+        ask: requiredFlag(flags, 'ask', USAGE),
+        link: flagText(flags, 'link')
+      })
+      print(result, ({ suggestion }) => process.stdout.write(`Suggested ${suggestion.id}.\n`))
       break
     }
     case 'propose': {

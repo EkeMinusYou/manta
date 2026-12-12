@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -21,14 +21,15 @@ after(() => {
   rmSync(home, { recursive: true, force: true })
 })
 const bundle = await rolldown({
-  input: ['src/main/sessions.ts', 'src/main/workers.ts', 'src/main/journal.ts'],
+  input: ['src/main/sessions.ts', 'src/main/workers.ts', 'src/main/journal.ts', 'src/main/worker-git.ts'],
   platform: 'node',
   external: ['electron', '@anthropic-ai/claude-agent-sdk']
 })
 await bundle.write({ dir: bundleDir, format: 'cjs', entryFileNames: '[name].cjs' })
 await bundle.close()
-const { SessionManager } = (await import(join(bundleDir, 'sessions.cjs'))).default
-const { workerWakeText } = (await import(join(bundleDir, 'workers.cjs'))).default
+const { SessionManager, botInstructions } = (await import(join(bundleDir, 'sessions.cjs'))).default
+const { localCommitInstruction } = (await import(join(bundleDir, 'worker-git.cjs'))).default
+const { workerWakeText, workerBriefText, homeIntegrationPrompt } = (await import(join(bundleDir, 'workers.cjs'))).default
 const { loadSendQueue, loadJournal } = (await import(join(bundleDir, 'journal.cjs'))).default
 const worker = { id: 'wk', workerName: 'default' }
 
@@ -64,6 +65,7 @@ test('restart drains five reports around an owner message in order without losin
   assert.deepEqual(sent, ['a\nb', 'owner', 'c\nd\ne'])
   assert.deepEqual(loadSendQueue(bot.name).items, [])
   const users = loadJournal(bot.name).filter((row) => row.role === 'user')
+  assert.deepEqual(users.map((row) => row.workerWakeTaskId), ['a', 'b', undefined, 'c', 'd', 'e'])
   assert.deepEqual(users.map((row) => row.workerWakeId), ['wk', 'wk', undefined, 'wk', 'other', 'wk'])
   assert.deepEqual(events.filter((e) => e.type === 'user_message').map((e) => e.text),
     ['a', 'b', 'owner', 'c', 'd', 'e'])
@@ -120,7 +122,7 @@ test('compact pointers retrieve exact earlier results and errors through the CLI
     })
     assert.ok(stdout.includes('task ' + task.id + ' ('))
     assert.ok(stdout.includes(long))
-    assert.match(stdout, /next: manta orchestration send --to worker:wk /)
+    assert.match(stdout, /Only if more work is needed: manta orchestration send --to worker:wk /)
   }
 })
 
@@ -150,4 +152,93 @@ test('parent receipts end worker and gate waits without asking for a poll', asyn
     assert.match(stdout, /end your turn\. Do not poll/)
     assert.doesNotMatch(stdout, /next: manta orchestration (worker-read|gate-list)/)
   }
+})
+
+test('shared Home and side instructions describe actual CLI, delivery and approval limits', () => {
+  const { bot } = fixture('instructions')
+  const dir = join(home, 'bots', bot.name)
+  const soul = 'Owner-authored instructions'
+  writeFileSync(join(dir, 'SOUL.md'), soul)
+  writeFileSync(join(dir, 'MEMORY.md'), 'owner notes')
+  const text = botInstructions({ ...bot, agent: 'codex', workers: [], boundProject: null })
+  for (const phrase of [
+    soul, 'owner notes', 'report to Home', 'Do not sleep or poll',
+    'worker-read --worker <id> --task <task-id>', 'Only in Codex Home',
+    'approved:<id>', 'Never invent one', 'Worker dispatch is unavailable',
+    'automation-add', 'does not start a new turn', '--status needs_you --ask'
+  ]) assert.ok(text.includes(phrase), phrase)
+  assert.doesNotMatch(text, /--results-to|--recommended|--multi|--option |tells you here/)
+  assert.equal(readFileSync(join(dir, 'SOUL.md'), 'utf8'), soul)
+  assert.equal(readFileSync(join(dir, 'MEMORY.md'), 'utf8'), 'owner notes')
+})
+
+test('each worker brief distinguishes host requests from direct Git writes', () => {
+  const bot = { ...fixture('brief').bot, maxWorkerDepth: 2 }
+  const record = { effectivePlacement: 'worktree', workdir: '/fixture' }
+  const marker = 'MANTA_COMMIT_fixture '
+  const ticket = localCommitInstruction(marker, ['a.ts'])
+  const text = workerBriefText(bot, worker, record, 'change a.ts', ticket)
+  assert.match(text, /Never modify Git metadata.*stage, commit, merge or push yourself/)
+  assert.match(text, /Only if explicitly asked.*host commit/)
+  assert.match(text, /Owner restriction: \["a.ts"\]/)
+  assert.match(text, /pending.*after your turn ends successfully/)
+  assert.equal(text.split('\n').filter(line => line.includes(marker)).length, 1)
+  assert.ok(text.includes('\n' + marker + '{"message":"short subject"}\n'))
+  assert.match(text, /Helper reports go to the bot in Home/)
+  assert.ok(text.endsWith('\n\nchange a.ts'))
+  const next = workerBriefText(bot, { ...worker, depth: 2 }, record, 'follow up')
+  assert.match(next, /unavailable for this task.*Never reuse/)
+  assert.doesNotMatch(next, /MANTA_COMMIT_|worker-start/)
+  assert.match(next, /gate-create --worker wk .*end this turn without polling/)
+  const plain = workerBriefText(bot, worker, { ...record, effectivePlacement: 'current' }, 'plain')
+  assert.match(plain, /Do not initialize a Git repository/)
+  assert.match(plain, /Do not poll for a receipt/)
+  assert.doesNotMatch(plain, /dedicated worktree|host commit|MANTA_COMMIT_/i)
+})
+
+test('CLI routes look commands and reports the actual destination for asynchronous work', async t => {
+  const { bot } = fixture('destinations')
+  writeFileSync(join(home, 'bots', bot.name, 'bot.json'), JSON.stringify(bot))
+  const calls = []
+  const server = createServer(socket => socket.once('data', data => {
+    const { method, params } = JSON.parse(data)
+    calls.push({ method, params })
+    const result = {
+      'bots.lookAround.get': { running: true },
+      'bots.suggest': { suggestion: { id: 'suggestion' } },
+      'worker.send': { id: 'test', origin: params.body, status: 'running', workdir: '/fixture' },
+      'schedules.runNow': { schedules: [{ id: 'a', name: 'test', resultsTo: 'none' }] }
+    }[method]
+    socket.end(JSON.stringify({ ok: true, result }) + '\n')
+  }))
+  server.listen(join(home, 'manta.sock'))
+  t.after(() => server.close())
+  await once(server, 'listening')
+  async function run(args, extra) {
+    const env = { ...process.env, MANTA_BOT_ID: bot.id, MANTA_WORKER_ID: '', MANTA_LOOK_RUN: '', ...extra }
+    return (await promisify(execFile)(process.execPath, ['cli/manta.mjs', ...args], { env })).stdout
+  }
+  const args = ['bot', 'suggest', '--title', 'check', '--why', 'now', '--ask', 'please check']
+  await assert.rejects(run(args), /active look-around run/)
+  assert.equal(calls.length, 0)
+  assert.match(await run(args, { MANTA_LOOK_RUN: 'live' }), /Suggested suggestion/)
+  assert.deepEqual(calls[0], { method: 'bots.suggest', params: {
+    botId: bot.id, lookRunId: 'live', title: 'check', why: 'now', ask: 'please check'
+  } })
+  assert.equal(JSON.parse(await run(['bot', 'look-around', '--json'])).running, true)
+  const send = ['orchestration', 'send', '--to', 'worker:wk', '--body']
+  assert.match(await run([...send, 'ui']), /No automatic Home wake/)
+  assert.match(await run([...send, 'bot'], { MANTA_WORKER_ID: 'parent' }), /bot in Home.*Do not poll/)
+  const sha = 'a'.repeat(40)
+  const key = '00000000-0000-0000-0000-000000000001'
+  const prompt = homeIntegrationPrompt('wk', sha, key)
+  const [, command, body] = prompt.match(/manta (orchestration send --to worker:wk --body) "([^"]+)"/)
+  await run([...command.split(' '), body], { MANTA_COORDINATOR: 'home' })
+  assert.deepEqual(calls.at(-1), { method: 'worker.send', params: {
+    botId: bot.id, workerId: 'wk', coordinator: 'home', interrupt: false,
+    body: '/integrate-local main ' + sha + ' approved:' + key
+  } })
+  const receipt = await run(['orchestration', 'automation-run', '--id', 'a'])
+  assert.match(receipt, /Results stay in the run thread.*Do not poll/)
+  assert.doesNotMatch(receipt, /automation-list/)
 })

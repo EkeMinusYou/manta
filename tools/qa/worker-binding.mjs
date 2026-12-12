@@ -261,7 +261,7 @@ test('stale home approvals do not fall back to a question or change Git', { time
   const issue = async () => {
     let body
     await workers.sendHomeIntegration(bot, '/integrate-local ' + f.id + ' main ' + f.sha,
-      text => { body = text.match(/\/integrate-local main [^\]]+/)[0] })
+      text => { body = text.match(/--body "(\/integrate-local main [^"]+)"/)[1] })
     return body
   }
   const changed = await issue()

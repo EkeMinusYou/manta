@@ -223,6 +223,18 @@ export interface LocalCommitReceipt {
   files: string[]
 }
 
+export function localCommitInstruction(marker: string, rule: string[] | null): string {
+  const restriction = rule ? ' Owner restriction: ' + JSON.stringify(rule) + '.' : ''
+  return [
+    'Only if explicitly asked to commit and eligible changes are ready, request a host commit. Never stage or commit yourself. Do not ask again or open a gate for this request.',
+    'The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths.',
+    `Pre-existing edits, ignored files, secrets and deletions are excluded.${restriction} Leave the index untouched.`,
+    'Report the request as pending. Never claim success before the receipt. The host processes it only after your turn ends successfully.',
+    'For this request only, put the following on the last line of your final answer with a short subject, no Markdown and no trailing punctuation.',
+    `${marker}{"message":"short subject"}`
+  ].join('\n')
+}
+
 export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitReceipt) => void) {
   let rule: string[] | null
   let initial: { dir: string; head: string }
@@ -238,9 +250,8 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
     check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
   }
   const marker = 'MANTA_COMMIT_' + randomUUID() + ' '
-  const restriction = rule ? ' Owner restriction: ' + JSON.stringify(rule) + '.' : ''
   return {
-    instruction: `Only if a local commit is requested, end your final answer with this single line: ${marker}{"message":"short subject"}. The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths. Pre-existing edits, ignored files, secrets and deletions are excluded.${restriction} Leave the index untouched. Never claim success before the receipt.`,
+    instruction: localCommitInstruction(marker, rule),
     async finish(text: string, active: () => boolean): Promise<string> {
       const line = text.trimEnd().split('\n').at(-1)!
       if (!line.startsWith(marker)) return text

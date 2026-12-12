@@ -120,6 +120,9 @@ test('actual session delivery keeps both reports and the owner input across relo
   assert.equal(sent.join('\n'), 'report 1\nreport 2\n' + text)
   const history = loadHomeHistory(name).filter(row => row.role === 'user')
   assert.deepEqual(history.map(row => row.text), ['report 1', 'report 2', text])
+  for (const deliveries of [events, history]) {
+    assert.deepEqual(deliveries.map(row => row.workerWakeTaskId), ['1', '2', undefined])
+  }
   for (const rows of [project(events, true), project(history, false)]) {
     assert.equal(rows.some(row => row.role === 'assistant'), false)
     assert.deepEqual(sentPromptsFromItems(rows), [text])

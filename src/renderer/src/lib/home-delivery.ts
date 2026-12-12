@@ -2,7 +2,7 @@ import type { ChatItem } from '../App'
 import type { JournalMessage } from '../types'
 
 export type DeliveryNotice =
-  | { kind: 'worker'; names: string[] }
+  | { kind: 'worker'; names: string[]; dispatchId?: string }
   | { kind: 'item'; number?: number; title?: string }
   | { kind: 'schedule'; name: string }
   | { kind: 'continue' }
@@ -13,7 +13,10 @@ type Delivery = Omit<JournalMessage, 'role' | 'at'> & { at?: string }
 // user bubble. In particular, never infer the sender from pasted prose.
 function deliveryNotice(input: Delivery): DeliveryNotice | undefined {
   const worker = input.workerWakeName || input.workerWakeId
-  if (worker) return { kind: 'worker', names: [worker] }
+  if (worker) return {
+    kind: 'worker', names: [worker],
+    ...(input.workerWakeTaskId ? { dispatchId: input.workerWakeTaskId } : {})
+  }
   if (input.itemWakeUid || input.itemWakeNumber !== undefined) {
     return { kind: 'item', number: input.itemWakeNumber, title: input.itemWakeTitle }
   }
@@ -39,7 +42,12 @@ export function appendDelivery(rows: ChatItem[], input: Delivery): void {
       rows[index] = {
         ...previous,
         text: previous.text + '\n' + input.text,
-        notice: { kind: 'worker', names: [...previous.notice.names, ...notice.names] }
+        notice: {
+          kind: 'worker',
+          names: [...previous.notice.names, ...notice.names],
+          ...(notice.dispatchId && previous.notice.dispatchId === notice.dispatchId
+            ? { dispatchId: notice.dispatchId } : {})
+        }
       }
       return
     }
@@ -56,4 +64,30 @@ export function appendDelivery(rows: ChatItem[], input: Delivery): void {
     ...(input.steered && !notice && !input.hostTurn ? { steered: true } : {}),
     ...(input.attachments ? { attachments: input.attachments } : {})
   })
+}
+
+// Orca's event plan, limited to consecutive rows carrying one exact dispatch.
+// Keep row indices stable for turn boundaries, unread markers and search.
+type EventRow = ChatItem | { kind: 'toolrun' }
+export function workerEventPlan(rows: readonly EventRow[], dispatches: ReadonlyMap<string, unknown>) {
+  const hidden = new Set<number>()
+  const merged = new Map<number, { dispatchId: string; reports: string[] }>()
+  let previous: { index: number; dispatchId: string; reports: string[] } | undefined
+  rows.forEach((row, index) => {
+    const dispatchId = row.kind === 'worker' ? row.dispatchId
+      : row.kind === 'message' && row.notice?.kind === 'worker' ? row.notice.dispatchId : undefined
+    if (!dispatchId || !dispatches.has(dispatchId)) {
+      previous = undefined
+      return
+    }
+    const reports = previous?.dispatchId === dispatchId ? previous.reports : []
+    if (row.kind === 'message') reports.push(row.text)
+    if (previous?.dispatchId === dispatchId) {
+      hidden.add(previous.index)
+      merged.delete(previous.index)
+      merged.set(index, { dispatchId, reports })
+    }
+    previous = { index, dispatchId, reports }
+  })
+  return { hidden, merged }
 }

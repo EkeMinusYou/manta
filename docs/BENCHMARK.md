@@ -1968,6 +1968,12 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - 隔離コピーで `npm run build` 後に `node tools/qa/home-screen.cjs` を実行する。専用 Chromium Headless Shell と Playwright Core のパスは `HEADLESS_SHELL` と `PLAYWRIGHT_CORE` で指定できる。架空の Bot・履歴・通信相手で実レンダラーを操作し、画像を `out/screen-check` に保存する。
 - 詳細のパネル幅と画面高さは 560×850、240×720、350×480 で確認。長文と添付・リンクがあるときの本文領域は順に386、225、112px。ホームは通知と手入力の区別、履歴復元、送信待ちの編集と一括送信、再依頼成功後の警告表示、入力欄の伸縮と Ctrl+B を確認した。IME は合成イベントのみ。実アカウント、実 CLI、OS の変換操作は未検証。
 
+### ホームのツール行・派遣の更新・進捗（2026-12-12、部分）
+
+- 画像 6ffeafcf と Orca の NativeChatToolLine、native-chat-tool-preview-prefix、NativeChatAgentMessageCard、native-chat-event-plan、NativeChatWorkingStatus、NativeChatTurnActivityLine を照合。シェル引数の復元と空白の圧縮は Orca の MIT 実装を移植。複合コマンドの先頭を誤って隠さないよう、ラッパーの判定は単純な実行パスと -c / -lc に限定。プレビューは最大80 UTF-16単位。承認には原文を出し、ツール行は出力がなくても元のコマンドを開ける。
+- ワーカー名から会話を開き、状態はバッジ、詳細は矢印から開く。Manta は同じワーカーを別の派遣で再利用するため、通知・キュー・履歴に派遣IDを引き継ぎ、同一派遣と特定できる連続行だけをまとめる。複数派遣の一括通知は既存の一括表示、識別できない旧通知は別行。検索中は原文の各行を表示する。時計は依頼の下、活動は末尾、実行中件数はドックで表示。
+- tools/qa/activity.test.cjs、home-delivery.test.cjs、worker-wakes.test.mjs で短縮と復元、派遣境界、再起動時の通知を検証。activity-screen.cjs はビルド後に専用 Chromium Headless Shell と架空データで狭幅、展開、承認原文、会話遷移、完了、ツール群を確認。実アカウントは未検証。
+
 ## 88. 新規サイド会話と＋メニュー（2026-12-12、部分）
 
 - 旧 AG #5 の自動分岐を訂正。現行 Orca の `BotNewChatMenuItems.tsx`、`use-bot-new-chat-launch.ts`、`bot-chat-session.ts` に合わせ、＋から選んだ新規サイド会話は空の履歴と独立したセッションで開始する。明示的な分岐と既存会話の再開は維持する。
@@ -2059,3 +2065,13 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 
 - 通常ゲートの回答を対象タスクか継続へ届ける。未回答・未消費の判断が残るワーカーはローカル統合を開始できず、統合の中断時にプロバイダーを自動再開しない。統合の承認文は日英カタログで管理する。
 - 型検査・ビルド、非 GUI 回帰92件、Oxlint の警告ゼロ、静的 QA の未説明ゼロを確認。保留4件を維持し、IPC の文字列リテラルは双方227件一致。専用 Headless Shell のホーム・サイド・OpenCode Go・スケジュールの操作が通過。スケジュールは日英の240・350・560pxと全画面設定で確認した。実契約による推論と実アカウントでの定時実行は未検証。
+
+### §95 追補　エージェントへの指示と実際の配送（2026-12-12、部分）
+
+- 基点 ec99d42。#27〜32・34 の統合済み処理を使用。#35 の Bash・ワーカー行・進捗表示は対象外。Orca 7c0b0db3 の `bots/bot-preamble.ts`、`bot-session-instructions.ts`、`worker-dispatch-preamble.ts`、`receipt-next.ts` に合わせ、既存の作業を確認し、追送を優先。報告や判断だけを待つときはターンを終了する。
+- ホームとサイドで共有する botInstructions は Claude の SDK 追記、Codex のホーム AGENTS.md、Antigravity の ACP 追記または GEMINI.md、Go の専用 AGENTS.md に渡る。Codex はファイルを共有するので、会話ごとに内容を競合させず利用条件を明記。再開時に全プロバイダーが読み直すとは限らない。所有者の SOUL・メモリー・プロジェクト指示の移行や置換は行わない。
+- Manta は Orca のメールボックスを持たない。MANTA_CHAT は派遣元の記録。worker.origin が bot なら index.ts の onBotTaskSettled がホームに通知する（サイド・ヘルパーも同じ）。UI 起動はカードで確認。通知の --task を使い、後続タスクとの取り違えを防ぐ。CLI の send は実行中なら拒否、所有者の直接追送はキュー、ゲート回答は実行中の追送または継続。承認の代わりに質問を重ねない。
+- 各タスクで workerBriefText を Claude の prompt、Codex の turn/start、ACP の session/prompt に渡す。DESIGN §7 により Orca の Git 更新案内は移植しない。直接の Git 書き込み禁止と、明示依頼時に限るタスク固有のホストコミットを区別。完了後に処理する末尾行を単独で例示。#30 の事前承認は実際の send コマンドで一度だけ渡す。ホストの対象照合・承認・拒否・期限・Git 実行には変更なし。
+- CLI の item-set は単一の --ask を渡す。自動化は独立スレッドで、結果のホーム掲載は新規ターンを起こさない。未対応の複数質問フラグと --results-to を生成指示から外し、設定の結果配送先はそのまま使う。Orca の bot-look-around-prompt.ts と照合し、見回り指示の bot suggest と bot look-around を既存 RPC に接続。実行 ID の検証と読み取り制限を維持し、設定変更経路は追加しない。
+- 隔離した生成文、CLI と模擬ソケットを含む `node --test tools/qa/*.test.*` 64件、Oxlint 1.79.0 --deny-warnings、型検査込み npm run build を確認。Git 書き込みを伴う別スイート、実アカウント、画面操作は対象外。
+- #35・36 統合後の追加検証では、隔離 Git・承認経路を含む回帰98件、型検査込みビルド、Lint、静的 QA と Headless Shell による模擬データでの画面操作を確認。実アカウントでの検証は未実施。

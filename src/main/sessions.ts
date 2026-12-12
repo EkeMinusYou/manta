@@ -375,6 +375,7 @@ export type SessionEvent =
        */
       workerWakeId?: string
       workerWakeName?: string
+      workerWakeTaskId?: string
       /**
        * Present when the message is a bot-item wake (items.ts): the
        * chat tags the bubble with the item's number and title, and
@@ -711,7 +712,7 @@ function botFilesSection(bot: BotDefinition): string {
  * starting point; the live files in the bot's home are the current
  * truth, and the agent can read and update them during the session.
  */
-function botInstructions(bot: BotDefinition): string {
+export function botInstructions(bot: BotDefinition): string {
   const dir = botDir(bot.name)
   const soul = readHomeFile(bot, 'SOUL.md')
   let memory = readHomeFile(bot, 'MEMORY.md')
@@ -789,14 +790,14 @@ function botItemsSection(bot: BotDefinition): string {
     '',
     '- `manta orchestration item-list` — your open items (`--all` includes closed ones).',
     '- `manta orchestration item-show --item <number>` — one item in full, with its history.',
-    '- `manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them with it.',
+    '- `manta orchestration item-add --title "<title>" [--description "<text>"] [--done-means "<what done looks like>"]` — track a new piece of work. Add `--for <bot-name>` to make the item in another bot\u2019s board instead; that wakes them in Home.',
     '- `manta orchestration item-set --item <number> --status working|waiting|planned` — move an item. Waiting needs `--note "<what it waits on>"`.',
-    '- `manta orchestration item-set --item <number> --status needs_you --ask "<your question>"` — park an item on your owner with a question. Give a decision quick replies with `--option "<label>"` after its --ask (a label may carry a detail: `"<label> | <detail>"`), mark one `--recommended <n>` (counting from 1), and add `--multi` when several picks are welcome. Repeat --ask for up to five decisions; each --option/--recommended/--multi belongs to the --ask before it. A `--comment "<text>"` on the same set becomes the words around the decisions. Their answer arrives here as a message and moves the item back to in progress.',
+    '- `manta orchestration item-set --item <number> --status needs_you --ask "<question>"` — ask the owner one unresolved question, with optional `--comment "<context>"`. Answers arrive in Home. Do not duplicate a pending gate or approval here.',
     '- `manta orchestration item-comment --item <number> --text "<text>"` — leave a note on an item (progress, a finding, a blocker).',
     '- `manta orchestration item-link --item <number> <ref>` — attach a link: a dispatch id (`dispatch:<id>`), a PR (its GitHub URL, or `pr:owner/repo#123`), a URL, or a file path.',
     '- `manta orchestration item-done --item <number> [--note "<how it ended>"]` — close an item as done. An item with a worker still running refuses to close; `--force --reason "<why>"` overrides.',
     '- `manta orchestration item-cancel --item <number> --reason "<why>"` — close an item as canceled.',
-    '- `manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note "<handoff note>"]` — hand an item over. Reassigning to another bot wakes them with the item; the item moves to their board.'
+    '- `manta orchestration item-reassign --item <number> --to <bot-name>|owner [--note "<handoff note>"]` — hand an item over. Reassigning to another bot wakes them in Home; the item moves to their board.'
   ]
   let open: ReturnType<typeof readBotItems> = []
   try {
@@ -864,12 +865,12 @@ function botAutomationsSection(bot: BotDefinition): string {
     'Automations are how you do something on a schedule: at the set time Manta starts a turn for you in a separate thread with the automation\u2019s prompt. When your owner asks you to do something regularly, or to remind them later, set it up yourself — do not send them to a settings form.',
     '',
     '- `manta orchestration automation-list` — your automations, with their ids and next runs.',
-    '- `manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused. A run happens in its own thread; when it finishes, its result is delivered into your main chat (your owner sees it there) unless the automation is created with `--results-to none`.',
+    '- `manta orchestration automation-add --name "<name>" --prompt "<what to do>" --daily 09:00` — create one. The trigger is exactly one of: `--every <minutes>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <0-6> --time <HH:MM>`, `--once-at <ISO datetime>`, `--in <minutes>` (a one-time timer from now), or `--expr "<cron or RRULE expression>"`. Add `--timezone <IANA zone>` when the owner names one, and `--disabled` to create it paused. CLI-created runs post results to Home by default. The app can turn off result delivery.',
     '- `manta orchestration automation-edit --id <id> [--name "<name>"] [--prompt "<text>"] [trigger flags] [--enable|--disable]` — change one. Giving any trigger flag replaces the trigger.',
     '- `manta orchestration automation-delete --id <id>` — remove one.',
     '- `manta orchestration automation-run --id <id>` — run one now, without disturbing its schedule.',
     '',
-    'After creating one, tell your owner what you set up, when it runs, and that its runs land in their own threads (and show in the app, marked as created by you). Automations you create are your owner\u2019s too: they can pause, edit or delete them in the app at any time.'
+    'Use an automation for later work instead of sleeping. After creating or editing one, report its timing, separate run thread and result destination. An automation result shown in Home does not start a new turn. Automations you create are your owner\u2019s too: they can pause, edit or delete them in the app at any time.'
   ]
   let schedules: ScheduleDefinition[] = []
   try {
@@ -941,34 +942,35 @@ function botImportSection(bot: BotDefinition): string {
  * hands it a brief, then follows up with that same worker. The
  * commands are the `manta` launcher on the bot's PATH, a thin client
  * of the app's worker machinery — the same machinery the owner's UI
- * dispatch uses. Completions come back into this conversation as a
- * message tagged with the worker's name; nothing is ever merged
- * automatically.
+ * dispatch uses. All sessions share the home instructions file for
+ * Codex, so describe routing without assuming which chat reads it.
  */
 function botWorkersSection(bot: BotDefinition): string {
   const lines = [
     '## Delegating work',
     '',
-    'You do not work in projects yourself. Work in a project goes to a worker: a separate agent run in a fresh Git worktree or directly in a non-Git folder. You brief it, and when its task settles Manta tells you here, in this conversation, with the worker\u2019s name on the message.',
+    'Delegate project work, including investigation, to a worker. Stay in your home folder. Check `manta orchestration worker-list` for existing work first. New workers get a fresh Git worktree or work in place in a non-Git folder.',
+    'Workers started by the bot report to Home, even from side chats or automation threads. Workers started in the UI report on their cards. Promise a later reply only where a report will wake you.',
     '',
-    'After dispatching, briefly acknowledge the work if needed. When only workers or a decision gate remain, end your turn. Do not sleep or poll. Handle completion reports when delivered, and end the turn again if there is nothing else to do.',
+    'After dispatching, briefly acknowledge the work if needed. When only workers or a decision gate remain, end your turn. Do not sleep or poll. For each notice use its exact worker and task IDs. Record relevant results on the item and reply when an answer or decision is due.',
     '',
     'The `manta` command on your PATH connects to the local Manta app as this bot.',
     '',
     '- `manta orchestration worker-start [--worker <definition>] --spec "<brief>"` — start a worker and give it its first task. It works only in your bound project (below). Omit `--worker` to use the definition named `default`. If no such definition exists, the default worker inherits your agent, account, model and permissions. The receipt names the worker\u2019s id.',
-    '- `manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. The follow-up runs in the same workspace and resumes the worker\u2019s own session, so it remembers its earlier work. Add `--interrupt` to stop its current task first.',
+    '- `manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. Reuse the workspace and resume the session when possible. If busy, defer until completion. Use `--interrupt` only to deliberately stop the current task.',
     '- `manta orchestration worker-list` — your workers and what each is doing.',
-    '- `manta orchestration worker-read --worker <id>` — a worker\u2019s task history and its latest result in full.',
+    '- `manta orchestration worker-read --worker <id> --task <task-id>` — read that task in full. Omitting `--task` shows only the latest task.',
+    '- If the owner requests a local commit, include it and all restrictions in the brief before the worker edits files. Only the host can commit eligible changes from that task. A request is pending until the Manta local commit receipt. Never run Git in the project or use a gate as approval. Leave owner-only prompts to the owner without repeating the question.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
-    '- In a Codex home conversation, when asked to integrate a direct worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Preserve any host-supplied approved:<id> suffix exactly. The host validates it or asks the owner once in Home. Never ask again, open a decision gate, retry a refusal, run Git yourself, or claim success before the host fast-forward receipt. If the target is ambiguous, clarify the target first.',
-    '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Its results are never merged automatically; if work should be kept, say so to your owner instead of merging it yourself.',
+    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host validates it or asks the owner once in Home. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
+    '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Keep it while its work is needed.',
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
   ]
   if (bot.workers.length === 0) {
     lines.push(
       '',
-      'You have no worker definitions yet. That does not stop you delegating: a worker-start without `--worker` runs on your default worker (your own agent and account). Definitions, which your owner adds in Settings, only matter when a worker should run as a different agent or account than you.'
+      'With a bound project you can delegate without setting up any worker definitions.'
     )
   } else {
     lines.push('', 'Your worker definitions:')
@@ -7342,7 +7344,7 @@ interface QueuedMessage {
   /** The schedule that fired this message, when it came from one. */
   schedule?: { id: string; name: string }
   /** The worker whose completion woke the bot with this message, when it is one. */
-  worker?: { id: string; name: string }
+  worker?: { id: string; name: string; taskId?: string }
   /** The bot item whose handoff or owner comment woke the bot, when it is one. */
   item?: { uid: string; number: number; title: string }
   /** This message is a usage-limit auto-continue, when it is one. */
@@ -9432,6 +9434,11 @@ export class SessionManager {
   }
 
   private recordDelivery(state: BotRunState, item: Omit<QueuedMessage, 'id'>, turnId?: string): void {
+    const workerWake = item.worker && {
+      workerWakeId: item.worker.id,
+      workerWakeName: item.worker.name,
+      ...(item.worker.taskId ? { workerWakeTaskId: item.worker.taskId } : {})
+    }
     this.journalAppend(state.bot.name, {
       role: 'user',
       text: item.text,
@@ -9439,9 +9446,7 @@ export class SessionManager {
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
         : {}),
-      ...(item.worker
-        ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
-        : {}),
+      ...workerWake,
       ...(item.item
         ? {
             itemWakeUid: item.item.uid,
@@ -9464,9 +9469,7 @@ export class SessionManager {
       ...(item.schedule
         ? { scheduleId: item.schedule.id, scheduleName: item.schedule.name }
         : {}),
-      ...(item.worker
-        ? { workerWakeId: item.worker.id, workerWakeName: item.worker.name }
-        : {}),
+      ...workerWake,
       ...(item.item
         ? {
             itemWakeUid: item.item.uid,

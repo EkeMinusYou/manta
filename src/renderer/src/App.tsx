@@ -438,7 +438,8 @@ import {
   parseComposerDrafts
 } from '@renderer/lib/composer-drafts'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
-import { appendDelivery, type DeliveryNotice } from './lib/home-delivery'
+import { commandPreview } from './lib/command-preview'
+import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -4424,18 +4425,14 @@ function scheduleRunStatusLabel(status: string): string {
   }
 }
 
+function isCommandTool(tool: string): boolean {
+  return /bash|shell|terminal|command|exec/i.test(tool)
+}
+
 /** Orca's tool-line iconography: the tool family picks the glyph. */
 function toolIcon(tool: string): typeof Wrench {
   const name = tool.toLowerCase()
-  if (
-    name.includes('bash') ||
-    name.includes('shell') ||
-    name.includes('terminal') ||
-    name.includes('command') ||
-    name.includes('exec')
-  ) {
-    return SquareTerminal
-  }
+  if (isCommandTool(tool)) return SquareTerminal
   if (name.includes('edit') || name.includes('write') || name.includes('patch')) {
     return Pencil
   }
@@ -4453,19 +4450,26 @@ function toolIcon(tool: string): typeof Wrench {
 
 /**
  * One tool call as Orca's tool line: a category icon with the run state
- * as a corner badge, the tool name, and the one-line summary. The
- * capped input/output sits behind the row's expand toggle.
+ * as a corner badge. Commands use the available width for their preview.
+ * The original command and capped output sit behind the expand toggle.
  */
+function toolPreview(item: ToolItem): string {
+  return isCommandTool(item.tool) ? commandPreview(item.summary) : item.summary
+}
+
 function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Element {
   const { item } = props
   const Icon = toolIcon(item.tool)
+  const command = isCommandTool(item.tool) && item.summary ? item.summary : undefined
+  const expandable = Boolean(command || item.detail)
   return (
     <div className={cn('tool-row', item.state)}>
       <button
         type="button"
         className="tool-row-head group/tool-line flex min-h-6.5 w-full items-center gap-2 rounded-md text-left font-sans text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none disabled:cursor-default"
         onClick={props.onToggle}
-        disabled={!item.detail}
+        disabled={!expandable}
+        aria-expanded={expandable ? item.open : undefined}
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Icon
@@ -4484,23 +4488,28 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
             <span className="absolute -right-1 -bottom-1 size-2 rounded-full bg-status-success ring-1 ring-chat-canvas" />
           )}
         </span>
-        <span className="shrink-0 font-medium text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground">
+        <span className={command ? 'sr-only' : 'shrink-0 font-medium text-chat-foreground-faint'}>
           {item.tool}
         </span>
-        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
-          {item.summary}
+        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint" title={command}>
+          {toolPreview(item)}
         </span>
-        {item.detail &&
+        {expandable &&
           (item.open ? (
             <ChevronDown className="size-3.5 shrink-0 text-chat-foreground-faint" />
           ) : (
             <ChevronRight className="size-3.5 shrink-0 text-chat-foreground-faint" />
           ))}
       </button>
-      {item.open && item.detail && (
-        <pre className="tool-detail scrollbar-sleek mt-0.5 max-h-64 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface p-2 font-mono text-chat-code break-words whitespace-pre-wrap text-chat-foreground">
-          {item.detail}
-        </pre>
+      {item.open && expandable && (
+        <div className="tool-detail scrollbar-sleek mt-0.5 max-h-64 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface p-2 font-mono text-chat-code text-chat-foreground select-text [overflow-wrap:anywhere]">
+          {command && <pre className="whitespace-pre-wrap">{command}</pre>}
+          {item.detail && item.detail !== command && (
+            <pre className={cn('whitespace-pre-wrap', command && 'mt-2 border-t border-chat-code-border pt-2')}>
+              {item.detail}
+            </pre>
+          )}
+        </div>
       )}
     </div>
   )
@@ -4544,7 +4553,7 @@ function ToolRun(props: {
         <span className="shrink-0 font-medium text-chat-foreground-faint">
           {translate('ツール')}{props.items.length} {translate('件')}</span>
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
-          {props.items[props.items.length - 1]?.summary ?? ''}
+          {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
         </span>
         {props.open ? (
           <ChevronDown className="size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -4567,17 +4576,10 @@ function ToolRun(props: {
   )
 }
 
-/**
- * The running turn's status line at the transcript tail (batch F,
- * Orca's NativeChatWorkingStatus): what the bot is doing right now —
- * thinking, working (with the current activity), retrying, or waiting
- * on the owner — and how long the turn has been running. Waiting is
- * derived from the pending cards, which outrank the stream's word.
- */
+/** Only the activity belongs at the tail. The clock sits under the turn opener. */
 function TurnStatusLine(props: {
   activity: TurnActivity | undefined
   waiting: boolean
-  elapsedSeconds: number
 }): React.JSX.Element {
   let icon: React.ReactNode
   let label: string
@@ -4596,16 +4598,12 @@ function TurnStatusLine(props: {
     icon = (
       <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
     )
-    label =
-      props.activity?.kind === 'working' && props.activity.text
-        ? props.activity.text
-        : translate('作業中…')
+    label = translate('作業中…')
   }
   return (
     <div className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint">
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <span className="shrink-0 tabular-nums">{props.elapsedSeconds}{translate('秒')}</span>
     </div>
   )
 }
@@ -4691,6 +4689,7 @@ function placementLabel(placement: WorkerPlacement): string {
  */
 function WorkerCard(props: {
   recovered: boolean
+  reports?: string[]
   dispatch: DispatchSummary
   /** The dispatch account as the owner names it (batch W): display label or slug. */
   accountLabel: string
@@ -4729,32 +4728,43 @@ function WorkerCard(props: {
         )}
       </span>
       <div className="min-w-0 flex-1">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          data-dispatch-toggle=""
-          onClick={() => setExpanded((value) => !value)}
-          className="flex w-full min-w-0 items-center gap-1 rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <span className="min-w-0 flex-1 truncate">
-            {translate('ワーカー「')}{dispatch.workerName}{translate('」 ·')}{dispatch.projectName} — {statusLabel}
-          </span>
-          {expanded ? (
-            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+        <div className="flex min-h-6 items-center gap-1.5">
+          {dispatch.workerId && props.onOpenWorker ? (
+            <button
+              type="button"
+              className="worker-open-conversation max-w-[45%] shrink-0 truncate rounded-sm font-medium text-chat-foreground hover:underline focus-visible:ring-1 focus-visible:ring-ring"
+              title={translate('ワーカーとの会話を開く')}
+              aria-label={dispatch.workerName + ' · ' + translate('ワーカーとの会話を開く')}
+              onClick={() => props.onOpenWorker?.(dispatch.workerId as string)}
+            >
+              {dispatch.workerName}
+            </button>
           ) : (
-            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="max-w-[45%] shrink-0 truncate">{dispatch.workerName}</span>
           )}
-        </button>
-        {dispatch.workerId && props.onOpenWorker && (
           <button
             type="button"
-            className="worker-open-conversation mt-0.5 inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-            onClick={() => props.onOpenWorker?.(dispatch.workerId as string)}
+            aria-expanded={expanded}
+            data-dispatch-toggle=""
+            onClick={() => setExpanded((value) => !value)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <MessageSquare className="size-3" />
-            {translate('ワーカーとの会話を開く')}
+            <span className="min-w-0 truncate" title={dispatch.projectName}>{dispatch.projectName}</span>
+            <span
+              title={statusLabel}
+              className={cn(
+                'max-w-[70%] shrink-0 truncate rounded-full px-1.5 py-0.5 text-xs',
+                dispatch.status === 'running' ? 'bg-primary/10 text-primary'
+                  : dispatch.status === 'done' ? 'bg-status-success/10 text-status-success'
+                    : props.recovered ? 'bg-muted text-muted-foreground'
+                      : 'bg-destructive/10 text-destructive'
+              )}
+            >
+              {statusLabel}
+            </span>
+            <ChevronRight className={cn('ml-auto size-3.5 shrink-0', expanded && 'rotate-90')} />
           </button>
-        )}
+        </div>
         {expanded && (
         <div className="mt-0.5 mb-1 rounded-[10px] bg-foreground/[0.035] px-2 pt-1.5 pb-2">
           <div className="break-words whitespace-pre-wrap text-chat-foreground">
@@ -4768,6 +4778,11 @@ function WorkerCard(props: {
               ? translate(' · リポジトリのためワークツリーで実行')
               : ''}
           </div>
+          {props.reports?.map((report, index) => (
+            <div key={index} data-delivery-notice="worker" className="mt-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]">
+              {report}
+            </div>
+          ))}
           {dispatch.status === 'done' && dispatch.resultText && (
             <div className="mt-2 text-chat-foreground">
               <MarkdownMessage text={dispatch.resultText} />
@@ -24307,9 +24322,7 @@ export default function App(): React.JSX.Element {
     const activity = activities[bot.name]
     if (busy[bot.name] && activity) {
       const at = lastActivity[bot.name] ?? null
-      if (activity.kind === 'working' && activity.text) {
-        return { text: activity.text, at }
-      }
+      if (activity.kind === 'working') return { text: translate('作業中…'), at }
       if (activity.kind === 'retrying') {
         return {
           text: activity.text
@@ -25191,6 +25204,15 @@ export default function App(): React.JSX.Element {
    * presentation); find opens every group, Orca's unfoldedForFind.
    */
   const turnGrouping = groupTurnRows(transcriptItems)
+  const workerEvents = workerEventPlan(transcriptItems, dispatchById)
+  const liveGroup = turnGrouping.groupByRow.get(transcriptItems.length - 1)
+  const clockIndex = liveGroup && !liveGroup.record ? liveGroup.openerIndex : -1
+  const turnClock = currentBusy && currentTurnStartedAt && (
+    <div data-turn-clock="" className="flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
+      <Clock className="size-3.5" />
+      {formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)}
+    </div>
+  )
   const turnGroupExpanded = (group: TurnGroup): boolean =>
     mainFind.open || expandedTurns.has(group.turnId)
   const toggleTurn = (turnId: string): void => {
@@ -29206,8 +29228,21 @@ export default function App(): React.JSX.Element {
                     ) {
                       return null
                     }
-                    const row =
-                      item.kind === 'toolrun' ? (
+                    const merged = mainFind.open ? undefined : workerEvents.merged.get(index)
+                    const dispatchId = item.kind === 'worker' ? item.dispatchId : merged?.dispatchId
+                    const dispatch = dispatchId ? dispatchById.get(dispatchId) : undefined
+                    const row = !mainFind.open && workerEvents.hidden.has(index) ? null
+                      : dispatch ? (
+                        <WorkerCard
+                          key={dispatch.id}
+                          recovered={recovered.has(dispatch.id)}
+                          dispatch={dispatch}
+                          reports={merged?.reports}
+                          accountLabel={accountLabel(dispatch.agent, dispatch.account)}
+                          onDiscard={(id) => void handleDiscardDispatch(id)}
+                          onOpenWorker={(workerId) => current && openWorker(current.name, workerId)}
+                        />
+                      ) : item.kind === 'toolrun' ? (
                       <ToolRun
                         key={`run-${item.items[0]?.id ?? index}`}
                         items={item.items}
@@ -29234,29 +29269,9 @@ export default function App(): React.JSX.Element {
                         onToggle={() => current && toggleTool(current.name, item.id)}
                       />
                     ) : item.kind === 'worker' ? (
-                      dispatchById.get(item.dispatchId) ? (
-                        <WorkerCard
-                          key={`worker-${item.dispatchId}`}
-                          recovered={recovered.has(item.dispatchId)}
-                          dispatch={dispatchById.get(item.dispatchId)!}
-                          accountLabel={accountLabel(
-                            dispatchById.get(item.dispatchId)!.agent,
-                            dispatchById.get(item.dispatchId)!.account
-                          )}
-                          onDiscard={(dispatchId) =>
-                            void handleDiscardDispatch(dispatchId)
-                          }
-                          onOpenWorker={(workerId) =>
-                            current && openWorker(current.name, workerId)
-                          }
-                        />
-                      ) : (
-                        <div
-                          key={`worker-${item.dispatchId}`}
-                          className="worker-card flex min-h-6 items-center gap-1.5 font-sans text-sm text-chat-foreground-faint"
-                        >
-                          {translate('ワーカーの記録を読み込んでいます…')}</div>
-                      )
+                      <div className="worker-card flex min-h-6 items-center gap-1.5 font-sans text-sm text-chat-foreground-faint">
+                        {translate('ワーカーの記録を読み込んでいます…')}
+                      </div>
                     ) : item.memoryUpdated ? (
                       <MemoryUpdatedRow
                         key={index}
@@ -29345,7 +29360,8 @@ export default function App(): React.JSX.Element {
                           }
                         />
                       </div>
-                    ) : item.role === 'assistant' ? (
+                    ) : item.role === 'assistant' && !item.text && !item.scheduleResult ? null
+                    : item.role === 'assistant' ? (
                       <div
                         key={index}
                         data-quote-source
@@ -29416,12 +29432,15 @@ export default function App(): React.JSX.Element {
                             {translate('ここから新しいメッセージ')}<span className="h-px flex-1 bg-primary/40" />
                           </div>
                         )}
-                        <div
-                          data-find-current={isFindCurrent || undefined}
-                          className={findRowClass(isFindCurrent)}
-                        >
-                          {row}
-                        </div>
+                        {row && (
+                          <div
+                            data-find-current={isFindCurrent || undefined}
+                            className={findRowClass(isFindCurrent)}
+                          >
+                            {row}
+                          </div>
+                        )}
+                        {index === clockIndex && turnClock}
                         {current &&
                           turnGroup &&
                           turnGroup.openerIndex === index &&
@@ -29440,6 +29459,7 @@ export default function App(): React.JSX.Element {
                       </Fragment>
                     )
                   })}
+                  {clockIndex === -1 && turnClock}
                   {currentApprovals.map((approval) => (
                     <ApprovalCard
                       key={approval.requestId}
@@ -29471,14 +29491,6 @@ export default function App(): React.JSX.Element {
                         currentWorkerApprovals.length > 0 ||
                         !!currentQuestion ||
                         !!currentWorkerQuestionPending
-                      }
-                      elapsedSeconds={
-                        currentTurnStartedAt
-                          ? Math.max(
-                              0,
-                              Math.floor((tickNow - currentTurnStartedAt) / 1000)
-                            )
-                          : 0
                       }
                     />
                   )}
