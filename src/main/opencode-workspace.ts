@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, parse, relative, isAbsolute } from 'node:path'
+import { basename, join, parse, relative, isAbsolute } from 'node:path'
 import { goEnv } from './opencode-go'
 import { toolLauncher } from './workspace-tools'
 import { externalReadGuards, externalWriteDenies, seatbeltProfile } from './seatbelt-profile'
@@ -32,6 +32,95 @@ export function canMigrateGoTools(): boolean {
     }
   }
   return migrationSupport
+}
+
+// Host-side resolution for the fixed headless tools only. The result
+// goes into the trusted launcher policy; it never reaches the ordinary
+// shell profile or environment. Audit rule: neither the executable nor
+// playwright-core may come from environment variables or from a
+// worker-editable tree. The shell must be the Playwright-managed cache
+// binary in its exact cache shape, and playwright-core must be the
+// package verified by name and browser revision under a pnpm store, the
+// Playwright cache, or this app's own node_modules (a future bundled
+// devDependency) -- never under the workspace root, the Manta home
+// (which holds every worker worktree), or the account home. If no such
+// trusted source exists, the dedicated tools stay unavailable.
+export function resolveDedicatedBrowser(rootReal: string, account: string | null,
+  manhomeReal: string, home: string = homedir()) {
+  try {
+    if (process.platform !== 'darwin') return undefined
+    const excluded = (path: string) => path === parse(path).root || path === rootReal ||
+      path.startsWith(rootReal + '/') || path === manhomeReal || path.startsWith(manhomeReal + '/') ||
+      (!!account && (path === account || path.startsWith(account + '/')))
+    const homeReal = realpathSync.native(home)
+    const cache = join(homeReal, 'Library/Caches/ms-playwright')
+    let shellPath: string | undefined
+    const preferred = join(cache, 'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell')
+    if (existsSync(preferred)) shellPath = preferred
+    else {
+      let best: { rev: number; path: string } | undefined
+      try {
+        for (const name of readdirSync(cache)) {
+          const match = /^chromium_headless_shell-(\d+)$/.exec(name)
+          if (!match) continue
+          const candidate = join(cache, name, 'chrome-headless-shell-mac-arm64/chrome-headless-shell')
+          if (!existsSync(candidate)) continue
+          const rev = Number(match[1])
+          if (!best || rev > best.rev) best = { rev, path: candidate }
+        }
+      } catch { /* no cache directory */ }
+      shellPath = best?.path
+    }
+    if (!shellPath) return undefined
+    const shell = realpathSync.native(shellPath)
+    const shellMatch = /^chromium_headless_shell-(\d+)\/chrome-headless-shell-mac-arm64\/chrome-headless-shell$/
+      .exec(shell.slice(cache.length + 1))
+    if (!shellMatch || !lstatSync(shell).isFile() || excluded(shell)) return undefined
+    const revision = shellMatch[1]
+    const appPwcore = (() => {
+      try { return realpathSync.native(join(__dirname, '..', '..', 'node_modules', 'playwright-core')) }
+      catch { return undefined }
+    })()
+    const stores = [
+      join(homeReal, 'Library/pnpm/store'),
+      join(homeReal, '.local/share/pnpm/store'),
+      join(homeReal, '.pnpm-store'),
+      join(homeReal, '.cache/pnpm'),
+      join(homeReal, 'Library/Caches/pnpm'),
+      cache
+    ]
+    const trustedPwcore = (candidate: string): string | undefined => {
+      let real: string
+      try { real = realpathSync.native(candidate) } catch { return undefined }
+      if (excluded(real) || /[\0\n\r]/.test(real)) return undefined
+      const inStore = stores.some(base => real === base || real.startsWith(base + '/'))
+      if (!inStore && real !== appPwcore) return undefined
+      if (!real.split('/').some(seg => seg === 'playwright-core' || seg.startsWith('playwright-core@'))) return undefined
+      try {
+        if (!lstatSync(real).isDirectory()) return undefined
+        const pkg = JSON.parse(readFileSync(join(real, 'package.json'), 'utf8'))
+        if (pkg.name !== 'playwright-core') return undefined
+        const browsers = JSON.parse(readFileSync(join(real, 'browsers.json'), 'utf8')).browsers
+        if (!Array.isArray(browsers) || !browsers.some((b: { name?: string; revision?: string }) =>
+          b.name === 'chromium-headless-shell' && b.revision === revision)) return undefined
+      } catch { return undefined }
+      return real
+    }
+    const candidates: string[] = []
+    if (appPwcore) candidates.push(appPwcore)
+    try {
+      for (const name of readdirSync(join(cache, '.links'))) {
+        try { candidates.push(readFileSync(join(cache, '.links', name), 'utf8').trim()) } catch { /* next link */ }
+      }
+    } catch { /* no links */ }
+    for (const candidate of candidates) {
+      const pwcore = trustedPwcore(candidate)
+      if (pwcore) return { shell, pwcore }
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
 }
 
 export function goWorkspace(root: string, account: string | null, instructions?: string,
@@ -140,12 +229,13 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
         { cwd, env: { OPENSSL_CONF: '/dev/null' }, timeout: 5000, stdio: 'ignore' })
       reason = 'workspace: isolated tool launcher'
       const launcher = join(dir, 'tools.cjs')
-      writeFileSync(launcher, toolLauncher({ roots, base, temp, reader, records }), { mode: 0o600, flag: 'wx' })
+      const browser = resolveDedicatedBrowser(rootReal, account, manhomeReal)
+      writeFileSync(launcher, toolLauncher({ roots, base, temp, reader, records, ...(browser ? { browser } : {}) }), { mode: 0o600, flag: 'wx' })
       const command = ['/usr/bin/env', '-i', 'PATH=/opt/homebrew/bin:/usr/bin:/bin',
         'HOME=' + temp, 'TMPDIR=' + temp, 'OPENSSL_CONF=/dev/null', 'npm_config_offline=true',
         '/opt/homebrew/bin/node', launcher]
       settings.mcp = { workspace: { type: 'local', command } }
-      for (const name of ['read','list','grep','glob','write','edit','shell','diff']) {
+      for (const name of ['read','list','grep','glob','write','edit','shell','diff','headless_check','headless_usage_check']) {
         settings.permissions.push({ action: 'workspace_' + name, resource: '*', effect: 'allow' })
       }
       available = true

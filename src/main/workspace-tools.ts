@@ -9,6 +9,9 @@ export interface ToolPolicy {
   temp: string
   reader: string[]
   records: string[]
+  /** Host-verified dedicated headless shell for the fixed headless_check
+   * tool only. It never reaches the shell profile or shell environment. */
+  browser?: { shell: string; pwcore: string }
 }
 
 export function toolLauncher(policy: ToolPolicy): string {
@@ -21,15 +24,107 @@ const launcher = String.raw`
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process')
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
-  write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[]
+  write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent']
 }
 const tools = Object.entries(fields).map(([name,keys])=>({
   name, description: name==='shell' ? 'Run offline inside a checked copy. Use relative paths. External folders are available via read/list/grep/glob only.' :
-    name==='diff' ? 'Compare tracked source with the verified Git index snapshot.' : name+' in the workspace',
+    name==='diff' ? 'Compare tracked source with the verified Git index snapshot.' :
+    name==='headless_check' ? 'Render a fixed local test page in the dedicated sandboxed headless shell: fill, click and screenshot it. No scripts, URLs, network or host files; the only input is optional text.' :
+    name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' : name+' in the workspace',
   inputSchema:{type:'object',additionalProperties:false,properties:Object.fromEntries(keys.map(k=>[k,{type:'string'}])),
-    required:keys.filter(k=>k!=='path'||['read','edit','write'].includes(name))}
+    required:keys.filter(k=>!(name==='headless_check'&&k==='text')&&!(name==='headless_usage_check'&&k==='percent')&&(k!=='path'||['read','edit','write'].includes(name)))}
 }))
-function call(name,a) {
+// Fixed-operation dedicated verification. No caller script, selector,
+// URL or path is accepted: pages are constants or the checked built
+// renderer, requests outside that are aborted, the profile is a fresh
+// directory under the job temp dir, and Chromium's own sandbox is
+// mandatory (never retry without it).
+function usageCheckMock(percent) {
+  var bot={id:'b1',name:'Studio',folder:'Studio',agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,avatar:null,purpose:'check',latestLine:null,paused:false,firstRun:false,createdAt:new Date(0).toISOString(),workers:[],tools:[],boundProject:null,boundProjectRef:null,disabledSkills:[],skillProjects:[],notifications:{},permissionMode:'ask',model:null,effort:null}
+  var account={provider:'codex',name:'demo',displayName:'DEMO',loginStatus:{loggedIn:true},referencingBots:[]}
+  var usage={provider:'codex',account:'demo',readAt:new Date().toISOString(),source:'live',windows:[{label:'5時間',usedPercent:percent,resetsAt:new Date(Date.now()+3600000).toISOString(),status:null,scoped:false}],plan:'demo',resetCredits:null,resetCreditExpiresAt:null,creditBalance:null,spendBalance:null,error:null}
+  var data={listBots:[bot],listAccounts:[account],getLanguage:{language:'ja',locale:'ja-JP'},getUsagePercentageDisplay:'used',getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getPanelWidth:220,getSidebarWidth:220,getChatPermission:'ask',getBotsEnabled:true,getPermissionRules:[],getBotMemory:null,getMemoryUpkeep:null,getLookAround:null,getAgentAvailability:{available:true},getBotAvatarData:null,getComposerCatalog:{models:[],efforts:[],modelChoice:null,commands:[],skills:[]},getHistory:[],getModelCatalog:{models:[],source:'live',efforts:[]},getOrchestrationSettings:{maxWorkerDepth:4},listDispatches:[],listWorkers:[],listItems:{items:[],corruptCount:0}}
+  window.manta=new Proxy({},{get:function(_,k){
+    if(typeof k==='string'&&k.indexOf('on')===0)return function(){return function(){}}
+    return function(){ if(k==='getAccountUsage')return Promise.resolve(usage); if(k in data)return Promise.resolve(data[k]); if(typeof k==='string'&&k.indexOf('list')===0)return Promise.resolve([]); return new Promise(function(){}) }
+  }})
+}
+function usageExtract() {
+  var bar=document.querySelector('[data-usage-bar]')
+  if(!bar)return null
+  var fill=bar.firstElementChild
+  var strip=document.querySelector('.usage-strip')
+  return {bars:document.querySelectorAll('[data-usage-bar]').length,widthPercent:fill?fill.style.width:null,fillClass:fill?fill.className:null,fillColor:fill?getComputedStyle(fill).backgroundColor:null,text:strip?strip.innerText:''}
+}
+function rendererAsset(rel) {
+  if(!/^(index\.html|assets\/[A-Za-z0-9._-]+)$/.test(rel))return null
+  var root=policy.roots[0].path
+  var base=fs.realpathSync(path.join(root,'out','renderer'))
+  var file=path.join(base,rel)
+  var st=fs.lstatSync(file,{throwIfNoEntry:false})
+  if(!st||!st.isFile()||st.isSymbolicLink()||st.nlink!==1||st.size>8*1024*1024)return null
+  var real=fs.realpathSync.native(file)
+  if(!real.startsWith(base+'/')&&real!==base)return null
+  return real
+}
+async function launchDedicated(tmp) {
+  if(!policy.browser)throw Error('dedicated headless shell unavailable')
+  const {chromium}=require(policy.browser.pwcore)
+  const profile=fs.mkdtempSync(path.join(tmp,'profile-'))
+  const context=await chromium.launchPersistentContext(profile,{executablePath:policy.browser.shell,headless:true,chromiumSandbox:true,args:['--disable-background-networking','--disable-sync','--disable-extensions','--disable-gpu']})
+  const page=context.pages()[0]||await context.newPage()
+  return {context,page,profile}
+}
+async function headlessCheck(text,tmp) {
+  if(!policy.browser)throw Error('dedicated headless shell unavailable')
+  if(text!==undefined&&(text.length>64||/[\x00-\x1f\x7f]/.test(text)))throw Error('Invalid headless text')
+  const html='<!doctype html>\n<meta charset="utf-8">\n<title>headless-check</title>\n<style>body{margin:0;font:20px system-ui;background:#fff;color:#111}#box{width:320px;height:120px;background:rgb(200,30,30)}input,button{font-size:20px}</style>\n<div id="box">before</div>\n<input id="text" placeholder="type here">\n<button id="go" type="button">paint</button>\n<script>document.getElementById("go").addEventListener("click",()=>{var b=document.getElementById("box");b.textContent="clicked:"+document.getElementById("text").value;b.style.background="rgb(30,160,60)"})</script>\n'
+  const {context,page,profile}=await launchDedicated(tmp)
+  try {
+    await page.route('**/*',route=>route.abort())
+    await page.setViewportSize({width:800,height:480})
+    await page.setContent(html)
+    await page.locator('#text').fill(text||'rendered')
+    await page.locator('#go').click()
+    const state=await page.locator('#box').innerText()
+    const shot=path.join(profile,'render.png')
+    await page.screenshot({path:shot,animations:'disabled'})
+    const png=fs.readFileSync(shot)
+    if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
+    return JSON.stringify({state,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
+  } finally { await context.close().catch(()=>{}) }
+}
+async function headlessUsageCheck(percentText,tmp) {
+  if(!policy.browser)throw Error('dedicated headless shell unavailable')
+  if(percentText!==undefined&&!/^\d{1,3}$/.test(percentText))throw Error('Invalid usage percent')
+  const percent=percentText===undefined?85:Number(percentText)
+  if(percent>100)throw Error('Invalid usage percent')
+  const {context,page,profile}=await launchDedicated(tmp)
+  try {
+    await page.route('**/*',async(route)=>{
+      var url
+      try { url=new URL(route.request().url()) } catch { return route.abort() }
+      if(url.hostname!=='manta.invalid')return route.abort()
+      var rel=url.pathname.replace(/^\//,'')
+      var file=rendererAsset(rel)
+      if(!file)return route.abort()
+      var type=rel.endsWith('.html')?'text/html':rel.endsWith('.js')?'text/javascript':rel.endsWith('.css')?'text/css':rel.endsWith('.svg')?'image/svg+xml':rel.endsWith('.png')?'image/png':rel.endsWith('.woff2')?'font/woff2':'application/octet-stream'
+      return route.fulfill({path:file,contentType:type})
+    })
+    await page.setViewportSize({width:1280,height:800})
+    await page.addInitScript(usageCheckMock,percent)
+    await page.goto('https://manta.invalid/index.html')
+    await page.waitForSelector('[data-usage-bar]',{timeout:15000})
+    const usage=await page.evaluate(usageExtract)
+    if(!usage||usage.bars<1)throw Error('usage bar did not render')
+    const shot=path.join(profile,'render.png')
+    await page.screenshot({path:shot,animations:'disabled'})
+    const png=fs.readFileSync(shot)
+    if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
+    return JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
+  } finally { await context.close().catch(()=>{}) }
+}
+async function call(name,a) {
   const tool=tools.find(t=>t.name===name)
   if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string'||a[k].includes('\0')) ||
     tool.inputSchema.required.some(k=>typeof a[k]!=='string')) throw Error('Invalid workspace request')
@@ -46,6 +141,8 @@ function call(name,a) {
   }
   try {
     fs.mkdirSync(tmp)
+    if(name==='headless_check')return await headlessCheck(a.text,tmp)
+    if(name==='headless_usage_check')return await headlessUsageCheck(a.percent,tmp)
     if(name!=='shell')return checked(name)
     checked('stage')
     const r=cp.spawnSync('/usr/bin/sandbox-exec',['-D','ROOT='+view,'-D','TEMP='+tmp,'-D','BASE='+tmp,
@@ -57,20 +154,23 @@ function call(name,a) {
     return text
   } finally { fs.rmSync(job,{recursive:true,force:true}) }
 }
+let queue=Promise.resolve()
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
-  let id,result
-  try {
-    const frame=JSON.parse(line)
-    id=frame.id
-    if(id==null)return
-    const {method,params}=frame
-    if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'workspace',version:'2'}}
-    else if(method==='tools/list') result={tools}
-    else if(method==='ping') result={}
-    else if(method==='tools/call') result={content:[{type:'text',text:call(params.name,params.arguments||{}).slice(0,64000)||'OK'}]}
-    else throw Error('Unsupported workspace method')
-  } catch(e) { result={isError:true,content:[{type:'text',text:String(e).slice(0,64000)}]} }
-  console.log(JSON.stringify({id,jsonrpc:'2.0',result}))
+  queue=queue.then(async()=>{
+    let id,result
+    try {
+      const frame=JSON.parse(line)
+      id=frame.id
+      if(id==null)return
+      const {method,params}=frame
+      if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'workspace',version:'2'}}
+      else if(method==='tools/list') result={tools}
+      else if(method==='ping') result={}
+      else if(method==='tools/call') result={content:[{type:'text',text:(await call(params.name,params.arguments||{})).slice(0,64000)||'OK'}]}
+      else throw Error('Unsupported workspace method')
+    } catch(e) { result={isError:true,content:[{type:'text',text:String(e).slice(0,64000)}]} }
+    console.log(JSON.stringify({id,jsonrpc:'2.0',result}))
+  }).catch(()=>{})
 })
 `
 

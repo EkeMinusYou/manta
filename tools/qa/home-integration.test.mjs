@@ -101,6 +101,19 @@ const proofFile = join(home,'integration-tests',sha+'.sig')
 mkdirSync(join(home,'integration-tests'))
 const payload = ['manta-tests-v1',bot.id,'repo',id,task,base,sha,'pass']
 const proof = sign(null,Buffer.from(JSON.stringify(payload)),privateKey)
+const branch = 'manta/sample/' + id
+const worker = {
+  id, botId:bot.id, botName:bot.name, workerName:'default', agent:'codex', account:'demo',
+  chat:{kind:'home'}, status:'idle', origin:'bot', workdir:home, projectPath:root,
+  branch, effectivePlacement:'worktree', placement:'new-top-level', latestTaskId:task,
+  localCommitTaskId:task, taskCount:1, createdAt:new Date().toISOString(),
+  localCommit:{ project:'repo', sha, base, files:['docs/DESIGN.md'] }
+}
+function setWorker(patch = {}) { save('bots/sample/workers', id, {...worker, ...patch}) }
+save('bots/sample/dispatches', task, {
+  id:task, workerId:id, botId:bot.id, botName:bot.name, status:'done', task:'finish', branch, workdir:home,
+  projectPath:root, chat:{kind:'home'}
+})
 function fixture({ remembered = true } = {}) {
   setWorker()
   const settled = Promise.withResolvers()
@@ -326,11 +339,13 @@ test('bogus suffixes, worker senders and missing coordinators reject; owner-dire
 
 const otherTask = 'w-20261212002000-ef01'
 function setOtherWorker(other) {
+  const workdir = join(home, other)
+  mkdirSync(workdir, { recursive: true })
   const otherBranch = 'manta/sample/' + other
-  save('bots/sample/workers', other, { ...worker, id: other, branch: otherBranch,
+  save('bots/sample/workers', other, { ...worker, id: other, workdir, branch: otherBranch,
     latestTaskId: otherTask, localCommitTaskId: otherTask })
   save('bots/sample/dispatches', otherTask, { id: otherTask, workerId: other, branch: otherBranch,
-    botId: bot.id, botName: bot.name, status: 'done', task: 'finish', workdir: home, projectPath: root, chat: { kind: 'home' } })
+    botId: bot.id, botName: bot.name, status: 'done', task: 'finish', workdir, projectPath: root, chat: { kind: 'home' } })
 }
 
 test('two dispatches in one owner turn are ambiguous: no lineage approval for either', { timeout: 15000 }, async t => {
@@ -364,6 +379,7 @@ test('a Claude home session attests its coordinator only during its own active t
   try {
     const sessions = new SessionManager(() => {})
     const session = sessions.createSession(botClaude, () => {})
+    sessions.sessions.set(botClaude.name, session)
     Object.assign(session, { coordinator: 'tok', disposed: false, stopping: false, turnActive: true })
     assert.equal(sessions.coordinatorPermission(botClaude, 'tok'), 'ask')
     assert.equal(sessions.coordinatorPermission(botClaude, 'other'), undefined)

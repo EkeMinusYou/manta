@@ -5,8 +5,14 @@ const fs = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { spawnSync, execFileSync } = require('node:child_process')
-const load = require('jiti').createJiti(__filename,{fsCache:false})
-const {goWorkspace} = load('../../src/main/opencode-workspace.ts')
+// Alias electron like the other QA drivers: the package's binary may
+// be absent in a fresh worktree, and i18n only needs app.getLocale().
+const electronStub = join(fs.mkdtempSync(join(tmpdir(),'manta-go-electron-')),'electron.cjs')
+fs.writeFileSync(electronStub,'module.exports = { app: { getLocale: () => "ja-JP" } }')
+const load = require('jiti').createJiti(__filename,{fsCache:false,alias:{electron:electronStub}})
+const {goWorkspace, resolveDedicatedBrowser} = load('../../src/main/opencode-workspace.ts')
+const {seatbeltProfile} = load('../../src/main/seatbelt-profile.ts')
+const {toolLauncher} = load('../../src/main/workspace-tools.ts')
 
 function fixture(t) {
   const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'go-tool-'))
@@ -284,4 +290,217 @@ test('post-launch replacements, secret data, symlinks and Git metadata stay outs
     assert.equal(row.isError,true)
     assert.match(row.content[0].text,/root replaced/)
   }
+})
+
+test('normal Workspace shell profile has no headless browser grants',t=>{
+  const {dir} = fixture(t)
+  // Dedicated browser verification is the fixed headless_check tool
+  // (chromiumSandbox:true), never the ordinary shell. That profile,
+  // staging or plain, must not gain browser/cache/font/socket/Mach
+  // allowances that a general shell command could use.
+  for (const profile of [seatbeltProfile(), seatbeltProfile({staging:true})]) {
+    assert.doesNotMatch(profile,/BROWSER|PWCORE|\/Library\/Fonts|mach-register/)
+    assert.doesNotMatch(profile,/network-(outbound|inbound) \(subpath/)
+    assert.doesNotMatch(profile,/remote ip/)
+    assert.match(profile,/\(deny network\*\)/)
+    assert.match(profile,/\(deny file-read\* file-write\* file-map-executable/)
+  }
+  // The profile must parse. Inside a parent sandbox sandbox-exec cannot
+  // apply a second profile (EPERM at apply); a syntax error is a failure.
+  const profile = seatbeltProfile({staging:true})
+  const params = ['ROOT','TEMP','BASE'].flatMap(name=>['-D',name+'='+dir])
+  const r = spawnSync('/usr/bin/sandbox-exec',[...params,'-p',profile,'/bin/true'],{encoding:'utf8',timeout:10000})
+  assert.doesNotMatch(String(r.stderr),/syntax error/)
+})
+
+test('dedicated headless_check tool runs fixed operations only, with no shell browser grants', t=>{
+  const {dir,root} = fixture(t)
+  const temp = join(dir,'scratch'); fs.mkdirSync(temp)
+  const base = join(dir,'index'); fs.mkdirSync(base)
+  const record = join(dir,'calls.ndjson')
+  const pwcore = join(dir,'pwcore'); fs.mkdirSync(pwcore)
+  fs.writeFileSync(join(pwcore,'package.json'),JSON.stringify({main:'index.cjs'}))
+  fs.writeFileSync(join(pwcore,'index.cjs'),`
+const fs=require('node:fs')
+const rec=o=>fs.appendFileSync(${JSON.stringify(record)},JSON.stringify(o)+'\\n')
+function png(){const b=Buffer.alloc(32);b.set([137,80,78,71,13,10,26,10],0);b.writeUInt32BE(800,16);b.writeUInt32BE(480,20);return b}
+module.exports={chromium:{
+  launchPersistentContext: async(profile,opts)=>{
+    rec(['persistent',profile,opts])
+    let filled='', handler=null
+    const page={
+      route: async(pattern,h)=>{handler=h;rec(['route',pattern])},
+      setViewportSize: async(v)=>rec(['viewport',v]),
+      setContent: async(html)=>rec(['setContent',html]),
+      addInitScript: async(fn,arg)=>rec(['initScript',fn.name,arg]),
+      goto: async(url)=>{rec(['goto',url]); if(handler){ for(const u of ['https://manta.invalid/index.html','https://manta.invalid/assets/app.js','https://manta.invalid/../secret','https://evil.example/x']){ const d={url:u,action:null,path:null}; const route={request:()=>({url:()=>u}),abort:async()=>{d.action='abort'},fulfill:async(o)=>{d.action='fulfill';d.path=o.path||null}}; await handler(route); rec(['routeDecision',d]) } }},
+      waitForSelector: async(sel,opts)=>rec(['waitForSelector',sel,opts]),
+      evaluate: async(fn)=>{rec(['evaluate',fn.name,String(fn).includes('[data-usage-bar]')]);return {bars:1,widthPercent:'85%',fillClass:'x',fillColor:'rgb(1, 2, 3)',text:'85%'}},
+      locator: s=>({
+        fill: async(v)=>{filled=v;rec(['fill',s,v])},
+        click: async()=>rec(['click',s]),
+        innerText: async()=> 'clicked:'+filled
+      }),
+      screenshot: async(o)=>{rec(['screenshot',o.path]);fs.writeFileSync(o.path,png())}
+    }
+    return {pages:()=>[page],close:async()=>rec(['close'])}
+  },
+  launch: async()=>{throw new Error('must not use non-persistent launch')}
+}}
+`)
+  const fakeShell = join(dir,'chrome-headless-shell'); fs.writeFileSync(fakeShell,'fake')
+  const rootStat = fs.lstatSync(root)
+  const policy = {roots:[{path:root,dev:rootStat.dev,ino:rootStat.ino}],base,temp,reader:[],records:[],browser:{shell:fakeShell,pwcore}}
+  const launcherText = toolLauncher(policy)
+  // The ordinary shell keeps the plain profile: no browser -D params,
+  // no browser env injected into shell children.
+  assert.ok(launcherText.includes(JSON.stringify(seatbeltProfile())))
+  assert.doesNotMatch(launcherText,/BROWSER=|HEADLESS_SHELL:policy\.browser/)
+  const launcherPath = join(dir,'tools.cjs')
+  fs.writeFileSync(launcherPath,launcherText)
+  const runTool = (args,pol=policy,toolName='headless_check')=>{
+    if(pol!==policy){const alt=join(dir,'tools-alt.cjs');fs.writeFileSync(alt,toolLauncher(pol));var exe=alt}else var exe=launcherPath
+    const input=JSON.stringify({id:0,method:'tools/call',params:{name:toolName,arguments:args}})+'\n'
+    const r=spawnSync('/opt/homebrew/bin/node',[exe],{input,encoding:'utf8',timeout:20000,cwd:dir})
+    assert.equal(r.status,0,r.stderr)
+    return JSON.parse(r.stdout.trim().split('\n')[0]).result
+  }
+  const listInput=JSON.stringify({id:9,method:'tools/list',params:{}})+'\n'
+  const listRun=spawnSync('/opt/homebrew/bin/node',[launcherPath],{input:listInput,encoding:'utf8',timeout:20000,cwd:dir})
+  const listed=JSON.parse(listRun.stdout.trim()).result.tools.find(x=>x.name==='headless_check')
+  assert.ok(listed); assert.deepEqual(listed.inputSchema.required,[])
+  assert.deepEqual(Object.keys(listed.inputSchema.properties),['text'])
+  const ok = runTool({text:'hi-83'})
+  assert.ok(!ok.isError, ok.content[0].text)
+  const data = JSON.parse(ok.content[0].text)
+  assert.equal(data.state,'clicked:hi-83')
+  assert.equal(data.width,800); assert.equal(data.height,480)
+  const png = Buffer.from(data.png,'base64')
+  assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10])
+  const calls = fs.readFileSync(record,'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  const persistent = calls.find(c=>c[0]==='persistent')
+  assert.ok(persistent, 'persistent launch recorded')
+  assert.ok(persistent[1].startsWith(temp+'/operation-'), 'dedicated profile under job temp: '+persistent[1])
+  assert.equal(persistent[2].chromiumSandbox,true)
+  assert.equal(persistent[2].executablePath,fakeShell)
+  assert.ok(!persistent[2].args.includes('--no-sandbox'))
+  const html = calls.find(c=>c[0]==='setContent')[1]
+  assert.match(html,/id="text"/); assert.match(html,/id="go"/)
+  assert.ok(!html.includes('hi-83'), 'caller text is never interpolated into the page')
+  assert.deepEqual(calls.find(c=>c[0]==='route'),['route','**/*'])
+  assert.deepEqual(calls.find(c=>c[0]==='fill'),['fill','#text','hi-83'])
+  assert.deepEqual(calls.find(c=>c[0]==='click'),['click','#go'])
+  // Fixed usage-bar scenario over checked built renderer assets.
+  fs.mkdirSync(join(root,'out/renderer/assets'),{recursive:true})
+  fs.writeFileSync(join(root,'out/renderer/index.html'),'fake-index')
+  fs.writeFileSync(join(root,'out/renderer/assets/app.js'),'fake-js')
+  const usageOk = runTool({percent:'85'},policy,'headless_usage_check')
+  assert.ok(!usageOk.isError, usageOk.content[0].text)
+  const usageData = JSON.parse(usageOk.content[0].text)
+  assert.equal(usageData.percent,85)
+  assert.equal(usageData.usage.widthPercent,'85%')
+  assert.equal(usageData.usage.bars,1)
+  assert.deepEqual([...Buffer.from(usageData.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
+  const ucalls = fs.readFileSync(record,'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.deepEqual(ucalls.find(c=>c[0]==='initScript'),['initScript','usageCheckMock',85])
+  assert.ok(ucalls.some(c=>c[0]==='goto'&&c[1]==='https://manta.invalid/index.html'))
+  assert.ok(ucalls.some(c=>c[0]==='waitForSelector'&&c[1]==='[data-usage-bar]'))
+  assert.ok(ucalls.some(c=>c[0]==='evaluate'&&c[1]==='usageExtract'&&c[2]===true))
+  const decisions = ucalls.filter(c=>c[0]==='routeDecision').map(c=>c[1])
+  assert.equal(decisions.find(d=>d.url.endsWith('/index.html')).action,'fulfill')
+  assert.equal(decisions.find(d=>d.url.endsWith('/assets/app.js')).action,'fulfill')
+  assert.equal(decisions.find(d=>d.url.includes('..')).action,'abort')
+  assert.equal(decisions.find(d=>d.url.includes('evil.example')).action,'abort')
+  const badPercent = runTool({percent:'101'},policy,'headless_usage_check')
+  assert.equal(badPercent.isError,true)
+  // Invalid text and a missing browser both fail closed, with no launch.
+  const before = fs.readFileSync(record,'utf8').trim().split('\n').filter(Boolean).length
+  const bad = runTool({text:'a\nb'})
+  assert.equal(bad.isError,true)
+  const none = runTool({text:'x'},{roots:policy.roots,base,temp,reader:[],records:[]})
+  assert.equal(none.isError,true)
+  assert.match(none.content[0].text,/unavailable/)
+  const after = fs.readFileSync(record,'utf8').trim().split('\n').filter(Boolean)
+  assert.equal(after.length,before)
+})
+
+test('dedicated headless_check renders the fixed page on a host with a verified shell',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
+  const {root,dir} = fixture(t)
+  const w = goWorkspace(root,join(dir,'account'),undefined,new Map())
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const [r] = invoke(w,[['headless_check',{text:'rendered-83'}]])
+  if (r.isError) {
+    // No verified dedicated shell on this host: fail closed, no fallback.
+    assert.match(r.content[0].text,/unavailable|headless/i)
+    return
+  }
+  const data = JSON.parse(r.content[0].text)
+  assert.equal(data.state,'clicked:rendered-83')
+  assert.equal(data.width,800); assert.equal(data.height,480)
+  assert.deepEqual([...Buffer.from(data.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
+})
+
+test('dedicated browser resolution trusts only cache shell and store/app playwright-core', t=>{
+  const {dir,root} = fixture(t)
+  const saved = {HEADLESS_SHELL:process.env.HEADLESS_SHELL, PLAYWRIGHT_CORE:process.env.PLAYWRIGHT_CORE}
+  t.after(()=>{ for(const [k,v] of Object.entries(saved)) v===undefined?delete process.env[k]:process.env[k]=v })
+  const home = join(dir,'home')
+  const cache = join(home,'Library/Caches/ms-playwright')
+  const shellDir = join(cache,'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64')
+  fs.mkdirSync(shellDir,{recursive:true})
+  fs.writeFileSync(join(shellDir,'chrome-headless-shell'),'fake')
+  const rootReal = fs.realpathSync(root)
+  const manhome = join(dir,'.manta')
+  const makePwcore = (base,name='playwright-core',rev='1255')=>{
+    fs.mkdirSync(base,{recursive:true})
+    fs.writeFileSync(join(base,'package.json'),JSON.stringify({name}))
+    fs.writeFileSync(join(base,'browsers.json'),JSON.stringify({browsers:[{name:'chromium-headless-shell',revision:rev}]}))
+    return base
+  }
+  const storePw = makePwcore(join(home,'Library/pnpm/store/v1/playwright-core'))
+  fs.mkdirSync(join(cache,'.links'))
+  fs.writeFileSync(join(cache,'.links','link1'),storePw)
+  const found = resolveDedicatedBrowser(rootReal,null,manhome,home)
+  assert.ok(found, 'store playwright-core resolves')
+  assert.equal(found.shell, fs.realpathSync(join(shellDir,'chrome-headless-shell')))
+  assert.ok(found.pwcore===fs.realpathSync(storePw) || found.pwcore.endsWith('/node_modules/playwright-core'),
+    'trusted pwcore (store or app-relative): '+found.pwcore)
+  // A checkout-local package (worker-editable shape) is never trusted.
+  const checkoutPw = makePwcore(join(home,'src/checkout/node_modules/playwright-core'))
+  fs.writeFileSync(join(cache,'.links','link1'),checkoutPw)
+  const fromCheckout = resolveDedicatedBrowser(rootReal,null,manhome,home)
+  assert.ok(!fromCheckout || fromCheckout.pwcore!==fs.realpathSync(checkoutPw))
+  // Environment variables are ignored entirely: even with env pointing
+  // at real files, removing the cache shell yields no browser.
+  const envShell = join(dir,'chrome-headless-shell'); fs.writeFileSync(envShell,'fake')
+  process.env.HEADLESS_SHELL = envShell
+  process.env.PLAYWRIGHT_CORE = storePw
+  fs.rmSync(shellDir,{recursive:true,force:true})
+  assert.equal(resolveDedicatedBrowser(rootReal,null,manhome,home),undefined)
+  // Wrong package name in a trusted store location is rejected.
+  fs.mkdirSync(shellDir,{recursive:true}); fs.writeFileSync(join(shellDir,'chrome-headless-shell'),'fake')
+  const wrongPw = makePwcore(join(home,'Library/pnpm/store/v1/wrong'),'not-playwright-core')
+  fs.writeFileSync(join(cache,'.links','link1'),wrongPw)
+  const fromWrong = resolveDedicatedBrowser(rootReal,null,manhome,home)
+  assert.ok(!fromWrong || fromWrong.pwcore!==fs.realpathSync(wrongPw))
+})
+
+test('dedicated headless_usage_check renders the actual usage bar on a host with a verified shell',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
+  const {root,dir} = fixture(t)
+  const w = goWorkspace(root,join(dir,'account'),undefined,new Map())
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const [r] = invoke(w,[['headless_usage_check',{percent:'85'}]])
+  if (r.isError) {
+    assert.match(r.content[0].text,/unavailable|headless/i)
+    return
+  }
+  const data = JSON.parse(r.content[0].text)
+  assert.equal(data.percent,85)
+  assert.ok(data.usage.bars>=1)
+  assert.equal(data.usage.widthPercent,'85%')
+  assert.deepEqual([...Buffer.from(data.png,'base64').subarray(0,8)],[137,80,78,71,13,10,26,10])
 })
