@@ -335,7 +335,7 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     if (scenario==='tool-result') assert.match(task.result,/問題なし。$/)
   }
   // Exercise a resumed worker through its actual MCP process. In both
-  // environments an unsafe checkout must stop before another CLI starts.
+  // environments the workspace must never restart in another permission mode.
   bots.updateBotWorkers(bot.name,definitions.map(w=>w.name==='tools'
     ? {...reader,name:'tools',permissionMode:'workspace',goWorkspaceAccess:true} : w))
   const prompts=[]
@@ -348,9 +348,14 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   settled=Promise.withResolvers()
   await isolatedWorker.sendToWorker(bots.getBot(bot.name),runner.id,'workspace-reads')
   const failed=await settled.promise
-  assert.equal(failed.status,'failed')
-  assert.match(failed.errorMessage,/Workspace access.*unsafe link/)
-  assert.equal(trace(),before)
+  if(process.env.MANTA_TEST_SEATBELT==='1'){
+    assert.match(trace().match(/policy .*/g).at(-1),/load workspace/,failed.errorMessage)
+    assert.equal(failed.status,'failed') // The CLI fixture rejects an unreadable doc.md.
+  }else{
+    assert.equal(failed.status,'failed')
+    assert.match(failed.errorMessage,/Workspace access.*Seatbelt/)
+    assert.equal(trace(),before)
+  }
   assert.deepEqual(prompts,[])
   fs.unlinkSync(alias)
   if(process.env.MANTA_TEST_SEATBELT==='1'){

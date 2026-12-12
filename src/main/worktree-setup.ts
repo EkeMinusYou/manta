@@ -155,15 +155,18 @@ function tailOutput(text: string): string {
 
 const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) => {
   return new Promise<SetupRunResult>((resolvePromise) => {
-    if (/[{}\n\r]/.test(workdir) || /[{}\n\r]/.test(cacheHome) || /[{}\n\r]/.test(scratch)) {
+    if (/[\0\n\r]/.test(workdir) || /[\0\n\r]/.test(cacheHome) || /[\0\n\r]/.test(scratch)) {
       throw new Error('Worktree setup: unsafe path.')
     }
-    const { parameters, guards } = workspacePathGuards([workdir, cacheHome])
+    const { guards } = workspacePathGuards([workdir, cacheHome])
     const profile = seatbeltProfile({
       allowNetwork: true,
       allowSymlinkCreate: true,
       cacheWrite: true
-    }) + guards.join('\n')
+    }) + '(deny file-read* file-write* file-map-executable (literal (string-append (param "TEMP") "/setup.sb")))\n' +
+      guards.join('\n')
+    const policyFile = join(scratch, 'setup.sb')
+    writeFileSync(policyFile, profile, { mode: 0o600, flag: 'wx' })
     const args = [
       '-i',
       'PATH=/opt/homebrew/bin:/usr/bin:/bin',
@@ -180,7 +183,7 @@ const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) =>
       '-D', 'TEMP=' + scratch,
       '-D', 'BASE=' + cacheHome,
       '-D', 'CACHE=' + cacheHome,
-      ...parameters, '-p', profile,
+      '-f', policyFile,
       '/bin/sh', '-ec', command
     ]
     let output = ''

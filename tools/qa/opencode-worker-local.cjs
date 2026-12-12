@@ -55,7 +55,6 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
   let calls = 0
   let homeChat = false
   let workspace = false
-  let fallback = false
   let outputs = []
   const server = http.createServer(async(req,res)=>{
     let body = ''
@@ -88,15 +87,11 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     if (args?.[0] !== 'acp') return spawn(command,args,options)
     const env = options.env
     assert.ok(env.HOME.startsWith(home+'/'))
-    if (workspace || fallback) {
+    if (workspace) {
       assert.notEqual(options.cwd,project)
       assert.equal(env.MANTA_WORKER_ID,undefined)
     } else assert.equal(options.cwd,homeChat ? bots.botDir(bot.name) : project)
     const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT)
-    if (fallback) {
-      assert.deepEqual(config.permissions,[{action:'*',resource:'*',effect:'ask'}])
-      assert.equal(config.mcp,undefined)
-    }
     config.provider = {[agent]:{npm:'@ai-sdk/openai-compatible',options:{baseURL,apiKey:'dummy'},
       models:{[model]:{name:model}}}}
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config)
@@ -197,7 +192,6 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     if (!deny) assert.deepEqual(answers,requests)
     assert.deepEqual(stops,[stop])
     assert.equal(queue.length,0)
-    if (fallback) assert.equal(record.permissionMode,'ask')
     assert.equal(record.status,status)
     assert.equal(record.result,expected)
   }
@@ -283,17 +277,16 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     shell('env'), 'Boundaries checked'
   ],'done','Boundaries checked')
   assert.equal(outputs.length,13)
-  for(const out of outputs.slice(0,-1)) assert.match(out,/Outside workspace|Link refused|Operation not permitted|EPERM/)
+  for(const out of outputs.slice(0,-1)) assert.match(out,/Outside workspace|link or special file|protected path|No such file|Operation not permitted|EPERM/)
   assert.doesNotMatch(outputs.at(-1),/MANTA|OPENCODE|XDG|API_KEY|TOKEN/)
   assert.equal(fs.readFileSync(join(home,'outside'),'utf8'),'dummy')
   assert.equal(fs.existsSync(join(project,'unwanted')),false)
   fs.unlinkSync(join(project,'opencode.json'))
-  workspace = false
-  fallback = true
   fs.linkSync(join(home,'outside'),join(project,'hard'))
-  await turn('Ask on unsafe root',[['read',{path:'sample.txt'}],'Asked'],'done','Asked',1,1)
+  await turn('Deny alias without changing mode',[['workspace_read',{path:'hard'}],'Blocked'],'done','Blocked')
+  assert.match(outputs.at(-1),/link or special file/)
   fs.unlinkSync(join(project,'hard'))
-  fallback = false
+  workspace = false
   await exercise(ask,'white',8,8)
   await exercise(full,'pink',0,8)
   await exercise(full,'gold',0,8)
@@ -360,10 +353,11 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
   chat.applyPermissionChoice('ask')
   workspace=false
   await homeTurn(['read',{path:'example.txt'}],'session/load',1)
-  fallback=true
+  workspace=true
   fs.linkSync(join(home,'outside'),join(folder,'hard'))
   chat.applyPermissionChoice('workspace')
-  await homeTurn(['read',{path:'example.txt'}],'session/load',1)
-  assert.equal(notified,true)
+  await homeTurn(['workspace_read',{path:'hard'}],'session/load',0)
+  assert.match(outputs.at(-1),/link or special file/)
+  assert.equal(notified,false)
   chat.dispose()
 })

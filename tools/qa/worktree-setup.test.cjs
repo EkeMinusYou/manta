@@ -355,3 +355,17 @@ test('Lockfile integrity matches do not suppress credential checks in shipped mo
   fs.writeFileSync(code,Buffer.from([0,1,2]))
   assert.ok(guarded().has(code))
 })
+
+test('Setup keeps content guards beyond 128 paths and protects the generated policy',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'},async t=>{
+  const {dir,setup}=fixture(t)
+  const {gitDir,workdir}=linkedWorktree(dir)
+  for(let i=0;i<160;i++)fs.writeFileSync(join(workdir,'ordinary {"'+i+'"}.txt'),'ghp_'+'Z'.repeat(29))
+  const command=[
+    'if cat "$TMPDIR/setup.sb"; then exit 20; fi',
+    'for f in ordinary*; do if cat "$f"; then exit 21; fi; done',
+    'echo ok > "safe {1}"'
+  ].join('\n')
+  await setup.ensureWorktreeSetup({ref:'demo',setupCommand:command},workdir,{verifiedDir:gitDir})
+  assert.equal(fs.readFileSync(join(workdir,'safe {1}'),'utf8'),'ok\n')
+})

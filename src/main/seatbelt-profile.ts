@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, realpathSync, lstatSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { ASCII_CONTROLS } from './ascii-controls'
 
 // The macOS Seatbelt profile shared by the OpenCode Go workspace tools
 // (opencode-workspace.ts) and the owner-configured worktree setup
@@ -15,6 +16,8 @@ import { dirname, join } from 'node:path'
 export interface SeatbeltProfileOptions {
   /** Allow-read guards for external directories, inserted before the secret denies. */
   readGuards?: string
+  /** Only the trusted file worker may stage dependency code for an offline shell. */
+  staging?: boolean
   /** Setup only: the owner-configured command may fetch dependencies. */
   allowNetwork?: boolean
   /** Setup only: installers (pnpm/npm) create links inside the worktree. */
@@ -26,6 +29,7 @@ export interface SeatbeltProfileOptions {
 export function externalReadGuards(count: number): string {
   let guards = ''
   for (let index = 0; index < count; index++) {
+    guards += `(allow file-read-metadata (path-ancestors (param "EXT${index}")))\n`
     guards += `(allow file-read* (subpath (param "EXT${index}")))\n`
   }
   return guards
@@ -108,6 +112,8 @@ ${options.readGuards ?? ''}${options.cacheWrite ? '(allow file-read* file-write*
       (regex #"/[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(/|$)"))
     (require-not (regex #"^/opt/homebrew/lib/node_modules/npm/node_modules/postcss-selector-parser/dist/(tokenize|tokenTypes)[.]js$"))
     (require-not (literal (string-append (param "ROOT") "/src/main/keychain.ts")))
+    ${options.staging ? exceptions.replaceAll('(param "ROOT")', '(string-append (param "TEMP") "/tree")') +
+      '\n    (require-not (literal (string-append (param "TEMP") "/tree/src/main/keychain.ts")))' : ''}
     ${exceptions}))
 ; The TypeScript adapter stays read-only and subject to the content guards.
 ; npm may unpack the bundled cert store but cannot read keychain data.
@@ -151,12 +157,13 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, ro
     const stat = lstatSync(file)
     if (stat.dev !== device || (!stat.isSymbolicLink() && !stat.isDirectory() &&
         (!stat.isFile() || stat.nlink !== 1))) throw new Error('Unsafe workspace')
-    // Mirror the case-sensitive Seatbelt rules for existing mixed-case names.
+    // The profile covers canonical spellings, including paths created later.
     const relative = root ? file.slice(root.length + 1) : ''
     const shipped = dependencyPath.test(relative)
     const code = shipped || relative === 'src/main/keychain.ts'
     if (!shipped && /^(?:\.(?:env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json$)|secret|credential|password|token|api[-_]?key|\.(?:pem|key|pfx|p12)$/i.test(entry.name)) {
-      protectedFiles.add(file)
+      // Preserve protected mixed-case aliases even on case-sensitive volumes.
+      if (entry.name !== entry.name.toLowerCase() || /api[-_]?key/i.test(entry.name)) protectedFiles.add(file)
       continue
     }
     if (stat.isDirectory()) {
@@ -170,26 +177,20 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, ro
   }
 }
 
-// Both networked Setup and the offline tools must check aliases and
-// deny recognized credentials before starting any process.
+// Setup executes an owner command against the actual tree. Workspace
+// instead checks opened files on demand. Name rules are already in the
+// profile. Content hits and mixed-case aliases get additional literal denies.
 export function workspacePathGuards(roots: string[], protectedFiles = new Set<string>()) {
   for (const path of roots) checkTree(path, lstatSync(path).dev, protectedFiles, path === roots[0] ? path : '')
-  const parameters: string[] = []
-  const guards: string[] = []
   const parents = new Set<string>()
-  const isBoundary = (path: string) => roots.includes(path)
+  const guards: string[] = []
   for (const file of protectedFiles) {
-    if (/[{}\n\r]/.test(file) || parameters.length >= 256) throw new Error()
-    const key = 'BLOCK' + parameters.length
-    parameters.push('-D', key + '=' + file)
-    guards.push('(deny file-read* file-write* file-map-executable (subpath (param "' + key + '")))')
-    for (let parent = dirname(file); !isBoundary(parent) && dirname(parent) !== parent; parent = dirname(parent)) parents.add(parent)
+    if (file.search(ASCII_CONTROLS) >= 0) throw new Error('Setup: unsupported protected path')
+    guards.push(`(deny file-read* file-write* file-map-executable (subpath ${JSON.stringify(file)}))`)
+    for (let parent = dirname(file); !roots.includes(parent) && dirname(parent) !== parent; parent = dirname(parent)) {
+      parents.add(parent)
+    }
   }
-  for (const parent of parents) {
-    if (parameters.length >= 512) throw new Error()
-    const key = 'PARENT' + parameters.length
-    parameters.push('-D', key + '=' + parent)
-    guards.push('(deny file-write-unlink (literal (param "' + key + '")))')
-  }
-  return { parameters, guards }
+  for (const parent of parents) guards.push(`(deny file-write-unlink (literal ${JSON.stringify(parent)}))`)
+  return { guards }
 }

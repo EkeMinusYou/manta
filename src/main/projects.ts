@@ -183,7 +183,7 @@ function cleanExternalReadDir(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > 512 || !isAbsolute(trimmed) ||
-      /[{\n\r}]/.test(trimmed) || trimmed.includes('\0')) {
+      /[\n\r]/.test(trimmed) || trimmed.includes('\0')) {
     return null
   }
   let canonical: string

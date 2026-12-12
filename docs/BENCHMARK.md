@@ -2248,3 +2248,10 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - npm 本体のパーサー2ファイルと、現行ロックで名前が機密規則に衝突する配布物をパスの先頭・末尾まで照合する。例外は作業ルート直下の指定パスに限り、外部読取先とキャッシュには適用しない。機密値を含む既存コード、リンク先、同名ディレクトリの別ファイルは引き続き検査する。ルートの package-lock.json は SHA-512 integrity 内で偶然一致した混在大小文字の ASIA を区別し、正規の AWS ID は保護する。src/main/keychain.ts はビルド用に読取のみ許可し、同梱の root_certs.keychain のデータ読取は拒否する。依存更新時は npm の終了コードと TAR_ENTRY_ERROR の両方を確認する。
 - DNS は外側で成功、内側で ENOTFOUND を再現。Setup だけ mDNSResponder への接続と /var 自体のメタデータ参照を許可する。Homebrew Node の既定 CA 読取が隔離下で失敗するため、Node 同梱の公開 CA で TLS を検証する。Workspace は引き続き通信禁止。
 - macOS、Homebrew Node 26.15.0、npm 11.21.3。専用一時コピーの実 Setup ランナーで空キャッシュと再実行の npm ci --no-audit --no-fund が各636件＋prepare の integration-runtime 3件、展開拒否0件、両ロック不変。Setup と Workspace MCP の各 Seatbelt 内で型検査込み npm run build が成功。MANTA_TEST_SEATBELT=1 で worktree-setup.test.cjs と opencode-workspace.test.cjs の18件、変更5ファイルの Oxlint --deny-warnings が通過。登録設定、稼働アプリでの実アカウント派遣、GUI は未検証。
+
+## 102. #80 Workspace access の起動と操作境界（2026-12-12、部分）
+
+- Orca の agent-chat-permission-support.ts では OpenCode v2 ACP は Ask / Full。codex-structured-auto-sandbox.ts の workspaceWrite は writableRoots と networkAccess を分離する。Manta は #70 の要件から、OpenCode でもルートごとに権限を固定し、通信を禁止する。隔離に失敗したら領域と原因を返して停止する。
+- 起動時はルートの正規パス、重複、デバイスと inode、Git の限定スナップショット、Seatbelt を確認する。ファイル数に比例した引数生成を廃止。固定の MCP ランチャーが操作ごとに Seatbelt を起動する。読取・検索は開いたファイルの実体と内容を検査する。シェルは外部読取先も実ツリーも見えない別の Seatbelt で検査済みコピーを使い、変更を照合して反映する。macOS では隔離内から再度 sandbox-exec を起動できないため両者を兄弟プロセスにした。Setup は実ツリーを検査し、追加の拒否規則を非公開の一時プロファイルに集約する。
+- 実 Seatbelt で保護名128・129・4096件、波括弧、引用符、リンクと差替え、機密内容、外部書込、通信、Git 拒否を検証。Setup の機密内容160件を含む回帰26件、型検査込みビルド、Oxlint 通過。実 Orca 全体を外部ルートにして一覧・読取・glob・grep 成功。依存導入済みコピーと Orca で goWorkspace 単体は旧2683msで失敗、新142msで起動（各1回、Git 取得・CLI 起動を除く）。4操作合計約48秒。シェルは毎回コピーが必要で、大規模ツリーでの時間・一時容量、複数変更の非原子的な反映が制約。
+- 実 Git ワークツリーで所有確認とインデックス93件の取得を独立検証。専用コピーで実 Setup の npm ci、空欄のスキップ、実 OpenCode 2.5.1 とループバック模擬モデルによる新規・同一セッション再開、各7操作と限定差分、承認0件を確認。Git 管理情報を書き換えないため、実ツリーの Setup 完了記録から派遣までを一続きには検証していない。空欄は依存導入済みで確認。実アカウント・外部モデル・稼働アプリでの検証は未実施。
