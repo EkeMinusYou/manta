@@ -156,6 +156,12 @@ async function run() {
     assert.deepEqual(await urls(), originals)
     const draft = text + '1234567890'
     const stored = () => page.evaluate(() => localStorage.getItem('manta.composer.drafts'))
+    // Draft persistence coalesces (250ms window): wait for the
+    // durable record instead of reading it synchronously per key.
+    await page.waitForFunction(
+      expected => Object.values(JSON.parse(localStorage.getItem('manta.composer.drafts') || '{}')).includes(expected),
+      draft
+    )
     assert.deepEqual(Object.values(JSON.parse(await stored())), [draft])
     await shot('01-paste')
     await thumbs.nth(1).click()

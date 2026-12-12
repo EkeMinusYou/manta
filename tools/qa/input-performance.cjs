@@ -4,9 +4,17 @@ const fs = require('node:fs')
 const { resolve } = require('node:path')
 const launch = require('./headless-shell.cjs')
 const root = resolve(process.argv[2] || 'out/renderer')
-const probes = ['App', 'MarkdownMessage', 'MessageActions', 'ComposerBackdrop', 'ComposerBackdropLine']
+const probes = ['App', 'MarkdownMessage', 'MessageActions', 'ComposerBackdrop', 'ComposerBackdropLine', 'groupTurnRows']
 
 function fixture(size) {
+  // Count durable draft writes: before the coalescing fix every
+  // keystroke synchronously rewrote the whole drafts record.
+  window.__draftWrites = 0
+  const setItem = Storage.prototype.setItem
+  Storage.prototype.setItem = function(key, value) {
+    if (key === 'manta.composer.drafts') window.__draftWrites++
+    return setItem.call(this, key, value)
+  }
   const now = new Date().toISOString()
   const bot = {id:'test',name:'Studio',folder:'Studio',agent:'codex',account:'demo',
     loginStatus:{loggedIn:true},paused:false,firstRun:false,createdAt:now,
@@ -54,17 +62,26 @@ async function measure({long,live,ime,count,probes}) {
   await frame()
   const samples=[],sync=[]
   window.renders=Object.fromEntries(probes.map(key=>[key,0]))
+  window.__draftWrites=0
   let text=base
   for(let i=0;i<count;i++){
     if(live) window.tick(i)
     if(ime && i%4===0) el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))
     const start=performance.now()
     text += 'あいうえ'[i%4]
+    // Mirror Chromium's real IME order (#92 follow-up, host-verified):
+    // compositionupdate fires BEFORE the DOM text is replaced, and
+    // the post-edit `input` arrives with isComposing set — the
+    // renderer's live-composition snapshot reads the DOM in that
+    // input, so dispatching the update after the edit (the old
+    // reproduction) left the backdrop painting the pre-edit text
+    // and failed with "stale backdrop" on main and candidate alike.
+    if(ime)el.dispatchEvent(new CompositionEvent('compositionupdate',{bubbles:true,data:text.slice(-(i%4+1))}))
     // Insert one character through Chromium's editor. Replacing the whole
     // textarea on every key would measure setting 10,800 characters.
     if(!document.execCommand('insertText',false,text.at(-1)))throw Error('insert failed')
     if(ime){
-      el.dispatchEvent(new CompositionEvent('compositionupdate',{bubbles:true,data:text.slice(-(i%4+1))}))
+      el.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true,inputType:'insertCompositionText',data:text.slice(-(i%4+1))}))
       el.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,key:'Enter',isComposing:true,keyCode:229}))
       if(i%4===3)el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'あいうえ'}))
     }
@@ -75,11 +92,18 @@ async function measure({long,live,ime,count,probes}) {
     if(!document.querySelector('.composer-backdrop').textContent.endsWith(text.slice(-4).split('\n').at(-1)))throw Error('stale backdrop')
   }
   const renders={...window.renders}
-  await pause(300)
-  if(!Object.values(JSON.parse(localStorage.getItem('manta.composer.drafts')||'{}')).includes(text))throw Error('draft missing')
+  const draftWrites=window.__draftWrites
+  // Persistence is coalesced (250ms), so poll for the durable
+  // record instead of assuming the old per-keystroke write.
+  let persisted=false
+  for(let waited=0;waited<3000&&!persisted;waited+=50){
+    persisted=Object.values(JSON.parse(localStorage.getItem('manta.composer.drafts')||'{}')).includes(text)
+    if(!persisted)await pause(50)
+  }
+  if(!persisted)throw Error('draft missing')
   function percentile(values,p){return +[...values].sort((a,b)=>a-b)[Math.ceil(values.length*p)-1].toFixed(1)}
   return {chars:base.length,count,p50:percentile(samples,.5),p95:percentile(samples,.95),
-    syncP50:percentile(sync,.5),syncP95:percentile(sync,.95),renders}
+    syncP50:percentile(sync,.5),syncP95:percentile(sync,.95),renders,draftWrites}
 }
 
 async function checkEditing(page) {
@@ -155,6 +179,8 @@ async function run(){
       if(!process.argv[2]){
         assert(stats.renders.MarkdownMessage <= (flags.live?24:0), 'unchanged history rendered')
         assert(stats.renders.MessageActions <= (flags.live?26:0), 'unchanged actions rendered')
+        assert(stats.renders.groupTurnRows <= (flags.live?24:0), 'unchanged history regrouped on keystrokes')
+        assert(stats.draftWrites <= Math.max(2,Math.floor(stats.count/4)), 'draft writes not coalesced: '+stats.draftWrites)
         if(flags.long) assert(stats.renders.ComposerBackdropLine < 100, 'unchanged lines rendered')
       }
       if(name==='ime')await checkEditing(page)

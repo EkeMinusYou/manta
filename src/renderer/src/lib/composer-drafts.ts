@@ -37,6 +37,102 @@ export function groupDraftKey(groupId: string): string {
 /** A stored draft record: draft key → text. */
 export type ComposerDrafts = Record<string, string>
 
+/** The localStorage key the whole draft record persists under. */
+export const COMPOSER_DRAFTS_STORAGE_KEY = 'manta.composer.drafts'
+
+/**
+ * Typing coalescing window for draft persistence, mirroring Orca's
+ * native-chat composer drafts (PERSIST_DEBOUNCE_MS in
+ * native-chat-composer-draft-persistence.ts): Orca is MIT-licensed —
+ * Copyright (c) 2026 Lovecast Inc. See THIRD-PARTY-NOTICES.md.
+ * Manta wrote the whole record to localStorage synchronously on
+ * every keystroke (JSON.stringify of every conversation's draft
+ * plus a synchronous store write), so input latency grew with the
+ * total size of the drafts left behind in other conversations —
+ * the intermittently unresponsive composer. The in-memory record
+ * still updates per keystroke (switching, sending and restoring
+ * inside the run stay instant); only the durable write coalesces,
+ * flushing ahead of the window ending, on pagehide/beforeunload,
+ * and immediately for a clear (a sent draft must not resurrect
+ * after a crash inside the window — Orca's immediate-clear rule).
+ */
+export const COMPOSER_DRAFT_PERSIST_DEBOUNCE_MS = 250
+
+/** The subset of Storage the persister needs (localStorage in the app). */
+export interface ComposerDraftStorage {
+  setItem(key: string, value: string): void
+}
+
+export interface ComposerDraftPersister {
+  /** Remember the latest record; write it when the window closes. */
+  schedule(drafts: ComposerDrafts): void
+  /** Write any pending record now (no-op when unchanged or empty). */
+  flush(): void
+  /** Stop accepting writes and cancel the pending timer. */
+  dispose(): void
+}
+
+export function createComposerDraftPersister(
+  storage: ComposerDraftStorage,
+  options: {
+    debounceMs?: number
+    setTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+    clearTimeout?: (id: ReturnType<typeof setTimeout>) => void
+  } = {}
+): ComposerDraftPersister {
+  const debounceMs = options.debounceMs ?? COMPOSER_DRAFT_PERSIST_DEBOUNCE_MS
+  const setTimer = options.setTimeout ?? ((fn, ms) => setTimeout(fn, ms))
+  const clearTimer = options.clearTimeout ?? ((id) => clearTimeout(id))
+  let pending: ComposerDrafts | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let lastWritten: string | null = null
+  let disposed = false
+  const flush = (): void => {
+    if (timer !== null) {
+      clearTimer(timer)
+      timer = null
+    }
+    if (pending === null || disposed) return
+    const value = JSON.stringify(pending)
+    if (value === lastWritten) {
+      pending = null
+      return
+    }
+    try {
+      storage.setItem(COMPOSER_DRAFTS_STORAGE_KEY, value)
+      lastWritten = value
+      pending = null
+    } catch {
+      // A full or unavailable store: keep the record pending so the
+      // next flush (window close or a later schedule) retries it;
+      // drafts live in memory for the run either way.
+    }
+  }
+  return {
+    schedule(drafts) {
+      if (disposed) return
+      pending = drafts
+      // Orca's coalescing: the first schedule arms the window; later
+      // keystrokes inside it only replace the pending record, so a
+      // burst costs one write per window, not one per key.
+      if (timer === null) {
+        timer = setTimer(() => {
+          timer = null
+          flush()
+        }, debounceMs)
+      }
+    },
+    flush,
+    dispose() {
+      disposed = true
+      if (timer !== null) {
+        clearTimer(timer)
+        timer = null
+      }
+    }
+  }
+}
+
 /**
  * Parse the persisted draft record, migrating the pre-AG shape
  * (bot name → text) into per-conversation keys as described above.

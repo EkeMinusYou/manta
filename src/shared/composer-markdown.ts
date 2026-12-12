@@ -179,6 +179,36 @@ export function composerLiveComposition(
   return { text: normalized, from: Math.max(0, to - span), to }
 }
 
+/**
+ * The part of a live composition that intersects one backdrop line,
+ * in line-local offsets — or undefined when the composition does
+ * not touch the line at all.
+ *
+ * The backdrop used to pass every line a range clamped only from
+ * below (`from` at 0, `to` still in whole-text offsets): a line
+ * above the conversion received `{from: 0, to: 残り全体}` with a
+ * fresh `to` on every keystroke, so the memoized line re-rendered
+ * for every preceding line on every IME key — 8,669 renders over
+ * 24 keys of a 360-line draft (#92 follow-up). Orca maps its
+ * decorations per line the same way: only lines the range actually
+ * intersects carry a segment, clamped to the line's own bounds.
+ * Lines before, after, or merely touching the range at a boundary
+ * get undefined, so their memoized painting is untouched.
+ * Offsets are the normalized text's (see ComposerLiveComposition);
+ * `lineStart` is the line's start offset in that text and
+ * `lineLength` excludes the following newline.
+ */
+export function composerComposingInLine(
+  lineStart: number,
+  lineLength: number,
+  composing: { from: number; to: number } | null | undefined
+): { from: number; to: number } | undefined {
+  if (!composing) return undefined
+  const from = Math.max(composing.from, lineStart) - lineStart
+  const to = Math.min(composing.to, lineStart + lineLength) - lineStart
+  return to > from ? { from, to } : undefined
+}
+
 /** The full line model for a draft, fences tracked across lines. */
 export function composerLines(text: string): ComposerLine[] {
   const rawLines = text.replace(/\r\n?/g, '\n').split('\n')

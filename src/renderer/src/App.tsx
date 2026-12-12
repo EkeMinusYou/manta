@@ -144,6 +144,7 @@ import {
   type ReplyTarget
 } from '@shared/reply-quote'
 import {
+  composerComposingInLine,
   composerLines,
   composerLiveComposition,
   type ComposerLine,
@@ -444,9 +445,12 @@ import {
   type ConversationTabRef
 } from '@renderer/lib/conversation-tabs'
 import {
+  COMPOSER_DRAFTS_STORAGE_KEY,
   botDraftKey,
+  createComposerDraftPersister,
   groupDraftKey,
-  parseComposerDrafts
+  parseComposerDrafts,
+  type ComposerDraftPersister
 } from '@renderer/lib/composer-drafts'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
 import { commandPreview } from './lib/command-preview'
@@ -15105,12 +15109,17 @@ const ComposerBackdrop = memo(function ComposerBackdrop(props: {
       >
         {lines.map((line, index) => {
           const text = rawLines[index] ?? ''
-          const composing = props.composing
-            ? {
-                from: Math.max(0, props.composing.from - lineStart),
-                to: props.composing.to - lineStart
-              }
-            : undefined
+          // Only the intersection with this line (clamped to its
+          // bounds — composerComposingInLine): passing a range
+          // clamped only from below handed every line above the
+          // conversion a fresh whole-text `to` per keystroke,
+          // defeating the line memo for all preceding lines during
+          // IME input (#92 follow-up).
+          const composing = composerComposingInLine(
+            lineStart,
+            text.length,
+            props.composing
+          )
           lineStart += text.length + 1
           return (
             <ComposerBackdropLine
@@ -15118,9 +15127,7 @@ const ComposerBackdrop = memo(function ComposerBackdrop(props: {
               text={text}
               line={line}
               barLeft={props.barLeft}
-              composing={
-                composing && composing.to > composing.from ? composing : undefined
-              }
+              composing={composing}
             />
           )
         })}
@@ -20267,18 +20274,53 @@ export default function App(): React.JSX.Element {
   const [drafts, setDrafts] = useState<Record<string, string>>(() => {
     try {
       return parseComposerDrafts(
-        JSON.parse(window.localStorage.getItem('manta.composer.drafts') ?? '{}')
+        JSON.parse(window.localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY) ?? '{}')
       )
     } catch {
       return {}
     }
   })
+  /**
+   * Draft persistence (composer-drafts' persister, Orca's 250ms
+   * coalescing): the record used to write to localStorage
+   * synchronously on every keystroke — serializing every
+   * conversation's draft each time — which is part of why the
+   * composer intermittently felt unresponsive as drafts
+   * accumulated. Typing now schedules one coalesced write; the
+   * window close (pagehide/beforeunload/hidden) flushes it, and a
+   * draft turning empty (a send or a clear) flushes immediately so
+   * sent text cannot resurrect from a crash inside the window.
+   * The in-memory record above still updates per keystroke.
+   */
+  const draftPersisterRef = useRef<ComposerDraftPersister | null>(null)
   useEffect(() => {
-    try {
-      window.localStorage.setItem('manta.composer.drafts', JSON.stringify(drafts))
-    } catch {
-      // A full or unavailable store: drafts live for the run only.
+    const persister = createComposerDraftPersister(window.localStorage)
+    draftPersisterRef.current = persister
+    const flush = (): void => persister.flush()
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') flush()
     }
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+      persister.flush()
+      persister.dispose()
+      if (draftPersisterRef.current === persister) draftPersisterRef.current = null
+    }
+  }, [])
+  const prevDraftsRef = useRef(drafts)
+  useEffect(() => {
+    const prev = prevDraftsRef.current
+    prevDraftsRef.current = drafts
+    const persister = draftPersisterRef.current
+    if (!persister) return
+    persister.schedule(drafts)
+    const cleared = Object.keys(prev).some((key) => prev[key] && !drafts[key])
+    if (cleared) persister.flush()
   }, [drafts])
   /** Bots with unseen activity, for the sidebar's unread weight. */
   const [unread, setUnread] = useState<Record<string, boolean>>({})
@@ -25419,36 +25461,47 @@ export default function App(): React.JSX.Element {
    * when it is paused or has never spoken and is not working — the
    * states in which Manta holds no live session for it.
    */
-  const sidebarSignals = new Map<string, BotSidebarSignals>()
-  bots.forEach((bot, index) => {
-    const attention = botAttention(bot)
-    const lineAt = Math.max(
-      bot.latestLine?.at ?? 0,
-      liveLines[bot.name]?.at ?? 0,
-      lastActivity[bot.name] ?? 0
-    )
-    sidebarSignals.set(bot.name, {
-      attention: attention !== null && attention !== 'sleeping',
-      unread: unread[bot.name] ?? false,
-      working: busy[bot.name] ?? false,
-      asleep:
-        bot.paused ||
-        (!(busy[bot.name] ?? false) && !bot.latestLine && !liveLines[bot.name]),
-      paused: bot.paused,
-      open: bot.name === selected,
-      lastActivityAt: lineAt,
-      manualIndex: index
+  // Memoized (input-responsiveness): these scans ran on every App
+  // render, including every composer keystroke, though typing
+  // changes none of their inputs. Keyed on exactly the state they
+  // read; `botAttention`'s translated text is discarded here (only
+  // its kind matters), so no locale key is needed.
+  const sidebarSignals = useMemo(() => {
+    const signals = new Map<string, BotSidebarSignals>()
+    bots.forEach((bot, index) => {
+      const attention = botAttention(bot)
+      const lineAt = Math.max(
+        bot.latestLine?.at ?? 0,
+        liveLines[bot.name]?.at ?? 0,
+        lastActivity[bot.name] ?? 0
+      )
+      signals.set(bot.name, {
+        attention: attention !== null && attention !== 'sleeping',
+        unread: unread[bot.name] ?? false,
+        working: busy[bot.name] ?? false,
+        asleep:
+          bot.paused ||
+          (!(busy[bot.name] ?? false) && !bot.latestLine && !liveLines[bot.name]),
+        paused: bot.paused,
+        open: bot.name === selected,
+        lastActivityAt: lineAt,
+        manualIndex: index
+      })
     })
-  })
+    return signals
+  }, [bots, liveLines, lastActivity, unread, busy, selected])
   const sidebarSearchText = sidebarQuery?.trim().toLowerCase() ?? ''
-  const sidebarBots =
-    sidebarQuery === null
-      ? arrangeBotSidebarEntries(bots, sidebarSignals, sidebarView)
-      : bots.filter(
-          (bot) =>
-            bot.name.toLowerCase().includes(sidebarSearchText) ||
-            (bot.purpose ?? '').toLowerCase().includes(sidebarSearchText)
-        )
+  const sidebarBots = useMemo(
+    () =>
+      sidebarQuery === null
+        ? arrangeBotSidebarEntries(bots, sidebarSignals, sidebarView)
+        : bots.filter(
+            (bot) =>
+              bot.name.toLowerCase().includes(sidebarSearchText) ||
+              (bot.purpose ?? '').toLowerCase().includes(sidebarSearchText)
+          ),
+    [sidebarQuery, bots, sidebarSignals, sidebarView, sidebarSearchText]
+  )
   /** Collapse-all's direction: any open tree means the action folds all. */
   const anyBotTreeOpen = bots.some((bot) => !(chatTreeClosed[bot.name] ?? false))
 
@@ -26241,8 +26294,15 @@ export default function App(): React.JSX.Element {
    * individual rows, the way Orca's transcript treats them.
    */
   type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
-  const transcriptItems: TranscriptItem[] = []
-  {
+  // Memoized (input-responsiveness): the fold below, the turn
+  // grouping, the worker-event plan and the find texts are pure
+  // functions of the message list (and the dispatch list), but
+  // they re-ran on every App render — every composer keystroke
+  // included — scanning the whole history each time. Keying them
+  // on their inputs keeps the long-history cost in the message
+  // updates themselves, where it belongs.
+  const transcriptItems: TranscriptItem[] = useMemo(() => {
+    const items: TranscriptItem[] = []
     // The turn activity display (batch R): 'full' folds runs of 3+
     // as always; 'compact' folds every run into its one summary
     // line; 'hidden' leaves tool rows out of the transcript.
@@ -26259,9 +26319,9 @@ export default function App(): React.JSX.Element {
         return
       }
       if (run.length >= foldAt) {
-        transcriptItems.push({ kind: 'toolrun', items: run })
+        items.push({ kind: 'toolrun', items: run })
       } else {
-        for (const toolItem of run) transcriptItems.push(toolItem)
+        for (const toolItem of run) items.push(toolItem)
       }
       run = []
     }
@@ -26271,11 +26331,12 @@ export default function App(): React.JSX.Element {
         run.push(item)
       } else {
         flushRun()
-        transcriptItems.push(item)
+        items.push(item)
       }
     }
     flushRun()
-  }
+    return items
+  }, [currentMessages, chatBehavior.turnActivityDisplay])
 
   /**
    * Batch BB (AZ-F1): the usage-limit dock's trigger — the home
@@ -26315,8 +26376,18 @@ export default function App(): React.JSX.Element {
    * once it has a record (a live turn keeps the current in-progress
    * presentation); find opens every group, Orca's unfoldedForFind.
    */
-  const turnGrouping = groupTurnRows(transcriptItems)
-  const workerEvents = workerEventPlan(transcriptItems, dispatchById)
+  const turnGrouping = useMemo(
+    () => groupTurnRows(transcriptItems),
+    [transcriptItems]
+  )
+  const workerEvents = useMemo(
+    () =>
+      workerEventPlan(
+        transcriptItems,
+        new Map(currentDispatches.map((entry) => [entry.id, entry]))
+      ),
+    [transcriptItems, currentDispatches]
+  )
   const liveGroup = turnGrouping.groupByRow.get(transcriptItems.length - 1)
   const clockIndex = liveGroup && !liveGroup.record ? liveGroup.openerIndex : -1
   const turnClock = currentBusy && currentTurnStartedAt && (
@@ -26362,38 +26433,46 @@ export default function App(): React.JSX.Element {
   const failuresByWorker = useMemo(() => dockFailures(current?.id ?? '', dockWorkers ?? [], currentDispatches, key => {
     try { return window.localStorage.getItem(key) === '1' } catch { return false }
   }), [current?.id, dockWorkers, currentDispatches, failureRevision])
-  const currentWorkerViews: WorkerDockWorkerView[] = current
-    ? (workersByBot[current.name] ?? [])
-        .filter((worker) => worker.status !== 'discarded')
-        .flatMap((worker) => {
-          const prompts = (workerPrompts[current.name] ?? []).filter(
-            (prompt) => prompt.workerId === worker.id
-          )
-          const first = prompts[0]
-          const gate = gates[current.name]?.find(entry =>
-            entry.workerId === worker.id && entry.status === 'pending')
-          const live: WorkerDockWorkerView = {
-            id: worker.id,
-            workerName: worker.workerName,
-            projectName: worker.projectName,
-            status: worker.status,
-            chat: worker.chat,
-            approvalMode: worker.approvalMode,
-            lastTaskText: worker.lastTask?.task,
-            queuedBriefs: worker.queuedBriefs?.length ?? 0,
-            ask: prompts.length > 0 || !!gate,
-            askLabel: first
-              ? first.kind === 'approval'
-                ? first.summary
-                : first.questions[0]?.question
-              : gate?.question,
-            updatedAt: worker.updatedAt
-          }
-          // Owner requests take priority. A previous failure is never
-          // the target of Clear while this worker asks for a decision.
-          return live.ask ? [live] : [live, ...(failuresByWorker.get(worker.id) ?? [])]
-        })
-    : []
+  // Memoized with the other dock derivations (input-responsiveness):
+  // per-worker prompt/gate scans ran on every App render, typing
+  // included. Dependencies are the whole records these read, so a
+  // worker, prompt, gate or failure update still recomputes them.
+  const currentWorkerViews: WorkerDockWorkerView[] = useMemo(
+    () =>
+      current
+        ? (workersByBot[current.name] ?? [])
+            .filter((worker) => worker.status !== 'discarded')
+            .flatMap((worker) => {
+              const prompts = (workerPrompts[current.name] ?? []).filter(
+                (prompt) => prompt.workerId === worker.id
+              )
+              const first = prompts[0]
+              const gate = gates[current.name]?.find(entry =>
+                entry.workerId === worker.id && entry.status === 'pending')
+              const live: WorkerDockWorkerView = {
+                id: worker.id,
+                workerName: worker.workerName,
+                projectName: worker.projectName,
+                status: worker.status,
+                chat: worker.chat,
+                approvalMode: worker.approvalMode,
+                lastTaskText: worker.lastTask?.task,
+                queuedBriefs: worker.queuedBriefs?.length ?? 0,
+                ask: prompts.length > 0 || !!gate,
+                askLabel: first
+                  ? first.kind === 'approval'
+                    ? first.summary
+                    : first.questions[0]?.question
+                  : gate?.question,
+                updatedAt: worker.updatedAt
+              }
+              // Owner requests take priority. A previous failure is never
+              // the target of Clear while this worker asks for a decision.
+              return live.ask ? [live] : [live, ...(failuresByWorker.get(worker.id) ?? [])]
+            })
+        : [],
+    [current, workersByBot, workerPrompts, gates, failuresByWorker]
+  )
   const currentDockKey =
     activeTab === 'main'
       ? 'home'
@@ -26402,22 +26481,26 @@ export default function App(): React.JSX.Element {
         : activeTab.kind === 'group'
           ? `group:${activeTab.id}`
           : `worker:${activeTab.id}`
-  const currentDockGroups = current
-    ? workerDockGroups(currentWorkerViews, currentDockKey, {
-        chatIds: new Set((chats[current.name] ?? []).map((chat) => chat.id)),
-        groupIds: new Set(
-          groups
-            .filter((group) => group.memberBotIds.includes(current.id))
-            .map((group) => group.id)
-        ),
-        scheduleIds: new Set(
-          (schedules[current.name] ?? []).map((schedule) => schedule.id)
-        ),
-        workerIds: new Set(
-          (workersByBot[current.name] ?? []).map((worker) => worker.id)
-        )
-      })
-    : { own: [], elsewhere: [] }
+  const currentDockGroups = useMemo(
+    () =>
+      current
+        ? workerDockGroups(currentWorkerViews, currentDockKey, {
+            chatIds: new Set((chats[current.name] ?? []).map((chat) => chat.id)),
+            groupIds: new Set(
+              groups
+                .filter((group) => group.memberBotIds.includes(current.id))
+                .map((group) => group.id)
+            ),
+            scheduleIds: new Set(
+              (schedules[current.name] ?? []).map((schedule) => schedule.id)
+            ),
+            workerIds: new Set(
+              (workersByBot[current.name] ?? []).map((worker) => worker.id)
+            )
+          })
+        : { own: [], elsewhere: [] },
+    [current, currentWorkerViews, currentDockKey, chats, groups, schedules, workersByBot]
+  )
   const nextExpiry = currentDockGroups.own.reduce(
     (at, view) => Math.min(at, view.failure?.expiresAt ?? Infinity), Infinity
   )
@@ -26498,16 +26581,20 @@ export default function App(): React.JSX.Element {
    * while the main transcript is the frontmost surface (a side chat
    * or a group room answers Cmd+F with its own bar instead).
    */
-  const mainFind = useFindInChat(
-    transcriptItems.map((item) =>
+  const mainFindTexts = useMemo(() => {
+    const byId = new Map(currentDispatches.map((entry) => [entry.id, entry]))
+    return transcriptItems.map((item) =>
       item.kind === 'toolrun'
         ? item.items.map((tool) => `${tool.tool} ${tool.summary}`).join('\n')
         : item.kind === 'tool'
           ? `${item.tool} ${item.summary}`
           : item.kind === 'worker'
-            ? (dispatchById.get(item.dispatchId)?.task ?? '')
+            ? (byId.get(item.dispatchId)?.task ?? '')
             : item.text
-    ),
+    )
+  }, [transcriptItems, currentDispatches])
+  const mainFind = useFindInChat(
+    mainFindTexts,
     view === 'chat' && !activeGroup && !currentChat
   )
 
@@ -26555,16 +26642,24 @@ export default function App(): React.JSX.Element {
    * bare timestamp, later kickoffs as labeled dividers (KickoffRow).
    * -1 while the journal holds no kickoff line.
    */
-  const firstKickoffIndex = transcriptItems.findIndex(
-    (item) => item.kind === 'message' && item.kickoff === true
+  const firstKickoffIndex = useMemo(
+    () =>
+      transcriptItems.findIndex(
+        (item) => item.kind === 'message' && item.kickoff === true
+      ),
+    [transcriptItems]
   )
 
   /** Batch BI: the latest assistant response keeps its message
    * controls in flow (Orca's NativeChatAgentControls rule). */
-  const lastAssistantIndex = transcriptItems.reduce(
-    (acc, item, index) =>
-      item.kind === 'message' && item.role === 'assistant' && item.text ? index : acc,
-    -1
+  const lastAssistantIndex = useMemo(
+    () =>
+      transcriptItems.reduce(
+        (acc, item, index) =>
+          item.kind === 'message' && item.role === 'assistant' && item.text ? index : acc,
+        -1
+      ),
+    [transcriptItems]
   )
 
   /**
