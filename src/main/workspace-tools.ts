@@ -9,9 +9,11 @@ export interface ToolPolicy {
   temp: string
   reader: string[]
   records: string[]
-  /** Host-verified dedicated headless shell for the fixed headless_check
-   * tool only. It never reaches the shell profile or shell environment. */
-  browser?: { shell: string; pwcore: string }
+  /** Host-verified dedicated headless shell for the fixed headless
+   * tools only. It never reaches the shell profile or shell
+   * environment. The launcher spawns it directly and drives CDP over
+   * --remote-debugging-pipe (#98); no playwright-core is loaded. */
+  browser?: { shell: string }
 }
 
 export function toolLauncher(policy: ToolPolicy): string {
@@ -40,11 +42,17 @@ const tools = Object.entries(fields).map(([name,keys])=>({
 // directory under the job temp dir, and Chromium's own sandbox is
 // mandatory (never retry without it).
 function usageCheckMock(percent) {
+  // The strip's default density is compact, which renders NO bar at
+  // all (batch AZ: only verbose mounts UsageBar). Seed the app's own
+  // persisted preference -- the same key the QA drivers seed -- so
+  // the real bar renders. This is preference seeding, not a fake bar.
+  try{window.localStorage.setItem('manta.usage.popoverMode','verbose')}catch{}
   var bot={id:'b1',name:'Studio',folder:'Studio',agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,avatar:null,purpose:'check',latestLine:null,paused:false,firstRun:false,createdAt:new Date(0).toISOString(),workers:[],tools:[],boundProject:null,boundProjectRef:null,disabledSkills:[],skillProjects:[],notifications:{},permissionMode:'ask',model:null,effort:null}
   var account={provider:'codex',name:'demo',displayName:'DEMO',loginStatus:{loggedIn:true},referencingBots:[]}
   var usage={provider:'codex',account:'demo',readAt:new Date().toISOString(),source:'live',windows:[{label:'5時間',usedPercent:percent,resetsAt:new Date(Date.now()+3600000).toISOString(),status:null,scoped:false}],plan:'demo',resetCredits:null,resetCreditExpiresAt:null,creditBalance:null,spendBalance:null,error:null}
   var data={listBots:[bot],listAccounts:[account],getLanguage:{language:'ja',locale:'ja-JP'},getUsagePercentageDisplay:'used',getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getPanelWidth:220,getSidebarWidth:220,getChatPermission:'ask',getBotsEnabled:true,getPermissionRules:[],getBotMemory:null,getMemoryUpkeep:null,getLookAround:null,getAgentAvailability:{available:true},getBotAvatarData:null,getComposerCatalog:{models:[],efforts:[],modelChoice:null,commands:[],skills:[]},getHistory:[],getModelCatalog:{models:[],source:'live',efforts:[]},getOrchestrationSettings:{maxWorkerDepth:4},listDispatches:[],listWorkers:[],listItems:{items:[],corruptCount:0}}
   window.manta=new Proxy({},{get:function(_,k){
+    if(k==='version')return '0.0.1'
     if(typeof k==='string'&&k.indexOf('on')===0)return function(){return function(){}}
     return function(){ if(k==='getAccountUsage')return Promise.resolve(usage); if(k in data)return Promise.resolve(data[k]); if(typeof k==='string'&&k.indexOf('list')===0)return Promise.resolve([]); return new Promise(function(){}) }
   }})
@@ -67,62 +75,206 @@ function rendererAsset(rel) {
   if(!real.startsWith(base+'/')&&real!==base)return null
   return real
 }
-async function launchDedicated(tmp) {
-  if(!policy.browser)throw Error('dedicated headless shell unavailable')
-  const {chromium}=require(policy.browser.pwcore)
-  const profile=fs.mkdtempSync(path.join(tmp,'profile-'))
-  const context=await chromium.launchPersistentContext(profile,{executablePath:policy.browser.shell,headless:true,chromiumSandbox:true,args:['--disable-background-networking','--disable-sync','--disable-extensions','--disable-gpu']})
-  const page=context.pages()[0]||await context.newPage()
-  return {context,page,profile}
+// The shell is spawned directly (prior art: T3 Code's
+// ServerBrowser spawns its owned chrome-headless-shell and attaches
+// over the DevTools protocol; Orca's fixture server uses
+// playwright-core). Manta's fixed tools use the pipe transport
+// (--remote-debugging-pipe: commands to fd 3, responses and events
+// from fd 4, NUL-delimited JSON) so no loopback socket or
+// playwright-core copy is involved. Chromium's own sandbox stays on:
+// --no-sandbox is never passed, and a shell that cannot establish it
+// fails the launch instead of falling back.
+const HEADLESS_RECOVERY='dedicated headless shell unavailable: no verified Chrome Headless Shell was found on the host (Manta-owned tools/chrome-headless-shell install or the Playwright ms-playwright cache). Recovery, on the host terminal outside Workspace: run node tools/qa/install-headless-shell.cjs from the Manta checkout, then retry. Google Chrome is never used.'
+function delay(ms){return new Promise(r=>setTimeout(r,ms))}
+// Race timers must not keep the long-lived MCP launcher process alive
+// after the operation they bounded has already settled.
+function delayQuiet(ms){return new Promise(r=>{const t=setTimeout(r,ms);if(t.unref)t.unref()})}
+function withTimeout(promise,ms,message){
+  return Promise.race([promise,new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error(message)),ms);if(t.unref)t.unref()})])
 }
-async function headlessCheck(text,tmp) {
-  if(!policy.browser)throw Error('dedicated headless shell unavailable')
+function cdpPipe(child){
+  const pending=new Map(),handlers=new Map()
+  let nextId=1,buffer=Buffer.alloc(0)
+  const failAll=err=>{for(const p of pending.values())p.reject(err);pending.clear()}
+  child.on('error',failAll)
+  child.on('exit',()=>failAll(Error('headless shell exited')))
+  child.stdio[4].on('data',chunk=>{
+    buffer=Buffer.concat([buffer,chunk])
+    let idx
+    while((idx=buffer.indexOf(0))>=0){
+      const raw=buffer.subarray(0,idx).toString('utf8')
+      buffer=buffer.subarray(idx+1)
+      if(!raw.trim())continue
+      let msg
+      try{msg=JSON.parse(raw)}catch{continue}
+      if(msg.id!==undefined&&pending.has(msg.id)){
+        const p=pending.get(msg.id);pending.delete(msg.id)
+        if(msg.error)p.reject(Error('CDP '+p.method+' failed: '+((msg.error&&msg.error.message)||'error')))
+        else p.resolve(msg.result)
+      }else if(msg.method&&handlers.has(msg.method)){
+        try{handlers.get(msg.method)(msg.params||{},msg.sessionId)}catch{}
+      }
+    }
+  })
+  return {
+    on(method,handler){handlers.set(method,handler)},
+    send(method,params,sessionId){
+      return new Promise((resolve,reject)=>{
+        const id=nextId++
+        pending.set(id,{resolve,reject,method})
+        const frame={id,method,params:params||{}}
+        if(sessionId)frame.sessionId=sessionId
+        try{child.stdio[3].write(Buffer.from(JSON.stringify(frame)+'\0'))}
+        catch(e){pending.delete(id);reject(e)}
+      })
+    },
+    close(){try{child.stdio[3].end()}catch{};try{child.stdio[4].destroy()}catch{}}
+  }
+}
+async function cdpEvaluate(cdp,sessionId,expression){
+  const res=await cdp.send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},sessionId)
+  if(!res||!res.result||res.exceptionDetails)throw Error('page evaluation failed')
+  return res.result.value
+}
+// Safe diagnostics for host verification: stage names and counts
+// only -- never page text, exception messages, or file contents.
+function diagSummary(diag){
+  if(!diag)return ''
+  return ' [stage='+diag.stage+' fulfilled='+diag.fulfilled+' abortedExternal='+diag.abortedExternal+' missingAsset='+diag.missingAsset+' handlerErrors='+diag.handlerErrors+' evaluateFailures='+diag.evaluateFailures+' consoleErrors='+diag.consoleErrors+' jsExceptions='+JSON.stringify(diag.jsExceptions)+']'
+}
+function newDiag(){
+  return {stage:'launch',fulfilled:0,abortedExternal:0,missingAsset:0,handlerErrors:0,evaluateFailures:0,consoleErrors:0,jsExceptions:{}}
+}
+async function waitForValue(cdp,sessionId,expression,timeoutMs,test,label,diag){
+  const deadline=Date.now()+timeoutMs
+  for(;;){
+    let value
+    try{value=await cdpEvaluate(cdp,sessionId,expression)}catch{value=undefined;if(diag)diag.evaluateFailures++}
+    if(test(value))return value
+    if(Date.now()>deadline)throw Error('timed out waiting for '+(label||'page')+diagSummary(diag))
+    await delay(100)
+  }
+}
+async function cdpNavigate(cdp,sessionId,url,diag){
+  const res=await cdp.send('Page.navigate',{url},sessionId)
+  if(res&&res.errorText)throw Error('navigation failed: '+res.errorText+diagSummary(diag))
+  await waitForValue(cdp,sessionId,'document.readyState',15000,v=>v==='complete'||v==='interactive','navigation-ready',diag)
+}
+async function cdpScreenshot(cdp,sessionId){
+  const res=await cdp.send('Page.captureScreenshot',{format:'png'},sessionId)
+  if(!res||!res.data)throw Error('headless screenshot missing')
+  const png=Buffer.from(res.data,'base64')
+  if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
+  return png
+}
+async function launchDedicated(tmp){
+  if(!policy.browser||!policy.browser.shell)throw Error(HEADLESS_RECOVERY)
+  const profile=fs.mkdtempSync(path.join(tmp,'profile-'))
+  const child=cp.spawn(policy.browser.shell,[
+    '--user-data-dir='+profile,
+    '--remote-debugging-pipe',
+    '--no-first-run','--no-default-browser-check',
+    '--disable-background-networking','--disable-sync','--disable-extensions','--disable-gpu',
+    '--window-size=1280,800','about:blank'
+  ],{stdio:['ignore','pipe','pipe','pipe','pipe'],env:{...process.env,HOME:tmp,TMPDIR:tmp}})
+  // Drain shell logs so a chatty browser never blocks on a full pipe.
+  child.stdout.on('data',()=>{})
+  child.stderr.on('data',()=>{})
+  const cdp=cdpPipe(child)
+  const close=async()=>{
+    const exited=new Promise(r=>child.once('exit',r))
+    try{await withTimeout(cdp.send('Browser.close',{}),3000,'close timeout')}catch{}
+    cdp.close()
+    if(child.exitCode===null&&!child.killed){
+      child.kill('SIGTERM')
+      await Promise.race([exited,delayQuiet(3000)])
+      if(child.exitCode===null)child.kill('SIGKILL')
+    }
+  }
+  try{
+    const target=await withTimeout(cdp.send('Target.createTarget',{url:'about:blank'}),20000,'headless shell did not respond over the DevTools pipe')
+    const attached=await withTimeout(cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:true}),10000,'headless shell attach failed')
+    const sessionId=attached.sessionId
+    await withTimeout(cdp.send('Page.enable',{},sessionId),10000,'headless shell Page.enable failed')
+    await withTimeout(cdp.send('Runtime.enable',{},sessionId),10000,'headless shell Runtime.enable failed')
+    return {cdp,child,sessionId,profile,close}
+  }catch(e){
+    await close().catch(()=>{})
+    throw e
+  }
+}
+async function headlessCheck(text,tmp){
+  if(!policy.browser)throw Error(HEADLESS_RECOVERY)
   if(text!==undefined&&(text.length>64||/[\x00-\x1f\x7f]/.test(text)))throw Error('Invalid headless text')
   const html='<!doctype html>\n<meta charset="utf-8">\n<title>headless-check</title>\n<style>body{margin:0;font:20px system-ui;background:#fff;color:#111}#box{width:320px;height:120px;background:rgb(200,30,30)}input,button{font-size:20px}</style>\n<div id="box">before</div>\n<input id="text" placeholder="type here">\n<button id="go" type="button">paint</button>\n<script>document.getElementById("go").addEventListener("click",()=>{var b=document.getElementById("box");b.textContent="clicked:"+document.getElementById("text").value;b.style.background="rgb(30,160,60)"})</script>\n'
-  const {context,page,profile}=await launchDedicated(tmp)
-  try {
-    await page.route('**/*',route=>route.abort())
-    await page.setViewportSize({width:800,height:480})
-    await page.setContent(html)
-    await page.locator('#text').fill(text||'rendered')
-    await page.locator('#go').click()
-    const state=await page.locator('#box').innerText()
-    const shot=path.join(profile,'render.png')
-    await page.screenshot({path:shot,animations:'disabled'})
-    const png=fs.readFileSync(shot)
-    if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
-    return JSON.stringify({state,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
-  } finally { await context.close().catch(()=>{}) }
+  const shell=await launchDedicated(tmp)
+  const {cdp,sessionId}=shell
+  try{
+    cdp.on('Fetch.requestPaused',params=>{
+      cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{})
+    })
+    await cdp.send('Emulation.setDeviceMetricsOverride',{width:800,height:480,deviceScaleFactor:1,mobile:false},sessionId)
+    await cdpNavigate(cdp,sessionId,'data:text/html;charset=utf-8,'+encodeURIComponent(html))
+    await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},sessionId)
+    await cdpEvaluate(cdp,sessionId,'(function(){var el=document.getElementById("text");el.focus();el.value='+JSON.stringify(text||'rendered')+';el.dispatchEvent(new Event("input",{bubbles:true}));return el.value})()')
+    const rect=await cdpEvaluate(cdp,sessionId,'(function(){var r=document.getElementById("go").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2}})()')
+    const x=rect&&rect.x,y=rect&&rect.y
+    if(typeof x!=='number'||typeof y!=='number')throw Error('click target not found')
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y},sessionId)
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1},sessionId)
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1},sessionId)
+    const state=await cdpEvaluate(cdp,sessionId,'document.getElementById("box").textContent')
+    const png=await cdpScreenshot(cdp,sessionId)
+    return {text:JSON.stringify({state,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
+  }finally{await shell.close().catch(()=>{})}
 }
-async function headlessUsageCheck(percentText,tmp) {
-  if(!policy.browser)throw Error('dedicated headless shell unavailable')
+async function headlessUsageCheck(percentText,tmp){
+  if(!policy.browser)throw Error(HEADLESS_RECOVERY)
   if(percentText!==undefined&&!/^\d{1,3}$/.test(percentText))throw Error('Invalid usage percent')
   const percent=percentText===undefined?85:Number(percentText)
   if(percent>100)throw Error('Invalid usage percent')
-  const {context,page,profile}=await launchDedicated(tmp)
-  try {
-    await page.route('**/*',async(route)=>{
-      var url
-      try { url=new URL(route.request().url()) } catch { return route.abort() }
-      if(url.hostname!=='manta.invalid')return route.abort()
-      var rel=url.pathname.replace(/^\//,'')
-      var file=rendererAsset(rel)
-      if(!file)return route.abort()
-      var type=rel.endsWith('.html')?'text/html':rel.endsWith('.js')?'text/javascript':rel.endsWith('.css')?'text/css':rel.endsWith('.svg')?'image/svg+xml':rel.endsWith('.png')?'image/png':rel.endsWith('.woff2')?'font/woff2':'application/octet-stream'
-      return route.fulfill({path:file,contentType:type})
+  // Fail fast with the real reason when the built renderer is absent:
+  // without this check the intercepted first request is aborted and
+  // Chromium reports only net::ERR_ABORTED for the navigation.
+  var hasRenderer=false
+  try{hasRenderer=!!rendererAsset('index.html')}catch{hasRenderer=false}
+  if(!hasRenderer)throw Error('built renderer not found under the workspace out/renderer: run npm run build first')
+  const shell=await launchDedicated(tmp)
+  const {cdp,sessionId}=shell
+  const diag=newDiag()
+  try{
+    cdp.on('Runtime.exceptionThrown',params=>{
+      const details=params.exceptionDetails||{}
+      const cls=(details.exception&&details.exception.className)||'error'
+      const kind=String(cls).replace(/[^A-Za-z0-9_.$-]/g,'_').slice(0,40)||'error'
+      diag.jsExceptions[kind]=(diag.jsExceptions[kind]||0)+1
     })
-    await page.setViewportSize({width:1280,height:800})
-    await page.addInitScript(usageCheckMock,percent)
-    await page.goto('https://manta.invalid/index.html')
-    await page.waitForSelector('[data-usage-bar]',{timeout:15000})
-    const usage=await page.evaluate(usageExtract)
-    if(!usage||usage.bars<1)throw Error('usage bar did not render')
-    const shot=path.join(profile,'render.png')
-    await page.screenshot({path:shot,animations:'disabled'})
-    const png=fs.readFileSync(shot)
-    if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
-    return JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length,png:png.toString('base64')})
-  } finally { await context.close().catch(()=>{}) }
+    cdp.on('Runtime.consoleAPICalled',params=>{
+      if(params.type==='error')diag.consoleErrors++
+    })
+    cdp.on('Fetch.requestPaused',async(params)=>{
+      const fail=external=>cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{}).then(()=>{if(external)diag.abortedExternal++;else diag.missingAsset++})
+      try{
+        const url=new URL(params.request&&params.request.url)
+        if(url.hostname!=='manta.invalid')return fail(true)
+        const rel=url.pathname.replace(/^\//,'')
+        const file=rendererAsset(rel)
+        if(!file)return fail(false)
+        const type=rel.endsWith('.html')?'text/html':rel.endsWith('.js')?'text/javascript':rel.endsWith('.css')?'text/css':rel.endsWith('.svg')?'image/svg+xml':rel.endsWith('.png')?'image/png':rel.endsWith('.woff2')?'font/woff2':'application/octet-stream'
+        await cdp.send('Fetch.fulfillRequest',{requestId:params.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:type}],body:fs.readFileSync(file).toString('base64')},sessionId)
+        diag.fulfilled++
+      }catch{diag.handlerErrors++;cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sessionId).catch(()=>{})}
+    })
+    await cdp.send('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId)
+    await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},sessionId)
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument',{source:'('+usageCheckMock.toString()+')('+percent+');'},sessionId)
+    diag.stage='navigation'
+    await cdpNavigate(cdp,sessionId,'https://manta.invalid/index.html',diag)
+    diag.stage='usage-bar'
+    const usage=await waitForValue(cdp,sessionId,'('+usageExtract.toString()+')()',15000,v=>!!v&&v.bars>=1,'usage-bar',diag)
+    const png=await cdpScreenshot(cdp,sessionId)
+    return {text:JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
+  }finally{await shell.close().catch(()=>{})}
 }
 async function call(name,a) {
   const tool=tools.find(t=>t.name===name)
@@ -166,7 +318,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
       if(method==='initialize') result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'workspace',version:'2'}}
       else if(method==='tools/list') result={tools}
       else if(method==='ping') result={}
-      else if(method==='tools/call') result={content:[{type:'text',text:(await call(params.name,params.arguments||{})).slice(0,64000)||'OK'}]}
+      else if(method==='tools/call'){
+        const out=await call(params.name,params.arguments||{})
+        // Headless results carry the screenshot as a separate MCP
+        // image part: embedding its base64 in the text JSON and then
+        // slicing at 64000 cut the JSON mid-string on real
+        // screenshots. The text part alone is always valid JSON.
+        if(out&&typeof out==='object'&&typeof out.image==='string')result={content:[{type:'text',text:out.text.slice(0,64000)},{type:'image',data:out.image,mimeType:'image/png'}]}
+        else result={content:[{type:'text',text:String(out).slice(0,64000)||'OK'}]}
+      }
       else throw Error('Unsupported workspace method')
     } catch(e) { result={isError:true,content:[{type:'text',text:String(e).slice(0,64000)}]} }
     console.log(JSON.stringify({id,jsonrpc:'2.0',result}))
