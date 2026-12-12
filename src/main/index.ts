@@ -606,7 +606,11 @@ const workers = new WorkerManager(
     // the full record and any follow-up. Owner-dispatched (UI) tasks
     // never wake: their cards already report in the chat.
     onBotTaskSettled: (bot, worker, task) => {
-      sessions.send(bot, workerWakeText(worker, task), {
+      // The worker can outlive a pause or rename. Never wake a replacement
+      // bot that happens to have the old name.
+      const current = listBots().find((entry) => entry.id === bot.id)
+      if (!current) return
+      sessions.send(current, workerWakeText(worker, task), {
         worker: { id: worker.id, name: worker.workerName, taskId: task.id }
       })
     },
@@ -1076,7 +1080,9 @@ void app.whenReady().then(() => {
     (_event, botName: string, paused: boolean): Promise<BotSummary> => {
       // No session drop: pausing refuses new sends and leaves a running
       // turn (and the session) exactly as it is.
-      return botSummary(updateBotPaused(botName, paused))
+      const bot = updateBotPaused(botName, paused)
+      sessions.syncQueue(bot)
+      return botSummary(bot)
     }
   )
   // The bot's permission choice (batch E item 2): the settings radio
@@ -2371,6 +2377,9 @@ void app.whenReady().then(() => {
   ipcMain.handle('app:getBotsEnabled', (): boolean => getBotsEnabled())
   ipcMain.handle('app:setBotsEnabled', (_event, enabled: boolean): boolean => {
     setBotsEnabled(enabled)
+    if (enabled) {
+      for (const bot of listBots()) sessions.syncQueue(bot)
+    }
     return getBotsEnabled()
   })
   ipcMain.handle(

@@ -1539,3 +1539,14 @@
   -webkit-appearance: none;
   margin: 0;
 }
+
+/* Keep room for the transcript and composer when the queue shares a short window. */
+@media (max-height: 700px) {
+  .queued-bar .queued-list {
+    max-height: 16vh;
+  }
+
+  .queued-bar ~ .composer textarea {
+    max-height: 14vh;
+  }
+}

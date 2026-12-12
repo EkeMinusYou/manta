@@ -120,6 +120,7 @@ import {
 } from './permission-modes'
 import {
   agentDefaultArgs,
+  getBotsEnabled,
   getChatBehavior,
   getChatPermissionChoice,
   getIdleStopMinutes,
@@ -7296,6 +7297,11 @@ interface QueuedMessage {
   steered?: boolean
 }
 
+// One durable FIFO, two audiences. Never infer origin from the prompt text.
+function isOwnerMessage(message: SendOptions): boolean {
+  return !(message.worker || message.item || message.schedule || message.autoContinue || message.hostTurn)
+}
+
 interface BotRunState {
   bot: BotDefinition
   busy: boolean
@@ -7910,7 +7916,11 @@ export class SessionManager {
    * still continues the work (promptly, on the first pass).
    */
   restoreContinues(bots: BotDefinition[]): void {
-    for (const bot of bots) this.stateFor(bot)
+    for (const bot of bots) {
+      const state = this.stateFor(bot)
+      // A pending wake must not depend on the owner opening this chat.
+      if (state.queue.some((item) => !isOwnerMessage(item))) this.dispatchNext(bot.name)
+    }
   }
 
   /** Bots whose journal-refusal notice has already been shown this run. */
@@ -8000,7 +8010,7 @@ export class SessionManager {
     if (!state) return
     this.listener(botName, {
       type: 'queue',
-      items: state.queue.map((item) => ({
+      items: state.queue.filter(isOwnerMessage).map((item) => ({
         id: item.id,
         text: item.text,
         ...(item.attachments
@@ -8339,7 +8349,10 @@ export class SessionManager {
    */
   send(bot: BotDefinition, text: string, options?: SendOptions): void {
     this.noteSessionActivity(bot.name)
-    if (bot.paused) {
+    const owner = isOwnerMessage(options ?? {})
+    // Keep asynchronous reports until resume, even if the bot was paused
+    // while the worker was running. Interactive sends still get a refusal.
+    if (bot.paused && !options?.worker && !options?.item) {
       // A paused bot does not answer (BENCHMARK §1): the send is refused
       // with a live notice — nothing is journaled, queued, or delivered.
       // The renderer disables the composer for a paused bot, so this is
@@ -8350,13 +8363,7 @@ export class SessionManager {
       })
       return
     }
-    if (
-      !options?.schedule &&
-      !options?.worker &&
-      !options?.item &&
-      !options?.autoContinue &&
-      !options?.hostTurn
-    ) {
+    if (owner) {
       // The owner's own message takes the conversation over: a
       // pending auto-continue for the previously stopped work is
       // cancelled (host sends — worker wakes, the continuation
@@ -8394,27 +8401,16 @@ export class SessionManager {
       ...(options?.hostTurn ? { hostTurn: options.hostTurn } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {})
     }
-    // An automatic worker report cannot release an owner's stop.
-    if (state.busy || (state.holdQueue && item.worker)) {
-      appendQueueEvent(bot.name, { kind: 'queued', message: item })
-      state.queue.push(item)
-      this.emitQueue(bot.name)
-      return
-    }
-    if (state.queue.length > 0) {
-      appendQueueEvent(bot.name, { kind: 'queued', message: item })
-      state.queue.push(item)
-      if (state.holdQueue) {
-        appendQueueEvent(bot.name, { kind: 'released' })
-        state.holdQueue = false
-      }
-      this.emitQueue(bot.name)
-      this.dispatchNext(bot.name)
-      return
-    }
-    if (state.holdQueue) {
+    if (owner && state.holdQueue && !state.busy) {
       appendQueueEvent(bot.name, { kind: 'released' })
       state.holdQueue = false
+    }
+    if (state.busy || state.queue.length > 0 || !owner) {
+      appendQueueEvent(bot.name, { kind: 'queued', message: item })
+      state.queue.push(item)
+      if (owner) this.emitQueue(bot.name)
+      this.dispatchNext(bot.name)
+      return
     }
     this.deliver(state, item)
   }
@@ -9387,18 +9383,22 @@ export class SessionManager {
     })
   }
 
-  /** Dispatch the queue's front message when the bot is free to take it. */
+  /** Dispatch the first eligible message when the bot is free. */
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
-    if (!state || state.busy || state.holdQueue) return
-    const next = state.queue[0]
-    if (!next) return
+    if (!state || state.busy || state.bot.paused || !state.queue.length) return
+    if (!getBotsEnabled()) return
+    // Stop holds the owner's drafts only. Internal reports keep their order
+    // without releasing those drafts or becoming stranded behind them.
+    const index = state.holdQueue ? state.queue.findIndex((item) => !isOwnerMessage(item)) : 0
+    if (index < 0) return
+    const next = state.queue[index]
     // Never wait for more mail, cross an owner/schedule/item boundary, or
     // turn an old queue of inline results into an unbounded provider input.
     let count = 1
     let size = next.text.length
     if (next.worker && !next.attachments) {
-      for (let i = 1; i < state.queue.length; i++) {
+      for (let i = index + 1; i < state.queue.length; i++) {
         const candidate = state.queue[i]!
         if (!candidate.worker || candidate.attachments) break
         size += 1 + candidate.text.length
@@ -9406,10 +9406,9 @@ export class SessionManager {
         count++
       }
     }
-    const batch = state.queue.slice(0, count)
+    const batch = state.queue.splice(index, count)
     for (const entry of batch) appendQueueEvent(botName, { kind: 'handed-over', id: entry.id })
-    state.queue.splice(0, count)
-    this.emitQueue(botName)
+    if (isOwnerMessage(next)) this.emitQueue(botName)
     this.deliver(state, next, batch.slice(1))
   }
 
@@ -9432,10 +9431,8 @@ export class SessionManager {
   /** Remove one queued message (by its index in the queue snapshot). */
   removeQueued(bot: BotDefinition, index: number): void {
     const state = this.runStates.get(bot.name)
-    if (!state || index < 0 || index >= state.queue.length) return
-    const [removed] = state.queue.splice(index, 1)
-    if (removed) appendQueueEvent(bot.name, { kind: 'removed', id: removed.id })
-    this.emitQueue(bot.name)
+    const item = state?.queue.filter(isOwnerMessage)[index]
+    if (item) this.removeQueuedById(bot, item.id)
   }
 
   /** Release a queue held by a stop: queued messages flow again, in order. */
@@ -9546,7 +9543,7 @@ export class SessionManager {
   steerQueued(bot: BotDefinition, id: string): void {
     const state = this.runStates.get(bot.name)
     if (!state) return
-    const index = state.queue.findIndex((item) => item.id === id)
+    const index = state.queue.findIndex((item) => item.id === id && isOwnerMessage(item))
     if (index < 0) return
     const [item] = state.queue.splice(index, 1)
     if (!item) return
@@ -9560,7 +9557,7 @@ export class SessionManager {
     const state = this.runStates.get(bot.name)
     if (!state) return
     const item = state.queue.find((entry) => entry.id === id)
-    if (!item || item.text === text) return
+    if (!item || !isOwnerMessage(item) || item.text === text) return
     appendQueueEvent(bot.name, { kind: 'edited', id, text })
     item.text = text
     this.emitQueue(bot.name)
@@ -9571,8 +9568,9 @@ export class SessionManager {
   reorderQueued(bot: BotDefinition, ids: string[]): void {
     const state = this.runStates.get(bot.name)
     if (!state) return
-    if (ids.length !== state.queue.length) return
-    const byId = new Map(state.queue.map((item) => [item.id, item]))
+    const visible = state.queue.filter(isOwnerMessage)
+    if (ids.length !== visible.length) return
+    const byId = new Map(visible.map((item) => [item.id, item]))
     const next: QueuedMessage[] = []
     for (const id of ids) {
       const item = byId.get(id)
@@ -9580,8 +9578,10 @@ export class SessionManager {
       byId.delete(id)
       next.push(item)
     }
-    appendQueueEvent(bot.name, { kind: 'reordered', ids })
-    state.queue = next
+    let cursor = 0
+    const ordered = state.queue.map((item) => isOwnerMessage(item) ? next[cursor++] : item)
+    appendQueueEvent(bot.name, { kind: 'reordered', ids: ordered.map((item) => item.id) })
+    state.queue = ordered
     this.emitQueue(bot.name)
   }
 
@@ -9589,7 +9589,7 @@ export class SessionManager {
   removeQueuedById(bot: BotDefinition, id: string): void {
     const state = this.runStates.get(bot.name)
     if (!state) return
-    const index = state.queue.findIndex((item) => item.id === id)
+    const index = state.queue.findIndex((item) => item.id === id && isOwnerMessage(item))
     if (index < 0) return
     const [removed] = state.queue.splice(index, 1)
     if (removed) appendQueueEvent(bot.name, { kind: 'removed', id: removed.id })
@@ -9599,28 +9599,15 @@ export class SessionManager {
   /**
    * Send the whole queue as ONE combined message (Orca's Send-all):
    * the waiting owner messages merge into a single turn, in order.
-   * Only a queue of plain owner messages combines — a schedule
-   * firing, a worker wake, an auto-continue or an injected host turn
-   * keeps its own origin and its own turn, so a mixed queue refuses
-   * with a notice.
+   * Combine at the first owner slot. Internal messages stay separate.
    */
   sendAllQueued(bot: BotDefinition): void {
     const state = this.runStates.get(bot.name)
-    if (!state || state.queue.length === 0) return
-    if (
-      state.queue.some(
-        (item) => item.schedule || item.worker || item.autoContinue || item.hostTurn
-      )
-    ) {
-      this.listener(bot.name, {
-        type: 'notice',
-        message:
-          t('キューにスケジュール実行やワーカーからのメッセージが含まれているため、まとめて送信できません。それぞれ個別のターンとして送られます。')
-      })
-      return
-    }
-    const items = state.queue
-    state.queue = []
+    if (!state) return
+    const items = state.queue.filter(isOwnerMessage)
+    if (!items.length) return
+    const first = state.queue.findIndex(isOwnerMessage)
+    const remaining = state.queue.filter((item) => !isOwnerMessage(item))
     for (const item of items) {
       appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
     }
@@ -9631,14 +9618,14 @@ export class SessionManager {
         ? { attachments: items.flatMap((item) => item.attachments ?? []) }
         : {})
     }
-    if (state.busy || state.holdQueue) {
-      appendQueueEvent(bot.name, { kind: 'queued', message: combined })
-      state.queue = [combined]
-      this.emitQueue(bot.name)
-      return
+    appendQueueEvent(bot.name, { kind: 'queued', message: combined })
+    remaining.splice(first, 0, combined)
+    if (first < remaining.length - 1) {
+      appendQueueEvent(bot.name, { kind: 'reordered', ids: remaining.map((item) => item.id) })
     }
+    state.queue = remaining
     this.emitQueue(bot.name)
-    this.deliver(state, combined)
+    this.dispatchNext(bot.name)
   }
 
   /**
@@ -10443,11 +10430,9 @@ export class SessionManager {
    * or sends again.
    */
   syncQueue(bot: BotDefinition): void {
-    const state = this.stateFor(bot)
+    this.stateFor(bot)
     this.emitQueue(bot.name)
-    if (state.queue.length > 0 && !state.holdQueue && !state.busy) {
-      this.dispatchNext(bot.name)
-    }
+    this.dispatchNext(bot.name)
   }
 
   /**

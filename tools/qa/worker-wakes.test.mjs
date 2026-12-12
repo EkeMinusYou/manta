@@ -70,15 +70,23 @@ test('restart drains five reports around an owner message in order without losin
 test('a held queue stays held and long legacy messages stay intact', () => {
   const { manager, bot, sent, wake } = fixture('held')
   manager.stateFor(bot).busy = true
+  manager.send(bot, 'draft')
   manager.stop(bot)
-  manager.stateFor(bot).busy = false
   manager.send(bot, 'x'.repeat(2000), { worker: { id: 'wk', name: 'default' } })
   wake('next')
+  wake('last')
   assert.deepEqual(sent, [])
-  assert.equal(loadSendQueue(bot.name).held, true)
-  manager.releaseQueue(bot)
+  manager.stateFor(bot).busy = false
+  manager.syncQueue(bot)
   assert.deepEqual(sent, ['x'.repeat(2000)])
-  assert.deepEqual(loadSendQueue(bot.name).items.map((item) => item.text), ['next'])
+  manager.stateFor(bot).busy = false
+  manager.syncQueue(bot)
+  assert.deepEqual(sent, ['x'.repeat(2000), 'next\nlast'])
+  assert.equal(loadSendQueue(bot.name).held, true)
+  assert.deepEqual(loadSendQueue(bot.name).items.map((item) => item.text), ['draft'])
+  manager.stateFor(bot).busy = false
+  manager.releaseQueue(bot)
+  assert.deepEqual(sent, ['x'.repeat(2000), 'next\nlast', 'draft'])
 })
 
 test('compact pointers retrieve exact earlier results and errors through the CLI', async (t) => {

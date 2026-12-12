@@ -432,6 +432,7 @@ import {
   groupDraftKey,
   parseComposerDrafts
 } from '@renderer/lib/composer-drafts'
+import { interceptComposerKeyDown } from '@renderer/lib/composer-keydown'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -3299,7 +3300,10 @@ function applyComposerMarkdownKey(
   const el = event.currentTarget
   const start = el.selectionStart ?? value.length
   const end = el.selectionEnd ?? start
-  if ((event.metaKey || event.ctrlKey) && (event.key === 'b' || event.key === 'i')) {
+  if (
+    (event.metaKey && event.key === 'b') ||
+    ((event.metaKey || event.ctrlKey) && event.key === 'i')
+  ) {
     event.preventDefault()
     const marker = event.key === 'b' ? '**' : '*'
     setValue(
@@ -14758,7 +14762,7 @@ function SideChatView(props: {
                     : undefined
                 }
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return
+                  if (interceptComposerKeyDown(e, composing, behavior.composerMarkdown)) return
                   // The suggestion's accept keys (batch AG): Tab or
                   // ArrowRight on an empty composer fills the draft
                   // with the ghost text; it never sends.
@@ -14787,7 +14791,7 @@ function SideChatView(props: {
                     : translate('{title} に送信', { title: props.chat.title })
                 }
                 aria-label={translate('サイド会話へのメッセージ')}
-                className="max-h-40 min-h-9 w-full resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+                className="max-h-40 min-h-9 w-full field-sizing-content resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
                 rows={1}
               />
               {suggestion && (
@@ -15202,8 +15206,8 @@ function WorkerView(props: {
                 onCompositionStart={() => setComposing(true)}
                 onCompositionEnd={() => setComposing(false)}
                 onKeyDown={(event) => {
+                  if (interceptComposerKeyDown(event, composing, behavior.composerMarkdown)) return
                   if (event.key !== 'Enter' || event.shiftKey) return
-                  if (event.nativeEvent.isComposing) return
                   event.preventDefault()
                   void send()
                 }}
@@ -15219,7 +15223,7 @@ function WorkerView(props: {
                       }
                     : undefined
                 }
-                className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+                className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
               />
             </div>
             {sendError && (
@@ -16252,7 +16256,7 @@ function GroupView(props: {
                     : undefined
                 }
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return
+                  if (interceptComposerKeyDown(e, composing, behavior.composerMarkdown)) return
                   if (mentionOpen) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
@@ -16299,7 +16303,7 @@ function GroupView(props: {
                 }}
                 placeholder={translate('{name} に送信（@Bot名 でメンション）', { name: props.group.name })}
                 aria-label={translate('グループへのメッセージ')}
-                className="max-h-40 min-h-9 w-full resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+                className="max-h-40 min-h-9 w-full field-sizing-content resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
                 rows={1}
               />
             </div>
@@ -29677,11 +29681,11 @@ export default function App(): React.JSX.Element {
                     />
                   )}
                 {runningDispatches.length > 0 && (
-                  <div className="background-strip flex flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5">
+                  <div className="background-strip scrollbar-sleek flex max-h-[min(8rem,10vh)] flex-col gap-0.5 overflow-y-auto rounded-xl border border-border bg-card p-1.5">
                     {runningDispatches.map((dispatch) => (
                       <div
                         key={dispatch.id}
-                        className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px]"
+                        className="flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 text-[13px]"
                       >
                         <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
                         <span className="shrink-0 text-xs text-muted-foreground">
@@ -29732,121 +29736,131 @@ export default function App(): React.JSX.Element {
                           {translate('すべてまとめて送信')}</Button>
                       </div>
                     )}
-                    {currentQueue.items.map((item) => (
-                      <div
-                        key={item.id}
-                        className="queued-row flex items-start gap-1.5 rounded-lg px-1.5 py-1 text-[13px]"
-                        draggable={queueEdit?.id !== item.id}
-                        onDragStart={(e) => {
-                          e.dataTransfer.setData('text/plain', item.id)
-                          e.dataTransfer.effectAllowed = 'move'
-                        }}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
-                          e.preventDefault()
-                          const draggedId = e.dataTransfer.getData('text/plain')
-                          if (!draggedId || draggedId === item.id) return
-                          const ids = currentQueue.items.map((entry) => entry.id)
-                          const from = ids.indexOf(draggedId)
-                          const to = ids.indexOf(item.id)
-                          if (from < 0 || to < 0) return
-                          ids.splice(from, 1)
-                          ids.splice(to, 0, draggedId)
-                          void window.manta.reorderQueued(current.name, ids)
-                        }}
-                      >
-                        <GripVertical className="mt-0.5 size-3.5 shrink-0 cursor-grab text-muted-foreground" />
-                        <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">
-                          {currentQueue.held ? translate('保留中') : translate('送信待ち')}
-                        </span>
-                        {queueEdit?.id === item.id ? (
-                          <span className="flex min-w-0 flex-1 flex-col gap-1">
-                            <textarea
-                              className="queued-edit w-full resize-none rounded-md border border-border bg-background px-2 py-1 text-[13px] text-foreground outline-none"
-                              rows={2}
-                              value={queueEdit.text}
-                              onChange={(e) =>
-                                setQueueEdit({ id: item.id, text: e.target.value })
-                              }
-                              autoFocus
-                            />
-                            <span className="flex gap-1">
-                              <Button
-                                size="xs"
-                                onClick={() => void handleSaveQueuedEdit()}
-                                disabled={!queueEdit.text.trim()}
-                              >
-                                {translate('保存')}</Button>
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-muted-foreground"
-                                onClick={() => setQueueEdit(null)}
-                              >
-                                {translate('キャンセル')}</Button>
-                            </span>
+                    <div
+                      role="region"
+                      aria-label={translate('送信待ちのキュー')}
+                      tabIndex={0}
+                      className={cn(
+                        'queued-list scrollbar-sleek flex min-h-0 flex-col gap-0.5 overflow-y-auto overscroll-contain',
+                        queueEdit ? 'max-h-[min(18rem,25vh)]' : 'max-h-[min(10rem,20vh)]'
+                      )}
+                    >
+                      {currentQueue.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className="queued-row flex shrink-0 items-start gap-1.5 rounded-lg px-1.5 py-1 text-[13px]"
+                          draggable={queueEdit?.id !== item.id}
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData('text/plain', item.id)
+                            e.dataTransfer.effectAllowed = 'move'
+                          }}
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={(e) => {
+                            e.preventDefault()
+                            const draggedId = e.dataTransfer.getData('text/plain')
+                            if (!draggedId || draggedId === item.id) return
+                            const ids = currentQueue.items.map((entry) => entry.id)
+                            const from = ids.indexOf(draggedId)
+                            const to = ids.indexOf(item.id)
+                            if (from < 0 || to < 0) return
+                            ids.splice(from, 1)
+                            ids.splice(to, 0, draggedId)
+                            void window.manta.reorderQueued(current.name, ids)
+                          }}
+                        >
+                          <GripVertical className="mt-0.5 size-3.5 shrink-0 cursor-grab text-muted-foreground" />
+                          <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">
+                            {currentQueue.held ? translate('保留中') : translate('送信待ち')}
                           </span>
-                        ) : (
-                          <>
-                            <span className="queued-text min-w-0 flex-1 break-words whitespace-pre-wrap text-foreground">
-                              {(() => {
-                                // A queued reply shows its chip, not
-                                // the raw quote block (batch AM, as
-                                // Orca's queued cards do).
-                                const quote = replyQuoteOf(item.text)
-                                if (!quote) return item.text
-                                return (
-                                  <>
-                                    <span className="mb-0.5 flex items-center gap-1 text-xs text-muted-foreground">
-                                      <Reply className="size-3 shrink-0" />
-                                      {quote.author === 'agent' && quote.label
-                                        ? translate('{name} への返信', {
-                                            name: quote.label
-                                          })
-                                        : translate('自分のメッセージへの返信')}
-                                    </span>
-                                    {quote.rest}
-                                  </>
-                                )
-                              })()}
-                            </span>
-                            {item.attachments && item.attachments.length > 0 && (
-                              <span className="mt-0.5 flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
-                                <Paperclip className="size-3" />
-                                {item.attachments.length}
+                          {queueEdit?.id === item.id ? (
+                            <span className="flex min-w-0 flex-1 flex-col gap-1">
+                              <textarea
+                                className="queued-edit w-full resize-none rounded-md border border-border bg-background px-2 py-1 text-[13px] text-foreground outline-none"
+                                rows={2}
+                                value={queueEdit.text}
+                                onChange={(e) =>
+                                  setQueueEdit({ id: item.id, text: e.target.value })
+                                }
+                                autoFocus
+                              />
+                              <span className="flex gap-1">
+                                <Button
+                                  size="xs"
+                                  onClick={() => void handleSaveQueuedEdit()}
+                                  disabled={!queueEdit.text.trim()}
+                                >
+                                  {translate('保存')}</Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="text-muted-foreground"
+                                  onClick={() => setQueueEdit(null)}
+                                >
+                                  {translate('キャンセル')}</Button>
                               </span>
-                            )}
-                            {currentBusy && !currentQueue.held && (
+                            </span>
+                          ) : (
+                            <>
+                              <span className="queued-text min-w-0 flex-1 whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]">
+                                {(() => {
+                                  // A queued reply shows its chip, not
+                                  // the raw quote block (batch AM, as
+                                  // Orca's queued cards do).
+                                  const quote = replyQuoteOf(item.text)
+                                  if (!quote) return item.text
+                                  return (
+                                    <>
+                                      <span className="mb-0.5 flex items-center gap-1 text-xs text-muted-foreground">
+                                        <Reply className="size-3 shrink-0" />
+                                        {quote.author === 'agent' && quote.label
+                                          ? translate('{name} への返信', {
+                                              name: quote.label
+                                            })
+                                          : translate('自分のメッセージへの返信')}
+                                      </span>
+                                      {quote.rest}
+                                    </>
+                                  )
+                                })()}
+                              </span>
+                              {item.attachments && item.attachments.length > 0 && (
+                                <span className="mt-0.5 flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground">
+                                  <Paperclip className="size-3" />
+                                  {item.attachments.length}
+                                </span>
+                              )}
+                              {currentBusy && !currentQueue.held && (
+                                <button
+                                  type="button"
+                                  className="queued-steer shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                                  title={translate('実行中のターンへ割り込ませる')}
+                                  onClick={() => void handleSteerQueued(item.id)}
+                                >
+                                  {translate('今すぐ送信')}</button>
+                              )}
                               <button
                                 type="button"
-                                className="queued-steer shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                                title={translate('実行中のターンへ割り込ませる')}
-                                onClick={() => void handleSteerQueued(item.id)}
+                                className="queued-edit-button flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                                title={translate('キューの内容を編集')}
+                                onClick={() =>
+                                  setQueueEdit({ id: item.id, text: item.text })
+                                }
                               >
-                                {translate('今すぐ送信')}</button>
-                            )}
-                            <button
-                              type="button"
-                              className="queued-edit-button flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                              title={translate('キューの内容を編集')}
-                              onClick={() =>
-                                setQueueEdit({ id: item.id, text: item.text })
-                              }
-                            >
-                              <Pencil className="size-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              className="queued-remove flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                              title={translate('キューから取り除く')}
-                              onClick={() => void handleRemoveQueued(item.id)}
-                            >
-                              <X className="size-3.5" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    ))}
+                                <Pencil className="size-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                className="queued-remove flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                                title={translate('キューから取り除く')}
+                                onClick={() => void handleRemoveQueued(item.id)}
+                              >
+                                <X className="size-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                     {currentQueue.held && (
                       <div className="flex justify-end px-1 pt-0.5">
                         <Button size="xs" onClick={() => void handleReleaseQueue()}>
@@ -30171,8 +30185,7 @@ export default function App(): React.JSX.Element {
                         // IME: an Enter that belongs to a composition
                         // (confirming a conversion) must never send,
                         // and no composer shortcut fires mid-composition.
-                        if (ime.ownsKeyDown(e)) return
-                        if (ime.isComposing()) return
+                        if (interceptComposerKeyDown(e, ime.isComposing(), chatBehavior.composerMarkdown)) return
                         // The suggestion's accept keys (batch AG):
                         // Tab or ArrowRight on an empty composer
                         // fills the draft with the ghost text; it
@@ -30351,7 +30364,7 @@ export default function App(): React.JSX.Element {
                             }
                           : undefined
                       }
-                      className="scrollbar-sleek max-h-[8lh] min-h-12 w-full resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+                      className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
                       />
                       {promptSuggestion && (
                         <PromptSuggestionGhost
