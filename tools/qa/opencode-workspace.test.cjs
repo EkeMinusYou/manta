@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
-const { spawnSync, execFileSync } = require('node:child_process')
+const { spawnSync, execFileSync, spawn } = require('node:child_process')
 // Alias electron like the other QA drivers: the package's binary may
 // be absent in a fresh worktree, and i18n only needs app.getLocale().
 const electronStub = join(fs.mkdtempSync(join(tmpdir(),'manta-go-electron-')),'electron.cjs')
@@ -20,6 +20,24 @@ function fixture(t) {
   const root = join(dir,'folder')
   fs.mkdirSync(root)
   return {dir,root}
+}
+
+// One long-lived MCP launcher process: sequential calls share the
+// session (and its shell-mode decision), unlike invoke() batches.
+function spawnLauncher(w) {
+  const [exe,...args]=JSON.parse(w.env.OPENCODE_CONFIG_CONTENT).mcp.workspace.command
+  const child=spawn(exe,args,{cwd:w.cwd,env:{}})
+  let buf='',id=0
+  const waiters=[]
+  child.stdout.on('data',d=>{
+    buf+=d
+    let i
+    while((i=buf.indexOf('\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+1); waiters.shift()?.(JSON.parse(line).result) }
+  })
+  return {
+    call:(name,a)=>new Promise(res=>{ waiters.push(res); child.stdin.write(JSON.stringify({id:id++,method:'tools/call',params:{name,arguments:a}})+'\n') }),
+    close:()=>child.kill()
+  }
 }
 
 function invoke(w,calls) {
@@ -40,8 +58,46 @@ test('unsafe files are refused on access without downgrading the workspace',t=>{
   assert.equal(config.permissions[0].effect,'deny')
   if(process.env.MANTA_TEST_SEATBELT!=='1')return
   assert.ok(w.available,w.reason)
+  // §104 addendum: a hardlinked alias makes the tree unverifiable
+  // for direct execution, so the shell runs in the checked copy and
+  // refuses it exactly like the read/write tools.
   for(const r of invoke(w,[['read',{path:'alias'}],['shell',{command:'cat alias'}],['write',{path:'alias',content:'bad'}]]))assert.equal(r.isError,true)
   assert.equal(fs.readFileSync(join(dir,'private'),'utf8'),'dummy')
+})
+
+test('post-verification hardlink and secret-content additions refuse later direct shells',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1',timeout:60000}, async t=>{
+  const {dir,root}=fixture(t)
+  fs.writeFileSync(join(root,'note.txt'),'hello\n')
+  const outside=join(dir,'outside.txt')
+  fs.writeFileSync(outside,'outside-secret\n')
+  const w=goWorkspace(root,join(dir,'account'),undefined,new Map())
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const s=spawnLauncher(w)
+  t.after(s.close)
+  // First shell: the clean tree verifies and runs directly.
+  let r=await s.call('shell',{command:'cat note.txt'})
+  assert.ok(!r.isError,r.content[0].text)
+  assert.match(r.content[0].text,/hello/)
+  // The host then plants, outside any tool call: a hardlink to an
+  // external file, an ordinary-name secret-content file, and an
+  // in-place replacement of the file already read successfully.
+  fs.linkSync(outside,join(root,'alias'))
+  fs.writeFileSync(join(root,'leak.txt'),'ghp_'+'X'.repeat(29)+'\n')
+  fs.writeFileSync(join(root,'note.txt'),'ghp_'+'Y'.repeat(29)+'\n')
+  // Later commands in the same MCP process must re-verify, switch
+  // to the checked copy, and refuse all of them — including a
+  // write through the hardlink, which must not reach outside.
+  for(const command of ['cat alias','cat leak.txt','cat note.txt','echo pwned > alias']){
+    r=await s.call('shell',{command})
+    assert.equal(r.isError,true,command+': '+r.content[0].text)
+    assert.doesNotMatch(r.content[0].text,/ghp_|outside-secret|pwned/)
+  }
+  assert.equal(fs.readFileSync(outside,'utf8'),'outside-secret\n')
+  // The trusted read tool keeps refusing the same paths.
+  r=await s.call('read',{path:'leak.txt'})
+  assert.equal(r.isError,true)
 })
 
 test('external read-only directories validate fail-closed', t=>{
@@ -220,6 +276,10 @@ test('Workspace permits dependency code only at exact root paths and stays offli
   assert.equal(output.length,requests.length)
   for(const row of output.slice(0,2))assert.match(row.content[0].text,/fixture-code/)
   assert.match(output[2].content[0].text,/\d+\.\d+\.\d+/)
+  // §104 addendum: secret content in the root index.mjs and the
+  // symlink to the external tree make direct execution unsafe, so
+  // the shell uses the checked copy and refuses them; the exact
+  // allowlisted dependency code above stays readable.
   for(const [id,row] of output.slice(3).entries())assert.equal(row.isError,true,'blocked request '+id)
   const [network]=invoke(w,[['shell',{command:'node -e "require(\'net\').connect(1,\'127.0.0.1\')"'}]])
   assert.equal(network.isError,true)
@@ -273,10 +333,15 @@ test('post-launch replacements, secret data, symlinks and Git metadata stay outs
     fs.symlinkSync(join(path,'visible'),join(path,'link'))
     fs.linkSync(join(path,'visible'),join(path,'alias'))
     fs.writeFileSync(join(path,'.git'),'dummy')
+    fs.writeFileSync(join(path,'key.PEM'),'dummy')
   }
-  const blocked=[root,ext].flatMap(path=>['alias','link','change','.git'].map(file=>['read',{path:join(path,file)}]))
-  blocked.push(...['cat alias','cat link','cat change','cat .git','cat "'+join(ext,'visible')+'"',
-    'echo bad > change','echo bad > alias','ln -s ../outside link2'].map(command=>['shell',{command}]))
+  const blocked=[root,ext].flatMap(path=>['alias','link','change','.git','key.PEM'].map(file=>['read',{path:join(path,file)}]))
+  // §104 addendum: hardlinks, a symlink, secret content and an
+  // upper-case secret extension make direct execution unsafe, so
+  // the shell runs in the checked copy where every one of these
+  // stays refused without widening any grant.
+  blocked.push(...['cat alias','cat link','cat change','cat key.PEM','cat .git','cat "'+join(ext,'visible')+'"',
+    'echo bad > change','echo bad > alias','ln -s ../outside link2','ln visible alias2'].map(command=>['shell',{command}]))
   for(const row of invoke(w,blocked)){
     assert.equal(row.isError,true,row.content[0].text)
     assert.doesNotMatch(row.content[0].text,/ghp_/)
@@ -382,6 +447,13 @@ input.on('data',chunk=>{
   assert.ok(launcherText.includes(JSON.stringify(seatbeltProfile())))
   assert.doesNotMatch(launcherText,/BROWSER=|HEADLESS_SHELL:policy\.browser|policy\.browser\.pwcore/)
   assert.ok(launcherText.includes('install-headless-shell.cjs'),'recovery guidance is compiled into the launcher')
+  // §104 addendum: direct execution only after the trusted verify
+  // walk; anything else uses the checked copy (stage/publish), and
+  // no grant is widened either way.
+  assert.ok(launcherText.includes('const directProfile = shellProfile +'))
+  assert.ok(launcherText.includes("shellMode=verdict==='direct'?'direct':'copy'"))
+  assert.match(launcherText,/checked\('stage',policy\.temp\)/)
+  assert.match(launcherText,/checked\('publish',policy\.temp\)/)
   const launcherPath = join(dir,'tools.cjs')
   fs.writeFileSync(launcherPath,launcherText)
   const runTool = (args,pol=policy,toolName='headless_check')=>{
