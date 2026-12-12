@@ -82,7 +82,7 @@ import {
   type DispatchChat
 } from '../shared/dispatch-chat'
 import { resolveProjectEnv } from './project-env'
-import { resolveBotProjects, type ProjectRef } from './projects'
+import { resolveBoundProject, type ProjectRef } from './projects'
 import {
   effectivePermissionMode,
   resolvePermissionChoice
@@ -2233,7 +2233,12 @@ interface LiveRun {
 
 export interface StartWorkerOptions {
   workerName: string
-  /** A referenced project's registry name, path, or display label. Default: the bot's default project. */
+  /**
+   * A project name a stale caller still passes (batch BX): workers
+   * run in the bot's bound project only, so this is accepted solely
+   * when it names that project (slug, path or display label) and
+   * refused otherwise. Current callers pass nothing.
+   */
   project?: string
   task: string
   origin: DispatchOrigin
@@ -2617,35 +2622,33 @@ export class WorkerManager {
   }
 
   /**
-   * Resolve a dispatch's project through the bot's references into
-   * the host registry (batch BT): a bot dispatches ONLY to projects
-   * it references — naming anything else (a registry project it does
-   * not reference, or no project at all) is refused here, never
-   * widened. The name a caller gives may be the reference slug, the
-   * folder path, or the display label; the default is the bot's
-   * default reference, falling back to its first reference.
+   * Resolve a dispatch's project: the bot's bound project, and
+   * nothing else (batch BX). A bot with no project bound cannot
+   * dispatch at all — the refusal tells the bot to have its owner
+   * bind one. A caller still naming a project (a stale CLI flag, an
+   * old instruction) is refused unless the name is the bound project
+   * itself, by slug, path or display label: the choice no longer
+   * exists, and quietly widening it would resurrect the abolished
+   * reference list.
    */
   private resolveProject(bot: BotDefinition, project: string | undefined): ProjectRef {
-    const resolved = resolveBotProjects(bot)
-    if (resolved.length === 0) {
+    const bound = resolveBoundProject(bot)
+    if (!bound) {
       throw new Error(
-        'This bot does not reference any projects. Ask the owner to add a project reference in Settings first.'
+        'This bot has no project bound. Ask the owner to bind a project in Settings first.'
       )
     }
-    if (project) {
-      const found =
-        resolved.find((candidate) => candidate.ref === project) ??
-        resolved.find((candidate) => candidate.path === project) ??
-        resolved.find((candidate) => candidate.name === project)
-      if (!found) {
-        throw new Error(`Project is not referenced by this bot: ${project}`)
-      }
-      return found
+    if (
+      project &&
+      project !== bound.ref &&
+      project !== bound.path &&
+      project !== bound.name
+    ) {
+      throw new Error(
+        `Workers run in this bot's bound project (${bound.name}); the project ${project} is not available.`
+      )
     }
-    const fallback =
-      resolved.find((candidate) => candidate.ref === bot.defaultProject) ??
-      resolved[0]!
-    return fallback
+    return bound
   }
 
   private validateTask(task: string): string {
@@ -2818,19 +2821,17 @@ export class WorkerManager {
   }
 
   /**
-   * Dispatch a task to one of a bot's workers on one of its referenced
-   * projects — the owner's UI front door. The worker is one-shot: it
-   * closes when the task settles, the v1 card behaviour.
+   * Dispatch a task to one of a bot's workers in its bound project
+   * — the owner's UI front door. The worker is one-shot: it closes
+   * when the task settles, the v1 card behaviour.
    */
   dispatch(
     bot: BotDefinition,
     workerName: string,
-    project: string,
     task: string
   ): DispatchSummary {
     const { task: summary } = this.startWorker(bot, {
       workerName,
-      project,
       task,
       origin: 'ui',
       oneShot: true
@@ -3127,10 +3128,11 @@ export class WorkerManager {
             // `worktreeBaseRef`) names where the tree is cut from;
             // absent, the project's current HEAD — the default the
             // host always used.
-            const projectForBase = resolveBotProjects(bot).find(
-              (entry) => entry.path === record.projectPath
-            )
-            const baseRef = projectForBase?.worktreeBaseRef ?? 'HEAD'
+            const bound = resolveBoundProject(bot)
+            const baseRef =
+              bound && bound.path === record.projectPath
+                ? (bound.worktreeBaseRef ?? 'HEAD')
+                : 'HEAD'
             await git(root, ['worktree', 'add', '-b', branch, workdir, baseRef])
           }
           worker.workdir = workdir
@@ -3154,9 +3156,11 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      const project = resolveBotProjects(bot).find(
-        (entry) => entry.path === record.projectPath
-      )
+      const boundForEnv = resolveBoundProject(bot)
+      const project =
+        boundForEnv && boundForEnv.path === record.projectPath
+          ? boundForEnv
+          : null
       if (project && (project.env || project.secrets)) {
         const resolved = await resolveProjectEnv(project)
         projectEnv = resolved.env

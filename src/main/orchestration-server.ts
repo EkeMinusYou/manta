@@ -315,7 +315,6 @@ export class OrchestrationServer {
           // BM): the manager resolves the empty name to the derived
           // definition, so a bot needs no definitions to delegate.
           workerName: optionalStringParam(params, 'workerName') ?? '',
-          project: optionalStringParam(params, 'project'),
           task: stringParam(params, 'spec'),
           origin: 'bot',
           oneShot: params['oneShot'] === true,

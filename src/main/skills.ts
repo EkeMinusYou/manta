@@ -8,7 +8,7 @@ import {
 import { join } from 'node:path'
 import { accountDir } from './accounts'
 import { botDir, type BotDefinition } from './bots'
-import { resolveBotProjects } from './projects'
+import { findProjectByPath, resolveBoundProject } from './projects'
 import type {
   BotSkillProjectSkill,
   BotSkillProjectView
@@ -241,13 +241,16 @@ export function listSkillProjectViews(
   extraPaths: string[] = []
 ): BotSkillProjectView[] {
   const viewFor = (path: string): BotSkillProjectView => {
-    const registered = resolveBotProjects(bot).find(
-      (project) => project.path === path
-    )
+    // A link names a registry project's folder (batch BX): the
+    // registry is the resolution basis — BT's per-bot reference
+    // list, which used to gate this, no longer exists.
+    const registered = findProjectByPath(path)
     const scanned = registered ? scanSkillProject(path) : null
     return {
       path,
-      name: registered?.name ?? path.split('/').pop() ?? path,
+      name: registered
+        ? (registered.displayName ?? registered.name)
+        : (path.split('/').pop() ?? path),
       status: registered ? ('local' as const) : ('missing' as const),
       skillsDir: scanned?.skillsDir ?? null,
       skills: scanned?.skills ?? []
@@ -262,19 +265,36 @@ export function listSkillProjectViews(
 }
 
 /**
- * The linked projects' skills as the bot's instructions list them:
- * scanned in place, the bot's disabled names filtered out (Orca's
- * scanLinkedProjects takes the same set).
+ * The project skills the bot's instructions list: the bound
+ * project's skills first (batch BX — Orca's mergeBotEffectiveSkill
+ * RepoIds puts the bound project's repos ahead of the bot's own
+ * skillProjects), then the manual skill links', scanned in place,
+ * the bot's disabled names filtered out (Orca's scanLinkedProjects
+ * takes the same set). A project that is both bound and manually
+ * linked lists once, in the bound position.
  */
 export function linkedProjectSkillListing(
   bot: BotDefinition
 ): { project: string; skills: BotSkillProjectSkill[] }[] {
   const disabled = new Set(bot.disabledSkills ?? [])
+  const bound = resolveBoundProject(bot)
+  const paths = [
+    ...(bound ? [bound.path] : []),
+    ...(bot.skillProjects ?? []).filter((path) => path !== bound?.path)
+  ]
   const out: { project: string; skills: BotSkillProjectSkill[] }[] = []
-  for (const view of listSkillProjectViews(bot)) {
-    if (view.status !== 'local') continue
-    const skills = view.skills.filter((skill) => !disabled.has(skill.name))
-    if (skills.length > 0) out.push({ project: view.name, skills })
+  for (const path of paths) {
+    const registered = findProjectByPath(path)
+    if (!registered) continue
+    const scanned = scanSkillProject(path)
+    if (!scanned) continue
+    const skills = scanned.skills.filter((skill) => !disabled.has(skill.name))
+    if (skills.length > 0) {
+      out.push({
+        project: registered.displayName ?? registered.name,
+        skills
+      })
+    }
   }
   return out
 }

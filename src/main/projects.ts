@@ -16,20 +16,23 @@ import {
 } from './project-env'
 
 /**
- * Projects are first-class in Manta (DESIGN.md §2, batch BT — owner
+ * Projects are first-class in Manta (DESIGN.md §6, batch BT — owner
  * decision 2026-12-12): the app manages a host-level registry of
- * project folders under ~/.manta/projects/<name>/project.json, and a
- * bot only *references* the projects it may dispatch workers to. This
+ * project folders under ~/.manta/projects/<name>/project.json. This
  * mirrors the accounts model exactly (accounts.ts): registration
- * happens once on the host, references live on the bot, and there is
- * no global "active project" pointer — each bot names its projects
- * explicitly in bot.json.
+ * happens once on the host, and there is no global "active project"
+ * pointer.
  *
- * A reference is a dispatch destination only. It is NOT Orca's
- * project binding (§61, closed by the owner): a bot's own turns never
- * inherit a project's environment, instructions, skills or MCP
- * servers. The project's env/secret declarations ride only into the
- * worker runs dispatched to it (project-env.ts).
+ * A bot carries exactly ONE project setting (batch BX — owner
+ * decision 2026-12-12 08:34, unifying the BT reference list away):
+ * its bound project, a registry slug in bot.json's `boundProject`.
+ * The binding is Orca's bot.projectId shape: the bound project's env
+ * and skills reach the bot's own sessions (bound-project.ts), its
+ * declared secrets only under per-bot grants, and workers dispatch
+ * to the bound project and nowhere else. BT's accessible-projects
+ * list was abolished the same day it was reconsidered: with a
+ * full-access agent the list was a ledger, not a boundary, so one
+ * setting suffices (DESIGN §6).
  *
  * This module depends on bots.ts for nothing at runtime (types only,
  * and not even those): bot folders are read straight from disk, the
@@ -477,11 +480,15 @@ export function setProjectDisplayName(
 }
 
 /**
- * Names of the bots that reference this project. Read straight from
- * the bot folders so this module needs no runtime import from
- * bots.ts (accounts.ts referencingBots, same shape).
+ * Names of the bots that depend on this project: bound to it (batch
+ * BX — the bot's one project setting), or holding one of its folders
+ * as a manual skill link (BN-4's skillProjects store paths). Read
+ * straight from the bot folders so this module needs no runtime
+ * import from bots.ts (accounts.ts referencingBots, same shape).
+ * Deletion refuses while this list is non-empty.
  */
 export function referencingBots(name: string): string[] {
+  const project = readProject(name)
   const dir = join(mantaHome(), 'bots')
   if (!existsSync(dir)) return []
   const names: string[] = []
@@ -490,15 +497,17 @@ export function referencingBots(name: string): string[] {
     try {
       const parsed = JSON.parse(
         readFileSync(join(dir, entry.name, 'bot.json'), 'utf8')
-      ) as { projects?: unknown }
-      if (
-        Array.isArray(parsed.projects) &&
-        parsed.projects.some((ref) => ref === name)
-      ) {
+      ) as { boundProject?: unknown; skillProjects?: unknown }
+      const bound = parsed.boundProject === name
+      const skillLinked =
+        project !== null &&
+        Array.isArray(parsed.skillProjects) &&
+        parsed.skillProjects.some((path) => path === project.path)
+      if (bound || skillLinked) {
         names.push(entry.name)
       }
     } catch {
-      // An unreadable bot.json cannot be shown to reference the project.
+      // An unreadable bot.json cannot be shown to depend on the project.
     }
   }
   return names.sort()
@@ -517,38 +526,37 @@ export function deleteProject(name: string): void {
   rmSync(projectDir(name), { recursive: true, force: true })
 }
 
-/**
- * A bot's referenced projects, resolved through the registry, in the
- * bot's own reference order. A reference whose registry entry is gone
- * resolves to nothing — the bot simply cannot dispatch there, the way
- * a missing account folder reads as signed out rather than crashing
- * every surface that lists the bot.
- */
-export function resolveBotProjects(bot: {
-  projects?: unknown
-}): ProjectRef[] {
-  const refs = Array.isArray(bot.projects) ? bot.projects : []
-  const resolved: ProjectRef[] = []
-  for (const ref of refs) {
-    if (typeof ref !== 'string' || !ref) continue
-    if (resolved.some((entry) => entry.ref === ref)) continue
-    const project = readProject(ref)
-    if (!project) continue
-    resolved.push({
-      ref: project.name,
-      path: project.path,
-      name: projectDisplayLabel(project),
-      kind: project.kind,
-      ...(project.env ? { env: project.env } : {}),
-      ...(project.secrets ? { secrets: project.secrets } : {}),
-      ...(project.icon ? { icon: project.icon } : {}),
-      ...(project.color ? { color: project.color } : {}),
-      ...(project.worktreeBaseRef
-        ? { worktreeBaseRef: project.worktreeBaseRef }
-        : {})
-    })
+/** A registry record dressed as the resolved shape consumers take. */
+export function projectRefOf(project: HostProject): ProjectRef {
+  return {
+    ref: project.name,
+    path: project.path,
+    name: projectDisplayLabel(project),
+    kind: project.kind,
+    ...(project.env ? { env: project.env } : {}),
+    ...(project.secrets ? { secrets: project.secrets } : {}),
+    ...(project.icon ? { icon: project.icon } : {}),
+    ...(project.color ? { color: project.color } : {}),
+    ...(project.worktreeBaseRef
+      ? { worktreeBaseRef: project.worktreeBaseRef }
+      : {})
   }
-  return resolved
+}
+
+/**
+ * A bot's bound project, resolved through the registry (batch BX).
+ * A binding whose registry entry is gone resolves to nothing — the
+ * bot reads as unbound rather than crashing every surface that
+ * names its project, the way a missing account folder reads as
+ * signed out.
+ */
+export function resolveBoundProject(bot: {
+  boundProject?: unknown
+}): ProjectRef | null {
+  const slug = bot.boundProject
+  if (typeof slug !== 'string' || !slug) return null
+  const project = readProject(slug)
+  return project ? projectRefOf(project) : null
 }
 
 export interface ProjectMigrationSummary {
@@ -708,6 +716,90 @@ export function migrateEmbeddedProjects(): ProjectMigrationSummary {
     }
     parsed['projects'] = refs
     parsed['defaultProject'] = nextDefault
+    writeJsonFileAtomic(file, parsed)
+    summary.botsRewritten += 1
+  }
+  return summary
+}
+
+export interface BindingMigrationSummary {
+  botsRewritten: number
+  /** Bots whose binding came from their default reference. */
+  fromDefault: number
+  /** Bots whose binding came from their first reference. */
+  fromFirstReference: number
+  /** Bots left unbound (no usable reference). */
+  unbound: number
+}
+
+/**
+ * One-time destructive migration (batch BX; the BT/AO rewrite
+ * pattern — no read path branches on the old shape afterwards, and
+ * later runs find nothing to do). BT's per-bot reference LIST
+ * (`projects[]` + `defaultProject`) is abolished in favor of the
+ * single binding: each bot's bound project becomes its default
+ * reference, falling back to its first reference — in both cases
+ * only when the slug still names a registry entry — and the list
+ * fields are dropped from bot.json. Runs at boot after
+ * migrateEmbeddedProjects (which guarantees the list, when present,
+ * is slugs), before anything reads a bot (index.ts). Bot records
+ * are read and written as raw JSON so every other field survives
+ * byte-equivalent.
+ */
+export function migrateBotProjectBindings(): BindingMigrationSummary {
+  const summary: BindingMigrationSummary = {
+    botsRewritten: 0,
+    fromDefault: 0,
+    fromFirstReference: 0,
+    unbound: 0
+  }
+  const dir = join(mantaHome(), 'bots')
+  if (!existsSync(dir)) return summary
+  const usable = (value: unknown): string | null =>
+    typeof value === 'string' && value && readProject(value) ? value : null
+  const folders = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort()
+  for (const folder of folders) {
+    const file = join(dir, folder, 'bot.json')
+    if (!existsSync(file)) continue
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<
+        string,
+        unknown
+      >
+    } catch {
+      continue
+    }
+    // Only a record still carrying the abolished list fields is
+    // rewritten. A record without them — already unified, or older
+    // than the list itself — reads its binding (or its absence)
+    // through readBotFolder's defaults and is left byte-exact.
+    const hasList = 'projects' in parsed || 'defaultProject' in parsed
+    if (!hasList) continue
+    let bound = usable(parsed['boundProject'])
+    if (!bound) {
+      bound = usable(parsed['defaultProject'])
+      if (bound) summary.fromDefault += 1
+    }
+    if (!bound && Array.isArray(parsed['projects'])) {
+      for (const ref of parsed['projects']) {
+        bound = usable(ref)
+        if (bound) {
+          summary.fromFirstReference += 1
+          break
+        }
+      }
+    }
+    if (!bound) summary.unbound += 1
+    delete parsed['projects']
+    delete parsed['defaultProject']
+    parsed['boundProject'] = bound
+    if (!Array.isArray(parsed['boundProjectSecretGrants'])) {
+      parsed['boundProjectSecretGrants'] = []
+    }
     writeJsonFileAtomic(file, parsed)
     summary.botsRewritten += 1
   }

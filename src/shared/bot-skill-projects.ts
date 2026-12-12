@@ -5,10 +5,13 @@
  * main/bots/bot-skill-projects.ts).
  *
  * Manta's translation: Orca links host REPO ids; Manta's list stores
- * project PATHS into the bot's referenced registry projects (the
- * host registry arrived in batch BT, BENCHMARK §79), and the
- * candidates the picker offers are the bot's referenced projects
- * (BENCHMARK §73).
+ * project PATHS into host registry projects (the host registry
+ * arrived in batch BT, BENCHMARK §79), and the candidates the
+ * picker offers are the registry's projects (batch BX — BT's
+ * per-bot reference list, the earlier candidate basis, is gone).
+ * The bound project's skills join the same listing separately, in
+ * the bound position (BENCHMARK §82); this list stays the manual
+ * links only.
  */
 
 export const BOT_MAX_SKILL_PROJECTS = 20
@@ -25,7 +28,7 @@ export interface BotSkillProjectView {
   path: string
   /** The referenced project's display name, or the folder base name. */
   name: string
-  /** 'missing' when the path is no longer one of the bot's referenced projects. */
+  /** 'missing' when the path names no project in the host registry. */
   status: 'local' | 'missing'
   /** The folder the skills were found in (.agents/skills or .claude/skills). */
   skillsDir: string | null

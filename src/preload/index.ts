@@ -647,16 +647,18 @@ export interface MantaApi {
     options?: RepoScanOptions
   ) => Promise<FolderScanResult>
   importProjects: (paths: string[]) => Promise<ProjectImportResultEntry[]>
-  setBotProjects: (
+  setBotBoundProject: (
     botName: string,
-    refs: string[],
-    defaultProject?: string | null
+    ref: string | null
+  ) => Promise<BotSummary>
+  setBotBoundProjectGrants: (
+    botName: string,
+    grants: string[]
   ) => Promise<BotSummary>
   setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
   dispatchWorker: (
     botName: string,
     workerName: string,
-    project: string,
     task: string
   ) => Promise<DispatchSummary>
   listDispatches: (botName: string) => Promise<DispatchSummary[]>
@@ -1202,16 +1204,17 @@ const api: MantaApi = {
     ipcRenderer.invoke('projects:scanFolder', path, options) as Promise<FolderScanResult>,
   importProjects: (paths) =>
     ipcRenderer.invoke('projects:import', paths) as Promise<ProjectImportResultEntry[]>,
-  setBotProjects: (botName, projects, defaultProject) =>
-    ipcRenderer.invoke('bots:setProjects', botName, projects, defaultProject) as Promise<BotSummary>,
+  setBotBoundProject: (botName, ref) =>
+    ipcRenderer.invoke('bots:setBoundProject', botName, ref) as Promise<BotSummary>,
+  setBotBoundProjectGrants: (botName, grants) =>
+    ipcRenderer.invoke('bots:setBoundProjectGrants', botName, grants) as Promise<BotSummary>,
   setBotWorkers: (botName, workers) =>
     ipcRenderer.invoke('bots:setWorkers', botName, workers) as Promise<BotSummary>,
-  dispatchWorker: (botName, workerName, project, task) =>
+  dispatchWorker: (botName, workerName, task) =>
     ipcRenderer.invoke(
       'workers:dispatch',
       botName,
       workerName,
-      project,
       task
     ) as Promise<DispatchSummary>,
   listDispatches: (botName) =>

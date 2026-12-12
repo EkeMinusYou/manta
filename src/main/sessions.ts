@@ -155,7 +155,8 @@ import {
   updateBotChatChoices
 } from './chats'
 import { groupThreadId, type BotGroupRecord } from './groups'
-import { resolveBotProjects } from './projects'
+import { resolveBoundProject } from './projects'
+import { boundSessionEnvCached, primeBoundSessionEnv } from './bound-project'
 
 export type { PermissionChoice, PermissionMode }
 
@@ -633,10 +634,13 @@ type Listener = (
 ) => void
 
 function baseEnv(bot: BotDefinition, scope?: ConversationScope): NodeJS.ProcessEnv {
-  // The provider base (agents.ts agentBaseEnv: shell inheritance or
-  // the minimal set, the provider's default env, the proxy) under
-  // the account pinning, which always keeps the last word.
+  // The bound project's env (batch BX, bound-project.ts) rides as
+  // defaults UNDER the provider base and the account pinning — the
+  // Orca merge order (mergeProjectEnvDefaults): a project value
+  // applies only where the launch env does not already carry one,
+  // and the account pinning always keeps the last word.
   return {
+    ...boundSessionEnvCached(bot),
     ...agentBaseEnv(bot.agent),
     ...agentEnv(bot),
     PATH: spawnPath(),
@@ -734,12 +738,13 @@ function botInstructions(bot: BotDefinition): string {
 }
 
 /**
- * The linked-skill-projects section of the preamble (batch BN-4 —
- * Orca's listed mode for linked project skills): the projects the
- * owner linked on the Skills page contribute skills the agent cannot
- * load directly, so the bot gets the list here and reads a skill's
- * SKILL.md when it fits the task. Empty when nothing is linked (or
- * every linked skill is disabled for this bot).
+ * The project-skills section of the preamble (batch BN-4 — Orca's
+ * listed mode for linked project skills; batch BX adds the bound
+ * project in the bound position): the bound project and the projects
+ * the owner linked on the Skills page contribute skills the agent
+ * cannot load directly, so the bot gets the list here and reads a
+ * skill's SKILL.md when it fits the task. Empty when neither
+ * contributes (or every such skill is disabled for this bot).
  */
 function botSkillProjectsSection(bot: BotDefinition): string {
   const listing = linkedProjectSkillListing(bot)
@@ -747,7 +752,7 @@ function botSkillProjectsSection(bot: BotDefinition): string {
   const lines = [
     '## Skills from linked projects',
     '',
-    'Your owner linked these projects for their skills. They are not loaded as commands; when one fits the task at hand, read its SKILL.md and follow it.',
+    'These projects\u2019 skills are yours to use: your bound project first, then the projects your owner linked for their skills. They are not loaded as commands; when one fits the task at hand, read its SKILL.md and follow it.',
     ''
   ]
   for (const entry of listing) {
@@ -947,7 +952,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '',
     'Run `./manta` from your home folder (it talks to the Manta app on this machine):',
     '',
-    '- `./manta orchestration worker-start [--worker <definition>] [--project <name-or-path>] --spec "<brief>"` — start a worker and give it its first task. With `--worker` it runs on that worker definition; without it, it runs on your default worker: your own agent and account, your permission, in a fresh worktree. The receipt names the worker\u2019s id.',
+    '- `./manta orchestration worker-start [--worker <definition>] --spec "<brief>"` — start a worker and give it its first task. It works in your bound project (below); there is no project choice. With `--worker` it runs on that worker definition; without it, it runs on your default worker: your own agent and account, your permission, in a fresh worktree. The receipt names the worker\u2019s id.',
     '- `./manta orchestration send --to worker:<id> --body "<brief>"` — give a worker its next task. The follow-up runs in the same worktree and resumes the worker\u2019s own session, so it remembers its earlier work. Add `--interrupt` to stop its current task first.',
     '- `./manta orchestration worker-list` — your workers and what each is doing.',
     '- `./manta orchestration worker-read --worker <id>` — a worker\u2019s task history and its latest result in full.',
@@ -970,14 +975,36 @@ function botWorkersSection(bot: BotDefinition): string {
       )
     }
   }
-  const dispatchProjects = resolveBotProjects(bot)
-  if (dispatchProjects.length > 0) {
-    lines.push('', 'Your projects (registered on this host; you reference these):')
-    for (const project of dispatchProjects) {
+  const bound = resolveBoundProject(bot)
+  if (bound) {
+    lines.push(
+      '',
+      '## Your project',
+      '',
+      `Your owner bound the project ${bound.name} (${bound.path}) to you. It is your project in both directions: its environment variables are set in your own sessions, its skills are listed for you above, and every worker you start works in it — in a fresh worktree when it is a Git repository, in the folder itself when it is not. You still never work in it directly; your working directory stays your home folder.`
+    )
+    const envKeys = Object.keys(bound.env ?? {})
+    if (envKeys.length > 0) {
       lines.push(
-        `- ${project.name} — ${project.path}${project.ref === bot.defaultProject ? ' (default)' : ''}`
+        `Its environment variables in your sessions: ${envKeys.join(', ')}.`
       )
     }
+    if ((bound.secrets ?? []).length > 0) {
+      const granted = new Set(bot.boundProjectSecretGrants ?? [])
+      const grantedNames = (bound.secrets ?? [])
+        .map((secret) => secret.name)
+        .filter((name) => granted.has(name))
+      lines.push(
+        grantedNames.length > 0
+          ? `Of its declared secrets, your owner granted you: ${grantedNames.join(', ')} — those are set in your sessions too. Its other secrets are not yours.`
+          : 'It declares secrets, but your owner granted you none of them; they are not set in your sessions. (A worker in the project receives them — that is the worker\u2019s place, not yours.)'
+      )
+    }
+  } else {
+    lines.push(
+      '',
+      'You have no project bound. Worker dispatch is unavailable until your owner binds a project for you in Settings — say so when project work comes up, rather than working around it.'
+    )
   }
   return lines.join('\n')
 }
@@ -2041,6 +2068,25 @@ class ClaudeSession implements BotSession {
       getChatBehavior().promptSuggestions &&
       claudeSuggestionsSupported(await readClaudeCliVersion())
     this.launchedSuggestions = suggestionsOn
+    if (this.disposed) return false
+    // The bound project's env (batch BX): this launch is async, so
+    // it awaits the full resolution — literals plus the secrets the
+    // owner granted this bot. A granted secret that cannot be read
+    // fails the launch closed (Orca's owner-turn rule for granted
+    // secrets), with the reason as the turn's error.
+    try {
+      await primeBoundSessionEnv(this.bot)
+    } catch (err) {
+      if (this.disposed) return false
+      this.turnActive = false
+      this.emit({
+        type: 'error',
+        message: err instanceof Error ? err.message : String(err),
+        failure: { kind: 'unknown' }
+      })
+      this.emit({ type: 'turn_end' })
+      return false
+    }
     if (this.disposed) return false
     const query = sdk.query({
       prompt: inbox.messages,
@@ -8392,6 +8438,11 @@ export class SessionManager {
             ...(launch?.lookRunId ? { lookRunId: launch.lookRunId } : {})
           }
         : undefined
+    // Prime the bound-project env cache (batch BX): the Codex and
+    // ACP spawns are synchronous and merge whatever the cache holds,
+    // so the resolution starts now, ahead of the first send. Claude's
+    // launch awaits the same prime itself.
+    void primeBoundSessionEnv(bot).catch(() => undefined)
     return bot.agent === 'claude-code'
       ? new ClaudeSession(bot, emit, scope, merged)
       : bot.agent === 'codex'

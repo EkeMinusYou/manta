@@ -75,7 +75,8 @@ import {
   updateBotNotificationsMuted,
   updateBotPaused,
   updateBotPermissionMode,
-  updateBotProjects,
+  updateBotBoundProject,
+  updateBotBoundProjectGrants,
   updateBotTools,
   updateBotWorkers,
   type AgentKind,
@@ -232,9 +233,10 @@ import {
   deleteProject,
   importProjects,
   listProjects,
+  migrateBotProjectBindings,
   migrateEmbeddedProjects,
   referencingBots,
-  resolveBotProjects,
+  resolveBoundProject,
   updateProject,
   type CreateProjectInput,
   type ProjectImportResultEntry,
@@ -807,9 +809,11 @@ function botTarget(botName: string): LoginTarget {
 async function botSummary(bot: ReturnType<typeof findBot>): Promise<BotSummary> {
   return {
     ...bot,
-    // The record stores project reference slugs (batch BT); every
-    // surface consumes the resolved registry entries.
-    projects: resolveBotProjects(bot),
+    // The record stores the bound project's slug (batch BX); every
+    // surface consumes the resolved registry entry, with the slug
+    // kept beside it for pickers.
+    boundProject: resolveBoundProject(bot),
+    boundProjectRef: bot.boundProject,
     homePath: botDir(bot.name),
     loginStatus: await getLoginStatus(bot.agent, bot.account),
     identity: await getAccountIdentity(bot.agent, bot.account),
@@ -1821,31 +1825,43 @@ void app.whenReady().then(() => {
     'projects:import',
     (_event, paths: string[]): ProjectImportResultEntry[] => importProjects(paths)
   )
+  // The bot's one project setting (batch BX): the binding and its
+  // secret grants. Both are launch-time facts (the bound env and
+  // the skills listing are built at session launch), so the live
+  // sessions drop and the next turn relaunches under the new
+  // binding — the model change's posture.
   ipcMain.handle(
-    'bots:setProjects',
-    (
-      _event,
-      botName: string,
-      refs: string[],
-      defaultProject?: string | null
-    ): Promise<BotSummary> => botSummary(updateBotProjects(botName, refs, defaultProject))
+    'bots:setBoundProject',
+    (_event, botName: string, ref: string | null): Promise<BotSummary> => {
+      const bot = updateBotBoundProject(botName, ref)
+      sessions.disposeBot(botName)
+      return botSummary(bot)
+    }
+  )
+  ipcMain.handle(
+    'bots:setBoundProjectGrants',
+    (_event, botName: string, grants: string[]): Promise<BotSummary> => {
+      const bot = updateBotBoundProjectGrants(botName, grants)
+      sessions.disposeBot(botName)
+      return botSummary(bot)
+    }
   )
   ipcMain.handle(
     'bots:setWorkers',
     (_event, botName: string, input: WorkerDefinitionInput[]): Promise<BotSummary> =>
       botSummary(updateBotWorkers(botName, input))
   )
-  // Worker dispatch (BENCHMARK §4): run a task on one of the bot's
-  // referenced projects through one of its workers; status and
-  // results stream back as worker:event payloads and are listed from
-  // the dispatch records. The project argument is a reference slug, a
-  // path, or a display label — workers.ts resolveProject decides.
+  // Worker dispatch (BENCHMARK §4): run a task in the bot's bound
+  // project through one of its workers; status and results stream
+  // back as worker:event payloads and are listed from the dispatch
+  // records. There is no project argument — the binding decides
+  // (workers.ts resolveProject refuses an unbound bot).
   ipcMain.handle(
     'workers:dispatch',
-    (_event, botName: string, workerName: string, project: string, task: string): DispatchSummary => {
+    (_event, botName: string, workerName: string, task: string): DispatchSummary => {
       assertBotsEnabled()
       const bot = findBot(botName)
-      return workers.dispatch(bot, workerName, project, task)
+      return workers.dispatch(bot, workerName, task)
     }
   )
   ipcMain.handle('workers:list', (_event, botName: string): DispatchSummary[] => {
@@ -2608,7 +2624,7 @@ void app.whenReady().then(() => {
         account: bot.account,
         model: bot.model,
         paused: bot.paused,
-        projects: bot.projects.length,
+        boundProject: bot.boundProject,
         workers: bot.workers.length,
         schedules: listSchedules(bot.name).length
       })),
@@ -2949,6 +2965,20 @@ void app.whenReady().then(() => {
           ? `; suffixed slugs: ${projectMigration.suffixed.join(', ')}`
           : '') +
         ')'
+    )
+  }
+
+  // Batch BX's one-time destructive migration, right behind BT's:
+  // the reference list each bot now carries collapses into its one
+  // binding (default reference first, else the first reference) and
+  // the list fields leave bot.json. Later boots find only bindings.
+  const bindingMigration = migrateBotProjectBindings()
+  if (bindingMigration.botsRewritten > 0) {
+    console.log(
+      `[projects] unified ${bindingMigration.botsRewritten} bot(s) to a bound project ` +
+        `(${bindingMigration.fromDefault} from their default, ` +
+        `${bindingMigration.fromFirstReference} from their first reference, ` +
+        `${bindingMigration.unbound} left unbound)`
     )
   }
 

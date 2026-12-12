@@ -81,10 +81,10 @@ export const DEFAULT_BOT_NOTIFICATIONS: BotNotifications = {
 
 /**
  * Projects live in the host registry (projects.ts, batch BT): a bot
- * record carries reference names only, and consumers resolve them
- * through resolveBotProjects. ProjectKind / ProjectRef are defined
- * there and re-exported here for the import sites that always took
- * them from this module.
+ * record carries its one bound project's registry slug only, and
+ * consumers resolve it through resolveBoundProject. ProjectKind /
+ * ProjectRef are defined there and re-exported here for the import
+ * sites that always took them from this module.
  */
 
 /**
@@ -292,16 +292,27 @@ export interface BotDefinition {
   /** How many times the creation kickoff has been sent (0, 1, or 2). */
   kickoffCount: number
   /**
-   * References into the host project registry (projects.ts, batch
-   * BT): registry slugs, in the order this bot lists them. A bot may
-   * dispatch workers ONLY to projects it references — there is no
-   * implicit access to the rest of the registry, and no global
-   * active project. Resolution (path, env, secrets) happens through
-   * resolveBotProjects at the consumer.
+   * The bot's one bound project (projects.ts; batch BX — Orca's
+   * bot.projectId shape): a registry slug, or null when the bot is
+   * standalone. The binding is the bot's only project setting: the
+   * bound project's env and skills reach the bot's own sessions
+   * (bound-project.ts), and workers dispatch to the bound project
+   * and nowhere else. BT's reference list was abolished by the
+   * owner's 2026-12-12 unification — with a full-access agent the
+   * list was a ledger, not a boundary. Resolution happens through
+   * resolveBoundProject at the consumer.
    */
-  projects: string[]
-  /** The referenced project dispatches default to (a registry slug), or null. */
-  defaultProject: string | null
+  boundProject: string | null
+  /**
+   * Names of the bound project's declared secrets this bot may
+   * receive in its own sessions (batch BX — Orca's
+   * projectSecretGrants): the owner's per-bot grant list. Default
+   * none; a name here only ever matches a declaration on the bound
+   * project, and a granted secret is required at session launch
+   * (resolution fails closed). Grants for names the bound project
+   * does not declare are inert and stay on the record.
+   */
+  boundProjectSecretGrants: string[]
   workers: WorkerDefinition[]
   /**
    * The bot's own MCP servers (batch K, G11 — Orca's bot Tools,
@@ -332,11 +343,13 @@ export interface BotDefinition {
   disabledSkills: string[]
   /**
    * Projects linked for their skills (batch BN-4 — Orca's
-   * `skillProjects`): paths of this bot's referenced projects whose
-   * `.agents/skills` / `.claude/skills` folders the bot may use.
-   * Orca links host repo ids; Manta's list stores paths into the
-   * bot's referenced registry projects (BENCHMARK §73, §79). Capped
-   * at BOT_MAX_SKILL_PROJECTS.
+   * `skillProjects`): paths of host registry projects whose
+   * `.agents/skills` / `.claude/skills` folders the bot may use —
+   * a manual skills-page link, separate from the project binding
+   * (the bound project's skills join the same listing on their own,
+   * batch BX). Orca links host repo ids; Manta's list stores paths
+   * into registry projects (BENCHMARK §73, §82). Capped at
+   * BOT_MAX_SKILL_PROJECTS.
    */
   skillProjects: string[]
   createdAt: string
@@ -406,16 +419,16 @@ export function normalizeImportedFrom(raw: unknown): BotImportedFrom | null {
 
 /** A bot definition plus its current login state, as shown in the UI. */
 export interface BotSummary
-  extends Omit<BotDefinition, 'projects' | 'defaultProject'> {
+  extends Omit<BotDefinition, 'boundProject'> {
   /**
-   * The bot's referenced projects, resolved through the registry
-   * (batch BT): the record stores slugs; every surface consumes the
-   * resolved shape. `defaultProject` here is the resolved default's
-   * registry slug (the same value the record stores), kept beside
-   * the list so rows can mark it without a second lookup.
+   * The bot's bound project, resolved through the registry (batch
+   * BX): the record stores the slug (and keeps it on the summary as
+   * `boundProjectRef` for pickers); every surface consumes the
+   * resolved shape here, or null when the bot is standalone.
    */
-  projects: ProjectRef[]
-  defaultProject: string | null
+  boundProject: ProjectRef | null
+  /** The bound project's registry slug, or null. */
+  boundProjectRef: string | null
   /** The bot's absolute home folder path (Orca's row menu copies home.folderPath). */
   homePath: string
   loginStatus: LoginStatus
@@ -848,9 +861,10 @@ function readBotFolder(folder: string): BotDefinition | null {
         parsed.itemsStaleDays = Math.min(90, Math.floor(days))
       }
     }
-    if (!Array.isArray(parsed.projects)) parsed.projects = []
     if (!Array.isArray(parsed.workers)) parsed.workers = []
-    if (typeof parsed.defaultProject !== 'string') parsed.defaultProject = null
+    if (typeof parsed.boundProject !== 'string' || !parsed.boundProject) {
+      parsed.boundProject = null
+    }
     if (typeof parsed.createdAt !== 'string') parsed.createdAt = ''
     if (typeof parsed.model !== 'string' || !parsed.model) parsed.model = null
     if (typeof parsed.effort !== 'string' || !parsed.effort) parsed.effort = null
@@ -893,14 +907,18 @@ function readBotFolder(folder: string): BotDefinition | null {
         ]
       : []
     parsed.skillProjects = normalizeSkillProjects(parsed.skillProjects)
-    parsed.projects = normalizeProjectRefs(parsed.projects)
+    parsed.boundProjectSecretGrants = normalizeStringList(
+      parsed.boundProjectSecretGrants
+    )
+    // The abolished reference list (batch BX): a record the boot
+    // migration has not rewritten yet (a hand-restored backup, say)
+    // must not leak its list fields back into bot.json on the next
+    // write — the migration owns the binding derivation, reads here
+    // simply drop the dead fields.
+    const rawRecord = parsed as unknown as Record<string, unknown>
+    delete rawRecord['projects']
+    delete rawRecord['defaultProject']
     parsed.workers = normalizeWorkers(parsed, parsed.workers)
-    if (
-      parsed.defaultProject !== null &&
-      !parsed.projects.includes(parsed.defaultProject)
-    ) {
-      parsed.defaultProject = parsed.projects[0] ?? null
-    }
     if (migrated) writeBot(parsed)
     return parsed
   } catch {
@@ -1128,8 +1146,8 @@ export function createBot(input: CreateBotInput): BotDefinition {
     // or not a purpose was given.
     firstRun: true,
     kickoffCount: 0,
-    projects: [],
-    defaultProject: null,
+    boundProject: null,
+    boundProjectSecretGrants: [],
     workers: [],
     tools: [],
     hostMcpServers: false,
@@ -1214,22 +1232,16 @@ function normalizeNotifications(raw: unknown): BotNotifications {
   }
 }
 
-/**
- * Project references read back (batch BT): registry slugs, deduped,
- * order kept. Anything that is not a string is a pre-migration
- * embedded record — the boot migration (projects.ts
- * migrateEmbeddedProjects) rewrites those before any bot is read,
- * so a non-string here is a hand-corrupted record and drops.
- */
-function normalizeProjectRefs(raw: unknown): string[] {
+/** A stored string list read back: strings only, deduped, order kept. */
+function normalizeStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
-  const refs: string[] = []
+  const out: string[] = []
   for (const entry of raw) {
     if (typeof entry !== 'string' || !entry) continue
-    if (refs.includes(entry)) continue
-    refs.push(entry)
+    if (out.includes(entry)) continue
+    out.push(entry)
   }
-  return refs
+  return out
 }
 
 /**
@@ -1269,40 +1281,60 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
 }
 
 /**
- * Replace a bot's project references (and optionally its default).
- * Every reference must name a registry project — a bot can only ever
- * point at projects the host has registered (projects.ts), and the
- * default must be one of the references. Registration itself (paths,
- * env, secrets) is edited on the registry, never here.
+ * Set (or clear) a bot's bound project (batch BX). The slug must
+ * name a registry project — a bot can only ever bind to a project
+ * the host has registered (projects.ts). Registration itself
+ * (paths, env, secrets) is edited on the registry, never here.
+ * Grants are left as they stand: they are names, matched against
+ * the bound project's declarations at resolution, so a grant for a
+ * name the new project does not declare is simply inert (Orca
+ * keeps projectSecretGrants the same way). Callers should drop the
+ * bot's live sessions afterwards: the binding is a launch-time
+ * fact (env, skills listing), so the next turn must relaunch.
  */
-export function updateBotProjects(
+export function updateBotBoundProject(
   name: string,
-  refs: string[],
-  defaultProject?: string | null
+  ref: string | null
 ): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  const projects: string[] = []
-  for (const ref of refs) {
-    if (typeof ref !== 'string' || !ref) continue
-    if (projects.includes(ref)) continue
-    if (!getProject(ref)) {
-      throw new Error(`Unknown project: ${ref}`)
-    }
-    projects.push(ref)
+  if (ref !== null && !getProject(ref)) {
+    throw new Error(`Unknown project: ${ref}`)
   }
-  if (defaultProject !== undefined) {
-    if (defaultProject !== null && !projects.includes(defaultProject)) {
-      throw new Error(`Default project is not referenced: ${defaultProject}`)
+  bot.boundProject = ref
+  writeBot(bot)
+  return bot
+}
+
+/**
+ * Replace a bot's bound-project secret grants (batch BX). Every
+ * granted name must be a secret the bound project declares — a
+ * grant for an undeclared name could never resolve, so it is
+ * refused here instead of failing a later launch. With no bound
+ * project there is nothing to grant.
+ */
+export function updateBotBoundProjectGrants(
+  name: string,
+  grants: string[]
+): BotDefinition {
+  const bot = readBot(name)
+  if (!bot) throw new Error(`Unknown bot: ${name}`)
+  const next = normalizeStringList(grants)
+  if (next.length > 0) {
+    if (!bot.boundProject) {
+      throw new Error('This bot has no bound project to grant secrets from.')
     }
-    bot.defaultProject = defaultProject
-  } else if (
-    bot.defaultProject !== null &&
-    !projects.includes(bot.defaultProject)
-  ) {
-    bot.defaultProject = projects[0] ?? null
+    const project = getProject(bot.boundProject)
+    const declared = new Set((project?.secrets ?? []).map((secret) => secret.name))
+    for (const grant of next) {
+      if (!declared.has(grant)) {
+        throw new Error(
+          `The bound project does not declare a secret named ${grant}.`
+        )
+      }
+    }
   }
-  bot.projects = projects
+  bot.boundProjectSecretGrants = next
   writeBot(bot)
   return bot
 }
