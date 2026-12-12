@@ -169,3 +169,22 @@ test('resumed follow-up after a blocked commit commits only new work on the unch
   assert.ok(!existsSync(join(f.workdir, 'settings.ts')) && !existsSync(join(f.workdir, 'scan.png')))
   assert.ok(!second.result.includes(planted), second.result)
 })
+
+test('a worker self-commit makes the host marker skip instead of creating a second commit', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  let workerSha = ''
+  const { result, receipts } = await runTask(f, () => {
+    write(f.workdir, 'safe.ts', safeSource)
+    git(f.workdir, 'add', 'safe.ts')
+    git(f.workdir, 'commit', '--no-gpg-sign', '-qm', 'worker own commit')
+    workerSha = gitAny(f.workdir, 'rev-parse', 'HEAD')
+  })
+  assert.deepEqual(receipts, [], 'no host receipt when the worker committed itself')
+  assert.ok(result.startsWith('worker done\n'), 'worker report is preserved: ' + result)
+  assert.match(result, /Manta local commit skipped: this branch already moved past the task start/)
+  assert.ok(result.includes('(HEAD ' + workerSha + ')'), result)
+  assert.ok(!/Manta local commit [0-9a-f]{40}\n/.test(result), 'no host-commit success claim: ' + result)
+  assert.equal(gitAny(f.workdir, 'rev-parse', 'HEAD'), workerSha, 'host created no second commit')
+  assert.equal(gitAny(f.workdir, 'rev-list', '--count', f.base + '..HEAD'), '1', 'exactly the worker commit sits on the base')
+  assert.equal(gitAny(f.root, 'rev-list', '--parents', '-1', workerSha), workerSha + ' ' + f.base)
+})
