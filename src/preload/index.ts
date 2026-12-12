@@ -78,6 +78,7 @@ import type {
   SlashCommandInfo,
   TurnActivity
 } from '../main/sessions'
+import type { ModelListSource } from '../main/model-resolution'
 import type { EffortOption, ModelOption } from '../main/models'
 import type { SkillInfo, SkillSurfaceRow } from '../main/skills'
 import type { BotSkillProjectView } from '../shared/bot-skill-projects'
@@ -636,7 +637,7 @@ export interface MantaApi {
   getModelCatalog: (
     agent: AgentKind,
     account?: string | null
-  ) => Promise<{ models: ModelOption[]; efforts: EffortOption[] }>
+  ) => Promise<{ models: ModelOption[]; efforts: EffortOption[]; source: ModelListSource }>
   listProjects: () => Promise<ProjectSummary[]>
   createProject: (input: CreateProjectInput) => Promise<ProjectSummary>
   updateProject: (name: string, patch: UpdateProjectPatch) => Promise<ProjectSummary>
@@ -716,7 +717,8 @@ export interface MantaApi {
     attachments?: SessionAttachment[]
   ) => Promise<BotItemsSurface>
   /** A comment image's data URL for the item pane's thumbnails. */
-  itemAttachmentDataUrl: (botName: string, path: string) => Promise<string | null>
+  dictateItemComment: () => Promise<boolean>
+  itemAttachmentDataUrl: (botName: string, uid: string, path: string) => Promise<string | null>
   answerItem: (
     botName: string,
     uid: string,
@@ -1202,6 +1204,7 @@ const api: MantaApi = {
     ipcRenderer.invoke('accounts:usage', provider, account, force) as Promise<AccountUsage>,
   getModelCatalog: (agent, account) =>
     ipcRenderer.invoke('bots:modelCatalog', agent, account ?? null) as Promise<{
+      source: ModelListSource
       models: ModelOption[]
       efforts: EffortOption[]
     }>,
@@ -1296,8 +1299,9 @@ const api: MantaApi = {
       text,
       attachments
     ) as Promise<BotItemsSurface>,
-  itemAttachmentDataUrl: (botName, path) =>
-    ipcRenderer.invoke('items:attachmentDataUrl', botName, path) as Promise<string | null>,
+  dictateItemComment: () => ipcRenderer.invoke('items:dictate') as Promise<boolean>,
+  itemAttachmentDataUrl: (botName, uid, path) =>
+    ipcRenderer.invoke('items:attachmentDataUrl', botName, uid, path) as Promise<string | null>,
   answerItem: (botName, uid, answers) =>
     ipcRenderer.invoke('items:answer', botName, uid, answers) as Promise<BotItemsSurface>,
   markItemsSeen: (botName) =>

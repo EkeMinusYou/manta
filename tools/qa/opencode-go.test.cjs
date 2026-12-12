@@ -14,8 +14,8 @@ function fakeCli() {
   if (env.OPENCODE_AUTH_CONTENT || env.OPENCODE_SERVER || env.OPENCODE_DB ||
       env.XDG_DATA_HOME !== env.HOME + '/data' || config.permissions[0].effect !== 'ask' ||
       process.argv.includes('--dangerously-skip-permissions')) process.exit(1)
-  const allowed = config.permissions.filter(r=>r.effect==='allow').map(r=>r.action).join(',')
-  if (allowed && (!env.MANTA_WORKER_ID || allowed !== 'read,edit,shell')) process.exit(1)
+  const allowed = config.permissions.filter(r=>r.effect==='allow' && r.resource==='*').map(r=>r.action).join(',')
+  if (allowed && (!env.MANTA_WORKER_ID || allowed !== 'read,edit,shell' || config.permissions.at(-1).resource !== '.')) process.exit(1)
   if (!allowed && config.permissions.length !== 1) process.exit(1)
   const mode = fs.existsSync(env.HOME + '/mode') ? fs.readFileSync(env.HOME + '/mode','utf8') : 'console'
   if (process.argv[2] === 'auth') {
@@ -52,6 +52,23 @@ function fakeCli() {
     if (method === 'session/cancel') return send({id:pending,result:{stopReason:'cancelled'}})
     if (method === 'session/prompt') {
       pending = id
+      const scenario = params.prompt[0].text.split('\n').at(-1)
+      if (scenario.startsWith('probe-')) {
+        const finish = stopReason => send({id,result:{stopReason}})
+        if (scenario === 'probe-short') text('42')
+        else if (scenario === 'probe-limit') { text('partial'); return finish('max_tokens') }
+        else if (scenario !== 'probe-empty') {
+          text('まずコードを')
+          text('確認します。')
+          if (scenario.startsWith('probe-tool')) {
+            for (const [sessionUpdate,status] of [['tool_call','pending'],['tool_call_update','completed']]) {
+              send({method:'session/update',params:{sessionId:'sid',update:{sessionUpdate,status,toolCallId:'read1'}}})
+            }
+            if (scenario === 'probe-tool-result') text('問題なし。')
+          }
+        }
+        return finish('end_turn')
+      }
       if (params.prompt[0].text === 'hold') return
       if (params.prompt[0].text.endsWith('ask')) return send({id:77,method:'session/request_permission',
         params:{sessionId:'sid',toolCall:{toolCallId:'call',title:'Test',kind:'execute'},
@@ -234,6 +251,18 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   await auto.sendToWorker(bots.getBot(bot.name),runner.id,'back to default')
   assert.equal((await settled.promise).status,'done')
   assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
+  for (const [scenario,status] of [
+    ['start','failed'],['empty','failed'],['limit','failed'],['tool','failed'],
+    ['tool-result','done'],['short','done'],['literal 「まずコードを確認します。」','done']
+  ]) {
+    settled=Promise.withResolvers()
+    await auto.sendToWorker(bots.getBot(bot.name),runner.id,'probe-'+scenario)
+    const task=await settled.promise
+    assert.equal(task.status,status,scenario)
+    if (scenario==='start') assert.match(task.errorMessage,/作業結果/)
+    if (scenario==='short') assert.equal(task.result,'42')
+    if (scenario==='tool-result') assert.match(task.result,/問題なし。$/)
+  }
   const instructions = fs.readFileSync(managed ? join(dir, 'bots', bot.id, 'AGENTS.md') : join(bots.botDir(bot.name),'.manta-opencode','AGENTS.md'), 'utf8')
   assert.match(instructions, /manta orchestration worker-start/)
   assert.doesNotMatch(instructions, /\.\/manta /)
@@ -302,11 +331,24 @@ test('Go automatic tools keep provider, external paths, hidden files and other a
   ])
   assert.deepEqual(config.permissions[0],{action:'*',resource:'*',effect:'ask'})
   assert.deepEqual(config.permissions.filter(r=>r.effect!=='ask'),
-    ['read','edit','shell'].map(action=>({action,resource:'*',effect:'allow'})))
+    [...['read','edit','shell'].map(action=>({action,resource:'*',effect:'allow'})),
+      {action:'read',resource:'.',effect:'allow'}])
+  assert.deepEqual(config.permissions.at(-1),{action:'read',resource:'.',effect:'allow'})
   for (const action of ['read','edit']) {
     const rest = config.permissions.slice(1+config.permissions.findIndex(r=>r.action===action && r.effect==='allow'))
     for (const resource of ['/*','.*','*/.*','*.env','*.key','*secret*']) {
       assert.ok(rest.some(r=>r.action===action && r.resource===resource && r.effect==='ask'))
     }
+  }
+})
+
+test('Go preambles are distinct from concise reports and requested literal replies', () => {
+  const {goWorkerPreamble} = require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-go.ts')
+  for (const reply of ['まずコードを確認します。','承知しました。これから調査します。','作業に着手します。',"I’ll inspect src/index.ts first."]) {
+    assert.equal(goWorkerPreamble(reply,'inspect'),true,reply)
+    assert.equal(goWorkerPreamble(reply,'次の通り返信してください「'+reply+'」'),false)
+  }
+  for (const reply of ['OK','42','異常なし。','確認しました。','この関数は入力を検証します。','まず確認します。問題はありません。','I checked it.']) {
+    assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
   }
 })

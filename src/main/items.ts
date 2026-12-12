@@ -7,6 +7,7 @@ import { t } from './i18n'
 import { ellipsizeCodeUnits } from './text-slice'
 import {
   BOT_ITEM_COMMENT_FILE_MAX_COUNT,
+  botItemCommentImages,
   formatItemFileReference,
   partitionItemCommentAttachments,
   type BotItemCommentImage,
@@ -1280,6 +1281,14 @@ export class ItemManager {
       throw new BotItemError('not_found', `Item ${ref} is not in ${bot.name}'s items.`)
     }
     return item
+  }
+
+  /** Check the owning journal without resolving every dispatch again for each tile. */
+  hasCommentImage(bot: BotDefinition, uid: string, path: string): boolean {
+    const read = readStore(bot)
+    return read.items.some(item => item.uid === uid) &&
+      !!read.eventsByItem.get(uid)?.some(event => event.kind === 'commented' &&
+        botItemCommentImages(event.data).some(image => image.path === path))
   }
 
   /** An item with its full event history (the item view's activity). */

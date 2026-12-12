@@ -3,7 +3,7 @@ import type { JournalMessage } from '../types'
 
 export type DeliveryNotice =
   | { kind: 'worker'; names: string[]; dispatchId?: string }
-  | { kind: 'item'; number?: number; title?: string }
+  | { kind: 'item'; uid?: string; number?: number; title?: string }
   | { kind: 'schedule'; name: string }
   | { kind: 'continue' }
 
@@ -18,7 +18,7 @@ function deliveryNotice(input: Delivery): DeliveryNotice | undefined {
     ...(input.workerWakeTaskId ? { dispatchId: input.workerWakeTaskId } : {})
   }
   if (input.itemWakeUid || input.itemWakeNumber !== undefined) {
-    return { kind: 'item', number: input.itemWakeNumber, title: input.itemWakeTitle }
+    return { kind: 'item', uid: input.itemWakeUid, number: input.itemWakeNumber, title: input.itemWakeTitle }
   }
   const schedule = input.scheduleName || input.scheduleId
   if (schedule) return { kind: 'schedule', name: schedule }

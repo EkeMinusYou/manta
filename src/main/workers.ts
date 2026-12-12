@@ -1,6 +1,6 @@
 import { testPublicKey } from './integration-tests'
 import { workerLimitBounds } from '../shared/worker-limits'
-import { confirmGoModel, requireGoV2, goEnv, goErrorMessage, goMissingMessage } from './opencode-go'
+import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
 import {
   checkIntegrationContent, createWorkerTree, goWorktreeReads, integrateLocalCommit, localMainHead, type LocalCommitReceipt, offerLocalCommit,
@@ -976,6 +976,7 @@ export interface WorkerPromptChannel {
 }
 
 interface RunOptions {
+  brief: string
   goAccess?: string[] | 'auto-tools'
   agent: AgentKind
   account: string
@@ -1947,6 +1948,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
     if (!go) stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
   })
   let text = ''
+  let reportStart = 0
   // A session/load replays the session's history as updates; they are
   // swallowed while the load is in flight (the sessions' rule) — the
   // replay is not this task's reply.
@@ -2095,6 +2097,11 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
         if (method !== 'session/update' || !isRecord(params)) return
         const update = params['update']
         if (!isRecord(update)) return
+        if (go) {
+          if (!sessionId || params['sessionId'] !== sessionId) return
+          // Commentary before a tool invocation isn't the final report.
+          if (update['sessionUpdate'] === 'tool_call') reportStart = text.length
+        }
         if (update['sessionUpdate'] === 'agent_message_chunk' && isRecord(update['content'])) {
           const content = update['content']
           if (content['type'] === 'text' && typeof content['text'] === 'string') {
@@ -2236,12 +2243,19 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
       sessionId,
       prompt: [{ type: 'text', text: opts.task }]
     })
-      const stopReason =
+    const stopReason =
       isRecord(prompted) && typeof prompted['stopReason'] === 'string'
         ? prompted['stopReason']
         : null
+    if (go) {
+      if (stopReason !== 'end_turn') throw new WorkerFailure(goErrorMessage(), { kind: 'unknown' })
+      const report = text.slice(reportStart).trim()
+      if (!report || goWorkerPreamble(report, opts.brief)) {
+        throw new WorkerFailure(t('OpenCode Go が作業結果を報告せずに終了しました。作業状況を確認してから再開してください。'), { kind: 'unknown' })
+      }
+    }
     if (stopReason === 'refusal') {
-      throw new WorkerFailure(go ? goErrorMessage() : 'Antigravity refused the task.', { kind: 'unknown' })
+      throw new WorkerFailure('Antigravity refused the task.', { kind: 'unknown' })
     }
     if (!go && isAgyFailureNotice(text)) {
       const classified = classifyAgyNotice(text)
@@ -3834,6 +3848,7 @@ export class WorkerManager {
         for (const gate of decisions) this.receipt(gate, record.id, true)
       }
       const runAgent = () => runWorkerOnce({
+        brief,
         goAccess,
         agent: def.agent,
         account: def.account,

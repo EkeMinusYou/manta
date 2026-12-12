@@ -2,6 +2,36 @@
   "comment": "Explained findings for tools/qa/surface-rules.mjs. An entry suppresses a finding only when rule + file + a snippet substring all match. Every entry needs a written reason; anything without one belongs in docs/qa/holes-*.md instead.",
   "entries": [
     {
+      "file": "src/main/opencode-go.ts",
+      "match": "text.replace(/^(?:了解しました",
+      "reason": "Go worker preamble detection matches agent output in its original language.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/opencode-go.ts",
+      "match": "/^(?:まず|これから",
+      "reason": "Go worker preamble detection matches agent output in its original language.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/opencode-go.ts",
+      "match": "/[はが]/u.test(statement)",
+      "reason": "Go worker preamble detection matches agent output in its original language.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/opencode-go.ts",
+      "match": "/(?:確認|調査|検証",
+      "reason": "Go worker preamble detection matches agent output in its original language.",
+      "rule": "R7"
+    },
+    {
+      "file": "src/main/opencode-go.ts",
+      "match": "/(?:見ます|見てみます",
+      "reason": "Go worker preamble detection matches agent output in its original language.",
+      "rule": "R7"
+    },
+    {
       "file": "src/renderer/src/App.tsx",
       "match": "placeholder=\"font-family\"",
       "reason": "CSS property-name example in the appearance font field — a technical literal the user types verbatim, not UI copy.",

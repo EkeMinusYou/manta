@@ -3,6 +3,7 @@ import {
   app,
   BrowserWindow,
   Notification,
+  Menu,
   dialog,
   ipcMain,
   nativeTheme,
@@ -278,7 +279,8 @@ import {
   type SessionAttachment
 } from './sessions'
 import {
-  mimeTypeFor,
+  checkedItemAttachments,
+  itemImageDataUrl,
   stageAttachmentData,
   stageAttachmentFiles,
   stagePastedText,
@@ -308,6 +310,8 @@ import {
 } from './workers'
 import {
   ItemManager,
+  botItemAskOf,
+  botItemAskText,
   ownerItemActor,
   type BotItemAsk,
   type BotItemAssignee,
@@ -2020,7 +2024,14 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'items:show',
-    (_event, botName: string, uid: string) => items.showItem(findBot(botName), uid)
+    (_event, botName: string, uid: string) => {
+      const detail = items.showItem(findBot(botName), uid)
+      for (const event of detail.events) {
+        const ask = event.kind === 'status' && botItemAskOf(event.data.ask)
+        if (ask) event.data = { ...event.data, askText: botItemAskText(ask) }
+      }
+      return detail
+    }
   )
   ipcMain.handle(
     'items:create',
@@ -2058,34 +2069,28 @@ void app.whenReady().then(() => {
       const bot = findBot(botName)
       // The staged-rows boundary, the sessions' own: only rows the
       // picker actually staged for this bot reach the comment.
-      const staged = validateAttachments(botName, attachments)
+      const staged = checkedItemAttachments(bot.name, attachments)
       items.commentItem(
         bot,
         ownerItemActor(),
         uid,
         text,
-        staged ? { attachments: staged } : {}
+        { attachments: staged }
       )
       return items.listItemViews(bot)
     }
   )
-  // A comment image's bytes for the pane's thumbnails: the avatar
-  // precedent (a data URL read in main), behind the same staged-
-  // rows containment — a path outside the bot's attachments
-  // directory reads as nothing.
+  ipcMain.handle('items:dictate', (event) => {
+    if (process.platform !== 'darwin' || !event.sender.isFocused()) return false
+    Menu.sendActionToFirstResponder('startDictation:')
+    return true
+  })
   ipcMain.handle(
     'items:attachmentDataUrl',
-    (_event, botName: string, path: string): string | null => {
-      const staged = validateAttachments(botName, [
-        { name: basename(path), mimeType: mimeTypeFor(path), path }
-      ])
-      if (!staged || staged.length === 0) return null
-      try {
-        const mime = mimeTypeFor(path)
-        return `data:${mime};base64,${readFileSync(path).toString('base64')}`
-      } catch {
-        return null
-      }
+    (_event, botName: string, uid: string, path: string): string | null => {
+      const bot = findBot(botName)
+      if (!items.hasCommentImage(bot, uid, path)) return null
+      return itemImageDataUrl(bot.name, path)
     }
   )
   ipcMain.handle(
@@ -2358,9 +2363,10 @@ void app.whenReady().then(() => {
     'bots:modelCatalog',
     async (_event, agent: AgentKind, account?: string | null) => {
       const efforts = providerEfforts(agent)
-      if (!account) return { models: catalogModels(agent), efforts }
+      if (!account) return { models: catalogModels(agent), efforts, source: 'catalog' }
       const resolved = await resolveAccountModels(agent, account)
       return {
+        source: resolved.source,
         models: agent === 'opencode-go' || resolved.models.length > 0 ? resolved.models : catalogModels(agent),
         efforts
       }

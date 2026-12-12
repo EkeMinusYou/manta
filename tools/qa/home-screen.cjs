@@ -44,7 +44,7 @@ Object.assign(session,{turnActive:true,turnSettled:false,turnId:'active',threadI
   peer:{call:async(method,params)=>{assert.equal(method,'turn/steer');inputs.push(params.input);sent.push(params.input[0].text);await new Promise(r=>setTimeout(r,170))}},
   send:text=>sent.push(text),stop:()=>assert.fail('unexpected stop'),interruptTurn:()=>assert.fail('unexpected interrupt')})
 const report='[Manta: worker "default" done] Read: manta orchestration worker-read --worker w1 --task t1'
-function mocks({bot,tasks,items,width,photo,accounts}){
+function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
   const handlers={}
   window.changeLocale = locale => handlers.onLocaleChanged(locale)
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})
@@ -87,7 +87,14 @@ function mocks({bot,tasks,items,width,photo,accounts}){
     },
     getOrchestrationSettings:async()=>({maxWorkerDepth:6}),
     listBots:async()=>[{...bot,...await window.backend('limits',[])}],
-    getModelCatalog:async()=>({models:[],efforts:[]}),
+    getModelCatalog:async(agent,account)=>{
+      if(account==='offline')throw Error('offline')
+      if(account==='fallback')return {source:'catalog',models:[{id:'static',label:'Static Model'}],efforts:[]}
+      const models=agent==='codex' && account==='demo'
+        ? [{id:'test-model',label:'Test Model 1'}]
+        : agent==='opencode-go' ? [{id:'opencode-go/test',label:'Go Demo'}] : []
+      return {models,source:'live',efforts:[]}
+    },
     setBotWorkers:async(_,workers)=>{
       bot.workers=workers
       if(!workers.some(w=>w.name===bot.defaultWorker))bot.defaultWorker=null
@@ -106,6 +113,44 @@ function mocks({bot,tasks,items,width,photo,accounts}){
     steerQueued:(_,id)=>window.backend('now',[id]),
     sendAllQueued:(_,ids)=>window.backend('all',ids),
     editQueued:(_,id,text)=>window.backend('edit',[id,text])
+  }
+  if(itemScenario){
+    const row=items[0]
+    const actor={kind:'bot',botId:bot.id}
+    const images=['red','blue','green'].map(name=>({name:name+'.png',path:'/mock/'+name,bytes:1}))
+    const at=Date.parse(tasks[1].createdAt)
+    row.createdAt=at-1000
+    row.links=[{kind:'dispatch',ref:tasks[1].id,title:'関連タスク',state:'completed'}]
+    const events=[
+      {id:'e1',kind:'commented',actor,at:at-500,data:{text:'画像の確認です。'.repeat(180),images}},
+      {id:'e2',kind:'status',actor,at:at+60000,data:{to:'done'}}
+    ]
+    Object.assign(api,{
+      getHistory:async()=>[{role:'user',at:new Date(at+1000).toISOString(),text:'#1 追加の確認'}],
+      showItem:async(_,uid)=>({item:items.find(i=>i.uid===uid),events:row.uid===uid?events:[]}),
+      itemAttachmentDataUrl:async(_,uid,path)=>{
+        if(uid!==row.uid||!images.some(i=>i.path===path))return null
+        const canvas=document.createElement('canvas')
+        const c=canvas.getContext('2d')
+        c.fillStyle=path.split('/').at(-1)
+        c.fillRect(0,0,300,150)
+        return canvas.toDataURL()
+      },
+      getPathForFile:()=>'',
+      stageAttachmentData:async(_,name)=>({...photo,name,path:'/mock/paste.png'}),
+      dictateItemComment:async()=>document.activeElement?.getAttribute('aria-label')==='コメント',
+      doneItem:async()=>{
+        Object.assign(row,{status:'done',group:'closed',version:row.version+1})
+        return structuredClone(surface)
+      },
+      commentItem:async(_,uid,text)=>{
+        if(window.failComment)throw new Error('投稿失敗')
+        await new Promise(done=>setTimeout(done,100))
+        events.push({id:'e3',kind:'commented',actor:{kind:'owner'},at:Date.now(),data:{text}})
+        row.version++
+        return structuredClone(surface)
+      }
+    })
   }
   window.manta=new Proxy({}, {get(_,key){
     if(key.startsWith('on'))return fn=>{handlers[key]=fn;return()=>delete handlers[key]}
@@ -140,7 +185,7 @@ async function run(){
    await page.screenshot({path:join(out,label+'.png'),animations:'disabled'})
  }
  const flush=async()=>{for(const e of events.splice(0)) await page.evaluate(event=>window.emit(event),e)}
- async function open(width,height,dispatches=tasks,accounts=[]){
+ async function open(width,height,dispatches=tasks,accounts=[],itemScenario=false){
    if(page)await page.close()
    page=await browser.newPage({viewport:{width:1280,height},colorScheme:'dark',locale:'ja-JP'})
    page.setDefaultTimeout(2800)
@@ -194,7 +239,7 @@ async function run(){
      }
      await flush()
    })
-   await page.addInitScript(mocks,{bot,tasks:dispatches,items,width,photo,accounts})
+   await page.addInitScript(mocks,{bot,tasks:dispatches,items,width,photo,accounts,itemScenario})
    await page.goto('https://manta.invalid/index.html')
    await page.locator('.composer textarea').first().waitFor()
    await page.waitForTimeout(320)
@@ -271,7 +316,10 @@ async function run(){
      await screen.getByRole('combobox',{name:'エージェント'}).click()
      await page.getByRole('option',{name:'Codex',exact:true}).click()
      await screen.getByText('Demo',{exact:true}).waitFor()
-     await model.fill('test-model')
+     await model.click()
+     await page.getByRole('option',{name:'Test Model 1'}).waitFor()
+     await shot(narrow?'worker-panel-models':'worker-page-models')
+     await page.getByRole('option',{name:'Test Model 1'}).click()
      assert.ok(await add.isEnabled())
      assert.ok(await screen.evaluate(el=>el.scrollWidth<=el.clientWidth))
      await shot(narrow?'worker-panel-ready':'worker-page-ready')
@@ -281,7 +329,7 @@ async function run(){
      assert.deepEqual(await page.evaluate(()=>window.calls.find(c=>c[0]==='setBotWorkers').slice(1)),
        [name,[{name:'reviewer',model:'test-model',agent:'codex',account:'demo',permissionMode:'ask',placement:'new-top-level'}]])
      assert.equal(await input.inputValue(),'')
-     assert.equal(await model.inputValue(),'')
+     assert.match(await model.innerText(),/既定のモデル/)
      const choose=screen.getByRole('button',{name:'デフォルトに設定'})
      const reset=screen.getByRole('button',{name:'Bot 継承に戻す'})
      const badge=screen.getByText('デフォルト',{exact:true})
@@ -302,6 +350,68 @@ async function run(){
      await remove.click()
      await screen.getByText(/デフォルト未設定/).waitFor()
      await remove.waitFor({state:'hidden'})
+   })
+   await check('worker-model-switch',async()=>{
+     const accounts=['demo','offline','fallback'].map(name=>({
+       provider:'codex',name,displayName:name.toUpperCase(),loginStatus:{loggedIn:true},referencingBots:[]
+     }))
+     await open(330,960,tasks,accounts)
+     const screen=page.locator('[data-settings-screen=workers]')
+     const select=async(label,value)=>{
+       await screen.getByRole('combobox',{name:label}).click()
+       await page.getByRole('option',{name:value,exact:true}).click()
+     }
+     const openWorkers=async()=>{
+       await page.getByRole('button',{name:'設定',exact:true}).first().click()
+       await page.locator('.settings-view-shell aside').getByText(name,{exact:true}).click()
+       await page.locator('[data-settings-page=workers]').click()
+     }
+     await openWorkers()
+     const input=screen.getByLabel('ワーカー名')
+     const model='モデル（任意）'
+     const add=screen.getByRole('button',{name:'ワーカーを追加'})
+     await input.fill('writer')
+     await select('エージェント','Codex')
+     await select(model,'Test Model 1')
+     await select('アカウント','FALLBACK')
+     await screen.getByText(/モデル一覧を取得できません/).waitFor()
+     await screen.getByLabel(model).click()
+     assert.equal(await page.getByRole('option',{name:'Static Model'}).count(),0)
+     await page.keyboard.press('Escape')
+     await select('アカウント','OFFLINE')
+     await screen.getByText(/モデル一覧を取得できません/).waitFor()
+     assert.match(await screen.getByLabel(model).innerText(),/既定のモデル/)
+     await screen.getByLabel(model).click()
+     assert.equal(await page.getByRole('option',{name:'Test Model 1'}).count(),0)
+     await page.keyboard.press('Escape')
+     await shot('worker-model-offline')
+     await add.click()
+     await screen.getByText('writer',{exact:true}).waitFor()
+     await input.fill('custom')
+     await select(model,'カスタム…')
+     const custom=screen.getByLabel('カスタムモデル ID')
+     await custom.fill('Display Name')
+     assert.ok(await add.isDisabled())
+     await custom.fill('vendor/custom:2')
+     await add.click()
+     await screen.getByText('custom',{exact:true}).waitFor()
+     await input.fill('review')
+     await select('アカウント','DEMO')
+     await select(model,'Test Model 1')
+     await select('エージェント','OpenCode Go')
+     assert.match(await screen.getByLabel(model).innerText(),/既定のモデル/)
+     await select(model,'Go Demo')
+     await select('エージェント','Codex')
+     await select(model,'Test Model 1')
+     await add.click()
+     await screen.getByText('review',{exact:true}).waitFor()
+     const saved=await page.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').at(-1)[2])
+     assert.deepEqual(saved.map(w=>[w.account,w.model]),[['offline',null],['offline','vendor/custom:2'],['demo','test-model']])
+     bot.workers=saved
+     await open(330,960,tasks,accounts)
+     await openWorkers()
+     await page.locator('[data-settings-screen=workers]').getByText(/Test Model 1/).waitFor()
+     await shot('worker-model-reload')
    })
    await check('dispatch-default',async()=>{
      const definition={agent:'codex',account:'demo',permissionMode:'ask',placement:'new-top-level'}
@@ -498,6 +608,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await permission.waitFor()
  const saved=await p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').at(-1)[2])
  assert.equal(saved.at(-1).goAutoTools,true)
+ assert.equal(saved.at(-1).permissionMode,'ask')
  assert.equal(saved.at(-1).goWorktreeRead,undefined)
  assert.equal(saved.at(-2).goWorktreeRead,true)
  await workers.getByText(/作業先の外/).scrollIntoViewIfNeeded()
@@ -913,6 +1024,64 @@ async function tests({open,shot,check,flush,getPage}){
    assert.equal(sent.filter(text=>text==='圧縮後の追送').length,1)
    await shot('13-compact-sent')
  })
+ for(const width of [560,240]){
+   await check('item-history-'+width,async()=>{
+     await open(width,850,tasks,[],true)
+     const page=getPage()
+     const enter=()=>page.getByText(title,{exact:true}).first().click()
+     await enter()
+     const pane=page.locator('[data-item-pane]')
+     const field=pane.getByLabel('コメント',{exact:true})
+     const list=pane.locator('[data-item-detail]')
+     const tiles=list.locator('[data-item-images] img')
+     await tiles.last().waitFor()
+     assert.equal(await tiles.count(),3)
+     assert.deepEqual(await list.locator('article').evaluateAll(nodes=>nodes.map(n=>n.dataset.itemActivity)),
+       ['commented','started','chat','finished','status'])
+     const fixed=()=>pane.evaluate(el=>['h2','textarea'].map(selector=>el.querySelector(selector).getBoundingClientRect().y))
+     const initial=await fixed()
+     await pane.getByText('さらに表示',{exact:true}).click()
+     await list.evaluate(el=>{el.scrollTop=el.scrollHeight})
+     assert.deepEqual(await fixed(),initial)
+     assert(await pane.evaluate(el=>el.scrollWidth===el.clientWidth))
+     await shot('item-history-'+width)
+     await tiles.first().click()
+     await page.getByRole('dialog').getByLabel('拡大').click()
+     await page.getByText('200%',{exact:true}).waitFor()
+     await shot('item-image-'+width)
+     await page.keyboard.press('Escape')
+     await page.getByRole('dialog').waitFor({state:'hidden'})
+     await pane.getByLabel('音声入力').click()
+     assert(await field.evaluate(el=>document.activeElement===el))
+     await field.fill('確認の下書き')
+     await field.evaluate(el=>{
+       const files=new DataTransfer()
+       files.items.add(new File(['mock'],'貼付.png',{type:'image/png'}))
+       el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:files,bubbles:true,cancelable:true}))
+     })
+     await pane.locator('.attachment-chips').waitFor()
+     await page.reload()
+     await enter()
+     assert.equal(await field.inputValue(),'確認の下書き')
+     await pane.getByText('貼付.png',{exact:true}).waitFor()
+     await pane.locator('button[aria-label^="状態"]').click()
+     await page.getByRole('menuitem',{name:'完了',exact:true}).click()
+     await pane.getByLabel(/^状態:\s*完了$/).waitFor()
+     await page.evaluate(()=>{window.failComment=true})
+     await field.press('Enter')
+     await pane.getByRole('alert').waitFor()
+     assert.equal(await field.inputValue(),'確認の下書き')
+     await page.evaluate(()=>{window.failComment=false})
+     await field.press('Enter')
+     await field.press('Enter')
+     await list.getByText('確認の下書き',{exact:true}).waitFor()
+     assert.equal(await page.evaluate(()=>window.calls.filter(c=>c[0]==='commentItem').length),2)
+     assert.equal(await field.inputValue(),'')
+     await shot('item-closed-'+width)
+     await pane.getByRole('button',{name:'ホーム',exact:true}).click()
+     await pane.waitFor({state:'hidden'})
+   })
+ }
  for(const [label,width,height] of [['normal',560,850],['narrow',240,720],['short',350,480]]){
    await check(label,async()=>{
      await open(width,height)

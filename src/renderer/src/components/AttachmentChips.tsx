@@ -19,7 +19,7 @@ export function rememberPastedImage<T extends Attachment>(row: T, file: File): T
   return row
 }
 
-function ImageViewer({ src, label }: { src: string; label: string }): React.JSX.Element {
+export function ImageViewer({ src, label }: { src: string; label: string }): React.JSX.Element {
   const [zoom, setZoom] = useState(1)
   const viewport = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {

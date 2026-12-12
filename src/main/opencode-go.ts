@@ -24,6 +24,24 @@ export function isGoModel(id: string): boolean {
   return /^opencode-go\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)
 }
 
+// A Go worker can end normally after just announcing its next step.
+// Match a standalone promise, never infer failure from the answer length
+// or the absence of tools. Preserve literal responses requested in the brief.
+export function goWorkerPreamble(reply: string, brief: string): boolean {
+  const text = reply.trim().replace(/[。.!！]+$/u, '')
+  if (!text || brief.includes(text)) return false
+  const statement = text.replace(/^(?:了解しました|承知しました|わかりました|はい)[。！、]\s*/u, '')
+  if (/[。！？!?\n]|\.\s/u.test(statement)) return false
+  if (/^(?:first,?\s+)?i(?:['’]ll| will|['’]m going to) (?:first )?(?:check|inspect|review|investigate|look into|start by|read|explore|examine|run|fix|implement)\b/i.test(statement)) {
+    return true
+  }
+  // An explanation like 「この関数は入力を検証します」 is a valid answer.
+  const opening = /^(?:まず|これから|最初に|さっそく|早速|今から)/u.test(statement)
+  if (!opening && /[はが]/u.test(statement)) return false
+  return /(?:確認|調査|検証|修正|実装|分析|調整|対応|着手|作業|チェック|実行|開始|把握)(?:します|してみます|していきます|に入ります|を始めます|を進めます)ね?$/u.test(statement) ||
+    (opening && /(?:見ます|見てみます|読みます|調べます|探します|進めます|始めます|取りかかります)$/u.test(statement))
+}
+
 // Only null means the user selected the normal CLI store. Restore its
 // storage locations from the host, never from a bot or project overlay.
 export function goHome(dir: string | null): Record<string, string> {
@@ -77,7 +95,10 @@ export function goEnv(
           ...['read', 'edit', 'shell'].map(action => ({ action, resource: '*', effect: 'allow' })),
           ...['read', 'edit'].flatMap(action =>
             ['/*', '.*', '*/.*', '*.env', '*.env.*', '*.pem', '*.key', '*credentials*', '*secret*']
-              .map(resource => ({ action, resource, effect: 'ask' })))
+              .map(resource => ({ action, resource, effect: 'ask' }))),
+          // V2 resolves even an absolute cwd to ".". Override the hidden
+          // path rule for that directory listing alone, never for edits.
+          { action: 'read', resource: '.', effect: 'allow' }
         ] : access.map(resource => ({ action: 'read', resource, effect: 'allow' })))
       ],
       policies: [

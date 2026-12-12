@@ -1,6 +1,6 @@
-import { copyFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, copyFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, extname, join, resolve, sep } from 'node:path'
+import { dirname, basename, extname, join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { botDir } from './bots'
 import { PASTED_TEXT_FILE_NAME } from '../shared/composer-paste'
@@ -190,4 +190,40 @@ export function attachmentNote(attachments: SessionAttachment[] | undefined): st
   if (!attachments || attachments.length === 0) return ''
   const lines = attachments.map((attachment) => `- ${attachment.name}: ${attachment.path}`)
   return `\n\n[Attached files — staged copies in this bot's folder:\n${lines.join('\n')}]`
+}
+
+
+// Item history and persisted drafts contain paths, not a grant to read
+// arbitrary files. Staging always creates a direct child of this bot.
+export function checkedItemAttachments(botName: string, rows: SessionAttachment[] = []): SessionAttachment[] {
+  const dir = attachmentsDir(botName)
+  const unique = new Map<string, SessionAttachment>()
+  for (const row of rows) {
+    if (typeof row?.name !== 'string' || typeof row.path !== 'string' ||
+        dirname(row.path) !== dir || lstatSync(dir).isSymbolicLink() ||
+        lstatSync(botDir(botName)).isSymbolicLink()) throw new Error('Invalid item attachment')
+    const stat = lstatSync(row.path)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error('Invalid item attachment')
+    }
+    unique.set(row.path, { path: row.path, name: row.name, mimeType: mimeTypeFor(row.path) })
+  }
+  return [...unique.values()]
+}
+
+export function itemImageDataUrl(botName: string, path: string): string | null {
+  try {
+    const [row] = checkedItemAttachments(botName, [{ path, name: basename(path), mimeType: '' }])
+    if (!row || !isImageAttachment(row)) return null
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_ATTACHMENT_BYTES) return null
+      return 'data:' + row.mimeType + ';base64,' + readFileSync(fd).toString('base64')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return null
+  }
 }

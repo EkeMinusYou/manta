@@ -1,6 +1,6 @@
 import { hasBundledBotGuide, skillRoots, syncBundledSkills } from './bundled-skills'
 import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
-import { ASCII_CONTROLS } from './ascii-controls'
+import { validModelId } from '../shared/model-id'
 import { BOT_MASCOT_IDS } from '../shared/bot-mascots'
 import { validWorkerLimit, type WorkerLimit } from '../shared/worker-limits'
 import { selectedWorker } from '../shared/worker-default'
@@ -1413,7 +1413,7 @@ export function validateModelId(model: string | null | undefined, agent?: AgentK
   if (agent === 'opencode-go' && trimmed && !isGoModel(trimmed)) {
     throw new Error('OpenCode Go requires opencode-go/<model-id>')
   }
-  if (trimmed && (trimmed.length > 200 || /\s/.test(trimmed) || trimmed.search(ASCII_CONTROLS) !== -1)) {
+  if (trimmed && !validModelId(trimmed)) {
     throw new Error(
       'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
     )
@@ -1472,6 +1472,17 @@ export function updateBotWorkers(
     }
     if (!entry.account || !canUseAccount(entry.agent, entry.account)) {
       throw new Error(`Unknown account: ${entry.agent}/${entry.account ?? ''}`)
+    }
+    // The settings form resubmits every row on add/remove. Preserve a
+    // legacy value only for the same stored definition, never a new grant.
+    const previous = bot.workers.find(worker => worker.name === entry.name)
+    const unchanged = previous && previous.agent === entry.agent &&
+      previous.account === entry.account && previous.model === entry.model &&
+      previous.permissionMode === entry.permissionMode && previous.placement === entry.placement &&
+      previous.goWorktreeRead === entry.goWorktreeRead && previous.goAutoTools === entry.goAutoTools
+    if (unchanged) {
+      workers.push(previous)
+      continue
     }
     workers.push({
       name: entry.name,

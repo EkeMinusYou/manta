@@ -87,3 +87,9 @@ export function partitionItemCommentAttachments(
   }
   return { images, files }
 }
+
+/** A Home line explicitly addressed to an item, not an incidental PR or issue in the body. */
+export function itemChatReference(text: string): number | null {
+  const ref = text.match(/^\s*(?:項目\s*|item\s*)?#(\d+)(?=\s|[:：]|$)/i)
+  return ref ? Number(ref[1]) : null
+}
