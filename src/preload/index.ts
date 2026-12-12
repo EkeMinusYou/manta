@@ -94,7 +94,6 @@ export interface HostIntegration {
   keepAwakeActive: boolean
 }
 import type {
-  HomeIntegrationChoice,
   DecisionGate,
   DispatchStatus,
   DispatchSummary,
@@ -675,12 +674,9 @@ export interface MantaApi {
   ) => Promise<DispatchSummary | null>
   discardDispatch: (botName: string, dispatchId: string) => Promise<DispatchSummary>
   homeAuto: (botName: string) => Promise<{
-    root?: string; account: string; context: string; enabled: boolean; publicKey: string; applied: boolean
+    root?: string; account: string; context: string; enabled: boolean; publicKey: string
   }>
   setHomeAuto: (botName: string, context: string, publicKey: string | null) => Promise<void>
-  integrationChoices: (botName: string) => Promise<HomeIntegrationChoice[]>
-  dismissChoices: (selections: string[]) => Promise<void>
-  integrateChoice: (botName: string, selection: string) => Promise<string>
   listWorkers: (botName: string) => Promise<WorkerSummary[]>
   readWorker: (botName: string, workerId: string) => Promise<WorkerReadResult>
   resumeFailedWorker: (botName: string, workerId: string, taskId: string) => Promise<DispatchSummary>
@@ -1259,12 +1255,6 @@ const api: MantaApi = {
   setHomeAuto: (botName, context, key) => {
     if (!navigator.userActivation.isActive) return Promise.reject(new Error('Owner action required.'))
     return ipcRenderer.invoke('session:setHomeAuto', botName, context, key)
-  },
-  integrationChoices: (botName) => ipcRenderer.invoke('session:integrationChoices', botName),
-  dismissChoices: (selections) => ipcRenderer.invoke('session:dismissChoices', selections),
-  integrateChoice: (botName, selection) => {
-    if (!navigator.userActivation.isActive) return Promise.reject(new Error('Owner action required.'))
-    return ipcRenderer.invoke('session:integrateChoice', botName, selection)
   },
   listWorkers: (botName) =>
     ipcRenderer.invoke('workers:listWorkers', botName) as Promise<WorkerSummary[]>,

@@ -62,16 +62,7 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
   const running=tasks.at(-1)
   let active='ask', next='ask'
   window.startNext=()=>{active=next;handlers.onWorkerEvent({botName:bot.name,dispatch:running})}
-  let autoKey=null
   const api={
-    homeAuto:async()=>({root:'/demo',account:'demo',context:'ctx',enabled:autoKey!==null,publicKey:autoKey??'',applied:true}),
-    setHomeAuto:async(_,context,key)=>{if(context==='ctx')autoKey=key},
-    integrationChoices:async()=>[{
-      selection:'owner-choice',root:'/demo',workerId:'wk-example',branch:'manta/studio/wk-example',
-      taskId:'w-complete',base:'b'.repeat(40),sha:'a'.repeat(40),files:['sample.ts']
-    }],
-    dismissChoices:async()=>{},
-    integrateChoice:async()=> 'dispatch',
     pickFolder:async()=>window.folderChoice??null,
     suggestProjectSetup:ref=>window.backend('suggest',[ref]),
     createProject:input=>window.backend('create',[input]),
@@ -366,46 +357,11 @@ async function run(){
    await open(350,800)
    await shot('01-home')
    await check('home-local-main',async()=>{
-     const button=page.getByRole('button',{name:'ローカル main に統合',exact:true})
-     await button.click()
-     const dialog=page.getByRole('dialog')
-     const send=dialog.getByRole('button',{name:'このコミットの統合を依頼'})
-     assert.equal(await send.isDisabled(),true)
-     await dialog.getByRole('radio').check()
-     const content=await dialog.innerText()
-     for(const value of ['main','push','w-complete','sample.ts','a'.repeat(40),'b'.repeat(40)])
-       assert.ok(content.includes(value),value)
-     const toggle=dialog.getByRole('switch',{name:/自動承認/})
-     assert.equal(await toggle.isChecked(),false)
-     await toggle.click()
-     await dialog.locator('[role=switch][aria-checked=true]').waitFor()
-     await dialog.getByRole('radio').waitFor()
-     assert.equal(await send.isDisabled(),true)
-     await dialog.locator('summary').click()
-     assert.ok((await dialog.innerText()).includes('TypeScript の回帰テスト'))
-     assert.equal(await dialog.getByPlaceholder('Ed25519 SPKI · Base64').isDisabled(),true)
-     await shot('home-local-main')
-     await dialog.getByRole('button',{name:'キャンセル'}).click()
-     await dialog.waitFor({state:'hidden'})
-     const actions=()=>page.evaluate(()=>window.calls.filter(([k])=>k==='integrateChoice'||k==='sendMessage'))
-     assert.deepEqual(await actions(),[])
-     assert.deepEqual(await page.evaluate(()=>window.calls.find(([key])=>key==='dismissChoices')),
-       ['dismissChoices',['owner-choice']])
-     await button.click()
-     await dialog.getByRole('radio').waitFor()
-     assert.equal(await send.isDisabled(),true)
-     await dialog.getByRole('radio').check()
-     await send.click()
-     await dialog.waitFor({state:'hidden'})
-     assert.deepEqual(await actions(),[['integrateChoice','Studio','owner-choice']])
-     await button.click()
-     assert.equal(await toggle.isChecked(),true)
-     await toggle.click()
-     await dialog.locator('[role=switch][aria-checked=false]').waitFor()
-     assert.deepEqual(await page.evaluate(()=>window.calls.filter(([key])=>key==='setHomeAuto')),
-       [['setHomeAuto','Studio','ctx',''],['setHomeAuto','Studio','ctx',null]])
-     await dialog.getByRole('button',{name:'キャンセル'}).click()
-     await dialog.waitFor({state:'hidden'})
+     // #85: integration has no dedicated button or dialog; it is an
+     // ordinary request to the bot (or a direct worker message), and
+     // any confirmation rides the normal worker approval card.
+     assert.equal(await page.getByRole('button',{name:'ローカル main に統合',exact:true}).count(),0)
+     assert.equal(await page.getByRole('dialog').count(),0)
    })
 
    for(const narrow of [false,true])await check(narrow?'worker-panel':'worker-page',async()=>{

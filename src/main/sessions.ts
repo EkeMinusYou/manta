@@ -979,7 +979,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '- `manta orchestration worker-read --worker <id> --task <task-id>` — read that task in full. Omitting `--task` shows only the latest task.',
     '- If the owner requests a local commit, include it and all restrictions in the brief before the worker edits files. Only the host can commit eligible changes from that task. A request is pending until the Manta local commit receipt. Never run Git in the project or use a gate as approval. Leave owner-only prompts to the owner without repeating the question.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
-    '- Only in Codex Home, when the owner requests integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`. Use the SHA from the Manta local commit receipt. Use any host-supplied approved:<id> suffix exactly once in that body. Never invent one or retry without it. The host consumes a valid supplied reference once, matches a live approval to the exact target if the suffix was omitted, or otherwise asks the owner once in Home (answerable from the sidebar too) — the Home integration button needs no typed worker ID or SHA, and selecting and requesting there is itself the one-time approval. Exact Home phrases such as 「mainに統合して」「mainに統合しておいて」「ローカルmainに統合して」 can authorize the single task from the preceding owner request. The host alone verifies this link. Do not ask again, open a decision gate, retry a refusal or claim success before the host fast-forward receipt. Clarify only an unresolved target. In other chats leave integration to the owner in Home.',
+    '- When the owner requests local integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`, using the exact SHA from the Manta local commit receipt. The host itself verifies from its own records that the owner explicitly requested integrating that exact task (any wording of that request) and proceeds without asking again only when the request and the chain both hold; a question, a negation or an unrelated message never authorizes it. When it does not (no such request, an ambiguous or changed target, or an expired chain), the host asks the owner once through the normal approval card naming the exact target — that card is the whole judgement; never retry it or ask a second time. Delegate each commit separately with its own exact SHA; one approval never covers another target. The owner can also send `/integrate-local main <full SHA>` directly in the worker’s conversation. Helpers and other chats never delegate integration. Do not open a decision gate for it, and claim success only on the Manta local fast-forward receipt.',
     '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Keep it while its work is needed.',
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
@@ -1208,7 +1208,6 @@ interface BotSession {
    */
   applyPermissionChoice?: (choice: PermissionChoice) => void
   activeCodexMode?: () => PermissionMode | undefined
-  appliedHomeAuto?: (bot: BotDefinition) => symbol | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   dispose: () => void
 }
@@ -1520,6 +1519,8 @@ function readClaudeCliVersion(): Promise<string | null> {
 }
 
 class ClaudeSession implements BotSession {
+  // A process-local identity, never a permission value supplied by the CLI.
+  private coordinator = ''
   /** The live SDK query for this bot, or null between processes. */
   private sdkQuery: ClaudeSdkQuery | null = null
   /** The inbox feeding the live query's user messages. */
@@ -1664,6 +1665,22 @@ class ClaudeSession implements BotSession {
   /** The mode this conversation runs under for its current choice. */
   private resolvedMode(): PermissionMode | 'own' {
     return resolvedModeFor(this.bot, this.choice)
+  }
+
+  /**
+   * The live-process coordinator attestation (#85), mirroring
+   * CodexSession's: only the running query's own token, only during
+   * an active main-conversation turn. The manager uses definedness
+   * plus the open turn to bind a Home dispatch; the value itself
+   * never grants anything beyond the resolved mode above.
+   */
+  coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
+    if (!context || context !== this.coordinator || this.scope || this.launch?.lookRunId ||
+        this.disposed || this.stopping || !this.turnActive ||
+        bot.id !== this.bot.id || bot.account !== this.bot.account || bot.agent !== 'claude-code') return
+    if (this.permissionDirty) return 'ask'
+    const selected = this.resolvedMode()
+    return selected === 'own' ? 'ask' : selected
   }
 
   /**
@@ -2109,11 +2126,12 @@ class ClaudeSession implements BotSession {
       return false
     }
     if (this.disposed) return false
+    this.coordinator = this.scope || this.launch?.lookRunId ? '' : randomUUID()
     const query = sdk.query({
       prompt: inbox.messages,
       options: {
         cwd: botDir(this.bot.name),
-        env: baseEnv(this.bot, this.scope),
+        env: { ...baseEnv(this.bot, this.scope), MANTA_COORDINATOR: this.coordinator },
         ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
         pathToClaudeCodeExecutable: binary,
         includePartialMessages: true,
@@ -3296,18 +3314,6 @@ class CodexSession implements BotSession {
   // A process-local identity, never a permission value supplied by the CLI.
   private coordinator = ''
   private reviewerMismatch = false
-  private confirmedAuto?: symbol
-
-  // A settled Home turn can still have an open, applied thread. A picker
-  // change or a new process cannot inherit that thread's authority.
-  appliedHomeAuto(bot: BotDefinition): symbol | undefined {
-    if (this.scope || this.launch?.lookRunId || !this.child || this.child !== this.readyChild ||
-        this.child.killed || this.child.exitCode !== null || this.disposed || this.stopping ||
-        !this.peer || !this.threadId || this.permissionDirty || this.reviewerMismatch ||
-        bot.id !== this.bot.id || bot.account !== this.bot.account || bot.agent !== 'codex' ||
-        this.launchedMode !== 'auto' || this.resolvedMode() !== 'auto') return
-    return this.confirmedAuto
-  }
 
   activeCodexMode(): PermissionMode | undefined {
     if (!this.turnActive || this.turnSettled || this.scope || this.reviewerMismatch ||
@@ -3326,15 +3332,10 @@ class CodexSession implements BotSession {
   }
 
   private noteReviewer(result: unknown): void {
-    this.confirmedAuto = undefined
     if (!isRecord(result)) return
+    // Orca's reportedCodexPermissionMode accepts both reply dialects.
     const reviewer = result.approvalsReviewer ?? result.approvals_reviewer
     this.reviewerMismatch = this.launchedMode === 'auto' && reviewer !== undefined && reviewer !== 'auto_review'
-    // Orca's reportedCodexPermissionMode accepts both reply dialects.
-    const policy = result.approvalPolicy ?? result.approval_policy
-    const sandbox = isRecord(result.sandbox) ? result.sandbox.type : result.sandbox
-    if (this.launchedMode === 'auto' && reviewer === 'auto_review' && policy === 'on-request' &&
-        (sandbox === 'workspaceWrite' || sandbox === 'workspace-write')) this.confirmedAuto = Symbol()
   }
 
   private turnActive = false
@@ -3893,7 +3894,6 @@ class CodexSession implements BotSession {
       : []
     this.coordinator = this.scope || this.launch?.lookRunId ? '' : randomUUID()
     this.launchedMode = null
-    this.confirmedAuto = undefined
     this.reviewerMismatch = false
     const child = spawn(binary, [...launchTokens, 'app-server'], {
       cwd: botDir(this.bot.name),
@@ -4149,7 +4149,6 @@ class CodexSession implements BotSession {
         throw new Error(t('Codex app-server が想定と違うスレッドを再開しました（{id}）', { id: id }))
       }
       this.noteReviewer(result)
-      if (!id) this.confirmedAuto = undefined
     }
     let unarchived = false
     let waits = 0
@@ -5868,6 +5867,8 @@ export function buildAcpFormContent(
  * on its behalf.
  */
 class AcpSession implements BotSession {
+  // A process-local identity, never a permission value supplied by the CLI.
+  private coordinator = ''
   private workspace: ReturnType<typeof goWorkspace> | null = null
   private workspaceRoots = ''
   private goFullPrompt = false
@@ -5995,6 +5996,20 @@ class AcpSession implements BotSession {
   /** The mode this conversation runs under for its current choice. */
   private resolvedMode(): PermissionMode | 'own' {
     return this.go ? 'ask' : resolvedModeFor(this.bot, this.choice)
+  }
+
+  /**
+   * The live-process coordinator attestation (#85), mirroring
+   * CodexSession's: only the spawned child's own token, only during
+   * an active main-conversation turn.
+   */
+  coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
+    if (!context || context !== this.coordinator || this.scope || this.launch?.lookRunId ||
+        this.disposed || this.stopping || !this.turnActive || this.turnSettled ||
+        bot.id !== this.bot.id || bot.account !== this.bot.account) return
+    if (this.permissionDirty) return 'ask'
+    const selected = this.resolvedMode()
+    return selected === 'own' ? 'ask' : selected
   }
 
   /**
@@ -6370,7 +6385,8 @@ class AcpSession implements BotSession {
       this.emit({ type: 'turn_end' })
       return null
     }
-    const env = workspace?.env ?? baseEnv(this.bot, this.scope)
+    this.coordinator = this.scope || this.launch?.lookRunId ? '' : randomUUID()
+    const env = { ...(workspace?.env ?? baseEnv(this.bot, this.scope)), MANTA_COORDINATOR: this.coordinator }
     const instructionsDir = this.go
       ? dir ? join(dir, 'bots', this.bot.id) : join(botDir(this.bot.name), '.manta-opencode')
       : undefined
@@ -8081,10 +8097,6 @@ export class SessionManager {
     if (bot.agent !== 'codex' || !this.hasPermissionOverride(bot)) return
     const mode = resolvedModeFor(bot, this.permissionChoiceFor(bot))
     return mode === 'ask' || mode === 'auto' ? mode : undefined
-  }
-
-  appliedHomeAuto(bot: BotDefinition): symbol | undefined {
-    return this.sessions.get(bot.name)?.appliedHomeAuto?.(bot)
   }
 
   activeCodexMode(bot: BotDefinition): PermissionMode | undefined {

@@ -304,7 +304,6 @@ import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
 import {
   WorkerManager,
-  isNaturalIntegrationRequest,
   workerWakeText,
   type DecisionGate,
   type DispatchSummary,
@@ -612,7 +611,6 @@ const workers = new WorkerManager(
     }
   },
   {
-    appliedHomeAuto: (bot) => sessions.appliedHomeAuto(bot),
     homeWorkerPermission: (bot) => sessions.homeWorkerPermission(bot),
     coordinatorPermission: (bot, context) => sessions.coordinatorPermission(bot, context),
     homeTurnId: (bot, context) => sessions.homeTurnId(bot, context),
@@ -1114,7 +1112,7 @@ void app.whenReady().then(() => {
       // No session drop: pausing refuses new sends and leaves a running
       // turn (and the session) exactly as it is.
       const bot = updateBotPaused(botName, paused)
-      if (paused) workers.setHomeAuto(bot, null)
+      if (paused) workers.clearHomeRequest(bot)
       sessions.syncQueue(bot)
       return botSummary(bot)
     }
@@ -1253,7 +1251,7 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle('bots:setAccount', (_event, botName: string, accountName: string) => {
     const bot = updateBotAccount(botName, accountName)
-    workers.setHomeAuto(bot, null)
+    workers.clearHomeRequest(bot)
     // The live session still runs with the old account's environment.
     sessions.disposeBot(botName)
     return botSummary(bot)
@@ -1464,19 +1462,6 @@ void app.whenReady().then(() => {
     if (workers.homeAutoStatus(bot).context !== context) throw new Error('Home target changed.')
     workers.setHomeAuto(bot, publicKey)
   })
-  ipcMain.handle('session:integrationChoices', (event, name: string) => {
-    assertBotsEnabled()
-    assertHomeSender(event)
-    return workers.homeIntegrationChoices(findBot(name))
-  })
-  ipcMain.handle('session:dismissChoices', (_event, selections: string[]) => {
-    workers.dismissHomeChoices(selections)
-  })
-  ipcMain.handle('session:integrateChoice', (event, name: string, selection: string) => {
-    assertBotsEnabled()
-    assertHomeSender(event)
-    return workers.integrateHomeChoice(findBot(name), selection).id
-  })
   ipcMain.handle(
     'session:send',
     (_event, botName: string, text: string, attachments?: SessionAttachment[], queue = true) => {
@@ -1493,15 +1478,9 @@ void app.whenReady().then(() => {
         }
         sessions.send(bot, message, staged ? { attachments: staged } : undefined, trustedHome)
       }
-      if (text.trim().startsWith('/integrate-local')) {
-        assertHomeSender(_event)
-        if (staged?.length) throw new Error('Local integration does not accept attachments.')
-        return workers.sendHomeIntegration(bot, text, deliver)
-      }
       // A background sender may still send ordinary chat, but cannot
       // establish the preceding owner request or authorize its result.
       const trustedHome = isHomeSender(_event)
-      if (!trustedHome && isNaturalIntegrationRequest(text)) assertHomeSender(_event)
       return deliver(text, trustedHome)
     }
   )
@@ -1529,10 +1508,7 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'session:editQueued',
-    (event, botName: string, id: string, text: string) => {
-      // #61: editing a queued row into a natural integration phrase
-      // needs the same trusted sender as sending it.
-      if (isNaturalIntegrationRequest(text)) assertHomeSender(event)
+    (_event, botName: string, id: string, text: string) => {
       sessions.editQueued(findBot(botName), id, text)
     }
   )
@@ -1896,7 +1872,7 @@ void app.whenReady().then(() => {
     'bots:setBoundProject',
     (_event, botName: string, ref: string | null): Promise<BotSummary> => {
       const bot = updateBotBoundProject(botName, ref)
-      workers.setHomeAuto(bot, null)
+      workers.clearHomeRequest(bot)
       sessions.disposeBot(botName)
       return botSummary(bot)
     }
@@ -1905,7 +1881,7 @@ void app.whenReady().then(() => {
     'bots:setBoundProjectGrants',
     (_event, botName: string, grants: string[]): Promise<BotSummary> => {
       const bot = updateBotBoundProjectGrants(botName, grants)
-      workers.setHomeAuto(bot, null)
+      workers.clearHomeRequest(bot)
       sessions.disposeBot(botName)
       return botSummary(bot)
     }
