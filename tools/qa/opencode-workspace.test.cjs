@@ -172,3 +172,41 @@ test('isolation startup distinguishes failed Git verification and external root 
     assert.equal(JSON.parse(w.env.OPENCODE_CONFIG_CONTENT).mcp,undefined)
   }
 })
+
+test('Workspace permits dependency code only at exact root paths and stays offline',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'},t=>{
+  const {dir,root}=fixture(t)
+  const ext=join(dir,'docs')
+  const pkg='node_modules/@radix-ui/react-password-toggle-field/dist'
+  for(const base of [root,ext]){
+    fs.mkdirSync(join(base,pkg),{recursive:true})
+    fs.writeFileSync(join(base,pkg,'index.js'),'fixture-code')
+    fs.writeFileSync(join(base,pkg,'index.mjs'),'ghp_'+'X'.repeat(29))
+    fs.writeFileSync(join(base,pkg,'password.json'),'dummy')
+  }
+  fs.symlinkSync(join(ext,pkg,'index.js'),join(root,pkg,'index.d.ts'))
+  const w=goWorkspace(root,join(dir,'account'),undefined,new Map(),[ext])
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const [exe,...args]=JSON.parse(w.env.OPENCODE_CONFIG_CONTENT).mcp.workspace.command
+  const allowed=join(pkg,'index.js')
+  const requests=[
+    ['read',{path:allowed}],
+    ['shell',{command:'cat '+allowed}],
+    ['shell',{command:'npm --version'}],
+    ...[join(ext,allowed),join(pkg,'index.mjs'),join(pkg,'password.json'),join(pkg,'index.d.ts')].flatMap(path=>[
+      ['read',{path}],['shell',{command:'cat "'+path+'"'}]
+    ])
+  ]
+  const input=requests.map(([name,a],id)=>JSON.stringify({id,method:'tools/call',params:{name,arguments:a}})).join('\n')
+  const result=spawnSync(exe,args,{cwd:w.cwd,env:{},input,encoding:'utf8',timeout:15000})
+  assert.equal(result.status,0,result.stderr)
+  const output=result.stdout.trim().split('\n').map(line=>JSON.parse(line).result)
+  assert.equal(output.length,requests.length)
+  for(const row of output.slice(0,2))assert.match(row.content[0].text,/fixture-code/)
+  assert.match(output[2].content[0].text,/\d+\.\d+\.\d+/)
+  for(const [id,row] of output.slice(3).entries())assert.equal(row.isError,true,'blocked request '+id)
+  const profile=args[args.indexOf('-p')+1]
+  assert.match(profile,/\(deny network\*\)/)
+  assert.doesNotMatch(profile,/mDNSResponder/)
+})

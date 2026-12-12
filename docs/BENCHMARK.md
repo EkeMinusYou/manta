@@ -2241,3 +2241,10 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - フォーカスのあるホームで検査済み候補を選択して依頼すれば、その操作で一度だけ承認する。設定がオフ、署名や対応テストがない場合も再質問しない。合格の記録は実際に検証した場合に限る。不正署名・テスト失敗・秘密・Git 検査失敗は拒否する。
 - 自然文は本人の独立した直接入力に限る。直前の本人ターンから照合済みのホームが開始した直属タスク 1 件に限り、完了後の一意な候補と一致する場合に省略する。作業中なら同じワーカー・同じタスクだけを報告する完了ターンに限定する。命令から 5 分で失効し、完了時に延長しない。別件・通知混在・引用・質問・否定・添付・キュー復元・途中追送・未照合の送信元には許可を発行しない。通常の委任は本人専用カードで確認する。
 - #77 先行検証。main 1b03f61 基準で #61 のコミットと後続差分を集約。英文中の引用符による構文エラーで既存の非リテラル代入を判別できず、ホスト検査が安全側で拒否していた。構文を修正し、検査器は変更していない。型検査込みビルド、Oxlint、模擬 Codex・模擬 Git 境界での統合回帰、配送・送信待ち・内容検査、専用 Headless Shell での模擬ホームの選択・取消・依頼・自然文送信を確認。実アカウント、実 Electron IPC、実 Git 更新は未検証。
+
+## 101. #75 Setup と Workspace の npm 依存導入（2026-12-12、部分）
+
+- Orca の effective-hook-config.ts、worker-worktree-creation.ts は Setup の実行方針と完了を扱い、worker-terminal-redaction.ts は端末出力から特定形式の機密値を伏せる。Manta では #70 の隔離要件により実行前のファイル検査と実行中の Seatbelt を併用する。
+- npm 本体のパーサー2ファイルと、現行ロックで名前が機密規則に衝突する配布物をパスの先頭・末尾まで照合する。例外は作業ルート直下の指定パスに限り、外部読取先とキャッシュには適用しない。機密値を含む既存コード、リンク先、同名ディレクトリの別ファイルは引き続き検査する。ルートの package-lock.json は SHA-512 integrity 内で偶然一致した混在大小文字の ASIA を区別し、正規の AWS ID は保護する。src/main/keychain.ts はビルド用に読取のみ許可し、同梱の root_certs.keychain のデータ読取は拒否する。依存更新時は npm の終了コードと TAR_ENTRY_ERROR の両方を確認する。
+- DNS は外側で成功、内側で ENOTFOUND を再現。Setup だけ mDNSResponder への接続と /var 自体のメタデータ参照を許可する。Homebrew Node の既定 CA 読取が隔離下で失敗するため、Node 同梱の公開 CA で TLS を検証する。Workspace は引き続き通信禁止。
+- macOS、Homebrew Node 26.15.0、npm 11.21.3。専用一時コピーの実 Setup ランナーで空キャッシュと再実行の npm ci --no-audit --no-fund が各636件＋prepare の integration-runtime 3件、展開拒否0件、両ロック不変。Setup と Workspace MCP の各 Seatbelt 内で型検査込み npm run build が成功。MANTA_TEST_SEATBELT=1 で worktree-setup.test.cjs と opencode-workspace.test.cjs の18件、変更5ファイルの Oxlint --deny-warnings が通過。登録設定、稼働アプリでの実アカウント派遣、GUI は未検証。

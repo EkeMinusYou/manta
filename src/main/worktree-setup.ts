@@ -172,6 +172,9 @@ const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) =>
       'XDG_CACHE_HOME=' + join(cacheHome, '.cache'),
       'npm_config_cache=' + join(cacheHome, '.npm'),
       'OPENSSL_CONF=/dev/null',
+      // Homebrew Node otherwise needs a host PEM outside the sandbox.
+      // Keep TLS verification enabled with Node's bundled public roots.
+      'NODE_OPTIONS=--use-bundled-ca',
       '/usr/bin/sandbox-exec',
       '-D', 'ROOT=' + workdir,
       '-D', 'TEMP=' + scratch,

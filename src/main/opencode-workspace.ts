@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, wr
 import { homedir, tmpdir } from 'node:os'
 import { join, parse, relative, isAbsolute } from 'node:path'
 import { goEnv } from './opencode-go'
-import { externalReadGuards, externalWriteDenies, seatbeltProfile, workspacePathGuards } from './seatbelt-profile'
+import { dependencyPath, externalReadGuards, externalWriteDenies, seatbeltProfile, workspacePathGuards } from './seatbelt-profile'
 
 // The model process never grants a built-in tool. Its sole MCP server and
 // every descendant start inside Seatbelt, without the provider environment.
@@ -18,6 +18,7 @@ const server = String.raw`
 const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process')
 const root = process.argv[1], base = process.argv[2], exts = process.argv.slice(3)
 process.chdir(root)
+const dependencyPath = new RegExp(${JSON.stringify(dependencyPath.source)})
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
   write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[]
@@ -50,6 +51,7 @@ function call(name,a) {
   for(const part of path.relative(home,file).split('/').filter(Boolean)) {
     parent=path.join(parent,part)
     if(fs.lstatSync(parent,{throwIfNoEntry:false})?.isSymbolicLink()) throw Error('Link refused')
+    if(!external && dependencyPath.test(path.relative(root,parent))) continue
     if(/^\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|claude|codex|kube|azure)/.test(part) ||
       /(secret|credential|password|passwd|api[-_]?key|private[-_]?key|service[-_]?account|kubeconfig|keychain|\.pem$|\.p12$|\.pfx$|\.key$|\.jks$|\.kdbx$|\.env($|\.))/i.test(part) ||
       /^(id_(rsa|ecdsa|ed25519|dsa)|auth\.json)$/.test(part)) throw Error('Protected path')

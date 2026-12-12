@@ -292,3 +292,66 @@ test('suggestions require a bounded regular manifest and reject links', async t 
   fs.symlinkSync(external,join(projectPath,'package-lock.json'))
   assert.equal((await inspect()).status,'none')
 })
+
+test('Setup permits npm code but denies credentials, links and package lookalikes',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, async t=>{
+  const {dir,setup,extDir}=fixture(t)
+  const {workdir,gitDir}=linkedWorktree(join(dir,'npm'))
+  const fixtureFile=(name,text)=>{
+    const path=join(workdir,name)
+    fs.mkdirSync(require('node:path').dirname(path),{recursive:true})
+    fs.writeFileSync(path,text)
+  }
+  fixtureFile('package.json',JSON.stringify({name:'example',version:'1.0.0'}))
+  fixtureFile('package-lock.json',JSON.stringify({name:'example',version:'1.0.0',lockfileVersion:3,
+    packages:{'':{name:'example',version:'1.0.0'}}}))
+  fixtureFile('src/main/keychain.ts','export {}')
+  fixtureFile('src/main/keychain.ts.bak','dummy')
+  fixtureFile('session-token.json','dummy')
+  fixtureFile('tokenize.js','dummy')
+  fixtureFile('other/node_modules/js-tokens/index.js','dummy')
+  fs.symlinkSync(join(extDir,'doc.md'),join(workdir,'alias'))
+  const command=[
+    'npm ci --no-audit --no-fund',
+    'cat src/main/keychain.ts',
+    'if echo bad >> src/main/keychain.ts; then exit 51; fi',
+    'mkdir -p node_modules/js-tokens node_modules/@radix-ui/react-password-toggle-field/dist',
+    'mkdir -p node_modules/app-builder-lib/certs',
+    'echo dummy > node_modules/app-builder-lib/certs/root_certs.keychain',
+    'if cat node_modules/app-builder-lib/certs/root_certs.keychain; then exit 55; fi',
+    'echo ok > node_modules/js-tokens/index.js',
+    'echo ok > node_modules/@radix-ui/react-password-toggle-field/dist/index.js',
+    'for file in alias session-token.json tokenize.js src/main/keychain.ts.bak other/node_modules/js-tokens/index.js; do if cat "$file"; then exit 52; fi; done',
+    'for file in .env token.json password.txt secret.js id_rsa; do if echo bad > "node_modules/js-tokens/$file"; then exit 53; fi; done',
+    'if ln package.json node_modules/js-tokens/LICENSE; then exit 54; fi'
+  ].join('\n')
+  await setup.ensureWorktreeSetup({ref:'demo',setupCommand:command},workdir,{verifiedDir:gitDir})
+  assert.equal(fs.readFileSync(join(workdir,'node_modules/js-tokens/index.js'),'utf8'),'ok\n')
+  assert.equal(fs.readFileSync(join(workdir,'src/main/keychain.ts'),'utf8'),'export {}')
+})
+
+test('Lockfile integrity matches do not suppress credential checks in shipped modules or lockfields',t=>{
+  const {dir}=fixture(t)
+  const {workspacePathGuards}=require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/seatbelt-profile.ts')
+  const target=join(dir,'node_modules/js-tokens')
+  fs.mkdirSync(target,{recursive:true})
+  const lock=join(dir,'package-lock.json')
+  const digest='  "integrity": "sha512-'+('a'.repeat(5)+'ASiA'+'d'.repeat(77))+'=="'
+  fs.writeFileSync(lock,'{\n'+digest+'\n}')
+  const guarded=()=>{
+    const files=new Set()
+    workspacePathGuards([dir],files)
+    return files
+  }
+  assert.equal(guarded().has(lock),false)
+  fs.writeFileSync(lock,'{\n'+digest+',\n"extra":"ghp_'+'X'.repeat(29)+'"\n}')
+  const code=join(target,'index.js')
+  fs.writeFileSync(code,'ghp_'+'X'.repeat(29))
+  const files=guarded()
+  assert.ok(files.has(lock))
+  assert.ok(files.has(code))
+  fs.writeFileSync(lock,digest.replace('ASiA'+'d'.repeat(16),'ASIA'+'D'.repeat(16)))
+  assert.ok(guarded().has(lock))
+  fs.writeFileSync(code,Buffer.from([0,1,2]))
+  assert.ok(guarded().has(code))
+})

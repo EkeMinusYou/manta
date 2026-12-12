@@ -39,6 +39,48 @@ export function externalWriteDenies(count: number): string[] {
   return guards
 }
 
+// Only these shipped paths collide with the name filters. Anchor both ends
+// relative to ROOT, never a cache, an external read root or an arbitrary
+// node_modules subtree. A directory match grants nothing to its children.
+const moduleSuffix = '[.](d[.])?m?[jt]s([.]map)?'
+const field = '(one-time-password-field|password-toggle-field)'
+const metadata = '(package[.]json|LICENSE|license|README[.]md|readme[.]md|CHANGELOG[.]md)'
+const sdk = '@anthropic-ai/sdk/(src/)?'
+const organization = sdk + 'resources/(beta/)?organization/'
+const github = [
+  '(@anthropic-ai/sdk|@ungap/structured-clone|(@electron/(asar|universal)|dir-compare|filelist|glob)/node_modules/balanced-match|',
+  'call-bind-apply-helpers|call-bound|define-data-property|define-properties|dunder-proto|es-define-property|es-errors|es-object-atoms|',
+  'fast-uri|function-bind|get-intrinsic|get-proto|gopd|has-property-descriptors|has-symbols|has-tostringtag|hasown|json-schema-traverse|math-intrinsics|minimist|object-inspect|plist|pump|qs|side-channel(-list|-map|-weakmap)?|sumchecker|zod-to-json-schema)'
+].join('')
+const dependencyPatterns = [
+  '(js-tokens|(comma|space)-separated-tokens)(/(' + metadata + '|index' + moduleSuffix + '))?',
+  'micromark-util-subtokenize(/(' + metadata + '|dev|(dev/)?(lib|index' + moduleSuffix + '|lib/splice-buffer' + moduleSuffix + ')))?',
+  '@radix-ui/react-' + field + '(/(' + metadata + '|dist|src|(src|dist)/index' + moduleSuffix + '|src/' + field + '([.]test)?[.]tsx))?',
+  'radix-ui/(src|dist)/unstable/' + field + moduleSuffix,
+  sdk + '(core|lib|resources/beta/vaults)/credentials' + moduleSuffix,
+  sdk + 'lib/credentials(/(credential-chain|identity-token|oidc-federation|token-cache|types|user-oauth)' + moduleSuffix + ')?',
+  organization + '(api-keys|(workspaces/)?service-accounts|service-accounts/(index|service-accounts|workspaces))' + moduleSuffix,
+  organization + 'service-accounts',
+  '(@babel/generator/lib/token-map|@modelcontextprotocol/sdk/dist/(cjs|esm)/server/auth/handlers/token|caniuse-lite/data/features/(credential-management|passwordrules)|jose/dist/(types|webapi)/key/generate_secret)' + moduleSuffix,
+  '(micromark/(dev/)?lib/create-tokenizer|postcss/lib/tokenize|typescript/dist/enums/tokenFlags([.]enum)?|yargs-parser/build/lib/tokenize-arg-string)' + moduleSuffix,
+  'oniguruma-parser/dist/tokenizer(/tokenize' + moduleSuffix + ')?',
+  '(electron-publish/out/s3/awsCredentials|(electron-updater/node_modules/)?builder-util-runtime/out/CancellationToken)' + moduleSuffix,
+  '@modelcontextprotocol/sdk/dist/(cjs|esm)/examples/client/simpleClientCredentials' + moduleSuffix,
+  'node-gyp/gyp/pylib/packaging/_tokenizer[.]py',
+  'app-builder-lib/certs/root_certs[.]keychain',
+  '(fast-uri|sprintf-js/dist|unzipper)/[.]gitattributes',
+  '(sanitize-filename|truncate-utf8-bytes|utf8-byte-length)/[.]gitmodules',
+  '(node-gyp/node_modules/)?undici/lib/llhttp/[.]gitkeep',
+  github + '/[.]github(/(workflows(/(build|ci|lock-threads|node[.]js|package-manager-ci|publish|release)[.]yml)?|CR_logotype-full-color[.]png|FUNDING[.]yml|SECURITY[.]md|THREAT_MODEL[.]md|dependabot[.]yml|logo[.]svg))?'
+]
+export const dependencyPath = new RegExp('^node_modules/(' + dependencyPatterns.join('|') + ')$')
+
+// These are predicates on the deny rule, not late allows. Link, content,
+// external-write and host-record guards remain unconditional.
+const exceptions = dependencyPatterns.map(pattern =>
+  `(require-not (regex (string-append "^" (regex-quote (param "ROOT")) "/node_modules/${pattern}$")))`
+).join('\n    ')
+
 export function seatbeltProfile(options: SeatbeltProfileOptions = {}): string {
   return String.raw`(version 1)
 (deny default)
@@ -57,14 +99,23 @@ export function seatbeltProfile(options: SeatbeltProfileOptions = {}): string {
 (allow file-read* (subpath (param "BASE")))
 ${options.readGuards ?? ''}${options.cacheWrite ? '(allow file-read* file-write* file-map-executable\n  (subpath (param "CACHE")))\n' : ''}(deny file-write* (literal (param "ROOT")))
 (deny file-read* file-write* file-map-executable
-  (regex #"/\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)")
-  (regex #"/[^/]*(secret|credential|password|token|private[-_]?key|\.env|\.pem|\.p12|\.pfx|\.key|\.jks|\.kdbx)")
-  (regex #"/(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)"))
+  (require-all
+    (require-any
+      (regex #"/\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)")
+      (regex #"/[^/]*(secret|credential|password|token|private[-_]?key|\.env|\.pem|\.p12|\.pfx|\.key|\.jks|\.kdbx)")
+      (regex #"/(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)")
+      (regex #"/(api[-_]?key|service[-_]?account|keychain|kubeconfig|passwd|oauth|\.local/|\.manta/[^/]+/accounts/)")
+      (regex #"/[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(/|$)"))
+    (require-not (regex #"^/opt/homebrew/lib/node_modules/npm/node_modules/postcss-selector-parser/dist/(tokenize|tokenTypes)[.]js$"))
+    (require-not (literal (string-append (param "ROOT") "/src/main/keychain.ts")))
+    ${exceptions}))
+; The TypeScript adapter stays read-only and subject to the content guards.
+; npm may unpack the bundled cert store but cannot read keychain data.
+(deny file-write* (literal (string-append (param "ROOT") "/src/main/keychain.ts")))
+(deny file-read-data file-map-executable (literal (string-append (param "ROOT") "/node_modules/app-builder-lib/certs/root_certs.keychain")))
 (deny file-link)
-${options.allowNetwork ? '(allow network-outbound (remote ip "*:*"))' : '(deny network*)'}
-${options.allowSymlinkCreate ? '' : '(deny file-write-create (vnode-type SYMLINK))\n'}(deny file-read* file-write* file-map-executable
-  (regex #"/(api[-_]?key|service[-_]?account|keychain|kubeconfig|passwd|oauth|\.local/|\.manta/[^/]+/accounts/)")
-  (regex #"/[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(/|$)"))
+${options.allowNetwork ? '(allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))\n(allow file-read-metadata (literal "/var"))' : '(deny network*)'}
+${options.allowSymlinkCreate ? '' : '(deny file-write-create (vnode-type SYMLINK))\n'}
 (deny file-read* file-write* file-map-executable
   (subpath (string-append (param "ROOT") "/.manta")))
 `
@@ -72,20 +123,28 @@ ${options.allowSymlinkCreate ? '' : '(deny file-write-create (vnode-type SYMLINK
 
 // Protect recognizable keys even under an ordinary filename. Inspect small
 // regular files only, without following links. Never put contents in argv.
-function hasKey(file: string): boolean {
+function hasKey(file: string, root: string, code: boolean): boolean {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(file) !== file) throw new Error()
     const bytes = readFileSync(fd)
-    return !bytes.includes(0) &&
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}/i.test(bytes.toString())
+    if (bytes.includes(0)) return code
+    // A base64 SHA-512 digest in the npm lock can contain an incidental
+    // case-insensitive "ASIA" match. Keep scanning every other field.
+    const raw = bytes.toString()
+    // Never suppress a canonical AWS identifier, even in a digest.
+    if (/(?:AKIA|ASIA)[A-Z0-9]{16}/.test(raw)) return true
+    const text = file === join(root, 'package-lock.json')
+      ? raw.replace(/^ *"integrity": "sha512-[A-Za-z0-9+/]{86}==",?$/gm, '')
+      : raw
+    return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}/i.test(text)
   } finally {
     closeSync(fd)
   }
 }
 
-function checkTree(path: string, device: number, protectedFiles: Set<string>, scan = true): void {
+function checkTree(path: string, device: number, protectedFiles: Set<string>, root: string, scan = true): void {
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const file = join(path, entry.name)
     if (protectedFiles.has(file)) continue
@@ -93,14 +152,20 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, sc
     if (stat.dev !== device || (!stat.isSymbolicLink() && !stat.isDirectory() &&
         (!stat.isFile() || stat.nlink !== 1))) throw new Error('Unsafe workspace')
     // Mirror the case-sensitive Seatbelt rules for existing mixed-case names.
-    if (/^(?:\.(?:env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json$)|secret|credential|password|api[-_]?key|\.(?:pem|key|pfx|p12)$/i.test(entry.name)) {
+    const relative = root ? file.slice(root.length + 1) : ''
+    const shipped = dependencyPath.test(relative)
+    const code = shipped || relative === 'src/main/keychain.ts'
+    if (!shipped && /^(?:\.(?:env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json$)|secret|credential|password|token|api[-_]?key|\.(?:pem|key|pfx|p12)$/i.test(entry.name)) {
       protectedFiles.add(file)
       continue
     }
     if (stat.isDirectory()) {
-      checkTree(file, device, protectedFiles, scan && entry.name !== 'node_modules')
-    } else if (scan && stat.isFile() && stat.size <= 1024 * 1024 && hasKey(file)) {
-      protectedFiles.add(file)
+      checkTree(file, device, protectedFiles, root, scan && entry.name !== 'node_modules')
+    } else if ((scan || shipped) && stat.isFile() &&
+               relative !== 'node_modules/app-builder-lib/certs/root_certs.keychain') {
+      if (stat.size > 1024 * 1024 ? code : hasKey(file, root, code && !relative.endsWith('.png'))) {
+        protectedFiles.add(file)
+      }
     }
   }
 }
@@ -108,7 +173,7 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, sc
 // Both networked Setup and the offline tools must check aliases and
 // deny recognized credentials before starting any process.
 export function workspacePathGuards(roots: string[], protectedFiles = new Set<string>()) {
-  for (const path of roots) checkTree(path, lstatSync(path).dev, protectedFiles)
+  for (const path of roots) checkTree(path, lstatSync(path).dev, protectedFiles, path === roots[0] ? path : '')
   const parameters: string[] = []
   const guards: string[] = []
   const parents = new Set<string>()
