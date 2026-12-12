@@ -9,12 +9,15 @@ import { after, test } from 'node:test'
 import { promisify } from 'node:util'
 import { rolldown } from 'rolldown'
 
-const home = mkdtempSync(join(process.cwd(), '.wake-test-'))
+// Keep the Unix socket short, but resolve bundled dependencies from the repo.
+const home = mkdtempSync('/tmp/manta-wake-')
+const bundleDir = mkdtempSync(join(process.cwd(), '.wake-test-'))
 const originalHome = process.env.MANTA_HOME
 process.env.MANTA_HOME = home
 after(() => {
   if (originalHome === undefined) delete process.env.MANTA_HOME
   else process.env.MANTA_HOME = originalHome
+  rmSync(bundleDir, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })
 const bundle = await rolldown({
@@ -22,11 +25,11 @@ const bundle = await rolldown({
   platform: 'node',
   external: ['electron', '@anthropic-ai/claude-agent-sdk']
 })
-await bundle.write({ dir: home, format: 'cjs', entryFileNames: '[name].cjs' })
+await bundle.write({ dir: bundleDir, format: 'cjs', entryFileNames: '[name].cjs' })
 await bundle.close()
-const { SessionManager } = (await import(join(home, 'sessions.cjs'))).default
-const { workerWakeText } = (await import(join(home, 'workers.cjs'))).default
-const { loadSendQueue, loadJournal } = (await import(join(home, 'journal.cjs'))).default
+const { SessionManager } = (await import(join(bundleDir, 'sessions.cjs'))).default
+const { workerWakeText } = (await import(join(bundleDir, 'workers.cjs'))).default
+const { loadSendQueue, loadJournal } = (await import(join(bundleDir, 'journal.cjs'))).default
 const worker = { id: 'wk', workerName: 'default' }
 
 function fixture(name) {

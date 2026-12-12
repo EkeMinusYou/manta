@@ -732,6 +732,7 @@ export interface ProviderSessionState {
    * know is simply forgotten on the next session open).
    */
   agyConversationId?: string
+  goSessionId?: string
   /**
    * A legacy side chat's fork seed (batch AG, AE #5): the HOME
    * conversation's provider session this chat branches from. The
@@ -772,6 +773,9 @@ export function loadProviderSession(
     }
     if (typeof parsed['codexThreadId'] === 'string' && parsed['codexThreadId']) {
       state.codexThreadId = parsed['codexThreadId']
+    }
+    if (typeof parsed['goSessionId'] === 'string' && parsed['goSessionId']) {
+      state.goSessionId = parsed['goSessionId']
     }
     if (typeof parsed['agyConversationId'] === 'string' && parsed['agyConversationId']) {
       state.agyConversationId = parsed['agyConversationId']
@@ -869,7 +873,7 @@ export interface PendingContinue {
 
 export type SendQueueEvent =
   | { kind: 'queued'; message: PersistedQueuedMessage }
-  | { kind: 'combined'; id: string; ids: string[]; pending: boolean }
+  | { kind: 'sending' | 'refused'; id: string }
   | { kind: 'handed-over'; id: string }
   | { kind: 'removed'; id: string }
   /** In-place edit of a waiting message's text (batch F, Orca's queue edit). */
@@ -911,16 +915,14 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
     if (event.message.attachments && event.message.attachments.length > 0) {
       row['attachments'] = event.message.attachments
     }
-  } else if (event.kind === 'combined') {
-    row['id'] = event.id
-    row['ids'] = event.ids
-    row['pending'] = event.pending
   } else if (event.kind === 'edited') {
     row['id'] = event.id
     row['text'] = event.text
   } else if (event.kind === 'reordered') {
     row['ids'] = event.ids
   } else if (
+    event.kind === 'sending' ||
+    event.kind === 'refused' ||
     event.kind === 'handed-over' ||
     event.kind === 'removed' ||
     event.kind === 'continue-fired' ||
@@ -936,9 +938,8 @@ export function appendQueueEvent(botName: string, event: SendQueueEvent): void {
   appendFileSync(queuePath(botName), JSON.stringify(row) + '\n')
 }
 
-/** Replay and live delivery use the same one-row replacement. Never remove
- * the inputs one by one before the combined message is durable. */
-export function combineQueuedMessages(
+/** Replay legacy combined entries exactly as originally submitted. */
+function combineQueuedMessages(
   queue: PersistedQueuedMessage[], ids: string[], id: string
 ): { queue: PersistedQueuedMessage[]; message: PersistedQueuedMessage } | null {
   const selected = new Set(ids)
@@ -1098,6 +1099,12 @@ export function loadSendQueue(
         result.items.push(message)
         break
       }
+      case 'sending':
+        pendingBatch = id
+        break
+      case 'refused':
+        if (pendingBatch === id) pendingBatch = undefined
+        break
       case 'combined': {
         const ids = parsed['ids']
         if (!id || !Array.isArray(ids) || !ids.every((value) => typeof value === 'string')) break
@@ -1241,6 +1248,10 @@ export function saveProviderSession(
     if (patch.agyConversationId) next.agyConversationId = patch.agyConversationId
     else delete next.agyConversationId
   }
+  if ('goSessionId' in patch) {
+    if (patch.goSessionId) next.goSessionId = patch.goSessionId
+    else delete next.goSessionId
+  }
   if ('forkFromClaudeSessionId' in patch) {
     if (patch.forkFromClaudeSessionId) {
       next.forkFromClaudeSessionId = patch.forkFromClaudeSessionId
@@ -1286,6 +1297,7 @@ export function archiveConversation(botName: string): string | null {
   saveProviderSession(botName, {
     claudeSessionId: undefined,
     codexThreadId: undefined,
+    goSessionId: undefined,
     agyConversationId: undefined
   })
   return archived ? stamp : null

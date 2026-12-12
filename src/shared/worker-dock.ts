@@ -32,6 +32,7 @@ export interface WorkerDockWorkerView {
   lastTaskStatus?: 'running' | 'done' | 'failed'
   /** The latest dispatch's brief, the row's title when present. */
   lastTaskText?: string
+  approvalMode?: import('../main/workers').WorkerSummary['approvalMode']
   /** Owner briefs queued behind a running task. */
   queuedBriefs: number
   /** A prompt (approval or question) is parked with the owner. */
@@ -134,7 +135,9 @@ export function workerDockChipLabel(
       label =
         attention === summary.total
           ? t('{count} 件の対応待ち', { count: attention })
-          : `${t('{count} 件の対応待ち', { count: attention })} · ${t('{count} 件のワーカー', { count: summary.total })}`
+          : `${t('{count} 件の対応待ち', { count: attention })} · ${summary.running
+              ? t('実行中 {count} 件', { count: summary.running })
+              : t('{count} 件のワーカー', { count: summary.total })}`
     } else if (summary.running > 0) {
       label = t('実行中 {count} 件', { count: summary.running })
     } else {
@@ -199,6 +202,8 @@ export function workerDockGroups(
   const own: WorkerDockWorkerView[] = []
   const elsewhereByKey = new Map<string, { running: number; latest: string }>()
   for (const view of views) {
+    // Settled instances remain addressable in worker history.
+    if (workerDockGlyphOf(view) === 'done') continue
     const key = workerParentKey(view.chat, known)
     if (key === currentKey) {
       own.push(view)

@@ -1,3 +1,4 @@
+import { GO_MODELS } from './opencode-go'
 /**
  * Model catalogs and the shapes live model lists take (batch F,
  * reworked in batch M).
@@ -206,6 +207,7 @@ export const CODEX_MODELS: ModelOption[] = [
 ]
 
 export function catalogModels(agent: string): ModelOption[] {
+  if (agent === 'opencode-go') return GO_MODELS
   if (agent === 'claude-code') return CLAUDE_MODELS
   if (agent === 'codex') return CODEX_MODELS
   return []

@@ -57,7 +57,7 @@ const USAGE = `Usage:
   manta orchestration automation-run --id <id>
       <trigger> is exactly one of: --every <minutes> | --daily <HH:MM> | --weekdays <HH:MM> |
       --weekly <0-6> --time <HH:MM> | --once-at <ISO datetime> | --in <minutes> | --expr <expression>
-  manta bot propose --name <bot-name> [--purpose <text>] [--agent claude-code|codex|antigravity] [--account <account-name>] [--permission <mode>]
+  manta bot propose --name <bot-name> [--purpose <text>] [--agent claude-code|codex|antigravity|opencode-go] [--account <account-name>] [--permission <mode>]
   manta bot import-sources
   manta bot import-read --path <path>
   manta bot import-plan --file <plan.json>

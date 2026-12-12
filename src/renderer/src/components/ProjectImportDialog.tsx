@@ -14,9 +14,8 @@
  * registry is path-keyed and bulk imports routinely carry duplicate
  * folder names, where Orca's path-context display labels would be
  * ambiguous. Imported entries are ordinary registry entries; the
- * dialog never binds them to any bot itself — both callers (the
- * host page, a bot's project section) just refresh the registry
- * lists, and binding is the bot page picker's job (batch BX).
+ * host page refreshes the registry without binding any bot.
+ * Bot settings choose a single folder separately (BENCHMARK §91).
  */
 import type React from 'react'
 import { useCallback, useEffect, useState } from 'react'

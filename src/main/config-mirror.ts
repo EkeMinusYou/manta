@@ -88,6 +88,7 @@ const MIRROR_SETS: Record<AgentKind, MirrorEntry[]> = {
     { name: 'agents', kind: 'dir' },
     { name: 'skills', kind: 'dir' }
   ],
+  'opencode-go': [],
   antigravity: [{ name: 'GEMINI.md', kind: 'file' }]
 }
 
@@ -104,6 +105,8 @@ export function realConfigHome(provider: AgentKind): string {
       return process.env['CLAUDE_CONFIG_DIR'] ?? join(homedir(), '.claude')
     case 'codex':
       return process.env['CODEX_HOME'] ?? join(homedir(), '.codex')
+    case 'opencode-go':
+      return join(homedir(), '.config', 'opencode')
     case 'antigravity':
       return join(homedir(), '.gemini')
   }

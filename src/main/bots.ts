@@ -1,3 +1,5 @@
+import { validWorkerLimit, type WorkerLimit } from '../shared/worker-limits'
+import { isGoModel } from './opencode-go'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -24,7 +26,7 @@ import {
 } from './accounts'
 import type { AccountIdentity, LoginStatus } from './auth'
 
-export type AgentKind = 'claude-code' | 'codex' | 'antigravity'
+export type AgentKind = 'claude-code' | 'codex' | 'antigravity' | 'opencode-go'
 
 /**
  * The permission model lives in permission-modes.ts (Orca's four
@@ -314,6 +316,8 @@ export interface BotDefinition {
    */
   boundProjectSecretGrants: string[]
   workers: WorkerDefinition[]
+  maxConcurrentWorkers?: number
+  maxWorkerDepth?: number
   /**
    * The bot's own MCP servers (batch K, G11 — Orca's bot Tools,
    * `BotToolServer`): servers this bot alone carries, beside whatever
@@ -721,6 +725,21 @@ function writeBot(bot: BotDefinition): void {
   invalidateBotRegistry()
 }
 
+/** Only the desktop settings IPC can change these. Patch one field so
+ * resetting depth cannot replace a concurrent edit to the other limit. */
+export function updateBotWorkerLimit(id: string, key: WorkerLimit, value: number | null): BotDefinition {
+  if (key !== 'maxConcurrentWorkers' && key !== 'maxWorkerDepth') throw new Error('Unknown worker limit')
+  const bot = getBotById(id)
+  if (!bot) throw new Error('Unknown bot')
+  if (value === null) delete bot[key]
+  else {
+    if (!validWorkerLimit(key, value)) throw new Error('Invalid worker limit')
+    bot[key] = value
+  }
+  writeBot(bot)
+  return bot
+}
+
 /**
  * One-time migration for bots created before accounts became first-class:
  * a bot without an `account` field gets an account named after itself under
@@ -783,7 +802,7 @@ function readBotFolder(folder: string): BotDefinition | null {
     if (
       parsed.agent !== 'claude-code' &&
       parsed.agent !== 'codex' &&
-      parsed.agent !== 'antigravity'
+      parsed.agent !== 'antigravity' && parsed.agent !== 'opencode-go'
     ) {
       return null
     }
@@ -791,9 +810,12 @@ function readBotFolder(folder: string): BotDefinition | null {
     // value migrates ('full' → 'full-access'); anything unusable
     // reads as 'own' — Orca's bot default, "same as chats" — rather
     // than inventing a grant the record never named.
+    if (parsed.agent === 'opencode-go') parsed.permissionMode = 'ask'
     if (!isPermissionChoice(parsed.permissionMode)) {
       parsed.permissionMode = migrateLegacyPermissionMode(parsed.permissionMode) ?? 'own'
     }
+    if (!validWorkerLimit('maxConcurrentWorkers', parsed.maxConcurrentWorkers)) delete parsed.maxConcurrentWorkers
+    if (!validWorkerLimit('maxWorkerDepth', parsed.maxWorkerDepth)) delete parsed.maxWorkerDepth
     if (!isBotAvatarValue(parsed.avatar)) parsed.avatar = null
     if (typeof parsed.purpose !== 'string' || !parsed.purpose) parsed.purpose = null
     if (typeof parsed.sortOrder !== 'number' || !Number.isFinite(parsed.sortOrder)) {
@@ -1076,6 +1098,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
   // after the owner hit it as a dead end (2026-12-07). The account
   // record is still created explicitly, here, before the bot that
   // references it; only the naming moved from the owner to the app.
+  const model = validateModelId(input.model, input.agent)
   let accountName = input.account
   if (accountName !== undefined && !isValidAccountName(accountName)) {
     throw new Error(
@@ -1130,13 +1153,13 @@ export function createBot(input: CreateBotInput): BotDefinition {
     folder,
     agent: input.agent,
     ...(importedFrom ? { importedFrom } : {}),
-    permissionMode: isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
+    permissionMode: input.agent === 'opencode-go' ? 'ask' : isPermissionChoice(input.permissionMode) ? input.permissionMode : 'own',
     notifications: { ...DEFAULT_BOT_NOTIFICATIONS },
     notificationsMuted: false,
     account: accountName,
     // The creation dialog's model choice (G14); absent/null keeps
     // the agent's own default, as Orca's creation does.
-    model: validateModelId(input.model),
+    model,
     // The record's starting effort (batch M); absent/null keeps the
     // model's own default effort.
     effort: validateEffortId(input.effort),
@@ -1184,7 +1207,7 @@ export function createBot(input: CreateBotInput): BotDefinition {
   // history play that role). Daily files a bot already wrote stay
   // where they are; they are the bot's own notes.
   writeBotHomePointers(bot)
-  if (bot.agent === 'codex' || bot.agent === 'antigravity') {
+  if (bot.agent !== 'claude-code') {
     writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))
   }
   ensureCliLauncher(bot)
@@ -1260,7 +1283,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
     const name = entry['name']
     const agent = entry['agent']
     if (typeof name !== 'string' || !isValidWorkerName(name)) continue
-    if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'antigravity') continue
+    if (agent !== 'claude-code' && agent !== 'codex' && agent !== 'antigravity' && agent !== 'opencode-go') continue
     if (workers.some((worker) => worker.name === name)) continue
     const account = entry['account']
     const model = entry['model']
@@ -1270,7 +1293,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
       agent,
       account: typeof account === 'string' && account ? account : bot.account,
       model: typeof model === 'string' && model ? model : null,
-      permissionMode: migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
+      permissionMode: agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
       placement:
         placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
           ? placement
@@ -1285,12 +1308,10 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
  * name a registry project — a bot can only ever bind to a project
  * the host has registered (projects.ts). Registration itself
  * (paths, env, secrets) is edited on the registry, never here.
- * Grants are left as they stand: they are names, matched against
- * the bound project's declarations at resolution, so a grant for a
- * name the new project does not declare is simply inert (Orca
- * keeps projectSecretGrants the same way). Callers should drop the
- * bot's live sessions afterwards: the binding is a launch-time
- * fact (env, skills listing), so the next turn must relaunch.
+ * As in Orca's BotProjectBindingGroup, permissions for one project's
+ * secrets must not authorize identically named secrets in another.
+ * Drop live sessions afterwards so the next turn picks up the
+ * new environment and skills.
  */
 export function updateBotBoundProject(
   name: string,
@@ -1301,6 +1322,7 @@ export function updateBotBoundProject(
   if (ref !== null && !getProject(ref)) {
     throw new Error(`Unknown project: ${ref}`)
   }
+  if (bot.boundProject !== ref) bot.boundProjectSecretGrants = []
   bot.boundProject = ref
   writeBot(bot)
   return bot
@@ -1340,8 +1362,11 @@ export function updateBotBoundProjectGrants(
 }
 
 /** Validate a model id the way bot models are validated; null means default. */
-export function validateModelId(model: string | null | undefined): string | null {
+export function validateModelId(model: string | null | undefined, agent?: AgentKind): string | null {
   const trimmed = typeof model === 'string' ? model.trim() : ''
+  if (agent === 'opencode-go' && trimmed && !isGoModel(trimmed)) {
+    throw new Error('OpenCode Go requires opencode-go/<model-id>')
+  }
   if (trimmed && (trimmed.length > 200 || /[\s\u0000-\u001f\u007f]/.test(trimmed))) {
     throw new Error(
       'Invalid model id: use the id exactly as the provider names it (no spaces, up to 200 characters), or leave it empty for the default'
@@ -1383,7 +1408,7 @@ export function updateBotWorkers(
     if (
       entry.agent !== 'claude-code' &&
       entry.agent !== 'codex' &&
-      entry.agent !== 'antigravity'
+      entry.agent !== 'antigravity' && entry.agent !== 'opencode-go'
     ) {
       throw new Error(`Unknown agent for worker ${entry.name}: ${String(entry.agent)}`)
     }
@@ -1394,8 +1419,8 @@ export function updateBotWorkers(
       name: entry.name,
       agent: entry.agent,
       account: entry.account,
-      model: validateModelId(entry.model),
-      permissionMode: migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
+      model: validateModelId(entry.model, entry.agent),
+      permissionMode: entry.agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
       placement:
         entry.placement === 'current' ||
         entry.placement === 'new-child' ||
@@ -1492,7 +1517,7 @@ export function updateBotDisabledSkills(
 export function updateBotModel(name: string, model: string | null): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  bot.model = validateModelId(model)
+  bot.model = validateModelId(model, bot.agent)
   writeBot(bot)
   return bot
 }
@@ -1552,7 +1577,7 @@ export function updateBotPermissionMode(
 ): BotDefinition {
   const bot = readBot(name)
   if (!bot) throw new Error(`Unknown bot: ${name}`)
-  bot.permissionMode = isPermissionChoice(choice) ? choice : 'own'
+  bot.permissionMode = bot.agent === 'opencode-go' ? 'ask' : isPermissionChoice(choice) ? choice : 'own'
   writeBot(bot)
   return bot
 }
@@ -1832,7 +1857,7 @@ export function renameBot(oldName: string, newName: string): BotDefinition {
     // the session rewrites it at spawn, so dropping the stale one is
     // enough).
     writeBotHomePointers(bot)
-    if (bot.agent === 'codex' || bot.agent === 'antigravity') {
+    if (bot.agent !== 'claude-code') {
       writeFileSync(join(dir, 'AGENTS.md'), botAgentsPointer(bot))
     }
     if (bot.agent === 'antigravity') {

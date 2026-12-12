@@ -30,7 +30,8 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { accountEnv } from './accounts'
+import { GO_DEFAULT, goListing, isGoModel } from './opencode-go'
+import { accountDir, accountEnv } from './accounts'
 import { AcpPeer } from './acp'
 import { resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychainSync } from './agy-keychain'
@@ -250,6 +251,11 @@ async function probeAgyModels(account: string): Promise<ModelOption[] | null> {
 }
 
 async function probe(provider: AgentKind, account: string): Promise<ResolvedModels> {
+  if (provider === 'opencode-go') {
+    const lines = await goListing(accountDir(provider, account), ['models'])
+    const models = lines.filter(isGoModel).map(id => ({ id, label: id, isDefault: id === GO_DEFAULT }))
+    return { models, source: models.length ? 'live' : 'session', probedAt: Date.now() }
+  }
   if (provider === 'antigravity') {
     const live = await probeAgyModels(account)
     if (live) return { models: live, source: 'live', probedAt: Date.now() }

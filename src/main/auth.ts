@@ -1,3 +1,4 @@
+import { goSignedIn } from './opencode-go'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { accountDir, listAccounts } from './accounts'
@@ -251,6 +252,8 @@ export async function getLoginStatus(
       return claudeStatus(dir)
     case 'codex':
       return codexStatus(dir)
+    case 'opencode-go':
+      return { loggedIn: await goSignedIn(dir) }
     case 'antigravity': {
       // A method account (batch L, F9 — Gemini API key / Agent
       // Platform) is judged by its own store, not the OAuth token
@@ -432,6 +435,8 @@ export async function getAccountIdentity(
       return claudeIdentity(dir)
     case 'codex':
       return codexIdentity(dir)
+    case 'opencode-go':
+      return null
     case 'antigravity':
       return agyIdentity(dir, accountName)
   }
@@ -481,6 +486,8 @@ export async function readCredentialSnapshot(
     }
     case 'codex':
       return readBytesOrNull(join(dir, 'auth.json'))
+    case 'opencode-go':
+      return null
     case 'antigravity': {
       const file = readBytesOrNull(
         join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
@@ -608,6 +615,8 @@ export async function readIdentityFacts(
       return claudeIdentityFacts(dir)
     case 'codex':
       return codexIdentityFacts(dir)
+    case 'opencode-go':
+      return null
     case 'antigravity':
       return agyIdentityFacts(dir, accountName)
   }
@@ -640,6 +649,7 @@ export function identityFactsMatch(
       }
       return true
     }
+    case 'opencode-go':
     case 'codex':
     case 'antigravity': {
       if (a.providerAccountId && b.providerAccountId) {

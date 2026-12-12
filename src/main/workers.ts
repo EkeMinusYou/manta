@@ -1,3 +1,5 @@
+import { workerLimitBounds } from '../shared/worker-limits'
+import { confirmGoModel, requireGoV2, goEnv, GO_ERROR, GO_MISSING } from './opencode-go'
 import { t } from './i18n'
 import {
   createWorkerTree, offerLocalCommit, verifyWorkerTree, workerTreeMaintenance
@@ -252,7 +254,7 @@ export interface DispatchRecord {
   /**
    * The nesting depth this task ran at (batch K, F2): the bot's own
    * workers are depth 1, a worker's helpers depth 2, and so on, up
-   * to the host's maxWorkerDepth. Absent on pre-batch-K records (= 1).
+   * to the bot's effective maxWorkerDepth. Absent on pre-batch-K records (= 1).
    */
   depth?: number
   /** The worker that dispatched this task, when a worker did (batch K). */
@@ -374,6 +376,8 @@ export interface WorkerInstance {
 
 /** A worker instance dressed with its most recent task, for listings. */
 export interface WorkerSummary extends WorkerInstance {
+  /** Live host state only. No reviewer is active during setup or between tasks. */
+  approvalMode?: { active?: PermissionMode; next: PermissionMode }
   /** The most recent task on this worker, when any. */
   lastTask?: DispatchSummary
 }
@@ -398,6 +402,7 @@ type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
 
 /** Hooks the host wires around the manager (the bot wake in index.ts). */
 export interface WorkerHooks {
+  homeWorkerPermission?: (bot: BotDefinition) => 'ask' | 'auto' | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   /**
    * A bot-dispatched task settled (done or failed). The host wakes
@@ -558,13 +563,15 @@ const ACP_OPEN_TIMEOUT_MS = 30_000
 const CODEX_INITIALIZE_TIMEOUT_MS = 15_000
 /** A task is one dispatch's spec, not a document. */
 const TASK_MAX_LENGTH = 20_000
-/**
- * How many tasks one bot may have running at once. Orca's
- * orchestration guidance caps parallel workers at about four; a fifth
- * start is refused with a clear error instead of spawning unbounded
- * CLI processes.
- */
-export const MAX_LIVE_TASKS_PER_BOT = 4
+function workerLimits(bot: BotDefinition) {
+  // An interrupt, a gate or queued work may outlive its original snapshot.
+  const current = getBot(bot.name)
+  const source = current?.id === bot.id ? current : bot
+  return {
+    concurrency: source.maxConcurrentWorkers ?? workerLimitBounds.maxConcurrentWorkers.fallback,
+    depth: source.maxWorkerDepth ?? getOrchestrationSettings().maxWorkerDepth
+  }
+}
 
 export function dispatchesDir(botName: string): string {
   return join(botDir(botName), 'dispatches')
@@ -944,6 +951,8 @@ interface RunOptions {
   account: string
   model: string | null
   permissionMode: PermissionMode
+  beginCodexTurn?: () => PermissionMode
+  onCodexTurnStarted?: () => void
   cwd: string
   task: string
   /** The owning bot (its folder carries the stored rules and name). */
@@ -1688,10 +1697,10 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
 
   const policy = codexWorkerThreadPolicy(opts.permissionMode)
   const checkReviewer = (result: unknown): void => {
-    if (opts.permissionMode !== 'auto' || !isRecord(result)) return
+    if (opts.permissionMode === 'full-access' || !isRecord(result)) return
     const reviewer = result.approvalsReviewer ?? result.approvals_reviewer
-    if (reviewer !== undefined && reviewer !== 'auto_review') {
-      throw new Error('Codex did not apply the requested Approve for me reviewer.')
+    if (reviewer !== undefined && reviewer !== policy.approvalsReviewer) {
+      throw new Error('Codex did not apply the requested approval reviewer.')
     }
   }
   const openThread = async (): Promise<string> => {
@@ -1773,16 +1782,21 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
     peer.notify('initialized', undefined)
     threadId = await openThread()
     opts.onSessionId?.(threadId)
+    // Last safe boundary. Settings updates after this point only affect
+    // subsequent turns, and each worker process handles exactly one turn.
+    if (opts.beginCodexTurn) opts.permissionMode = opts.beginCodexTurn()
+    const turnPolicy = codexWorkerThreadPolicy(opts.permissionMode)
     const started = await peer.call('turn/start', {
       threadId,
       // Reassert the reviewer on each turn, preserving the thread's
       // sandbox roots and network restrictions.
-      ...(opts.permissionMode === 'auto'
-        ? { approvalPolicy: policy.approvalPolicy, approvalsReviewer: policy.approvalsReviewer }
+      ...(opts.permissionMode !== 'full-access'
+        ? { approvalPolicy: turnPolicy.approvalPolicy, approvalsReviewer: turnPolicy.approvalsReviewer }
         : {}),
       clientUserMessageId: `manta-worker-${randomUUID()}`,
       input: [{ type: 'text', text: opts.task }]
     })
+    opts.onCodexTurnStarted?.()
     const turn = isRecord(started) ? started['turn'] : undefined
     if (isRecord(turn) && typeof turn['id'] === 'string' && !turnId) {
       turnId = turn['id']
@@ -1839,10 +1853,11 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   }
 }
 
-async function runAgyOnce(opts: RunOptions): Promise<string> {
-  const binary = resolveAgentBinary('antigravity')
+async function runAcpOnce(opts: RunOptions): Promise<string> {
+  const go = opts.agent === 'opencode-go'
+  const binary = resolveAgentBinary(opts.agent)
   if (!binary) {
-    throw new WorkerFailure('Antigravity CLI (agy) was not found on this machine.', {
+    throw new WorkerFailure(go ? t(GO_MISSING) : 'Antigravity CLI (agy) was not found on this machine.', {
       kind: 'cli_missing'
     })
   }
@@ -1851,24 +1866,29 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
   // session's launch: an unprepared account home would surface the
   // system "Keychain Not Found" dialog mid-run.
   try {
-    await ensureAgyKeychain(opts.account)
+    if (!go) await ensureAgyKeychain(opts.account)
   } catch (error) {
     throw new WorkerFailure(agyKeychainFailureMessage(error), { kind: 'unknown' })
   }
   const args = ['acp']
-  if (opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')
+  if (!go && opts.permissionMode === 'full-access') args.push('--dangerously-skip-permissions')
   // The provider's host default args (batch R) append to the launch
   // line, the session launch's shape.
-  if (agentDefaultArgs('antigravity')) {
+  if (!go && agentDefaultArgs('antigravity')) {
     args.push(...parseExtraAgentArgs(agentDefaultArgs('antigravity')))
   }
   const watch: ChildWatch = { child: null }
-  const child = spawn(binary, args, { cwd: opts.cwd, env: runEnv(opts), detached: true })
+  const env = runEnv(opts)
+  const child = spawn(binary, args, {
+    cwd: opts.cwd,
+    env: go ? goEnv(accountDir(opts.agent, opts.account), env) : env,
+    detached: true
+  })
   watch.child = child
   opts.onChild?.(child)
   let stderrTail = ''
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
+    if (!go) stderrTail = sliceTailAtCodeUnitLimit(stderrTail + chunk.toString('utf8'), 1000)
   })
   let text = ''
   // A session/load replays the session's history as updates; they are
@@ -1902,7 +1922,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       onRequest: async (method, params) => {
         if (method === 'session/request_permission') {
           // The bot session's flow in worker form
-          // (AgySession.handlePermissionRequest): a question request
+          // (AcpSession.handlePermissionRequest): a question request
           // rides the question channel; full mode (and accept-edits
           // for edit calls) answers at once; a stored always-allow
           // rule of the owning bot answers next; anything else parks
@@ -1915,7 +1935,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
           if (!toolCallId || options.length === 0) {
             return { outcome: { outcome: 'cancelled' } }
           }
-          if (toolCallId.startsWith('interaction_')) {
+          if (!go && toolCallId.startsWith('interaction_')) {
             const questionText =
               typeof toolCall['title'] === 'string' && toolCall['title']
                 ? toolCall['title']
@@ -1938,7 +1958,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
           }
           const vocab = acpToolVocabulary(toolCall)
           const allowOnce = options.find((option) => option.kind === 'allow_once')
-          const allowAlways = options.find((option) => option.kind === 'allow_always')
+          const allowAlways = go ? undefined : options.find((option) => option.kind === 'allow_always')
           const reject =
             options.find((option) => option.kind === 'reject_once') ??
             options.find((option) => option.kind === 'reject_always')
@@ -1947,8 +1967,8 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
             option
               ? { outcome: { outcome: 'selected', optionId: option.optionId } }
               : { outcome: { outcome: 'cancelled' } }
-          if (opts.permissionMode === 'full-access') return pick(allowOnce ?? allowAlways)
-          if (opts.permissionMode === 'accept-edits' && vocab.ruleToolName === 'Edit') {
+          if (!go && opts.permissionMode === 'full-access') return pick(allowOnce ?? allowAlways)
+          if (!go && opts.permissionMode === 'accept-edits' && vocab.ruleToolName === 'Edit') {
             const pickEdit = allowOnce ?? allowAlways
             if (pickEdit) return pick(pickEdit)
           }
@@ -1957,7 +1977,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
             vocab.ruleToolName,
             vocab.input
           )
-          if (matched && (allowOnce ?? allowAlways)) return pick(allowOnce ?? allowAlways)
+          if (!go && matched && (allowOnce ?? allowAlways)) return pick(allowOnce ?? allowAlways)
           let persistRule: PermissionRule | undefined
           if (allowAlways) {
             const subject = ruleSubject(vocab.ruleToolName, vocab.input)
@@ -1983,7 +2003,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
             : { outcome: { outcome: 'cancelled' } }
         }
         if (method === 'elicitation/create') {
-          // AgySession.handleElicitation's shape: form fields become
+          // AcpSession.handleElicitation's shape: form fields become
           // panel questions; answers map back to schema values.
           const request = isRecord(params) ? params : {}
           if (request['mode'] !== 'form') {
@@ -2027,7 +2047,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         }
       }
     })
-    await peer.call(
+    const initialized = await peer.call(
       'initialize',
       {
         protocolVersion: 1,
@@ -2039,6 +2059,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       },
       { timeoutMs: ACP_OPEN_TIMEOUT_MS }
     )
+    if (go) requireGoV2(initialized)
     // The mode surface the opened session exposes, for the mode
     // write below (the bot session's captureModeSurface, worker form).
     let modeSurface: { configId?: string; modeIds?: string[] } = {}
@@ -2091,7 +2112,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
       sessionId =
         isRecord(opened) && typeof opened['sessionId'] === 'string' ? opened['sessionId'] : null
       if (!sessionId) {
-        throw new WorkerFailure('Antigravity did not return a session id.', { kind: 'unknown' })
+        throw new WorkerFailure(go ? t(GO_ERROR) : 'Antigravity did not return a session id.', { kind: 'unknown' })
       }
     }
     opts.onSessionId?.(sessionId)
@@ -2099,7 +2120,7 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
     // way (best-effort; the host-side paths above carry the semantics
     // when the agent lacks the surface). Full access is the launch
     // flag and never travels this channel.
-    if (opts.permissionMode !== 'full-access') {
+    if (!go && opts.permissionMode !== 'full-access') {
       const value =
         opts.permissionMode === 'ask'
           ? 'default'
@@ -2139,7 +2160,9 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         }
       }
     }
-    if (opts.model) {
+    if (go) {
+      await confirmGoModel(peer, sessionId, opts.model)
+    } else if (opts.model) {
       // A model the agent refuses must not cost the run (the bot
       // session says so in the chat; a worker has no chat of its own,
       // so it just continues on the default).
@@ -2162,21 +2185,22 @@ async function runAgyOnce(opts: RunOptions): Promise<string> {
         ? prompted['stopReason']
         : null
     if (stopReason === 'refusal') {
-      throw new WorkerFailure('Antigravity refused the task.', { kind: 'unknown' })
+      throw new WorkerFailure(go ? t(GO_ERROR) : 'Antigravity refused the task.', { kind: 'unknown' })
     }
-    if (isAgyFailureNotice(text)) {
+    if (!go && isAgyFailureNotice(text)) {
       const classified = classifyAgyNotice(text)
       throw new WorkerFailure(classified.message, classified.failure)
     }
     return text
   } catch (err) {
     if (err instanceof WorkerFailure) throw err
-      if (opts.control.interrupted) {
+    if (opts.control.interrupted) {
       throw new WorkerFailure(
         opts.control.interruptMessage ?? 'Worker run interrupted.',
         { kind: 'unknown' }
       )
     }
+    if (go) throw new WorkerFailure(t(GO_ERROR), { kind: 'unknown' })
     if (err instanceof AcpRpcError && err.code === -32000) {
       // Authentication failures arrive as this code with the dialect's
       // wording; the text classifier reads it.
@@ -2215,7 +2239,7 @@ function workerBriefText(
 ): string {
   const launcher = join(botDir(bot.name), 'manta')
   const depth = worker.depth ?? 1
-  const maxDepth = getOrchestrationSettings().maxWorkerDepth
+  const maxDepth = workerLimits(bot).depth
   const lines = [
     `[Manta: you are the worker "${worker.workerName}" on a task for the bot "${bot.name}". ` +
       `Your working folder is ${record.workdir}. The bot's command line is ${launcher} ` +
@@ -2250,8 +2274,9 @@ function runWorkerOnce(opts: RunOptions): Promise<string> {
       return runClaudeOnce(opts)
     case 'codex':
       return runCodexOnce(opts)
+    case 'opencode-go':
     case 'antigravity':
-      return runAgyOnce(opts)
+      return runAcpOnce(opts)
   }
 }
 
@@ -2266,6 +2291,8 @@ interface LiveRun {
   agent: AgentKind
   account: string
   permissionMode: PermissionMode
+  turnStarted?: boolean
+  homeMode?: () => PermissionMode
   control: RunControl
   /** Resolves when the run has fully settled (record written, hooks fired). */
   settled: Promise<void>
@@ -2354,6 +2381,9 @@ export function workerWakeText(worker: WorkerInstance, task: DispatchSummary): s
 export class WorkerManager {
   /** Live runs, keyed `<botName>/<taskId>` — a record not here is not running. */
   private liveRuns = new Map<string, LiveRun>()
+  // Retry blocked queues when another worker frees a slot or a limit
+  // changes. The actual briefs remain durable on the worker instance.
+  private waitingBriefs = new Map<string, Set<string>>()
   // A retry can refer to the previous worker's tree. Never let two tasks
   // contribute to the same before/after comparison.
   private occupiedTrees = new Set<string>()
@@ -2387,7 +2417,7 @@ export class WorkerManager {
     bot: BotDefinition,
     worker: WorkerInstance,
     record: DispatchRecord,
-    ownerOnly: boolean
+    run: LiveRun
   ): WorkerPromptChannel {
     const base = {
       botName: bot.name,
@@ -2398,6 +2428,7 @@ export class WorkerManager {
     return {
       approval: (request) =>
         new Promise<ApprovalDecision | 'dismissed'>((resolve) => {
+          const ownerOnly = run.agent === 'opencode-go' || (run.agent === 'codex' && run.permissionMode === 'auto')
           const prompt: WorkerApprovalPrompt = {
             kind: 'approval',
             ...(ownerOnly ? { ownerOnly: true } : {}),
@@ -2487,12 +2518,12 @@ export class WorkerManager {
   // Decision gates (batch K, F2 — see the DecisionGate record note).
   // -----------------------------------------------------------------
 
-  /** A worker's pending block-next gate, when one is parked on it. */
+  /** A worker's pending gate (including a held first task), when one is parked on it. */
   private pendingGateFor(botName: string, workerId: string): DecisionGate | null {
     return (
       listGateRecords(botName).find(
         (gate) =>
-          gate.workerId === workerId && gate.status === 'pending' && !gate.pendingTask
+          gate.workerId === workerId && gate.status === 'pending'
       ) ?? null
     )
   }
@@ -2580,35 +2611,35 @@ export class WorkerManager {
           'the first resolution is kept.'
       )
     }
+    // Check the held start before recording an answer. A full bot must
+    // leave the gate pending so the owner can retry without losing work.
+    const bot = getBot(botName)
+    const worker = gate.pendingTask ? readInstance(botName, gate.workerId) : null
+    const held = bot && worker && worker.status !== 'discarded'
+      ? { bot, worker, def: this.resolveWorkerDef(bot, worker.workerName) }
+      : null
+    if (held) this.assertCapacity(held.bot, held.worker.depth)
     gate.status = 'resolved'
     gate.resolution = answer
     gate.resolvedBy = resolvedBy
     gate.resolvedAt = new Date().toISOString()
     writeGate(gate)
+    if (held && gate.pendingTask) {
+      held.worker.status = 'running'
+      writeInstance(held.worker)
+      gate.consumedAt = new Date().toISOString()
+      writeGate(gate)
+      this.beginTask(held.bot, held.def, held.worker, gate.pendingTask.spec, gate.pendingTask.model, {
+        gateResolution: gate,
+        sentBy: gate.pendingTask.sentBy ?? 'bot'
+      })
+    }
     try {
       this.hooks.onGateResolved?.(gate)
     } catch {
       // As with creation: the record is the truth, hooks are surfaces.
     }
-    if (gate.pendingTask) {
-      const bot = getBot(botName)
-      const worker = readInstance(botName, gate.workerId)
-      if (bot && worker && worker.status !== 'discarded') {
-        const def = this.resolveWorkerDef(bot, worker.workerName)
-        worker.status = 'running'
-        writeInstance(worker)
-        gate.consumedAt = new Date().toISOString()
-        writeGate(gate)
-        this.beginTask(bot, def, worker, gate.pendingTask.spec, gate.pendingTask.model, {
-          gateResolution: gate,
-          sentBy: gate.pendingTask.sentBy ?? 'bot'
-        })
-      }
-    }
-    // Owner briefs the gate was holding back (batch AF) can start
-    // now — unless the gate's own held task just took the worker.
-    const drainBot = getBot(botName)
-    if (drainBot) this.drainQueuedBriefs(drainBot, gate.workerId)
+    if (bot) this.drainQueuedBriefs(bot, gate.workerId)
     return gate
   }
 
@@ -2629,19 +2660,41 @@ export class WorkerManager {
     }
   }
 
-  private liveCountForBot(botName: string): number {
+  private liveCountForBot(botId: string): number {
     let count = 0
-    for (const key of this.liveRuns.keys()) {
-      if (key.startsWith(`${botName}/`)) count += 1
+    for (const run of this.liveRuns.values()) {
+      if (run.botId === botId) count += 1
     }
     return count
   }
 
-  private assertCapacity(botName: string): void {
-    if (this.liveCountForBot(botName) >= MAX_LIVE_TASKS_PER_BOT) {
-      throw new Error(
-        `Too many workers are already running for this bot (up to ${MAX_LIVE_TASKS_PER_BOT} at once). Wait for one to finish.`
-      )
+  private admissionError(bot: BotDefinition, depth = 1, replacing = false): string | null {
+    const limits = workerLimits(bot)
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > limits.depth) {
+      return `Workers may nest at most ${limits.depth} deep for this bot (Settings → Bot → Workers); this start would be depth ${depth}. Do the work yourself instead.`
+    }
+    const occupied = this.liveCountForBot(bot.id) - (replacing ? 1 : 0)
+    if (occupied >= limits.concurrency) {
+      return `Too many workers are already running for this bot (up to ${limits.concurrency} at once). Wait for one to finish.`
+    }
+    return null
+  }
+
+  private assertCapacity(bot: BotDefinition, depth?: number, replacing = false): void {
+    const reason = this.admissionError(bot, depth, replacing)
+    if (reason) throw new Error(reason)
+  }
+
+  retryWaitingBriefs(bot: BotDefinition): void {
+    const waiting = this.waitingBriefs.get(bot.id)
+    if (!waiting) return
+    this.waitingBriefs.delete(bot.id)
+    for (const id of waiting) {
+      try {
+        this.drainQueuedBriefs(bot, id)
+      } catch {
+        // A later listing also checks the durable queues.
+      }
     }
   }
 
@@ -2741,9 +2794,6 @@ export class WorkerManager {
   ): { worker: WorkerSummary; task?: DispatchSummary; gate?: DecisionGate } {
     const spec = this.validateTask(options.task)
     const project = this.resolveProject(bot, options.project)
-    if (options.retryOf) return this.startRetry(bot, options, spec, project)
-    // Nesting (batch K, F2): a start from inside a worker run nests
-    // under that worker, one level deeper, up to the host's cap.
     let parentWorker: WorkerInstance | null = null
     let depth = 1
     if (options.parent) {
@@ -2752,15 +2802,10 @@ export class WorkerManager {
         throw new Error(`Unknown parent worker: ${options.parent.workerId}`)
       }
       depth = (parentWorker.depth ?? 1) + 1
-      const maxDepth = getOrchestrationSettings().maxWorkerDepth
-      if (depth > maxDepth) {
-        throw new Error(
-          `Workers may nest at most ${maxDepth} deep (Settings → オーケストレーション); this start would be depth ${depth}. Do the work yourself instead.`
-        )
-      }
     }
+    if (options.retryOf) return this.startRetry(bot, options, spec, project, depth)
     const def = this.resolveWorkerDef(bot, options.workerName, options.coordinator)
-    this.assertCapacity(bot.name)
+    this.assertCapacity(bot, depth)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
       id: newWorkerId(),
@@ -2801,21 +2846,22 @@ export class WorkerManager {
       })
       return { worker: this.toWorkerSummary(worker), gate }
     }
-    const task = this.beginTask(bot, def, worker, spec, options.model, { sentBy })
+    const task = this.beginTask(bot, def, worker, spec, options.model, { sentBy, coordinator: options.coordinator })
     return { worker: this.toWorkerSummary(worker), task }
   }
 
   /**
    * Retry a settled dispatch on a fresh worker in the SAME workspace
-   * (batch K, --retry-of): worktree, branch, project and depth are
-   * the source worker's; the provider session is NOT — a retry starts
+   * (batch K, --retry-of): worktree, branch and project are the
+   * source worker's; the provider session is NOT — a retry starts
    * the conversation over, which is usually why it is retried.
    */
   private startRetry(
     bot: BotDefinition,
     options: StartWorkerOptions,
     spec: string,
-    project: ProjectRef
+    project: ProjectRef,
+    callerDepth: number
   ): { worker: WorkerSummary; task: DispatchSummary } {
     const source = readRecord(bot.name, options.retryOf!)
     if (!source || !source.workerId) {
@@ -2839,7 +2885,9 @@ export class WorkerManager {
       throw new Error('The original workspace is outside the current bound project. Start a new worker.')
     }
     const def = this.resolveWorkerDef(bot, sourceWorker.workerName, options.coordinator)
-    this.assertCapacity(bot.name)
+    // Retrying a shallower task must not reset a helper's nesting budget.
+    const depth = Math.max(sourceWorker.depth ?? 1, callerDepth)
+    this.assertCapacity(bot, depth)
     const now = new Date().toISOString()
     const worker: WorkerInstance = {
       id: newWorkerId(),
@@ -2866,7 +2914,7 @@ export class WorkerManager {
           ? dispatchChatFor(options)
           : sourceWorker.chat,
       oneShot: sourceWorker.oneShot,
-      depth: sourceWorker.depth ?? 1,
+      depth,
       ...(sourceWorker.parentWorkerId
         ? {
             parentWorkerId: sourceWorker.parentWorkerId,
@@ -2884,6 +2932,7 @@ export class WorkerManager {
     }
     writeInstance(worker)
     const task = this.beginTask(bot, def, worker, spec, options.model, {
+      coordinator: options.coordinator,
       retryOf: source.id,
       sentBy:
         options.sentBy ?? (options.origin === 'ui' ? 'owner' : options.parent ? 'worker' : 'bot')
@@ -2941,6 +2990,7 @@ export class WorkerManager {
           `Worker ${workerId} is busy with task ${liveTask.id}; wait for it to finish, or send with --interrupt.`
         )
       }
+      this.assertCapacity(bot, worker.depth, true)
       await this.interruptLiveTask(
         bot.name,
         liveTask,
@@ -2951,11 +3001,12 @@ export class WorkerManager {
       // copy — re-cutting the worktree and losing the session.
       worker = readInstance(bot.name, workerId) ?? worker
     }
-    this.assertCapacity(bot.name)
+    this.assertCapacity(bot, worker.depth)
     const def = this.resolveWorkerDef(bot, worker.workerName, options.coordinator)
     worker.status = 'running'
     writeInstance(worker)
     return this.beginTask(bot, def, worker, spec, undefined, {
+      coordinator: options.coordinator,
       sentBy: options.sentBy ?? 'bot'
     })
   }
@@ -2986,12 +3037,14 @@ export class WorkerManager {
       )
     }
     const spec = this.validateTask(text)
-    if (this.liveTaskOf(bot.name, worker)) {
+    if (this.liveTaskOf(bot.name, worker) || this.pendingGateFor(bot.name, workerId) ||
+        worker.queuedBriefs?.length) {
       worker.queuedBriefs = [
         ...(worker.queuedBriefs ?? []),
         { text: spec, at: new Date().toISOString() }
       ]
       writeInstance(worker)
+      this.drainQueuedBriefs(bot, workerId)
       return { queued: true }
     }
     const task = await this.sendToWorker(bot, workerId, spec, { sentBy: 'owner' })
@@ -3017,7 +3070,12 @@ export class WorkerManager {
     }
     if (this.liveTaskOf(bot.name, worker)) return
     if (this.pendingGateFor(bot.name, worker.id)) return
-    if (this.liveCountForBot(bot.name) >= MAX_LIVE_TASKS_PER_BOT) return
+    if (this.admissionError(bot, worker.depth)) {
+      const waiting = this.waitingBriefs.get(bot.id) ?? new Set<string>()
+      waiting.add(workerId)
+      this.waitingBriefs.set(bot.id, waiting)
+      return
+    }
     const [next, ...rest] = worker.queuedBriefs
     worker.queuedBriefs = rest
     worker.status = 'running'
@@ -3062,6 +3120,7 @@ export class WorkerManager {
     spec: string,
     modelOverride: string | null | undefined,
     lineage: {
+      coordinator?: string
       retryOf?: string
       gateResolution?: DecisionGate
       /** A post-restart continuation (batch L): the brief override carries the interruption note. */
@@ -3071,6 +3130,7 @@ export class WorkerManager {
       sentBy?: TaskSender
     } = {}
   ): DispatchSummary {
+    this.assertCapacity(bot, worker.depth)
     // Decision gates (batch K): a pending gate on this worker blocks
     // the brief outright — the decision comes first. A resolved,
     // not-yet-consumed gate delivers its resolution in front of the
@@ -3137,7 +3197,6 @@ export class WorkerManager {
       workerStatus: 'running',
       at: record.createdAt
     })
-    this.emit(record)
     const control = new RunControl()
     // A torn-down run (interrupt, dispose) settles its parked
     // prompts at once: the worker's wait ends with its run.
@@ -3146,22 +3205,41 @@ export class WorkerManager {
     const settled = new Promise<void>((resolve) => {
       markSettled = resolve
     })
-    this.liveRuns.set(this.key(bot.name, record.id), {
+    // A chat label alone is not authority. CLI work must originate from
+    // the matching live home process. Owner messages are host calls.
+    const fromHome = lineage.coordinator
+      ? this.hooks.coordinatorPermission?.(bot, lineage.coordinator) !== undefined
+      : lineage.sentBy === 'owner'
+    const derived = def.name === DEFAULT_WORKER_NAME && bot.agent === 'codex' &&
+      !bot.workers.some(candidate => candidate.name === def.name)
+    const home = derived && fromHome && this.isHomeWorker(worker, bot)
+    const run: LiveRun = {
       control, settled, botId: bot.id, agent: def.agent, account: def.account,
-      permissionMode: def.permissionMode
-    })
+      // A home caller sending to another conversation cannot carry Auto across.
+      permissionMode: derived && fromHome && lineage.coordinator && !home ? 'ask' : def.permissionMode
+    }
+    if (home && this.hooks.homeWorkerPermission) {
+      const initial = this.hooks.homeWorkerPermission(bot)
+      run.permissionMode = initial ?? def.permissionMode
+      run.homeMode = () => this.hooks.homeWorkerPermission?.(bot) ??
+        (initial ? this.defaultWorkerDef(bot).permissionMode : def.permissionMode)
+    }
+    this.liveRuns.set(this.key(bot.name, record.id), run)
+    this.emit(record)
     try {
       this.hooks.onTaskStarted?.(bot, { ...worker }, toSummary(record))
     } catch {
       // A failing host hook must not break the run it announces.
     }
-    void this.runTask(bot, def, worker, record, modelOverride, control, brief).finally(
+    void this.runTask(bot, def, worker, record, modelOverride, run, brief).finally(
       () => {
         this.liveRuns.delete(this.key(bot.name, record.id))
         markSettled()
         // Owner briefs queued behind this task (batch AF) start now
         // that the run is fully settled and its slot is free.
-        this.drainQueuedBriefs(bot, worker.id)
+        const current = getBotById(bot.id) ?? bot
+        this.retryWaitingBriefs(current)
+        this.drainQueuedBriefs(current, worker.id)
       }
     )
     return toSummary(record)
@@ -3174,10 +3252,11 @@ export class WorkerManager {
     worker: WorkerInstance,
     record: DispatchRecord,
     modelOverride: string | null | undefined,
-    control: RunControl,
+    run: LiveRun,
     /** The brief the agent reads: the spec, with any gate resolution in front. */
     brief: string
   ): Promise<void> {
+    const { control } = run
     let occupied: string | undefined
     try {
       // A follow-up, gate or restart can outlive the original binding.
@@ -3223,6 +3302,8 @@ export class WorkerManager {
         record.branch = branch
         record.repoRoot = root
         record.effectivePlacement = 'worktree'
+        // Tree preparation awaits Git. Owner messages may already be on disk.
+        worker.queuedBriefs = readInstance(bot.name, worker.id)?.queuedBriefs
         writeInstance(worker)
         writeRecord(record)
         this.emit(record)
@@ -3267,7 +3348,19 @@ export class WorkerManager {
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,
-        permissionMode: def.permissionMode,
+        permissionMode: run.permissionMode,
+        beginCodexTurn: () => {
+          const next = run.homeMode?.()
+          // A turn override cannot safely change sandbox class.
+          if (next && next !== 'full-access' && run.permissionMode !== 'full-access') {
+            run.permissionMode = next
+          }
+          return run.permissionMode
+        },
+        onCodexTurnStarted: () => {
+          run.turnStarted = true
+          this.emit(record)
+        },
         cwd: record.workdir,
         projectEnv,
         task: workerBriefText(bot, worker, record, brief, ticket?.instruction),
@@ -3275,7 +3368,7 @@ export class WorkerManager {
         taskId: record.id,
         workerId: worker.id,
         workerName: record.workerName,
-        prompts: this.promptChannel(bot, worker, record, def.agent === 'codex' && def.permissionMode === 'auto'),
+        prompts: this.promptChannel(bot, worker, record, run),
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
@@ -3694,7 +3787,7 @@ export class WorkerManager {
     if (!worker.sessionId && !record.sessionId) return
     if (!existsSync(worker.workdir)) return
     if (this.pendingGateFor(bot.name, worker.id)) return
-    this.assertCapacity(bot.name)
+    this.assertCapacity(bot, worker.depth)
     // The durable claim goes first (Orca writes its claim before
     // starting the resume): if the app dies inside this resume, the
     // next launch settles the record instead of resuming it twice.
@@ -3919,10 +4012,25 @@ export class WorkerManager {
     return records
   }
 
-  private toWorkerSummary(worker: WorkerInstance): WorkerSummary {
+  private isHomeWorker(worker: WorkerInstance, bot: BotDefinition): boolean {
+    return worker.chat?.kind === 'home' && !worker.parentWorkerId && worker.botId === bot.id &&
+      worker.agent === 'codex' && worker.account === bot.account
+  }
+
+  private toWorkerSummary(worker: WorkerInstance, owner?: BotDefinition | null): WorkerSummary {
     const tasks = this.taskRecordsOf(worker.botName, worker.id)
     const last = tasks[tasks.length - 1]
-    return { ...worker, ...(last ? { lastTask: toSummary(last) } : {}) }
+    const run = last?.status === 'running' ? this.liveRuns.get(this.key(worker.botName, last.id)) : undefined
+    let approvalMode: WorkerSummary['approvalMode'] = run?.agent === 'codex' ? {
+      active: run.turnStarted ? run.permissionMode : undefined,
+      next: run.homeMode?.() ?? run.permissionMode
+    } : undefined
+    if (!run && owner && worker.status === 'idle' && worker.workerName === DEFAULT_WORKER_NAME &&
+        this.isHomeWorker(worker, owner) && !owner.workers.some(def => def.name === worker.workerName)) {
+      const next = this.hooks.homeWorkerPermission?.(owner)
+      if (next) approvalMode = { next }
+    }
+    return { ...worker, approvalMode, ...(last ? { lastTask: toSummary(last) } : {}) }
   }
 
   /**
@@ -3940,7 +4048,7 @@ export class WorkerManager {
         worker.status = worker.oneShot ? 'closed' : 'idle'
         writeInstance(worker)
       }
-      summaries.push(this.toWorkerSummary(worker))
+      summaries.push(this.toWorkerSummary(worker, owner))
     }
     // Corrupt instance files surface as closed markers, like corrupt
     // dispatch records do in listDispatches — never silently dropped.
@@ -3965,7 +4073,8 @@ export class WorkerManager {
    * resurrect it as a phantom.
    */
   hasLiveRuns(botName: string): boolean {
-    return this.liveCountForBot(botName) > 0
+    const bot = getBot(botName)
+    return !!bot && this.liveCountForBot(bot.id) > 0
   }
 
   /** Read one worker back with its whole task history (worker-read). */

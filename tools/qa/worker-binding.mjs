@@ -1,14 +1,14 @@
 // Run from the repository root with node --test tools/qa/worker-binding.mjs.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { createJiti } from 'jiti'
 
-function fixture(t) {
-  const home = mkdtempSync(resolve('.worker-test-'))
+function fixture(t, plain = false) {
+  const home = mkdtempSync(join(realpathSync('/tmp'), 'manta-worker-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   // Keep Git discovery inside this fixture even for the plain folder.
   process.env.GIT_CEILING_DIRECTORIES = home
@@ -27,14 +27,16 @@ function fixture(t) {
   const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
   const repo = join(home, 'repo')
   mkdirSync(repo)
-  git(repo, 'init', '-q')
-  git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-qm', 'seed', '--allow-empty')
+  if (!plain) {
+    git(repo, 'init', '-q')
+    git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-qm', 'seed', '--allow-empty')
+  }
   function save(path, value) {
     const dir = join(home, path)
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, path.startsWith('bots/') ? 'bot.json' : 'project.json'), JSON.stringify(value))
   }
-  const project = { name: 'bound', displayName: 'Bound Project', path: repo, kind: 'git' }
+  const project = { name: 'bound', displayName: 'Bound Project', path: repo, kind: plain ? 'folder' : 'git' }
   save('projects/bound', project)
   save('projects/other', { name: 'other', path: home })
   const bot = {
@@ -180,7 +182,7 @@ test('worker-start through the CLI, orchestration socket and Git', { timeout: 30
 })
 
 test('Codex home Auto follows the live caller on start and resume without granting commands', { timeout: 30000 }, async t => {
-  const f = fixture(t)
+  const f = fixture(t, true)
   const { load, hooks, workers, home, server } = f
   const { SessionManager } = load('../../src/main/sessions.ts')
   const { getBotById } = load('../../src/main/bots.ts')
@@ -190,6 +192,7 @@ test('Codex home Auto follows the live caller on start and resume without granti
   setOrchestrationSettings({ coordinatorApproveWorkerPrompts: true })
   const events = []
   const sessions = new SessionManager((_, event) => events.push(event))
+  hooks.homeWorkerPermission = bot => sessions.homeWorkerPermission(bot)
   hooks.coordinatorPermission = (bot, context) => sessions.coordinatorPermission(bot, context)
   const contextPath = join(home, 'home-context')
   const trace = join(home, 'wire.jsonl')
@@ -233,7 +236,7 @@ test('Codex home Auto follows the live caller on start and resume without granti
   assert.equal(sessions.coordinatorPermission(bot, coordinator), 'auto')
   assert.equal(workers.resolveWorkerDef(bot, '', 'unknown').permissionMode, 'ask')
   assert.equal(workers.resolveWorkerDef(bot, '', coordinator).permissionMode, 'auto')
-  const explicit = { ...bot, workers: [{ name: 'default', permissionMode: 'ask' }] }
+  const explicit = { ...bot, workers: [{ ...workers.defaultWorkerDef(bot), permissionMode: 'ask' }] }
   assert.equal(workers.resolveWorkerDef(explicit, '', coordinator).permissionMode, 'ask')
   const homeAnswer = session.handleCommandApproval({ itemId: 'test', command: 'fixture command' })
   const homePrompt = events.find(event => event.type === 'approval_request')
@@ -257,6 +260,23 @@ test('Codex home Auto follows the live caller on start and resume without granti
   assert.equal(workers.resolveWorkerDef(bot, '', parentContext).permissionMode, 'auto')
   assert.equal(workers.resolveWorkerDef({ ...bot, account: 'another' }, '', parentContext).permissionMode, 'ask')
   assert.equal(offered, false)
+  const status = () => workers.listWorkers(bot.name).find(w => w.id === worker.id).approvalMode
+  assert.deepEqual(status(), { active: 'auto', next: 'auto' })
+  sessions.setPermissionChoice(bot, 'ask')
+  assert.deepEqual(status(), { active: 'auto', next: 'ask' })
+  assert.equal(sessions.activeCodexMode(bot), 'auto')
+  assert.equal(sessions.homeWorkerPermission({ ...bot, id: 'other' }), undefined)
+  assert.equal(sessions.homeWorkerPermission({ ...bot, account: 'other' }), undefined)
+  assert.equal(workers.listPendingPrompts(bot.name)[0].requestId, parked.requestId)
+  assert.equal(workers.resolveWorkerDef(bot, '', parentContext).permissionMode, 'auto')
+  assert(!existsSync(join(home,'decision')))
+  const { updateBotWorkerLimit } = load('../../src/main/bots.ts')
+  updateBotWorkerLimit(bot.id, 'maxConcurrentWorkers', 1)
+  await assert.rejects(server.dispatch({ method: 'worker.start', params: {
+    ...params, spec: 'blocked', maxConcurrentWorkers: 16
+  } }), /up to 1/)
+  assert.equal(workers.listPendingPrompts(bot.name)[0].requestId, parked.requestId)
+  updateBotWorkerLimit(bot.id, 'maxConcurrentWorkers', null)
   const requestId = parked.requestId
   await assert.rejects(server.dispatch({ method: 'worker.promptAnswer', params: {
     botId: bot.id, requestId, decision: 'allow'
@@ -274,6 +294,52 @@ test('Codex home Auto follows the live caller on start and resume without granti
     assert.equal(row.sandbox, row.method === 'turn/start' ? undefined : 'workspace-write')
     assert.equal(row.sandboxPolicy, undefined)
   }
+  f.reset()
+  const second = Promise.withResolvers()
+  hooks.onPrompt = p => second.resolve(p)
+  await follow('ask owner')
+  const ask = await second.promise
+  assert.deepEqual(status(), { active: 'ask', next: 'ask' })
+  assert.equal(wire().at(-1).approvalsReviewer, 'user')
+  sessions.setPermissionChoice(bot, 'auto')
+  assert.deepEqual(status(), { active: 'ask', next: 'auto' })
+  assert.equal(workers.listPendingPrompts(bot.name)[0].requestId, ask.requestId)
+  assert.equal((await workers.sendOwnerMessage(bot, worker.id, 'queued')).queued, true)
+  assert.equal(wire().length, 6)
+  assert.equal(workers.respondApproval(ask.requestId, 'deny'), true)
+  assert.equal((await f.settled).status, 'done')
+  for (let i = 0; i < 100 && workers.liveRuns.size; ++i) await new Promise(r => setTimeout(r, 20))
+  assert.equal(workers.liveRuns.size, 0)
+  assert.equal(wire().length, 8)
+  assert.equal(wire().at(-1).approvalsReviewer, 'auto_review')
+  assert.equal(readFileSync(join(home, 'decision'), 'utf8'), 'decline')
+  assert.deepEqual(status(), { next: 'auto' })
+  // The first await in setup is Git discovery. A change before turn/start
+  // belongs to the upcoming turn even though the dispatch already exists.
+  for (const choice of ['ask', 'auto']) {
+    f.reset()
+    const dispatch = workers.sendOwnerMessage(bot, worker.id, 'setup')
+    sessions.setPermissionChoice(bot, choice)
+    await dispatch
+    assert.equal((await f.settled).status, 'done')
+    assert.equal(wire().at(-1).approvalsReviewer, choice === 'auto' ? 'auto_review' : 'user')
+    assert.equal(wire().at(-1).sandboxPolicy, undefined)
+  }
+  for (const chat of ['chat:side', 'group:other', 'schedule:s:t']) {
+    f.reset()
+    await server.dispatch({ method: 'worker.start', params: { ...params, chat, spec: 'other' } })
+    assert.equal((await f.settled).status, 'done')
+    assert.equal(wire().at(-1).approvalsReviewer, 'user')
+  }
+  f.reset()
+  await workers.sendOwnerMessage(explicit, worker.id, 'explicit')
+  assert.equal((await f.settled).status, 'done')
+  assert.equal(wire().at(-1).approvalsReviewer, 'user')
+  sessions.clearPermissionChoice(bot)
+  assert.equal(status(), undefined)
+  sessions.setPermissionChoice(bot, 'full-access')
+  assert.equal(sessions.homeWorkerPermission(bot), undefined)
+  sessions.setPermissionChoice(bot, 'auto')
   writeFileSync(join(home, 'mismatch'), '')
   f.reset()
   await follow('test mismatch')
@@ -286,7 +352,7 @@ test('Codex home Auto follows the live caller on start and resume without granti
 })
 
 test('CLI forwards process identity on start and send without accepting a permission flag', async t => {
-  const { home } = fixture(t)
+  const { home } = fixture(t, true)
   // Capture the actual CLI's serialized request without opening a socket.
   const transport = `
     import net from 'node:net'
@@ -311,4 +377,163 @@ test('CLI forwards process identity on start and send without accepting a permis
     assert.equal(params.permissionMode, undefined)
     if (args[0] === 'worker-start') assert.equal(params.chat, 'home')
   }
+})
+
+function limitFixture(t) {
+  const f = fixture(t, true)
+  const { getBotById, updateBotWorkerLimit } = f.load('../../src/main/bots.ts')
+  const { setOrchestrationSettings } = f.load('../../src/main/settings.ts')
+  const { workers, bot } = f
+  // Hold at the provider boundary. Exercise the real admission, records,
+  // live slots, prompts' queue and settlement callbacks without a CLI.
+  const slots = new Map()
+  workers.runTask = async (_, def, worker, record, model, run) => {
+    const hold = Promise.withResolvers()
+    slots.set(record.id, { ...hold, run, record })
+    await hold.promise
+    const save = (dir, id, fields) => {
+      const file = join(f.home, 'bots/original-slug', dir, id + '.json')
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), ...fields }))
+    }
+    save('workers', worker.id, { status: 'idle', sessionId: 'fixture' })
+    save('dispatches', record.id, { status: 'done' })
+  }
+  async function finish(task) {
+    const slot = slots.get(task.id)
+    const live = [...workers.liveRuns.values()].find(run => run === slot.run)
+    slot.resolve()
+    await live.settled
+  }
+  const start = (options = {}) => workers.startWorker(bot, {
+    origin: 'ui', workerName: '', task: 'test', ...options
+  })
+  return { ...f, slots, start, finish, getBotById, setOrchestrationSettings,
+    limit: (key, value) => updateBotWorkerLimit(bot.id, key, value) }
+}
+
+test('worker limits persist independently, validate bounds and inherit host depth', t => {
+  const { bot, home, limit, getBotById, setOrchestrationSettings, start } = limitFixture(t)
+  const read = () => JSON.parse(readFileSync(join(home, 'bots/original-slug/bot.json')))
+  writeFileSync(join(home, 'bots/original-slug/bot.json'), JSON.stringify({
+    ...bot, maxConcurrentWorkers: '5', maxWorkerDepth: -1
+  }))
+  assert.equal(getBotById(bot.id).maxConcurrentWorkers, undefined)
+  assert.equal(getBotById(bot.id).maxWorkerDepth, undefined)
+  setOrchestrationSettings({ maxWorkerDepth: 1 })
+  const parent = start()
+  const child = () => start({ parent: { workerId: parent.worker.id, taskId: parent.task.id } })
+  assert.throws(child, /at most 1 deep/)
+  for (const [key, max] of [['maxConcurrentWorkers', 16], ['maxWorkerDepth', 8]]) {
+    limit(key, 1)
+    for (const invalid of [0, -1, 1.5, NaN, Infinity, max + 1, '2', false, undefined]) {
+      assert.throws(() => limit(key, invalid), /Invalid worker limit/)
+      assert.equal(read()[key], 1)
+    }
+    limit(key, max)
+    assert.equal(getBotById(bot.id)[key], max)
+  }
+  assert.throws(() => limit('account', null), /Unknown worker limit/)
+  let last = parent
+  for (let depth = 2; depth <= 8; depth++) {
+    last = start({ parent: { workerId: last.worker.id, taskId: last.task.id } })
+    assert.equal(last.worker.depth, depth)
+  }
+  assert.throws(() => start({ parent: { workerId: last.worker.id, taskId: last.task.id } }), /depth 9/)
+  limit('maxWorkerDepth', null)
+  assert.equal(read().maxWorkerDepth, undefined)
+  assert.equal(read().maxConcurrentWorkers, 16)
+  assert.throws(child, /at most 1 deep/)
+  setOrchestrationSettings({ maxWorkerDepth: 2 })
+  assert.equal(child().worker.depth, 2)
+  for (let count = 9; count < 16; count++) start()
+  assert.throws(start, /up to 16/)
+  limit('maxConcurrentWorkers', null)
+  assert.equal(read().maxConcurrentWorkers, undefined)
+  assert.throws(start, /up to 4/)
+})
+
+test('worker limits count helpers, isolate bots and preserve live tasks on a decrease', async t => {
+  const { start, bot, workers, slots, save, getBotById, limit, finish } = limitFixture(t)
+  const first = start()
+  const child = start({ parent: { workerId: first.worker.id, taskId: first.task.id } })
+  start()
+  start()
+  assert.throws(() => workers.dispatch(bot, '', 'UI'), /up to 4/)
+  save('bots/second', { ...bot, id: 'second', folder: 'second', name: 'Second', maxConcurrentWorkers: 1 })
+  const other = getBotById('second')
+  workers.dispatch(other, '', 'other')
+  assert.throws(() => workers.dispatch(other, '', 'other'), /up to 1/)
+  limit('maxConcurrentWorkers', 1)
+  await assert.rejects(workers.sendToWorker(bot, first.worker.id, 'new', { interrupt: true }), /up to 1/)
+  limit('maxWorkerDepth', 1)
+  await assert.rejects(workers.sendToWorker(bot, child.worker.id, 'new', { interrupt: true }), /at most 1 deep/)
+  assert.equal(workers.liveRuns.size, 5)
+  for (const { run } of slots.values()) assert.equal(run.control.interrupted, false)
+  await finish(child.task)
+  assert.throws(() => start({ retryOf: child.task.id }), /at most 1 deep/)
+  await assert.rejects(workers.sendOwnerMessage(bot, child.worker.id, 'again'), /at most 1 deep/)
+  limit('maxWorkerDepth', 2)
+  assert.throws(() => start({ retryOf: child.task.id }), /up to 1/)
+  limit('maxConcurrentWorkers', 4)
+  assert.equal(start({ retryOf: child.task.id }).worker.depth, 2)
+})
+
+test('worker limits guard held gates, restart claims and owner queue wakeups', async t => {
+  const { start, bot, workers, limit, finish, slots, home } = limitFixture(t)
+  const first = start()
+  const nested = { parent: { workerId: first.worker.id, taskId: first.task.id } }
+  const held = start({ ...nested, gate: { question: 'Proceed?' } })
+  const resolve = () => workers.resolveGate(bot.name, held.gate.id, 'Yes', 'owner')
+  limit('maxConcurrentWorkers', 1)
+  assert.throws(resolve, /up to 1/)
+  limit('maxConcurrentWorkers', 2)
+  limit('maxWorkerDepth', 1)
+  assert.throws(resolve, /at most 1 deep/)
+  assert.equal(workers.listGates(bot.name)[0].status, 'pending')
+  limit('maxWorkerDepth', 2)
+  assert.ok(resolve().consumedAt)
+  const second = [...slots.values()].at(-1).record
+  assert.equal(second.workerId, held.worker.id)
+  // The interrupted task belongs to another worker, not either live slot.
+  const orphan = { ...held.worker, id: 'orphan', status: 'running', sessionId: 'session' }
+  writeFileSync(join(home, 'bots/original-slug/workers/orphan.json'), JSON.stringify(orphan))
+  const lost = { ...second, id: 'lost', workerId: orphan.id, sessionId: 'session' }
+  writeFileSync(join(home, 'bots/original-slug/dispatches/lost.json'), JSON.stringify(lost))
+  workers.resumeInterruptedWork([bot])
+  assert.equal(slots.size, 2)
+  limit('maxConcurrentWorkers', 3)
+  limit('maxWorkerDepth', 1)
+  workers.resumeInterruptedWork([bot])
+  assert.equal(slots.size, 2)
+  limit('maxWorkerDepth', 2)
+  workers.resumeInterruptedWork([bot])
+  assert.equal(slots.size, 3)
+  const resumed = [...slots.values()].at(-1).record
+  assert.equal(resumed.restartContinuation, true)
+  await finish(resumed)
+  await workers.sendOwnerMessage(bot, first.worker.id, 'queued')
+  limit('maxConcurrentWorkers', 1)
+  await finish(first.task)
+  assert.equal(slots.size, 3)
+  await finish(second)
+  assert.equal(slots.size, 4)
+  assert.equal([...slots.values()].at(-1).record.task, 'queued')
+})
+
+test('worker limits recheck queued depth and resume exactly once after raising it', async t => {
+  const { start, bot, workers, limit, finish, slots } = limitFixture(t)
+  const parent = start()
+  const child = start({ parent: { workerId: parent.worker.id, taskId: parent.task.id } })
+  await workers.sendOwnerMessage(bot, child.worker.id, 'next')
+  limit('maxWorkerDepth', 1)
+  await finish(child.task)
+  await finish(parent.task)
+  assert.equal(slots.size, 2)
+  assert.throws(() => start({ retryOf: parent.task.id,
+    parent: { workerId: child.worker.id, taskId: child.task.id } }), /depth 3/)
+  const updated = limit('maxWorkerDepth', 2)
+  workers.retryWaitingBriefs(updated)
+  workers.retryWaitingBriefs(updated)
+  assert.equal(slots.size, 3)
+  assert.equal([...slots.values()].at(-1).record.task, 'next')
 })

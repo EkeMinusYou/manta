@@ -53,6 +53,8 @@ export function supportedPermissionModes(agent: AgentKind): readonly PermissionM
       return PERMISSION_MODES
     case 'codex':
       return ['ask', 'auto', 'full-access']
+    case 'opencode-go':
+      return ['ask']
     case 'antigravity':
       return PERMISSION_MODES
   }

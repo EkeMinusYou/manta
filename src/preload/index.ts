@@ -1,3 +1,4 @@
+import { type WorkerLimit } from '../shared/worker-limits'
 import {
   contextBridge,
   ipcRenderer,
@@ -445,8 +446,8 @@ export interface MantaApi {
   openDevTools: () => Promise<void>
   setBotPaused: (botName: string, paused: boolean) => Promise<BotSummary>
   setBotPermissionMode: (botName: string, choice: PermissionChoice) => Promise<BotSummary>
-  setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<void>
-  clearSessionPermissionMode: (botName: string) => Promise<void>
+  setSessionPermissionMode: (botName: string, choice: PermissionChoice) => Promise<PermissionMode | undefined>
+  clearSessionPermissionMode: (botName: string) => Promise<PermissionMode | undefined>
   getChatPermission: () => Promise<PermissionChoice>
   setChatPermission: (choice: PermissionChoice) => Promise<void>
   getAgentAvailability: (kind: AgentKind) => Promise<AgentAvailability>
@@ -501,11 +502,6 @@ export interface MantaApi {
     text: string,
     attachments?: SessionAttachment[],
     queue?: boolean
-  ) => Promise<void>
-  steerMessage: (
-    botName: string,
-    text: string,
-    attachments?: SessionAttachment[]
   ) => Promise<void>
   stopTurn: (botName: string) => Promise<void>
   removeQueued: (botName: string, id: string) => Promise<void>
@@ -656,6 +652,7 @@ export interface MantaApi {
     botName: string,
     grants: string[]
   ) => Promise<BotSummary>
+  setBotWorkerLimit: (botId: string, key: WorkerLimit, value: number | null) => Promise<void>
   setBotWorkers: (botName: string, workers: WorkerDefinitionInput[]) => Promise<BotSummary>
   dispatchWorker: (
     botName: string,
@@ -984,9 +981,9 @@ const api: MantaApi = {
   setBotPermissionMode: (botName, choice) =>
     ipcRenderer.invoke('bots:setPermissionMode', botName, choice) as Promise<BotSummary>,
   setSessionPermissionMode: (botName, choice) =>
-    ipcRenderer.invoke('session:setPermissionMode', botName, choice) as Promise<void>,
+    ipcRenderer.invoke('session:setPermissionMode', botName, choice) as Promise<PermissionMode | undefined>,
   clearSessionPermissionMode: (botName) =>
-    ipcRenderer.invoke('session:clearPermissionMode', botName) as Promise<void>,
+    ipcRenderer.invoke('session:clearPermissionMode', botName) as Promise<PermissionMode | undefined>,
   getChatPermission: () =>
     ipcRenderer.invoke('app:getChatPermission') as Promise<PermissionChoice>,
   setChatPermission: (choice) =>
@@ -1058,8 +1055,6 @@ const api: MantaApi = {
     ipcRenderer.invoke('app:setCliUpdateChecks', enabled) as Promise<HostIntegration>,
   sendMessage: (botName, text, attachments, queue) =>
     ipcRenderer.invoke('session:send', botName, text, attachments, queue) as Promise<void>,
-  steerMessage: (botName, text, attachments) =>
-    ipcRenderer.invoke('session:steer', botName, text, attachments) as Promise<void>,
   stopTurn: (botName) => ipcRenderer.invoke('session:stop', botName) as Promise<void>,
   removeQueued: (botName, id) =>
     ipcRenderer.invoke('session:removeQueued', botName, id) as Promise<void>,
@@ -1214,6 +1209,8 @@ const api: MantaApi = {
     ipcRenderer.invoke('bots:setBoundProject', botName, ref) as Promise<BotSummary>,
   setBotBoundProjectGrants: (botName, grants) =>
     ipcRenderer.invoke('bots:setBoundProjectGrants', botName, grants) as Promise<BotSummary>,
+  setBotWorkerLimit: (botId, key, value) =>
+    ipcRenderer.invoke('bots:setWorkerLimit', botId, key, value) as Promise<void>,
   setBotWorkers: (botName, workers) =>
     ipcRenderer.invoke('bots:setWorkers', botName, workers) as Promise<BotSummary>,
   dispatchWorker: (botName, workerName, task) =>

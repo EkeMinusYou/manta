@@ -1,3 +1,4 @@
+import { type WorkerLimit } from '../shared/worker-limits'
 import {
   app,
   BrowserWindow,
@@ -74,6 +75,7 @@ import {
   updateBotNotificationsMuted,
   updateBotPaused,
   updateBotPermissionMode,
+  updateBotWorkerLimit,
   updateBotBoundProject,
   updateBotBoundProjectGrants,
   updateBotTools,
@@ -599,6 +601,7 @@ const workers = new WorkerManager(
     }
   },
   {
+    homeWorkerPermission: (bot) => sessions.homeWorkerPermission(bot),
     coordinatorPermission: (bot, context) => sessions.coordinatorPermission(bot, context),
     // A task the bot itself dispatched settled: wake the bot with the
     // outcome (Orca's worker_done mail, translated to Manta's
@@ -1104,11 +1107,15 @@ void app.whenReady().then(() => {
   ipcMain.handle(
     'session:setPermissionMode',
     (_event, botName: string, choice: PermissionChoice) => {
-      sessions.setPermissionChoice(findBot(botName), choice)
+      const bot = findBot(botName)
+      sessions.setPermissionChoice(bot, choice)
+      return sessions.activeCodexMode(bot)
     }
   )
   ipcMain.handle('session:clearPermissionMode', (_event, botName: string) => {
-    sessions.clearPermissionChoice(findBot(botName))
+    const bot = findBot(botName)
+    sessions.clearPermissionChoice(bot)
+    return sessions.activeCodexMode(bot)
   })
   // The host chat permission default (the record choice 'own'
   // resolves through it): read and written from the settings 権限
@@ -1351,7 +1358,7 @@ void app.whenReady().then(() => {
     async (): Promise<CliUpdateStatus[]> => {
       if (!getCliUpdateChecks()) return []
       return Promise.all(
-        (['claude-code', 'codex', 'antigravity'] as AgentKind[]).map((kind) =>
+        (['claude-code', 'codex', 'antigravity', 'opencode-go'] as AgentKind[]).map((kind) =>
           checkCliUpdate(kind)
         )
       )
@@ -1415,20 +1422,18 @@ void app.whenReady().then(() => {
   })
   ipcMain.handle(
     'session:send',
-    (_event, botName: string, text: string, attachments?: SessionAttachment[], queue = false) => {
+    (_event, botName: string, text: string, attachments?: SessionAttachment[], queue = true) => {
       assertBotsEnabled()
       const staged = validateAttachments(botName, attachments)
+      if (attachments?.length && (staged?.length !== attachments.length ||
+          staged.some(file => !statSync(file.path, { throwIfNoEntry: false })?.isFile()))) {
+        throw new Error(t('添付ファイルを確認できないため、下書きに戻しました。'))
+      }
       const bot = findBot(botName)
-      if (!queue && workers.hasLiveRuns(botName)) {
-        return sessions.sendWhileWorkerRuns(bot, text, staged)
+      if (!queue) {
+        return sessions.sendOwnerMessage(bot, text, staged)
       }
       sessions.send(bot, text, staged ? { attachments: staged } : undefined)
-    }
-  )
-  ipcMain.handle(
-    'session:steer',
-    (_event, botName: string, text: string, attachments?: SessionAttachment[]) => {
-      sessions.steer(findBot(botName), text, attachments)
     }
   )
   ipcMain.handle('session:stop', (_event, botName: string) => {
@@ -1450,7 +1455,8 @@ void app.whenReady().then(() => {
     sessions.continueAfterLimit(botName)
   })
   ipcMain.handle('session:steerQueued', (_event, botName: string, id: string) => {
-    sessions.steerQueued(findBot(botName), id)
+    assertBotsEnabled()
+    return sessions.steerQueued(findBot(botName), id)
   })
   ipcMain.handle(
     'session:editQueued',
@@ -1566,7 +1572,7 @@ void app.whenReady().then(() => {
     // runs instead (the provider default); the turn itself falls
     // back in the session (sessions.ts), never a hard failure.
     const modelFallback =
-      modelChoice && liveList && models.length > 0 && !modelKnownInList(modelChoice, models)
+      bot.agent !== 'opencode-go' && modelChoice && liveList && models.length > 0 && !modelKnownInList(modelChoice, models)
         ? { stored: modelChoice, using: defaultModelOf(models)?.label ?? null }
         : null
     // The effort picker's levels: the effective model's own row
@@ -1827,6 +1833,13 @@ void app.whenReady().then(() => {
       const bot = updateBotBoundProjectGrants(botName, grants)
       sessions.disposeBot(botName)
       return botSummary(bot)
+    }
+  )
+  ipcMain.handle(
+    'bots:setWorkerLimit',
+    (_event, id: string, key: WorkerLimit, value: number | null) => {
+      const bot = updateBotWorkerLimit(id, key, value)
+      workers.retryWaitingBriefs(bot)
     }
   )
   ipcMain.handle(
@@ -2590,7 +2603,7 @@ void app.whenReady().then(() => {
   // credentials, no journal content.
   ipcMain.handle('app:exportDiagnostics', async (): Promise<string | null> => {
     const bots = listBots()
-    const agentRows = (['claude-code', 'codex', 'antigravity'] as AgentKind[]).map(
+    const agentRows = (['claude-code', 'codex', 'antigravity', 'opencode-go'] as AgentKind[]).map(
       (kind) => {
         const row = getAgentHostSettings(kind)
         return {
@@ -2935,8 +2948,15 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle(
     'app:setOrchestrationSettings',
-    (_event, patch: Partial<OrchestrationSettings>): OrchestrationSettings =>
-      setOrchestrationSettings(patch)
+    (_event, patch: Partial<OrchestrationSettings>): OrchestrationSettings => {
+      const settings = setOrchestrationSettings(patch)
+      if (patch.maxWorkerDepth !== undefined) {
+        for (const bot of listBots()) {
+          if (bot.maxWorkerDepth === undefined) workers.retryWaitingBriefs(bot)
+        }
+      }
+      return settings
+    }
   )
 
   // Batch BT's one-time destructive migration, before anything in

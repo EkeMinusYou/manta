@@ -20,13 +20,14 @@
  * `BotAgentKind` mirrors main/bots.ts `AgentKind`; keep the two in
  * sync when a kind is added or removed.
  */
-export type BotAgentKind = 'claude-code' | 'codex' | 'antigravity'
+export type BotAgentKind = 'claude-code' | 'codex' | 'antigravity' | 'opencode-go'
 
 /** A new bot's automatic agent, by priority (Orca's BOT_NEW_AGENT_PRIORITY, restricted to Manta's kinds). */
 export const NEW_BOT_AGENT_PRIORITY: readonly BotAgentKind[] = [
   'claude-code',
   'codex',
-  'antigravity'
+  'antigravity',
+  'opencode-go'
 ]
 
 /** A new bot's agent from `choices`: `defaultAgent` when among them, else the highest-priority choice. (Orca's `newBotAgent`.) */

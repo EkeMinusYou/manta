@@ -82,7 +82,7 @@ export function botProposalsPath(): string {
   return join(mantaHome(), 'bot-proposals.json')
 }
 
-const AGENTS: readonly string[] = ['claude-code', 'codex', 'antigravity']
+const AGENTS: readonly string[] = ['claude-code', 'codex', 'antigravity', 'opencode-go']
 
 function normalizeProposal(raw: unknown): BotProposal | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null

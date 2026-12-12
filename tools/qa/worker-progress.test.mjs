@@ -69,11 +69,36 @@ test('missed completion and stale × reconcile only the old dispatch, live × st
   assert.equal((await manager.dispatchProgress('bot', old.id, 'check')).resultText, 'report')
 })
 
-test('the progress strip uses dispatch-scoped stop and never discard', () => {
+test('the composer keeps the worker dock and missed-event checks without a second task list', () => {
   const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
-  const start = app.indexOf('runningDispatches.map(')
-  const strip = app.slice(start, app.indexOf('</button>', start))
-  assert.match(strip, /checkProgress\(current.name, dispatch.id, 'stop'\)/)
-  assert.doesNotMatch(strip, /discard/i)
-  assert.match(app, /checkProgress\(progressBot, task.id, 'check'\)/)
+  assert.doesNotMatch(app, /background-strip|runningDispatches\.map/)
+  assert.match(app, /data-worker-dock-pill/)
+  assert.match(app, /checkProgress\(progressBot, task.id\)/)
+  assert.match(app, /handleStopWorker\(current.name, worker.id\)/)
+})
+
+test('owner follow-ups wait for active work and gates, then drain in order', async () => {
+  const bot = { name: 'follow', id: 'follow' }
+  const folder = join(home, 'bots', bot.name)
+  for (const sub of ['dispatches', 'workers']) mkdirSync(join(folder, sub), { recursive: true })
+  const worker = { id: 'wk', botName: bot.name, botId: bot.id, workdir: folder, workerName: 'default', status: 'running' }
+  const instance = join(folder, 'workers', 'wk.json')
+  writeFileSync(instance, JSON.stringify(worker))
+  writeFileSync(join(folder, 'dispatches', 'old.json'), JSON.stringify({ ...old, botName: bot.name }))
+  const manager = new WorkerManager(() => {})
+  const control = new RunControl()
+  manager.liveRuns.set('follow/old', { control })
+  const sent = []
+  manager.resolveWorkerDef = () => ({})
+  manager.beginTask = (_, __, ___, text, ____, options) => sent.push([text, options.sentBy])
+  assert.equal((await manager.sendOwnerMessage(bot, 'wk', 'a')).queued, true)
+  assert.equal(control.interrupted, false)
+  manager.liveRuns.clear()
+  const gate = manager.createGate(bot, { workerId: 'wk', question: 'wait?' })
+  assert.equal((await manager.sendOwnerMessage(bot, 'wk', 'b')).queued, true)
+  assert.deepEqual(sent, [])
+  assert.deepEqual(JSON.parse(readFileSync(instance)).queuedBriefs.map(row => row.text), ['a','b'])
+  manager.resolveGate(bot.name, gate.id, 'go', 'owner')
+  for (let i = 0; i < 3; i++) manager.drainQueuedBriefs(bot, 'wk')
+  assert.deepEqual(sent, [['a','owner'],['b','owner']])
 })

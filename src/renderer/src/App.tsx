@@ -21,6 +21,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   ArrowUpRight,
+  Send,
   Bell,
   BellOff,
   BookOpen,
@@ -242,6 +243,7 @@ import { truncateGraphemes } from '@shared/text-truncate'
 import { chatFoldCounts, chatFoldKey, chatFoldSummary } from '@shared/chat-fold'
 import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
+import { workerLimitBounds, type WorkerLimit } from '@shared/worker-limits'
 import { DEFAULT_WORKER_NAME } from '@shared/worker-default'
 import {
   isExpressionPrecheckError,
@@ -331,7 +333,7 @@ import {
   type AutomationListFilterState
 } from '@shared/automations-view'
 import { Button } from '@renderer/components/ui/button'
-import { ButtonKeyHint } from '@renderer/components/ui/button-key-hint'
+import { useScreenScroll } from './use-screen-scroll'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
 import { textFieldClaimsCtrlChord } from '@renderer/lib/keyboard/text-input-shortcut-policy'
 import {
@@ -436,7 +438,7 @@ import {
   groupDraftKey,
   parseComposerDrafts
 } from '@renderer/lib/composer-drafts'
-import { interceptComposerKeyDown } from '@renderer/lib/composer-keydown'
+import { isComposerComposing } from '@renderer/lib/composer-keydown'
 import { appendDelivery, type DeliveryNotice } from './lib/home-delivery'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
@@ -717,6 +719,7 @@ const AGENT_SLASH_COMMANDS: Record<
     { name: 'diff', description: 'Show the working diff' },
     { name: 'status', description: 'Show session configuration and usage' }
   ],
+  'opencode-go': [],
   antigravity: []
 }
 
@@ -1192,6 +1195,7 @@ function WorkerDock(props: {
                       <span className="truncate text-xs text-foreground">
                         {title}
                       </span>
+                      <ApprovalModeStatus mode={view.approvalMode} />
                       {state && (
                         <span className="truncate text-[11px] text-muted-foreground">
                           {state}
@@ -1742,13 +1746,15 @@ function agentLabel(kind: AgentKind): string {
       return 'Claude Code'
     case 'codex':
       return 'Codex'
+    case 'opencode-go':
+      return 'OpenCode Go'
     case 'antigravity':
       return 'Antigravity'
   }
 }
 
-/** The three agent CLIs, in picker order. */
-const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+/** The agent CLIs, in picker order. */
+const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity', 'opencode-go']
 
 /**
  * The permission model (main's permission-modes.ts, Orca's four
@@ -1758,6 +1764,7 @@ const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
 const PERMISSION_MODES: PermissionMode[] = ['ask', 'accept-edits', 'auto', 'full-access']
 
 function supportedPermissionModes(agent: AgentKind): PermissionMode[] {
+  if (agent === 'opencode-go') return ['ask']
   return agent === 'codex'
     ? PERMISSION_MODES.filter((mode) => mode !== 'accept-edits')
     : PERMISSION_MODES
@@ -1769,6 +1776,22 @@ const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
   'accept-edits': 'Accept edits',
   auto: 'Approve for me',
   'full-access': 'Full access'
+}
+
+function ApprovalModeStatus({ mode }: { mode?: WorkerSummary['approvalMode'] }): React.JSX.Element | null {
+  if (!mode) return null
+  const { active, next } = mode
+  return (
+    <span role="status" className="block text-xs text-muted-foreground">
+      {active && translate('現在の承認：{mode}', { mode: PERMISSION_MODE_LABELS[active] })}
+      {active && active !== next && ' · '}
+      {active !== next && (
+        <span className="text-foreground">
+          {translate('次のターンから：{mode}', { mode: PERMISSION_MODE_LABELS[next] })}
+        </span>
+      )}
+    </span>
+  )
 }
 
 /** One-line explanations under the labels, in the pickers and settings rows. */
@@ -2094,6 +2117,7 @@ function AgyAuthEditor(props: {
  * or shown here). Saved through the bot's project list.
  */
 function ProjectEnvEditor(props: {
+  compact?: boolean
   project: ProjectRef
   onSave: (
     env: Record<string, string>,
@@ -2107,22 +2131,27 @@ function ProjectEnvEditor(props: {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    if (open) return
     setEnvRows(
       Object.entries(project.env ?? {}).map(([name, value]) => ({ name, value }))
     )
     setSecretRows((project.secrets ?? []).map((secret) => ({ ...secret })))
-  }, [project])
+  }, [project, open])
 
   const envCount =
     Object.keys(project.env ?? {}).length + (project.secrets?.length ?? 0)
   if (!open) {
     return (
-      <div data-settings-row="" className="flex items-center gap-4">
+      <div data-inset-row="" data-settings-row="" className="flex items-center gap-3 px-3 py-2 text-[13px]">
         <div className="min-w-0 flex-1">
           <div data-slot="label" className="truncate font-medium">
-            {project.name} {translate('の環境変数')}</div>
+            {props.compact ? translate('環境変数') : project.name + translate('の環境変数')}
+          </div>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            {translate('ワーカーの実行時に渡す環境変数とシークレット')}</p>
+            {props.compact
+              ? translate('このプロジェクトを使う Bot とワーカーで共有します。')
+              : translate('ワーカーの実行時に渡す環境変数とシークレット')}
+          </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button
@@ -2138,13 +2167,13 @@ function ProjectEnvEditor(props: {
     )
   }
   return (
-    <div data-settings-row="" className="space-y-2">
+    <div data-inset-row="" data-settings-row="" className="space-y-2 px-3 py-2">
       <p className="text-xs leading-relaxed text-muted-foreground">
-        {translate("ワーカーの実行時にだけ渡されます。シークレットの値は macOS\n        キーチェーンから実行時に読まれ、記録やログには残りません。")}</p>
+        {translate("環境変数は紐付けた Bot にも渡されます。Bot に渡すシークレットは個別に許可してください。値は実行時に macOS キーチェーンから読み取ります。")}</p>
       {envRows.map((row, index) => (
-        <div key={index} className="flex items-center gap-2">
+        <div key={index} className="flex flex-wrap items-center gap-2">
           <Input
-            className="h-8 w-44"
+            className="h-8 min-w-0 flex-1 basis-32"
             value={row.name}
             placeholder="NAME"
             autoComplete="off"
@@ -2156,7 +2185,7 @@ function ProjectEnvEditor(props: {
             }
           />
           <Input
-            className="h-8 flex-1"
+            className="h-8 min-w-0 flex-1 basis-32"
             value={row.value}
             placeholder={translate('値')}
             autoComplete="off"
@@ -2188,7 +2217,7 @@ function ProjectEnvEditor(props: {
       {secretRows.map((row, index) => (
         <div key={index} className="flex flex-wrap items-center gap-2">
           <Input
-            className="h-8 w-44"
+            className="h-8 min-w-0 flex-1 basis-32"
             value={row.name}
             placeholder="NAME"
             autoComplete="off"
@@ -2200,7 +2229,7 @@ function ProjectEnvEditor(props: {
             }
           />
           <Input
-            className="h-8 flex-1"
+            className="h-8 min-w-0 flex-1 basis-32"
             value={row.keychainService}
             placeholder={translate('キーチェーンのサービス名')}
             autoComplete="off"
@@ -2605,6 +2634,7 @@ function HostIntegrationPage(): React.JSX.Element {
         <AgentHostSettingsBlock kind="claude-code" />
         <AgentHostSettingsBlock kind="codex" />
         <AgentHostSettingsBlock kind="antigravity" />
+        <AgentHostSettingsBlock kind="opencode-go" />
       </SettingsGroup>
       <BotsMasterGroup />
       <ProxySettingsGroup />
@@ -2785,6 +2815,22 @@ function LoginPanel(props: {
   const target = run.target
   const [copied, setCopied] = useState(false)
   const [codeCopied, setCodeCopied] = useState(false)
+
+  if (target.provider === 'opencode-go') {
+    return (
+      <div className="login-panel space-y-2 rounded-md border p-3 text-xs" data-login-panel={loginKeyOf(target)} tabIndex={-1}>
+        <Button size="xs" variant="ghost" onClick={() => props.onDismiss(target)}>{translate('閉じる')}</Button>
+        <p role="status">{run.active ? translate('OpenCode Go を確認中…') : run.ok ? translate('OpenCode Go の認証情報を検出しました。') : translate('OpenCode Go の設定')}</p>
+        {run.message?.startsWith('cd ') && <p>{translate('下のコマンドをターミナルで実行し、Go のキーは CLI の入力欄にだけ入力してください。終了後にもう一度ログインを押すと確認できます。再認証にも使えます。')}</p>}
+        <code className="block select-text break-all">{run.message}</code>
+        {run.message?.startsWith('cd ') && (
+          <Button size="xs" variant="outline" onClick={() => {
+            void navigator.clipboard.writeText(run.message ?? '').then(() => setCopied(true)).catch(() => setCopied(false))
+          }}>{copied ? translate('コピーしました') : translate('コマンドをコピー')}</Button>
+        )}
+      </div>
+    )
+  }
 
   const copyUserCode = (): void => {
     if (!run.userCode) return
@@ -5521,7 +5567,7 @@ interface PanelAskActions {
 /**
  * One ask row in the panel's Needs you group: the panel row anatomy,
  * expanding in place to the same answer UI the transcript carries
- * (ApprovalCardLite / QuestionPanel). A failure row is informational —
+ * (ApprovalCard / QuestionPanel). A failure row is informational —
  * it clears with the bot's next turn, as the transcript's does. The
  * auth row carries the sign-in action itself.
  */
@@ -5572,7 +5618,7 @@ function PanelAskRow(props: {
       </div>
       {props.expanded && ask.kind === 'approval' && ask.approvalPrompt && (
         <div className="px-2 pt-1 pb-2 pl-8" data-panel-ask-answer="">
-          <ApprovalCardLite
+          <ApprovalCard
             approval={ask.approvalPrompt}
             onRespond={(requestId, decision) =>
               actions.onApproval({ ...ask, requestId }, decision)
@@ -10199,6 +10245,7 @@ function ProviderIcon(props: {
       </svg>
     )
   }
+  if (props.provider === 'opencode-go') return <span aria-hidden>Go</span>
   if (props.provider === 'antigravity') {
     return (
       <svg
@@ -12998,101 +13045,134 @@ function AccountCard(props: {
   )
 }
 
-/**
- * A compact approval card for the side-chat and group surfaces
- * (batch K): the same decision as the main chat's card — allow,
- * always-allow when offered, deny — without the feedback field and
- * detail expander those transcripts carry.
- *
- * Batch BN-5 (cluster C §3): the first click parks the card in a
- * submitting state — every action disabled, the clicked one
- * reading as sending — until the prompt leaves or the respond
- * fails and the card re-enables (Orca's approval submitting state).
- * The cancel affordance follows Orca's condition: an X and an
- * Escape appear only when the surface hands the card an onCancel;
- * Manta has no approval-cancel verb today (approvals settle only
- * through a decision), so no call site passes one, and Escape
- * without one collapses the card body instead, as Orca's does.
- */
-function ApprovalCardLite(props: {
+/** Decisions use native button activation. Never intercept Enter on a
+ * descendant or move focus when a new request arrives. */
+function ApprovalCard(props: {
   approval: PendingApproval
   botName?: string
-  onRespond: (requestId: string, decision: ApprovalDecision) => void | Promise<void>
+  workerName?: string
+  onRespond: (requestId: string, decision: ApprovalDecision, feedback?: string) => void | Promise<void>
   onCancel?: () => void
+  escapeDenies?: boolean
+  feedback?: string
+  onFeedback?: (value: string) => void
 }): React.JSX.Element {
-  const { approval } = props
+  const { approval, feedback, onFeedback } = props
   const [responding, setResponding] = useState<ApprovalDecision | null>(null)
   const [collapsed, setCollapsed] = useState(false)
-  const respond = (decision: ApprovalDecision): void => {
-    if (responding) return
+  const [expanded, setExpanded] = useState(false)
+  const canAllow = !responding && !feedback?.trim()
+  const respond = async (decision: ApprovalDecision): Promise<void> => {
+    if (responding || (decision !== 'deny' && !canAllow)) return
     setResponding(decision)
-    void Promise.resolve(props.onRespond(approval.requestId, decision)).catch(() => {
+    try {
+      await props.onRespond(approval.requestId, decision, decision === 'deny' ? feedback : undefined)
+    } catch {
       setResponding(null)
-    })
+    }
   }
+  const Icon = props.workerName ? Workflow : ShieldQuestion
   return (
     <SecuritySurface>
       <div
-        className="approval-panel rounded-lg border border-border bg-card px-2.5 pt-1.5 pb-2 dark:border-foreground/10"
+        className="approval-panel flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-3 text-[13px] text-chat-foreground [overflow-wrap:anywhere] dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]"
         onKeyDown={(event) => {
-          if (event.key !== 'Escape') return
+          if (event.key !== 'Escape' && event.key !== 'Enter' && event.key !== ' ') return
           event.stopPropagation()
-          if (props.onCancel) props.onCancel()
+          if (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+              event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+            if (!isEditableTarget(event.target)) event.preventDefault()
+            return
+          }
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          if (isEditableTarget(event.target)) onFeedback?.('')
+          else if (props.escapeDenies) void respond('deny')
+          else if (props.onCancel) props.onCancel()
           else setCollapsed((value) => !value)
         }}
       >
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-start gap-1.5">
-            <ShieldQuestion className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
-            <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
-              {translate('ツールの使用許可：')}{approval.toolName}
-              {props.botName ? translate('（{botName}）', { botName: props.botName }) : ''}
-            </span>
-            {props.onCancel && (
-              <button
-                type="button"
-                aria-label={translate('キャンセル')}
-                title={translate('キャンセル')}
-                onClick={props.onCancel}
-                className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
-            )}
-          </div>
-          {!collapsed && (
-            <>
-              <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
-                {approval.summary}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
-                <Button
-                  size="xs"
-                  disabled={responding !== null}
-                  onClick={() => respond('allow')}
-                >
-                  {responding === 'allow' ? translate('許可中…') : translate('許可')}</Button>
-                {approval.alwaysAllowLabel && (
-                  <Button
-                    size="xs"
-                    disabled={responding !== null}
-                    className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
-                    onClick={() => respond('allow_always')}
-                  >
-                    {responding === 'allow_always' ? translate('許可中…') : translate('常に許可')}</Button>
-                )}
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={responding !== null}
-                  className="text-muted-foreground"
-                  onClick={() => respond('deny')}
-                >
-                  {responding === 'deny' ? translate('拒否中…') : translate('拒否')}</Button>
-              </div>
-            </>
+        <div className="flex items-start gap-2 font-medium leading-5">
+          <Icon className="mt-0.5 size-4 shrink-0 text-chat-foreground-faint" />
+          <span className="min-w-0 flex-1">
+            {props.workerName
+              ? translate('ワーカー「') + props.workerName + translate('」の承認待ち：')
+              : translate('ツールの使用許可：')}
+            {approval.toolName}
+            {props.botName ? translate('（{botName}）', { botName: props.botName }) : ''}
+          </span>
+          {collapsed && (
+            <Button variant="ghost" size="xs" onClick={() => setCollapsed(false)}>
+              {translate('詳細')}<ChevronDown className="size-3.5" />
+            </Button>
+          )}
+          {props.onCancel && (
+            <Button variant="ghost" size="xs" aria-label={translate('キャンセル')} onClick={props.onCancel}>
+              <X className="size-3.5" />
+            </Button>
           )}
         </div>
+        {!collapsed && (
+          <>
+            <pre className="scrollbar-sleek max-h-60 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap">{approval.summary}</pre>
+            {approval.detail && approval.detail !== '{}' && (
+              <div>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-expanded={expanded}
+                  className="text-muted-foreground"
+                  onClick={() => setExpanded(!expanded)}
+                >
+                  {translate('詳細')}
+                  <ChevronDown className={cn('size-3.5', expanded && 'rotate-180')} />
+                </Button>
+                {expanded && (
+                  <pre className="scrollbar-sleek mt-1 max-h-64 overflow-auto rounded-lg bg-chat-code-surface p-2 font-mono text-xs whitespace-pre-wrap">{approval.detail}</pre>
+                )}
+              </div>
+            )}
+            {approval.alwaysAllowLabel && (
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {translate('常に許可の範囲：')}<code>{approval.alwaysAllowLabel}</code>
+              </p>
+            )}
+            {onFeedback && (
+              <div className="space-y-1.5">
+                <Input
+                  className="h-8 text-[13px]"
+                  value={feedback ?? ''}
+                  onChange={(event) => onFeedback(event.target.value)}
+                  aria-label={translate('拒否の理由（任意）')}
+                  placeholder={translate('拒否の理由（任意）')}
+                  title={translate('拒否の理由（任意）— Claude では Bot にそのまま伝わります')}
+                />
+                {feedback?.trim() && (
+                  <p className="text-xs text-muted-foreground">
+                    {translate('許可するには拒否の理由を消してください。')}
+                  </p>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button size="sm" variant="outline" disabled={!!responding}
+                title={props.escapeDenies ? 'Esc' : undefined} onClick={() => void respond('deny')}>
+                {responding === 'deny' ? translate('拒否中…') : translate('拒否')}
+              </Button>
+              <div className="ml-auto flex flex-wrap justify-end gap-2">
+                {approval.alwaysAllowLabel && (
+                  <Button size="sm" variant="secondary" disabled={!canAllow}
+                    onClick={() => void respond('allow_always')}>
+                    {responding === 'allow_always' ? translate('許可中…') : translate('常に許可')}
+                  </Button>
+                )}
+                <Button size="sm" disabled={!canAllow} onClick={() => void respond('allow')}>
+                  {responding === 'allow' ? translate('許可中…') : translate('許可')}
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </SecuritySurface>
   )
@@ -13273,7 +13353,7 @@ function SideChatTranscript(props: {
                     props.onRewindTurn &&
                     turnGroup?.record &&
                     turnGroup.openerIndex === index &&
-                    props.turnBot.agent !== 'antigravity' &&
+                    props.turnBot.agent !== 'antigravity' && props.turnBot.agent !== 'opencode-go' &&
                     turnRewindOffered(
                       {
                         role: item.role,
@@ -13332,7 +13412,7 @@ function SideChatTranscript(props: {
                       props.onForkTurn &&
                       turnGroup?.record &&
                       turnGroup.finalAssistantIndex === index &&
-                      props.turnBot.agent !== 'antigravity' &&
+                      props.turnBot.agent !== 'antigravity' && props.turnBot.agent !== 'opencode-go' &&
                       turnForkOffered(true, item.scheduleResult === true)
                         ? () => props.onForkTurn?.(turnGroup.turnId)
                         : undefined
@@ -13913,7 +13993,7 @@ function ModelEffortChips(props: {
         >
           {props.agent === 'claude-code' ||
           props.agent === 'codex' ||
-          props.agent === 'antigravity' ? (
+          props.agent === 'antigravity' || props.agent === 'opencode-go' ? (
             <ProviderIcon provider={props.agent} size={12} />
           ) : null}
           <span className="truncate">{pillLabel}</span>
@@ -14770,7 +14850,7 @@ function SideChatView(props: {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const { scrollRef, attach } = useScreenScroll(`side:${props.bot.id}:${props.chat.id}`, true)
   const behavior = useContext(ChatBehaviorContext)
   // Find in this side chat (batch R): this surface is frontmost
   // while it is mounted, so its bar answers Cmd+F.
@@ -14780,10 +14860,6 @@ function SideChatView(props: {
     ),
     true
   )
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [props.items, props.approvals, props.questions])
   const send = (): void => {
     const trimmed = draft.trim()
     if (!trimmed) return
@@ -14901,7 +14977,7 @@ function SideChatView(props: {
             textareaRef.current?.focus()
           }}
         />
-        <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
+        <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
             {props.items.length === 0 && (
               <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
@@ -14939,7 +15015,7 @@ function SideChatView(props: {
               findCurrentRow={find.currentRow}
             />
             {props.approvals.map((approval) => (
-              <ApprovalCardLite
+              <ApprovalCard
                 key={approval.requestId}
                 approval={approval}
                 onRespond={props.onApproval}
@@ -15045,7 +15121,7 @@ function SideChatView(props: {
                     : undefined
                 }
                 onKeyDown={(e) => {
-                  if (interceptComposerKeyDown(e, composing, behavior.composerMarkdown)) return
+                  if (isComposerComposing(e, composing)) return
                   // The suggestion's accept keys (batch AG): Tab or
                   // ArrowRight on an empty composer fills the draft
                   // with the ghost text; it never sends.
@@ -15151,6 +15227,7 @@ function workerTaskSender(task: DispatchSummary): 'owner' | 'bot' | 'worker' {
  * says so before the owner types.
  */
 function WorkerView(props: {
+  scrollKey: string
   bot: BotSummary
   /** The worker summary from the bot's list (null until it lands). */
   worker: WorkerSummary | null
@@ -15184,7 +15261,7 @@ function WorkerView(props: {
   const [composing, setComposing] = useState(false)
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const behavior = useContext(ChatBehaviorContext)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const { attach } = useScreenScroll(`worker:${props.scrollKey}`, true)
   const read = props.read
   const worker = read?.worker ?? props.worker
   const discarded = worker?.status === 'discarded'
@@ -15196,16 +15273,6 @@ function WorkerView(props: {
       ? { requestId: question.requestId, questions: question.questions }
       : null
 
-  // Follow the transcript's end as tasks land (the view is a record
-  // first; the owner scrolls up to re-read and new turns are quiet
-  // about it only when they were already near the end).
-  const taskCount = read?.tasks.length ?? 0
-  const nearBottomRef = useRef(true)
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el && nearBottomRef.current) el.scrollTop = el.scrollHeight
-  }, [taskCount, read?.worker.queuedBriefs?.length])
-
   const send = async (): Promise<void> => {
     const text = draft.trim()
     if (!text || sending) return
@@ -15214,7 +15281,6 @@ function WorkerView(props: {
     try {
       const result = await props.onSend(text)
       if (result === 'sent' || result === 'queued') {
-        setDraft('')
         setQueuedNote(result === 'queued')
       } else {
         setSendError(result)
@@ -15281,17 +15347,15 @@ function WorkerView(props: {
           {worker.projectName} · {agentLabel(worker.agent)} {translate('· アカウント')}
           {props.accountLabel} {translate('· 作業場所')} {worker.workdir}
           {worker.branch ? translate(' · ブランチ {branch}', { branch: worker.branch }) : ''}
+          <span className="block whitespace-normal">
+            <ApprovalModeStatus mode={(props.worker ?? worker).approvalMode} />
+          </span>
         </div>
       )}
       <div className="relative min-h-0 flex-1">
         <div
-          ref={scrollRef}
+          ref={attach}
           className="scrollbar-sleek h-full overflow-y-auto"
-          onScroll={(event) => {
-            const el = event.currentTarget
-            nearBottomRef.current =
-              el.scrollHeight - el.scrollTop - el.clientHeight < 240
-          }}
         >
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
             {props.readError ? (
@@ -15385,49 +15449,12 @@ function WorkerView(props: {
                   .filter((prompt) => prompt.kind === 'approval')
                   .map((prompt) =>
                     prompt.kind === 'approval' ? (
-                      <SecuritySurface key={prompt.requestId}>
-                        <div className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]">
-                          <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
-                            <div className="flex items-start gap-1.5">
-                              <Workflow className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
-                              <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
-                                {translate('ワーカー「')}{prompt.workerName}{translate('」の承認待ち：')}{prompt.toolName}
-                              </span>
-                            </div>
-                            <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
-                              {prompt.summary}
-                            </div>
-                            <div className="flex gap-1.5 pl-5">
-                              <Button
-                                size="sm"
-                                onClick={() =>
-                                  props.onApproval(prompt.requestId, 'allow')
-                                }
-                              >
-                                {translate('許可')}</Button>
-                              {prompt.alwaysAllowLabel && (
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  onClick={() =>
-                                    props.onApproval(prompt.requestId, 'allow_always')
-                                  }
-                                >
-                                  {prompt.alwaysAllowLabel}
-                                </Button>
-                              )}
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() =>
-                                  props.onApproval(prompt.requestId, 'deny')
-                                }
-                              >
-                                {translate('拒否')}</Button>
-                            </div>
-                          </div>
-                        </div>
-                      </SecuritySurface>
+                      <ApprovalCard
+                        key={prompt.requestId}
+                        approval={prompt}
+                        workerName={prompt.workerName}
+                        onRespond={props.onApproval}
+                      />
                     ) : null
                   )}
               </>
@@ -15489,10 +15516,11 @@ function WorkerView(props: {
                 onCompositionStart={() => setComposing(true)}
                 onCompositionEnd={() => setComposing(false)}
                 onKeyDown={(event) => {
-                  if (interceptComposerKeyDown(event, composing, behavior.composerMarkdown)) return
+                  if (isComposerComposing(event, composing)) return
+                  if (behavior.composerMarkdown && applyComposerMarkdownKey(event, draft, setDraft)) return
                   if (event.key !== 'Enter' || event.shiftKey) return
                   event.preventDefault()
-                  void send()
+                  if (!event.repeat) void send()
                 }}
                 placeholder={translate('{name} へのメッセージ', {
                   name: worker?.workerName ?? translate('ワーカー')
@@ -15910,7 +15938,8 @@ function GroupApprovalDock(props: {
           </div>
         )}
         {member.approval ? (
-          <ApprovalCardLite
+          <ApprovalCard
+            key={member.approval.requestId}
             approval={member.approval}
             botName={member.bot.name}
             onRespond={(requestId, decision) =>
@@ -16022,17 +16051,13 @@ function GroupView(props: {
   }, [props.group.id])
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const { scrollRef, attach } = useScreenScroll(`group:${props.group.id}`, true)
   const behavior = useContext(ChatBehaviorContext)
   // Find in this room (batch R): frontmost while mounted.
   const find = useFindInChat(
     props.lines.map((line) => line.text),
     true
   )
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [props.lines, props.approvals, props.questions])
   const memberName = (botId?: string): string =>
     props.bots.find((bot) => bot.id === botId)?.name ?? 'Bot'
   const lastAssistantLineIndex = props.lines.reduce(
@@ -16265,7 +16290,7 @@ function GroupView(props: {
       />
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
-        <div ref={scrollRef} className="scrollbar-sleek h-full overflow-y-auto">
+        <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
             {props.lines.length === 0 && (
               <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
@@ -16406,7 +16431,7 @@ function GroupView(props: {
               )
             )}
             {props.approvals.map((approval) => (
-              <ApprovalCardLite
+              <ApprovalCard
                 key={approval.requestId}
                 approval={approval}
                 botName={approval.botName}
@@ -16539,7 +16564,7 @@ function GroupView(props: {
                     : undefined
                 }
                 onKeyDown={(e) => {
-                  if (interceptComposerKeyDown(e, composing, behavior.composerMarkdown)) return
+                  if (isComposerComposing(e, composing)) return
                   if (mentionOpen) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
@@ -16922,12 +16947,12 @@ function OrchestrationPage(props: {
       >
         <SettingsRow
           label={translate('ワーカーの最大の深さ')}
-          description={translate('Bot → ワーカー → ヘルパー…と委任できる段数。これを超える開始は拒否されます。')}
+          description={translate('Bot ごとの指定がない場合の深さ（1〜8）。Bot 直下が1、ヘルパーが2です。')}
         >
           <NumberField
             value={settings.maxWorkerDepth}
-            min={1}
-            max={8}
+            min={workerLimitBounds.maxWorkerDepth.min}
+            max={workerLimitBounds.maxWorkerDepth.max}
             integer
             className="h-7 w-20 text-[13px]"
             aria-label={translate('ワーカーの最大の深さ')}
@@ -17067,6 +17092,53 @@ function DiagnosticsExportRow(): React.JSX.Element {
   )
 }
 
+/** Only patch the shared base ref. Display fields belong to host settings. */
+function ProjectBaseDetails(props: {
+  project: ProjectRef
+  onSave: (base: string) => Promise<void>
+}): React.JSX.Element {
+  const base = props.project.worktreeBaseRef ?? ''
+  const [draft, setDraft] = useState(base)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => setDraft(base), [base])
+  return (
+    <details data-inset-row="" className="group/base px-3 text-[13px]">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 py-2 text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-3.5 group-open/base:rotate-90" />
+        {translate('詳細')}
+      </summary>
+      <div className="space-y-1.5 pb-3">
+        <label className="grid gap-1.5">
+          {translate('ワークツリーの基点')}
+          <Input
+            className="h-8 font-mono text-[13px]"
+            value={draft}
+            disabled={saving}
+            placeholder="HEAD"
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </label>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <p className="flex-auto basis-44 text-xs leading-relaxed text-muted-foreground">
+            {translate('このプロジェクトで共有する分岐元です。空欄の場合は HEAD を使います。')}
+          </p>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={saving || draft.trim() === base}
+            onClick={() => {
+              setSaving(true)
+              void props.onSave(draft.trim()).finally(() => setSaving(false))
+            }}
+          >
+            {translate('保存')}
+          </Button>
+        </div>
+      </div>
+    </details>
+  )
+}
+
 /**
  * One project's display editor (batch R; Orca's §18 project rows):
  * the display name, an icon glyph, a color, and the worktree base
@@ -17092,66 +17164,77 @@ function ProjectDisplayEditor(props: {
     setIcon(project.icon ?? '')
     setColor(project.color ?? '#7c6cf0')
     setBaseRef(project.worktreeBaseRef ?? '')
-  }, [project])
+  }, [project.ref, project.name, project.icon, project.color, project.worktreeBaseRef])
   const dirty =
     name.trim() !== project.name ||
     icon !== (project.icon ?? '') ||
-    (project.color ? color !== project.color : false) ||
+    color !== (project.color ?? '#7c6cf0') ||
     baseRef.trim() !== (project.worktreeBaseRef ?? '')
   return (
-    <div className="flex flex-col gap-1.5 px-3 py-1">
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div data-inset-row="" className="@container/project space-y-3 px-3 py-3 text-xs text-muted-foreground">
+      <div className="grid min-w-0 gap-3 @min-[420px]/project:grid-cols-[1fr_12rem]">
+        <label className="grid min-w-0 gap-1.5">
+          {translate('表示名')}
+          <Input
+            className="h-8 text-[13px] text-foreground"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            aria-label={translate('プロジェクトの表示名')}
+          />
+        </label>
+        <div className="flex items-end gap-2">
+          <div className="grid min-w-0 flex-1 gap-1.5">
+            {translate('アイコン')}
+            <FormSelect
+              aria-label={translate('アイコン')}
+              className="h-8 w-full text-foreground"
+              value={icon}
+              onValueChange={setIcon}
+              options={[
+                { value: '', label: translate('アイコンなし') },
+                { value: 'folder', label: translate('フォルダ') },
+                { value: 'code', label: translate('コード') },
+                { value: 'box', label: translate('ボックス') },
+                { value: 'star', label: translate('スター') },
+                { value: 'flask', label: translate('フラスコ') }
+              ]}
+            />
+          </div>
+          <label className="grid gap-1.5">
+            {translate('色')}
+            <input
+              type="color"
+              className="h-8 w-10 cursor-pointer rounded-md border border-input bg-transparent p-0.5"
+              value={color}
+              onChange={(e) => setColor(e.target.value)}
+              aria-label={translate('プロジェクトの色')}
+            />
+          </label>
+        </div>
+      </div>
+      <label className="grid gap-1.5">
+        {translate('ワークツリーの基点')}
         <Input
-          className="h-7 w-44 text-[13px]"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={translate('表示名')}
-          aria-label={translate('プロジェクトの表示名')}
-        />
-        <FormSelect
-          className="w-32"
-          value={icon}
-          onValueChange={setIcon}
-          options={[
-            { value: '', label: translate('アイコンなし') },
-            { value: 'folder', label: translate('フォルダ') },
-            { value: 'code', label: translate('コード') },
-            { value: 'box', label: translate('ボックス') },
-            { value: 'star', label: translate('スター') },
-            { value: 'flask', label: translate('フラスコ') }
-          ]}
-        />
-        <input
-          type="color"
-          className="h-7 w-12 cursor-pointer rounded-md border border-input bg-transparent"
-          value={color}
-          onChange={(e) => setColor(e.target.value)}
-          aria-label={translate('プロジェクトの色')}
-        />
-        <Input
-          className="h-7 w-40 text-[13px]"
+          className="h-8 font-mono text-[13px] text-foreground"
           value={baseRef}
           onChange={(e) => setBaseRef(e.target.value)}
-          placeholder={translate('ワークツリーの基点（例: main）')}
+          placeholder="HEAD"
           aria-label={translate('ワークツリーの基点')}
         />
+      </label>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <p className="flex-auto basis-56 leading-relaxed">
+          {translate('新しい Git ワークツリーの分岐元です。空欄の場合は HEAD を使います。')}
+        </p>
         <Button
-          size="xs"
+          size="sm"
           variant="secondary"
           disabled={!dirty || !name.trim()}
-          onClick={() =>
-            props.onSave({
-              name: name.trim(),
-              icon,
-              color,
-              worktreeBaseRef: baseRef.trim()
-            })
-          }
+          onClick={() => props.onSave({ name: name.trim(), icon, color, worktreeBaseRef: baseRef.trim() })}
         >
-          {translate('表示を保存')}</Button>
+          {translate('表示を保存')}
+        </Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        {translate('基点は Git プロジェクトで新しいワークツリーを作るときの分岐元です（空欄 = HEAD）。')}</p>
     </div>
   )
 }
@@ -17645,28 +17728,34 @@ function AgentHostSettingsBlock(props: { kind: AgentKind }): React.JSX.Element {
             ariaLabel={translate('{value} のコマンド上書き', { value: agentLabel(props.kind) })}
           />
         </div>
-        <div className="flex items-center gap-1.5">
-          <AgentHostTextField
-            value={settings.defaultArgs}
-            commit={(next) => void save({ defaultArgs: next })}
-            placeholder={translate('既定の CLI 引数（セッションとワーカーの起動に付きます）')}
-            ariaLabel={translate('{value} の既定の引数', { value: agentLabel(props.kind) })}
-          />
-        </div>
-        <Textarea
-          value={envText}
-          onChange={(e) => setEnvText(e.target.value)}
-          placeholder={translate('既定の環境変数（1行に1つ、KEY=VALUE）')}
-          aria-label={translate('{value} の既定の環境変数', { value: agentLabel(props.kind) })}
-          className="min-h-14 text-[13px]"
-        />
-        <div className="flex items-center gap-1.5">
-          <Button size="xs" variant="secondary" onClick={() => void saveEnv()}>
-            {translate('環境変数を保存')}</Button>
-          {envError && <span className="text-xs text-destructive">{envError}</span>}
-          <span className="text-xs text-muted-foreground">
-            {translate('プロジェクトの環境変数がこれより優先されます。秘密情報はここではなくプロジェクトの秘密（キーチェーン）に置いてください。')}</span>
-        </div>
+        {props.kind === 'opencode-go' ? (
+          <p className="text-xs text-muted-foreground">{translate('CLI v2 を使用します。認証はアカウントのログインからターミナルで行ってください。権限は Ask 固定です。')}</p>
+        ) : (
+          <>
+            <div className="flex items-center gap-1.5">
+              <AgentHostTextField
+                value={settings.defaultArgs}
+                commit={(next) => void save({ defaultArgs: next })}
+                placeholder={translate('既定の CLI 引数（セッションとワーカーの起動に付きます）')}
+                ariaLabel={translate('{value} の既定の引数', { value: agentLabel(props.kind) })}
+              />
+            </div>
+            <Textarea
+              value={envText}
+              onChange={(e) => setEnvText(e.target.value)}
+              placeholder={translate('既定の環境変数（1行に1つ、KEY=VALUE）')}
+              aria-label={translate('{value} の既定の環境変数', { value: agentLabel(props.kind) })}
+              className="min-h-14 text-[13px]"
+            />
+            <div className="flex items-center gap-1.5">
+              <Button size="xs" variant="secondary" onClick={() => void saveEnv()}>
+                {translate('環境変数を保存')}</Button>
+              {envError && <span className="text-xs text-destructive">{envError}</span>}
+              <span className="text-xs text-muted-foreground">
+                {translate('プロジェクトの環境変数がこれより優先されます。秘密情報はここではなくプロジェクトの秘密（キーチェーン）に置いてください。')}</span>
+            </div>
+          </>
+        )}
       </div>
     </>
   )
@@ -18832,7 +18921,7 @@ export default function App(): React.JSX.Element {
   const [agent, setAgent] = useState<AgentKind>(() => {
     try {
       const stored = window.localStorage.getItem('manta.bots.lastAgent')
-      return stored === 'codex' || stored === 'antigravity' ? stored : 'claude-code'
+      return stored === 'codex' || stored === 'antigravity' || stored === 'opencode-go' ? stored : 'claude-code'
     } catch {
       return 'claude-code'
     }
@@ -18952,6 +19041,7 @@ export default function App(): React.JSX.Element {
       {
         items: QueuedItemView[]
         held: boolean
+        uncertainId?: string
         pendingContinue?: { fireAt: string } | null
       }
     >
@@ -19228,6 +19318,7 @@ export default function App(): React.JSX.Element {
   const [composerChoices, setComposerChoices] = useState<
     Record<string, PermissionChoice>
   >({})
+  const [activeCodexModes, setActiveCodexModes] = useState<Record<string, PermissionMode | undefined>>({})
   /** The host chat permission default (the record choice 'own' resolves through it). */
   const [chatPermission, setChatPermission] = useState<PermissionChoice>('ask')
   /**
@@ -19301,19 +19392,10 @@ export default function App(): React.JSX.Element {
     threadId: string
     messages: JournalMessage[]
   } | null>(null)
-  /** The settings surface's project/worker editing state. */
-  const [projectPath, setProjectPath] = useState('')
   /** The host Projects page's create form (batch BT). */
   const [hostProjectPath, setHostProjectPath] = useState('')
   const [hostProjectName, setHostProjectName] = useState('')
-  /**
-   * The folder import dialog's caller (batch BV): 'host' from the
-   * host Projects page, 'bot' from a bot's project section — since
-   * batch BX both are registration only; binding is the picker's job.
-   */
-  const [projectImportTarget, setProjectImportTarget] = useState<
-    'host' | 'bot' | null
-  >(null)
+  const [projectImportOpen, setProjectImportOpen] = useState(false)
   const [workerName, setWorkerName] = useState('')
   const [workerAgent, setWorkerAgent] = useState<AgentKind>('claude-code')
   const [workerAccount, setWorkerAccount] = useState('')
@@ -19361,10 +19443,6 @@ export default function App(): React.JSX.Element {
     Record<string, { text: string; at: number }>
   >({})
   const streamTextRef = useRef<Record<string, string>>({})
-  /** Approval cards whose detail block is expanded, by request id. */
-  const [approvalDetailsOpen, setApprovalDetailsOpen] = useState<Record<string, boolean>>(
-    {}
-  )
   /** Deny feedback being written on an approval card, by request id. */
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
   /** The right Bot panel's active tab. */
@@ -19403,10 +19481,6 @@ export default function App(): React.JSX.Element {
   const [memoryTab, setMemoryTab] = useState<'facts' | 'history'>('facts')
   /** The bot whose tidy-up review dialog is open (batch AS), or null. */
   const [tidyReviewBot, setTidyReviewBot] = useState<string | null>(null)
-  /** Root scroll positions of the bot settings view, per host and bot (batch AL). */
-  const botSettingsScrollRef = useRef(new Map<string, number>())
-  /** The subpage last opened in the bot settings view, for focus return (batch AL). */
-  const lastSettingsPageRef = useRef<BotSettingsPageId | null>(null)
   /**
    * Bots whose right panel the owner closed (Orca remembers the panel
    * per bot the same way, in localStorage; a bot's panel is open until
@@ -19660,12 +19734,6 @@ export default function App(): React.JSX.Element {
   >(null)
   /** A schedule run-now / cancel error from the main process, shown in settings. */
   const [schedActionError, setSchedActionError] = useState<string | null>(null)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-  /** Whether the transcript follows new content (Orca's scroll-follow). */
-  const followRef = useRef(true)
-  /** Set by a wheel/touch scroll-up gesture just before its scroll event. */
-  const scrollUpGestureRef = useRef(false)
-  const [showJump, setShowJump] = useState(false)
   const selectedRef = useRef<string | null>(null)
   const botsRef = useRef<BotSummary[]>([])
   /** Bots whose persisted history has already been loaded into memory. */
@@ -20483,6 +20551,8 @@ export default function App(): React.JSX.Element {
           appendDelivery(rows, event, true)
           return { ...prev, [botName]: rows }
         })
+        // A steer receipt can arrive after turn_end. Only new turns start the clock.
+        if (event.steered) return
         setBusy((prev) => ({ ...prev, [botName]: true }))
         setTurnStartedAt((prev) =>
           prev[botName] ? prev : { ...prev, [botName]: Date.now() }
@@ -20558,11 +20628,15 @@ export default function App(): React.JSX.Element {
           ]
         }))
       } else if (event.type === 'queue') {
+        // Reopening a live home misses its original user_message event.
+        const busyNow = event.busy
+        if (busyNow !== undefined) setBusy(prev => ({ ...prev, [botName]: busyNow }))
         setQueues((prev) => ({
           ...prev,
           [botName]: {
             items: event.items,
             held: event.held,
+            uncertainId: event.uncertainId,
             pendingContinue: event.pendingContinue
           }
         }))
@@ -20754,6 +20828,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'permission_rules') {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
+        setActiveCodexModes(prev => ({ ...prev, [botName]: undefined }))
         // Commit the turn's streamed text as the bot's latest line
         // for the sidebar row (batch AK).
         const streamed = streamTextRef.current[botName]
@@ -20866,7 +20941,7 @@ export default function App(): React.JSX.Element {
         const users = botsRef.current.filter(
           (bot) => bot.agent === account.provider && bot.account === account.name
         )
-        if (users.length > 0) {
+        if (users.length > 0 && account.provider !== 'opencode-go') {
           setMessages((prev) => {
             const next = { ...prev }
             for (const bot of users) {
@@ -21466,6 +21541,16 @@ export default function App(): React.JSX.Element {
 
   selectedRef.current = selected
   const current = bots.find((bot) => bot.name === selected) ?? null
+  const { attach, scrollRef, followRef, showJump, setShowJump } =
+    useScreenScroll(`home:${current?.id}`, true)
+  const panelScroll = useScreenScroll(
+    `panel:${current?.id}:${panelSettingsPlace.bot === current?.name ? panelSettingsPlace.page : null}`
+  )
+  const shellScroll = useScreenScroll(
+    settingsPage.startsWith('bot:')
+      ? `settings:${current?.id}:${shellSettingsPlace.bot === current?.name ? shellSettingsPlace.page : null}`
+      : `settings:${settingsPage}`
+  )
   /** The selected bot's MAIN-conversation draft (per conversation
    * since batch AG — the main composer edits the main key only). */
   const draft = current ? (drafts[botDraftKey(current.name, 'main')] ?? '') : ''
@@ -21767,10 +21852,9 @@ export default function App(): React.JSX.Element {
     accounts.find((a) => a.provider === provider && a.name === name)?.displayName ?? name
   const currentDispatches = current ? (dispatches[current.name] ?? []) : []
   /** Dispatches still running for the background-task strip (batch F). */
-  const runningDispatches = currentDispatches.filter((entry) => entry.status === 'running')
-  const checkProgress = useCallback(async (botName: string, id: string, action: 'check' | 'stop') => {
+  const checkProgress = useCallback(async (botName: string, id: string) => {
     try {
-      const result = await window.manta.dispatchProgress(botName, id, action)
+      const result = await window.manta.dispatchProgress(botName, id, 'check')
       if (result?.status === 'running') return
       setDispatches((prev) => {
         const tasks = prev[botName]
@@ -21778,25 +21862,23 @@ export default function App(): React.JSX.Element {
         const next = reconcileProgress(tasks, id, result)
         return next === tasks ? prev : { ...prev, [botName]: next }
       })
-      // A missed event also leaves the dock stale. On stop the final
-      // closed state is written after the task's settle event.
+      // A missed completion also leaves the dock stale.
       void window.manta
         .listWorkers(botName)
         .then((list) => setWorkersByBot((prev) => ({ ...prev, [botName]: list })))
         .catch(() => {})
-    } catch (err) {
-      if (action === 'stop') toast.error(err instanceof Error ? err.message : String(err))
+    } catch {
+      // Retry on the next poll.
     }
   }, [])
-  // Events normally settle the strip immediately. Recover missed events
-  // only while this bot has visible progress, without polling its history.
+  // Reconcile missed completion events while there are live dispatches.
   const progressBot = current?.name
   useEffect(() => {
     if (!progressBot) return
     const active = currentDispatches.filter((task) => task.status === 'running')
     if (!active.length) return
     const check = (): void => {
-      for (const task of active) void checkProgress(progressBot, task.id, 'check')
+      for (const task of active) void checkProgress(progressBot, task.id)
     }
     check()
     const timer = setInterval(check, 5000)
@@ -21831,30 +21913,6 @@ export default function App(): React.JSX.Element {
   )
     ? workerAccount
     : (workerAccounts[0]?.name ?? '')
-
-  // Scroll-follow (Orca's policy): new content pulls the transcript to
-  // the bottom only while the reader is already there; scrolling up
-  // detaches and offers the jump-to-latest pill instead.
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el && followRef.current) el.scrollTop = el.scrollHeight
-  }, [currentMessages, currentBusy, currentDispatches, currentApprovals])
-
-  const handleScroll = (): void => {
-    const el = scrollRef.current
-    if (!el) return
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-    // Detach only on a reader's scroll-up gesture: layout shifts (the
-    // dock growing or shrinking, the browser clamping scrollTop) fire
-    // scroll events too, and those must not break the follow.
-    if (scrollUpGestureRef.current && distance > 4) {
-      followRef.current = false
-    } else if (distance <= 4) {
-      followRef.current = true
-    }
-    scrollUpGestureRef.current = false
-    setShowJump(!followRef.current && distance > 48)
-  }
 
   // Opening a first-run bot's chat sends its creation kickoff. The main
   // process guards every repeat (paused, busy, already answered, both
@@ -21903,10 +21961,6 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     setDeleteConfirm(false)
     setSettingsError(null)
-    // A freshly opened conversation starts followed, at its latest line,
-    // and its sidebar row is read by definition.
-    followRef.current = true
-    setShowJump(false)
     if (selectedName) {
       setUnread((prev) => {
         if (!prev[selectedName]) return prev
@@ -22853,12 +22907,18 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  const refreshApprovalModes = async (botName: string, active?: PermissionMode): Promise<void> => {
+    setActiveCodexModes(prev => ({ ...prev, [botName]: active }))
+    const list = await window.manta.listWorkers(botName).catch(() => null)
+    if (list) setWorkersByBot(prev => ({ ...prev, [botName]: list }))
+  }
+
   /** The composer picker: this conversation's own permission choice. */
   const handleComposerPermission = async (choice: PermissionChoice): Promise<void> => {
     if (!current) return
     const botName = current.name
     setComposerChoices((prev) => ({ ...prev, [botName]: choice }))
-    await window.manta.setSessionPermissionMode(botName, choice)
+    await refreshApprovalModes(botName, await window.manta.setSessionPermissionMode(botName, choice))
   }
 
   /** The composer picker: return this conversation to the bot record's choice. */
@@ -22870,7 +22930,7 @@ export default function App(): React.JSX.Element {
       delete next[botName]
       return next
     })
-    await window.manta.clearSessionPermissionMode(botName)
+    await refreshApprovalModes(botName, await window.manta.clearSessionPermissionMode(botName))
   }
 
   /** The host chat permission default (settings 権限 group). */
@@ -23076,14 +23136,10 @@ export default function App(): React.JSX.Element {
    * facts — so the next turn runs under the new binding.
    */
   const handleBindProject = async (ref: string | null): Promise<void> => {
-    if (!current) return
+    if (!current || ref === current.boundProjectRef) return
     setSettingsError(null)
-    try {
-      await window.manta.setBotBoundProject(current.name, ref)
-      await refresh()
-    } catch (err) {
-      settingsFail(err)
-    }
+    await window.manta.setBotBoundProject(current.name, ref)
+    await refresh()
   }
 
   /** Replace this bot's bound-project secret grants (batch BX). */
@@ -23094,29 +23150,6 @@ export default function App(): React.JSX.Element {
     setSettingsError(null)
     try {
       await window.manta.setBotBoundProjectGrants(current.name, grants)
-      await refresh()
-    } catch (err) {
-      settingsFail(err)
-    }
-  }
-
-  /**
-   * Register a folder as a host project from the bot's project
-   * section (batch BX): registration only — a folder already in the
-   * registry is left as it is, never registered twice, and binding
-   * the result is the picker's job.
-   */
-  const handleRegisterProject = async (path: string): Promise<void> => {
-    if (!current || !path.trim()) return
-    setSettingsError(null)
-    try {
-      const trimmed = path.trim()
-      const registry = await window.manta.listProjects()
-      const existing = registry.find((project) => project.path === trimmed)
-      if (!existing) {
-        await window.manta.createProject({ path: trimmed })
-      }
-      setProjectPath('')
       await refresh()
     } catch (err) {
       settingsFail(err)
@@ -23192,12 +23225,7 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  /**
-   * The folder import dialog finished registering projects (batch
-   * BV). Registration is all it does, from either caller (batch
-   * BX): the registry lists refresh, and binding an imported
-   * project is the bot page picker's job.
-   */
+  /** Bulk imports only update the host registry. */
   const handleProjectsImported = async (_names: string[]): Promise<void> => {
     setSettingsError(null)
     try {
@@ -23707,10 +23735,12 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const workerFollowUp = currentBusy && runningDispatches.length > 0 &&
-    current?.agent !== 'antigravity' && !currentQueue.held
-  const handleSend = async (queue = false): Promise<void> => {
-    if (!current || !draft.trim()) return
+  const nativeFollowUp = currentBusy &&
+    current?.agent !== 'antigravity' && current?.agent !== 'opencode-go' && !currentQueue.held
+  const hasDraft = Boolean(draft.trim() || currentAttachments.length)
+  const handleSend = async (alternate = false): Promise<void> => {
+    if (!current || !hasDraft || current.paused) return
+    const queue = !(alternate && nativeFollowUp)
     const botName = current.name
     const atts = currentAttachments
     // Host slash commands run locally; the draft and any picked
@@ -23761,24 +23791,6 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  /** Steer the draft into the running turn (the alternate send, ⌘/Ctrl+Enter). */
-  const handleSteerSend = async (): Promise<void> => {
-    if (!current || !draft.trim() || !currentBusy) return
-    const botName = current.name
-    const text = withReplyContext(draft, currentReplyTarget)
-    setReplyTargets((prev) => ({ ...prev, [botName]: null }))
-    const atts = currentAttachments
-    setDraft('')
-    recallRef.current = null
-    setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
-    setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
-    try {
-      await window.manta.steerMessage(botName, text, atts.length > 0 ? atts : undefined)
-    } catch (err) {
-      appendLocalSystem(botName, err instanceof Error ? err.message : String(err))
-    }
-  }
-
   const handleStop = async (): Promise<void> => {
     if (!current) return
     await window.manta.stopTurn(current.name)
@@ -23787,11 +23799,6 @@ export default function App(): React.JSX.Element {
   const handleRemoveQueued = async (id: string): Promise<void> => {
     if (!current) return
     await window.manta.removeQueued(current.name, id)
-  }
-
-  const handleSteerQueued = async (id: string): Promise<void> => {
-    if (!current) return
-    await window.manta.steerQueued(current.name, id)
   }
 
   const handleSaveQueuedEdit = async (): Promise<void> => {
@@ -23803,12 +23810,15 @@ export default function App(): React.JSX.Element {
   const [sendingQueues, setSendingQueues] = useState<Record<string, boolean>>({})
   const sendingQueue = !!current && !!sendingQueues[current.name]
   const editingQueue = currentQueue.items.some((entry) => entry.id === queueEdit?.id)
-  const handleSendAllQueued = async (): Promise<void> => {
+  const [foldedQueue, setFoldedQueue] = useState<string | null>(null)
+  const folded = foldedQueue === current?.name && !editingQueue
+  const handleSteerQueued = async (id?: string): Promise<void> => {
     if (!current || sendingQueue || editingQueue) return
     const name = current.name
     setSendingQueues((prev) => ({ ...prev, [name]: true }))
     try {
-      await window.manta.sendAllQueued(name, currentQueue.items.map((entry) => entry.id))
+      if (id) await window.manta.steerQueued(name, id)
+      else await window.manta.sendAllQueued(name, currentQueue.items.map((entry) => entry.id))
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error))
     } finally {
@@ -24129,7 +24139,7 @@ export default function App(): React.JSX.Element {
   // shows runs the preview instead of the plain send.
   // -----------------------------------------------------------------
   const composerRootRef = useRef<HTMLDivElement | null>(null)
-  const steerHeadItem = currentQueue.held || sendingQueue ? undefined : currentQueue.items[0]
+  const steerHeadItem = !nativeFollowUp || sendingQueue || editingQueue ? undefined : currentQueue.items[0]
   const chordKeyIsMac = /mac/i.test(
     (navigator as Navigator & { userAgentData?: { platform?: string } })
       .userAgentData?.platform ??
@@ -24139,9 +24149,9 @@ export default function App(): React.JSX.Element {
   const steerChord = useSteerChordPreview(
     composerRootRef,
     {
-      alternateSend: workerFollowUp ? 'queue' : currentBusy ? 'steer' : undefined,
-      hasDraft: Boolean(draft.trim()),
-      chordSteersHead: currentBusy
+      alternateSend: nativeFollowUp ? 'steer' : undefined,
+      hasDraft,
+      chordSteersHead: nativeFollowUp
     },
     steerHeadItem
       ? () => {
@@ -24150,12 +24160,16 @@ export default function App(): React.JSX.Element {
         }
       : undefined,
     () => {
-      if (workerFollowUp) void handleSend(true)
-      else void handleSteerSend()
+      void handleSend(true)
     },
     slashOpen || mentionOpen,
     chordKeyIsMac ? 'Meta' : 'Control'
   )
+
+  const showStop = currentBusy && !hasDraft && !steerChord.preview
+  const primaryLabel = showStop
+    ? translate('停止')
+    : steerChord.preview ? translate('今すぐ送信') : translate('送信')
 
   const toggleTool = (botName: string, id: string): void => {
     setMessages((prev) => ({
@@ -24857,6 +24871,10 @@ export default function App(): React.JSX.Element {
     ? (composerChoices[current.name] ?? current.permissionMode)
     : 'own'
 
+  const nextHomeMode = current && current.agent === 'codex'
+    ? resolveBotDefaultPermission(supportedPermissionModes(current.agent), currentPermissionChoice, chatPermission).choice
+    : 'own'
+
   /** One settings-shell nav row (Orca's SettingsSidebar item anatomy). */
   const settingsNavItem = (
     page: string,
@@ -24979,7 +24997,7 @@ export default function App(): React.JSX.Element {
       }
     }
     const onKey = (event: KeyboardEvent): void => {
-      if (isShortcutRecordingActive()) return
+      if (event.defaultPrevented || textFieldClaimsCtrlChord(event) || isShortcutRecordingActive()) return
       const target = event.target as HTMLElement | null
       const typing =
         target instanceof HTMLInputElement ||
@@ -25141,6 +25159,8 @@ export default function App(): React.JSX.Element {
             (prompt) => prompt.workerId === worker.id
           )
           const first = prompts[0]
+          const gate = gates[current.name]?.find(entry =>
+            entry.workerId === worker.id && entry.status === 'pending')
           return {
             id: worker.id,
             workerName: worker.workerName,
@@ -25148,14 +25168,15 @@ export default function App(): React.JSX.Element {
             status: worker.status,
             chat: worker.chat,
             lastTaskStatus: worker.lastTask?.status,
+            approvalMode: worker.approvalMode,
             lastTaskText: worker.lastTask?.task,
             queuedBriefs: worker.queuedBriefs?.length ?? 0,
-            ask: prompts.length > 0,
+            ask: prompts.length > 0 || !!gate,
             askLabel: first
               ? first.kind === 'approval'
                 ? first.summary
                 : first.questions[0]?.question
-              : undefined,
+              : gate?.question,
             updatedAt: worker.updatedAt
           }
         })
@@ -25345,10 +25366,18 @@ export default function App(): React.JSX.Element {
       place.bot === current.name ? place.page : null
     const setPlace = host === 'panel' ? setPanelSettingsPlace : setShellSettingsPlace
     const open = (next: BotSettingsPageId): void => {
-      lastSettingsPageRef.current = next
       setPlace({ bot: current.name, page: next })
     }
-    const goRoot = (): void => setPlace({ bot: current.name, page: null })
+    const goRoot = (): void => {
+      setPlace({ bot: current.name, page: null })
+      if (!page) return
+      requestAnimationFrame(() => {
+        const container = host === 'panel' ? panelScroll : shellScroll
+        container.scrollRef.current?.querySelector<HTMLElement>(
+          `[data-settings-page="${page}"]`
+        )?.focus({ preventScroll: true })
+      })
+    }
     const exit = (): void => {
       if (host === 'panel') exitPanelSettings()
     }
@@ -25357,7 +25386,6 @@ export default function App(): React.JSX.Element {
       setBots((prev) =>
         prev.map((entry) => (entry.name === updated.name ? updated : entry))
       )
-    const scrollKey = `${host}:${current.name}`
     const blockPad = host === 'panel' ? 'px-3 py-1.5' : 'py-1.5'
 
     const agentPage = (
@@ -25459,132 +25487,99 @@ export default function App(): React.JSX.Element {
 
     const boundProject = current.boundProject
     const projectGroup = (
-      <SettingsInsetGroup
-        title={translate('Project')}
-        foot={translate('この Bot に紐付いたプロジェクトです。その環境変数は Bot 自身のセッションに入り、スキルは Bot が使えます。ワーカーはこのプロジェクトで作業します。Bot 本体はプロジェクトには入らず、作業は常にワーカーが行います。')}
-      >
-        <div className={blockPad}>
-          <SettingsInsetRow
-            title={translate('プロジェクト')}
-            detail={
-              boundProject
-                ? boundProject.path
-                : translate('プロジェクトは紐付いていません')
-            }
-            wrapDetail
-            wrapEnd
-            end={
-              <BotProjectPicker
-                projects={hostProjects}
-                value={boundProject}
-                valueRef={current.boundProjectRef}
-                onChange={(ref) => void handleBindProject(ref)}
-                onManageProjects={() => setSettingsPage('projects')}
-              />
-            }
-          />
-          {boundProject && (
-            <Fragment key={boundProject.ref}>
-              <ProjectDisplayEditor
-                project={boundProject}
-                onSave={(patch) =>
-                  void handleSaveProjectDisplay(boundProject.ref, patch)
+      <SettingsInsetGroup title={translate('プロジェクト')}>
+        <BotProjectPicker
+          key={current.id}
+          value={boundProject}
+          valueRef={current.boundProjectRef}
+          onChange={handleBindProject}
+        />
+        {boundProject && (
+          <Fragment key={boundProject.ref}>
+            <ProjectEnvEditor
+              project={boundProject}
+              compact
+              onSave={(env, secrets) =>
+                handleSaveProjectEnv(boundProject.ref, env, secrets)
+              }
+            />
+            {(boundProject.secrets ?? []).map((secret) => (
+              <SettingsInsetRow
+                key={secret.name}
+                title={secret.name}
+                detail={translate('この秘密情報を Bot 自身のセッションに渡します')}
+                wrapDetail
+                end={
+                  <BotSettingsSwitch
+                    checked={current.boundProjectSecretGrants.includes(
+                      secret.name
+                    )}
+                    onCheckedChange={(checked) =>
+                      void handleSaveBoundProjectGrants(
+                        checked
+                          ? [
+                              ...current.boundProjectSecretGrants,
+                              secret.name
+                            ]
+                          : current.boundProjectSecretGrants.filter(
+                              (name) => name !== secret.name
+                            )
+                      )
+                    }
+                    aria-label={translate('{name} を Bot に渡す', {
+                      name: secret.name
+                    })}
+                  />
                 }
               />
-              <ProjectEnvEditor
+            ))}
+            {boundProject.kind === 'git' && (
+              <ProjectBaseDetails
                 project={boundProject}
-                onSave={(env, secrets) =>
-                  handleSaveProjectEnv(boundProject.ref, env, secrets)
+                onSave={(worktreeBaseRef) =>
+                  handleSaveProjectDisplay(boundProject.ref, { worktreeBaseRef })
                 }
               />
-              {(boundProject.secrets ?? []).map((secret) => (
-                <SettingsInsetRow
-                  key={secret.name}
-                  title={secret.name}
-                  detail={translate('この秘密情報を Bot 自身のセッションに渡します')}
-                  wrapDetail
-                  end={
-                    <BotSettingsSwitch
-                      checked={current.boundProjectSecretGrants.includes(
-                        secret.name
-                      )}
-                      onCheckedChange={(checked) =>
-                        void handleSaveBoundProjectGrants(
-                          checked
-                            ? [
-                                ...current.boundProjectSecretGrants,
-                                secret.name
-                              ]
-                            : current.boundProjectSecretGrants.filter(
-                                (name) => name !== secret.name
-                              )
-                        )
-                      }
-                      aria-label={translate('{name} を Bot に渡す', {
-                        name: secret.name
-                      })}
-                    />
-                  }
-                />
-              ))}
-            </Fragment>
-          )}
-          <div data-inset-row="" className="px-3 py-2.5 text-[13px]">
-            <div className="font-medium">{translate('プロジェクトを登録')}</div>
-            <p className="pt-0.5 text-xs text-muted-foreground">
-              {translate('フォルダをホストに登録します。登録したプロジェクトは上のピッカーから紐付けられます。')}
-            </p>
-            <div className="flex flex-col gap-1.5 pt-2">
-              <Input
-                value={projectPath}
-                onChange={(e) => setProjectPath(e.target.value)}
-                placeholder="/Users/you/src/project"
-                aria-label={translate('登録するフォルダのパス')}
-              />
-              <div className="flex flex-wrap gap-1.5">
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    void window.manta.pickFolder().then((path) => {
-                      if (path) setProjectPath(path)
-                    })
-                  }}
-                >
-                  {translate('フォルダーを選ぶ')}</Button>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => void handleRegisterProject(projectPath)}
-                  disabled={!projectPath.trim()}
-                >
-                  {translate('プロジェクトを登録')}</Button>
-              </div>
-            </div>
-          </div>
-          <div data-inset-row="" className="px-3 py-2.5 text-[13px]">
-            <div className="font-medium">{translate('フォルダから取り込む')}</div>
-            <p className="pt-0.5 text-xs text-muted-foreground">
-              {translate('フォルダー内の Git リポジトリをまとめて登録します。')}
-            </p>
-            <div className="pt-2">
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => setProjectImportTarget('bot')}
-              >
-                {translate('フォルダから取り込む')}</Button>
-            </div>
-          </div>
-          <SettingsInsetRow
-            title={translate('プロジェクトを管理')}
-            onOpen={() => setSettingsPage('projects')}
-          />
-        </div>
+            )}
+          </Fragment>
+        )}
       </SettingsInsetGroup>
     )
 
-    const workersPage = (
+    const saveLimit = async (key: WorkerLimit, value: number | null): Promise<void> => {
+      setSettingsError(null)
+      try {
+        await window.manta.setBotWorkerLimit(current.id, key, value)
+        const patch = (bot: BotSummary): BotSummary =>
+          bot.id === current.id ? { ...bot, [key]: value ?? undefined } : bot
+        botsRef.current = botsRef.current.map(patch)
+        setBots(prev => prev.map(patch))
+      } catch (err) {
+        settingsFail(err)
+      }
+    }
+    const limitRow = (key: WorkerLimit, title: string, detail: string, inherited: number | undefined) => (
+      <SettingsInsetRow
+        title={title}
+        detail={detail}
+        wrapDetail
+        end={
+          <NumberField
+            key={`${current.id}:${key}:${settingsError ?? ''}`}
+            aria-label={title}
+            value={current[key]}
+            placeholder={String(inherited ?? '…')}
+            min={workerLimitBounds[key].min}
+            max={workerLimitBounds[key].max}
+            integer
+            className="h-7 w-14 text-[13px]"
+            onChange={value => void saveLimit(key, value)}
+            onClear={() => void saveLimit(key, null)}
+          />
+        }
+      />
+    )
+    const workerDefinitions = (
       <SettingsInsetGroup
         foot={translate('ワーカーは Bot と別のエージェント・アカウントで動けます。Git リポジトリでは常に新しいワークツリーで作業し、フォルダではそのまま作業します。Ask のワーカーは、承認や質問が必要になると所有者に届けて回答を待ちます（待ち時間はそのタスクの実行時間内まで）。Auto はエージェント側のレビューが判断します。')}
       >
@@ -25682,6 +25677,23 @@ export default function App(): React.JSX.Element {
       </div>
         </div>
       </SettingsInsetGroup>
+    )
+    const workersPage = (
+      <div className="flex flex-col gap-4">
+        <SettingsInsetGroup
+          title={translate('この Bot の実行上限')}
+          foot={translate('空欄に戻すと既定値を使います。変更は次の開始から適用され、実行中の作業は続きます。')}
+        >
+          {limitRow('maxConcurrentWorkers', translate('最大同時実行数'),
+            translate('1〜16件（既定4件）。ヘルパーと承認待ちを含む、この Bot 全体の実行数です。'),
+            workerLimitBounds.maxConcurrentWorkers.fallback)}
+          {limitRow('maxWorkerDepth', translate('ワーカーの最大の深さ'),
+            translate('1〜8段（ホストの既定 {depth}）。Bot 直下を1、ヘルパーを2と数えます。1なら再委任できません。', {
+              depth: orchestration?.maxWorkerDepth ?? '…'
+            }), orchestration?.maxWorkerDepth)}
+        </SettingsInsetGroup>
+        {workerDefinitions}
+      </div>
     )
 
     const schedulesPage = (
@@ -27148,30 +27160,7 @@ export default function App(): React.JSX.Element {
               'scrollbar-sleek min-h-0 flex-1 overflow-y-auto px-5 pb-4',
             host === 'page' && 'flex flex-col'
           )}
-          ref={(el) => {
-            if (!el) return
-            if (page === null) {
-              if (host === 'panel') {
-                const saved = botSettingsScrollRef.current.get(scrollKey)
-                if (saved !== undefined) el.scrollTop = saved
-              }
-              const last = lastSettingsPageRef.current
-              if (last) {
-                lastSettingsPageRef.current = null
-                el.querySelector<HTMLElement>(
-                  `[data-settings-page="${last}"]`
-                )?.focus({ preventScroll: true })
-              }
-            }
-          }}
-          onScroll={(e) => {
-            if (host === 'panel' && page === null) {
-              botSettingsScrollRef.current.set(
-                scrollKey,
-                e.currentTarget.scrollTop
-              )
-            }
-          }}
+          ref={host === 'panel' ? panelScroll.attach : undefined}
         >
           {page ? pageContent : root}
           {settingsError && (
@@ -27360,7 +27349,7 @@ export default function App(): React.JSX.Element {
               onCommit={commitSidebarWidth}
             />
           </aside>
-          <div className="scrollbar-sleek min-w-0 flex-1 overflow-y-auto">
+          <div ref={shellScroll.attach} data-settings-scroll={settingsPage} className="scrollbar-sleek min-w-0 flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-[784px] flex-col gap-6 px-8 pt-6 pb-24">
               {settingsPage === 'accounts' && (
                 <SettingsSection
@@ -27677,7 +27666,7 @@ export default function App(): React.JSX.Element {
                       <Button
                         size="xs"
                         variant="outline"
-                        onClick={() => setProjectImportTarget('host')}
+                        onClick={() => setProjectImportOpen(true)}
                       >
                         {translate('フォルダから取り込む')}</Button>
                     </SettingsRow>
@@ -28097,7 +28086,7 @@ export default function App(): React.JSX.Element {
               {settingsPage === 'about' && (
                 <SettingsSection
                   title={translate('Manta について')}
-                  description={translate('Manta は常駐 Bot のホストアプリです。Bot ごとにアカウントとエージェントを物理的に分け、頭脳は割り当てたエージェント CLI（Claude Code / Codex / Antigravity）が担います。Bot 自身は設定・記憶・窓口の束で、プロジェクトの作業はワーカーに委ねます。')}
+                  description={translate('Manta は常駐 Bot のホストアプリです。Bot ごとにアカウントとエージェントを物理的に分け、頭脳は割り当てたエージェント CLI（Claude Code / Codex / Antigravity / OpenCode Go）が担います。Bot 自身は設定・記憶・窓口の束で、プロジェクトの作業はワーカーに委ねます。')}
                 >
                   <SettingsGroup
                     title={translate('アプリ')}
@@ -28871,6 +28860,7 @@ export default function App(): React.JSX.Element {
             style={chatAppearanceStyle}
           >
             <WorkerView
+              scrollKey={currentWorkerKey}
               bot={current}
               draft={draftFor(botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }))}
               onDraftChange={(value) =>
@@ -28903,6 +28893,8 @@ export default function App(): React.JSX.Element {
                     currentWorkerId,
                     text
                   )
+                  const draftKey = botDraftKey(current.name, { kind: 'worker', id: currentWorkerId })
+                  setDrafts(prev => prev[draftKey]?.trim() === text ? { ...prev, [draftKey]: '' } : prev)
                   // A queued brief emits no task event (nothing
                   // started), so refresh the read and the worker
                   // list here; a started task refreshes again via
@@ -29282,14 +29274,7 @@ export default function App(): React.JSX.Element {
                 }}
               />
               <div
-                ref={scrollRef}
-                onScroll={handleScroll}
-                onWheel={(e) => {
-                  if (e.deltaY < 0) scrollUpGestureRef.current = true
-                }}
-                onTouchMove={() => {
-                  scrollUpGestureRef.current = true
-                }}
+                ref={attach}
                 className="scrollbar-sleek h-full overflow-y-auto"
               >
                 <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
@@ -29458,7 +29443,7 @@ export default function App(): React.JSX.Element {
                             current &&
                             turnGroup?.record &&
                             turnGroup.openerIndex === index &&
-                            current.agent !== 'antigravity' &&
+                            current.agent !== 'antigravity' && current.agent !== 'opencode-go' &&
                             turnRewindOffered(
                               {
                                 role: item.role,
@@ -29499,7 +29484,7 @@ export default function App(): React.JSX.Element {
                                 current &&
                                 turnGroup?.record &&
                                 turnGroup.finalAssistantIndex === index &&
-                                current.agent !== 'antigravity' &&
+                                current.agent !== 'antigravity' && current.agent !== 'opencode-go' &&
                                 turnForkOffered(true, item.scheduleResult === true)
                                   ? () =>
                                       handleForkAtTurn(current.name, turnGroup.turnId)
@@ -29572,258 +29557,28 @@ export default function App(): React.JSX.Element {
                       </Fragment>
                     )
                   })}
-                  {currentApprovals.map((approval, approvalIndex) => (
-                    <SecuritySurface key={approval.requestId}>
-                      <div
-                        className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]"
-                        onKeyDown={(e) => {
-                          // Enter allows, Esc denies (Orca's approval
-                          // card keys) — never while typing: the
-                          // feedback field keeps its keys, an IME
-                          // composition is left alone, and Esc in the
-                          // field clears the typed reason first
-                          // (Orca's reply-footer shape).
-                          if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
-                          if (e.nativeEvent.isComposing) return
-                          if (e.key === 'Enter') {
-                            if (isEditableTarget(e.target)) return
-                            e.preventDefault()
-                            void handleApproval(approval.requestId, 'allow')
-                          } else if (e.key === 'Escape') {
-                            if (isEditableTarget(e.target)) {
-                              if ((approvalFeedback[approval.requestId] ?? '') !== '') {
-                                e.preventDefault()
-                                setApprovalFeedback((prev) => ({
-                                  ...prev,
-                                  [approval.requestId]: ''
-                                }))
-                              }
-                              return
-                            }
-                            e.preventDefault()
-                            void handleApproval(
-                              approval.requestId,
-                              'deny',
-                              approvalFeedback[approval.requestId]
-                            )
-                          }
-                        }}
-                      >
-                        <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
-                          <div className="flex items-start gap-1.5">
-                            <ShieldQuestion className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
-                            <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
-                              {translate('ツールの使用許可：')}{approval.toolName}
-                            </span>
-                          </div>
-                          <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
-                            {approval.summary}
-                          </div>
-                          {approval.alwaysAllowLabel && (
-                            <div className="pl-5 text-xs text-chat-foreground-faint">
-                              {translate('常に許可の範囲：')}{approval.alwaysAllowLabel}
-                            </div>
-                          )}
-                          {approval.detail && approval.detail !== '{}' && (
-                            <div className="pl-5">
-                              <button
-                                type="button"
-                                className="inline-flex h-6 items-center gap-0.5 rounded-md px-1.5 text-xs font-medium text-chat-foreground-faint hover:bg-chat-foreground/5"
-                                onClick={() =>
-                                  setApprovalDetailsOpen((prev) => ({
-                                    ...prev,
-                                    [approval.requestId]: !prev[approval.requestId]
-                                  }))
-                                }
-                              >
-                                {translate('詳細')}<ChevronDown
-                                  className={cn(
-                                    'size-3.5 transition-transform',
-                                    approvalDetailsOpen[approval.requestId] &&
-                                      '-rotate-180'
-                                  )}
-                                />
-                              </button>
-                              {approvalDetailsOpen[approval.requestId] && (
-                                <pre className="scrollbar-sleek mt-1 max-h-64 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface p-2 font-mono text-chat-code break-words whitespace-pre-wrap text-chat-foreground">
-                                  {approval.detail}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                          <div className="pl-5">
-                            <Input
-                              className="h-7 text-[13px]"
-                              value={approvalFeedback[approval.requestId] ?? ''}
-                              onChange={(e) =>
-                                setApprovalFeedback((prev) => ({
-                                  ...prev,
-                                  [approval.requestId]: e.target.value
-                                }))
-                              }
-                              placeholder={translate('拒否の理由（任意）— Claude では Bot にそのまま伝わります')}
-                            />
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
-                            <Button
-                              size="xs"
-                              autoFocus={approvalIndex === 0}
-                              title="Enter"
-                              onClick={() =>
-                                void handleApproval(approval.requestId, 'allow')
-                              }
-                            >
-                              {translate('許可')}<ButtonKeyHint />
-                            </Button>
-                            {approval.alwaysAllowLabel && (
-                              <Button
-                                size="xs"
-                                className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
-                                onClick={() =>
-                                  void handleApproval(approval.requestId, 'allow_always')
-                                }
-                              >
-                                {translate('常に許可')}</Button>
-                            )}
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-muted-foreground"
-                              title="Esc"
-                              onClick={() =>
-                                void handleApproval(
-                                  approval.requestId,
-                                  'deny',
-                                  approvalFeedback[approval.requestId]
-                                )
-                              }
-                            >
-                              {translate('拒否')}</Button>
-                          </div>
-                        </div>
-                      </div>
-                    </SecuritySurface>
+                  {currentApprovals.map((approval) => (
+                    <ApprovalCard
+                      key={approval.requestId}
+                      approval={approval}
+                      escapeDenies
+                      feedback={approvalFeedback[approval.requestId]}
+                      onFeedback={(value) =>
+                        setApprovalFeedback((prev) => ({ ...prev, [approval.requestId]: value }))
+                      }
+                      onRespond={handleApproval}
+                    />
                   ))}
-                  {currentWorkerApprovals.map(
-                    (prompt, promptIndex) =>
-                      prompt.kind === 'approval' && (
-                        <SecuritySurface key={prompt.requestId}>
-                          <div
-                            className="approval-panel rounded-lg border border-border bg-card dark:border-foreground/10 dark:bg-[color-mix(in_srgb,var(--foreground)_4.5%,var(--card))]"
-                            onKeyDown={(e) => {
-                              // The same card keys as a bot approval:
-                              // Enter allows, Esc denies, never while
-                              // typing or composing.
-                              if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
-                              if (e.nativeEvent.isComposing) return
-                              if (isEditableTarget(e.target)) return
-                              if (e.key === 'Enter') {
-                                e.preventDefault()
-                                void handleWorkerApproval(
-                                  current.name,
-                                  prompt.requestId,
-                                  'allow'
-                                )
-                              } else if (e.key === 'Escape') {
-                                e.preventDefault()
-                                void handleWorkerApproval(
-                                  current.name,
-                                  prompt.requestId,
-                                  'deny'
-                                )
-                              }
-                            }}
-                          >
-                            <div className="flex flex-col gap-1.5 px-2.5 pt-1.5 pb-2">
-                              <div className="flex items-start gap-1.5">
-                                <Workflow className="mt-[5px] size-3.5 shrink-0 text-chat-foreground-faint" />
-                                <span className="min-w-0 flex-1 text-sm leading-relaxed font-medium text-chat-foreground">
-                                  {translate('ワーカー「')}{prompt.workerName}{translate('」の承認待ち：')}{prompt.toolName}
-                                </span>
-                              </div>
-                              <div className="pl-5 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-chat-foreground">
-                                {prompt.summary}
-                              </div>
-                              {prompt.alwaysAllowLabel && (
-                                <div className="pl-5 text-xs text-chat-foreground-faint">
-                                  {translate('常に許可の範囲：')}{prompt.alwaysAllowLabel}
-                                </div>
-                              )}
-                              {prompt.detail && prompt.detail !== '{}' && (
-                                <div className="pl-5">
-                                  <button
-                                    type="button"
-                                    className="inline-flex h-6 items-center gap-0.5 rounded-md px-1.5 text-xs font-medium text-chat-foreground-faint hover:bg-chat-foreground/5"
-                                    onClick={() =>
-                                      setApprovalDetailsOpen((prev) => ({
-                                        ...prev,
-                                        [prompt.requestId]: !prev[prompt.requestId]
-                                      }))
-                                    }
-                                  >
-                                    {translate('詳細')}<ChevronDown
-                                      className={cn(
-                                        'size-3.5 transition-transform',
-                                        approvalDetailsOpen[prompt.requestId] &&
-                                          '-rotate-180'
-                                      )}
-                                    />
-                                  </button>
-                                  {approvalDetailsOpen[prompt.requestId] && (
-                                    <pre className="scrollbar-sleek mt-1 max-h-64 overflow-auto rounded-lg border border-chat-code-border bg-chat-code-surface p-2 font-mono text-chat-code break-words whitespace-pre-wrap text-chat-foreground">
-                                      {prompt.detail}
-                                    </pre>
-                                  )}
-                                </div>
-                              )}
-                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 pl-5">
-                                <Button
-                                  size="xs"
-                                  autoFocus={promptIndex === 0 && currentApprovals.length === 0}
-                                  title="Enter"
-                                  onClick={() =>
-                                    void handleWorkerApproval(
-                                      current.name,
-                                      prompt.requestId,
-                                      'allow'
-                                    )
-                                  }
-                                >
-                                  {translate('許可')}<ButtonKeyHint />
-                                </Button>
-                                {prompt.alwaysAllowLabel && (
-                                  <Button
-                                    size="xs"
-                                    className="bg-chat-foreground/5 text-foreground shadow-none hover:bg-chat-foreground/10"
-                                    onClick={() =>
-                                      void handleWorkerApproval(
-                                        current.name,
-                                        prompt.requestId,
-                                        'allow_always'
-                                      )
-                                    }
-                                  >
-                                    {translate('常に許可')}</Button>
-                                )}
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  className="text-muted-foreground"
-                                  title="Esc"
-                                  onClick={() =>
-                                    void handleWorkerApproval(
-                                      current.name,
-                                      prompt.requestId,
-                                      'deny'
-                                    )
-                                  }
-                                >
-                                  {translate('拒否')}</Button>
-                              </div>
-                            </div>
-                          </div>
-                        </SecuritySurface>
-                      )
+                  {currentWorkerApprovals.map((prompt) =>
+                    prompt.kind === 'approval' && (
+                      <ApprovalCard
+                        key={prompt.requestId}
+                        approval={prompt}
+                        workerName={prompt.workerName}
+                        escapeDenies
+                        onRespond={(id, decision) => handleWorkerApproval(current.name, id, decision)}
+                      />
+                    )
                   )}
                   {currentBusy && (
                     <TurnStatusLine
@@ -29899,32 +29654,6 @@ export default function App(): React.JSX.Element {
                       onOpenElsewhere={openElsewhereDockRow}
                     />
                   )}
-                {runningDispatches.length > 0 && (
-                  <div className="background-strip scrollbar-sleek flex max-h-[min(8rem,10vh)] flex-col gap-0.5 overflow-y-auto rounded-xl border border-border bg-card p-1.5">
-                    {runningDispatches.map((dispatch) => (
-                      <div
-                        key={dispatch.id}
-                        className="flex shrink-0 items-center gap-2 rounded-lg px-2 py-1 text-[13px]"
-                      >
-                        <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {translate('ワーカー「')}{dispatch.workerName}{translate('」')}</span>
-                        <span className="min-w-0 flex-1 truncate text-foreground">
-                          {dispatch.task}
-                        </span>
-                        <button
-                          type="button"
-                          className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                          title={translate('停止')}
-                          aria-label={translate('停止')}
-                          onClick={() => void checkProgress(current.name, dispatch.id, 'stop')}
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
                 {currentPlan.length > 0 && (
                   <PlanPanel
                     entries={currentPlan}
@@ -29943,36 +29672,51 @@ export default function App(): React.JSX.Element {
                     inert={sendingQueue}
                     aria-busy={sendingQueue}
                   >
-                    {currentQueue.items.length >= 2 && (
-                      <div className="flex items-center gap-2 px-2 py-0.5">
-                        <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-                          {currentQueue.held
-                            ? translate('保留中のキュー')
-                            : translate('送信待ちのキュー')}
-                        </span>
+                    <div className="flex min-h-7 flex-wrap items-center gap-1 px-1 text-xs">
+                      <button
+                        type="button"
+                        className="flex h-6 min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 font-medium hover:bg-accent"
+                        aria-expanded={!folded}
+                        aria-controls="home-queue"
+                        disabled={editingQueue}
+                        onClick={() => setFoldedQueue(folded ? null : current.name)}
+                      >
+                        {currentQueue.held ? translate('保留中') : translate('送信待ち')}
+                        {folded && currentQueue.items.length}
+                        {folded ? <ChevronDown className="size-3" /> : <ChevronUp className="size-3" />}
+                      </button>
+                      {currentQueue.items.length >= 2 && nativeFollowUp && (
                         <Button
                           size="xs"
                           variant="ghost"
-                          className="text-muted-foreground"
-                          disabled={editingQueue || sendingQueue || current.paused || currentQueue.held}
-                          onClick={() => void handleSendAllQueued()}
+                          disabled={editingQueue || sendingQueue || current.paused}
+                          onClick={() => void handleSteerQueued()}
                         >
-                          {translate('すべてまとめて送信')}</Button>
+                          <Send className="size-3.5" />
+                          {translate('すべてまとめて送信')}
+                        </Button>
+                      )}
+                    </div>
+                    {currentQueue.uncertainId && (
+                      <div role="alert" className="px-2 py-1 text-xs text-destructive">
+                        {translate('送信結果を確認できません。再送前に会話を確認してください。')}
                       </div>
                     )}
                     <div
+                      id="home-queue"
                       role="region"
                       aria-label={translate('送信待ちのキュー')}
                       tabIndex={0}
                       className={cn(
-                        'queued-list scrollbar-sleek flex min-h-0 flex-col gap-0.5 overflow-y-auto overscroll-contain',
+                        folded ? 'hidden' : 'flex',
+                        'queued-list scrollbar-sleek min-h-0 flex-col gap-0.5 overflow-y-auto overscroll-contain',
                         queueEdit ? 'max-h-[min(18rem,25vh)]' : 'max-h-[min(10rem,20vh)]'
                       )}
                     >
                       {currentQueue.items.map((item) => (
                         <div
                           key={item.id}
-                          className="queued-row flex shrink-0 items-start gap-1.5 rounded-lg px-1.5 py-1 text-[13px]"
+                          className="queued-row flex shrink-0 items-start gap-1.5 rounded-lg px-1.5 py-1 text-[13px] hover:bg-foreground/5"
                           draggable={queueEdit?.id !== item.id}
                           onDragStart={(e) => {
                             e.dataTransfer.setData('text/plain', item.id)
@@ -29993,9 +29737,9 @@ export default function App(): React.JSX.Element {
                           }}
                         >
                           <GripVertical className="mt-0.5 size-3.5 shrink-0 cursor-grab text-muted-foreground" />
-                          <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">
-                            {currentQueue.held ? translate('保留中') : translate('送信待ち')}
-                          </span>
+                          {currentQueue.uncertainId === item.id && (
+                            <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                          )}
                           {queueEdit?.id === item.id ? (
                             <span className="flex min-w-0 flex-1 flex-col gap-1">
                               <textarea
@@ -30025,13 +29769,13 @@ export default function App(): React.JSX.Element {
                             </span>
                           ) : (
                             <>
-                              <span className="queued-text min-w-0 flex-1 whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]">
+                              <span title={item.text} className="queued-text line-clamp-2 min-w-0 flex-1 whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]">
                                 {(() => {
                                   // A queued reply shows its chip, not
                                   // the raw quote block (batch AM, as
                                   // Orca's queued cards do).
                                   const quote = replyQuoteOf(item.text)
-                                  if (!quote) return item.text
+                                  if (!quote) return item.text || item.attachments?.map(file => file.name).join(', ')
                                   return (
                                     <>
                                       <span className="mb-0.5 flex items-center gap-1 text-xs text-muted-foreground">
@@ -30053,14 +29797,17 @@ export default function App(): React.JSX.Element {
                                   {item.attachments.length}
                                 </span>
                               )}
-                              {currentBusy && !currentQueue.held && (
+                              {nativeFollowUp && (
                                 <button
                                   type="button"
                                   className="queued-steer shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                                  title={translate('実行中のターンへ割り込ませる')}
+                                  disabled={editingQueue || current.paused}
+                                  aria-label={translate('今すぐ送信')}
+                                  title={translate('今すぐ送信')}
                                   onClick={() => void handleSteerQueued(item.id)}
                                 >
-                                  {translate('今すぐ送信')}</button>
+                                  <ArrowUp className="size-3.5" />
+                                </button>
                               )}
                               <button
                                 type="button"
@@ -30254,6 +30001,12 @@ export default function App(): React.JSX.Element {
                       limitDockFailure && 'rounded-t-none'
                     )}
                   >
+                    {currentBusy && activeCodexModes[current.name] && nextHomeMode !== 'own' &&
+                      activeCodexModes[current.name] !== nextHomeMode && (
+                        <div className="px-2 py-1">
+                          <ApprovalModeStatus mode={{ active: activeCodexModes[current.name], next: nextHomeMode }} />
+                        </div>
+                      )}
                     {slashOpen && (
                       <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
                         {slashItems.map((item, itemIndex) => {
@@ -30409,7 +30162,7 @@ export default function App(): React.JSX.Element {
                         // IME: an Enter that belongs to a composition
                         // (confirming a conversion) must never send,
                         // and no composer shortcut fires mid-composition.
-                        if (interceptComposerKeyDown(e, ime.isComposing(), chatBehavior.composerMarkdown)) return
+                        if (isComposerComposing(e, ime.isComposing())) return
                         // The suggestion's accept keys (batch AG):
                         // Tab or ArrowRight on an empty composer
                         // fills the draft with the ghost text; it
@@ -30518,7 +30271,7 @@ export default function App(): React.JSX.Element {
                         if (
                           e.key === 'Enter' &&
                           e.shiftKey &&
-                          (e.metaKey || e.ctrlKey)
+                          (chordKeyIsMac ? e.metaKey : e.ctrlKey)
                         ) {
                           e.preventDefault()
                           if (!e.repeat && steerHeadItem) {
@@ -30529,17 +30282,9 @@ export default function App(): React.JSX.Element {
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault()
                           if (e.repeat) return
-                          // The chord always selects the alternative to plain Enter.
-                          if ((e.metaKey || e.ctrlKey) && currentBusy) {
-                            if (draft.trim()) {
-                              if (workerFollowUp) void handleSend(true)
-                              else void handleSteerSend()
-                            } else if (steerHeadItem) {
-                              void handleSteerQueued(steerHeadItem.id)
-                            }
-                          } else {
-                            void handleSend()
-                          }
+                          const alternate = chordKeyIsMac ? e.metaKey : e.ctrlKey
+                          if (hasDraft) void handleSend(alternate)
+                          else if (alternate && steerHeadItem) void handleSteerQueued(steerHeadItem.id)
                           return
                         }
                         if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
@@ -30573,9 +30318,9 @@ export default function App(): React.JSX.Element {
                           : current.paused
                             ? translate('一時停止中です')
                             : currentBusy
-                              ? workerFollowUp
-                                ? translate('ワーカー実行中… Enter で親に送信、⌘Enter でキュー')
-                                : translate('応答中… Enter でキュー、⌘Enter で割り込み')
+                              ? nativeFollowUp
+                                ? translate('応答中… Enter でキュー、⌘Enter で追送')
+                                : translate('応答中… Enter でキュー')
                               : translate('何でも聞いてください、@ または /')
                       }
                       rows={2}
@@ -30732,42 +30477,23 @@ export default function App(): React.JSX.Element {
                         {contextUsages[current.name] && (
                           <ContextUsageRing usage={contextUsages[current.name]} />
                         )}
-                        {currentBusy && (
-                          <Button
-                            size="icon-round"
-                            variant="secondary"
-                            aria-label={translate('停止')}
-                            title={translate('停止')}
-                            onClick={() => void handleStop()}
-                          >
-                            <Square className="size-3.5 fill-current" />
-                          </Button>
-                        )}
                         <Button
                           size="icon-round"
-                          variant={currentBusy ? 'secondary' : 'default'}
-                          aria-label={
-                            steerChord.preview === 'queue'
-                              ? translate('送信待ち')
-                              : steerChord.preview ? translate('実行中のターンへ割り込み') : translate('送信')
-                          }
-                          title={
-                            steerChord.preview === 'queue'
-                              ? translate('送信待ち')
-                              : steerChord.preview ? translate('実行中のターンへ割り込み') : translate('送信')
-                          }
-                          onClick={() => {
+                          variant={showStop ? 'secondary' : 'default'}
+                          aria-label={primaryLabel}
+                          title={primaryLabel}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={(event) => {
+                            // Send can become Stop between the two presses of a double click.
+                            if (event.detail > 1) return
                             if (steerChord.preview) steerChord.runPreview()
+                            else if (showStop) void handleStop()
                             else void handleSend()
                           }}
-                          disabled={
-                            steerChord.preview
-                              ? current.paused
-                              : !draft.trim() || current.paused
-                          }
+                          disabled={!showStop && (current.paused || (!hasDraft && !steerChord.preview))}
                         >
-                          {steerChord.preview === 'queue' ? (
-                            <Clock className="size-4" />
+                          {showStop ? (
+                            <Square className="size-3.5 fill-current" />
                           ) : steerChord.preview ? (
                             <Reply className="size-4" />
                           ) : (
@@ -30983,7 +30709,7 @@ export default function App(): React.JSX.Element {
                     )
                   }))
                 )
-                .catch(() => {})
+                .catch(error => toast.error(error instanceof Error ? error.message : String(error)))
             }}
           />
           )
@@ -31228,7 +30954,7 @@ export default function App(): React.JSX.Element {
           }
         }}
       >
-        <DialogContent size="form">
+        <DialogContent size="form" className="max-h-[90vh] overflow-y-auto">
           <div className="flex h-[84px] items-end rounded-lg bg-gradient-to-r from-foreground/15 via-foreground/5 to-transparent p-3">
             {newAvatar || name.trim() ? (
               <BotAvatar
@@ -31732,10 +31458,8 @@ export default function App(): React.JSX.Element {
         }
       />
       <ProjectImportDialog
-        open={projectImportTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setProjectImportTarget(null)
-        }}
+        open={projectImportOpen}
+        onOpenChange={setProjectImportOpen}
         onImported={(names) => void handleProjectsImported(names)}
       />
       <Toaster position="bottom-right" />

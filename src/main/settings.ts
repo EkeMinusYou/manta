@@ -1,3 +1,4 @@
+import { workerLimitBounds } from '../shared/worker-limits'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonFileAtomic } from './accounts'
@@ -215,7 +216,7 @@ export interface OrchestrationSettings {
 }
 
 export const DEFAULT_ORCHESTRATION: OrchestrationSettings = {
-  maxWorkerDepth: 4,
+  maxWorkerDepth: workerLimitBounds.maxWorkerDepth.fallback,
   coordinatorApproveWorkerPrompts: false,
   workerAutoReleaseEnabled: false
 }
@@ -224,12 +225,12 @@ export const DEFAULT_ORCHESTRATION: OrchestrationSettings = {
 export function normalizeOrchestrationSettings(raw: unknown): OrchestrationSettings {
   const record = isRecordValue(raw) ? raw : {}
   return {
-    maxWorkerDepth: clampNumber(
+    maxWorkerDepth: Math.floor(clampNumber(
       record['maxWorkerDepth'],
-      1,
-      8,
+      workerLimitBounds.maxWorkerDepth.min,
+      workerLimitBounds.maxWorkerDepth.max,
       DEFAULT_ORCHESTRATION.maxWorkerDepth
-    ),
+    )),
     coordinatorApproveWorkerPrompts: record['coordinatorApproveWorkerPrompts'] === true,
     workerAutoReleaseEnabled: record['workerAutoReleaseEnabled'] === true
   }
@@ -263,7 +264,7 @@ export interface AgentHostSettings {
 
 export type AgentSettingsMap = Record<AgentKind, AgentHostSettings>
 
-export const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+export const AGENT_KINDS: AgentKind[] = ['claude-code', 'codex', 'antigravity', 'opencode-go']
 
 export const DEFAULT_AGENT_HOST_SETTINGS: AgentHostSettings = {
   commandOverride: null,
@@ -297,6 +298,11 @@ export function normalizeAgentSettingsMap(raw: unknown): AgentSettingsMap {
   return {
     'claude-code': normalizeAgentHostSettings(record['claude-code']),
     codex: normalizeAgentHostSettings(record['codex']),
+    'opencode-go': {
+      ...normalizeAgentHostSettings(record['opencode-go']),
+      defaultArgs: '',
+      defaultEnv: {}
+    },
     antigravity: normalizeAgentHostSettings(record['antigravity'])
   }
 }
@@ -735,7 +741,7 @@ export function loadHostSettings(): HostSettings {
       defaultAgent:
         parsed.defaultAgent === 'claude-code' ||
         parsed.defaultAgent === 'codex' ||
-        parsed.defaultAgent === 'antigravity'
+        parsed.defaultAgent === 'antigravity' || parsed.defaultAgent === 'opencode-go'
           ? parsed.defaultAgent
           : null,
       botsEnabled: parsed.botsEnabled !== false,

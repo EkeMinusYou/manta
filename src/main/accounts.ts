@@ -1,3 +1,4 @@
+import { goHome } from './opencode-go'
 import {
   existsSync,
   mkdirSync,
@@ -83,7 +84,7 @@ export interface CreateAccountInput {
   name: string
 }
 
-export const PROVIDERS: AgentKind[] = ['claude-code', 'codex', 'antigravity']
+export const PROVIDERS: AgentKind[] = ['claude-code', 'codex', 'antigravity', 'opencode-go']
 
 function mantaHome(): string {
   return process.env['MANTA_HOME'] ?? join(homedir(), '.manta')
@@ -263,7 +264,7 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
     name: input.name,
     createdAt: new Date().toISOString()
   }
-  mkdirSync(dir, { recursive: true })
+  mkdirSync(dir, { recursive: true, ...(input.provider === 'opencode-go' ? { mode: 0o700 } : {}) })
   writeJsonFileAtomic(join(dir, 'account.json'), account)
   if (input.provider === 'antigravity') {
     // Prepare the account's own login keychain from the start
@@ -288,6 +289,7 @@ export function createAccount(input: CreateAccountInput): AccountDefinition {
 const AUTO_ACCOUNT_BASE: Record<AgentKind, string> = {
   'claude-code': 'claude',
   codex: 'codex',
+  'opencode-go': 'opencode-go',
   antigravity: 'antigravity'
 }
 
@@ -398,6 +400,8 @@ export function accountEnv(provider: AgentKind, name: string): Record<string, st
       return { CLAUDE_CONFIG_DIR: dir }
     case 'codex':
       return { CODEX_HOME: dir }
+    case 'opencode-go':
+      return goHome(dir)
     case 'antigravity':
       // agy has no config-dir variable of its own: its state lives under
       // $HOME/.gemini/, so the process HOME itself is redirected to the

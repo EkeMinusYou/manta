@@ -1,8 +1,9 @@
+import { confirmGoModel, requireGoV2, goEnv, GO_ERROR, GO_MISSING, isGoModel } from './opencode-go'
 import { t } from './i18n'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import { ensureAgyKeychainSync } from './agy-keychain'
@@ -49,7 +50,6 @@ import {
 import {
   appendJournal,
   appendQueueEvent,
-  combineQueuedMessages,
   archiveConversation,
   copyJournalPrefixToThread,
   JournalIntegrityError,
@@ -400,6 +400,8 @@ export type SessionEvent =
       type: 'queue'
       items: QueuedItemView[]
       held: boolean
+      busy?: boolean
+      uncertainId?: string
       /**
        * Batch BB: the pending usage-limit auto-continue's fire time,
        * when one is scheduled — the limit dock's clock tool renders
@@ -903,7 +905,7 @@ function botProposeSection(): string {
   return [
     '## Proposing a new bot',
     '',
-    'When a piece of work really belongs to a second bot — a different job, a different account — you can propose one: `./manta bot propose --name "<bot-name>" [--purpose "<what it is for>"] [--agent claude-code|codex|antigravity] [--account "<existing account name>"] [--permission <mode>]`. A proposal creates nothing by itself: it waits in the app, and only your owner\u2019s Create press makes the bot (with a fresh login, unless you named an existing account). Mention the proposal to your owner in chat when you make one.'
+    'When a piece of work really belongs to a second bot — a different job, a different account — you can propose one: `./manta bot propose --name "<bot-name>" [--purpose "<what it is for>"] [--agent claude-code|codex|antigravity|opencode-go] [--account "<existing account name>"] [--permission <mode>]`. A proposal creates nothing by itself: it waits in the app, and only your owner\u2019s Create press makes the bot (with a fresh login, unless you named an existing account). Mention the proposal to your owner in chat when you make one.'
   ].join('\n')
 }
 
@@ -1035,15 +1037,6 @@ function firstRunSection(): string {
 
 interface BotSession {
   send: (text: string, attachments?: SessionAttachment[]) => void
-  /**
-   * Steer a message into the turn already running, provider-native
-   * where the wire has one (batch F, Orca's follow-up steering):
-   * Claude injects into the SDK input stream, Codex calls
-   * `turn/steer`, ACP has no steer verb. Returns false when this
-   * session cannot steer right now — SessionManager then falls back
-   * to interrupt-steer (end the turn early, deliver at once).
-   */
-  steer?: (text: string, attachments?: SessionAttachment[]) => boolean
   /** Native injection with no interrupt or provider-managed retry. */
   tryFollowUp?: (text: string, attachments?: SessionAttachment[]) => boolean | Promise<boolean>
   /**
@@ -1192,6 +1185,7 @@ interface BotSession {
    * the mode is a launch-time fact).
    */
   applyPermissionChoice?: (choice: PermissionChoice) => void
+  activeCodexMode?: () => PermissionMode | undefined
   coordinatorPermission?: (bot: BotDefinition, context: string) => PermissionMode | undefined
   dispose: () => void
 }
@@ -3265,12 +3259,19 @@ class CodexSession implements BotSession {
   private coordinator = ''
   private reviewerMismatch = false
 
+  activeCodexMode(): PermissionMode | undefined {
+    if (!this.turnActive || this.turnSettled || this.scope || this.reviewerMismatch ||
+        !this.launchedMode || this.launchedMode === 'own') return
+    return this.launchedMode
+  }
+
   coordinatorPermission(bot: BotDefinition, context: string): PermissionMode | undefined {
     if (!context || context !== this.coordinator || this.scope || !this.child ||
         this.disposed || !this.turnActive || this.turnSettled || this.stopping ||
         this.child.killed || bot.id !== this.bot.id || bot.account !== this.bot.account || bot.agent !== 'codex') return
     const selected = this.resolvedMode()
-    if (this.permissionDirty || this.reviewerMismatch || selected !== this.launchedMode) return 'ask'
+    if (this.reviewerMismatch) return
+    if (this.permissionDirty || selected !== this.launchedMode) return 'ask'
     return selected === 'own' ? 'ask' : selected
   }
 
@@ -3325,13 +3326,7 @@ class CodexSession implements BotSession {
   private stopTimer: NodeJS.Timeout | null = null
   /** True between interruptTurn() and its finalization (no stop notice). */
   private interrupting = false
-  /**
-   * A steer whose `turn/steer` the server refused: the message is
-   * delivered as the next turn the moment the current one settles,
-   * inside this session, so the steered message is never lost
-   * (batch F; Orca's steer falls back the same way).
-   */
-  private steerFallback: { text: string; attachments?: SessionAttachment[] } | null = null
+  private turnReady?: Deferred<void>
   /** This conversation's model choice from the composer picker. */
   private modelChoice: string | null = null
   private modelChoiceSet = false
@@ -3584,25 +3579,6 @@ class CodexSession implements BotSession {
     return this.liveModels
   }
 
-  /**
-   * Steer a message into the running turn (BotSession): the
-   * app-server's real `turn/steer` verb, addressed at the turn in
-   * flight. A refusal (an older server, a turn that just ended) is
-   * not the end of it: the message is kept and delivered as the
-   * next turn the moment this one settles — see steerFallback.
-   * Returns false only when there is nothing to steer into yet (no
-   * turn id known), where the caller interrupt-steers instead.
-   */
-  steer(text: string, attachments?: SessionAttachment[]): boolean {
-    const request = this.requestSteer(text, attachments)
-    if (!request) return false
-    void request.catch(() => {
-      if (this.disposed || this.turnSettled) return
-      this.steerFallback = { text, ...(attachments ? { attachments } : {}) }
-    })
-    return true
-  }
-
   private requestSteer(text: string, attachments?: SessionAttachment[], timeoutMs?: number) {
     if (this.disposed || !this.turnActive || this.stopping || this.interrupting) return null
     if (!this.peer || !this.threadId || !this.turnId) return null
@@ -3615,6 +3591,18 @@ class CodexSession implements BotSession {
   }
 
   async tryFollowUp(text: string, attachments?: SessionAttachment[]): Promise<boolean> {
+    // A send can arrive while turn/start is still in flight. Never retarget
+    // it to a different turn or interrupt a pending approval.
+    const starting = this.turnReady
+    if (starting && this.turnActive && !this.turnId) {
+      const timeout = setTimeout(() => starting.resolve(), 15_000)
+      try {
+        await starting.promise
+      } finally {
+        clearTimeout(timeout)
+      }
+      if (starting !== this.turnReady) return false
+    }
     const request = this.requestSteer(text, attachments, 15_000)
     if (!request) return false
     try {
@@ -4178,10 +4166,13 @@ class CodexSession implements BotSession {
     if (instructions) {
       writeFileSync(join(botDir(this.bot.name), 'AGENTS.md'), instructions + '\n')
     }
-    void this.runTurn(text, attachments)
+    const starting = deferred<void>()
+    this.turnReady = starting
+    void this.runTurn(text, attachments).finally(() => starting.resolve())
   }
 
   private async runTurn(text: string, attachments?: SessionAttachment[]): Promise<void> {
+    const starting = this.turnReady
     const ready = this.readyPromise
     const ok = ready ? await ready : false
     if (this.disposed || this.turnSettled) return
@@ -4344,13 +4335,14 @@ class CodexSession implements BotSession {
           throw error
         }
       }
+      if (starting !== this.turnReady) return
       const turn = isRecord(result) ? result['turn'] : undefined
       if (isRecord(turn) && typeof turn['id'] === 'string' && !this.turnId) {
         this.turnId = turn['id']
       }
       // The turn now runs on notifications; turn/completed settles it.
     } catch (error) {
-      this.failTurn(error)
+      if (starting === this.turnReady) this.failTurn(error)
     }
   }
 
@@ -4418,7 +4410,10 @@ class CodexSession implements BotSession {
       }
       case 'turn/started': {
         const turn = isRecord(p['turn']) ? p['turn'] : {}
-        if (typeof turn['id'] === 'string' && !this.turnId) this.turnId = turn['id']
+        if (typeof turn['id'] === 'string' && !this.turnId) {
+          this.turnId = turn['id']
+          this.turnReady?.resolve()
+        }
         return
       }
       case 'item/started':
@@ -4502,18 +4497,6 @@ class CodexSession implements BotSession {
     }
     if (this.stopping) {
       this.finishStop()
-      return
-    }
-    if (this.steerFallback) {
-      // A steer the server refused at steer time is delivered as the
-      // next turn instead — inside this session, so the visible turn
-      // (and SessionManager's bookkeeping) simply continues.
-      const fallback = this.steerFallback
-      this.steerFallback = null
-      this.turnFailure = null
-      this.turnId = null
-      this.settlePendingsDismissed()
-      void this.runTurn(fallback.text, fallback.attachments)
       return
     }
     this.turnSettled = true
@@ -5766,7 +5749,12 @@ export function buildAcpFormContent(
  * declared, so agy cannot ask this host to read files or run commands
  * on its behalf.
  */
-class AgySession implements BotSession {
+class AcpSession implements BotSession {
+  private get go(): boolean { return this.bot.agent === 'opencode-go' }
+  private get sessionKey(): 'goSessionId' | 'agyConversationId' {
+    return this.go ? 'goSessionId' : 'agyConversationId'
+  }
+
   private child: ChildProcess | null = null
   private peer: AcpPeer | null = null
   /** The child's last stderr output, kept so an unexpected exit can say why. */
@@ -5881,7 +5869,7 @@ class AgySession implements BotSession {
 
   /** The mode this conversation runs under for its current choice. */
   private resolvedMode(): PermissionMode | 'own' {
-    return resolvedModeFor(this.bot, this.choice)
+    return this.go ? 'ask' : resolvedModeFor(this.bot, this.choice)
   }
 
   /**
@@ -5969,7 +5957,7 @@ class AgySession implements BotSession {
     // that advertises only through the select (agy's shape) filled
     // no list here before, so its picker stayed empty forever.
     const inventory = acpSessionModelInventory(result)
-    if (inventory) this.liveModels = inventory
+    if (inventory) this.liveModels = this.go ? inventory.filter(row => isGoModel(row.id)) : inventory
   }
 
   /**
@@ -5985,6 +5973,7 @@ class AgySession implements BotSession {
    * nothing (the agent's own default stands).
    */
   private async applyModeToSession(peer: AcpPeer): Promise<void> {
+    if (this.go) return
     const sessionId = this.sessionId
     if (!sessionId) return
     if (this.planOn) {
@@ -6033,6 +6022,7 @@ class AgySession implements BotSession {
 
   /** Whether the open session advertises a plan mode on either surface. */
   private planAdvertised(): boolean {
+    if (this.go) return false
     return (
       (this.modeSurface.modeIds?.includes('plan') ?? false) ||
       (this.modeSurface.modeValues?.includes('plan') ?? false)
@@ -6099,6 +6089,7 @@ class AgySession implements BotSession {
   setModelChoice(model: string | null): void {
     this.modelChoice = model
     this.modelChoiceSet = true
+    if (this.go) return
     const peer = this.peer
     if (peer && this.sessionId) void this.applyModelToSession(peer)
   }
@@ -6198,11 +6189,11 @@ class AgySession implements BotSession {
 
   private ensure(): ChildProcess | null {
     if (this.child && !this.child.killed) return this.child
-    const binary = resolveAgentBinary('antigravity')
+    const binary = resolveAgentBinary(this.bot.agent)
     if (!binary) {
       this.emit({
         type: 'error',
-        message: t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
+        message: this.go ? t(GO_MISSING) : t('Antigravity CLI（agy）がこの Mac に見つかりません。'),
         failure: { kind: 'cli_missing' }
       })
       this.emit({ type: 'turn_end' })
@@ -6215,7 +6206,7 @@ class AgySession implements BotSession {
     // of a sign-in. A preparation failure ends the turn here, in the
     // owner's language — agy never spawns into it.
     try {
-      ensureAgyKeychainSync(this.bot.account)
+      if (!this.go) ensureAgyKeychainSync(this.bot.account)
     } catch (error) {
       this.emit({
         type: 'error',
@@ -6232,17 +6223,24 @@ class AgySession implements BotSession {
     this.launchedWithSkip = this.resolvedMode() === 'full-access'
     if (this.launchedWithSkip) args.push('--dangerously-skip-permissions')
     // A scheduled run's extra agent args append to the launch line.
-    if (this.launch?.extraArgs) args.push(...parseExtraAgentArgs(this.launch.extraArgs))
+    if (!this.go && this.launch?.extraArgs) args.push(...parseExtraAgentArgs(this.launch.extraArgs))
     this.stderrTail = ''
+    const env = baseEnv(this.bot, this.scope)
+    const dir = env.HOME!
+    const instructionsDir = this.go ? join(dir, 'bots', this.bot.id) : undefined
+    if (instructionsDir) {
+      mkdirSync(instructionsDir, { recursive: true })
+      writeFileSync(join(instructionsDir, 'AGENTS.md'), botInstructions(this.bot) + '\n')
+    }
     const child = spawn(binary, args, {
       cwd: botDir(this.bot.name),
-      env: baseEnv(this.bot, this.scope),
+      env: this.go ? goEnv(dir, env, instructionsDir) : env,
       detached: true
     })
     // stderr is drained (an unread pipe can fill and block the child) and
     // its tail kept for the unexpected-exit message below.
     child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = sliceTailAtCodeUnitLimit(this.stderrTail + chunk.toString('utf8'), 1000)
+      if (!this.go) this.stderrTail = sliceTailAtCodeUnitLimit(this.stderrTail + chunk.toString('utf8'), 1000)
     })
     child.on('error', (err) => {
       if (this.silenced.has(child)) return
@@ -6298,7 +6296,7 @@ class AgySession implements BotSession {
         const tail = this.stderrTail.trim()
         this.emit({
           type: 'error',
-          message: t('Antigravity CLI のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
+          message: this.go ? t(GO_ERROR) : t('Antigravity CLI のプロセスが予期せず終了しました（コード {value}）。', { value: code ?? t('不明') }),
           failure: { ...classifyCrash(tail), ...(tail ? { detail: tail } : {}) }
         })
       }
@@ -6342,6 +6340,7 @@ class AgySession implements BotSession {
           { timeoutMs: ACP_OPEN_TIMEOUT_MS }
         )
         if (this.disposed || this.child !== child) return false
+        if (this.go) requireGoV2(initialized)
         const caps = isRecord(initialized) ? initialized['agentCapabilities'] : undefined
         const meta = isRecord(caps) ? caps['_meta'] : undefined
         const agyMeta = isRecord(meta) ? meta['antigravity'] : undefined
@@ -6353,7 +6352,7 @@ class AgySession implements BotSession {
         // place — in GEMINI.md when that is the channel, removed from
         // it when _meta carries the text instead (so the instructions
         // are not delivered twice).
-        const instructions = botInstructions(this.bot)
+        const instructions = this.go ? '' : botInstructions(this.bot)
         const geminiPath = join(botDir(this.bot.name), 'GEMINI.md')
         if (takesSystemPrompt) {
           if (
@@ -6367,7 +6366,7 @@ class AgySession implements BotSession {
         }
 
         if (!this.sessionIdLoaded) {
-          this.sessionId = loadProviderSession(this.bot.name, this.scope).agyConversationId ?? null
+          this.sessionId = loadProviderSession(this.bot.name, this.scope)[this.sessionKey] ?? null
           this.sessionIdLoaded = true
         }
         const storedId = this.sessionId
@@ -6387,7 +6386,7 @@ class AgySession implements BotSession {
             // The provider no longer knows the stored session: forget
             // it and open fresh; the turn is told via the notice.
             this.sessionId = null
-            saveProviderSession(this.bot.name, { agyConversationId: undefined }, this.scope)
+            saveProviderSession(this.bot.name, { [this.sessionKey]: undefined }, this.scope)
             this.lostStoredSession = true
           }
         }
@@ -6417,7 +6416,7 @@ class AgySession implements BotSession {
           this.spawnResumed = false
         }
         const openModel = this.modelChoiceSet ? this.modelChoice : this.bot.model
-        if (openModel && this.sessionId) {
+        if (!this.go && openModel && this.sessionId) {
           // The chosen model (the record's, or the conversation's
           // picker choice), applied to the session just opened
           // (ACP session/set_model { sessionId, modelId } — Orca writes
@@ -6498,7 +6497,7 @@ class AgySession implements BotSession {
     if (this.sessionId === id) return
     this.sessionId = id
     this.sessionIdLoaded = true
-    saveProviderSession(this.bot.name, { agyConversationId: id }, this.scope)
+    saveProviderSession(this.bot.name, { [this.sessionKey]: id }, this.scope)
   }
 
   /**
@@ -6509,7 +6508,7 @@ class AgySession implements BotSession {
   private dropSession(): void {
     this.sessionLost = false
     this.sessionId = null
-    saveProviderSession(this.bot.name, { agyConversationId: undefined }, this.scope)
+    saveProviderSession(this.bot.name, { [this.sessionKey]: undefined }, this.scope)
     const child = this.child
     if (child) {
       this.silenced.add(child)
@@ -6530,6 +6529,7 @@ class AgySession implements BotSession {
         : error instanceof Error
           ? error.message
           : String(error)
+    if (this.go) return { message: t(GO_ERROR), failure: { kind: classifyFailureText(words).kind } }
     // agy answers "Authentication required" alone (error -32000): the
     // account behind this bot is not signed in.
     if (
@@ -6660,13 +6660,19 @@ class AgySession implements BotSession {
       this.turnActive = false
       this.emit({
         type: 'error',
-        message: t('Antigravity セッションを開けませんでした。'),
+        message: this.go ? t(GO_ERROR) : t('Antigravity セッションを開けませんでした。'),
         failure: { kind: 'unknown' }
       })
       this.emit({ type: 'turn_end' })
       return
     }
     try {
+      if (this.go) {
+        await confirmGoModel(peer, sessionId, this.modelChoiceSet ? this.modelChoice : this.bot.model)
+        if (this.turnSettled || this.disposed || this.peer !== peer) return
+        if (this.stopping) return this.finishStop()
+        if (this.interrupting) return this.finishInterrupt()
+      }
       const result = await peer.call('session/prompt', {
         sessionId,
         prompt: this.promptBlocks(text, attachments)
@@ -6705,7 +6711,7 @@ class AgySession implements BotSession {
     if (stopReason === 'refusal') {
       this.emit({
         type: 'error',
-        message: t('Antigravity がこのメッセージへの回答を拒否しました。'),
+        message: this.go ? t(GO_ERROR) : t('Antigravity がこのメッセージへの回答を拒否しました。'),
         failure: { kind: 'unknown' }
       })
       if (this.sessionLost) this.dropSession()
@@ -6742,7 +6748,7 @@ class AgySession implements BotSession {
     // of reporting an error (the other providers' fallback, with the
     // dialect's session-loss shapes as the trigger).
     if (
-      this.spawnResumed &&
+      !this.go && this.spawnResumed &&
       !this.resumeRetried &&
       !this.textThisTurn &&
       this.pendingText !== null &&
@@ -6754,7 +6760,7 @@ class AgySession implements BotSession {
       this.send(this.pendingText)
       return
     }
-    if (isAgySessionLostText(words, this.sessionId)) this.dropSession()
+    if (!this.go && isAgySessionLostText(words, this.sessionId)) this.dropSession()
     const { message, failure } = this.classifyAcpError(error)
     this.emit({ type: 'error', message, failure })
     this.emit({ type: 'turn_end' })
@@ -6784,7 +6790,7 @@ class AgySession implements BotSession {
         // A chunk that is wholly one of agy's failure notices is the
         // turn's failure, not its reply (the dialect reads them the
         // same way); it is applied when the prompt settles.
-        if (isAgyFailureNotice(text)) {
+        if (!this.go && isAgyFailureNotice(text)) {
           this.turnFailure = classifyAgyNotice(text)
           if (isAgySessionLostText(text, this.sessionId)) this.sessionLost = true
           return
@@ -6930,7 +6936,7 @@ class AgySession implements BotSession {
       throw new AcpRpcError(-32602, 'ACP request belongs to an unknown session')
     }
 
-    if (toolCallId.startsWith('interaction_')) {
+    if (!this.go && toolCallId.startsWith('interaction_')) {
       const questionText =
         typeof toolCall['title'] === 'string' && toolCall['title']
           ? toolCall['title']
@@ -6959,7 +6965,7 @@ class AgySession implements BotSession {
 
     const vocab = acpToolVocabulary(toolCall)
     const allowOnce = options.find((option) => option.kind === 'allow_once')
-    const allowAlways = options.find((option) => option.kind === 'allow_always')
+    const allowAlways = this.go ? undefined : options.find((option) => option.kind === 'allow_always')
     const reject =
       options.find((option) => option.kind === 'reject_once') ??
       options.find((option) => option.kind === 'reject_always')
@@ -7000,7 +7006,7 @@ class AgySession implements BotSession {
       vocab.ruleToolName,
       vocab.input
     )
-    if (matched && (allowOnce ?? allowAlways)) {
+    if (!this.go && matched && (allowOnce ?? allowAlways)) {
       this.autoAllowedTools.add(toolCallId)
       return Promise.resolve({
         outcome: { outcome: 'selected', optionId: (allowOnce ?? allowAlways)!.optionId }
@@ -7359,7 +7365,7 @@ interface BotRunState {
   bot: BotDefinition
   busy: boolean
   queue: QueuedMessage[]
-  pendingBatch?: string
+  pendingBatch?: Deferred<void>
   uncertainBatch?: string
   holdQueue: boolean
   stopRequested: boolean
@@ -7527,7 +7533,7 @@ export class SessionManager {
    * bot's starting choice, the conversation's is live state.
    */
   private permissionChoices = new Map<string, PermissionChoice>()
-  private permissionOverrides = new Set<string>()
+  private permissionOverrides = new Map<string, Pick<BotDefinition, 'id' | 'account' | 'agent'>>()
   /**
    * Each main conversation's model choice from the composer picker
    * (batch F): the bot record's `model` is the starting point, the
@@ -7879,8 +7885,25 @@ export class SessionManager {
     return this.sessions.get(bot.name)?.coordinatorPermission?.(bot, context)
   }
 
+  private hasPermissionOverride(bot: BotDefinition): boolean {
+    const owner = this.permissionOverrides.get(bot.name)
+    return !!owner && owner.id === bot.id && owner.account === bot.account && owner.agent === bot.agent
+  }
+
+  /** Owner intent for a new worker turn, independent of the home turn's frozen reviewer. */
+  homeWorkerPermission(bot: BotDefinition): 'auto' | 'ask' | undefined {
+    if (bot.agent !== 'codex' || !this.hasPermissionOverride(bot)) return
+    const mode = resolvedModeFor(bot, this.permissionChoiceFor(bot))
+    return mode === 'ask' || mode === 'auto' ? mode : undefined
+  }
+
+  activeCodexMode(bot: BotDefinition): PermissionMode | undefined {
+    return this.sessions.get(bot.name)?.activeCodexMode?.()
+  }
+
   /** A main conversation's current permission choice. */
   permissionChoiceFor(bot: BotDefinition): PermissionChoice {
+    if (this.permissionOverrides.has(bot.name) && !this.hasPermissionOverride(bot)) return bot.permissionMode
     return this.permissionChoices.get(bot.name) ?? bot.permissionMode
   }
 
@@ -7892,7 +7915,7 @@ export class SessionManager {
    */
   setPermissionChoice(bot: BotDefinition, choice: PermissionChoice): void {
     this.permissionChoices.set(bot.name, choice)
-    this.permissionOverrides.add(bot.name)
+    this.permissionOverrides.set(bot.name, { id: bot.id, account: bot.account, agent: bot.agent })
     this.sessions.get(bot.name)?.applyPermissionChoice?.(choice)
   }
 
@@ -7913,7 +7936,7 @@ export class SessionManager {
    * record; overridden conversations keep theirs.
    */
   noteBotPermissionChanged(bot: BotDefinition): void {
-    if (this.permissionOverrides.has(bot.name)) return
+    if (this.hasPermissionOverride(bot)) return
     this.permissionChoices.set(bot.name, bot.permissionMode)
     this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
   }
@@ -7926,7 +7949,7 @@ export class SessionManager {
    */
   refreshPermissionChoices(bots: BotDefinition[]): void {
     for (const bot of bots) {
-      if (this.permissionOverrides.has(bot.name)) continue
+      if (this.hasPermissionOverride(bot)) continue
       this.sessions.get(bot.name)?.applyPermissionChoice?.(bot.permissionMode)
     }
   }
@@ -8085,6 +8108,8 @@ export class SessionManager {
           : {})
       })),
       held: state.holdQueue,
+      busy: state.busy,
+      uncertainId: state.uncertainBatch,
       pendingContinue: this.pendingContinues.get(botName)
         ? { fireAt: this.pendingContinues.get(botName)!.fireAt }
         : null
@@ -8512,7 +8537,7 @@ export class SessionManager {
       ? new ClaudeSession(bot, emit, scope, merged)
       : bot.agent === 'codex'
         ? new CodexSession(bot, emit, scope, merged)
-        : new AgySession(bot, emit, scope, merged)
+        : new AcpSession(bot, emit, scope, merged)
   }
 
   private getSession(bot: BotDefinition): BotSession {
@@ -9449,6 +9474,17 @@ export class SessionManager {
     })
   }
 
+  private checkQueuedFiles(state: BotRunState, item: QueuedMessage): boolean {
+    const files = item.attachments
+    if (!files?.length || !isOwnerMessage(item)) return true
+    if (validateAttachments(state.bot.name, files)?.length === files.length &&
+        files.every(file => statSync(file.path, { throwIfNoEntry: false })?.isFile())) return true
+    state.holdQueue = true
+    appendQueueEvent(state.bot.name, { kind: 'held' })
+    this.emitQueue(state.bot.name)
+    return false
+  }
+
   /** Dispatch the first eligible message when the bot is free. */
   private dispatchNext(botName: string): void {
     const state = this.runStates.get(botName)
@@ -9460,6 +9496,11 @@ export class SessionManager {
     const index = state.holdQueue ? state.queue.findIndex((item) => !isOwnerMessage(item)) : 0
     if (index < 0) return
     const next = state.queue[index]
+    if (!this.checkQueuedFiles(state, next)) {
+      this.listener(botName, { type: 'notice', message: t('添付ファイルを確認できないため、送信待ちに残しました。') })
+      this.dispatchNext(botName) // Internal notifications can still run.
+      return
+    }
     // Never wait for more mail, cross an owner/schedule/item boundary, or
     // turn an old queue of inline results into an unbounded provider input.
     let count = 1
@@ -9515,20 +9556,7 @@ export class SessionManager {
   }
 
   // -----------------------------------------------------------------
-  // Steering (batch F, Orca's follow-up behavior).
-  //
-  // Orca's structured chats offer two follow-ups while a turn runs:
-  // queue (the message waits its turn) and steer (the message joins
-  // the running turn). Steering is provider-shaped: Claude injects
-  // into the SDK input stream and the turn answers the injection
-  // in-turn; Codex has a real `turn/steer` verb; ACP has neither, so
-  // there — and wherever a native steer refuses — Manta steers by
-  // interruption: the message takes the front of the queue and the
-  // turn is ended early WITHOUT a stop (no hold, no stop notice), so
-  // the steered message is what the bot does next. Either way the
-  // bubble is journaled and shown when it is handed over, marked as
-  // steered, and the queue's persistence/hold semantics are untouched.
-  // -----------------------------------------------------------------
+  // Native follow-ups never interrupt the current turn.
 
   private recordFollowUp(
     state: BotRunState, turnId: string | undefined, text: string, attachments?: SessionAttachment[]
@@ -9543,8 +9571,8 @@ export class SessionManager {
     this.recordDelivery(state, { text, steered: true, attachments }, turnId)
   }
 
-  /** Plain owner send while a worker is live. Never interrupt the parent's tools. */
-  async sendWhileWorkerRuns(
+  /** Plain owner send, independent of worker lifetime. Never interrupt the parent's tools. */
+  async sendOwnerMessage(
     bot: BotDefinition,
     text: string,
     attachments?: SessionAttachment[]
@@ -9552,7 +9580,15 @@ export class SessionManager {
     const state = this.runStates.get(bot.name)
     const session = this.sessions.get(bot.name)
     if (bot.paused) throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
-    if (state?.busy && !state.holdQueue && !state.stopRequested && session?.tryFollowUp) {
+    // A fresh Enter during send-all follows the selected rows, without
+    // waiting for the parent turn to end or joining the batch snapshot.
+    while (state?.pendingBatch) {
+      await state.pendingBatch.promise
+      if (this.runStates.get(bot.name) !== state || state.bot.paused || state.holdQueue ||
+          !getBotsEnabled()) throw new Error(t('実行が停止しました。入力を下書きに戻しました。'))
+    }
+    if (state?.busy && !state.holdQueue && !state.stopRequested &&
+        session === this.sessions.get(bot.name) && session?.tryFollowUp) {
       const turnId = this.openTurnId(bot.name)
       const accepted = await session.tryFollowUp(text, attachments)
       if (accepted) {
@@ -9568,95 +9604,8 @@ export class SessionManager {
     this.send(bot, text, { attachments })
   }
 
-  /**
-   * Steer a message into the bot's running turn (the composer's
-   * alternate send while busy). With no turn running it is simply
-   * the next message, delivered at once through the normal path.
-   */
-  steer(
-    bot: BotDefinition,
-    text: string,
-    attachments?: SessionAttachment[],
-    hostTurn?: string
-  ): void {
-    if (bot.paused) {
-      this.listener(bot.name, {
-        type: 'notice',
-        message: t('この Bot は一時停止中です。再開するとメッセージを送れます。')
-      })
-      return
-    }
-    const staged = validateAttachments(bot.name, attachments)
-    this.cancelPendingContinue(bot.name, true)
-    const state = this.stateFor(bot)
-    const item: QueuedMessage = {
-      id: randomUUID(),
-      text,
-      steered: true,
-      ...(hostTurn ? { hostTurn } : {}),
-      ...(staged ? { attachments: staged } : {})
-    }
-    if (!state.busy) {
-      this.deliver(state, item)
-      return
-    }
-    const session = this.sessions.get(bot.name)
-    if (session?.steer?.(text, staged)) {
-      // The message joined the running turn: it is part of the work
-      // now (an auto-continue would continue IT), and the record
-      // shows it where it landed — mid-turn, marked steered. The
-      // line carries the running turn's id (batch BJ): it belongs
-      // to that turn's group, and the turn's record notes the join.
-      state.lastDeliveredText = text
-      const joinedTurnId = this.openTurnId(bot.name)
-      this.noteTurnSteered(bot.name)
-      this.journalAppend(bot.name, {
-        role: 'user',
-        text,
-        steered: true,
-        ...(joinedTurnId ? { turnId: joinedTurnId } : {}),
-        ...(hostTurn ? { hostTurn } : {}),
-        ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {}),
-        at: new Date().toISOString()
-      })
-      this.listener(bot.name, {
-        type: 'user_message',
-        text,
-        steered: true,
-        ...(joinedTurnId ? { turnId: joinedTurnId } : {}),
-        ...(hostTurn ? { hostTurn } : {}),
-        ...(staged ? { attachments: staged.map((attachment) => attachment.name) } : {})
-      })
-      return
-    }
-    // Interrupt-steer: front of the queue, then end the turn early.
-    // The queue log gets the 'queued' row and a 'reordered' row, so
-    // a restart folds the same front position.
-    appendQueueEvent(bot.name, { kind: 'queued', message: item })
-    state.queue.unshift(item)
-    appendQueueEvent(bot.name, {
-      kind: 'reordered',
-      ids: state.queue.map((queued) => queued.id)
-    })
-    this.emitQueue(bot.name)
-    if (session?.interruptTurn) session.interruptTurn()
-    else session?.stop?.()
-  }
-
-  /**
-   * Send a waiting queue message NOW (the queue row's send-now
-   * action): it leaves the queue and steers into the running turn.
-   */
-  steerQueued(bot: BotDefinition, id: string): void {
-    const state = this.runStates.get(bot.name)
-    if (!state || state.pendingBatch) return
-    const index = state.queue.findIndex((item) => item.id === id && isOwnerMessage(item))
-    if (index < 0) return
-    const [item] = state.queue.splice(index, 1)
-    if (!item) return
-    appendQueueEvent(bot.name, { kind: 'removed', id: item.id })
-    this.emitQueue(bot.name)
-    this.steer(bot, item.text, item.attachments, item.hostTurn)
+  steerQueued(bot: BotDefinition, id: string): Promise<void> {
+    return this.sendQueuedRows(bot, [id])
   }
 
   /** Edit a waiting queue message's text in place (journaled). */
@@ -9704,55 +9653,59 @@ export class SessionManager {
     this.emitQueue(bot.name)
   }
 
-  /** Submit the visible owner rows as one message. Internal wakes keep
-   * their relative order and never become part of the provider input. */
   async sendAllQueued(bot: BotDefinition, expectedIds?: string[]): Promise<void> {
     const state = this.runStates.get(bot.name)
-    if (!state || state.pendingBatch || state.holdQueue || state.stopRequested) return
-    if (state.bot.paused || bot.paused || !getBotsEnabled()) return
+    if (!state) return
     const ids = state.queue.filter(isOwnerMessage).map((entry) => entry.id)
-    if (!ids.length || (expectedIds && (expectedIds.length !== ids.length ||
-        ids.some((id, index) => id !== expectedIds[index])))) return
-    const batch = combineQueuedMessages(state.queue, ids, randomUUID())
-    if (!batch) return
-    const { id, text, attachments } = batch.message
-    if (attachments && (validateAttachments(bot.name, attachments)?.length !== attachments.length ||
-        attachments.some((file) => !statSync(file.path, { throwIfNoEntry: false })?.isFile()))) {
-      throw new Error(t('添付ファイルを確認できないため、送信待ちに残しました。'))
-    }
-    const session = state.busy ? this.sessions.get(bot.name) : undefined
-    const pending = !!session?.tryFollowUp
-    appendQueueEvent(bot.name, { kind: 'combined', ids, id, pending })
-    state.queue = batch.queue
-    if (pending) state.pendingBatch = id
-    this.emitQueue(bot.name)
-    if (!session?.tryFollowUp) {
-      this.dispatchNext(bot.name)
-      return
-    }
+    if (expectedIds && (expectedIds.length !== ids.length ||
+        ids.some((id, index) => id !== expectedIds[index]))) return
+    await this.sendQueuedRows(bot, ids)
+  }
 
+  /** One receipt per original row. Keep the queue locked across awaits so
+   * turn_end, another window and a double click cannot replay the same row. */
+  private async sendQueuedRows(bot: BotDefinition, ids: string[]): Promise<void> {
+    const state = this.runStates.get(bot.name)
+    if (!state || !ids.length || state.pendingBatch || state.holdQueue || state.stopRequested ||
+        state.bot.paused || bot.paused || !getBotsEnabled()) return
+    const session = this.sessions.get(bot.name)
     const turnId = this.openTurnId(bot.name)
+    const pending = deferred<void>()
+    state.pendingBatch = pending
     try {
-      const accepted = await session.tryFollowUp(text, attachments)
-      if (this.runStates.get(bot.name) !== state) return
-      if (accepted) {
+      for (const id of ids) {
+        if (this.runStates.get(bot.name) !== state || state.holdQueue || state.stopRequested ||
+            state.bot.paused || !getBotsEnabled() || !state.busy || !session?.tryFollowUp ||
+            session !== this.sessions.get(bot.name) || turnId !== this.openTurnId(bot.name)) break
+        const item = state.queue.find(entry => entry.id === id && isOwnerMessage(entry))
+        if (!item) break
+        const { text, attachments } = item
+        if (!this.checkQueuedFiles(state, item)) {
+          throw new Error(t('添付ファイルを確認できないため、送信待ちに残しました。'))
+        }
+        appendQueueEvent(bot.name, { kind: 'sending', id })
+        let accepted: boolean
+        try {
+          accepted = await session.tryFollowUp(text, attachments)
+        } catch {
+          // Transport loss is ambiguous. Only the owner may decide to retry.
+          state.uncertainBatch = id
+          state.holdQueue = true
+          appendQueueEvent(bot.name, { kind: 'held' })
+          throw new Error(t('送信結果を確認できません。再送前に会話を確認してください。'))
+        }
+        if (this.runStates.get(bot.name) !== state) return
+        if (!accepted) {
+          appendQueueEvent(bot.name, { kind: 'refused', id })
+          break // The unsent suffix remains in FIFO order for the next turn.
+        }
         appendQueueEvent(bot.name, { kind: 'handed-over', id })
-        state.queue = state.queue.filter((entry) => entry.id !== id)
+        state.queue = state.queue.filter(entry => entry.id !== id)
         this.recordFollowUp(state, turnId, text, attachments)
-      } else if (!state.holdQueue) {
-        // Explicit refusal: leave exactly one combined draft for normal dispatch.
-        appendQueueEvent(bot.name, { kind: 'released' })
+        this.emitQueue(bot.name)
       }
-    } catch (error) {
-      if (this.runStates.get(bot.name) === state && state.queue.some((entry) => entry.id === id)) {
-        // A lost reply is not a refusal. Require manual release before retrying.
-        state.uncertainBatch = id
-        state.holdQueue = true
-        appendQueueEvent(bot.name, { kind: 'held' })
-        throw new Error(t('送信結果を確認できません。再送前に会話を確認してください。'))
-      }
-      throw error
     } finally {
+      pending.resolve()
       if (this.runStates.get(bot.name) === state) {
         state.pendingBatch = undefined
         this.emitQueue(bot.name)
@@ -9916,7 +9869,7 @@ export class SessionManager {
       )
     }
     let claudeCut: { sessionId: string } | { empty: true } | null = null
-    if (bot.agent === 'antigravity') {
+    if (bot.agent === 'antigravity' || bot.agent === 'opencode-go') {
       return refuse('unsupported', t('このチャットは以前のメッセージに戻れません。'))
     }
     if (bot.agent === 'codex') {
@@ -10044,7 +9997,7 @@ export class SessionManager {
         t('会話を分岐できませんでした（まだ会話が始まっていないか、エージェントが対応していません）。')
       )
     }
-    if (bot.agent === 'antigravity') {
+    if (bot.agent === 'antigravity' || bot.agent === 'opencode-go') {
       return refuse('unsupported', t('このエージェントでは会話の分岐は使えません。'))
     }
     let providerState: { codexThreadId?: string; claudeSessionId?: string } | null = null

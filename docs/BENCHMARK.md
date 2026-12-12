@@ -305,11 +305,16 @@ Manta の完成度は、Orca Bot の振る舞いを物差しにして測る。�
 | --- | --- | --- |
 | ワーカー派遣 | Bot がプロジェクト作業をワーカーに委任できる | 部分（UI 派遣に加え、Bot 自身が CLI から派遣可能に。実機未確認） |
 | 永続ワーカー | 派遣したワーカーが ID でアドレスでき、続きのブリーフを同じ文脈で受けられる | 部分（VM 検証済み。実機未確認） |
-| 同時実行の上限 | 並行して動くワーカー数に上限がある | 部分（Bot ごとに同時 4 件。VM 検証済み） |
+| 同時実行の上限 | 並行して動くワーカー数に上限がある | 部分（Bot ごとに同時1〜16件、深さ1〜8段を独立設定。未設定は同時4件、深さはホスト設定を継承） |
 | ワークツリー分離 | リポジトリ作業はワークツリーで分かれる | 部分（VM 検証済み。実機・実リポジトリでの確認は未） |
 | ワーカーの状態 | 稼働中・完了が分かる | 部分（カード＋イベントで表示。実機未確認） |
 | 結果の回収 | ワーカーの成果が Bot の会話に戻る | 部分（カードとジャーナルに加え、Bot 派遣分は完了通知が会話に戻る。実機未確認） |
 | 別アカウントのワーカー | ワーカーは Bot 本体と別のアカウントで動ける | 部分（アカウント env で分離。VM で実測、実機未確認） |
+
+**Bot ごとの上限（2026-12-12、部分）**：Orca の `shared/orchestration/workers/nested-worker-depth.ts` に合わせて Bot は深さ0、直下は1。Bot 別指定は所有者要望による Manta 固有の拡張。Bot 設定 → ワーカーから `bot.json` の `maxConcurrentWorkers` と `maxWorkerDepth` を個別に更新し、空欄ならその項目を削除する。同時実行数の上限はローカルプロセスの無制限な起動を防ぐため16件とした。CLI に変更手段は設けない。
+
+- 新規・再試行・追送・ゲート解除・キュー取り出し・再起動復元で起動前に確認。ゲートの初回タスクが上限に当たれば未回答のまま。既存作業は維持し、枠の解放・上限変更で待機中の追送を再確認する。
+- 隔離ホームの `worker-binding.mjs` で境界、永続化、不正値、Bot 分離、各経路、引き下げ、追送再開を検証。`home-screen.cjs` で専用 Chromium Headless Shell から実画面を操作し、一時 Bot への保存・再読込・片側のリセットを確認。実アカウント未検証。
 
 実装メモ（2026-12-06、ワーカー v1）：
 
@@ -468,7 +473,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 
 | 項目 | 基準 | 状態 |
 | --- | --- | --- |
-| カードのキーボード（G9） | 承認カードは Enter=許可 / Esc=拒否（ButtonKeyHint の ↵ バッジ付き）、質問カードは数字キーで選択肢を選ぶ。入力中・IME 変換中は発火しない | 部分（バッチJ） |
+| カードのキーボード（G9） | 承認カードはフォーカス中のボタンだけを Enter で実行（§90）。ホームのカードでは Esc=拒否、質問カードは数字キーで選択肢を選ぶ。入力中・IME 変換中は発火しない | 部分（バッチJ） |
 | 記憶の編集の深さ（G12） | 事実のインライン編集（言葉が同一性、日付・出典は保持、消えていたら新規として先頭へ）、検索、トピック一覧（archive は別枠） | 部分（バッチJ） |
 | スケジュールの編集（G13+S5） | その場で編集できる（ダイアログ、削除＋再追加ではない）、自動化ごとのモデル＋追加エージェント引数、実行履歴からの再実行 | 部分（バッチJ） |
 | 作成の追加要素（G14） | 作成時にモデル選択、名前の候補（Tab で採用）、テンプレート（Orca が実際に持つ所有者利用可能なものだけ） | 部分（バッチJ） |
@@ -476,7 +481,7 @@ Orca Bot にはあるが、Manta では設計判断として持たないもの�
 | 記憶の整理の設定（S3） | Bot ごとの設定（オン/オフ、毎晩/毎週）を持つ定期ジョブとして、既存の記憶機械の上で走り、変更は履歴1行＋元に戻すで見直せる | 部分（バッチJ） |
 
 実装メモ（2026-12-07、バッチJ）：
-- G9： Orca の `ButtonKeyHint.tsx` を逐語移植（`components/ui/button-key-hint.tsx`、MIT 表記保持）。承認カード（Bot／ワーカーとも）はカード内の keydown で Enter/Esc を扱い、編集可能ターゲット（入力欄）・IME 変換中・修飾キー・リピートでは発火しない（`lib/keyboard/editable-target.ts`）。Bot カードのフィードバック欄で Esc を押すと、まず入力中の理由を消す（Orca の reply-footer 形状）。最初の承認の「許可」は autoFocus。質問カードは Orca の `use-native-chat-question-keys.ts` のガード形状で数字キー 1–9 が選択肢を選ぶ（自由入力欄では発火しない）。
+- G9： 初版のカード全体の Enter 許可と許可ボタンへの自動フォーカスは、誤承認防止のため §90 で廃止。ホームの拒否理由欄で Esc を押すと入力中の理由を消す。質問カードは Orca の `use-native-chat-question-keys.ts` のガード形状で数字キー 1–9 が選択肢を選ぶ（自由入力欄では発火しない）。
 - G12： `editBotMemoryFact`（bot-memory.ts）は Orca の `reword` 意味論： 事実は言葉で特定し、日付・出典サフィックスを保って言葉だけ差し替える。対象が消えていたら新しい事実として一覧の先頭に入る。記録は著者 `owner` の履歴行で、forget/undo と同じガード機械を通る。トピックは `listBotMemoryTopics`： memory/ 配下の .md（archive.md は別枠、事実数は同じ行モデルで数える）。所有者面は両面（パネルの記憶タブ・設定の記憶グループ）共通の `MemoryFactsList`（検索＋インライン編集＋トピック表示）。
 - G13+S5： `ScheduleDefinition.model` / `extraArgs` を追加（Orca の automation definition の `extraAgentArgs` は1文字列）。検証は timezone/grace と同じ「省略＝継承、明示 null＝解除」。実行時は `SessionManager.runScheduled` の launch 引数で渡り、モデルはセッションのモデル選択に、追加引数は起動時に効く： Claude は SDK の `extraArgs` レコード形（`parseExtraAgentArgs` のシェル風分割→`extraArgsRecord`）、Codex は `app-server` の前段のグローバル引数、agy は ACP 起動行への追加（**記録済みの適応**： Orca は自動化の引数を起動コマンド末尾に足すが、Manta の各輸送に相当する場所がこれ）。編集は設定のスケジュール行「編集」→ダイアログ（追加フォームと同一部品 `ScheduleFormFields`、id を保つので実行状態は残る）。再実行は実行履歴の各行のボタンで、既存の runNow（同じ自動化の新規手動実行）を使う（**記録**： 実行レコードに設定スナップショットが無いため、Orca の「その実行の再実行」とは厳密には違い、現在の定義で再実行する）。
 - G14： `CreateBotInput.model` を追加し作成ダイアログにモデル選択（IPC `bots:modelCatalog`＝composer と同じカタログ、agy は空＝既定のみ）。名前の候補は Orca の `BotNameSuggestion` 形状（名前欄の下に16px固定高の候補行、クリックまたは Tab で採用）。候補の源は Orca と同じ文脈由来（テンプレート名）で、名前プールは持たない。テンプレート： Orca のカタログ49件のうちコネクタ宣言が無いのは `unreviewed-work` の1件だけで、残り48件は GitHub/Linear/Slack/Google のコネクタを宣言するため Manta の「コネクタを持たない」不変条件により対象外（**記録済み**）。1件は名前・一文・マスコット K2・スケジュール（cron `0 9 * * 1-5`、custom トリガー）を取り込み、プロンプトの "workspaces" は Manta のワーカー dispatch/worktree に最小限で読み替えた。
@@ -1117,7 +1122,7 @@ AE #3（ワーカーとの直接会話）。所有者の実体験（2026-12-07�
 
 ### ALIGN — 実装
 
-- **ask 行（PanelAskRow）**：ボードの対応待ちグループの先頭に並ぶ。行はパネル行の解剖学（グリフは NeedGlyph の既存セット）で、承認・質問はその場に展開して**トランスクリプトと同じ回答 UI**（ApprovalCardLite／QuestionPanel）を出す。解決は表面ごとに既存ハンドラへそのまま渡す——ホームは handleApproval／handleAnswerQuestion／handleDismissQuestion、サイドチャットとグループは handleScoped*、ワーカーは handleWorker*。**パネル専用の解決経路は作っていない**（行コンポーネント自体は IPC を一切触らないことを driver-batchAR が固定）。失敗行は情報のみ（次のターンで消える、トランスクリプトと同じ意味論）。サインイン行はログインアクション自体を担う（handleLogin）。
+- **ask 行（PanelAskRow）**：ボードの対応待ちグループの先頭に並ぶ。行はパネル行の解剖学（グリフは NeedGlyph の既存セット）で、承認・質問はその場に展開して**トランスクリプトと同じ回答 UI**（ApprovalCard／QuestionPanel）を出す。解決は表面ごとに既存ハンドラへそのまま渡す——ホームは handleApproval／handleAnswerQuestion／handleDismissQuestion、サイドチャットとグループは handleScoped*、ワーカーは handleWorker*。**パネル専用の解決経路は作っていない**（行コンポーネント自体は IPC を一切触らないことを driver-batchAR が固定）。失敗行は情報のみ（次のターンで消える、トランスクリプトと同じ意味論）。サインイン行はログインアクション自体を担う（handleLogin）。
 - **折り畳み（shared/needs-you-fold.ts＋list-overflow.ts）**：Orca の needs-you-fold を写し、上限5・承認が先頭かつ決して畳まれない・隠れる行がちょうど1行なら畳まない。「あと {count} 件を表示」フッター。ask と対応待ちアイテムを1つのリストとして畳む（Orca の BotNeedsYouSection と同じ合成）。Orca は畳まれた行をマウントしたまま隠すが、Manta のボードにはそのフォーカス機械が無いため表示分だけ描画する（記録上の適応）。
 - **自動化カード（PanelAutomations＋shared/panel-automations.ts）**：Orca の BotUpcomingSection の行モデルを写し——順位は 失敗→実行中→次回が近い順→次回の無い有効→無効、自動化だけが5件で畳まれ（組み込み行と waits は常時表示）、超過時は「すべての自動化（{count}）」フッターが横断ページを開く。行のホバー操作は Pause/Resume ボタン＋「…」メニュー（今すぐ実行／一時停止・再開／設定を開く／削除）。行クリックはスケジュール設定ページへドリルインする。**削除は Orca の hide モデル**：削除は即座にコミットされ、行はストアの次回読みが載せなくなるまで隠れる。コミット失敗（または読みに残った場合）は行が戻り「「{name}」を削除できませんでした」トースト。Orca の現行ソースに利用者の Undo ボタンは無い——スイープ文言の「undo-hide」はこの hide／再出現の意味論を指す。確認ダイアログは behavior 設定（confirmDeleteAutomation）に従い、AutomationsPage と同じ文面。Pause/Resume は設定面と同じ wholesale 保存（setSchedules）へ流す。
 - **組み込み行 tidy-up**：Orca の組み込み行のうち見回りは不採用のまま（コネクタ前提、所有者決定 2026-12-07）。メモリー整理は Manta にモデル（MemoryUpkeepView：setting.on／every、setMemoryUpkeep）があるため行を立てた：Moon グリフ、Pause/Resume は upkeep 設定そのものの切替、クリックとメニューは「メモリーのメンテナンス」設定へ。
@@ -1668,8 +1673,11 @@ BI が「機能差として記録（直さない）」とした完了ターン�
 - **Orca の事実（出典）**：ワーカー定義という概念自体が無い。`WorkerDefinition`／`workerDefinitions`／`definedWorkers` は Orca の src 全体でゼロ件。Bot 設定のページ集合（settings-view/bot-settings-place.ts の `BotSettingsPage`）は agent｜permissions｜computer｜look-around｜tidy-up｜soul｜memory｜connectors｜who-can-ask｜tools｜skills｜sharing で、ワーカーのページは無い。派遣は呼び出しごとの即席で、`orca orchestration worker-start (--agent <agent> | --terminal <handle>) --spec ...`（cli/specs/orchestration-worker-specs.ts）— エージェントは派遣のたびに選び、アカウントという引数は無く（Orca のアカウントはサーバ側の有効化）、`--name` は実体の表示名にすぎない。実行時の振る舞いは「新しいエージェントタブに対するユーザー設定」に従う（同 spec の注記）。つまり Orca の Bot は事前設定ゼロで派遣できる。所有者の記憶は正しい。
 - **Manta の従来形**：定義が全ての扉で必須だった。`workers.ts` の `resolveWorkerDef` は未定義名に `Unknown worker` を投げ、CLI は `--worker` 必須（cli/manta.mjs の requiredFlag）、オーケストレーションサーバは workerName 必須（stringParam）、UI の派遣カードは定義ゼロで「依頼にはワーカーとプロジェクトが必要です」の行き止まり、Bot への指示文（sessions.ts botWorkersSection）は定義ゼロの Bot に「there is nothing to delegate to」と告げていた。バッチL の設定継承はアカウント設定のミラー等で、ワーカーの既定は供給していない。§4 の逸脱記録(1)「worker-start が指すのは Bot ごとのワーカー定義」はこの形の帰結だった。
 - **ALIGN 是正1（既定ワーカー）**：定義は残す（DESIGN.md §7 — Bot と別のエージェント・アカウントで動くワーカーが Manta の要件）。ただし派遣に定義を要しない形へ。`shared/worker-default.ts` に予約名 `DEFAULT_WORKER_NAME = 'default'` と導出の形を置き、`workers.ts defaultWorkerDef(bot)` が Bot 自身から定義を導く：エージェント・アカウント・モデルは Bot のもの、権限は Bot の選択をホストのチャット既定で解く `resolvePermissionChoice` → `effectivePermissionMode`（セッション起動と同一の鎖。'own' はワーカーに委ね先が無いため 'ask'）、配置はホスト管理ワークツリー（追加フォームの既定と同じ）。`resolveWorkerDef` は予約名と空名に対してこの導出へ落ちる（名前が 'default' の実定義があればそちらが勝つ）。bot.json には書かない。全ての解決経路（UI 派遣・CLI 開始・sendToWorker の追送・リトライ・再起動復元）が同じ関数を通るため、既定ワーカーの実体も追送・再開がそのまま効く。
-- **Codex の会話別権限継承（部分）**：Orca 7c0b0db3 の worker-chat-permission.ts は呼び出した会話の選択と適用状態を照合し、反映待ちは Ask。worker-placement-topology.ts は子の対応モードに変換する。Manta では従来 Bot 設定とホスト既定だけを見ており、ホームが Approve for me でも既定ワーカーの追送が Ask になる実記録を確認。ホームの Codex プロセスまたは実行中の同一 Bot・同一 Codex アカウントの親をホスト発行 ID で照合し、定義から導出する default の開始・追送・リトライに適用。明示ワーカー定義（同名 default 含む）が常に優先。未反映・照合失敗は Ask、会話の Full access は昇格に使わない。CLI は権限値を指定できない。呼び出し元 ID を持たない UI・ゲート解除・再起動復元等は Bot 設定経由の既定を維持。Auto は Orca の codex-structured-turn-permission.ts 同様に turn/start でも reviewer と on-request を指定し、サンドボックスを上書きしない。開いたスレッドが別の reviewer を明示したらワーカーを開始しない。
+- **Codex の会話別権限継承（部分）**：Orca 7c0b0db3 の worker-chat-permission.ts は呼び出した会話の選択と適用状態を照合し、反映待ちは Ask。worker-placement-topology.ts は子の対応モードに変換する。Manta では従来 Bot 設定とホスト既定だけを見ており、ホームが Approve for me でも既定ワーカーの追送が Ask になる実記録を確認。ホームの Codex プロセスまたは実行中の同一 Bot・同一 Codex アカウントの親をホスト発行 ID で照合し、定義から導出する default の開始・追送・リトライに適用。明示ワーカー定義（同名 default 含む）が常に優先。プロセスから継承する場合は未反映・照合失敗を Ask とし、会話の Full access は昇格に使わない。CLI は権限値を指定できない。所有者の直接指定がない場合、呼び出し元 ID を持たない UI・ゲート解除・再起動復元等は Bot 設定経由の既定を維持。Auto は Orca の codex-structured-turn-permission.ts 同様に turn/start でも reviewer と on-request を指定し、サンドボックスを上書きしない。開いたスレッドが別の reviewer を明示したらワーカーを開始しない。
 - **検証**：隔離ホームの実 Codex CLI 0.177.1 で ephemeral thread/start の user・auto_review 応答を確認（両方 on-request / workspaceWrite）。tools/qa/worker-binding.mjs の模擬 app-server で開始、再開、設定変更中、明示定義、ヘルパー、拒否、残った承認の所有者限定を確認。実機の隔離ホームで実 Codex 0.177.1、実 CLI、Unix ソケット、ローカル模擬モデルを使い、ホームから worker-start と send を実行。同一ワークツリー・同一スレッドの両 turn_context で auto_review / on-request / workspace-write を確認。実モデルのレビュー判断は対象外。更新後の実アカウントでの派遣は未検証。
+- **既存の既定ワーカーへの反映（部分、2026-12-12）**：所有者がホームで直接選択した Ask / Approve for me は、照合済みホームからの依頼と所有者自身の依頼（待ち行列を含む）で、同じ Bot・Codex アカウントのホーム直下の導出 default に適用。親プロセスの適用待ちでも、新しいワーカーターンには所有者の選択を直接渡す。ヘルパーは実行中の親の適用値を維持。設定はメモリ内。実行中と次回の承認先をホームの進捗欄とワーカー会話に表示し、元の承認要求には回答しない。
+- **境界の根拠**：Orca の codex-structured-applied-settings.ts は thread/settings/update を使用。実 Codex 0.177.1 の生成スキーマではこの実験 API の approvalsReviewer は後続ターン用で、turn/steer に指定欄はない。隔離したローカル模擬モデルで thread/settings/updated の後にコマンド承認を要求させても、Ask → Auto はそのターンで requestApproval、次で autoApprovalReview、逆方向も旧→新。続く turn/start の明示指定で両方向に戻せる。空入力の turn/start は EmptyInput。Manta のワーカーは一依頼一プロセスなので、終了予定のスレッド設定には書かず、再開を含む各 turn/start 直前に reviewer を決める。実行中の中断・再実行・擬似入力なし。
+- **検証**：隔離した WorkerManager と実 Codex 0.177.1、模擬モデルで同一スレッドの Ask → Auto → Ask と承認待ち ID の維持を確認。模擬ユーザーの明示拒否で当該ターンは interrupted。worker-binding.mjs で開始準備中・実行中・追送・キュー・分離を、home-screen.cjs で専用 Chromium Headless Shell の切替と表示を確認。実アカウントは未検証。
 - **ALIGN 是正2（扉の開放）**：オーケストレーションサーバの `worker.start` は workerName を任意に。CLI は `--worker` を任意化し、usage に「無指定時は Bot の既定ワーカー（Bot 自身のエージェント・アカウント・権限）」を明記。Bot への指示文は worker-start を `[--worker <definition>]` とし、定義ゼロ時の文面を「定義が無くても既定ワーカーで派遣できる。定義が要るのは Bot と違うエージェント・アカウントで動かすときだけ」へ。ワーカー内ブリーフのヘルパー行も同じ形に。
 - **ALIGN 是正3（UI 派遣カード）**：門はプロジェクトのみに。定義ゼロでは選択肢が既定ワーカー1件（「既定のワーカー（<エージェント> · <アカウント>）」）になり、`effectiveDispatchWorker` は予約名を返す。行き止まり文はプロジェクト専用に差し替え。
 - **フォーム是正1（アカウント選択の空表示）**：仕組みは2層。(i) 値は読み込まれたアカウント一覧からのみ作られ、一覧が空（読み込み中＝accounts:list はアカウントごとのログイン状態・本人確認プローブを await する／当該エージェントのアカウントが無い）の間、従来の FormSelect は placeholder も無効化も無い素のシェブロンだけを描き、追加ボタンも黙って無効になった。所有者の画面はこの状態。(ii) 一覧が届けば実効アカウントが立つことは従来から保証済みで、フィクスチャでの再現でも「claude」が 94px 幅で描かれる（capture BM-1）。是正：FormSelect に placeholder を足し、アカウント選択は一覧が空のとき無効＋「アカウントなし」（一覧ありでは「アカウント」）を表示する。読み込み中と真のゼロ件を区別する旗は持たないため、読み込みの一瞬だけ「アカウントなし」と読める残差は残る（記録して残す）。
@@ -1936,13 +1944,13 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 ## 85. 入力欄の自動伸縮と Ctrl+B（2026-12-12、部分）
 
 - ホーム・サイド・グループ・ワーカーの入力欄は折り返しや改行に応じて伸び、削除や送信で縮む。上限を超えると欄内でスクロールする。Orca の `NativeChatComposerField.tsx` は通常 8 行＋余白まで伸びる。Manta は §38 の textarea と装飾レイヤの位置を保つため `field-sizing: content` を使い、既存の上限（ホーム・ワーカー 8lh、サイド・グループ 10rem）を維持した。
-- 所有者指定の Ctrl+B は選択なしで直前の文字を削除し、文頭では何もしない。選択時は Markdown 入力ルールが有効なら太字にして選択を維持する。Orca の `native-chat-prompt-extensions.ts` は標準の bold を無効にしている。Manta では既存の Markdown 記法を使い、削除と置換を Chromium に任せる。IME 変換中とキーコード 229 は処理しない。
-- 検証は npm run build、生成 CSS の確認、tools/qa/composer-keydown.test.cjs の4件（編集命令とキー分岐）。実機での表示・編集・IME 操作は未確認。
+- 所有者の追加指定により Ctrl+B の削除・太字割り当てを撤去。ホーム、サイド、グループ、ワーカーの入力欄で macOS の編集キーを横取りしない。Markdown 入力が有効なら ⌘B の太字を維持し、サイドバー切替との二重発火を防ぐ。IME 変換中とキーコード 229 は処理しない。
+- 専用 Headless Shell で Ctrl+B の既定動作が抑止されず、選択の有無にかかわらず文字列が保持されることと、⌘B の太字化を確認。OS の実キーによるカーソル移動と IME 変換は未確認。
 
 ## 86. 内部通知と送信待ちの分離（2026-12-12、部分）
 
 - Orca の worker_done はオーケストレーションのメールとして届く。Manta はメール基盤を持たないため既存の永続キューを共有し、発生元で分ける。ワーカー・アイテム・スケジュール・自動再開・ホスト注入は表示、編集、並べ替え、削除、割り込み、一括送信の対象外。通常は到着順で配送し、保留時はユーザー分を残して内部通知を配送する。再起動時も通知を復元し、Bot の一時停止や全体停止中は再開まで待つ。
-- Orca の NativeChatQueuedMessageList と同じく操作列の内側で一覧だけをスクロールする（通常 10rem、編集中 18rem が上限）。Manta は Orca の狭い画面での自動折り畳みを持たないため画面高でも制限し、実行中ワーカーの一覧にも上限を設けた。
+- Orca の NativeChatQueuedMessageList と同じく操作列の内側で一覧だけをスクロールする（通常 10rem、編集中 18rem が上限）。Manta は Orca の狭い画面での自動折り畳みを持たないため画面高でも制限する。入力欄直上の重複した実行一覧は後述の追加指定で撤去。
 - npm run build、隔離した一時ホームと模擬セッションで送信キュー4件、入力キー4件が通過。専用 Chromium Headless Shell で実際のキュー JSX とビルド CSS、周囲の模擬要素を使い、1000×860・640×600・520×480 × 長文1件／60件 × 通常／編集の12条件で末尾到達、横あふれなし、会話と入力欄の領域を確認。実アプリ・実アカウントでの配送は未確認。
 - §84 との統合検証。保留中の下書きを残して最初の配送可能な通知から連続分をまとめ、Bot の一時停止解除後にも同じ上限を適用する。Bot は ID で再取得し、派遣 ID による重複排除を維持する。統合ビルドと GUI なしの回帰テスト20件が通過。実アカウントでの確認は未実施。
 
@@ -1967,3 +1975,37 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - 画像 a0e13eb9 の空会話対策。Orca の `use-bot-new-chat-launch.ts` と `bot-chat-tree-overlay.ts` に合わせ、＋を開くだけでは作成せず、閉じた未使用タブはツリーから外す。Manta では作成時に永続レコードが増えるため、連続操作による重複を防ぐ目的で未使用と明記した空タブだけを再利用する。既存の番号付き会話は変更せず、下書き、添付、履歴、セッション、設定、改名がある会話は保護する。本文付き /side・/btw と明示分岐は個別に作成する。
 - 架空データで空タブの再利用・非表示、下書きと添付の切替を専用 Chromium Headless Shell で検証。添付はウィンドウ内で保持し、ディスクへの永続化は行わない。
 - 統合版は幅920pxでホームの送信ボタンが右ペインに隠れるため、入力欄の操作列を折り返し、送信と停止をまとめて右に配置した。専用 Headless Shell で送信ボタンの位置と＋メニューを再検証。統合ビルド、隔離した回帰54件、ホーム・アイテム・サイドの画面検証が通過。実アカウントと OS の IME は未検証。
+
+## 89. OpenCode Go（2026-12-12、部分）
+
+- [利用手順](OPENCODE-GO.md)。Orca の OpenCode ACP、起動環境の整理、v2 の設定フォルダによる指示配布を参照。Manta の物理分離と今回の Go 限定・秘密を保持しない要件から、共有設定のミラーとホストへのキー登録は行わない。CLI 専用の認証手順を既存のログイン欄に表示する。
+- Bot とワーカーで v2 の provider.use を Go に限定し、毎回 session/set_config_option の model の応答が指定値と一致してから送信する。別プロバイダーや既定モデルへの切替を禁止。承認は Ask のみ。ホストの常時許可、コーディネーター承認、起動引数の上書きは使わない。
+- 実機の OpenCode v2.5.1 を一時 HOME/XDG とダミー文字列で検証。別アカウントの未認証、auth list、models、ACP の新規・再開・モデル変更・存在しないモデルの拒否を確認。session/set_model は未実装。実キー、実推論、課金、実アカウントによる確認は行っていない。
+- 模擬 CLI でチャット送受信・停止・履歴再生の抑止・モデル不一致時の送信阻止・承認とワーカーの継続を検証。専用 Chromium Headless Shell の 1280×820 で作成ボタンが画面外に出たため、作成ダイアログに高さ上限とスクロールを追加。ビルド済み画面で Bot 作成・認証案内・モデル切替・送受信を模擬 IPC で確認。
+
+## ホームの追送とワーカー件数（2026-12-12、部分）
+
+- 添付 4e817890・c0e17044 と実キューを照合。親が応答中でも、派遣の開始前や終了後は実行中ワーカー数の条件を満たさず、通常送信が次ターン待ちに入っていた。ローカル Orca 7c0b0db3 の codex-structured-turn-steer と同様、対象ターンを指定し、明示拒否と応答不明を分ける。ローカル Orca の `nativeChatQueueFollowUps: true`、`structuredAgentSessionSendQueues` と `NativeChatComposerActions` に合わせ、ホームの Enter と送信ボタンは親が応答中ならキューに入れる。ワーカー数は判定に使わない。Codex・Claude は応答中に ⌘Enter で追送、空欄なら先頭カードを追送、⌘Shift+Enter なら下書きを保ったまま先頭を追送。待機時は Enter・⌘Enter・送信ボタンで通常送信する。応答中は本文も添付もない場合だけ停止ボタンを表示。再読込時は親の稼働状態を復元し、遅れた受領通知で停止ボタンを復活させない。Codex 起動中はターン ID を待つ。承認には回答しない。追送非対応の ACP と明示拒否では既存のターンを中断せず、順に次ターンへ渡す。
+- Orca の NativeChatQueueHeader、NativeChatQueuedMessageCard を参照し、状態は折り畳めるヘッダーに集約。今すぐ送信と一括送信は同じ受領処理を使う。所有者指定により「すべてまとめて送信」は表示順で1件ずつ送る。本文・添付・履歴を個別に保ち、内部通知と操作開始後の追加分は対象外。受領済みだけを外し、通信結果不明時は再起動後も自動再送を保留。旧 combined 行は過去の記録の復元に限る。
+- Orca のドックは idle も表示できる。Manta は再利用用に終了済みのインスタンスが長く残るため、所有者指定で完了行を入力欄の集計・一覧から除外。履歴・再利用は維持し、失敗、承認・質問・決定待ち、追送待ちは残す。ワーカーのランナーは1タスク1入力のため、直接の追送は作業ツリー準備中・実行中・ゲート待ちにも保存し、解消後に順次起動する。
+- 画像 9ce1d90a の「実行中 N 件」は展開できるドックとして残し、対応待ちと稼働が混在するときも実行中の件数を表示。その直下に重複していた依頼文と停止×を撤去した。管理画面の明示停止、承認、イベントを取りこぼした場合の状態再取得は維持。
+- npm run build、隔離回帰47件（*.test.cjs、worker-progress、worker-wakes。後者は短い一時パスと模擬ソケットで Manta CLI を使用）。専用 Chromium Headless Shell で home-screen.cjs の13項目を確認。実行中4件の表示、ワーカーの有無と親の待機・応答中の送信、承認待ちのまま通常送信・今すぐ・添付付き一括、再読込後の個別表示、ドックと履歴、キューの編集・折り畳みを検証。プロバイダー応答は模擬。実アカウントでの新規配送は未検証。
+
+
+## 90. 承認カード・プロジェクト設定・画面別の閲覧位置（2026-12-12、部分）
+
+- 画像 4b420a15 と Orca の NativeChatApprovalCard を照合。Bot、ワーカー、サイド会話、グループ、パネルで同じカードを使い、コマンド、詳細、常に許可の範囲を分ける。旧 G9 では詳細や拒否の Enter まで許可になったため、自動フォーカスとカード全体の Enter 許可を外した。ホームで拒否理由の入力中は許可と常に許可を無効にする。
+- 画像 b7d5559a と BotProjectBindingGroup を照合（Bot 設定の構成は §91 で更新）。紐付けと秘密情報の許可は Orca の行構成。Manta の共有プロジェクト台帳（§82）に必要な編集、登録、一括取り込み、管理を同じグループに残し、表示名、アイコン、色、基点にラベルを付ける。狭いペインでは縦に並べる。
+- BotSettingsView のルート復帰と use-bot-transcript-follow を参照。画面を切り替えるとスクロール要素を作り直すため、会話ごと、設定の表示先・Bot・ページごとにウィンドウ内で位置を保持（直近200件）。末尾にいた会話は新着に追従する。途中を読んでいる場合は高さの変化を監視して保存位置を復元する。
+- 専用 Chromium Headless Shell と架空データでビルド済み画面を操作。home-screen.cjs で Bot とワーカーの承認、幅920pxでの折り返し、プロジェクト設定、全画面と右ペイン・子ページの復元、ホームの新着と末尾移動を確認。side-screen.cjs で別タブ滞在中の新着後も閲覧位置を確認。実アカウント、OS の IME、グループ・ワーカーの会話位置の実操作は未確認。
+
+## 91. Bot 設定の単一プロジェクト選択（2026-12-12、部分）
+
+- 画像 89c93ead と所有者の指定に合わせ、§82・§90 の Bot 設定から登録フォーム、管理、表示名・アイコン・色の編集、一括取り込みを外した。ホストのプロジェクト設定には残す。Orca の BotProjectBindingGroup の構成に沿い、選択操作はフォルダ選択だけで登録と紐付けを完了するため macOS の単一フォルダ選択に変更。既存の登録処理へ選択したパスを一件だけ渡し、子フォルダは走査しない。
+- 名前・パス・変更・解除・環境変数・Bot 別のシークレット許可を表示。Git の基点は「詳細」でその項目だけを保存する。解除はプロジェクトを削除しない。Orca の handleProjectChange に合わせ、切り替え・解除時には同名シークレットへの許可の持ち越しを防ぐ。同じパスの再選択、キャンセル、登録失敗時には紐付けと許可を維持する。
+- npm run build、隔離回帰53件、専用 Chromium Headless Shell の home-screen.cjs と side-screen.cjs が通過。幅350pxの右ペインと全画面で操作し、登録・再利用・変更・解除、環境変数と基点の保存、共有レコードの保持、ホスト側の表示編集と取り込み導線を確認。フォルダ選択結果はテストで指定し、登録と紐付けは一時ディレクトリで本体の処理を使用。OS のダイアログと実アカウントは未検証。
+
+## 92. 7件の統合検証（2026-12-12、部分）
+
+- #18〜24 の統合で、重複する依頼行を廃止した後も現在と次回の承認先を確認できるよう、展開時のワーカー一覧に表示する。OpenCode Go の承認は所有者限定。会話中の割り込みは対応するエージェントに限る。
+- ビルドと回帰64件、隔離ホームの実 Codex とローカル模擬モデルの起動・再依頼が通過。長い専用ツリー名でも Unix ソケットを開けるようテスト用ホームを短い一時パスに分離した。専用 Headless Shell でホーム、サイド会話、OpenCode Go の操作と画像を確認。実契約の推論、実アカウントでの配送、OS の IME は未確認。

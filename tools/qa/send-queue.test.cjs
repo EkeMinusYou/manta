@@ -26,7 +26,7 @@ function fixture(name) {
   return { manager, bot, sent, state, finish, events, persisted: () => loadSendQueue(name).items }
 }
 
-test('only owner slots are visible, editable, reorderable and combinable', () => {
+test('only owner slots are visible, editable, reorderable and deliverable', () => {
   const { manager: m, bot, events, state, persisted, sent, finish } = fixture('mixed')
   state.busy = true
   m.send(bot, '[Manta: worker typed by owner]')
@@ -50,9 +50,9 @@ test('only owner slots are visible, editable, reorderable and combinable', () =>
   assert.equal(persisted()[1].id, hidden.id)
   m.sendAllQueued(bot)
   assert.deepEqual(persisted(), state.queue)
-  assert.deepEqual(events.at(-1).items.map(x => x.text), ['second\n\nedited'])
+  assert.deepEqual(events.at(-1).items.map(x => x.text), ['second', 'edited'])
   for (let i = 0; i < 7; i++) finish()
-  assert.deepEqual(sent, ['second\n\nedited', 'report', 'item', 'schedule', 'host', 'continue'])
+  assert.deepEqual(sent, ['second', 'report', 'edited', 'item', 'schedule', 'host', 'continue'])
   assert.deepEqual(persisted(), [])
 })
 

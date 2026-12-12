@@ -1,3 +1,5 @@
+import { GO_MISSING, goLoginCommand } from './opencode-go'
+import { invalidateAccountModels } from './model-resolution'
 import { t } from './i18n'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { shell } from 'electron'
@@ -48,12 +50,14 @@ const LOGIN_ARGS: Record<AgentKind, string[]> = {
   // stdin. (Bare `agy`, the TUI, still needs a TTY — bubbletea fails
   // with "could not open TTY: open /dev/tty" — but it is never used
   // for login.)
+  'opencode-go': [],
   antigravity: ['acp', '--login']
 }
 
 const AGENT_LABEL: Record<AgentKind, string> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
+  'opencode-go': 'OpenCode Go',
   antigravity: 'Antigravity'
 }
 
@@ -67,6 +71,7 @@ const AGENT_LABEL: Record<AgentKind, string> = {
 export const LOGIN_DEADLINE_MS: Record<AgentKind, number> = {
   'claude-code': 600_000,
   codex: 180_000,
+  'opencode-go': 0,
   antigravity: 300_000
 }
 
@@ -122,6 +127,8 @@ export function isSignInUrl(provider: AgentKind, url: string): boolean {
         return false
       }
     }
+    case 'opencode-go':
+      return false
     case 'antigravity': {
       if (parsed.origin !== 'https://accounts.google.com') return false
       if (parsed.pathname !== '/o/oauth2/auth' && parsed.pathname !== '/o/oauth2/v2/auth') {
@@ -283,6 +290,19 @@ export class LoginManager {
   start(target: LoginTarget, options?: { linkOnly?: boolean }): void {
     const key = loginKey(target)
     if (this.processes.has(key) || this.preparing.has(key)) return
+    if (target.provider === 'opencode-go') {
+      const binary = resolveAgentBinary(target.provider)
+      void getLoginStatus(target.provider, target.name).then(status => {
+        if (this.disposed) return
+        invalidateAccountModels(target.provider, target.name)
+        if (status.loggedIn) markAccountAuthenticated(target.provider, target.name)
+        this.emit(target, {
+          type: 'done', ok: status.loggedIn, status,
+          message: binary ? goLoginCommand(accountDir(target.provider, target.name), binary) : t(GO_MISSING)
+        })
+      })
+      return
+    }
     if (options?.linkOnly) this.linkOnly.add(key)
     // An agy account on an alternative sign-in method (batch L, F9)
     // has no browser flow to run: the API key is pasted in the panel

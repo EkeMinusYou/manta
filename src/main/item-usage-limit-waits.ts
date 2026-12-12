@@ -46,6 +46,7 @@ import type { DispatchSummary } from './workers'
 const AGENT_LABELS = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
+  'opencode-go': 'OpenCode Go',
   antigravity: 'Antigravity'
 } as const
 

@@ -13,6 +13,7 @@ import {
 const BINARY_NAMES: Record<AgentKind, string[]> = {
   'claude-code': ['claude'],
   codex: ['codex'],
+  'opencode-go': ['opencode'],
   antigravity: ['agy']
 }
 
@@ -113,6 +114,7 @@ export interface AgentAvailability {
 const INSTALL_COMMANDS: Record<AgentKind, string> = {
   'claude-code': 'curl -fsSL https://claude.ai/install.sh | bash',
   codex: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
+  'opencode-go': 'brew install opencode-v2',
   antigravity: 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
 }
 

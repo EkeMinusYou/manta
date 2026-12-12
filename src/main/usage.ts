@@ -1367,6 +1367,11 @@ export async function getAccountUsage(
     }
     return claudeUsage(provider, account)
   }
+  if (provider === 'opencode-go') {
+    return { provider, account, readAt: new Date().toISOString(), source: 'unavailable',
+      windows: [], plan: null, resetCredits: null, resetCreditExpiresAt: null,
+      creditBalance: null, spendBalance: null, error: null }
+  }
   if (provider === 'antigravity') {
     const key = accountKey(provider, account)
     const hit = cache.get(key)

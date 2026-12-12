@@ -114,6 +114,8 @@ export function latestReleaseUrl(kind: AgentKind): string {
       return 'https://downloads.claude.ai/claude-code-releases/latest'
     case 'codex':
       return 'https://api.github.com/repos/openai/codex/releases/latest'
+    case 'opencode-go':
+      return 'https://formulae.brew.sh/api/formula/opencode-v2.json'
     case 'antigravity': {
       const cpu = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'amd64' : null
       const os =
@@ -140,7 +142,7 @@ function parseLatest(kind: AgentKind, body: string): string | null {
       const version = tag.startsWith('rust-v') ? tag.slice('rust-v'.length) : ''
       return /^\d+\.\d+\.\d+$/.test(version) ? version : null
     }
-    const version = parsed['version']
+    const version = kind === 'opencode-go' ? (parsed['versions'] as { stable?: string })?.stable : parsed['version']
     return typeof version === 'string' && VERSION_RE.test(version) ? version : null
   } catch {
     return null
@@ -246,6 +248,8 @@ export function cliUpdatePlan(kind: AgentKind, installed: string | null): CliUpd
         command: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'
       }
     }
+    case 'opencode-go':
+      return { runnable: false, command: 'brew upgrade opencode-v2' }
     case 'antigravity':
       return { runnable: true, args: ['update'] }
   }

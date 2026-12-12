@@ -19,11 +19,15 @@ process.env.MANTA_HOME = process.env.HOME = fake
 const load = require('jiti').createJiti(__filename, {fsCache:false})
 const {SessionManager} = load('../../src/main/sessions.ts')
 const {loadHomeHistory, appendJournal} = load('../../src/main/journal.ts')
+const projects=load('../../src/main/projects.ts')
+const {updateBotBoundProject}=load('../../src/main/bots.ts')
 const name = 'Studio'
 const bot = {id:'b1',name,folder:name,agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,
   avatar:null, purpose:'検証用の会話', latestLine:null, paused:false, firstRun:false, createdAt:new Date().toISOString(),
   workers:[],tools:[],boundProject:null,disabledSkills:[],skillProjects:[],notifications:{},permissionMode:'ask',model:null,effort:null}
 fs.mkdirSync(join(fake,'bots',name),{recursive:true})
+const {getBotById,updateBotWorkerLimit}=load('../../src/main/bots.ts')
+fs.writeFileSync(join(fake,'bots',name,'bot.json'), JSON.stringify(bot))
 const title='配色の確認'
 const items = [title,'操作の確認','最終レビュー'].map((label,i)=>({
   uid:'item-'+i,number:i+1,title:label,version:1,group:'working',status:'working',description:'見出しと本文のコントラストを確認してください。\n\n変更点はコメントで共有します。',
@@ -37,30 +41,59 @@ const tasks = ['一覧の表示を点検','一覧の表示を点検','別件の�
 }))
 for(const task of tasks.slice(0,3))appendJournal(name,{role:'worker',dispatchId:task.id,text:task.task,at:task.createdAt})
 appendJournal(name,{role:'assistant',text:'表示を確認します。',at:stamp(7)})
-const events=[],sent=[],calls=[]
+const {stageAttachmentData}=load('../../src/main/attachments.ts')
+const photo=stageAttachmentData(name,'デザイン案.png',Buffer.from('image'))
+const events=[],sent=[],calls=[],inputs=[]
 const manager=new SessionManager((_,e)=>events.push(e))
 const state=manager.stateFor(bot)
-const session=manager.createSession(bot,()=>{})
+const session=manager.createSession(bot,event=>events.push(event))
 manager.sessions.set(name,session)
 Object.assign(session,{turnActive:true,turnSettled:false,turnId:'active',threadId:'thread',
-  peer:{call:async(method,params)=>{assert.equal(method,'turn/steer');sent.push(params.input[0].text);await new Promise(r=>setTimeout(r,170))}},
+  peer:{call:async(method,params)=>{assert.equal(method,'turn/steer');inputs.push(params.input);sent.push(params.input[0].text);await new Promise(r=>setTimeout(r,170))}},
   send:text=>sent.push(text),stop:()=>assert.fail('unexpected stop'),interruptTurn:()=>assert.fail('unexpected interrupt')})
 const report='[Manta: worker "default" done] Read: ./manta orchestration worker-read --worker w1 --task t1'
-function mocks({bot,tasks,items,width}){
+function mocks({bot,tasks,items,width,photo}){
   const handlers={}
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})
+  window.workerPrompt=prompt=>handlers.onWorkerPrompt({prompt:{...prompt,botName:bot.name}})
   const surface={items,corruptCount:0}
   window.calls=[]
-  const data={listBots:[bot],listAccounts:[],listDispatches:tasks,listItems:surface,getBotsEnabled:true,
+  const data={listBots:[bot],listAccounts:[],listDispatches:tasks,
+    listWorkers:tasks.slice(1).map(lastTask=>({...lastTask,id:lastTask.workerId,lastTask,
+      updatedAt:lastTask.createdAt,chat:{kind:'home'},status:lastTask.status==='running'?'running':'idle'})),listItems:surface,getBotsEnabled:true,
     getPanelWidth:width,getSidebarWidth:220,getLanguage:{language:'ja',locale:'ja'},getChatPermission:'ask',
     getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getPermissionRules:[],getBotMemory:null,getMemoryUpkeep:null,getLookAround:null,
     getAgentAvailability:{available:true},getBotAvatarData:null,
-    pickAttachments:[{name:'デザイン案.png',path:'/demo/design.png',mimeType:'image/png'}]}
+    pickAttachments:[photo]}
+  const running=tasks.at(-1)
+  let active='ask', next='ask'
+  window.startNext=()=>{active=next;handlers.onWorkerEvent({botName:bot.name,dispatch:running})}
   const api={
+    pickFolder:async()=>window.folderChoice??null,
+    listProjects:()=>window.backend('projects',[]),
+    importProjects:paths=>window.backend('import',paths),
+    async setBotBoundProject(target,ref){
+      const updated=await window.backend('bind',[target,ref])
+      Object.assign(bot,updated)
+      return bot
+    },
+    async updateProject(ref,patch){
+      const updated=await window.backend('update',[ref,patch])
+      if(bot.boundProjectRef===ref)bot.boundProject=updated
+      return updated
+    },
+    getOrchestrationSettings:async()=>({maxWorkerDepth:6}),
+    listBots:async()=>[{...bot,...await window.backend('limits',[])}],
+    setBotWorkerLimit:(...args)=>window.backend('limit',args),
+    listWorkers:async()=>data.listWorkers.map(w=>w.id===running?.workerId?{...w,approvalMode:{active,next}}:w),
+    readWorker:async(_,id)=>({worker:(await api.listWorkers()).find(w=>w.id===id),tasks:tasks.filter(t=>t.workerId===id)}),
+    setSessionPermissionMode:async(_,choice)=>{next=choice;return active},
+    clearSessionPermissionMode:async()=>{next='ask';return active},
     dispatchProgress:async(_,id)=>tasks.find(t=>t.id===id),
     showItem:async(_,id)=>({item:items.find(i=>i.uid===id),events:[]}),
     getHistory:()=>window.backend('history',[]),
-    sendMessage:(_,text,atts,queue)=>window.backend('send',[text,queue]),
+    sendMessage:(_,text,atts,queue)=>window.backend('send',[text,queue,atts]),
+    steerQueued:(_,id)=>window.backend('now',[id]),
     sendAllQueued:(_,ids)=>window.backend('all',ids),
     editQueued:(_,id,text)=>window.backend('edit',[id,text])
   }
@@ -97,7 +130,7 @@ async function run(){
    await page.screenshot({path:join(out,label+'.png'),animations:'disabled'})
  }
  const flush=async()=>{for(const e of events.splice(0)) await page.evaluate(event=>window.emit(event),e)}
- async function open(width,height){
+ async function open(width,height,dispatches=tasks){
    if(page)await page.close()
    page=await browser.newPage({viewport:{width:1280,height},colorScheme:'dark',locale:'ja-JP'})
    page.setDefaultTimeout(2800)
@@ -109,12 +142,33 @@ async function run(){
      return route.fulfill({path:file})
    })
    await page.exposeFunction('backend',async(action,args)=>{
+     if(action==='limit'){updateBotWorkerLimit(...args);return}
+     if(action==='limits'){
+       const {maxConcurrentWorkers,maxWorkerDepth}=getBotById(bot.id)
+       return {maxConcurrentWorkers,maxWorkerDepth}
+     }
+     if(action==='projects')return projects.listProjects().map(project=>({
+       ...project,referencingBots:projects.referencingBots(project.name)
+     }))
+     if(action==='import'){
+       assert.equal(args.length,1)
+       assert.ok(args[0].startsWith(fake+'/'))
+       return projects.importProjects(args)
+     }
+     if(action==='bind'){
+       assert.equal(args[0],name)
+       const updated=updateBotBoundProject(...args)
+       return {boundProjectRef:updated.boundProject,boundProject:projects.resolveBoundProject(updated),
+         boundProjectSecretGrants:updated.boundProjectSecretGrants}
+     }
+     if(action==='update')return projects.projectRefOf(projects.updateProject(...args))
      if(action==='history')return loadHomeHistory(name)
      calls.push([action,args])
      if(action==='send'){
-       if(args[1])manager.send(bot,args[0])
-       else await manager.sendWhileWorkerRuns(bot,args[0])
+       if(args[1])manager.send(bot,args[0],{attachments:args[2]})
+       else await manager.sendOwnerMessage(bot,args[0],args[2])
      }
+     if(action==='now')await manager.steerQueued(bot,args[0])
      if(action==='edit')manager.editQueued(bot,...args)
      if(action==='all'){
        const result=manager.sendAllQueued(bot,args)
@@ -123,7 +177,7 @@ async function run(){
      }
      await flush()
    })
-   await page.addInitScript(mocks,{bot,tasks,items,width})
+   await page.addInitScript(mocks,{bot,tasks:dispatches,items,width,photo})
    await page.goto('https://manta.invalid/index.html')
    await page.locator('.composer textarea').first().waitFor()
    await page.waitForTimeout(320)
@@ -133,14 +187,254 @@ async function run(){
    await shot('01-home')
 
    await tests({open,shot,check,flush,getPage:()=>page})
+   await check("approval-settings",()=>approvalAndSettings({open,shot,getPage:()=>page}))
  }finally{
 
    await browser.close()
  }
  assert.deepEqual(errors,[])
 }
+async function approvalAndSettings({open,shot,getPage}){
+ const sharedPath=join(fake,'long-path-'.repeat(10),'existing')
+ const otherPath=join(fake,'new-folder')
+ fs.mkdirSync(sharedPath,{recursive:true})
+ fs.mkdirSync(otherPath)
+ const project=projects.createProject({path:sharedPath,displayName:'Manta Studio'})
+ const projectFile=join(projects.projectDir(project.name),'project.json')
+ const shared={...project,kind:'git',icon:'star',color:'#123456',env:{LANGUAGE:'ja'},
+   secrets:[{name:'DEMO',keychainService:'demo'}],worktreeBaseRef:'main'}
+ fs.writeFileSync(projectFile,JSON.stringify(shared))
+ const botFile=join(fake,'bots',name,'bot.json')
+ bot.boundProjectRef=project.name
+ bot.boundProjectSecretGrants=['DEMO']
+ fs.writeFileSync(botFile,JSON.stringify({...bot,boundProject:project.name}))
+ bot.boundProject=projects.projectRefOf(shared)
+ await open(350,680)
+ const p=getPage()
+ const button=(root,name)=>root.getByRole('button',{name,exact:true})
+ const wait=()=>p.waitForTimeout(140)
+ const top=el=>el.evaluate(e=>e.scrollTop)
+ const scroll=async(el,y)=>{
+   await el.evaluate((e,y)=>e.scrollTop=y,y)
+   await wait()
+   assert.equal(await top(el),y)
+ }
+ const line=()=>p.evaluate(()=>window.emit({type:'text',text:'\n\n確認用のメッセージです。'.repeat(30)}))
+ const transcript=p.locator('.chat-appearance .scrollbar-sleek.h-full.overflow-y-auto').first()
+ const atEnd=async()=>{await wait();assert.ok(await transcript.evaluate(e=>e.scrollHeight>e.clientHeight&&e.scrollHeight-e.clientHeight-e.scrollTop<4))}
+ await line()
+ await atEnd()
+ const request={type:'approval_request',requestId:'bot-1',toolName:'Bash',summary:'echo '+ 'abcdef'.repeat(48),detail:'{"command":"echo demo"}',alwaysAllowLabel:'echo *'}
+ const input=p.locator('.composer textarea').first()
+ await input.focus()
+ await p.evaluate(q=>window.emit(q),request)
+ const card=p.locator('.chat-appearance .approval-panel').first()
+ await card.waitFor()
+ assert.ok(await input.evaluate(el=>el===document.activeElement))
+ await p.setViewportSize({width:920,height:680})
+ await atEnd()
+ await button(card,'許可').press('Shift+Enter')
+ await button(card,'詳細').press('Enter')
+ await card.getByText(request.detail).waitFor()
+ assert.ok(await card.evaluate(e=>e.scrollWidth<=e.clientWidth))
+ await shot('approval-narrow')
+ const reason=card.getByRole('textbox')
+ await reason.fill('保留')
+ await reason.press('Enter')
+ assert.ok(await button(card,'許可').isDisabled())
+ await reason.press('Escape')
+ assert.equal(await reason.inputValue(),'')
+ await reason.fill('保留')
+ await button(card,'拒否').press('Enter')
+ await p.evaluate(q=>window.workerPrompt({...q,kind:'approval',requestId:'worker-1',workerName:'default'}),request)
+ await button(card,'詳細').press('Enter')
+ await button(card,'常に許可').press('Enter')
+ await p.evaluate(q=>window.emit({...q,requestId:'bot-2',summary:"/opt/homebrew/bin/zsh -lc 'opencode --version'",alwaysAllowLabel:undefined}),request)
+ await atEnd()
+ assert.equal(await button(card,'常に許可').count(),0)
+ await shot('approval-short')
+ await button(card,'許可').click()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0].startsWith('respond')).map(c=>c.slice(2,5))),[
+   ['bot-1','deny','保留'],['worker-1','allow_always'],['bot-2','allow',undefined]
+ ])
+ await p.setViewportSize({width:1280,height:680})
+ await wait()
+ await scroll(transcript,172)
+ await p.locator('[data-bot-panel-gear]').click()
+ const panel=p.locator('[data-bot-settings-view=panel] [data-settings-screen=root]')
+ const field=root=>root.getByLabel('ワークツリーの基点',{exact:true})
+ const group=root=>root.locator('section').filter({has: p.getByRole('heading',{name:'プロジェクト',exact:true})})
+ const projectPanel=group(panel)
+ const choose=async(path,label='変更')=>{
+   await p.evaluate(path=>window.folderChoice=path,path)
+   await button(projectPanel,label).click()
+   await wait()
+ }
+ const grantNames=()=>JSON.parse(fs.readFileSync(botFile)).boundProjectSecretGrants
+ await projectPanel.scrollIntoViewIfNeeded()
+ await wait()
+ assert.ok(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth))
+ await projectPanel.getByText(sharedPath,{exact:true}).waitFor()
+ await projectPanel.getByText('Manta Studio',{exact:true}).waitFor()
+ assert.doesNotMatch(await projectPanel.innerText(),/登録|取り込む|管理|アイコン|表示名/)
+ assert.ok(await field(panel).isHidden())
+ await shot('project-panel')
+ await choose(null)
+ await choose(sharedPath)
+ assert.deepEqual(grantNames(),['DEMO'])
+ assert.equal(await p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotBoundProject').length),0)
+ await choose(join(fake,'missing'))
+ await projectPanel.getByRole('alert').waitFor()
+ assert.deepEqual(grantNames(),['DEMO'])
+ await choose(otherPath)
+ await projectPanel.getByText(otherPath,{exact:true}).waitFor()
+ assert.deepEqual(grantNames(),[])
+ assert.equal(projects.listProjects().length,2)
+ assert.equal(await projectPanel.locator('details').count(),0)
+ await button(projectPanel,'解除').click()
+ await button(projectPanel,'フォルダーを選ぶ').waitFor()
+ assert.equal(JSON.parse(fs.readFileSync(botFile)).boundProject,null)
+ await shot('project-empty')
+ await choose(sharedPath,'フォルダーを選ぶ')
+ await projectPanel.getByText(sharedPath,{exact:true}).waitFor()
+ assert.equal(projects.listProjects().length,2)
+ assert.equal(fs.readFileSync(projectFile,'utf8'),JSON.stringify(shared))
+ await projectPanel.getByRole('button',{name:/編集/}).click()
+ await button(projectPanel,'環境変数を追加').click()
+ await button(projectPanel,'シークレットを追加').click()
+ assert.ok(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth))
+ await button(projectPanel,'閉じる').click()
+ await projectPanel.getByRole('button',{name:/編集/}).click()
+ await projectPanel.getByPlaceholder('値',{exact:true}).fill('en')
+ await button(projectPanel,'保存').click()
+ await projectPanel.getByRole('button',{name:/編集/}).waitFor()
+ shared.env.LANGUAGE='en'
+ assert.deepEqual(projects.getProject(project.name),shared)
+ await p.setViewportSize({width:1280,height:420})
+ await panel.locator('[data-settings-page=agent]').first().click()
+ const panelTop=await p.evaluate(()=>document.querySelector('[data-settings-screen=agent]')?.scrollTop)
+ assert.equal(panelTop,0)
+ await p.locator('[data-bot-settings-back]').click()
+ await panel.waitFor()
+ await panel.locator('[data-settings-page=workers]').click()
+ const workers=p.locator('[data-bot-settings-view=panel] [data-settings-screen=workers]')
+ await scroll(workers,95)
+ await p.locator('[data-bot-settings-back]').click()
+ await panel.locator('[data-settings-page=workers]').click()
+ await wait()
+ assert.equal(await top(workers),95)
+ await p.locator('[data-bot-settings-back]').click()
+ await p.setViewportSize({width:1280,height:680})
+ await scroll(panel,221)
+ await button(p,'設定').first().click()
+ const nav=p.locator('.settings-view-shell aside')
+ const goBot=()=>nav.getByText(name,{exact:true}).click()
+ await goBot()
+ const shell=p.locator('[data-settings-scroll]')
+ const projectPage=group(shell)
+ await projectPage.scrollIntoViewIfNeeded()
+ await wait()
+ await shot('project-wide')
+ await projectPage.locator('summary').click()
+ assert.equal(await field(shell).inputValue(),'main')
+ await field(shell).fill('release')
+ await shot('project-details')
+ await button(projectPage,'保存').click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{worktreeBaseRef:'release'}])
+ assert.deepEqual(projects.getProject(project.name),{...shared,worktreeBaseRef:'release'})
+ await scroll(shell,304)
+ await button(nav,'プロジェクト').click()
+ await wait()
+ assert.equal(await top(shell),0)
+ await button(shell,'フォルダから取り込む').waitFor()
+ const hostRow=shell.locator('div[data-inset-row]').filter({has:field(p)}).first()
+ await hostRow.getByLabel('プロジェクトの色').fill('#22cc88')
+ assert.ok(await button(hostRow,'表示を保存').isEnabled())
+ await goBot()
+ await wait()
+ assert.equal(await top(shell),304)
+ await button(nav,'チャットに戻る').click()
+ await wait()
+ assert.equal(await top(transcript),172)
+ assert.equal(await top(panel),221)
+ await line()
+ await wait()
+ assert.equal(await top(transcript),172)
+ await button(p,'最新のメッセージへ').click()
+ await atEnd()
+ await button(p,'設定').first().click()
+ await line()
+ await button(nav,'チャットに戻る').click()
+ await atEnd()
+ await line()
+ await atEnd()
+ console.log('PASS approval actions, project settings, scroll restoration and follow')
+}
 async function tests({open,shot,check,flush,getPage}){
  const page=getPage()
+ await check('worker-limits',async()=>{
+   const screen=page.locator('[data-settings-screen=workers]')
+   const concurrent=screen.getByLabel('最大同時実行数')
+   const depth=screen.getByLabel('ワーカーの最大の深さ')
+   async function settings(){
+     await page.locator('[data-bot-panel-gear]').click()
+     await page.locator('[data-settings-page=workers]').click()
+     await depth.waitFor()
+   }
+   await settings()
+   assert.equal(await concurrent.getAttribute('placeholder'),'4')
+   assert.equal(await depth.getAttribute('placeholder'),'6')
+   assert.match(await screen.innerText(),/直下を1/)
+   await concurrent.fill('20')
+   await concurrent.press('Enter')
+   await depth.fill('2')
+   await depth.press('Tab')
+   await page.waitForTimeout(150)
+   assert.equal(getBotById(bot.id).maxConcurrentWorkers,16)
+   assert.equal(getBotById(bot.id).maxWorkerDepth,2)
+   await shot('worker-limits')
+   await page.reload()
+   await settings()
+   assert.equal(await concurrent.inputValue(),'16')
+   assert.equal(await depth.inputValue(),'2')
+   await depth.fill('1.5')
+   await depth.press('Tab')
+   assert.equal(await depth.inputValue(),'2')
+   await concurrent.fill('')
+   await concurrent.press('Tab')
+   await page.waitForTimeout(100)
+   assert.equal(getBotById(bot.id).maxConcurrentWorkers,undefined)
+   assert.equal(getBotById(bot.id).maxWorkerDepth,2)
+   await depth.fill('')
+   await depth.press('Tab')
+   await page.waitForTimeout(100)
+   assert.equal(getBotById(bot.id).maxWorkerDepth,undefined)
+   await page.reload()
+   await page.locator('.composer textarea').first().waitFor()
+ })
+ await check('worker-mode',async()=>{
+   const mode=page.locator('.worker-dock-row [role=status]')
+   for(const [from,to] of [['Ask for approval','Approve for me'],['Approve for me','Ask for approval']]){
+     await page.evaluate(()=>window.emit({type:'user_message',text:'切替テスト'}))
+     await page.locator('.permission-chip').click()
+     await page.getByRole('menuitemradio',{name:new RegExp(to)}).click()
+     await page.locator('[data-worker-dock-pill]').click()
+     await mode.getByText('次のターンから：'+to).waitFor()
+     assert((await mode.innerText()).includes('現在の承認：'+from))
+     assert(await mode.evaluate(el=>el.scrollWidth<=el.clientWidth))
+     await page.locator('.composer [role=status]').getByText('次のターンから：'+to).waitFor()
+     await shot('worker-mode-'+to.split(' ')[0])
+     await page.evaluate(()=>window.emit({type:'turn_end'}))
+     await page.locator('.composer [role=status]').waitFor({state:'hidden'})
+     await page.evaluate(()=>window.startNext())
+     await mode.getByText('次のターンから：'+to).waitFor({state:'hidden'})
+     assert.equal(await mode.innerText(),'現在の承認：'+to)
+     await mode.click()
+     await page.locator('.worker-view').getByText('現在の承認：'+to).waitFor()
+     await page.locator('.worker-view').getByLabel('ホームに戻る').click()
+   }
+ })
  await check('warning',async()=>{
    const bad=page.locator('[data-dispatch-id=d0]')
    assert.match(await bad.innerText(),/後続の依頼は成功/)
@@ -176,11 +470,20 @@ async function tests({open,shot,check,flush,getPage}){
    assert(height>min && total>height)
    await shot('05-grow')
    await field.fill('手入力🙂')
-   await field.press('Control+b')
-   assert.equal(await field.inputValue(),'手入力')
+   const nativeB=async()=>{
+     assert(await field.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',
+       {key:'b',ctrlKey:true,bubbles:true,cancelable:true}))))
+     await field.press('Control+b')
+     assert.equal(await field.inputValue(),'手入力🙂')
+   }
+   await nativeB()
    await field.selectText()
-   await field.press('Control+b')
-   assert.equal(await field.inputValue(),'**手入力**')
+   await nativeB()
+   await field.selectText()
+   const before=await field.boundingBox()
+   await field.press('Meta+b')
+   assert.equal(await field.inputValue(),'**手入力🙂**')
+   assert.equal((await field.boundingBox()).x,before.x)
    await field.fill('')
    assert.equal(await field.evaluate(el=>el.clientHeight),min)
    await field.fill('変換中')
@@ -193,21 +496,46 @@ async function tests({open,shot,check,flush,getPage}){
    assert.equal(calls.length,0)
    console.log({min,height,total})
  })
+ const approval=session.handleCommandApproval({itemId:'check', command:'pwd'})
+ await flush()
  await check('manual',async()=>{
+   await page.locator('.approval-panel').waitFor()
    await field.fill('手入力の確認です。')
-   await field.press('Enter')
+   await field.press('Meta+Enter')
    await page.locator('.message-steered').first().waitFor()
    assert.equal(sent.at(-1),'手入力の確認です。')
-   await field.fill('添付の順番を保ってください')
-   await page.locator('.composer button[title="送信"]').click()
+   await page.locator('.composer button[title="停止"]').waitFor()
+   await field.fill('送信ボタンの確認')
+   assert.equal(await page.locator('.composer button[title="停止"]').count(),0)
+   await page.locator('.composer button[title="送信"]').dblclick()
+   await page.locator('.queued-row').waitFor()
+   assert.equal(state.queue.length,1)
+   assert.equal(state.queue[0].text,'送信ボタンの確認')
+   assert.equal(await page.evaluate(()=>window.calls.filter(([k])=>k==='stopTurn').length),0)
+   await field.press('Meta+Enter')
    await page.waitForFunction(()=>document.querySelectorAll('.message-steered').length===2)
-   assert.equal(sent.at(-1),'添付の順番を保ってください')
+   assert.equal(sent.at(-1),'送信ボタンの確認')
    await shot('06-owner')
+ })
+ await check('dock-and-send-now',async()=>{
+   const dock=page.locator('[data-worker-dock-pill]')
+   assert.match(await dock.innerText(),/1 件の対応待ち.*実行中 1 件/)
+   await dock.click()
+   assert.equal(await page.locator('.worker-dock-row').count(),2)
+   await shot('06-roster')
+   await dock.click()
+   assert.equal(await page.locator('.background-strip').count(),0)
+   await field.fill('個別に送信')
+   await field.press('Enter')
+   await page.locator('.queued-steer').click()
+   await page.locator('.queued-bar').waitFor({state:'detached'})
+   assert.equal(sent.at(-1),'個別に送信')
  })
  await check('batch',async()=>{
    for(const text of ['一つ目','二つ目']){
+     if(text==='一つ目')await page.locator('.composer .attach-button').click()
      await field.fill(text)
-     await field.press('Meta+Enter')
+     await field.press('Enter')
      if(text==='一つ目')manager.send(bot,'非表示の通知',{worker:{id:'w3',name:'default',taskId:'t3'}})
    }
    await page.waitForFunction(()=>document.querySelectorAll('.queued-row').length===2)
@@ -217,24 +545,102 @@ async function tests({open,shot,check,flush,getPage}){
    await page.locator('.queued-edit').fill('修正した一つ目')
    await page.locator('.queued-bar').getByText('保存',{exact:true}).click()
    await page.locator('.queued-edit').waitFor({state:'detached'})
+   const fold=page.locator('.queued-bar [aria-expanded]')
+   await fold.click()
+   assert(await page.locator('.queued-list').isHidden())
+   await fold.click()
    await shot('07-queue')
    await all.click()
    await page.locator('.queued-bar').waitFor({state:'detached'})
-   assert.equal(sent.at(-1),'修正した一つ目\n\n二つ目')
+   assert.match(sent.at(-2),/^修正した一つ目/)
+   assert.equal(inputs.at(-2)[1].path,photo.path)
+   assert.equal(sent.at(-1),'二つ目')
+   assert.equal(inputs.at(-1).length,1)
+   assert.equal(await page.locator('.message-steered').count(),5)
    assert.deepEqual(state.queue.map(i=>i.text),['非表示の通知'])
    assert.equal(calls.filter(c=>c[0]==='all').length,1)
-   await shot('08-combined')
+   assert.equal(session.pendingApprovals.size,1)
+   assert(await page.locator('.approval-panel').isVisible())
+   await shot('08-individual')
+   session.respondApproval('codex-a-1','deny')
+   await approval
+   await flush()
  })
  await check('reload',async()=>{
    await page.reload()
    await page.locator(notices).waitFor()
    assert.equal(await page.locator(notices).count(),1)
-   assert.equal(await page.locator('.message-steered').count(),3)
+   assert.equal(await page.locator('.message-steered').count(),5)
+   manager.syncQueue(bot)
+   await flush()
+   await page.locator('.composer button[title="停止"]').waitFor()
    await shot('09-reload')
    await page.locator(notices+' button').press('Enter')
    assert.match(await page.locator(notices).innerText(),/second internal report/)
    await page.locator(notices+' button').press('Enter')
    await page.locator(notices).getByText(report,{exact:false}).waitFor({state:'hidden'})
+ })
+ await check('running-count',async()=>{
+   const running=Array.from({length:4},(_,i)=>({...tasks[3],id:'job'+i,workerId:'worker'+i}))
+   await open(350,800,[tasks[1],...running])
+   const p=getPage()
+   const dock=p.locator('[data-worker-dock-pill]')
+   assert.match(await dock.innerText(),/実行中 4 件/)
+   assert.equal(await p.locator('.background-strip').count(),0)
+   await shot('10-running-count')
+   await dock.click()
+   assert.equal(await p.locator('.worker-dock-row').count(),4)
+   await dock.click()
+ })
+ await check('idle-send',async()=>{
+   const p=getPage()
+   const input=p.locator('.composer textarea').first()
+   state.busy=false
+   manager.dispatchNext(name)
+   await flush()
+   for (const action of ['Enter','Meta+Enter','button']) {
+     state.busy=false
+     await p.evaluate(()=>window.emit({type:'turn_end'}))
+     await input.fill('idle '+action)
+     if(action==='button')await p.locator('.composer button[title="送信"]').click()
+     else await input.press(action)
+     await p.locator('.composer button[title="停止"]').waitFor()
+     assert.equal(sent.at(-1),'idle '+action)
+     assert.equal(state.queue.length,0)
+   }
+   await p.evaluate(()=>window.emit({type:'turn_end'}))
+   await p.evaluate(()=>window.emit({type:'user_message',text:'遅延した受領',steered:true}))
+   await p.locator('.composer button[title="送信"]').waitFor()
+ })
+ await check('no-workers',async()=>{
+   await open(350,800,[])
+   const p=getPage()
+   const input=p.locator('.composer textarea').first()
+   assert.equal(await p.locator('[data-worker-dock-pill]').count(),0)
+   manager.syncQueue(bot)
+   await flush()
+   await input.fill('ワーカーなし')
+   await input.press('Enter')
+   await p.locator('.queued-row').waitFor()
+   assert.equal(state.queue[0].text,'ワーカーなし')
+   await input.fill('先に送信')
+   await input.press('Meta+Shift+Enter')
+   await p.locator('.queued-row').waitFor({state:'detached'})
+   assert.equal(sent.at(-1),'ワーカーなし')
+   assert.equal(await input.inputValue(),'先に送信')
+   await p.keyboard.down('Meta')
+   try {
+     await p.locator('.composer button[title="今すぐ送信"]').click()
+   } finally { await p.keyboard.up('Meta') }
+   await p.locator('.composer button[title="停止"]').waitFor()
+   assert.equal(sent.at(-1),'先に送信')
+   await p.locator('.composer .attach-button').click()
+   await p.locator('.composer button[title="送信"]').click()
+   await p.locator('.queued-row').waitFor()
+   assert.equal(state.queue[0].attachments[0].path,photo.path)
+   await input.press('Meta+Enter')
+   await p.locator('.queued-row').waitFor({state:'detached'})
+   assert.equal(inputs.at(-1)[1].path,photo.path)
  })
  for(const [label,width,height] of [['normal',560,850],['narrow',240,720],['short',350,480]]){
    await check(label,async()=>{
