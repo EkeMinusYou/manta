@@ -1,17 +1,9 @@
 // Run after npm run build. Only the dedicated Playwright Chromium headless shell is allowed.
-// Set PLAYWRIGHT_CORE and HEADLESS_SHELL for installations outside the macOS Playwright cache.
 const fs = require('node:fs')
-const { join, resolve, basename } = require('node:path')
-const { homedir, tmpdir } = require('node:os')
+const { join, resolve } = require('node:path')
+const { tmpdir } = require('node:os')
 const assert = require('node:assert/strict')
-const cache = join(homedir(), 'Library/Caches/ms-playwright')
-const shell = process.env.HEADLESS_SHELL || join(cache, 'chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell')
-assert.equal(basename(fs.realpathSync(shell)), 'chrome-headless-shell')
-const core = process.env.PLAYWRIGHT_CORE || fs.readdirSync(join(cache,'.links')).map(name =>
-  fs.readFileSync(join(cache,'.links',name),'utf8').trim()
-).find(path => fs.existsSync(join(path,'browsers.json')) && require(join(path,'browsers.json')).browsers.some(
-  b => b.name === 'chromium-headless-shell' && shell.includes('shell-'+b.revision)))
-const {chromium} = require(core || 'playwright-core')
+const launchHeadlessShell = require('./headless-shell.cjs')
 const out = resolve(process.argv[2] || 'out/activity-check')
 fs.mkdirSync(out, {recursive:true})
 const fake = fs.mkdtempSync(join(tmpdir(),'manta-screens-'))
@@ -52,7 +44,7 @@ function mocks({command}) {
 }
 
 async function run() {
-  const browser=await chromium.launch({executablePath:shell,headless:true,args:['--disable-background-networking','--disable-sync','--disable-extensions']})
+  const browser=await launchHeadlessShell()
   const page=await browser.newPage({viewport:{width:960,height:850},colorScheme:'dark',locale:'ja-JP'})
   page.setDefaultTimeout(3500)
   const errors=[]
@@ -70,7 +62,7 @@ async function run() {
       if(u.host!=='manta.invalid'||!file.startsWith(resolve('out/renderer')+'/'))return route.abort()
       return route.fulfill({path:file})
     })
-    const command="/opt/homebrew/bin/zsh -lc 'manta  orchestration worker-read --worker wk-example-1234567890 --task task-12345678901234567890'"
+    const command="/opt/homebrew/bin/zsh -lc 'manta  orchestration worker-read --worker wk-example-1234567890 --task test-task-activity-sample'"
     await page.addInitScript(mocks,{command})
     await page.goto('https://manta.invalid/index.html')
     const tools=page.locator('.tool-row')
