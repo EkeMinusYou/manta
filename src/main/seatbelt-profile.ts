@@ -16,7 +16,7 @@ import { ASCII_CONTROLS } from './ascii-controls'
 export interface SeatbeltProfileOptions {
   /** Allow-read guards for external directories, inserted before the secret denies. */
   readGuards?: string
-  /** Only the trusted file worker may stage dependency code for an offline shell. */
+  /** Only the trusted file worker may read dependency code at exact shipped paths. */
   staging?: boolean
   /** Setup only: the owner-configured command may fetch dependencies. */
   allowNetwork?: boolean

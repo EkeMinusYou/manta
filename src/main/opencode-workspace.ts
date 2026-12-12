@@ -6,8 +6,13 @@ import { goEnv } from './opencode-go'
 import { toolLauncher } from './workspace-tools'
 import { externalReadGuards, externalWriteDenies, seatbeltProfile } from './seatbelt-profile'
 
-// Only the trusted reader has external grants. Shell commands run in a
-// sibling Seatbelt profile over a per-operation copy (workspace-tools.ts).
+// Only the trusted reader has external grants. Shell commands run in
+// a sibling Seatbelt profile (workspace-tools.ts): directly in the
+// dedicated tree only when the trusted worker's verification walk
+// proves it free of hardlinks, non-.bin symlinks and secret content;
+// otherwise in a persistent checked copy synced incrementally.
+// Either way writes stay inside the tree, name-based secret/link/
+// Git-metadata denies apply, and there is no network.
 const botRecords = ['worktrees', 'workers', 'dispatches', 'gates', 'threads', 'account', 'attachments',
   'import', 'manta', 'permissions.json', 'queue.jsonl', 'schedules.json', 'schedule-runs.jsonl',
   'items.jsonl', 'items-seen.json', 'chats.json', 'soul-history.json']

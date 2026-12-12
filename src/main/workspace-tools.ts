@@ -16,6 +16,14 @@ export interface ToolPolicy {
   browser?: { shell: string }
 }
 
+// The shell profile's secret regexes carry exact shipped-path
+// exceptions for dependency files (see seatbelt-profile.ts). Do not
+// add case-variant denies in a separate statement: on the host they
+// matched the allowlisted lowercase path
+// `react-password-toggle-field/...` and refused legitimate
+// dependency code (§104 addendum). Whether a tree may run the shell
+// directly at all is decided by the trusted worker's verification
+// walk (see `verify` below), never by widening this profile.
 export function toolLauncher(policy: ToolPolicy): string {
   return 'const policy=' + JSON.stringify(policy) +
     '\nconst worker=' + JSON.stringify(worker) +
@@ -24,12 +32,19 @@ export function toolLauncher(policy: ToolPolicy): string {
 
 const launcher = String.raw`
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process')
+// The shell runs directly in the dedicated tree. Bot-folder records
+// (accounts, other workers' state, gates, ...) stay outside it even
+// when the tree is the bot folder itself.
+const directProfile = shellProfile + policy.records.map(name=>{
+  if(!/^[A-Za-z0-9._-]+$/.test(name))throw Error('Invalid workspace policy')
+  return '\n(deny file-read* file-write* file-map-executable (subpath (string-append (param "ROOT") "/'+name+'")))'
+}).join('')
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
   write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent']
 }
 const tools = Object.entries(fields).map(([name,keys])=>({
-  name, description: name==='shell' ? 'Run offline inside a checked copy. Use relative paths. External folders are available via read/list/grep/glob only.' :
+  name, description: name==='shell' ? 'Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks, non-.bin symlinks and secret content run in an incremental checked copy instead. Use relative paths. External folders are available via read/list/grep/glob only.' :
     name==='diff' ? 'Compare tracked source with the verified Git index snapshot.' :
     name==='headless_check' ? 'Render a fixed local test page in the dedicated sandboxed headless shell: fill, click and screenshot it. No scripts, URLs, network or host files; the only input is optional text.' :
     name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' : name+' in the workspace',
@@ -276,16 +291,23 @@ async function headlessUsageCheck(percentText,tmp){
     return {text:JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
   }finally{await shell.close().catch(()=>{})}
 }
+// Shell mode is decided once per launcher process (calls are
+// serialized by the queue below) by the trusted worker's verify
+// walk: 'direct' only when the tree is provably free of hardlinks,
+// non-.bin symlinks, secret content and unverifiable paths;
+// otherwise 'copy', the persistent checked copy synced
+// incrementally. A failed verification always lands on 'copy'.
+let shellMode=null
 async function call(name,a) {
   const tool=tools.find(t=>t.name===name)
   if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string'||a[k].includes('\0')) ||
     tool.inputSchema.required.some(k=>typeof a[k]!=='string')) throw Error('Invalid workspace request')
   const job=fs.mkdtempSync(path.join(policy.temp,'operation-'))
-  const view=path.join(job,'tree'), tmp=path.join(job,'tmp')
+  const tmp=path.join(job,'tmp')
   const options={env:{...process.env,HOME:tmp,TMPDIR:tmp},timeout:120000,maxBuffer:1024*1024,encoding:'utf8'}
-  function checked(action) {
-    const input=JSON.stringify({policy,job,action,a})
-    const r=cp.spawnSync('/usr/bin/sandbox-exec',[...policy.reader.map(x=>x==='TEMP='+policy.temp?'TEMP='+job:x),'/opt/homebrew/bin/node','-e',worker],{...options,input})
+  function checked(action,workJob) {
+    const input=JSON.stringify({policy,job:workJob||job,action,a})
+    const r=cp.spawnSync('/usr/bin/sandbox-exec',[...policy.reader.map(x=>x==='TEMP='+policy.temp?'TEMP='+(workJob||job):x),'/opt/homebrew/bin/node','-e',worker],{...options,input})
     if(r.status!==0)throw Error('Workspace validation process failed')
     const result=JSON.parse(r.stdout)
     if(result.error) throw Error(result.error)
@@ -296,11 +318,29 @@ async function call(name,a) {
     if(name==='headless_check')return await headlessCheck(a.text,tmp)
     if(name==='headless_usage_check')return await headlessUsageCheck(a.percent,tmp)
     if(name!=='shell')return checked(name)
-    checked('stage')
-    const r=cp.spawnSync('/usr/bin/sandbox-exec',['-D','ROOT='+view,'-D','TEMP='+tmp,'-D','BASE='+tmp,
-      '-p',shellProfile,'/bin/sh','-c',a.command],{...options,cwd:view,stdio:['ignore','pipe','pipe']})
+    const root=policy.roots[0].path, view=path.join(policy.temp,'tree')
+    if(shellMode===null){
+      let verdict=''
+      try { verdict=checked('verify',policy.temp) } catch {}
+      shellMode=verdict==='direct'?'direct':'copy'
+    }
+    if(shellMode==='direct'){
+      // The tree may have changed under this session (host setup,
+      // another tool, the owner). Re-verify incrementally before
+      // every direct command: unchanged files cost only a stat
+      // against the verify manifest, changed/new files get the
+      // full link+content checks, and any violation switches this
+      // session to the checked copy for good.
+      let verdict=''
+      try { verdict=checked('recheck',policy.temp) } catch {}
+      if(verdict!=='direct')shellMode='copy'
+    }
+    const copy=shellMode==='copy'
+    if(copy)checked('stage',policy.temp)
+    const r=cp.spawnSync('/usr/bin/sandbox-exec',['-D','ROOT='+(copy?view:root),'-D','TEMP='+tmp,'-D','BASE='+tmp,
+      '-p',copy?shellProfile:directProfile,'/bin/sh','-c',a.command],{...options,cwd:copy?view:root,stdio:['ignore','pipe','pipe']})
     if(r.error||r.signal)throw Error('Workspace shell interrupted')
-    checked('publish')
+    if(copy)checked('publish',policy.temp)
     const text=(r.stdout||'')+(r.stderr||'')
     if(r.status!==0)throw Error('Exit '+r.status+' '+text)
     return text
@@ -340,7 +380,7 @@ const worker = String.raw`
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process')
 const {policy,job,action,a}=JSON.parse(fs.readFileSync(0,'utf8'))
 const {roots,records,base}=policy, root=roots[0].path
-const view=path.join(job,'tree'), manifest=path.join(job,'manifest')
+const view=path.join(job,'tree'), manifest=path.join(job,'manifest'), vmanifest=path.join(job,'verify-manifest')
 const dependency=new RegExp(${JSON.stringify(dependencyPath.source)})
 const flags=0x20000000|fs.constants.O_NONBLOCK // Darwin O_NOFOLLOW_ANY, including ancestors
 const identity=s=>[s.dev,s.ino,s.size,s.ctimeMs,s.mtimeMs,s.mode].join(':')
@@ -353,7 +393,18 @@ function pin(home) {
     fail(area(home)+': root replaced')
   return expected
 }
+const hiddenCache=new Map()
 function hidden(home,rel) {
+  // Pure function of (home, rel) for a single worker invocation, so
+  // memoizing the component walk cannot change any verdict; it only
+  // avoids re-testing every ancestor of every node_modules path.
+  const key=home+'\0'+rel,hit=hiddenCache.get(key)
+  if(hit!==undefined)return hit
+  const result=hiddenPath(home,rel)
+  hiddenCache.set(key,result)
+  return result
+}
+function hiddenPath(home,rel) {
   if(home===root && records.includes(rel.split('/')[0]))return true
   let parent=''
   for(const part of rel.split('/')){
@@ -412,6 +463,20 @@ function entries(home,rel) {
   if(identity(before)!==identity(info(home,rel)))fail(area(home)+': directory replaced')
   return names
 }
+// Walk listing for the stage/verify traversals: same replacement
+// check around readdir, but without re-pinning and re-realpathing
+// every directory. Descent is component-by-component from the
+// pinned root (symlinked dirs are never recursed), and every file
+// copied or verified still goes through open()'s NOFOLLOW_ANY,
+// device and identity checks; the root is pinned again at the end
+// of the walk. Single-path tools keep using entries()/info().
+function walkEntries(home,rel) {
+  const dir=path.join(home,rel)
+  const before=fs.lstatSync(dir)
+  const names=fs.readdirSync(dir)
+  if(identity(before)!==identity(fs.lstatSync(dir)))fail(area(home)+': directory replaced')
+  return names
+}
 function store(rel,bytes,expected,mode=0o644) {
   if(hidden(root,rel)||secret(bytes,rel))fail('workspace: protected output')
   if(/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
@@ -437,12 +502,175 @@ function run(command,args,cwd,ok=[0]) {
   if(!ok.includes(r.status))fail('Git comparison failed')
   return r.stdout
 }
-// Materialize only inspected bytes. Never copy an inode by link or follow a
-// checkout symlink. npm's relative .bin entries are reconstructed inside the
-// copy only if the target was itself checked and copied.
+// Direct execution is allowed only when this walk proves the tree
+// free of everything Seatbelt name rules cannot see: hardlinks
+// (nlink>1), symlinks other than node_modules/.bin entries that
+// resolve inside the root, secret content under ordinary names
+// (open() applies the same content check as the read tools), and
+// any path that cannot be verified. Hidden paths are tolerable
+// only when the shell profile refuses them by name; the mirror
+// below is deliberately case-sensitive, so a name the profile
+// might not refuse (e.g. an upper-case extension) forces copy
+// mode instead of assuming profile case handling. Any doubt is
+// 'copy': the persistent checked copy below.
+function nameDenied(rel){
+  if(records.includes(rel.split('/')[0]))return true
+  if(rel.split('/').includes('.git'))return true
+  const padded='/'+rel
+  return /\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)/.test(padded)||
+    /[^/]*(secret|credential|password|token|private[-_]?key|\.env|\.pem|\.p12|\.pfx|\.key|\.jks|\.kdbx)/.test(rel)||
+    /(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)/.test(rel)||
+    /(api[-_]?key|service[-_]?account|keychain|kubeconfig|passwd|oauth)/.test(rel)||
+    /\.local\//.test(padded)||
+    /\.manta\/[^/]+\/accounts\//.test(padded)||
+    /[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(\/|$)/.test(rel)||
+    rel==='node_modules/app-builder-lib/certs/root_certs.keychain'
+}
+function verify(){
+  let unsafe=false
+  const files=new Map(),links=new Map()
+  function visit(rel){
+    if(unsafe)return
+    if(rel&&hidden(root,rel)){
+      if(!nameDenied(rel))unsafe=true
+      return
+    }
+    const file=path.join(root,rel)
+    let st
+    try{ st=fs.lstatSync(file) }catch{ unsafe=true; return }
+    if(st.isSymbolicLink()){
+      const target=fs.readlinkSync(file)
+      const bin=/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)
+      if(!(bin&&!path.isAbsolute(target))){ unsafe=true; return }
+      const resolved=path.resolve(path.dirname(path.join(root,rel)),target)
+      if(resolved!==root&&!resolved.startsWith(root+'/'))unsafe=true
+      if(!unsafe)links.set(rel,[identity(st),target])
+      return
+    }
+    if(st.isDirectory()){
+      let names
+      try{ names=walkEntries(root,rel) }catch{ unsafe=true; return }
+      for(const child of names)visit(path.join(rel,child))
+      return
+    }
+    if(!st.isFile()||st.nlink!==1){ unsafe=true; return }
+    try{ open(root,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
+  }
+  try{
+    pin(root)
+    visit('')
+    pin(root)
+  }catch{ unsafe=true }
+  if(unsafe)return 'copy'
+  writeAtomic(vmanifest,JSON.stringify({files:[...files],links:[...links]}))
+  return 'direct'
+}
+// Incremental re-verification before each direct command. The
+// verify manifest holds the identity of every file/link that was
+// clean at verification time. Unchanged entries cost one lstat
+// each; changed or new files get the full hardlink and content
+// checks again, and anything unverifiable (including a missing or
+// malformed manifest) returns 'copy' so the launcher switches
+// this session to the checked copy permanently.
+function recheck(){
+  let prior
+  try{
+    prior=JSON.parse(fs.readFileSync(vmanifest,'utf8'))
+    if(!Array.isArray(prior.files)||!Array.isArray(prior.links))return 'copy'
+  }catch{ return 'copy' }
+  const priorFiles=new Map(prior.files.filter(e=>Array.isArray(e)&&typeof e[0]==='string'&&typeof e[1]==='string'))
+  const priorLinks=new Map(prior.links.filter(e=>Array.isArray(e)&&typeof e[0]==='string'&&Array.isArray(e[1])&&e[1].length===2))
+  let unsafe=false
+  const files=new Map(),links=new Map()
+  function visit(rel){
+    if(unsafe)return
+    if(rel&&hidden(root,rel)){
+      if(!nameDenied(rel))unsafe=true
+      return
+    }
+    const file=path.join(root,rel)
+    let st
+    try{ st=fs.lstatSync(file) }catch{ unsafe=true; return }
+    if(st.isSymbolicLink()){
+      const target=fs.readlinkSync(file)
+      const prev=priorLinks.get(rel)
+      if(prev&&prev[0]===identity(st)&&prev[1]===target){ links.set(rel,prev); return }
+      const bin=/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)
+      if(!(bin&&!path.isAbsolute(target))){ unsafe=true; return }
+      const resolved=path.resolve(path.dirname(path.join(root,rel)),target)
+      if(resolved!==root&&!resolved.startsWith(root+'/')){ unsafe=true; return }
+      links.set(rel,[identity(st),target])
+      return
+    }
+    if(st.isDirectory()){
+      let names
+      try{ names=walkEntries(root,rel) }catch{ unsafe=true; return }
+      for(const child of names)visit(path.join(rel,child))
+      return
+    }
+    if(!st.isFile()||st.nlink!==1){ unsafe=true; return }
+    if(priorFiles.get(rel)===identity(st)){ files.set(rel,identity(st)); return }
+    try{ open(root,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
+  }
+  try{
+    pin(root)
+    visit('')
+    pin(root)
+  }catch{ unsafe=true }
+  if(unsafe)return 'copy'
+  writeAtomic(vmanifest,JSON.stringify({files:[...files],links:[...links]}))
+  return 'direct'
+}
+function loadManifest(){
+  try{
+    const parsed=JSON.parse(fs.readFileSync(manifest,'utf8'))
+    if(!Array.isArray(parsed))return new Map()
+    return new Map(parsed.filter(e=>Array.isArray(e)&&typeof e[0]==='string'&&
+      Array.isArray(e[1])&&e[1].length===2&&typeof e[1][0]==='string'&&typeof e[1][1]==='string'))
+  }catch{ return new Map() }
+}
+function writeAtomic(pathStr,text){
+  const tmp=pathStr+'.tmp'
+  fs.writeFileSync(tmp,text)
+  fs.renameSync(tmp,pathStr)
+}
+function writeManifest(files){
+  writeAtomic(manifest,JSON.stringify([...files]))
+}
+function viewParent(rel){
+  let cur=view
+  for(const part of rel?rel.split('/'):[]){
+    cur=path.join(cur,part)
+    const st=fs.lstatSync(cur,{throwIfNoEntry:false})
+    if(!st){ fs.mkdirSync(cur); continue }
+    if(st.isDirectory()&&!st.isSymbolicLink())continue
+    fs.rmSync(cur,{recursive:true,force:true})
+    fs.mkdirSync(cur)
+  }
+}
+function writeViewFile(rel,bytes,mode){
+  const dest=path.join(view,rel)
+  const dir=path.dirname(rel)
+  viewParent(dir==='.'?'':dir)
+  const st=fs.lstatSync(dest,{throwIfNoEntry:false})
+  if(st){
+    if(st.isDirectory()&&!st.isSymbolicLink())fs.rmSync(dest,{recursive:true,force:true})
+    else fs.unlinkSync(dest)
+  }
+  fs.writeFileSync(dest,bytes,{flag:'wx',mode:mode&0o755})
+  return identity(fs.lstatSync(dest))
+}
+// Materialize only inspected bytes into the persistent copy. Never
+// copy an inode by link or follow a checkout symlink. Unchanged
+// files (source and copy identities both match the manifest) are
+// not re-read or rewritten; changed, new and view-damaged files
+// are rechecked through open() and copied, and copy entries whose
+// source vanished or became protected are pruned. npm's relative
+// .bin entries are reconstructed inside the copy only if the
+// target was itself checked and copied.
 function snapshot(home) {
-  const files=new Map(),bins=[]
-  fs.mkdirSync(view)
+  const prior=loadManifest(),files=new Map(),bins=[]
+  if(!fs.lstatSync(view,{throwIfNoEntry:false}))fs.mkdirSync(view,{recursive:true})
   function visit(rel){
     if(hidden(home,rel))return
     const file=path.join(home,rel),dest=path.join(view,rel)
@@ -456,14 +684,20 @@ function snapshot(home) {
         return
       }
       if(st.isDirectory()){
-        for(const child of entries(home,rel)){
+        for(const child of walkEntries(home,rel)){
           visit(path.join(rel,child))
         }
       }else if(st.isFile()&&st.nlink===1){
+        const prev=prior.get(rel)
+        if(prev&&prev[0]===identity(st)){
+          const dst=fs.lstatSync(dest,{throwIfNoEntry:false})
+          if(dst&&dst.isFile()&&!dst.isSymbolicLink()&&dst.nlink===1&&prev[1]===identity(dst)){
+            files.set(rel,prev)
+            return
+          }
+        }
         open(home,rel,fs.constants.O_RDONLY,(bytes,current)=>{
-          fs.mkdirSync(path.dirname(dest),{recursive:true})
-          fs.writeFileSync(dest,bytes,{flag:'wx',mode:current.mode&0o755})
-          files.set(rel,[identity(current),identity(fs.lstatSync(dest))])
+          files.set(rel,[identity(current),writeViewFile(rel,bytes,current.mode)])
         })
       }
     }catch(e){
@@ -474,17 +708,44 @@ function snapshot(home) {
   }
   visit('')
   pin(home)
+  const desired=new Map()
   for(const [rel,target] of bins){
     const to=path.join(path.dirname(rel),target)
     if(!files.has(to))continue
-    const dest=path.join(view,rel)
-    fs.mkdirSync(path.dirname(dest),{recursive:true})
-    fs.symlinkSync(path.relative(path.dirname(dest),path.join(view,to)),dest)
+    desired.set(rel,path.relative(path.dirname(path.join(view,rel)),path.join(view,to)))
   }
-  fs.writeFileSync(manifest,JSON.stringify([...files]),{flag:'wx'})
+  const keepDirs=new Set()
+  for(const rel of [...files.keys(),...desired.keys()]){
+    for(let d=path.dirname(rel);d&&d!=='.';d=path.dirname(d))keepDirs.add(d)
+  }
+  function prune(rel){
+    const file=path.join(view,rel)
+    const st=fs.lstatSync(file,{throwIfNoEntry:false})
+    if(!st)return
+    if(st.isDirectory()&&!st.isSymbolicLink()){
+      for(const child of fs.readdirSync(file))prune(path.join(rel,child))
+      if(rel&&!keepDirs.has(rel)){ try{ fs.rmdirSync(file) }catch{} }
+      return
+    }
+    if(!files.has(rel)&&!desired.has(rel))fs.unlinkSync(file)
+  }
+  prune('')
+  for(const [rel,target] of desired){
+    const dest=path.join(view,rel)
+    const dir=path.dirname(rel)
+    viewParent(dir==='.'?'':dir)
+    const st=fs.lstatSync(dest,{throwIfNoEntry:false})
+    if(st&&st.isSymbolicLink()&&fs.readlinkSync(dest)===target)continue
+    if(st){
+      if(st.isDirectory()&&!st.isSymbolicLink())fs.rmSync(dest,{recursive:true,force:true})
+      else fs.unlinkSync(dest)
+    }
+    fs.symlinkSync(target,dest)
+  }
+  writeManifest(files)
 }
 function publish(){
-  const files=new Map(JSON.parse(fs.readFileSync(manifest)))
+  const files=loadManifest(),next=new Map(),visited=new Set()
   function visit(rel){
     const file=path.join(view,rel)
     const st=fs.lstatSync(file)
@@ -497,21 +758,26 @@ function publish(){
       return
     }
     const prior=files.get(rel)
-    files.delete(rel)
-    if(prior&&prior[1]===identity(st))return
+    if(prior){
+      visited.add(rel)
+      if(prior[1]===identity(st)){ next.set(rel,prior); return }
+    }
     if(!st.isFile()||st.nlink!==1)fail('Workspace shell: unsafe output')
     const fd=fs.openSync(file,flags)
     try {
       if(identity(st)!==identity(fs.fstatSync(fd)))fail('Workspace shell: output replaced')
       store(rel,fs.readFileSync(fd),prior?.[0],st.mode)
     }finally{fs.closeSync(fd)}
+    next.set(rel,[identity(fs.lstatSync(path.join(root,rel))),identity(st)])
   }
   visit('')
   for(const [rel,[original]] of files){
+    if(visited.has(rel))continue
     if(/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
     if(identity(info(root,rel))!==original)fail('workspace: concurrent deletion')
     fs.unlinkSync(path.join(root,rel))
   }
+  writeManifest(next)
 }
 // rg enumerates names only. It never opens a live candidate for a content
 // search. Feed the same checked bytes to stdin in bounded batches, then
@@ -567,6 +833,8 @@ function search(home,rel){
   return text
 }
 function tool(){
+  if(action==='verify')return verify()
+  if(action==='recheck')return recheck()
   if(action==='stage')return snapshot(root)
   if(action==='publish')return publish()
   const file=path.resolve(root,a.path||'.')
