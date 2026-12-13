@@ -141,7 +141,9 @@ test('Enter queues while active and the alternate steers independently of worker
   const main = readFileSync('src/main/index.ts', 'utf8')
   assert.match(main, /if \(!queue\) \{\s*return sessions.sendOwnerMessage/)
   const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
-  assert.match(app, /alternateSend: nativeFollowUp \? 'steer'/)
+  // #151: HomeComposer moved to components/composer/HomeComposer.tsx.
+  const composer = readFileSync('src/renderer/src/components/composer/HomeComposer.tsx', 'utf8')
+  assert.match(composer, /alternateSend: nativeFollowUp \? 'steer'/)
   assert.match(app, /const queue = !\(alternate && nativeFollowUp\)/)
   assert.match(main, /attachments\?: SessionAttachment\[\], queue = true/)
   assert.match(app, /setDrafts\(.*\[text, prev\[key\]\]/)

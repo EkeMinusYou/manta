@@ -236,7 +236,8 @@ test('the wiring runs settings → appearance row → strip', () => {
   assert.match(app, /getShowAntigravityClaudeGptPool/)
   assert.match(app, /setShowAntigravityClaudeGptPool\(show\)/)
   assert.match(app, /Antigravity の Claude\/GPT 使用量を表示/)
-  assert.match(app, /showClaudeGptPool: props\.showAntigravityClaudeGptPool/)
+  // #151: the strip's prop forwarding moved to components/usage/UsageStrip.tsx.
+  assert.match(read('src/renderer/src/components/usage/UsageStrip.tsx'), /showClaudeGptPool: props\.showAntigravityClaudeGptPool/)
   assert.match(read('src/preload/index.ts'), /app:getShowAntigravityClaudeGptPool/)
   assert.match(read('src/main/index.ts'), /app:setShowAntigravityClaudeGptPool/)
   assert.match(read('src/main/settings.ts'), /showAntigravityClaudeGptPool/)

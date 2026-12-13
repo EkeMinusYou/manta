@@ -71,8 +71,10 @@ test('missed completion and stale × reconcile only the old dispatch, live × st
 
 test('the composer keeps the worker dock and missed-event checks without a second task list', () => {
   const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
-  assert.doesNotMatch(app, /background-strip|runningDispatches\.map/)
-  assert.match(app, /data-worker-dock-pill/)
+  // #151: the dock pill moved to components/worker/WorkerDock.tsx.
+  const dock = readFileSync('src/renderer/src/components/worker/WorkerDock.tsx', 'utf8')
+  assert.doesNotMatch(app + dock, /background-strip|runningDispatches\.map/)
+  assert.match(dock, /data-worker-dock-pill/)
   assert.match(app, /checkProgress\(progressBot, task.id\)/)
   assert.match(app, /handleStopWorker\(current.name, worker.id\)/)
 })
