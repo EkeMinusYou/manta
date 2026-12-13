@@ -258,7 +258,12 @@ import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { workerLimitBounds, type WorkerLimit } from '@shared/worker-limits'
 import { selectedWorker } from '@shared/worker-default'
-import { moveWorkerBy, moveWorkerToIndex, workerNameTaken } from '@shared/worker-list'
+import {
+  moveWorkerBy,
+  moveWorkerToInsertIndex,
+  workerInsertIndexAt,
+  workerNameTaken
+} from '@shared/worker-list'
 import {
   isExpressionPrecheckError,
   scheduleExpressionShape
@@ -448,11 +453,19 @@ import {
   COMPOSER_DRAFTS_STORAGE_KEY,
   botDraftKey,
   createComposerDraftPersister,
+  createComposerDraftStore,
   groupDraftKey,
   parseComposerDrafts,
-  type ComposerDraftPersister
+  recoveredAttachmentsAfterFailedSend,
+  recoveredDraftAfterFailedSend,
+  type ComposerDraftStore
 } from '@renderer/lib/composer-drafts'
+import {
+  useComposerDraft,
+  useComposerDraftPresence
+} from '@renderer/lib/use-composer-draft'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
+import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
 import {
   captureComposerFocusSnapshot,
   clampComposerSelection,
@@ -466,6 +479,15 @@ import {
 } from '@renderer/lib/composer-question-focus'
 import { commandPreview } from './lib/command-preview'
 import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
+import {
+  foldTranscriptToolRuns,
+  mainConversationToolRunScope,
+  toolRunEffectiveOpen,
+  toolRunSpans,
+  toolRunSummary,
+  withToolRunOpen,
+  type ToolActivityDisplay
+} from './lib/tool-run-fold'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -680,6 +702,21 @@ export type ChatItem =
     }
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
+
+/** Tool-row test for the tool-run fold (#124, lib/tool-run-fold). */
+function isToolChatItem(item: ChatItem): item is ToolItem {
+  return item.kind === 'tool'
+}
+
+/** Empty assistant rows render nothing and never split a tool run. */
+function isEmptyAssistantChatItem(item: ChatItem): boolean {
+  return (
+    item.kind === 'message' &&
+    item.role === 'assistant' &&
+    !item.text.trim() &&
+    !item.scheduleResult
+  )
+}
 
 function systemItem(text: string, tone?: 'error'): ChatItem {
   return {
@@ -1376,6 +1413,99 @@ function WorkerDock(props: {
         />
       </button>
     </div>
+  )
+}
+
+/**
+ * The registered-worker row's reorder grip (Orca's
+ * sortable-account-rows shape): one focusable handle that starts
+ * the drag and, on click or keyboard, opens a small menu with the
+ * same move-up/move-down operations; ArrowUp/ArrowDown on the
+ * handle (or inside the menu) steps the row directly. The drag
+ * itself is HTML5 DnD on the button, so the row's dragover/drop
+ * handlers own the insertion line and the save-on-drop.
+ */
+function WorkerReorderHandle(props: {
+  name: string
+  disabled: boolean
+  moveUp: boolean
+  moveDown: boolean
+  onMove: (delta: -1 | 1) => void
+  onDragStart: (event: React.DragEvent<HTMLButtonElement>) => void
+  onDragEnd: () => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const move = (delta: -1 | 1): void => {
+    setOpen(false)
+    props.onMove(delta)
+  }
+  const step = (key: string): boolean => {
+    if (props.disabled) return false
+    if (key === 'ArrowUp' && props.moveUp) {
+      move(-1)
+      return true
+    }
+    if (key === 'ArrowDown' && props.moveDown) {
+      move(1)
+      return true
+    }
+    return false
+  }
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          draggable={!props.disabled}
+          disabled={props.disabled}
+          data-worker-drag-handle={props.name}
+          aria-label={translate('{name}を並べ替え', { name: props.name })}
+          aria-keyshortcuts="ArrowUp ArrowDown"
+          title={translate('ドラッグして並べ替え')}
+          onDragStart={(event) => {
+            setOpen(false)
+            props.onDragStart(event)
+          }}
+          onDragEnd={props.onDragEnd}
+          onKeyDown={(event) => {
+            if (step(event.key)) event.preventDefault()
+          }}
+          className={cn(
+            'flex size-6 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground opacity-60 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none group-hover/worker-row:opacity-100 active:cursor-grabbing',
+            open && 'opacity-100'
+          )}
+        >
+          <GripVertical className="size-3.5" aria-hidden="true" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        sideOffset={4}
+        className="w-44 p-1"
+        onKeyDown={(event) => {
+          if (step(event.key)) event.preventDefault()
+        }}
+      >
+        <button
+          type="button"
+          disabled={props.disabled || !props.moveUp}
+          aria-label={translate('{name}を上へ移動', { name: props.name })}
+          onClick={() => move(-1)}
+          className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+        >
+          {translate('上へ移動')}
+        </button>
+        <button
+          type="button"
+          disabled={props.disabled || !props.moveDown}
+          aria-label={translate('{name}を下へ移動', { name: props.name })}
+          onClick={() => move(1)}
+          className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+        >
+          {translate('下へ移動')}
+        </button>
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -2975,9 +3105,8 @@ function GoAccess(props: {
 function LoginPanel(props: {
   onCheck: () => void
   run: LoginRun
-  code: string
-  onCodeChange: (value: string) => void
-  onSend: (target: LoginTarget) => void
+  /** Send the pasted sign-in code; the panel clears its own field. */
+  onSend: (target: LoginTarget, code: string) => void
   onCancel: (target: LoginTarget) => void
   onDismiss: (target: LoginTarget) => void
 }): React.JSX.Element {
@@ -2985,6 +3114,9 @@ function LoginPanel(props: {
   const target = run.target
   const [copied, setCopied] = useState(false)
   const [codeCopied, setCodeCopied] = useState(false)
+  // The code field is local (#127): one character used to re-render
+  // the whole app (the value lived in App state).
+  const [code, setCode] = useState('')
 
   if (target.provider === 'opencode-go') {
     return (
@@ -3104,7 +3236,9 @@ function LoginPanel(props: {
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            props.onSend(target)
+            if (!code.trim()) return
+            props.onSend(target, code)
+            setCode('')
           }}
         >
           <p className="pb-1.5 text-xs text-muted-foreground">
@@ -3112,8 +3246,8 @@ function LoginPanel(props: {
           <div className="flex items-center gap-2">
             <Input
               className="h-8 flex-1"
-              value={props.code}
-              onChange={(e) => props.onCodeChange(e.target.value)}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
               placeholder={translate('コードを貼り付け')}
               maxLength={4096}
               autoComplete="off"
@@ -3124,7 +3258,7 @@ function LoginPanel(props: {
               size="sm"
               variant="outline"
               className="min-w-20 shrink-0"
-              disabled={!props.code.trim()}
+              disabled={!code.trim()}
             >
               {translate('続ける')}</Button>
           </div>
@@ -4803,8 +4937,11 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
 /**
  * A run of consecutive tool rows folded into one (batch F, Orca's
  * NativeChatToolRun): the header counts the run and its state; the
- * rows themselves sit behind the toggle. A run with anything still
- * running defaults open; a settled run defaults closed.
+ * rows themselves sit behind the toggle. Since #124 a run always
+ * starts closed — running or settled, live or history — and only
+ * the owner's toggle opens it; the header names the count and any
+ * running/failed calls so the closed state still reads at a glance.
+ * Closed, the rows (and their detail) do not render at all.
  */
 function ToolRun(props: {
   items: ToolItem[]
@@ -4812,14 +4949,18 @@ function ToolRun(props: {
   onToggleRun: () => void
   onToggleItem: (id: string) => void
 }): React.JSX.Element {
-  const running = props.items.some((item) => item.state === 'running')
-  const failed = props.items.some((item) => item.state === 'failed')
+  const summary = toolRunSummary(props.items)
+  const running = summary.running > 0
+  const failed = summary.failed > 0
+  const bodyId = useId()
   return (
     <div className="tool-run">
       <button
         type="button"
         className="tool-run-head flex min-h-6.5 w-full items-center gap-2 rounded-md text-left font-sans text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
         onClick={props.onToggleRun}
+        aria-expanded={props.open}
+        aria-controls={bodyId}
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Wrench
@@ -4836,7 +4977,17 @@ function ToolRun(props: {
           )}
         </span>
         <span className="shrink-0 font-medium text-chat-foreground-faint">
-          {translate('ツール')}{props.items.length} {translate('件')}</span>
+          {translate('ツール')}{summary.count} {translate('件')}</span>
+        {running && (
+          <span className="shrink-0 text-chat-foreground-faint">
+            {translate('実行中 {count} 件', { count: summary.running })}
+          </span>
+        )}
+        {failed && (
+          <span className="shrink-0 text-destructive">
+            {translate('失敗 {count} 件', { count: summary.failed })}
+          </span>
+        )}
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
           {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
         </span>
@@ -4847,7 +4998,7 @@ function ToolRun(props: {
         )}
       </button>
       {props.open && (
-        <div className="mt-0.5 flex flex-col gap-5">
+        <div id={bodyId} className="mt-0.5 flex flex-col gap-5">
           {props.items.map((item) => (
             <ToolRow
               key={item.id}
@@ -13794,6 +13945,17 @@ function ApprovalCard(props: {
 function SideChatTranscript(props: {
   items: ChatItem[]
   onToggleTool: (id: string) => void
+  /**
+   * Tool-run folds (#124): the App-owned toggle state (scoped by this
+   * conversation at the call site) or, absent, a local one. Runs
+   * start closed exactly like the home transcript's; the callback
+   * receives the run's next effective state (find-forced opens
+   * included); find opens the current hit's run over the recorded
+   * fold without rewriting it (the turns' unfoldedForFind rule).
+   */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** Set a message as this chat's reply target (batch AM). */
   onReply?: (item: ChatItem) => void
   /** The memory receipt's open-memory action (batch AS). */
@@ -13830,6 +13992,28 @@ function SideChatTranscript(props: {
   const turnGrouping = groupTurnRows(props.items)
   const turnExpanded = (group: TurnGroup): boolean =>
     props.findOpen === true || (props.expandedTurns?.has(group.turnId) ?? false)
+  // #124: consecutive tool calls fold into one closed run, as in the
+  // home transcript. The spans keep raw row indices, so the find
+  // bar's current row and the turn grouping above stay aligned; a
+  // find hit inside a run highlights the run's header instead.
+  const behavior = useContext(ChatBehaviorContext)
+  const spans = toolRunSpans(
+    props.items,
+    behavior.turnActivityDisplay as ToolActivityDisplay,
+    isToolChatItem,
+    isEmptyAssistantChatItem
+  )
+  const [localToolRunOpen, setLocalToolRunOpen] = useState<Record<string, boolean>>({})
+  const runScope = props.toolRunScope ?? `side:${props.turnBot?.name ?? ''}`
+  const runOpenState = props.toolRunOpen ?? localToolRunOpen
+  const toggleRun = (runItems: ToolItem[], defaultOpen: boolean): void => {
+    const next = !toolRunEffectiveOpen(runOpenState, runScope, runItems, defaultOpen)
+    if (props.onToggleToolRun) {
+      props.onToggleToolRun(runItems, next)
+    } else {
+      setLocalToolRunOpen((prev) => withToolRunOpen(prev, runScope, runItems, next))
+    }
+  }
   return (
     <>
       {props.items.map((item, index) => {
@@ -13848,6 +14032,39 @@ function SideChatTranscript(props: {
           return null
         }
         if (item.kind === 'tool') {
+          // #124: rows a run's header already represents render
+          // nothing themselves (and 'hidden' renders no tool rows).
+          if (spans.covered.has(index)) return null
+          const span = spans.runsByStart.get(index)
+          if (span) {
+            const runFindCurrent =
+              props.findCurrentRow != null &&
+              span.indices.includes(props.findCurrentRow)
+            return (
+              <div
+                key={`run-${span.items[0]?.id ?? index}`}
+                data-find-current={runFindCurrent || undefined}
+                className={findRowClass(runFindCurrent)}
+              >
+                <ToolRun
+                  items={span.items}
+                  open={toolRunEffectiveOpen(
+                    runOpenState,
+                    runScope,
+                    span.items,
+                    // #124 follow-up: open for the find bar's current
+                    // hit (its raw index lies inside this span);
+                    // over the recorded fold, without rewriting it.
+                    props.findOpen === true && runFindCurrent === true
+                  )}
+                  onToggleRun={() =>
+                    toggleRun(span.items, props.findOpen === true && runFindCurrent === true)
+                  }
+                  onToggleItem={(id) => props.onToggleTool(id)}
+                />
+              </div>
+            )
+          }
           return (
             <div
               key={item.id}
@@ -15426,6 +15643,207 @@ function PromptSuggestionGhost(props: {
   )
 }
 
+/**
+ * The side chat's composer (#127): subscribes to this chat's own
+ * draft key alone, so typing re-renders this box — never the
+ * transcript above it or the app shell. Send reads the store's
+ * latest value through the owning view's send path.
+ */
+function SideChatComposer(props: {
+  bot: BotSummary
+  chatTitle: string
+  busy: boolean
+  catalog: ComposerCatalog | null
+  contextUsage?: ContextUsageSummary | null
+  promptSuggestion?: string | null
+  draftStore: ComposerDraftStore
+  draftKey: string
+  pendingAttachments: SessionAttachment[]
+  setPendingAttachments: React.Dispatch<React.SetStateAction<SessionAttachment[]>>
+  replyTarget: ReplyTarget | null
+  onClearReply: () => void
+  onSend: () => void
+  onStop: () => void
+  onModel: (model: string) => void
+  onEffort: (effort: string) => void
+  onMode: (choice: string | null) => void
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>
+}): React.JSX.Element {
+  const draft = useComposerDraft(props.draftStore, props.draftKey)
+  const setDraft = (value: string): void => props.draftStore.set(props.draftKey, value)
+  // The prompt suggestion (batch BP): ghosted while empty and settled.
+  const suggestion =
+    draft === '' && !props.busy ? (props.promptSuggestion ?? null) : null
+  const { pendingAttachments, setPendingAttachments, replyTarget } = props
+  const [composing, setComposing] = useState(false)
+  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
+  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const behavior = useContext(ChatBehaviorContext)
+  return (
+    <div className="shrink-0 px-3 pb-3">
+      <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+        <AttachmentChips
+          attachments={pendingAttachments}
+          onRemove={(path) =>
+            setPendingAttachments((prev) => prev.filter((entry) => entry.path !== path))
+          }
+        />
+        {replyTarget && (
+          <ReplyQuoteChip
+            author={replyTarget.author}
+            label={replyTarget.label}
+            excerpt={replyTarget.excerpt}
+            onClear={() => props.onClearReply()}
+          />
+        )}
+        <div className="flex items-end gap-1.5">
+          <button
+            type="button"
+            className="attach-button flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+            aria-label={translate('ファイルを添付')}
+            title={translate('ファイルを添付')}
+            onClick={() => {
+              void window.manta
+                .pickAttachments(props.bot.name)
+                .then((staged) =>
+                  setPendingAttachments((prev) => [...prev, ...staged])
+                )
+                .catch(() => {})
+            }}
+          >
+            <Paperclip className="size-4" />
+          </button>
+          <div className="relative min-w-0 flex-1">
+            {behavior.composerMarkdown && (
+              <ComposerBackdrop
+                text={liveComposition?.text ?? draft}
+                metricsClassName="px-3 py-2 text-base md:text-sm"
+                barLeft={-8}
+                innerRef={backdropInnerRef}
+                composing={liveComposition}
+              />
+            )}
+            <Textarea
+              ref={props.textareaRef}
+              value={draft}
+              spellCheck={behavior.composerSpellcheck}
+              onChange={(e) => setDraft(e.target.value)}
+              onScroll={(e) => {
+                const inner = backdropInnerRef.current
+                if (inner) {
+                  inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
+                }
+              }}
+              {...compositionHandlers}
+              onPaste={(e) => {
+                void handleComposerPaste(e, {
+                  botName: props.bot.name,
+                  onAttachments: (staged) =>
+                    setPendingAttachments((prev) => [...prev, ...staged])
+                })
+              }}
+              style={
+                behavior.composerMarkdown
+                  ? {
+                      color: 'transparent',
+                      caretColor: 'var(--chat-foreground-strong)'
+                    }
+                  : undefined
+              }
+              onKeyDown={(e) => {
+                if (isComposerComposing(e, composing)) return
+                // The suggestion's accept keys (batch AG): Tab or
+                // ArrowRight on an empty composer fills the draft
+                // with the ghost text; it never sends.
+                if (
+                  suggestion &&
+                  (e.key === 'Tab' || e.key === 'ArrowRight')
+                ) {
+                  e.preventDefault()
+                  setDraft(suggestion)
+                  return
+                }
+                if (
+                  behavior.composerMarkdown &&
+                  applyComposerMarkdownKey(e, draft, setDraft)
+                ) {
+                  return
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  props.onSend()
+                }
+              }}
+              placeholder={
+                suggestion
+                  ? ''
+                  : translate('{title} に送信', { title: props.chatTitle })
+              }
+              aria-label={translate('サイド会話へのメッセージ')}
+              className="max-h-40 min-h-9 w-full field-sizing-content resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
+              rows={1}
+            />
+            {suggestion && (
+              <PromptSuggestionGhost
+                suggestion={suggestion}
+                metricsClassName="px-3 py-2 text-base md:text-sm"
+                onAccept={() => setDraft(suggestion)}
+              />
+            )}
+          </div>
+          {props.busy ? (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={translate('停止')}
+              title={translate('停止')}
+              onClick={props.onStop}
+            >
+              <Square />
+            </Button>
+          ) : null}
+          <Button
+            size="icon-sm"
+            aria-label={translate('送信')}
+            title={translate('送信')}
+            disabled={!draft.trim()}
+            onClick={() => props.onSend()}
+          >
+            <ArrowUp />
+          </Button>
+        </div>
+        {props.catalog && (
+          <div className="flex items-center gap-1.5 px-0.5">
+            <ModelEffortChips
+              catalog={props.catalog}
+              botModel={props.bot.model}
+              botEffort={props.bot.effort}
+              subject={translate('この会話')}
+              agent={props.bot.agent}
+              onModel={props.onModel}
+              onEffort={props.onEffort}
+              onMode={props.onMode}
+            />
+            <span className="flex-1" />
+            {props.contextUsage && (
+              <ContextUsageRing usage={props.contextUsage} />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Draft keys with a side-chat send in flight (#127 side-send
+ * follow-up): module-level, like the draft store itself, so the
+ * guard survives the view unmounting on a conversation switch —
+ * a remounted view must not deliver a second send while the
+ * first is still settling.
+ */
+const sideChatSendsInFlight = new Set<string>()
+
 function SideChatView(props: {
   bot: BotSummary
   chat: BotChatSummary
@@ -15441,16 +15859,21 @@ function SideChatView(props: {
    * BP), or null when none stands (or the host setting is off).
    */
   promptSuggestion?: string | null
-  /** This chat's own composer draft (batch AG: per conversation). */
-  draft: string
+  /**
+   * This chat's scoped draft store + key (batch AG per-conversation
+   * keys in the #127 store): the composer below subscribes, this
+   * view never re-renders for a keystroke.
+   */
+  draftStore: ComposerDraftStore
+  draftKey: string
   pendingAttachments: SessionAttachment[]
   setPendingAttachments: React.Dispatch<React.SetStateAction<SessionAttachment[]>>
-  onDraftChange: (value: string) => void
   onModel: (model: string) => void
   onEffort: (effort: string) => void
   onMode: (choice: string | null) => void
   onBack: () => void
-  onSend: (text: string, attachments: SessionAttachment[]) => void
+  /** Deliver one message; resolves true only when the send landed. */
+  onSend: (text: string, attachments: SessionAttachment[]) => Promise<boolean>
   onStop: () => void
   onRename: (title: string) => void
   onDelete: () => void
@@ -15458,6 +15881,10 @@ function SideChatView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
   onToggleTool: (id: string) => void
+  /** Tool-run folds (#124): App-owned toggle state, scoped by the caller. */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** The memory receipt's open-memory action (batch AS). */
   onOpenMemory: () => void
   /** The tidy-up line's review action (batch AS). */
@@ -15486,18 +15913,9 @@ function SideChatView(props: {
   onForkTurn?: (turnId: string) => void
   onRewindTurn?: (turnId: string) => void
 }): React.JSX.Element {
-  const draft = props.draft
-  const setDraft = props.onDraftChange
-  // The prompt suggestion (batch BP): the agent's generated guess
-  // for this chat, ghosted while the composer is empty and settled.
-  const suggestion =
-    draft === '' && !props.busy ? (props.promptSuggestion ?? null) : null
   const { pendingAttachments, setPendingAttachments } = props
   // The reply target (batch AM): this chat's own, like its draft.
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
-  const [composing, setComposing] = useState(false)
-  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
-  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(props.chat.title)
@@ -15511,39 +15929,70 @@ function SideChatView(props: {
     ),
     true
   )
-  const send = (): void => {
-    const trimmed = draft.trim()
+  // One send in flight at a time per chat (#127 side-send
+  // follow-up): Enter/button during the await must not deliver
+  // twice, and the failure restore below must not race a
+  // second send.
+  const send = async (): Promise<void> => {
+    if (sideChatSendsInFlight.has(props.draftKey)) return
+    const trimmed = props.draftStore.get(props.draftKey).trim()
     if (!trimmed) return
     // A reply target quotes itself into the sent text (batch AM).
     const text = withReplyContext(trimmed, replyTarget)
     setReplyTarget(null)
     const attachments = pendingAttachments
-    setDraft('')
+    // Clear up front (as the home send does): success then has
+    // nothing left to clear, so text typed during the send can
+    // never be erased by a late completion, and a failure
+    // restores below ahead of that newer typing.
+    props.draftStore.set(props.draftKey, '')
     setPendingAttachments([])
-    // Auto-name (batch R): a still-default-titled chat with no
-    // owner message of its own yet takes its name from the first
-    // message. Legacy chats may have inherited the home transcript.
-    // Ignore the lines before their original branch divider.
-    let dividerIndex = -1
-    props.items.forEach((item, index) => {
-      if (
-        item.kind === 'message' &&
-        item.role === 'system' &&
-        item.text === translate('ホーム会話から分岐した会話です。')
-      ) {
-        dividerIndex = index
+    const restoreFailedSend = (): void => {
+      props.draftStore.set(
+        props.draftKey,
+        recoveredDraftAfterFailedSend(
+          text,
+          props.draftStore.get(props.draftKey)
+        )
+      )
+      if (attachments.length > 0) {
+        setPendingAttachments((prev) =>
+          recoveredAttachmentsAfterFailedSend(attachments, prev)
+        )
       }
-    })
-    const ownItems =
-      dividerIndex >= 0 ? props.items.slice(dividerIndex + 1) : props.items
-    if (
-      behavior.autoNameChats &&
-      isDefaultSideChatTitle(props.chat.title) &&
-      !ownItems.some((item) => item.kind === 'message' && item.role === 'user')
-    ) {
-      props.onRename(truncateGraphemes(trimmed, 40))
     }
-    props.onSend(text, attachments)
+    sideChatSendsInFlight.add(props.draftKey)
+    try {
+      // Auto-name (batch R): a still-default-titled chat with no
+      // owner message of its own yet takes its name from the first
+      // message. Legacy chats may have inherited the home transcript.
+      // Ignore the lines before their original branch divider.
+      let dividerIndex = -1
+      props.items.forEach((item, index) => {
+        if (
+          item.kind === 'message' &&
+          item.role === 'system' &&
+          item.text === translate('ホーム会話から分岐した会話です。')
+        ) {
+          dividerIndex = index
+        }
+      })
+      const ownItems =
+        dividerIndex >= 0 ? props.items.slice(dividerIndex + 1) : props.items
+      if (
+        behavior.autoNameChats &&
+        isDefaultSideChatTitle(props.chat.title) &&
+        !ownItems.some((item) => item.kind === 'message' && item.role === 'user')
+      ) {
+        props.onRename(truncateGraphemes(trimmed, 40))
+      }
+      const delivered = await props.onSend(text, attachments)
+      if (!delivered) restoreFailedSend()
+    } catch {
+      restoreFailedSend()
+    } finally {
+      sideChatSendsInFlight.delete(props.draftKey)
+    }
   }
   // File drop (batch Y): the side surface is a drop target like
   // the main one; files stage through the picker's intake into
@@ -15624,7 +16073,10 @@ function SideChatView(props: {
         <SelectionQuotePopover
           containerRef={scrollRef}
           onAdd={(text) => {
-            setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+            props.draftStore.set(
+              props.draftKey,
+              appendSelectionQuote(props.draftStore.get(props.draftKey), formatSelectionQuote(text))
+            )
             textareaRef.current?.focus()
           }}
         />
@@ -15639,6 +16091,9 @@ function SideChatView(props: {
             <SideChatTranscript
               items={props.items}
               onToggleTool={props.onToggleTool}
+              toolRunScope={props.toolRunScope}
+              toolRunOpen={props.toolRunOpen}
+              onToggleToolRun={props.onToggleToolRun}
               onOpenMemory={props.onOpenMemory}
               onOpenTidyReview={props.onOpenTidyReview}
               turnBot={{
@@ -15700,158 +16155,26 @@ function SideChatView(props: {
           />
         </div>
       )}
-      <div className="shrink-0 px-3 pb-3">
-        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
-          <AttachmentChips
-            attachments={pendingAttachments}
-            onRemove={(path) =>
-              setPendingAttachments((prev) => prev.filter((entry) => entry.path !== path))
-            }
-          />
-          {replyTarget && (
-            <ReplyQuoteChip
-              author={replyTarget.author}
-              label={replyTarget.label}
-              excerpt={replyTarget.excerpt}
-              onClear={() => setReplyTarget(null)}
-            />
-          )}
-          <div className="flex items-end gap-1.5">
-            <button
-              type="button"
-              className="attach-button flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
-              aria-label={translate('ファイルを添付')}
-              title={translate('ファイルを添付')}
-              onClick={() => {
-                void window.manta
-                  .pickAttachments(props.bot.name)
-                  .then((staged) =>
-                    setPendingAttachments((prev) => [...prev, ...staged])
-                  )
-                  .catch(() => {})
-              }}
-            >
-              <Paperclip className="size-4" />
-            </button>
-            <div className="relative min-w-0 flex-1">
-              {behavior.composerMarkdown && (
-                <ComposerBackdrop
-                  text={liveComposition?.text ?? draft}
-                  metricsClassName="px-3 py-2 text-base md:text-sm"
-                  barLeft={-8}
-                  innerRef={backdropInnerRef}
-                  composing={liveComposition}
-                />
-              )}
-              <Textarea
-                ref={textareaRef}
-                value={draft}
-                spellCheck={behavior.composerSpellcheck}
-                onChange={(e) => setDraft(e.target.value)}
-                onScroll={(e) => {
-                  const inner = backdropInnerRef.current
-                  if (inner) {
-                    inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
-                  }
-                }}
-                {...compositionHandlers}
-                onPaste={(e) => {
-                  void handleComposerPaste(e, {
-                    botName: props.bot.name,
-                    onAttachments: (staged) =>
-                      setPendingAttachments((prev) => [...prev, ...staged])
-                  })
-                }}
-                style={
-                  behavior.composerMarkdown
-                    ? {
-                        color: 'transparent',
-                        caretColor: 'var(--chat-foreground-strong)'
-                      }
-                    : undefined
-                }
-                onKeyDown={(e) => {
-                  if (isComposerComposing(e, composing)) return
-                  // The suggestion's accept keys (batch AG): Tab or
-                  // ArrowRight on an empty composer fills the draft
-                  // with the ghost text; it never sends.
-                  if (
-                    suggestion &&
-                    (e.key === 'Tab' || e.key === 'ArrowRight')
-                  ) {
-                    e.preventDefault()
-                    setDraft(suggestion)
-                    return
-                  }
-                  if (
-                    behavior.composerMarkdown &&
-                    applyComposerMarkdownKey(e, draft, setDraft)
-                  ) {
-                    return
-                  }
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    send()
-                  }
-                }}
-                placeholder={
-                  suggestion
-                    ? ''
-                    : translate('{title} に送信', { title: props.chat.title })
-                }
-                aria-label={translate('サイド会話へのメッセージ')}
-                className="max-h-40 min-h-9 w-full field-sizing-content resize-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-                rows={1}
-              />
-              {suggestion && (
-                <PromptSuggestionGhost
-                  suggestion={suggestion}
-                  metricsClassName="px-3 py-2 text-base md:text-sm"
-                  onAccept={() => setDraft(suggestion)}
-                />
-              )}
-            </div>
-            {props.busy ? (
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                aria-label={translate('停止')}
-                title={translate('停止')}
-                onClick={props.onStop}
-              >
-                <Square />
-              </Button>
-            ) : null}
-            <Button
-              size="icon-sm"
-              aria-label={translate('送信')}
-              title={translate('送信')}
-              disabled={!draft.trim()}
-              onClick={send}
-            >
-              <ArrowUp />
-            </Button>
-          </div>
-          {props.catalog && (
-            <div className="flex items-center gap-1.5 px-0.5">
-              <ModelEffortChips
-                catalog={props.catalog}
-                botModel={props.bot.model}
-                botEffort={props.bot.effort}
-                subject={translate('この会話')}
-                agent={props.bot.agent}
-                onModel={props.onModel}
-                onEffort={props.onEffort}
-                onMode={props.onMode}
-              />
-              <span className="flex-1" />
-              {props.contextUsage && (
-                <ContextUsageRing usage={props.contextUsage} />
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      <SideChatComposer
+        bot={props.bot}
+        chatTitle={props.chat.title}
+        busy={props.busy}
+        catalog={props.catalog}
+        contextUsage={props.contextUsage}
+        promptSuggestion={props.promptSuggestion}
+        draftStore={props.draftStore}
+        draftKey={props.draftKey}
+        pendingAttachments={pendingAttachments}
+        setPendingAttachments={setPendingAttachments}
+        replyTarget={replyTarget}
+        onClearReply={() => setReplyTarget(null)}
+        onSend={send}
+        onStop={props.onStop}
+        onModel={props.onModel}
+        onEffort={props.onEffort}
+        onMode={props.onMode}
+        textareaRef={textareaRef}
+      />
     </div>
   )
 }
@@ -15876,6 +16199,122 @@ function workerTaskSender(task: DispatchSummary): 'owner' | 'bot' | 'worker' {
  * send starts a fresh session in the same workdir, and the composer
  * says so before the owner types.
  */
+/**
+ * The worker conversation's composer (#127): subscribes to this
+ * worker's own draft key alone, so typing re-renders this box —
+ * never the task transcript above it or the app shell. Send
+ * reads the store's latest value; a failure keeps the draft and
+ * shows the error here, as before.
+ */
+function WorkerComposer(props: {
+  released: boolean
+  running: boolean
+  hasQueuedBriefs: boolean
+  workerName?: string
+  draftStore: ComposerDraftStore
+  draftKey: string
+  /** Send an owner message; resolves 'queued'/'sent' or an error string. */
+  onSend: (text: string) => Promise<'sent' | 'queued' | string>
+}): React.JSX.Element {
+  const draft = useComposerDraft(props.draftStore, props.draftKey)
+  const setDraft = (value: string): void => props.draftStore.set(props.draftKey, value)
+  const [sending, setSending] = useState(false)
+  const [sendError, setSendError] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
+  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
+  const behavior = useContext(ChatBehaviorContext)
+  const send = async (): Promise<void> => {
+    const text = props.draftStore.get(props.draftKey).trim()
+    if (!text || sending) return
+    setSending(true)
+    setSendError(null)
+    try {
+      const result = await props.onSend(text)
+      if (result !== 'sent' && result !== 'queued') setSendError(result)
+    } finally {
+      setSending(false)
+    }
+  }
+  const { released, running } = props
+  return (
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
+      {released && (
+        <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
+          {translate('このワーカーは解放されています。送信すると、同じ作業フォルダで新しいセッションが始まります。')}</div>
+      )}
+      {running && (
+        <div className="flex items-center gap-1.5 px-2 text-xs text-muted-foreground">
+          <Clock className="size-3 shrink-0" />
+          {translate('現在のタスク終了後に送信')}
+        </div>
+      )}
+      {props.hasQueuedBriefs && !running && (
+        <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
+          {translate('メッセージは送信待ちに並んでいます。')}</div>
+      )}
+      <div className="flex items-end gap-1">
+        <div className="relative min-w-0 flex-1">
+          {behavior.composerMarkdown && (
+            <ComposerBackdrop
+              text={liveComposition?.text ?? draft}
+              metricsClassName="px-2 pt-1.5 text-sm"
+              barLeft={-5}
+              innerRef={backdropInnerRef}
+              composing={liveComposition}
+            />
+          )}
+          <textarea
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onScroll={(event) => {
+              const inner = backdropInnerRef.current
+              if (inner) {
+                inner.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`
+              }
+            }}
+            {...compositionHandlers}
+            onKeyDown={(event) => {
+              if (isComposerComposing(event, composing)) return
+              if (behavior.composerMarkdown && applyComposerMarkdownKey(event, draft, setDraft)) return
+              if (event.key !== 'Enter' || event.shiftKey) return
+              event.preventDefault()
+              if (!event.repeat) void send()
+            }}
+            placeholder={translate('{name} へのメッセージ', {
+              name: props.workerName ?? translate('ワーカー')
+            })}
+            rows={1}
+            style={
+              behavior.composerMarkdown
+                ? {
+                    color: 'transparent',
+                    caretColor: 'var(--chat-foreground-strong)'
+                  }
+                : undefined
+            }
+            className="scrollbar-sleek block max-h-[min(8lh,24dvh)] min-h-8 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+          />
+        </div>
+        <Button
+          size="icon-sm"
+          aria-label={translate('送信')}
+          title={translate('送信')}
+          disabled={!draft.trim() || sending}
+          onClick={() => void send()}
+        >
+          <ArrowUp />
+        </Button>
+      </div>
+      {sendError && (
+        <div className="worker-send-error max-h-[12dvh] overflow-y-auto px-2 text-xs text-destructive [overflow-wrap:anywhere]">
+          {sendError}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function WorkerView(props: {
   scrollKey: string
   /**
@@ -15898,9 +16337,13 @@ function WorkerView(props: {
   prompts: WorkerPrompt[]
   /** A worker id's display name, for parent-worker attribution. */
   workerNameOf: (workerId: string) => string | undefined
-  /** This worker conversation's own draft (batch AG: per conversation). */
-  draft: string
-  onDraftChange: (value: string) => void
+  /**
+   * This worker conversation's scoped draft store + key (batch AG
+   * keys in the #127 store): the composer subscribes, this view
+   * never re-renders for a keystroke.
+   */
+  draftStore: ComposerDraftStore
+  draftKey: string
   onBack: () => void
   /** Send an owner message; resolves 'queued' when it waits for the
    * running task, 'sent' when a task started, or an error string. */
@@ -15910,14 +16353,6 @@ function WorkerView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
 }): React.JSX.Element {
-  const draft = props.draft
-  const setDraft = props.onDraftChange
-  const [sending, setSending] = useState(false)
-  const [sendError, setSendError] = useState<string | null>(null)
-  const [composing, setComposing] = useState(false)
-  const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
-  const backdropInnerRef = useRef<HTMLDivElement | null>(null)
-  const behavior = useContext(ChatBehaviorContext)
   const { attach, scrollToBottom } = useScreenScroll(`worker:${props.scrollKey}`, true)
   const seenRevealNonceRef = useRef(props.revealNonce)
   useLayoutEffect(() => {
@@ -15935,19 +16370,6 @@ function WorkerView(props: {
     question && question.kind === 'question'
       ? { requestId: question.requestId, questions: question.questions }
       : null
-
-  const send = async (): Promise<void> => {
-    const text = draft.trim()
-    if (!text || sending) return
-    setSending(true)
-    setSendError(null)
-    try {
-      const result = await props.onSend(text)
-      if (result !== 'sent' && result !== 'queued') setSendError(result)
-    } finally {
-      setSending(false)
-    }
-  }
 
   const statusChip = worker
     ? worker.status === 'running'
@@ -16172,80 +16594,15 @@ function WorkerView(props: {
               : translate('このワーカーは破棄されました。記録は残りますが、新しいメッセージは送れません。')}
           </div>
         ) : (
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-1 rounded-xl border border-border bg-card p-1.5">
-            {released && (
-              <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
-                {translate('このワーカーは解放されています。送信すると、同じ作業フォルダで新しいセッションが始まります。')}</div>
-            )}
-            {running && (
-              <div className="flex items-center gap-1.5 px-2 text-xs text-muted-foreground">
-                <Clock className="size-3 shrink-0" />
-                {translate('現在のタスク終了後に送信')}
-              </div>
-            )}
-            {!!worker?.queuedBriefs?.length && !running && (
-              <div className="px-2 pt-1 text-xs text-chat-foreground-faint">
-                {translate('メッセージは送信待ちに並んでいます。')}</div>
-            )}
-            <div className="flex items-end gap-1">
-              <div className="relative min-w-0 flex-1">
-                {behavior.composerMarkdown && (
-                  <ComposerBackdrop
-                    text={liveComposition?.text ?? draft}
-                    metricsClassName="px-2 pt-1.5 text-sm"
-                    barLeft={-5}
-                    innerRef={backdropInnerRef}
-                    composing={liveComposition}
-                  />
-                )}
-                <textarea
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onScroll={(event) => {
-                    const inner = backdropInnerRef.current
-                    if (inner) {
-                      inner.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`
-                    }
-                  }}
-                  {...compositionHandlers}
-                  onKeyDown={(event) => {
-                    if (isComposerComposing(event, composing)) return
-                    if (behavior.composerMarkdown && applyComposerMarkdownKey(event, draft, setDraft)) return
-                    if (event.key !== 'Enter' || event.shiftKey) return
-                    event.preventDefault()
-                    if (!event.repeat) void send()
-                  }}
-                  placeholder={translate('{name} へのメッセージ', {
-                    name: worker?.workerName ?? translate('ワーカー')
-                  })}
-                  rows={1}
-                  style={
-                    behavior.composerMarkdown
-                      ? {
-                          color: 'transparent',
-                          caretColor: 'var(--chat-foreground-strong)'
-                        }
-                      : undefined
-                  }
-                  className="scrollbar-sleek block max-h-[min(8lh,24dvh)] min-h-8 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
-                />
-              </div>
-              <Button
-                size="icon-sm"
-                aria-label={translate('送信')}
-                title={translate('送信')}
-                disabled={!draft.trim() || sending}
-                onClick={() => void send()}
-              >
-                <ArrowUp />
-              </Button>
-            </div>
-            {sendError && (
-              <div className="worker-send-error max-h-[12dvh] overflow-y-auto px-2 text-xs text-destructive [overflow-wrap:anywhere]">
-                {sendError}
-              </div>
-            )}
-          </div>
+          <WorkerComposer
+            released={released}
+            running={running}
+            hasQueuedBriefs={!!worker?.queuedBriefs?.length}
+            workerName={worker?.workerName}
+            draftStore={props.draftStore}
+            draftKey={props.draftKey}
+            onSend={props.onSend}
+          />
         )}
       </div>
     </div>
@@ -16683,6 +17040,193 @@ function highlightMentionName(
   return parts
 }
 
+/** Stable empty transcript inputs (#127): a fresh `[]` per shell
+ * render would bust GroupTranscript's memo on the presence render
+ * alone (the caller's `?? []` for an unloaded room). */
+const EMPTY_GROUP_LINES: GroupJournalLine[] = []
+const EMPTY_GROUP_APPROVALS: (PendingApproval & { botName: string })[] = []
+
+/**
+ * The group room's transcript rows (#127): memoized so the room
+ * view — which subscribes to the draft for its audience label —
+ * never re-walks a long history per keystroke. Props are the
+ * stable arrays/primitives the room already holds.
+ */
+const GroupTranscript = memo(function GroupTranscript(props: {
+  lines: GroupJournalLine[]
+  approvals: (PendingApproval & { botName: string })[]
+  bots: BotSummary[]
+  memberBotIds: string[]
+  findCurrentRow: number | null
+  linkPreviews: boolean
+  lastAssistantLineIndex: number
+  onOpenMemory?: (botName: string) => void
+  onApproval: (
+    botName: string,
+    requestId: string,
+    decision: ApprovalDecision
+  ) => void
+  onSetReplyTarget: React.Dispatch<React.SetStateAction<ReplyTarget | null>>
+}): React.JSX.Element {
+  const memberBots = props.memberBotIds
+    .map((id) => props.bots.find((bot) => bot.id === id))
+    .filter((bot): bot is BotSummary => bot !== undefined)
+  const memberName = (botId?: string): string =>
+    props.bots.find((bot) => bot.id === botId)?.name ?? 'Bot'
+  return (
+    <>
+    {props.lines.length === 0 && (
+      <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
+        <p className="text-sm text-chat-foreground">
+          {translate('グループチャットです。メンバー全員に同じ話題を聞けます。')}</p>
+      </div>
+    )}
+    {props.lines.map((line, index) =>
+      line.role === 'user' ? (
+        // A sent reply reads its quote back as the chip over
+        // the rest of the message (batch AU, OD-2), the same
+        // read-back the home transcript does; the rest keeps
+        // the room's mention highlighting.
+        (() => {
+          const quote = replyQuoteOf(line.text)
+          const bodyText = quote ? quote.rest : line.text
+          return (
+        <div
+          key={index}
+          data-find-current={props.findCurrentRow === index || undefined}
+          className={cn(
+            'group flex w-full flex-col items-end',
+            findRowClass(props.findCurrentRow === index)
+          )}
+        >
+          <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
+            {quote && (
+              <ReplyQuoteChip
+                author={quote.author}
+                label={quote.label}
+                excerpt={quote.excerpt}
+              />
+            )}
+            <div className="break-words whitespace-pre-wrap" data-quote-source>
+              {botGroupMentionSegments(
+                bodyText,
+                memberBots.map((bot) => bot.name)
+              ).map((segment, segmentIndex) =>
+                segment.mention ? (
+                  <span
+                    key={segmentIndex}
+                    className="rounded bg-foreground/10 px-0.5 font-medium"
+                  >
+                    {segment.text}
+                  </span>
+                ) : (
+                  <span key={segmentIndex}>
+                    <LinkifiedText
+                      text={segment.text}
+                      enabled={props.linkPreviews}
+                    />
+                  </span>
+                )
+              )}
+            </div>
+            {line.attachments && line.attachments.length > 0 && (
+              <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
+                {line.attachments.map((name) => (
+                  <span
+                    key={name}
+                    className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
+                  >
+                    <Paperclip className="size-3" />
+                    {name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <MessageActions text={line.text} at={line.at} />
+        </div>
+          )
+        })()
+      ) : line.role === 'assistant' ? (
+        <div
+          key={index}
+          data-find-current={props.findCurrentRow === index || undefined}
+          className={cn(
+            'group flex max-w-full flex-col gap-1',
+            findRowClass(props.findCurrentRow === index)
+          )}
+        >
+          <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
+            <Bot className="size-3" />
+            {line.botName ?? memberName(line.botId)}
+          </span>
+          <div
+            className="text-sm leading-relaxed text-chat-foreground select-text"
+            data-quote-source
+          >
+            <MarkdownMessage text={line.text} />
+          </div>
+          <MessageActions
+            text={line.text}
+            at={line.at}
+            alwaysVisible={index === props.lastAssistantLineIndex}
+            scrollToTop
+            onReply={() =>
+              props.onSetReplyTarget({
+                author: 'agent',
+                label: line.botName ?? memberName(line.botId),
+                excerpt: replyExcerpt(line.text)
+              })
+            }
+          />
+        </div>
+      ) : line.memoryUpdated ? (
+        <div
+          key={index}
+          data-find-current={props.findCurrentRow === index || undefined}
+          className={cn(
+            'flex max-w-full flex-col gap-1',
+            findRowClass(props.findCurrentRow === index)
+          )}
+        >
+          <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
+            <Bot className="size-3" />
+            {line.botName ?? memberName(line.botId)}
+          </span>
+          <MemoryUpdatedRow
+            note={line.memoryUpdated}
+            onOpenMemory={() =>
+              line.botName && props.onOpenMemory?.(line.botName)
+            }
+          />
+        </div>
+      ) : (
+        <div
+          key={index}
+          data-find-current={props.findCurrentRow === index || undefined}
+          className={cn(
+            'mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint',
+            findRowClass(props.findCurrentRow === index)
+          )}
+        >
+          {line.text}
+        </div>
+      )
+    )}
+    {props.approvals.map((approval) => (
+      <ApprovalCard
+        key={approval.requestId}
+        approval={approval}
+        botName={approval.botName}
+        onRespond={(requestId, decision) =>
+          props.onApproval(approval.botName, requestId, decision)
+        }
+      />
+    ))}
+    </>
+  )
+})
+
 function GroupView(props: {
   group: BotGroupSummary
   bots: BotSummary[]
@@ -16690,9 +17234,14 @@ function GroupView(props: {
   approvals: (PendingApproval & { botName: string })[]
   questions: (PendingQuestion & { botName: string })[]
   catalogs: Record<string, ComposerCatalog | null>
-  /** This room's own composer draft (batch AG: per conversation). */
-  draft: string
-  onDraftChange: (value: string) => void
+  /**
+   * This room's scoped draft store + key (batch AG keys in the
+   * #127 store): this view subscribes (its header label and
+   * recipient row read the draft), but the transcript below is a
+   * memoized child, so a keystroke never re-walks the history.
+   */
+  draftStore: ComposerDraftStore
+  draftKey: string
   onMemberModel: (botName: string, model: string) => void
   onMemberEffort: (botName: string, effort: string) => void
   onMemberMode: (botName: string, choice: string | null) => void
@@ -16718,8 +17267,8 @@ function GroupView(props: {
   onOpenMemberHome: (botId: string) => void
   avatarSrcFor?: (bot: BotSummary) => string | null
 }): React.JSX.Element {
-  const draft = props.draft
-  const setDraft = props.onDraftChange
+  const draft = useComposerDraft(props.draftStore, props.draftKey)
+  const setDraft = (value: string): void => props.draftStore.set(props.draftKey, value)
   // Pending group attachments (batch Y): SOURCE paths + display
   // names, not staged rows — the room owns no folder, and each
   // responder's staged copy is made from the source at delivery.
@@ -16741,6 +17290,25 @@ function GroupView(props: {
   useEffect(() => {
     setReplyTarget(null)
   }, [props.group.id])
+  // Stable transcript callbacks (#127 measurement): the App-side
+  // inline wrappers recreate on every shell render, which would
+  // bust GroupTranscript's memo on the empty→non-empty presence
+  // render alone. Route through a latest-props ref so identity
+  // stays stable while behavior always calls the current handler.
+  const latestGroupPropsRef = useRef(props)
+  latestGroupPropsRef.current = props
+  const transcriptApproval = useCallback(
+    (botName: string, requestId: string, decision: ApprovalDecision): void => {
+      latestGroupPropsRef.current.onApproval(botName, requestId, decision)
+    },
+    []
+  )
+  const transcriptOpenMemory = useCallback(
+    (botName: string): void => {
+      latestGroupPropsRef.current.onOpenMemory?.(botName)
+    },
+    []
+  )
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const { scrollRef, attach } = useScreenScroll(`group:${props.group.id}`, true)
@@ -16977,161 +17545,32 @@ function GroupView(props: {
       <SelectionQuotePopover
         containerRef={scrollRef as React.RefObject<HTMLElement | null>}
         onAdd={(text) =>
-          setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+          setDraft(
+            appendSelectionQuote(
+              props.draftStore.get(props.draftKey),
+              formatSelectionQuote(text)
+            )
+          )
         }
       />
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
         <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
           <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
-            {props.lines.length === 0 && (
-              <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
-                <p className="text-sm text-chat-foreground">
-                  {translate('グループチャットです。メンバー全員に同じ話題を聞けます。')}</p>
-              </div>
-            )}
-            {props.lines.map((line, index) =>
-              line.role === 'user' ? (
-                // A sent reply reads its quote back as the chip over
-                // the rest of the message (batch AU, OD-2), the same
-                // read-back the home transcript does; the rest keeps
-                // the room's mention highlighting.
-                (() => {
-                  const quote = replyQuoteOf(line.text)
-                  const bodyText = quote ? quote.rest : line.text
-                  return (
-                <div
-                  key={index}
-                  data-find-current={find.currentRow === index || undefined}
-                  className={cn(
-                    'group flex w-full flex-col items-end',
-                    findRowClass(find.currentRow === index)
-                  )}
-                >
-                  <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
-                    {quote && (
-                      <ReplyQuoteChip
-                        author={quote.author}
-                        label={quote.label}
-                        excerpt={quote.excerpt}
-                      />
-                    )}
-                    <div className="break-words whitespace-pre-wrap" data-quote-source>
-                      {botGroupMentionSegments(
-                        bodyText,
-                        memberBots.map((bot) => bot.name)
-                      ).map((segment, segmentIndex) =>
-                        segment.mention ? (
-                          <span
-                            key={segmentIndex}
-                            className="rounded bg-foreground/10 px-0.5 font-medium"
-                          >
-                            {segment.text}
-                          </span>
-                        ) : (
-                          <span key={segmentIndex}>
-                            <LinkifiedText
-                              text={segment.text}
-                              enabled={behavior.linkPreviews}
-                            />
-                          </span>
-                        )
-                      )}
-                    </div>
-                    {line.attachments && line.attachments.length > 0 && (
-                      <div className="message-attachments mt-1.5 flex flex-wrap gap-1">
-                        {line.attachments.map((name) => (
-                          <span
-                            key={name}
-                            className="flex items-center gap-1 rounded-md bg-foreground/5 px-1.5 py-0.5 text-xs text-chat-foreground-faint"
-                          >
-                            <Paperclip className="size-3" />
-                            {name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <MessageActions text={line.text} at={line.at} />
-                </div>
-                  )
-                })()
-              ) : line.role === 'assistant' ? (
-                <div
-                  key={index}
-                  data-find-current={find.currentRow === index || undefined}
-                  className={cn(
-                    'group flex max-w-full flex-col gap-1',
-                    findRowClass(find.currentRow === index)
-                  )}
-                >
-                  <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
-                    <Bot className="size-3" />
-                    {line.botName ?? memberName(line.botId)}
-                  </span>
-                  <div
-                    className="text-sm leading-relaxed text-chat-foreground select-text"
-                    data-quote-source
-                  >
-                    <MarkdownMessage text={line.text} />
-                  </div>
-                  <MessageActions
-                    text={line.text}
-                    at={line.at}
-                    alwaysVisible={index === lastAssistantLineIndex}
-                    scrollToTop
-                    onReply={() =>
-                      setReplyTarget({
-                        author: 'agent',
-                        label: line.botName ?? memberName(line.botId),
-                        excerpt: replyExcerpt(line.text)
-                      })
-                    }
-                  />
-                </div>
-              ) : line.memoryUpdated ? (
-                <div
-                  key={index}
-                  data-find-current={find.currentRow === index || undefined}
-                  className={cn(
-                    'flex max-w-full flex-col gap-1',
-                    findRowClass(find.currentRow === index)
-                  )}
-                >
-                  <span className="flex items-center gap-1.5 text-xs text-chat-foreground-faint">
-                    <Bot className="size-3" />
-                    {line.botName ?? memberName(line.botId)}
-                  </span>
-                  <MemoryUpdatedRow
-                    note={line.memoryUpdated}
-                    onOpenMemory={() =>
-                      line.botName && props.onOpenMemory?.(line.botName)
-                    }
-                  />
-                </div>
-              ) : (
-                <div
-                  key={index}
-                  data-find-current={find.currentRow === index || undefined}
-                  className={cn(
-                    'mx-auto max-w-[90%] text-center text-xs text-chat-foreground-faint',
-                    findRowClass(find.currentRow === index)
-                  )}
-                >
-                  {line.text}
-                </div>
-              )
-            )}
-            {props.approvals.map((approval) => (
-              <ApprovalCard
-                key={approval.requestId}
-                approval={approval}
-                botName={approval.botName}
-                onRespond={(requestId, decision) =>
-                  props.onApproval(approval.botName, requestId, decision)
-                }
-              />
-            ))}
+            <GroupTranscript
+              lines={props.lines.length === 0 ? EMPTY_GROUP_LINES : props.lines}
+              approvals={
+                props.approvals.length === 0 ? EMPTY_GROUP_APPROVALS : props.approvals
+              }
+              bots={props.bots}
+              memberBotIds={props.group.memberBotIds}
+              findCurrentRow={find.currentRow}
+              linkPreviews={behavior.linkPreviews}
+              lastAssistantLineIndex={lastAssistantLineIndex}
+              onOpenMemory={transcriptOpenMemory}
+              onApproval={transcriptApproval}
+              onSetReplyTarget={setReplyTarget}
+            />
           </div>
         </div>
       </div>
@@ -20085,6 +20524,1107 @@ function IntegrationVerification({ name }: { name: string }): React.JSX.Element 
   )
 }
 
+/**
+ * The queued-item edit field (#127): the text is local to this
+ * form, so typing in it never re-renders the app shell (only the
+ * edited row's id lives in App state). Keyed by item id at the
+ * call site, so a different row starts from its own text.
+ */
+function QueuedEditForm(props: {
+  initialText: string
+  onSave: (text: string) => void
+  onCancel: () => void
+}): React.JSX.Element {
+  const [text, setText] = useState(props.initialText)
+  return (
+    <span className="flex min-w-0 flex-1 flex-col gap-1">
+      <textarea
+        className="queued-edit w-full resize-none rounded-md border border-border bg-background px-2 py-1 text-[13px] text-foreground outline-none"
+        rows={2}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        autoFocus
+      />
+      <span className="flex gap-1">
+        <Button
+          size="xs"
+          onClick={() => props.onSave(text)}
+          disabled={!text.trim()}
+        >
+          {translate('保存')}</Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          onClick={() => props.onCancel()}
+        >
+          {translate('キャンセル')}</Button>
+      </span>
+    </span>
+  )
+}
+
+/**
+ * The worker-dispatch panel above the home composer (#127): the
+ * task text is local to this panel, so typing in it never
+ * re-renders the app shell. The owner text across a close is
+ * kept by the caller's stash ref (close stashes, reopen seeds).
+ */
+function DispatchPanel(props: {
+  boundProjectName: string | null
+  workerOptions: { value: string; label: string }[]
+  worker: string
+  onWorkerChange: (value: string) => void
+  initialTask: string
+  error: string | null
+  onClose: (task: string) => void
+  onSubmit: (task: string) => void
+}): React.JSX.Element {
+  const [task, setTask] = useState(props.initialTask)
+  return (
+    <div className="dispatch-panel rounded-xl border border-border bg-card p-3">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 text-sm font-medium text-card-foreground">
+          {translate('ワーカーに作業を依頼')}</span>
+        <Button
+          size="xs"
+          variant="secondary"
+          onClick={() => props.onClose(task)}
+        >
+          {translate('閉じる')}</Button>
+      </div>
+      {props.boundProjectName === null ? (
+        <div className="mt-2 text-xs leading-relaxed text-muted-foreground">
+          {translate('依頼にはプロジェクトの紐付けが必要です。「設定」からプロジェクトを紐付けてください。')}</div>
+      ) : (
+        <>
+          <div className="mt-2.5 flex gap-2">
+            <FormSelect
+              className="flex-1"
+              value={props.worker}
+              onValueChange={props.onWorkerChange}
+              options={props.workerOptions}
+            />
+          </div>
+          <div className="mt-2 text-xs text-muted-foreground">
+            {translate('プロジェクト：{name}', { name: props.boundProjectName })}</div>
+          <Textarea
+            className="mt-2 w-full resize-none"
+            value={task}
+            onChange={(e) => setTask(e.target.value)}
+            placeholder={translate('ワーカーへの作業内容（例： README の誤字を直して）')}
+            rows={3}
+            autoFocus
+          />
+          {props.error && (
+            <div className="form-error mt-2 text-xs text-destructive">
+              {props.error}
+            </div>
+          )}
+          <div className="mt-2 flex items-center gap-2">
+            <span className="min-w-0 flex-1 text-xs text-muted-foreground">
+              {translate("Git リポジトリでは新しいワークツリーで作業します。結果は\n                            このチャットに戻ります。")}</span>
+            <Button
+              size="sm"
+              onClick={() => props.onSubmit(task)}
+              disabled={!task.trim()}
+            >
+              {translate('依頼する')}</Button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The home (main) conversation's composer (#127): extracted from
+ * the App body so typing re-renders only this box. It subscribes
+ * to the main conversation's scoped draft key; caret, IME
+ * composition, slash/@ picker and steer-chord state are local
+ * here (selection- and conversion-only state never re-renders
+ * the shell or the history). Send/stop/recall stay App-level
+ * callbacks that read the store's latest value synchronously.
+ * Issue #128 ported (was the App-body textarea): a question card
+ * above this composer no longer unmounts it. This box stays
+ * mounted — same DOM node, draft and selection — held inert
+ * while the question is answerable (never mid-IME-composition),
+ * the card claims focus once when it lands mid-draft, and the
+ * captured selection is restored after it clears, only when
+ * nothing else took focus. Keys held from the card have their
+ * auto-repeats swallowed here until release.
+ */
+function HomeComposer(props: {
+  bot: BotSummary
+  draftStore: ComposerDraftStore
+  draftKey: string
+  behavior: ChatBehaviorSettings
+  promptSuggestion: string | null
+  busy: boolean
+  nativeFollowUp: boolean
+  catalog: ComposerCatalog | undefined
+  attachments: SessionAttachment[]
+  replyTarget: ReplyTarget | null
+  permissionChoice: PermissionChoice
+  conversationMode: PermissionChoice | undefined
+  contextUsage: ContextUsageSummary | null
+  showDispatch: boolean
+  joinedTop: boolean
+  activeModes: Record<string, PermissionMode | undefined>
+  nextHomeMode: PermissionChoice
+  steerHeadItem: { id: string } | undefined
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>
+  recallRef: React.RefObject<{
+    prompts: string[]
+    index: number
+    stash: string
+    recalled: string
+  } | null>
+  onSend: (alternate?: boolean) => Promise<void>
+  onStop: () => Promise<void>
+  onSteerQueued: (id?: string) => Promise<void>
+  onHostCommand: (name: string) => void
+  onStepRecall: (direction: 'back' | 'forward') => boolean
+  onClearReply: () => void
+  onRemoveAttachment: (path: string) => void
+  onPickAttachments: () => void
+  onPasteAttachments: (staged: SessionAttachment[]) => void
+  onToggleDispatch: () => void
+  onModel: (model: string) => void
+  onEffort: (effort: string) => void
+  onMode: (choice: string | null) => void
+  onPermission: (choice: PermissionChoice) => Promise<void>
+  onResetPermission: () => Promise<void>
+  /**
+   * Issue #128: whether the Home question card stands above this
+   * composer, and which request it is (the card claims focus once
+   * per request). The card's root and held-key set are shared with
+   * the panel App renders; the snapshot/restore state is local.
+   */
+  questionPending: boolean
+  questionRequestId: string | null
+  questionCardRef: React.RefObject<HTMLDivElement | null>
+  heldKeysRef: React.RefObject<Set<string>>
+  /** The conversation surface this composer belongs to (`<bot>\n<tab>`). */
+  scopeKey: string
+}): React.JSX.Element {
+  const current = props.bot
+  const currentCatalog = props.catalog
+  const currentAttachments = props.attachments
+  const currentReplyTarget = props.replyTarget
+  const currentBusy = props.busy
+  const chatBehavior = props.behavior
+  const currentPermissionChoice = props.permissionChoice
+  const conversationMode = props.conversationMode
+  const nativeFollowUp = props.nativeFollowUp
+  const activeCodexModes = props.activeModes
+  const nextHomeMode = props.nextHomeMode
+  const contextUsage = props.contextUsage
+  const steerHeadItem = props.steerHeadItem
+  const showDispatch = props.showDispatch
+  const mainTextareaRef = props.textareaRef
+  const recallRef = props.recallRef
+  const draft = useComposerDraft(props.draftStore, props.draftKey)
+  const setDraft = (value: string): void => props.draftStore.set(props.draftKey, value)
+  const hasDraft = Boolean(draft.trim() || currentAttachments.length)
+  // The prompt suggestion (batch BP): ghosted only while empty.
+  const promptSuggestion = draft === '' ? props.promptSuggestion : null
+  const [slashIndex, setSlashIndex] = useState(0)
+  const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
+  /** The main textarea's caret: both pickers key off the token ending at it. */
+  const [mainCaret, setMainCaret] = useState(0)
+  const beforeMainCaret = draft.slice(0, mainCaret)
+  const leadingSlash =
+    mainCaret >= draft.length ? LEADING_SLASH_TRIGGER.exec(draft) : null
+  const midSlash = leadingSlash ? null : MID_PROMPT_SLASH_TRIGGER.exec(beforeMainCaret)
+  const slashTrigger = leadingSlash
+    ? { kind: 'leading' as const, query: leadingSlash[1] ?? '', key: `leading:${mainCaret}` }
+    : midSlash
+      ? {
+          kind: 'mid' as const,
+          query: (midSlash[1] ?? '').replace(/^skill:/, ''),
+          key: `mid:${mainCaret - (midSlash[0] ?? '').length}`
+        }
+      : null
+  const slashCandidates: SlashPickerItem[] = (() => {
+    if (!current || !slashTrigger) return []
+    const items: SlashPickerItem[] = []
+    let commandCount = 0
+    for (const command of hostSlashCommands()) {
+      if (commandCount >= 50) break
+      commandCount++
+      items.push({
+        key: `host-${command.name}`,
+        name: command.name,
+        label: `/${command.name}`,
+        description: command.description,
+        section: translate('コマンド'),
+        action: { kind: 'host', name: command.name }
+      })
+    }
+    const agentCommands =
+      currentCatalog && currentCatalog.commands.length > 0
+        ? currentCatalog.commands
+        : (AGENT_SLASH_COMMANDS[current.agent] ?? [])
+    for (const command of agentCommands) {
+      if (commandCount >= 50) break
+      if (hostSlashCommands().some((c) => c.name === command.name)) continue
+      commandCount++
+      items.push({
+        key: `agent-${command.name}`,
+        name: command.name,
+        label: `/${command.name}`,
+        description: command.description,
+        section: translate('エージェント'),
+        action: { kind: 'insert', text: `/${command.name} ` }
+      })
+    }
+    let skillCount = 0
+    for (const skill of currentCatalog?.skills ?? []) {
+      if (skillCount >= 500) break
+      skillCount++
+      items.push({
+        key: `skill-${skill.name}`,
+        name: skill.name,
+        label: skill.invoke,
+        description: skill.description,
+        section: translate('スキル'),
+        action: { kind: 'insert', text: `${skill.invoke} ` }
+      })
+    }
+    return items
+  })()
+  const slashItems = rankPickerItems(
+    slashCandidates.map((item, stableOrder) => ({ item, stableOrder })),
+    slashTrigger?.query ?? ''
+  )
+  /** The trigger the owner dismissed with Escape, by position — typing on reopens the picker. */
+  const [slashDismissedKey, setSlashDismissedKey] = useState<string | null>(null)
+  const slashOpen =
+    slashItems.length > 0 &&
+    !current?.paused &&
+    slashTrigger !== null &&
+    slashDismissedKey !== slashTrigger.key
+
+  // -----------------------------------------------------------------
+  // The @ file picker (batch BN-6): a bot holds no project
+  // workspace, so the main composer's @ menu honestly offers the
+  // bot folder's own files — the references a prompt here can
+  // actually mean. A pick inserts Orca's file-reference token
+  // (@path, quoted when the path needs it) at the caret.
+  // -----------------------------------------------------------------
+  const mentionTrigger =
+    !slashTrigger && current ? matchMentionTrigger(beforeMainCaret) : null
+  const [botFiles, setBotFiles] = useState<Record<string, string[]>>({})
+  useEffect(() => {
+    if (!mentionTrigger || !current) return
+    const botName = current.name
+    if (botFiles[botName]) return
+    void window.manta
+      .listBotFiles(botName)
+      .then((files) => setBotFiles((prev) => ({ ...prev, [botName]: files })))
+      .catch(() => {})
+  }, [mentionTrigger, current, botFiles])
+  const mentionItems: string[] = (() => {
+    if (!mentionTrigger || !current) return []
+    const query = mentionTrigger.query
+    const ranked: { path: string; rank: number; order: number }[] = []
+    ;(botFiles[current.name] ?? []).forEach((path, order) => {
+      const rank = pickerMatchRank({ name: path }, query)
+      if (rank !== null) ranked.push({ path, rank, order })
+    })
+    return ranked
+      .sort((a, b) => a.rank - b.rank || a.order - b.order)
+      .slice(0, 50)
+      .map((entry) => entry.path)
+  })()
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [mentionDismissedKey, setMentionDismissedKey] = useState<string | null>(null)
+  const mentionKey = mentionTrigger ? `@:${mentionTrigger.start}` : null
+  const mentionOpen =
+    mentionItems.length > 0 && !current?.paused && mentionDismissedKey !== mentionKey
+  useEffect(() => {
+    setMentionIndex(0)
+  }, [mentionTrigger?.query])
+
+  /** IME composition ownership for the composer (ported helper). */
+  const ime = useImeEnterGestureOwnership()
+  /**
+   * Reactive mirror of the IME hook's composing flag (#128): the
+   * inert hold below must wait out a live composition, which the
+   * hook's own flag cannot trigger a render for. Start/end only —
+   * never per keystroke (#127).
+   */
+  const [mainComposing, setMainComposing] = useState(false)
+  const { liveComposition: mainLiveComposition, compositionHandlers: mainCompositionHandlers } =
+    useComposerComposition(
+      (active) => {
+        ime.setComposing(active)
+        setMainComposing(active)
+      },
+      setDraft
+    )
+
+  useEffect(() => {
+    if (slashTrigger) {
+      setSlashIndex(preferredPickerIndex(slashItems, slashTrigger.query))
+    }
+    // The items are recomputed with the query; only the query keys the reset.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slashTrigger?.query])
+
+  /** Restore the textarea's caret after a pick rewrote the draft around it. */
+  const restoreMainCaret = (caret: number): void => {
+    requestAnimationFrame(() => {
+      const el = mainTextareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(caret, caret)
+      }
+    })
+  }
+
+  const pickSlashItem = (item: SlashPickerItem): void => {
+    if (slashTrigger?.kind === 'mid') {
+      // A mid-prompt pick only inserts (Orca's rule): the token at
+      // the caret is replaced, the rest of the draft is untouched,
+      // and nothing dispatches from here — a host command inserts
+      // its token instead of running.
+      const token =
+        item.action.kind === 'insert'
+          ? item.action.text.trimEnd()
+          : `/${item.action.name}`
+      const applied = applySlashSuggestion(draft, mainCaret, token)
+      setDraft(applied.draft)
+      setMainCaret(applied.caret)
+      restoreMainCaret(applied.caret)
+      return
+    }
+    if (item.action.kind === 'host') {
+      setDraft('')
+      recallRef.current = null
+      props.onHostCommand(item.action.name)
+    } else {
+      setDraft(item.action.text)
+      setMainCaret(item.action.text.length)
+    }
+  }
+
+  const pickMentionItem = (path: string): void => {
+    const applied = applyMentionSuggestion(
+      draft,
+      mainCaret,
+      formatFileReference(path)
+    )
+    setDraft(applied.draft)
+    setMainCaret(applied.caret)
+    restoreMainCaret(applied.caret)
+  }
+
+  // The steer chord (moved from App with the composer, #127).
+  const composerRootRef = useRef<HTMLDivElement | null>(null)
+  const chordKeyIsMac = /mac/i.test(
+    (navigator as Navigator & { userAgentData?: { platform?: string } })
+      .userAgentData?.platform ??
+      navigator.platform ??
+      ''
+  )
+  const steerChord = useSteerChordPreview(
+    composerRootRef,
+    {
+      alternateSend: nativeFollowUp ? 'steer' : undefined,
+      hasDraft,
+      chordSteersHead: nativeFollowUp
+    },
+    steerHeadItem
+      ? () => {
+          void props.onSteerQueued(steerHeadItem.id)
+          return true
+        }
+      : undefined,
+    () => {
+      void props.onSend(true)
+    },
+    slashOpen || mentionOpen,
+    chordKeyIsMac ? 'Meta' : 'Control'
+  )
+
+  /**
+   * Issue #128: the question↔composer focus hand-off, ported from
+   * the App-body textarea. The snapshot is refreshed from the live
+   * textarea on focus/select/input/composition-end (handlers
+   * below). A question landing mid-draft claims the card itself
+   * once — the key sink, never a button, and never mid-composition
+   * or from another field/surface; when it clears, the composer
+   * is restored with its captured selection on rAF, re-checked
+   * then, only if the snapshot still names this surface, no
+   * follow-up question stands, and focus has not moved elsewhere.
+   * A scope change drops the snapshot: nothing restores into a
+   * surface the owner left.
+   */
+  const homeComposerFocusRef = useRef<ComposerFocusSnapshot | null>(null)
+  const homeComposerRestoreRafRef = useRef<number | null>(null)
+  const homeQuestionCardFocusedForRef = useRef<string | null>(null)
+  /** Mirrors of the render-time pending/scope for the rAF callback. */
+  const homeQuestionPendingRef = useRef(false)
+  const homeComposerScopeRef = useRef('')
+  homeQuestionPendingRef.current = props.questionPending
+  homeComposerScopeRef.current = props.scopeKey
+  const homeComposerInert = isComposerInertWhileQuestion({
+    questionPending: props.questionPending,
+    composing: mainComposing
+  })
+  /** Refresh the focus snapshot from the live textarea (focus/select/input/composition-end). */
+  const captureHomeComposerFocus = (el: HTMLTextAreaElement): void => {
+    homeComposerFocusRef.current = captureComposerFocusSnapshot(
+      el,
+      props.scopeKey,
+      document.activeElement === el,
+      ime.isComposing()
+    )
+  }
+  /** Where focus rests now, in the pure module's terms. */
+  const homeComposerFocusOwner = (): ComposerFocusOwner => {
+    const active = document.activeElement
+    if (!active || active === document.body) return 'none'
+    if (active === mainTextareaRef.current) return 'composer'
+    const card = props.questionCardRef.current
+    if (card && card.contains(active)) return 'question'
+    return 'other'
+  }
+  useLayoutEffect(() => {
+    const snapshot = homeComposerFocusRef.current
+    if (props.questionRequestId) {
+      if (homeComposerRestoreRafRef.current !== null) {
+        cancelAnimationFrame(homeComposerRestoreRafRef.current)
+        homeComposerRestoreRafRef.current = null
+      }
+      if (snapshot && snapshot.scopeKey !== props.scopeKey) {
+        homeComposerFocusRef.current = null
+      }
+      if (
+        !mainComposing &&
+        snapshot?.focused &&
+        snapshot.scopeKey === props.scopeKey &&
+        homeQuestionCardFocusedForRef.current !== props.questionRequestId
+      ) {
+        const owner = homeComposerFocusOwner()
+        if (owner === 'none' || owner === 'composer') {
+          props.questionCardRef.current?.focus()
+          homeQuestionCardFocusedForRef.current = props.questionRequestId
+        }
+      }
+      return
+    }
+    homeQuestionCardFocusedForRef.current = null
+    if (!snapshot) return
+    // Mid-composition the snapshot is not final yet (the end handler
+    // re-captures); the settle re-runs this effect with it current.
+    if (mainComposing) return
+    if (
+      !shouldRestoreComposerFocus({
+        snapshot,
+        scopeKey: props.scopeKey,
+        questionPending: false,
+        focusOwner: homeComposerFocusOwner()
+      })
+    ) {
+      homeComposerFocusRef.current = null
+      return
+    }
+    if (homeComposerRestoreRafRef.current !== null) return
+    homeComposerRestoreRafRef.current = requestAnimationFrame(() => {
+      homeComposerRestoreRafRef.current = null
+      if (homeQuestionPendingRef.current || ime.isComposing()) return
+      const latest = homeComposerFocusRef.current
+      const el = mainTextareaRef.current
+      if (!latest || !el) return
+      if (
+        !shouldRestoreComposerFocus({
+          snapshot: latest,
+          scopeKey: homeComposerScopeRef.current,
+          questionPending: false,
+          focusOwner: homeComposerFocusOwner()
+        })
+      ) {
+        homeComposerFocusRef.current = null
+        return
+      }
+      const selection = clampComposerSelection(latest, el.value.length)
+      el.focus()
+      try {
+        el.setSelectionRange(selection.start, selection.end)
+      } catch {
+        // A selection the platform refuses is not worth losing the focus for.
+      }
+      // Keep the snapshot: a follow-up question arriving right after
+      // this restore re-claims the card from the same claim instead
+      // of arriving to a forgotten focus. It drops naturally — the
+      // blur handler marks it unfocused, a scope change clears it.
+    })
+  }, [props.questionRequestId, props.scopeKey, mainComposing])
+  useEffect(
+    () => () => {
+      if (homeComposerRestoreRafRef.current !== null) {
+        cancelAnimationFrame(homeComposerRestoreRafRef.current)
+        homeComposerRestoreRafRef.current = null
+      }
+    },
+    []
+  )
+
+  const showStop = currentBusy && !hasDraft && !steerChord.preview
+  const primaryLabel = showStop
+    ? translate('停止')
+    : steerChord.preview ? translate('今すぐ送信') : translate('送信')
+
+  return (
+    <div
+      ref={composerRootRef}
+      inert={homeComposerInert}
+      data-composer-question-pending={
+        props.questionPending ? '' : undefined
+      }
+      className={cn(
+        'composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs',
+        props.joinedTop && !props.questionPending && 'rounded-t-none',
+        props.questionPending && 'opacity-60'
+      )}
+    >
+      {currentBusy && activeCodexModes[current.name] && nextHomeMode !== 'own' &&
+        activeCodexModes[current.name] !== nextHomeMode && (
+          <div className="px-2 py-1">
+            <ApprovalModeStatus mode={{ active: activeCodexModes[current.name], next: nextHomeMode }} />
+          </div>
+        )}
+      {!props.questionPending && slashOpen && (
+        <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
+          {slashItems.map((item, itemIndex) => {
+            // Group headings (batch BN-6): a heading
+            // opens each section's run, and only when
+            // more than one section has rows — a single
+            // section's rows keep the flat list.
+            const multiSection =
+              new Set(slashItems.map((entry) => entry.section)).size > 1
+            const opensSection =
+              multiSection &&
+              (itemIndex === 0 ||
+                slashItems[itemIndex - 1]?.section !== item.section)
+            return (
+              <div key={item.key}>
+                {opensSection && (
+                  <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
+                    {item.section}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
+                    itemIndex === slashIndex && 'bg-accent'
+                  )}
+                  onMouseEnter={() => setSlashIndex(itemIndex)}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    pickSlashItem(item)
+                  }}
+                >
+                  <span className="shrink-0 font-medium text-popover-foreground">
+                    {item.label}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                    {item.description}
+                  </span>
+                  {!multiSection && (
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {item.section}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {!props.questionPending && mentionOpen && (
+        <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
+          <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
+            {translate('ファイル')}
+          </div>
+          {mentionItems.map((path, itemIndex) => (
+            <button
+              key={path}
+              type="button"
+              className={cn(
+                'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
+                itemIndex === mentionIndex && 'bg-accent'
+              )}
+              onMouseEnter={() => setMentionIndex(itemIndex)}
+              onMouseDown={(e) => {
+                e.preventDefault()
+                pickMentionItem(path)
+              }}
+            >
+              <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate text-popover-foreground">
+                {path}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      <AttachmentChips
+        attachments={currentAttachments}
+        onRemove={props.onRemoveAttachment}
+      />
+      {currentReplyTarget && (
+        <ReplyQuoteChip
+          author={currentReplyTarget.author}
+          label={currentReplyTarget.label}
+          excerpt={currentReplyTarget.excerpt}
+          onClear={() => props.onClearReply()}
+        />
+      )}
+      <div className="relative">
+        {chatBehavior.composerMarkdown && (
+          <ComposerBackdrop
+            text={mainLiveComposition?.text ?? draft}
+            metricsClassName="px-2 pt-1.5 text-sm"
+            barLeft={-5}
+            innerRef={composerBackdropInnerRef}
+            composing={mainLiveComposition}
+          />
+        )}
+        <textarea
+          ref={mainTextareaRef}
+          value={draft}
+          spellCheck={chatBehavior.composerSpellcheck}
+          onScroll={(e) => {
+            const inner = composerBackdropInnerRef.current
+            if (inner) {
+              inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
+            }
+          }}
+          onPaste={(e) => {
+            void handleComposerPaste(e, {
+              botName: current.name,
+              onAttachments: (staged) => props.onPasteAttachments(staged)
+            })
+          }}
+        onChange={(e) => {
+          const value = e.target.value
+          // Editing a recalled prompt ends the recall
+          // (Orca's rule): Up/Down go back to moving
+          // the caret until the next recall starts.
+          if (
+            recallRef.current &&
+            value !== recallRef.current.recalled
+          ) {
+            recallRef.current = null
+          }
+          setDraft(value)
+          setMainCaret(e.target.selectionStart ?? value.length)
+          captureHomeComposerFocus(e.target)
+        }}
+        onSelect={(e) => {
+          setMainCaret(e.currentTarget.selectionStart ?? 0)
+          captureHomeComposerFocus(e.currentTarget)
+        }}
+        onFocus={(e) => captureHomeComposerFocus(e.currentTarget)}
+        onBlur={() => {
+          // Leaving the composer for another surface drops its
+          // restore claim; leaving for the question card (inert
+          // landing) keeps it.
+          const snapshot = homeComposerFocusRef.current
+          if (
+            snapshot &&
+            snapshot.scopeKey === props.scopeKey &&
+            !homeQuestionPendingRef.current
+          ) {
+            homeComposerFocusRef.current = { ...snapshot, focused: false }
+          }
+        }}
+        {...mainCompositionHandlers}
+        onCompositionEnd={(e) => {
+          mainCompositionHandlers.onCompositionEnd(e)
+          captureHomeComposerFocus(e.currentTarget)
+        }}
+        onKeyUp={(e) =>
+          noteQuestionKeyUp(props.heldKeysRef.current, e.key)
+        }
+        onKeyDown={(e) => {
+          // IME: an Enter that belongs to a composition
+          // (confirming a conversion) must never send,
+          // and no composer shortcut fires mid-composition.
+          if (isComposerComposing(e, ime.isComposing())) return
+          // Issue #128 held-key boundary: an auto-repeat of a press
+          // that began on the question card (and may have answered
+          // it) is swallowed here until release — no character
+          // insertion, picker pick or send from a still-held key
+          // after focus returns. A fresh press supersedes any stale
+          // entry; repeats of presses begun in this composer are
+          // untouched.
+          if (shouldSwallowHeldRepeat(props.heldKeysRef.current, e)) {
+            e.preventDefault()
+            return
+          }
+          if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            props.heldKeysRef.current.delete(e.key)
+          }
+          // Issue #128: while a question stands, Enter here is
+          // never a normal send (or steer) — the draft can only go
+          // out after the question clears. The composer is inert
+          // then, so this guards the composition tail and
+          // synthetic paths alike.
+          if (props.questionPending && e.key === 'Enter') {
+            e.preventDefault()
+            return
+          }
+          // The suggestion's accept keys (batch AG):
+          // Tab or ArrowRight on an empty composer
+          // fills the draft with the ghost text; it
+          // never sends.
+          if (
+            promptSuggestion &&
+            (e.key === 'Tab' || e.key === 'ArrowRight')
+          ) {
+            e.preventDefault()
+            setDraft(promptSuggestion)
+            return
+          }
+          if (mentionOpen) {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              setMentionIndex((index) =>
+                mentionItems.length === 0
+                  ? 0
+                  : (index + 1) % mentionItems.length
+              )
+              return
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              setMentionIndex((index) =>
+                mentionItems.length === 0
+                  ? 0
+                  : (index - 1 + mentionItems.length) %
+                    mentionItems.length
+              )
+              return
+            }
+            if (e.key === 'Enter' || e.key === 'Tab') {
+              e.preventDefault()
+              const path =
+                mentionItems[mentionIndex] ?? mentionItems[0]
+              if (path) pickMentionItem(path)
+              return
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              setMentionDismissedKey(mentionKey)
+              return
+            }
+          }
+          if (slashOpen) {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              setSlashIndex((index) =>
+                slashItems.length === 0
+                  ? 0
+                  : (index + 1) % slashItems.length
+              )
+              return
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              setSlashIndex((index) =>
+                slashItems.length === 0
+                  ? 0
+                  : (index - 1 + slashItems.length) %
+                    slashItems.length
+              )
+              return
+            }
+            if (e.key === 'Enter' || e.key === 'Tab') {
+              e.preventDefault()
+              const item = slashItems[slashIndex] ?? slashItems[0]
+              if (item) pickSlashItem(item)
+              return
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              setSlashDismissedKey(slashTrigger?.key ?? null)
+              return
+            }
+          }
+          // The Escape chain (batch BN-6, Orca's order):
+          // an open picker first (handled above), then
+          // the reply target clears, then the running
+          // turn stops.
+          if (e.key === 'Escape') {
+            if (current && currentReplyTarget) {
+              e.preventDefault()
+              props.onClearReply()
+              return
+            }
+            if (currentBusy) {
+              e.preventDefault()
+              void props.onStop()
+              return
+            }
+          }
+          if (
+            chatBehavior.composerMarkdown &&
+            applyComposerMarkdownKey(e, draft, setDraft)
+          ) {
+            return
+          }
+          // ⌘/Ctrl+Shift+Enter steers the head queued
+          // card into the running turn, whatever is
+          // typed (batch BN-6).
+          if (
+            e.key === 'Enter' &&
+            e.shiftKey &&
+            (chordKeyIsMac ? e.metaKey : e.ctrlKey)
+          ) {
+            e.preventDefault()
+            if (!e.repeat && steerHeadItem) {
+              void props.onSteerQueued(steerHeadItem.id)
+            }
+            return
+          }
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault()
+            if (e.repeat) return
+            const alternate = chordKeyIsMac ? e.metaKey : e.ctrlKey
+            if (hasDraft) void props.onSend(alternate)
+            else if (alternate && steerHeadItem) void props.onSteerQueued(steerHeadItem.id)
+            return
+          }
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            // Prompt recall only takes the key when the
+            // caret sits on the edge line, so multi-line
+            // drafts keep their caret movement.
+            const el = e.currentTarget
+            const start = el.selectionStart ?? 0
+            const end = el.selectionEnd ?? start
+            const onFirstLine = !el.value.slice(0, start).includes('\n')
+            const onLastLine = !el.value.slice(end).includes('\n')
+            if (
+              e.key === 'ArrowUp' &&
+              onFirstLine &&
+              props.onStepRecall('back')
+            ) {
+              e.preventDefault()
+            }
+            if (
+              e.key === 'ArrowDown' &&
+              onLastLine &&
+              props.onStepRecall('forward')
+            ) {
+              e.preventDefault()
+            }
+          }
+        }}
+        placeholder={
+          promptSuggestion
+            ? ''
+            : current.paused
+              ? translate('一時停止中です')
+              : currentBusy
+                ? nativeFollowUp
+                  ? translate('応答中… Enter でキュー、⌘Enter で追送')
+                  : translate('応答中… Enter でキュー')
+                : translate('何でも聞いてください、@ または /')
+        }
+        rows={2}
+        disabled={current.paused}
+        readOnly={homeComposerInert}
+        aria-disabled={props.questionPending ? true : undefined}
+        style={
+          chatBehavior.composerMarkdown
+            ? {
+                color: 'transparent',
+                caretColor: 'var(--chat-foreground-strong)'
+              }
+            : undefined
+        }
+        className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+        />
+        {promptSuggestion && (
+          <PromptSuggestionGhost
+            suggestion={promptSuggestion}
+            metricsClassName="px-2 pt-1.5 text-sm"
+            onAccept={() => setDraft(promptSuggestion)}
+          />
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 px-0.5 pt-0.5">
+        <button
+          type="button"
+          className={cn(
+            'dispatch-toggle flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+            showDispatch
+              ? 'bg-foreground/5 text-foreground'
+              : 'text-muted-foreground hover:bg-foreground/5'
+          )}
+          aria-label={translate('ワーカーに依頼')}
+          aria-pressed={showDispatch}
+          title={translate('ワーカーに依頼')}
+          onClick={() => props.onToggleDispatch()}
+        >
+          <Workflow className="size-4" />
+        </button>
+        <button
+          type="button"
+          className="attach-button flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+          aria-label={translate('ファイルを添付')}
+          title={translate('ファイルを添付')}
+          disabled={current.paused}
+          onClick={() => props.onPickAttachments()}
+        >
+          <Plus className="size-4" />
+        </button>
+        {!current.paused && !currentReplyTarget && !hasDraft && (
+          <IntegrationVerification key={current.id} name={current.name} />
+        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={translate('この会話の権限モード')}
+              title={translate('この会話の権限モード')}
+              className={cn(
+                'permission-chip flex shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                currentPermissionChoice === 'full-access'
+                  ? 'text-destructive'
+                  : 'text-muted-foreground'
+              )}
+            >
+              {(() => {
+                const Icon =
+                  currentPermissionChoice === 'own'
+                    ? Settings
+                    : PERMISSION_MODE_ICONS[
+                        currentPermissionChoice as PermissionMode
+                      ]
+                return <Icon className="size-3" />
+              })()}
+              {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-72">
+            <DropdownMenuLabel>{translate('この会話の権限')}</DropdownMenuLabel>
+            {conversationMode !== undefined && (
+              <>
+                <DropdownMenuItem onSelect={() => void props.onResetPermission()}>
+                  <span className="flex flex-col">
+                    <span>{translate('ボットの設定に戻す')}</span>
+                    <span className="text-xs text-muted-foreground">
+                      {translate('現在：')}{permissionChoiceLabel(current.permissionMode, current.agent)}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
+            <DropdownMenuRadioGroup
+              value={currentPermissionChoice}
+              onValueChange={(value) =>
+                void props.onPermission(value as PermissionChoice)
+              }
+            >
+              {supportedPermissionModes(current.agent).map((mode) => {
+                const Icon = PERMISSION_MODE_ICONS[mode]
+                return (
+                  <DropdownMenuRadioItem key={mode} value={mode}>
+                    <span className="flex items-start gap-1.5">
+                      <Icon
+                        className={cn(
+                          'mt-0.5 size-3.5 shrink-0',
+                          mode === 'full-access' && 'text-destructive'
+                        )}
+                      />
+                      <span className="flex flex-col">
+                        <span
+                          className={cn(
+                            mode === 'full-access' && 'text-destructive'
+                          )}
+                        >
+                          {PERMISSION_MODE_LABELS[mode]}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {current.agent === 'opencode-go' && mode === 'full-access' ? goFullWarning() : permissionModeDescriptions()[mode]}
+                        </span>
+                      </span>
+                    </span>
+                  </DropdownMenuRadioItem>
+                )
+              })}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {currentCatalog?.planAvailable && (
+          <button
+            type="button"
+            className={cn(
+              'plan-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              currentCatalog.planOn
+                ? 'bg-foreground/10 text-foreground'
+                : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
+            )}
+            aria-pressed={currentCatalog.planOn}
+            aria-label={translate('プランモードのオン / オフ')}
+            title={translate('プランモードのオン / オフ')}
+            onClick={() => props.onHostCommand('plan')}
+          >
+            <ListTodo className="size-3" />
+            {translate('プラン')}
+          </button>
+        )}
+        <ModelEffortChips
+          catalog={currentCatalog ?? null}
+          botModel={current.model}
+          botEffort={current.effort}
+          subject={translate('この会話')}
+          agent={current.agent}
+          onModel={props.onModel}
+          onEffort={props.onEffort}
+          onMode={props.onMode}
+        />
+        <div className="ml-auto flex items-center gap-1.5">
+          {contextUsage && (
+            <ContextUsageRing usage={contextUsage} />
+          )}
+          <Button
+            size="icon-round"
+            variant={showStop ? 'secondary' : 'default'}
+            aria-label={primaryLabel}
+            title={primaryLabel}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              // Send can become Stop between the two presses of a double click.
+              if (event.detail > 1) return
+              if (steerChord.preview) steerChord.runPreview()
+              else if (showStop) void props.onStop()
+              else void props.onSend()
+            }}
+            disabled={!showStop && (props.questionPending || current.paused || (!hasDraft && !steerChord.preview))}
+          >
+            {showStop ? (
+              <Square className="size-3.5 fill-current" />
+            ) : steerChord.preview ? (
+              <Reply className="size-4" />
+            ) : (
+              <ArrowUp className="size-4" />
+            )}
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** The steer-chord preview hook, built with this bundle's React (batch BN-6). */
 const useSteerChordPreview = createSteerChordPreviewHook({ useEffect, useState })
 
@@ -20298,32 +21838,20 @@ export default function App(): React.JSX.Element {
   >({})
   /** The main composer backdrop's inner box (batch AM): scroll sync
    *  is imperative, no re-render per scroll frame. */
-  const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  // #127: only the edited row's id lives here; its text is local
+  // to QueuedEditForm, so editing never re-renders the shell.
+  const [queueEdit, setQueueEdit] = useState<{ id: string } | null>(null)
   /**
-   * Issue #128: the Home composer's focus/selection memory across a
-   * question card (see lib/composer-question-focus.ts for the pure
-   * rules and the Orca/T3 references). The textarea stays mounted
-   * while a question stands; this snapshot is what a conditional
-   * restore after the answer/cancel is measured against.
+   * Issue #128: the refs shared between the Home question card and
+   * the HomeComposer below it — the card's root (focus hand-off and
+   * owner classification) and the held-key set a press begun on the
+   * card records into. The focus snapshot, inert hold and restore
+   * themselves live in HomeComposer (#127), which receives these.
    */
-  const homeComposerFocusRef = useRef<ComposerFocusSnapshot | null>(null)
-  /** Keys whose press began on the Home question card (#128 held-key boundary). */
   const homeQuestionHeldKeysRef = useRef<Set<string>>(new Set())
-  /** The standing question card's root (focus hand-off + owner classification). */
   const homeQuestionCardRef = useRef<HTMLDivElement | null>(null)
-  /** The scheduled post-answer focus restore (rAF, T3's schedule shape), if any. */
-  const homeComposerRestoreRafRef = useRef<number | null>(null)
-  /** The question requestId whose card already took focus, so it is claimed once. */
-  const homeQuestionCardFocusedForRef = useRef<string | null>(null)
-  /** Mirrors of the render-time pending/scope for the rAF callback to re-check. */
-  const homeQuestionPendingRef = useRef(false)
-  const homeComposerScopeRef = useRef('')
-  /** Reactive mirror of the IME hook's composing flag: a live composition delays the inert state. */
-  const [mainComposing, setMainComposing] = useState(false)
-  /** The queue row being edited in place, and its working text. */
-  const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
-  /** Grouped tool runs the owner toggled, by first item id. */
+  /** Grouped tool runs the owner toggled, by conversation-scoped first item id (#124). */
   const [toolRunOpen, setToolRunOpen] = useState<Record<string, boolean>>({})
   /**
    * Settled turns the owner opened (batch BJ): turn ids whose detail
@@ -20340,12 +21868,9 @@ export default function App(): React.JSX.Element {
     turnId: string
     chatId?: string
   } | null>(null)
-  /** The slash picker's highlighted row. */
-  const [slashIndex, setSlashIndex] = useState(0)
   /** A one-second tick while a turn runs, for the status line's clock. */
   const [tickNow, setTickNow] = useState(() => Date.now())
   const [loginRuns, setLoginRuns] = useState<Record<string, LoginRun>>({})
-  const [loginCode, setLoginCode] = useState('')
   // Login runs started only to copy their sign-in link (batch
   // BN-3): their URL event goes to the clipboard, not the browser.
   const linkCopyTargetsRef = useRef<Set<string>>(new Set())
@@ -20598,7 +22123,9 @@ export default function App(): React.JSX.Element {
   /** The dispatch form (from the chat, to one of the bot's workers). */
   const [showDispatch, setShowDispatch] = useState(false)
   const [dispatchWorker, setDispatchWorker] = useState('')
-  const [dispatchTask, setDispatchTask] = useState('')
+  // #127: the dispatch text is local to DispatchPanel; this ref
+  // only stashes it across close/reopen (a ref, never a render).
+  const dispatchTaskStashRef = useRef('')
   const [dispatchError, setDispatchError] = useState<string | null>(null)
   /** Schedules per bot, loaded from the main process like dispatches. */
   const [schedules, setSchedules] = useState<Record<string, ScheduleSummary[]>>({})
@@ -20643,7 +22170,12 @@ export default function App(): React.JSX.Element {
   const [workerSaving, setWorkerSaving] = useState(false)
   const [workerReordering, setWorkerReordering] = useState(false)
   const [dragWorkerName, setDragWorkerName] = useState<string | null>(null)
-  const [workerDropName, setWorkerDropName] = useState<string | null>(null)
+  const [workerDropIndex, setWorkerDropIndex] = useState<number | null>(null)
+  // Synchronous mirror of dragWorkerName for the dragover/drop
+  // handlers: the first dragover of a fast drag can fire before
+  // React flushes the dragstart state update, and gating
+  // preventDefault on the state alone would swallow the drop.
+  const dragWorkerNameRef = useRef<string | null>(null)
   const workerFormRef = useRef<HTMLDivElement>(null)
 
   /**
@@ -20675,33 +22207,42 @@ export default function App(): React.JSX.Element {
    * restarts in localStorage. The pre-AG per-bot store migrates
    * destructively on load (a bare bot-name key was the main
    * composer's draft — the only composer there was).
+   *
+   * #127: the record lives in the scoped external store now, not
+   * in App state — a keystroke notifies only the composer
+   * subscribed to that conversation's key. The shell subscribes
+   * to the presence signature only (a draft becoming empty or
+   * non-empty keeps a side chat reachable in the tree), so
+   * typing, caret moves and IME conversion never re-render App,
+   * the history or the sidebar. Imperative readers (send,
+   * recall, tree protection) read the store's latest value
+   * synchronously at call time.
    */
-  const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+  const draftStoreRef = useRef<ComposerDraftStore | null>(null)
+  if (draftStoreRef.current === null) {
+    let initial: Record<string, string> = {}
     try {
-      return parseComposerDrafts(
+      initial = parseComposerDrafts(
         JSON.parse(window.localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY) ?? '{}')
       )
     } catch {
-      return {}
+      initial = {}
     }
-  })
+    draftStoreRef.current = createComposerDraftStore(
+      initial,
+      createComposerDraftPersister(window.localStorage)
+    )
+  }
+  const draftStore = draftStoreRef.current
   /**
-   * Draft persistence (composer-drafts' persister, Orca's 250ms
-   * coalescing): the record used to write to localStorage
-   * synchronously on every keystroke — serializing every
-   * conversation's draft each time — which is part of why the
-   * composer intermittently felt unresponsive as drafts
-   * accumulated. Typing now schedules one coalesced write; the
-   * window close (pagehide/beforeunload/hidden) flushes it, and a
-   * draft turning empty (a send or a clear) flushes immediately so
-   * sent text cannot resurrect from a crash inside the window.
-   * The in-memory record above still updates per keystroke.
+   * Draft persistence flushes (the persister's Orca 250ms
+   * coalescing, above): window close (pagehide/beforeunload/
+   * hidden) flushes the coalesced write; a clear flushes
+   * immediately inside the store so sent text cannot resurrect
+   * from a crash inside the window.
    */
-  const draftPersisterRef = useRef<ComposerDraftPersister | null>(null)
   useEffect(() => {
-    const persister = createComposerDraftPersister(window.localStorage)
-    draftPersisterRef.current = persister
-    const flush = (): void => persister.flush()
+    const flush = (): void => draftStore.flush()
     const onVisibility = (): void => {
       if (document.visibilityState === 'hidden') flush()
     }
@@ -20712,21 +22253,16 @@ export default function App(): React.JSX.Element {
       window.removeEventListener('pagehide', flush)
       window.removeEventListener('beforeunload', flush)
       document.removeEventListener('visibilitychange', onVisibility)
-      persister.flush()
-      persister.dispose()
-      if (draftPersisterRef.current === persister) draftPersisterRef.current = null
+      // No dispose here (#127): the store is the window-lifetime
+      // draft home, and StrictMode's simulated unmount in dev
+      // would dispose it permanently (every later set a no-op)
+      // while the same ref store remounts. The persister still
+      // flushes on pagehide/beforeunload above.
     }
-  }, [])
-  const prevDraftsRef = useRef(drafts)
-  useEffect(() => {
-    const prev = prevDraftsRef.current
-    prevDraftsRef.current = drafts
-    const persister = draftPersisterRef.current
-    if (!persister) return
-    persister.schedule(drafts)
-    const cleared = Object.keys(prev).some((key) => prev[key] && !drafts[key])
-    if (cleared) persister.flush()
-  }, [drafts])
+  }, [draftStore])
+  // The one shell-level draft subscription: presence transitions
+  // only (see the store note above).
+  useComposerDraftPresence(draftStore)
   /** Bots with unseen activity, for the sidebar's unread weight. */
   const [unread, setUnread] = useState<Record<string, boolean>>({})
   /** Last session/worker activity per bot, for the sidebar's age. */
@@ -20742,6 +22278,16 @@ export default function App(): React.JSX.Element {
     Record<string, { text: string; at: number }>
   >({})
   const streamTextRef = useRef<Record<string, string>>({})
+  /**
+   * Streaming-text pacing (#125): provider text deltas coalesce per
+   * conversation before they touch display state, so a long reply
+   * costs one transcript append (and one last-bubble Markdown parse)
+   * per flush window instead of per delta. Display-only — the
+   * journal, event order and turn boundaries are unchanged; the
+   * session-event handler flushes ahead of every boundary event.
+   */
+  const [streamCoalescer] = useState(() => createStreamTextCoalescer())
+  useEffect(() => () => streamCoalescer.dispose(), [streamCoalescer])
   /** Deny feedback being written on an approval card, by request id. */
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
   /** The right Bot panel's active tab. */
@@ -21212,7 +22758,11 @@ export default function App(): React.JSX.Element {
         }
         if (history.length > 0) {
           setMessages((prev) => {
-            if ((prev[bot.name] ?? []).length > 0) return prev
+            // Coalesced stream text not yet flushed (#125) counts as
+            // live messages: replacing with the journal here would
+            // merge the in-flight segment into the journal's last
+            // row when its flush lands.
+            if ((prev[bot.name] ?? []).length > 0 || streamCoalescer.hasPending(bot.name)) return prev
             const items = journalToChatItems(history)
             return { ...prev, [bot.name]: items }
           })
@@ -21578,7 +23128,11 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
-      setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // Text deltas set last-activity from their coalesced flush
+      // (#125); every other event keeps the per-event stamp.
+      if (event.type !== 'text') {
+        setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      }
       // A settled turn's context usage (batch BN-6): stored per
       // conversation for the composer ring; nothing renders from
       // the event itself.
@@ -21605,12 +23159,37 @@ export default function App(): React.JSX.Element {
         })
         return
       }
+      // Streaming-text pacing for side chats (#125): deltas coalesce
+      // per chat into one display append per flush window; every
+      // non-text event for the chat flushes pending text first, so
+      // event order and turn boundaries are unchanged.
+      if (event.chatId) {
+        const streamKey = `${botName}\n${event.chatId}`
+        if (event.type === 'text') {
+          streamCoalescer.push(streamKey, event.text, (_key, text) => {
+            setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+            setChatMessages((prev) => {
+              const list = [...(prev[streamKey] ?? [])]
+              const last = list[list.length - 1]
+              if (last && last.kind === 'message' && last.role === 'assistant') {
+                list[list.length - 1] = { ...last, text: last.text + text }
+              } else {
+                list.push({ kind: 'message', role: 'assistant', text })
+              }
+              return { ...prev, [streamKey]: list }
+            })
+          })
+          return
+        }
+        streamCoalescer.flush(streamKey)
+      }
       // Batch K routing: an event tagged with a side chat or a group
       // thread belongs to that conversation's surface, never the
       // bot's home transcript.
       if (event.chatId) {
         const key = `${botName}\n${event.chatId}`
         if (event.type === 'user_message') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -21644,17 +23223,6 @@ export default function App(): React.JSX.Element {
               }
             ]
           }))
-        } else if (event.type === 'text') {
-          setChatMessages((prev) => {
-            const list = [...(prev[key] ?? [])]
-            const last = list[list.length - 1]
-            if (last && last.kind === 'message' && last.role === 'assistant') {
-              list[list.length - 1] = { ...last, text: last.text + event.text }
-            } else {
-              list.push({ kind: 'message', role: 'assistant', text: event.text })
-            }
-            return { ...prev, [key]: list }
-          })
         } else if (event.type === 'tool') {
           setChatMessages((prev) => {
             const list = prev[key] ?? []
@@ -21694,6 +23262,7 @@ export default function App(): React.JSX.Element {
             }
           })
         } else if (event.type === 'error') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -21771,6 +23340,7 @@ export default function App(): React.JSX.Element {
             )
           }))
         } else if (event.type === 'turn_end' || event.type === 'exit') {
+          streamCoalescer.reset(key)
           setChatBusy((prev) => ({ ...prev, [key]: false }))
           setChatMessages((prev) => ({
             ...prev,
@@ -21833,8 +23403,39 @@ export default function App(): React.JSX.Element {
         }
         return
       }
+      // Streaming-text pacing for the home transcript (#125): deltas
+      // coalesce per bot (the finished-turn line buffer and sidebar
+      // stamps move into the flush); every boundary event below —
+      // turn record/end, tool rows, notices, errors — first applies
+      // the pending text, and a cleared conversation drops it so
+      // cleared text cannot resurrect after the reset.
+      if (event.type === 'text') {
+        streamCoalescer.push(botName, event.text, (_key, text) => {
+          // The sidebar row's live line buffer (batch AK): the finished
+          // turn's text becomes the bot's latest line at turn_end.
+          streamTextRef.current[botName] =
+            (streamTextRef.current[botName] ?? '') + text
+          setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+          if (botName !== selectedRef.current) {
+            setUnread((prev) => (prev[botName] ? prev : { ...prev, [botName]: true }))
+          }
+          setMessages((prev) => {
+            const list = [...(prev[botName] ?? [])]
+            const last = list[list.length - 1]
+            if (last && last.kind === 'message' && last.role === 'assistant') {
+              list[list.length - 1] = { ...last, text: last.text + text }
+            } else {
+              list.push({ kind: 'message', role: 'assistant', text, at: new Date().toISOString() })
+            }
+            return { ...prev, [botName]: list }
+          })
+        })
+        return
+      }
+      if (event.type === 'conversation_cleared') streamCoalescer.drop(botName)
+      else streamCoalescer.flush(botName)
+      // ('text' is handled by the coalescing flush above, unread included.)
       const notable =
-        event.type === 'text' ||
         event.type === 'turn_end' ||
         event.type === 'error' ||
         event.type === 'approval_request' ||
@@ -21849,6 +23450,7 @@ export default function App(): React.JSX.Element {
         // A new turn started: the bot's last failure is superseded,
         // and any uncommitted stream buffer belongs to the old turn.
         streamTextRef.current[botName] = ''
+        streamCoalescer.reset(botName)
         setFailures((prev) => {
           if (!prev[botName]) return prev
           const next = { ...prev }
@@ -21956,21 +23558,6 @@ export default function App(): React.JSX.Element {
             pendingContinue: event.pendingContinue
           }
         }))
-      } else if (event.type === 'text') {
-        // The sidebar row's live line buffer (batch AK): the finished
-        // turn's text becomes the bot's latest line at turn_end.
-        streamTextRef.current[botName] =
-          (streamTextRef.current[botName] ?? '') + event.text
-        setMessages((prev) => {
-          const list = [...(prev[botName] ?? [])]
-          const last = list[list.length - 1]
-          if (last && last.kind === 'message' && last.role === 'assistant') {
-            list[list.length - 1] = { ...last, text: last.text + event.text }
-          } else {
-            list.push({ kind: 'message', role: 'assistant', text: event.text, at: new Date().toISOString() })
-          }
-          return { ...prev, [botName]: list }
-        })
       } else if (event.type === 'tool') {
         setMessages((prev) => {
           const list = prev[botName] ?? []
@@ -22052,6 +23639,7 @@ export default function App(): React.JSX.Element {
           return next
         })
       } else if (event.type === 'error') {
+        streamCoalescer.reset(botName)
         setFailures((prev) => ({
           ...prev,
           [botName]: {
@@ -22145,6 +23733,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'permission_rules') {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
+        streamCoalescer.reset(botName)
         setActiveCodexModes(prev => ({ ...prev, [botName]: undefined }))
         // Commit the turn's streamed text as the bot's latest line
         // for the sidebar row (batch AK).
@@ -22181,6 +23770,7 @@ export default function App(): React.JSX.Element {
           return { ...prev, [botName]: list }
         })
       } else if (event.type === 'exit') {
+        streamCoalescer.reset(botName)
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setActivities((prev) => {
           const next = { ...prev }
@@ -22557,7 +24147,8 @@ export default function App(): React.JSX.Element {
         .getThreadHistory(botName, chatId)
         .then((history) =>
           setChatMessages((prev) =>
-            (prev[key] ?? []).length > 0
+            // Same coalesced-text guard as the home history load (#125).
+            (prev[key] ?? []).length > 0 || streamCoalescer.hasPending(key)
               ? prev
               : { ...prev, [key]: journalToChatItems(history) }
           )
@@ -22620,12 +24211,17 @@ export default function App(): React.JSX.Element {
         if (ask.chatId) {
           const key = `${ask.botName}\n${ask.chatId}`
           const history = await window.manta.getThreadHistory(ask.botName, ask.chatId)
+          // The reload replaces the transcript with the truncated
+          // journal: discard coalesced text so a flush landing after
+          // the replace cannot resurrect pre-rewind deltas (#125).
+          streamCoalescer.drop(key)
           setChatMessages((prev) => ({ ...prev, [key]: journalToChatItems(history) }))
-          setDraftFor(botDraftKey(ask.botName, { kind: 'chat', id: ask.chatId }), result.text)
+          draftStore.set(botDraftKey(ask.botName, { kind: 'chat', id: ask.chatId }), result.text)
         } else {
           const history = await window.manta.getHistory(ask.botName)
+          streamCoalescer.drop(ask.botName)
           setMessages((prev) => ({ ...prev, [ask.botName]: journalToChatItems(history) }))
-          setDraftFor(botDraftKey(ask.botName, 'main'), result.text)
+          draftStore.set(botDraftKey(ask.botName, 'main'), result.text)
         }
       })
       .catch(() => {})
@@ -22778,7 +24374,7 @@ export default function App(): React.JSX.Element {
   )
 
   const hasSideDraft = (botName: string, id: string): boolean =>
-    !!drafts[botDraftKey(botName, { kind: 'chat', id })] ||
+    draftStore.hasDraft(botDraftKey(botName, { kind: 'chat', id })) ||
     !!sideAttachments[`${botName}\n${id}`]?.length
 
   // Orca hides empty, untabbed sessions from the tree. Keep drafts reachable.
@@ -22795,7 +24391,7 @@ export default function App(): React.JSX.Element {
       // Only ids cross IPC. A slash command with text always creates its own thread.
       const prefix = botDraftKey(botName, { kind: 'chat', id: '' })
       const protectedIds = blank ? [
-        ...Object.keys(drafts).filter((key) => key.startsWith(prefix) && drafts[key])
+        ...draftStore.draftKeysWithPrefix(prefix)
           .map((key) => key.slice(prefix.length)),
         ...Object.keys(sideAttachments).filter((key) =>
           key.startsWith(`${botName}\n`) && sideAttachments[key].length
@@ -22897,29 +24493,11 @@ export default function App(): React.JSX.Element {
       ? `settings:${current?.id}:${shellSettingsPlace.bot === current?.name ? shellSettingsPlace.page : null}`
       : `settings:${settingsPage}`
   )
-  /** The selected bot's MAIN-conversation draft (per conversation
-   * since batch AG — the main composer edits the main key only). */
-  const draft = current ? (drafts[botDraftKey(current.name, 'main')] ?? '') : ''
-  const setDraft = (value: string): void => {
-    if (!selected) return
-    setDrafts((prev) => ({ ...prev, [botDraftKey(selected, 'main')]: value }))
-  }
-  /** A conversation's draft by key, and its setter (the side /
-   * worker / group composers are controlled from here, batch AG). */
-  const draftFor = (key: string): string => drafts[key] ?? ''
-  const setDraftFor = (key: string, value: string): void => {
-    setDrafts((prev) => ({ ...prev, [key]: value }))
-  }
+  // #127: the main draft is no longer read here — HomeComposer
+  // subscribes to its key, and send/recall read the store
+  // imperatively. The prompt suggestion's empty/settled gating
+  // likewise lives in HomeComposer now.
   const currentMessages = current ? (messages[current.name] ?? []) : []
-  // The prompt suggestion (batch BP): the agent's generated guess
-  // at the next prompt, ghosted in the main composer's empty,
-  // settled state. (Batch AG derived this from the sent-prompt
-  // history; provenance is the feature, so the history now feeds
-  // only the ↑ recall.)
-  const promptSuggestion =
-    current && draft === '' && !current.paused && chatBehavior.promptSuggestions
-      ? (generatedSuggestions[current.name]?.text ?? null)
-      : null
   /** Batch K surfaces open in the main column: a group room, or one
    * of the current bot's side chats; neither means the home chat. */
   const activeGroup = activeGroupId
@@ -24029,10 +25607,8 @@ export default function App(): React.JSX.Element {
     await window.manta.cancelAccountLogin(target)
   }
 
-  const handleLoginInput = async (target: LoginTarget): Promise<void> => {
-    if (!loginCode.trim()) return
-    const code = loginCode
-    setLoginCode('')
+  const handleLoginInput = async (target: LoginTarget, code: string): Promise<void> => {
+    if (!code.trim()) return
     await window.manta.sendAccountLoginInput(target, code)
   }
 
@@ -24474,7 +26050,7 @@ export default function App(): React.JSX.Element {
       const { ask } = await window.manta.startSuggestion(botName, suggestionId)
       // Start puts the ask in the bot's message box, unsent (Orca's
       // rule): the home draft, which the composer shows as-is.
-      setDraftFor(botDraftKey(botName, 'main'), ask)
+      draftStore.set(botDraftKey(botName, 'main'), ask)
       const view = await window.manta.getLookAround(botName)
       setLookAround((prev) => ({ ...prev, [botName]: view }))
     } catch {
@@ -24815,8 +26391,9 @@ export default function App(): React.JSX.Element {
   }
 
   /**
-   * Persist a new definition order (the keyboard move buttons and
-   * drag-and-drop share this path): the array order is the stored
+   * Persist a new definition order (the grip's keyboard menu /
+   * arrow-key steps and drag-and-drop share this path): the array
+   * order is the stored
    * order, so saving the reordered list through setBotWorkers is
    * what the settings list, the owner's dispatch picker and the
    * bot's delegation prompt all read back. Names are untouched, so
@@ -25232,17 +26809,17 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  const handleDispatch = async (): Promise<void> => {
+  const handleDispatch = async (task: string): Promise<void> => {
     if (!current || !effectiveDispatchWorker || !current.boundProject) return
-    if (!dispatchTask.trim()) return
+    if (!task.trim()) return
     setDispatchError(null)
     try {
       await window.manta.dispatchWorker(
         current.name,
         effectiveDispatchWorker === '@bot' ? '' : effectiveDispatchWorker,
-        dispatchTask
+        task
       )
-      setDispatchTask('')
+      dispatchTaskStashRef.current = ''
       setShowDispatch(false)
     } catch (err) {
       setDispatchError(err instanceof Error ? err.message : String(err))
@@ -25354,7 +26931,7 @@ export default function App(): React.JSX.Element {
               // The chat is open; keep the question and its files
               // in its composer so the owner can send them again
               // instead of losing the staged images.
-              setDraftFor(botDraftKey(botName, { kind: 'chat', id: chatId }), firstText)
+              draftStore.set(botDraftKey(botName, { kind: 'chat', id: chatId }), firstText)
               stageSide(chatId, handoff)
             }
           } else {
@@ -25378,12 +26955,17 @@ export default function App(): React.JSX.Element {
 
   const nativeFollowUp = currentBusy && !currentQueue.compacting &&
     current?.agent !== 'antigravity' && current?.agent !== 'opencode-go' && !currentQueue.held
-  const hasDraft = Boolean(draft.trim() || currentAttachments.length)
   const handleSend = async (alternate = false): Promise<void> => {
-    if (!current || !hasDraft || current.paused) return
+    if (!current || current.paused) return
     const queue = !(alternate && nativeFollowUp)
     const botName = current.name
     const atts = currentAttachments
+    // #127: the latest draft is read from the store at send time —
+    // never a render-time snapshot — so Enter sends exactly what
+    // is on screen, mid-composition Enter aside (IME gate above).
+    const draftKey = botDraftKey(botName, 'main')
+    const draft = draftStore.get(draftKey)
+    if (!draft.trim() && atts.length === 0) return
     // Host slash commands run locally; the draft is consumed by the
     // command, not sent as a message. Staged files stay with the
     // home draft for the other commands, while /side and /btw hand
@@ -25394,7 +26976,7 @@ export default function App(): React.JSX.Element {
       slashMatch &&
       (hostSlashCommands().some((c) => c.name === commandName) || commandName === 'btw')
     ) {
-      setDraft('')
+      draftStore.set(draftKey, '')
       recallRef.current = null
       await runHostCommand(
         commandName ?? '', slashMatch[2] ?? '',
@@ -25407,7 +26989,7 @@ export default function App(): React.JSX.Element {
     // the target is consumed by the send either way it lands.
     const text = withReplyContext(draft, currentReplyTarget)
     setReplyTargets((prev) => ({ ...prev, [botName]: null }))
-    setDraft('')
+    draftStore.set(draftKey, '')
     recallRef.current = null
     setPendingAttachments((prev) => ({ ...prev, [botName]: [] }))
     setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
@@ -25424,8 +27006,10 @@ export default function App(): React.JSX.Element {
     } catch (err) {
       // An uncertain transport failure must not automatically send twice.
       // Preserve the input alongside anything typed while waiting for the reply.
-      const key = botDraftKey(botName, 'main')
-      setDrafts((prev) => ({ ...prev, [key]: [text, prev[key]].filter(Boolean).join('\n') }))
+      draftStore.set(
+        draftKey,
+        [text, draftStore.get(draftKey)].filter(Boolean).join('\n')
+      )
       appendAttachments(botName, atts)
       setMessages((prev) => ({
         ...prev,
@@ -25447,9 +27031,9 @@ export default function App(): React.JSX.Element {
     await window.manta.removeQueued(current.name, id)
   }
 
-  const handleSaveQueuedEdit = async (): Promise<void> => {
+  const handleSaveQueuedEdit = async (text: string): Promise<void> => {
     if (!current || !queueEdit) return
-    await window.manta.editQueued(current.name, queueEdit.id, queueEdit.text)
+    await window.manta.editQueued(current.name, queueEdit.id, text)
     setQueueEdit(null)
   }
 
@@ -25563,6 +27147,10 @@ export default function App(): React.JSX.Element {
   /** Step the recall; returns true when the key was consumed. */
   const stepRecall = (direction: 'back' | 'forward'): boolean => {
     if (!current) return false
+    // #127: recall reads/writes the store's latest value — the
+    // composer subscribed to this key follows immediately.
+    const draftKey = botDraftKey(current.name, 'main')
+    const draft = draftStore.get(draftKey)
     let recall = recallRef.current
     if (direction === 'back') {
       if (!recall) {
@@ -25575,19 +27163,19 @@ export default function App(): React.JSX.Element {
       if (recall.index <= 0) return true
       recall.index--
       recall.recalled = recall.prompts[recall.index] ?? ''
-      setDraft(recall.recalled)
+      draftStore.set(draftKey, recall.recalled)
       return true
     }
     if (!recall) return false
     if (recall.index >= recall.prompts.length - 1) {
       const stash = recall.stash
       recallRef.current = null
-      setDraft(stash)
+      draftStore.set(draftKey, stash)
       return true
     }
     recall.index++
     recall.recalled = recall.prompts[recall.index] ?? ''
-    setDraft(recall.recalled)
+    draftStore.set(draftKey, recall.recalled)
     return true
   }
 
@@ -25602,189 +27190,6 @@ export default function App(): React.JSX.Element {
   // all sections at once (exact < prefix < includes < subsequence <
   // description), and the highlight starts at the best rank.
   // -----------------------------------------------------------------
-  /** The main textarea's caret: both pickers key off the token ending at it. */
-  const [mainCaret, setMainCaret] = useState(0)
-  const beforeMainCaret = draft.slice(0, mainCaret)
-  const leadingSlash =
-    mainCaret >= draft.length ? LEADING_SLASH_TRIGGER.exec(draft) : null
-  const midSlash = leadingSlash ? null : MID_PROMPT_SLASH_TRIGGER.exec(beforeMainCaret)
-  const slashTrigger = leadingSlash
-    ? { kind: 'leading' as const, query: leadingSlash[1] ?? '', key: `leading:${mainCaret}` }
-    : midSlash
-      ? {
-          kind: 'mid' as const,
-          query: (midSlash[1] ?? '').replace(/^skill:/, ''),
-          key: `mid:${mainCaret - (midSlash[0] ?? '').length}`
-        }
-      : null
-  const slashCandidates: SlashPickerItem[] = (() => {
-    if (!current || !slashTrigger) return []
-    const items: SlashPickerItem[] = []
-    let commandCount = 0
-    for (const command of hostSlashCommands()) {
-      if (commandCount >= 50) break
-      commandCount++
-      items.push({
-        key: `host-${command.name}`,
-        name: command.name,
-        label: `/${command.name}`,
-        description: command.description,
-        section: translate('コマンド'),
-        action: { kind: 'host', name: command.name }
-      })
-    }
-    const agentCommands =
-      currentCatalog && currentCatalog.commands.length > 0
-        ? currentCatalog.commands
-        : (AGENT_SLASH_COMMANDS[current.agent] ?? [])
-    for (const command of agentCommands) {
-      if (commandCount >= 50) break
-      if (hostSlashCommands().some((c) => c.name === command.name)) continue
-      commandCount++
-      items.push({
-        key: `agent-${command.name}`,
-        name: command.name,
-        label: `/${command.name}`,
-        description: command.description,
-        section: translate('エージェント'),
-        action: { kind: 'insert', text: `/${command.name} ` }
-      })
-    }
-    let skillCount = 0
-    for (const skill of currentCatalog?.skills ?? []) {
-      if (skillCount >= 500) break
-      skillCount++
-      items.push({
-        key: `skill-${skill.name}`,
-        name: skill.name,
-        label: skill.invoke,
-        description: skill.description,
-        section: translate('スキル'),
-        action: { kind: 'insert', text: `${skill.invoke} ` }
-      })
-    }
-    return items
-  })()
-  const slashItems = rankPickerItems(
-    slashCandidates.map((item, stableOrder) => ({ item, stableOrder })),
-    slashTrigger?.query ?? ''
-  )
-  /** The trigger the owner dismissed with Escape, by position — typing on reopens the picker. */
-  const [slashDismissedKey, setSlashDismissedKey] = useState<string | null>(null)
-  const slashOpen =
-    slashItems.length > 0 &&
-    !current?.paused &&
-    slashTrigger !== null &&
-    slashDismissedKey !== slashTrigger.key
-
-  // -----------------------------------------------------------------
-  // The @ file picker (batch BN-6): a bot holds no project
-  // workspace, so the main composer's @ menu honestly offers the
-  // bot folder's own files — the references a prompt here can
-  // actually mean. A pick inserts Orca's file-reference token
-  // (@path, quoted when the path needs it) at the caret.
-  // -----------------------------------------------------------------
-  const mentionTrigger =
-    !slashTrigger && current ? matchMentionTrigger(beforeMainCaret) : null
-  const [botFiles, setBotFiles] = useState<Record<string, string[]>>({})
-  useEffect(() => {
-    if (!mentionTrigger || !current) return
-    const botName = current.name
-    if (botFiles[botName]) return
-    void window.manta
-      .listBotFiles(botName)
-      .then((files) => setBotFiles((prev) => ({ ...prev, [botName]: files })))
-      .catch(() => {})
-  }, [mentionTrigger, current, botFiles])
-  const mentionItems: string[] = (() => {
-    if (!mentionTrigger || !current) return []
-    const query = mentionTrigger.query
-    const ranked: { path: string; rank: number; order: number }[] = []
-    ;(botFiles[current.name] ?? []).forEach((path, order) => {
-      const rank = pickerMatchRank({ name: path }, query)
-      if (rank !== null) ranked.push({ path, rank, order })
-    })
-    return ranked
-      .sort((a, b) => a.rank - b.rank || a.order - b.order)
-      .slice(0, 50)
-      .map((entry) => entry.path)
-  })()
-  const [mentionIndex, setMentionIndex] = useState(0)
-  const [mentionDismissedKey, setMentionDismissedKey] = useState<string | null>(null)
-  const mentionKey = mentionTrigger ? `@:${mentionTrigger.start}` : null
-  const mentionOpen =
-    mentionItems.length > 0 && !current?.paused && mentionDismissedKey !== mentionKey
-  useEffect(() => {
-    setMentionIndex(0)
-  }, [mentionTrigger?.query])
-
-  /** IME composition ownership for the composer (ported helper). */
-  const ime = useImeEnterGestureOwnership()
-  const { liveComposition: mainLiveComposition, compositionHandlers: mainCompositionHandlers } =
-    useComposerComposition(
-      (active) => {
-        ime.setComposing(active)
-        setMainComposing(active)
-      },
-      setDraft
-    )
-
-  useEffect(() => {
-    if (slashTrigger) {
-      setSlashIndex(preferredPickerIndex(slashItems, slashTrigger.query))
-    }
-    // The items are recomputed with the query; only the query keys the reset.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slashTrigger?.query])
-
-  /** Restore the textarea's caret after a pick rewrote the draft around it. */
-  const restoreMainCaret = (caret: number): void => {
-    requestAnimationFrame(() => {
-      const el = mainTextareaRef.current
-      if (el) {
-        el.focus()
-        el.setSelectionRange(caret, caret)
-      }
-    })
-  }
-
-  const pickSlashItem = (item: SlashPickerItem): void => {
-    if (slashTrigger?.kind === 'mid') {
-      // A mid-prompt pick only inserts (Orca's rule): the token at
-      // the caret is replaced, the rest of the draft is untouched,
-      // and nothing dispatches from here — a host command inserts
-      // its token instead of running.
-      const token =
-        item.action.kind === 'insert'
-          ? item.action.text.trimEnd()
-          : `/${item.action.name}`
-      const applied = applySlashSuggestion(draft, mainCaret, token)
-      setDraft(applied.draft)
-      setMainCaret(applied.caret)
-      restoreMainCaret(applied.caret)
-      return
-    }
-    if (item.action.kind === 'host') {
-      setDraft('')
-      recallRef.current = null
-      void runHostCommand(item.action.name, '')
-    } else {
-      setDraft(item.action.text)
-      setMainCaret(item.action.text.length)
-    }
-  }
-
-  const pickMentionItem = (path: string): void => {
-    const applied = applyMentionSuggestion(
-      draft,
-      mainCaret,
-      formatFileReference(path)
-    )
-    setDraft(applied.draft)
-    setMainCaret(applied.caret)
-    restoreMainCaret(applied.caret)
-  }
-
   // -----------------------------------------------------------------
   // The steer chord (batch BN-6): while Cmd/Ctrl is held alone, the
   // Send button previews what Cmd/Ctrl+Enter would do — queue or
@@ -25792,38 +27197,7 @@ export default function App(): React.JSX.Element {
   // head queued card in now. Clicking the button while the preview
   // shows runs the preview instead of the plain send.
   // -----------------------------------------------------------------
-  const composerRootRef = useRef<HTMLDivElement | null>(null)
   const steerHeadItem = !nativeFollowUp || sendingQueue || editingQueue ? undefined : currentQueue.items[0]
-  const chordKeyIsMac = /mac/i.test(
-    (navigator as Navigator & { userAgentData?: { platform?: string } })
-      .userAgentData?.platform ??
-      navigator.platform ??
-      ''
-  )
-  const steerChord = useSteerChordPreview(
-    composerRootRef,
-    {
-      alternateSend: nativeFollowUp ? 'steer' : undefined,
-      hasDraft,
-      chordSteersHead: nativeFollowUp
-    },
-    steerHeadItem
-      ? () => {
-          void handleSteerQueued(steerHeadItem.id)
-          return true
-        }
-      : undefined,
-    () => {
-      void handleSend(true)
-    },
-    slashOpen || mentionOpen,
-    chordKeyIsMac ? 'Meta' : 'Control'
-  )
-
-  const showStop = currentBusy && !hasDraft && !steerChord.preview
-  const primaryLabel = showStop
-    ? translate('停止')
-    : steerChord.preview ? translate('今すぐ送信') : translate('送信')
 
   const toggleTool = (botName: string, id: string): void => {
     setMessages((prev) => ({
@@ -26579,133 +27953,17 @@ export default function App(): React.JSX.Element {
   /**
    * Issue #128: the Home composer slot's standing question (the bot's
    * own first, then a worker's — the same precedence the slot had).
-   * The composer now stays mounted under the card, inert while the
-   * question is answerable; the snapshot taken while the owner was
-   * typing in it drives the card's one-time focus claim and the
-   * conditional restore afterwards.
+   * The card stands above the composer, which stays mounted: the
+   * focus/selection snapshot, inert hold and restore live in
+   * HomeComposer (#127); only the card root and the held-key set
+   * are shared between the two here.
    */
   const homeQuestionPending = currentQuestion ?? currentWorkerQuestionPending
   const homeQuestionRequestId = homeQuestionPending?.requestId ?? null
   const homeComposerScopeKey = current
     ? `${current.name}\n${tabIdKey(activeTab)}`
     : ''
-  homeQuestionPendingRef.current = homeQuestionPending !== null
-  homeComposerScopeRef.current = homeComposerScopeKey
-  const homeComposerInert = isComposerInertWhileQuestion({
-    questionPending: homeQuestionPending !== null,
-    composing: mainComposing
-  })
-  /** Refresh the focus snapshot from the live textarea (focus/select/input/composition-end). */
-  const captureHomeComposerFocus = (el: HTMLTextAreaElement): void => {
-    homeComposerFocusRef.current = captureComposerFocusSnapshot(
-      el,
-      homeComposerScopeKey,
-      document.activeElement === el,
-      ime.isComposing()
-    )
-  }
-  /** Where focus rests now, in the pure module's terms. */
-  const homeComposerFocusOwner = (): ComposerFocusOwner => {
-    const active = document.activeElement
-    if (!active || active === document.body) return 'none'
-    if (active === mainTextareaRef.current) return 'composer'
-    const card = homeQuestionCardRef.current
-    if (card && card.contains(active)) return 'question'
-    return 'other'
-  }
-  /**
-   * The question↔composer focus hand-off (#128):
-   *  - a question landing while the owner is mid-draft in this
-   *    composer claims the card itself once (the key sink — digits
-   *    answer, Enter cannot send), never while composing and never
-   *    from another field/surface (Orca's prompt-card focus rule);
-   *  - when the question clears, restore the composer with its
-   *    captured selection — on rAF, re-checked then (T3's schedule
-   *    shape) — only if the snapshot still names this surface, no
-   *    follow-up question stands, and focus has not moved elsewhere.
-   * A conversation switch changes the scope key, which drops the
-   * snapshot: nothing is restored into a surface the owner left.
-   */
-  useLayoutEffect(() => {
-    const snapshot = homeComposerFocusRef.current
-    if (homeQuestionRequestId) {
-      if (homeComposerRestoreRafRef.current !== null) {
-        cancelAnimationFrame(homeComposerRestoreRafRef.current)
-        homeComposerRestoreRafRef.current = null
-      }
-      if (snapshot && snapshot.scopeKey !== homeComposerScopeKey) {
-        homeComposerFocusRef.current = null
-      }
-      if (
-        !mainComposing &&
-        snapshot?.focused &&
-        snapshot.scopeKey === homeComposerScopeKey &&
-        homeQuestionCardFocusedForRef.current !== homeQuestionRequestId
-      ) {
-        const owner = homeComposerFocusOwner()
-        if (owner === 'none' || owner === 'composer') {
-          homeQuestionCardRef.current?.focus()
-          homeQuestionCardFocusedForRef.current = homeQuestionRequestId
-        }
-      }
-      return
-    }
-    homeQuestionCardFocusedForRef.current = null
-    if (!snapshot) return
-    // Mid-composition the snapshot is not final yet (the end handler
-    // re-captures); the settle re-runs this effect with it current.
-    if (mainComposing) return
-    if (
-      !shouldRestoreComposerFocus({
-        snapshot,
-        scopeKey: homeComposerScopeKey,
-        questionPending: false,
-        focusOwner: homeComposerFocusOwner()
-      })
-    ) {
-      homeComposerFocusRef.current = null
-      return
-    }
-    if (homeComposerRestoreRafRef.current !== null) return
-    homeComposerRestoreRafRef.current = requestAnimationFrame(() => {
-      homeComposerRestoreRafRef.current = null
-      if (homeQuestionPendingRef.current || ime.isComposing()) return
-      const latest = homeComposerFocusRef.current
-      const el = mainTextareaRef.current
-      if (!latest || !el) return
-      if (
-        !shouldRestoreComposerFocus({
-          snapshot: latest,
-          scopeKey: homeComposerScopeRef.current,
-          questionPending: false,
-          focusOwner: homeComposerFocusOwner()
-        })
-      ) {
-        homeComposerFocusRef.current = null
-        return
-      }
-      const selection = clampComposerSelection(latest, el.value.length)
-      el.focus()
-      try {
-        el.setSelectionRange(selection.start, selection.end)
-      } catch {
-        // A selection the platform refuses is not worth losing the focus for.
-      }
-      // Keep the snapshot: a follow-up question arriving right after
-      // this restore re-claims the card from the same claim instead
-      // of arriving to a forgotten focus. It drops naturally — the
-      // blur handler marks it unfocused, a scope change clears it.
-    })
-  }, [homeQuestionRequestId, homeComposerScopeKey, mainComposing])
-  useEffect(
-    () => () => {
-      if (homeComposerRestoreRafRef.current !== null) {
-        cancelAnimationFrame(homeComposerRestoreRafRef.current)
-        homeComposerRestoreRafRef.current = null
-      }
-    },
-    []
-  )
+
 
   /** The current conversation's permission choice (composer override, else the record). */
   const conversationMode = current?.agent === 'opencode-go'
@@ -26895,9 +28153,11 @@ export default function App(): React.JSX.Element {
   }, [current?.name, panelOpen, workerPanelKey, view])
 
   /**
-   * The transcript with tool runs folded (batch F): consecutive tool
-   * rows of 3+ collapse into one ToolRun node; shorter runs stay
-   * individual rows, the way Orca's transcript treats them.
+   * The transcript with tool runs folded (batch F; threshold #124):
+   * consecutive tool rows of 2+ collapse into one ToolRun node;
+   * a single call stays an individual row. The turn activity
+   * display still governs the extremes: 'compact' folds every run
+   * into its one summary line, 'hidden' leaves tool rows out.
    */
   type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
   // Memoized (input-responsiveness): the fold below, the turn
@@ -26907,42 +28167,16 @@ export default function App(): React.JSX.Element {
   // included — scanning the whole history each time. Keying them
   // on their inputs keeps the long-history cost in the message
   // updates themselves, where it belongs.
-  const transcriptItems: TranscriptItem[] = useMemo(() => {
-    const items: TranscriptItem[] = []
-    // The turn activity display (batch R): 'full' folds runs of 3+
-    // as always; 'compact' folds every run into its one summary
-    // line; 'hidden' leaves tool rows out of the transcript.
-    const foldAt =
-      chatBehavior.turnActivityDisplay === 'compact'
-        ? 1
-        : chatBehavior.turnActivityDisplay === 'hidden'
-          ? Number.POSITIVE_INFINITY
-          : 3
-    let run: ToolItem[] = []
-    const flushRun = (): void => {
-      if (chatBehavior.turnActivityDisplay === 'hidden') {
-        run = []
-        return
-      }
-      if (run.length >= foldAt) {
-        items.push({ kind: 'toolrun', items: run })
-      } else {
-        for (const toolItem of run) items.push(toolItem)
-      }
-      run = []
-    }
-    for (const item of currentMessages) {
-      if (item.kind === 'message' && item.role === 'assistant' && !item.text.trim() && !item.scheduleResult) continue
-      if (item.kind === 'tool') {
-        run.push(item)
-      } else {
-        flushRun()
-        items.push(item)
-      }
-    }
-    flushRun()
-    return items
-  }, [currentMessages, chatBehavior.turnActivityDisplay])
+  const transcriptItems: TranscriptItem[] = useMemo(
+    () =>
+      foldTranscriptToolRuns(
+        currentMessages,
+        chatBehavior.turnActivityDisplay,
+        isToolChatItem,
+        isEmptyAssistantChatItem
+      ),
+    [currentMessages, chatBehavior.turnActivityDisplay]
+  )
 
   /**
    * Batch BB (AZ-F1): the usage-limit dock's trigger — the home
@@ -27525,38 +28759,90 @@ export default function App(): React.JSX.Element {
         {current.workers.map((worker, workerIndex) => {
           const detail = `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`
           const busy = workerSaving || workerReordering
+          const dragIndex = dragWorkerName
+            ? current.workers.findIndex((entry) => entry.name === dragWorkerName)
+            : -1
+          const insertionChangesOrder =
+            dragIndex >= 0 &&
+            workerDropIndex !== null &&
+            (workerDropIndex > dragIndex ? workerDropIndex - 1 : workerDropIndex) !==
+              dragIndex
+          const showInsertionBefore =
+            insertionChangesOrder && workerDropIndex === workerIndex
+          const showInsertionAfterEnd =
+            insertionChangesOrder &&
+            workerDropIndex === current.workers.length &&
+            workerIndex === current.workers.length - 1
+          const insertIndexAt = (event: React.DragEvent<HTMLDivElement>): number => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            return workerInsertIndexAt(workerIndex, event.clientY, rect.top, rect.height)
+          }
           return (
             <div
               key={worker.name}
               data-inset-row=""
               data-worker-row={worker.name}
               onDragOver={(event) => {
-                if (!dragWorkerName || dragWorkerName === worker.name) return
+                if (!dragWorkerNameRef.current && !dragWorkerName) return
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'
-                setWorkerDropName(worker.name)
+                setWorkerDropIndex(insertIndexAt(event))
               }}
-              onDragLeave={() => {
-                setWorkerDropName((prev) => (prev === worker.name ? null : prev))
+              onDragLeave={(event) => {
+                if (
+                  event.relatedTarget instanceof Node &&
+                  event.currentTarget.contains(event.relatedTarget)
+                ) {
+                  return
+                }
+                setWorkerDropIndex(null)
               }}
               onDrop={(event) => {
                 event.preventDefault()
                 const dragged =
-                  dragWorkerName || event.dataTransfer.getData('text/plain')
+                  dragWorkerNameRef.current ||
+                  dragWorkerName ||
+                  event.dataTransfer.getData('text/plain')
+                const insertIndex = insertIndexAt(event)
+                dragWorkerNameRef.current = null
                 setDragWorkerName(null)
-                setWorkerDropName(null)
-                if (dragged && dragged !== worker.name) {
-                  void persistWorkerOrder(
-                    moveWorkerToIndex(current.workers, dragged, workerIndex)
+                setWorkerDropIndex(null)
+                if (!dragged) return
+                const nextWorkers = moveWorkerToInsertIndex(
+                  current.workers,
+                  dragged,
+                  insertIndex
+                )
+                if (
+                  nextWorkers.every(
+                    (entry, index) => entry.name === current.workers[index].name
                   )
+                ) {
+                  return
                 }
+                void persistWorkerOrder(nextWorkers)
               }}
-              className={cn(
-                workerDropName === worker.name &&
-                  dragWorkerName !== worker.name &&
-                  'bg-accent/60'
-              )}
+              // Hit-testing stays on the row itself (buttons aside):
+              // a fast flick can release before dragover reaches a
+              // deep child element, which would swallow the drop.
+              className="group/worker-row relative [&_*]:pointer-events-none [&_button]:pointer-events-auto"
             >
+              {(showInsertionBefore || showInsertionAfterEnd) && (
+                <div
+                  aria-hidden="true"
+                  data-worker-drop-indicator=""
+                  className={cn(
+                    'pointer-events-none absolute inset-x-3 z-10 flex h-3 items-center',
+                    showInsertionBefore
+                      ? 'top-0 -translate-y-[calc(50%-2px)]'
+                      : 'bottom-0 translate-y-[calc(50%-2px)]'
+                  )}
+                >
+                  <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                  <span className="h-0.5 flex-1 rounded-full bg-primary" />
+                  <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                </div>
+              )}
               <SettingsInsetRow
                 title={
                   <span className="flex items-center gap-2">
@@ -27572,45 +28858,24 @@ export default function App(): React.JSX.Element {
                 detail={<span title={detail}>{detail}</span>}
                 end={
                   <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                    <span
-                      draggable={!busy}
-                      data-worker-drag-handle={worker.name}
-                      title={translate('ドラッグして並べ替え')}
+                    <WorkerReorderHandle
+                      name={worker.name}
+                      disabled={busy}
+                      moveUp={workerIndex > 0}
+                      moveDown={workerIndex < current.workers.length - 1}
+                      onMove={(delta) => moveWorker(worker.name, delta)}
                       onDragStart={(event) => {
+                        dragWorkerNameRef.current = worker.name
                         setDragWorkerName(worker.name)
                         event.dataTransfer.setData('text/plain', worker.name)
                         event.dataTransfer.effectAllowed = 'move'
                       }}
                       onDragEnd={() => {
+                        dragWorkerNameRef.current = null
                         setDragWorkerName(null)
-                        setWorkerDropName(null)
+                        setWorkerDropIndex(null)
                       }}
-                      className="flex size-6 cursor-grab items-center justify-center rounded-md text-muted-foreground active:cursor-grabbing"
-                    >
-                      <GripVertical className="size-3.5" />
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-muted-foreground"
-                      aria-label={translate('{name}を上へ移動', { name: worker.name })}
-                      title={translate('上へ移動')}
-                      disabled={busy || workerIndex === 0}
-                      onClick={() => moveWorker(worker.name, -1)}
-                    >
-                      <ArrowUp className="size-3" />
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-muted-foreground"
-                      aria-label={translate('{name}を下へ移動', { name: worker.name })}
-                      title={translate('下へ移動')}
-                      disabled={busy || workerIndex === current.workers.length - 1}
-                      onClick={() => moveWorker(worker.name, 1)}
-                    >
-                      <ArrowDown className="size-3" />
-                    </Button>
+                    />
                     <Button
                       size="xs"
                       variant="secondary"
@@ -29454,9 +30719,7 @@ export default function App(): React.JSX.Element {
                                     <LoginPanel
                                       onCheck={() => void handleAccountLogin(run.target)}
                                       run={run}
-                                      code={loginCode}
-                                      onCodeChange={setLoginCode}
-                                      onSend={(t) => void handleLoginInput(t)}
+                                      onSend={(t, code) => void handleLoginInput(t, code)}
                                       onCancel={(t) => void handleLoginCancel(t)}
                                       onDismiss={dismissLogin}
                                     />
@@ -30759,8 +32022,8 @@ export default function App(): React.JSX.Element {
             <GroupView
               group={activeGroup}
               bots={bots}
-              draft={draftFor(groupDraftKey(activeGroup.id))}
-              onDraftChange={(value) => setDraftFor(groupDraftKey(activeGroup.id), value)}
+              draftStore={draftStore}
+              draftKey={groupDraftKey(activeGroup.id)}
               lines={groupLines[activeGroup.id] ?? []}
               approvals={groupApprovals[activeGroup.id] ?? []}
               questions={groupQuestions[activeGroup.id] ?? []}
@@ -30837,13 +32100,8 @@ export default function App(): React.JSX.Element {
               scrollKey={currentWorkerKey}
               revealNonce={workerRevealNonce[currentWorkerKey] ?? 0}
               bot={current}
-              draft={draftFor(botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }))}
-              onDraftChange={(value) =>
-                setDraftFor(
-                  botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }),
-                  value
-                )
-              }
+              draftStore={draftStore}
+              draftKey={botDraftKey(current.name, { kind: 'worker', id: currentWorkerId })}
               worker={currentWorker}
               read={workerReads[currentWorkerKey] ?? null}
               readError={workerReadErrors[currentWorkerKey] ?? false}
@@ -30869,7 +32127,9 @@ export default function App(): React.JSX.Element {
                     text
                   )
                   const draftKey = botDraftKey(current.name, { kind: 'worker', id: currentWorkerId })
-                  setDrafts(prev => prev[draftKey]?.trim() === text ? { ...prev, [draftKey]: '' } : prev)
+                  if (draftStore.get(draftKey).trim() === text) {
+                    draftStore.set(draftKey, '')
+                  }
                   // A queued brief emits no task event (nothing
                   // started), so refresh the read and the worker
                   // list here; a started task refreshes again via
@@ -30926,13 +32186,8 @@ export default function App(): React.JSX.Element {
               }))}
               bot={current}
               chat={currentChat}
-              draft={draftFor(botDraftKey(current.name, { kind: 'chat', id: currentChat.id }))}
-              onDraftChange={(value) =>
-                setDraftFor(
-                  botDraftKey(current.name, { kind: 'chat', id: currentChat.id }),
-                  value
-                )
-              }
+              draftStore={draftStore}
+              draftKey={botDraftKey(current.name, { kind: 'chat', id: currentChat.id })}
               items={chatMessages[currentChatKey] ?? []}
               busy={chatBusy[currentChatKey] ?? false}
               approvals={chatApprovals[currentChatKey] ?? []}
@@ -30969,15 +32224,20 @@ export default function App(): React.JSX.Element {
                   .catch(() => {})
               }}
               onBack={() => openChat(current.name, null)}
-              onSend={(text, attachments) => {
-                void window.manta
-                  .sendChatMessage(
+              onSend={async (text, attachments) => {
+                try {
+                  await window.manta.sendChatMessage(
                     current.name,
                     currentChat.id,
                     text,
                     attachments.length > 0 ? attachments : undefined
                   )
-                  .catch(() => {})
+                  return true
+                } catch {
+                  // The view restores the draft and attachments
+                  // from this false; nothing was delivered.
+                  return false
+                }
               }}
               onStop={() => {
                 void window.manta.stopChatTurn(current.name, currentChat.id).catch(() => {})
@@ -31012,6 +32272,13 @@ export default function App(): React.JSX.Element {
                   )
                 }))
               }}
+              toolRunScope={currentChatKey}
+              toolRunOpen={toolRunOpen}
+              onToggleToolRun={(runItems, open) =>
+                setToolRunOpen((prev) =>
+                  withToolRunOpen(prev, currentChatKey, runItems, open)
+                )
+              }
               onOpenMemory={() => openMemoryFacts(current.name)}
               onOpenTidyReview={() => setTidyReviewBot(current.name)}
               botAvatarSrc={avatarSrcFor(current)}
@@ -31245,7 +32512,11 @@ export default function App(): React.JSX.Element {
               <SelectionQuotePopover
                 containerRef={scrollRef}
                 onAdd={(text) => {
-                  setDraft(appendSelectionQuote(draft, formatSelectionQuote(text)))
+                  const key = botDraftKey(current.name, 'main')
+                  draftStore.set(
+                    key,
+                    appendSelectionQuote(draftStore.get(key), formatSelectionQuote(text))
+                  )
                   mainTextareaRef.current?.focus()
                 }}
               />
@@ -31318,19 +32589,31 @@ export default function App(): React.JSX.Element {
                       <ToolRun
                         key={`run-${item.items[0]?.id ?? index}`}
                         items={item.items}
-                        open={
-                          toolRunOpen[item.items[0]?.id ?? ''] ??
-                          item.items.some((entry) => entry.state === 'running')
-                        }
+                        open={toolRunEffectiveOpen(
+                          toolRunOpen,
+                          mainConversationToolRunScope(current.name),
+                          item.items,
+                          // #124 follow-up: the find bar's current hit
+                          // opens its run (the search text covers the
+                          // run's summaries) over the recorded fold,
+                          // without rewriting toolRunOpen.
+                          mainFind.open && mainFind.currentRow === index
+                        )}
                         onToggleRun={() => {
-                          const firstId = item.items[0]?.id
-                          if (!firstId) return
-                          setToolRunOpen((prev) => ({
-                            ...prev,
-                            [firstId]:
-                              !(prev[firstId] ??
-                                item.items.some((entry) => entry.state === 'running'))
-                          }))
+                          const scope = mainConversationToolRunScope(current.name)
+                          setToolRunOpen((prev) =>
+                            withToolRunOpen(
+                              prev,
+                              scope,
+                              item.items,
+                              !toolRunEffectiveOpen(
+                                prev,
+                                scope,
+                                item.items,
+                                mainFind.open && mainFind.currentRow === index
+                              )
+                            )
+                          )
                         }}
                         onToggleItem={(id) => current && toggleTool(current.name, id)}
                       />
@@ -31660,32 +32943,12 @@ export default function App(): React.JSX.Element {
                             <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
                           )}
                           {queueEdit?.id === item.id ? (
-                            <span className="flex min-w-0 flex-1 flex-col gap-1">
-                              <textarea
-                                className="queued-edit w-full resize-none rounded-md border border-border bg-background px-2 py-1 text-[13px] text-foreground outline-none"
-                                rows={2}
-                                value={queueEdit.text}
-                                onChange={(e) =>
-                                  setQueueEdit({ id: item.id, text: e.target.value })
-                                }
-                                autoFocus
-                              />
-                              <span className="flex gap-1">
-                                <Button
-                                  size="xs"
-                                  onClick={() => void handleSaveQueuedEdit()}
-                                  disabled={!queueEdit.text.trim()}
-                                >
-                                  {translate('保存')}</Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  className="text-muted-foreground"
-                                  onClick={() => setQueueEdit(null)}
-                                >
-                                  {translate('キャンセル')}</Button>
-                              </span>
-                            </span>
+                            <QueuedEditForm
+                              key={item.id}
+                              initialText={item.text}
+                              onSave={(text) => void handleSaveQueuedEdit(text)}
+                              onCancel={() => setQueueEdit(null)}
+                            />
                           ) : (
                             <>
                               <span title={item.text} className="queued-text line-clamp-2 min-w-0 flex-1 whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]">
@@ -31733,7 +32996,7 @@ export default function App(): React.JSX.Element {
                                 className="queued-edit-button flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
                                 title={translate('キューの内容を編集')}
                                 onClick={() =>
-                                  setQueueEdit({ id: item.id, text: item.text })
+                                  setQueueEdit({ id: item.id })
                                 }
                               >
                                 <Pencil className="size-3.5" />
@@ -31795,75 +33058,34 @@ export default function App(): React.JSX.Element {
                   <LoginPanel
                     onCheck={() => void handleLogin()}
                     run={currentLogin}
-                    code={loginCode}
-                    onCodeChange={setLoginCode}
-                    onSend={(target) => void handleLoginInput(target)}
+                    onSend={(target, code) => void handleLoginInput(target, code)}
                     onCancel={(target) => void handleLoginCancel(target)}
                     onDismiss={dismissLogin}
                   />
                 )}
                 {showDispatch && (
-                  <div className="dispatch-panel rounded-xl border border-border bg-card p-3">
-                    <div className="flex items-center gap-2">
-                      <span className="min-w-0 flex-1 text-sm font-medium text-card-foreground">
-                        {translate('ワーカーに作業を依頼')}</span>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        onClick={() => setShowDispatch(false)}
-                      >
-                        {translate('閉じる')}</Button>
-                    </div>
-                    {!current.boundProject ? (
-                      <div className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                        {translate('依頼にはプロジェクトの紐付けが必要です。「設定」からプロジェクトを紐付けてください。')}</div>
-                    ) : (
-                      <>
-                        <div className="mt-2.5 flex gap-2">
-                          <FormSelect
-                            className="flex-1"
-                            value={effectiveDispatchWorker}
-                            onValueChange={setDispatchWorker}
-                            options={[
-                              ...(defaultName ? [] : [{
-                                value: '@bot',
-                                label: translate('{name}（{value} · {account}）', { name: translate('Bot から継承'), value: agentLabel(current.agent), account: accountLabel(current.agent, current.account) })
-                              }]),
-                              ...current.workers.map(worker => ({
-                                value: worker.name,
-                                label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: accountLabel(worker.agent, worker.account) })
-                              }))
-                            ]}
-                          />
-                        </div>
-                        <div className="mt-2 text-xs text-muted-foreground">
-                          {translate('プロジェクト：{name}', { name: current.boundProject.name })}</div>
-                        <Textarea
-                          className="mt-2 w-full resize-none"
-                          value={dispatchTask}
-                          onChange={(e) => setDispatchTask(e.target.value)}
-                          placeholder={translate('ワーカーへの作業内容（例： README の誤字を直して）')}
-                          rows={3}
-                          autoFocus
-                        />
-                        {dispatchError && (
-                          <div className="form-error mt-2 text-xs text-destructive">
-                            {dispatchError}
-                          </div>
-                        )}
-                        <div className="mt-2 flex items-center gap-2">
-                          <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-                            {translate("Git リポジトリでは新しいワークツリーで作業します。結果は\n                            このチャットに戻ります。")}</span>
-                          <Button
-                            size="sm"
-                            onClick={() => void handleDispatch()}
-                            disabled={!dispatchTask.trim()}
-                          >
-                            {translate('依頼する')}</Button>
-                        </div>
-                      </>
-                    )}
-                  </div>
+                  <DispatchPanel
+                    boundProjectName={current.boundProject?.name ?? null}
+                    workerOptions={[
+                      ...(defaultName ? [] : [{
+                        value: '@bot',
+                        label: translate('{name}（{value} · {account}）', { name: translate('Bot から継承'), value: agentLabel(current.agent), account: accountLabel(current.agent, current.account) })
+                      }]),
+                      ...current.workers.map(worker => ({
+                        value: worker.name,
+                        label: translate('{name}（{value} · {account}）', { name: worker.name, value: agentLabel(worker.agent), account: accountLabel(worker.agent, worker.account) })
+                      }))
+                    ]}
+                    worker={effectiveDispatchWorker}
+                    onWorkerChange={setDispatchWorker}
+                    initialTask={dispatchTaskStashRef.current}
+                    error={dispatchError}
+                    onClose={(task) => {
+                      dispatchTaskStashRef.current = task
+                      setShowDispatch(false)
+                    }}
+                    onSubmit={(task) => void handleDispatch(task)}
+                  />
                 )}
                 {current && limitDockFailure?.failure && (
                   <UsageLimitDockCard
@@ -31889,11 +33111,10 @@ export default function App(): React.JSX.Element {
                   />
                 )}
                 {/* Issue #128: the question card no longer replaces the
-                    composer. The card stands above it, the composer
-                    stays mounted (same DOM node, draft and selection
-                    intact) held inert until the question clears. The
-                    conditional first child keeps the composer's
-                    sibling position stable across the toggle. */}
+                    composer. The card stands above it and the
+                    HomeComposer stays mounted (same DOM node, draft
+                    and selection intact), held inert by its own
+                    #128 port while the question stands. */}
                 {(currentQuestion || currentWorkerQuestionPending) && (
                   currentQuestion ? (
                     <QuestionPanel
@@ -31923,568 +33144,62 @@ export default function App(): React.JSX.Element {
                     />
                   ) : null
                 )}
-                  <div
-                    ref={composerRootRef}
-                    inert={homeComposerInert}
-                    data-composer-question-pending={
-                      homeQuestionPending ? '' : undefined
+                  <HomeComposer
+                    bot={current}
+                    draftStore={draftStore}
+                    draftKey={botDraftKey(current.name, 'main')}
+                    behavior={chatBehavior}
+                    promptSuggestion={
+                      current.paused || !chatBehavior.promptSuggestions
+                        ? null
+                        : (generatedSuggestions[current.name]?.text ?? null)
                     }
-                    className={cn(
-                      'composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs',
-                      limitDockFailure && !homeQuestionPending && 'rounded-t-none',
-                      homeQuestionPending && 'opacity-60'
-                    )}
-                  >
-                    {currentBusy && activeCodexModes[current.name] && nextHomeMode !== 'own' &&
-                      activeCodexModes[current.name] !== nextHomeMode && (
-                        <div className="px-2 py-1">
-                          <ApprovalModeStatus mode={{ active: activeCodexModes[current.name], next: nextHomeMode }} />
-                        </div>
-                      )}
-                    {!homeQuestionPending && slashOpen && (
-                      <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
-                        {slashItems.map((item, itemIndex) => {
-                          // Group headings (batch BN-6): a heading
-                          // opens each section's run, and only when
-                          // more than one section has rows — a single
-                          // section's rows keep the flat list.
-                          const multiSection =
-                            new Set(slashItems.map((entry) => entry.section)).size > 1
-                          const opensSection =
-                            multiSection &&
-                            (itemIndex === 0 ||
-                              slashItems[itemIndex - 1]?.section !== item.section)
-                          return (
-                            <div key={item.key}>
-                              {opensSection && (
-                                <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
-                                  {item.section}
-                                </div>
-                              )}
-                              <button
-                                type="button"
-                                className={cn(
-                                  'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
-                                  itemIndex === slashIndex && 'bg-accent'
-                                )}
-                                onMouseEnter={() => setSlashIndex(itemIndex)}
-                                onMouseDown={(e) => {
-                                  e.preventDefault()
-                                  pickSlashItem(item)
-                                }}
-                              >
-                                <span className="shrink-0 font-medium text-popover-foreground">
-                                  {item.label}
-                                </span>
-                                <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                                  {item.description}
-                                </span>
-                                {!multiSection && (
-                                  <span className="shrink-0 text-xs text-muted-foreground">
-                                    {item.section}
-                                  </span>
-                                )}
-                              </button>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                    {!homeQuestionPending && mentionOpen && (
-                      <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
-                        <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
-                          {translate('ファイル')}
-                        </div>
-                        {mentionItems.map((path, itemIndex) => (
-                          <button
-                            key={path}
-                            type="button"
-                            className={cn(
-                              'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]',
-                              itemIndex === mentionIndex && 'bg-accent'
-                            )}
-                            onMouseEnter={() => setMentionIndex(itemIndex)}
-                            onMouseDown={(e) => {
-                              e.preventDefault()
-                              pickMentionItem(path)
-                            }}
-                          >
-                            <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-                            <span className="min-w-0 flex-1 truncate text-popover-foreground">
-                              {path}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    <AttachmentChips
-                      attachments={currentAttachments}
-                      onRemove={handleRemoveAttachment}
-                    />
-                    {currentReplyTarget && (
-                      <ReplyQuoteChip
-                        author={currentReplyTarget.author}
-                        label={currentReplyTarget.label}
-                        excerpt={currentReplyTarget.excerpt}
-                        onClear={() =>
-                          setReplyTargets((prev) => ({
-                            ...prev,
-                            [current.name]: null
-                          }))
-                        }
-                      />
-                    )}
-                    <div className="relative">
-                      {chatBehavior.composerMarkdown && (
-                        <ComposerBackdrop
-                          text={mainLiveComposition?.text ?? draft}
-                          metricsClassName="px-2 pt-1.5 text-sm"
-                          barLeft={-5}
-                          innerRef={composerBackdropInnerRef}
-                          composing={mainLiveComposition}
-                        />
-                      )}
-                      <textarea
-                        ref={mainTextareaRef}
-                        value={draft}
-                        spellCheck={chatBehavior.composerSpellcheck}
-                        onScroll={(e) => {
-                          const inner = composerBackdropInnerRef.current
-                          if (inner) {
-                            inner.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`
-                          }
-                        }}
-                        onPaste={(e) => {
-                          void handleComposerPaste(e, {
-                            botName: current.name,
-                            onAttachments: (staged) =>
-                              setPendingAttachments((prev) => ({
-                                ...prev,
-                                [current.name]: [
-                                  ...(prev[current.name] ?? []),
-                                  ...staged
-                                ]
-                              }))
-                          })
-                        }}
-                      onChange={(e) => {
-                        const value = e.target.value
-                        // Editing a recalled prompt ends the recall
-                        // (Orca's rule): Up/Down go back to moving
-                        // the caret until the next recall starts.
-                        if (
-                          recallRef.current &&
-                          value !== recallRef.current.recalled
-                        ) {
-                          recallRef.current = null
-                        }
-                        setDraft(value)
-                        setMainCaret(e.target.selectionStart ?? value.length)
-                        captureHomeComposerFocus(e.target)
-                      }}
-                      onSelect={(e) => {
-                        setMainCaret(e.currentTarget.selectionStart ?? 0)
-                        captureHomeComposerFocus(e.currentTarget)
-                      }}
-                      onFocus={(e) => captureHomeComposerFocus(e.currentTarget)}
-                      onBlur={() => {
-                        // Leaving the composer for another surface drops
-                        // its restore claim; leaving for the question
-                        // card (inert landing) keeps it.
-                        const snapshot = homeComposerFocusRef.current
-                        if (
-                          snapshot &&
-                          snapshot.scopeKey === homeComposerScopeKey &&
-                          !homeQuestionPendingRef.current
-                        ) {
-                          homeComposerFocusRef.current = { ...snapshot, focused: false }
-                        }
-                      }}
-                      {...mainCompositionHandlers}
-                      onCompositionEnd={(e) => {
-                        mainCompositionHandlers.onCompositionEnd(e)
-                        captureHomeComposerFocus(e.currentTarget)
-                      }}
-                      onKeyUp={(e) =>
-                        noteQuestionKeyUp(homeQuestionHeldKeysRef.current, e.key)
-                      }
-                      onKeyDown={(e) => {
-                        // IME: an Enter that belongs to a composition
-                        // (confirming a conversion) must never send,
-                        // and no composer shortcut fires mid-composition.
-                        if (isComposerComposing(e, ime.isComposing())) return
-                        // Issue #128 held-key boundary: an auto-repeat of
-                        // a press that began on the question card (and
-                        // may have answered it) is swallowed here until
-                        // release — no character insertion, picker pick
-                        // or send from a still-held key after focus
-                        // returns. A fresh press supersedes any stale
-                        // entry; repeats of presses begun in this
-                        // composer are untouched.
-                        if (shouldSwallowHeldRepeat(homeQuestionHeldKeysRef.current, e)) {
-                          e.preventDefault()
-                          return
-                        }
-                        if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                          homeQuestionHeldKeysRef.current.delete(e.key)
-                        }
-                        // Issue #128: while a question stands, Enter here
-                        // is never a normal send (or steer) — the draft
-                        // can only go out after the question clears.
-                        // The composer is inert then, so this guards the
-                        // composition tail and synthetic paths alike.
-                        if (homeQuestionPending && e.key === 'Enter') {
-                          e.preventDefault()
-                          return
-                        }
-                        // The suggestion's accept keys (batch AG):
-                        // Tab or ArrowRight on an empty composer
-                        // fills the draft with the ghost text; it
-                        // never sends.
-                        if (
-                          promptSuggestion &&
-                          (e.key === 'Tab' || e.key === 'ArrowRight')
-                        ) {
-                          e.preventDefault()
-                          setDraft(promptSuggestion)
-                          return
-                        }
-                        if (mentionOpen) {
-                          if (e.key === 'ArrowDown') {
-                            e.preventDefault()
-                            setMentionIndex((index) =>
-                              mentionItems.length === 0
-                                ? 0
-                                : (index + 1) % mentionItems.length
-                            )
-                            return
-                          }
-                          if (e.key === 'ArrowUp') {
-                            e.preventDefault()
-                            setMentionIndex((index) =>
-                              mentionItems.length === 0
-                                ? 0
-                                : (index - 1 + mentionItems.length) %
-                                  mentionItems.length
-                            )
-                            return
-                          }
-                          if (e.key === 'Enter' || e.key === 'Tab') {
-                            e.preventDefault()
-                            const path =
-                              mentionItems[mentionIndex] ?? mentionItems[0]
-                            if (path) pickMentionItem(path)
-                            return
-                          }
-                          if (e.key === 'Escape') {
-                            e.preventDefault()
-                            setMentionDismissedKey(mentionKey)
-                            return
-                          }
-                        }
-                        if (slashOpen) {
-                          if (e.key === 'ArrowDown') {
-                            e.preventDefault()
-                            setSlashIndex((index) =>
-                              slashItems.length === 0
-                                ? 0
-                                : (index + 1) % slashItems.length
-                            )
-                            return
-                          }
-                          if (e.key === 'ArrowUp') {
-                            e.preventDefault()
-                            setSlashIndex((index) =>
-                              slashItems.length === 0
-                                ? 0
-                                : (index - 1 + slashItems.length) %
-                                  slashItems.length
-                            )
-                            return
-                          }
-                          if (e.key === 'Enter' || e.key === 'Tab') {
-                            e.preventDefault()
-                            const item = slashItems[slashIndex] ?? slashItems[0]
-                            if (item) pickSlashItem(item)
-                            return
-                          }
-                          if (e.key === 'Escape') {
-                            e.preventDefault()
-                            setSlashDismissedKey(slashTrigger?.key ?? null)
-                            return
-                          }
-                        }
-                        // The Escape chain (batch BN-6, Orca's order):
-                        // an open picker first (handled above), then
-                        // the reply target clears, then the running
-                        // turn stops.
-                        if (e.key === 'Escape') {
-                          if (current && currentReplyTarget) {
-                            e.preventDefault()
-                            setReplyTargets((prev) => ({
-                              ...prev,
-                              [current.name]: null
-                            }))
-                            return
-                          }
-                          if (currentBusy) {
-                            e.preventDefault()
-                            void handleStop()
-                            return
-                          }
-                        }
-                        if (
-                          chatBehavior.composerMarkdown &&
-                          applyComposerMarkdownKey(e, draft, setDraft)
-                        ) {
-                          return
-                        }
-                        // ⌘/Ctrl+Shift+Enter steers the head queued
-                        // card into the running turn, whatever is
-                        // typed (batch BN-6).
-                        if (
-                          e.key === 'Enter' &&
-                          e.shiftKey &&
-                          (chordKeyIsMac ? e.metaKey : e.ctrlKey)
-                        ) {
-                          e.preventDefault()
-                          if (!e.repeat && steerHeadItem) {
-                            void handleSteerQueued(steerHeadItem.id)
-                          }
-                          return
-                        }
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault()
-                          if (e.repeat) return
-                          const alternate = chordKeyIsMac ? e.metaKey : e.ctrlKey
-                          if (hasDraft) void handleSend(alternate)
-                          else if (alternate && steerHeadItem) void handleSteerQueued(steerHeadItem.id)
-                          return
-                        }
-                        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                          // Prompt recall only takes the key when the
-                          // caret sits on the edge line, so multi-line
-                          // drafts keep their caret movement.
-                          const el = e.currentTarget
-                          const start = el.selectionStart ?? 0
-                          const end = el.selectionEnd ?? start
-                          const onFirstLine = !el.value.slice(0, start).includes('\n')
-                          const onLastLine = !el.value.slice(end).includes('\n')
-                          if (
-                            e.key === 'ArrowUp' &&
-                            onFirstLine &&
-                            stepRecall('back')
-                          ) {
-                            e.preventDefault()
-                          }
-                          if (
-                            e.key === 'ArrowDown' &&
-                            onLastLine &&
-                            stepRecall('forward')
-                          ) {
-                            e.preventDefault()
-                          }
-                        }
-                      }}
-                      placeholder={
-                        promptSuggestion
-                          ? ''
-                          : current.paused
-                            ? translate('一時停止中です')
-                            : currentBusy
-                              ? nativeFollowUp
-                                ? translate('応答中… Enter でキュー、⌘Enter で追送')
-                                : translate('応答中… Enter でキュー')
-                              : translate('何でも聞いてください、@ または /')
-                      }
-                      rows={2}
-                      disabled={current.paused}
-                      readOnly={homeComposerInert}
-                      aria-disabled={homeQuestionPending ? true : undefined}
-                      style={
-                        chatBehavior.composerMarkdown
-                          ? {
-                              color: 'transparent',
-                              caretColor: 'var(--chat-foreground-strong)'
-                            }
-                          : undefined
-                      }
-                      className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
-                      />
-                      {promptSuggestion && (
-                        <PromptSuggestionGhost
-                          suggestion={promptSuggestion}
-                          metricsClassName="px-2 pt-1.5 text-sm"
-                          onAccept={() => setDraft(promptSuggestion)}
-                        />
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 px-0.5 pt-0.5">
-                      <button
-                        type="button"
-                        className={cn(
-                          'dispatch-toggle flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
-                          showDispatch
-                            ? 'bg-foreground/5 text-foreground'
-                            : 'text-muted-foreground hover:bg-foreground/5'
-                        )}
-                        aria-label={translate('ワーカーに依頼')}
-                        aria-pressed={showDispatch}
-                        title={translate('ワーカーに依頼')}
-                        onClick={() => {
-                          setDispatchWorker('')
-                          setShowDispatch((v) => !v)
-                        }}
-                      >
-                        <Workflow className="size-4" />
-                      </button>
-                      <button
-                        type="button"
-                        className="attach-button flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
-                        aria-label={translate('ファイルを添付')}
-                        title={translate('ファイルを添付')}
-                        disabled={current.paused}
-                        onClick={() => void handlePickAttachments()}
-                      >
-                        <Plus className="size-4" />
-                      </button>
-                      {!current.paused && !currentReplyTarget && !hasDraft && (
-                        <IntegrationVerification key={current.id} name={current.name} />
-                      )}
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label={translate('この会話の権限モード')}
-                            title={translate('この会話の権限モード')}
-                            className={cn(
-                              'permission-chip flex shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
-                              currentPermissionChoice === 'full-access'
-                                ? 'text-destructive'
-                                : 'text-muted-foreground'
-                            )}
-                          >
-                            {(() => {
-                              const Icon =
-                                currentPermissionChoice === 'own'
-                                  ? Settings
-                                  : PERMISSION_MODE_ICONS[
-                                      currentPermissionChoice as PermissionMode
-                                    ]
-                              return <Icon className="size-3" />
-                            })()}
-                            {permissionChoiceLabel(currentPermissionChoice, current.agent)}
-                          </button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start" className="w-72">
-                          <DropdownMenuLabel>{translate('この会話の権限')}</DropdownMenuLabel>
-                          {conversationMode !== undefined && (
-                            <>
-                              <DropdownMenuItem onSelect={() => void handleComposerReset()}>
-                                <span className="flex flex-col">
-                                  <span>{translate('ボットの設定に戻す')}</span>
-                                  <span className="text-xs text-muted-foreground">
-                                    {translate('現在：')}{permissionChoiceLabel(current.permissionMode, current.agent)}
-                                  </span>
-                                </span>
-                              </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                            </>
-                          )}
-                          <DropdownMenuRadioGroup
-                            value={currentPermissionChoice}
-                            onValueChange={(value) =>
-                              void handleComposerPermission(value as PermissionChoice)
-                            }
-                          >
-                            {supportedPermissionModes(current.agent).map((mode) => {
-                              const Icon = PERMISSION_MODE_ICONS[mode]
-                              return (
-                                <DropdownMenuRadioItem key={mode} value={mode}>
-                                  <span className="flex items-start gap-1.5">
-                                    <Icon
-                                      className={cn(
-                                        'mt-0.5 size-3.5 shrink-0',
-                                        mode === 'full-access' && 'text-destructive'
-                                      )}
-                                    />
-                                    <span className="flex flex-col">
-                                      <span
-                                        className={cn(
-                                          mode === 'full-access' && 'text-destructive'
-                                        )}
-                                      >
-                                        {PERMISSION_MODE_LABELS[mode]}
-                                      </span>
-                                      <span className="text-xs text-muted-foreground">
-                                        {current.agent === 'opencode-go' && mode === 'full-access' ? goFullWarning() : permissionModeDescriptions()[mode]}
-                                      </span>
-                                    </span>
-                                  </span>
-                                </DropdownMenuRadioItem>
-                              )
-                            })}
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                      {currentCatalog?.planAvailable && (
-                        <button
-                          type="button"
-                          className={cn(
-                            'plan-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
-                            currentCatalog.planOn
-                              ? 'bg-foreground/10 text-foreground'
-                              : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
-                          )}
-                          aria-pressed={currentCatalog.planOn}
-                          aria-label={translate('プランモードのオン / オフ')}
-                          title={translate('プランモードのオン / オフ')}
-                          onClick={() => void runHostCommand('plan', '')}
-                        >
-                          <ListTodo className="size-3" />
-                          {translate('プラン')}
-                        </button>
-                      )}
-                      <ModelEffortChips
-                        catalog={currentCatalog ?? null}
-                        botModel={current.model}
-                        botEffort={current.effort}
-                        subject={translate('この会話')}
-                        agent={current.agent}
-                        onModel={(value) => void handleComposerModel(value)}
-                        onEffort={(value) => void handleComposerEffort(value)}
-                        onMode={(choice) => void handleComposerMode(choice)}
-                      />
-                      <div className="ml-auto flex items-center gap-1.5">
-                        {contextUsages[current.name] && (
-                          <ContextUsageRing usage={contextUsages[current.name]} />
-                        )}
-                        <Button
-                          size="icon-round"
-                          variant={showStop ? 'secondary' : 'default'}
-                          aria-label={primaryLabel}
-                          title={primaryLabel}
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={(event) => {
-                            // Send can become Stop between the two presses of a double click.
-                            if (event.detail > 1) return
-                            if (steerChord.preview) steerChord.runPreview()
-                            else if (showStop) void handleStop()
-                            else void handleSend()
-                          }}
-                          disabled={!showStop && (homeQuestionPending !== null || current.paused || (!hasDraft && !steerChord.preview))}
-                        >
-                          {showStop ? (
-                            <Square className="size-3.5 fill-current" />
-                          ) : steerChord.preview ? (
-                            <Reply className="size-4" />
-                          ) : (
-                            <ArrowUp className="size-4" />
-                          )}
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
+                    busy={currentBusy}
+                    nativeFollowUp={nativeFollowUp}
+                    catalog={currentCatalog}
+                    attachments={currentAttachments}
+                    replyTarget={currentReplyTarget}
+                    permissionChoice={currentPermissionChoice}
+                    conversationMode={conversationMode ?? undefined}
+                    contextUsage={contextUsages[current.name] ?? null}
+                    showDispatch={showDispatch}
+                    joinedTop={!!limitDockFailure}
+                    activeModes={activeCodexModes}
+                    nextHomeMode={nextHomeMode}
+                    steerHeadItem={steerHeadItem}
+                    textareaRef={mainTextareaRef}
+                    recallRef={recallRef}
+                    onSend={(alternate) => handleSend(alternate)}
+                    onStop={handleStop}
+                    onSteerQueued={(id) => handleSteerQueued(id)}
+                    onHostCommand={(name) => { void runHostCommand(name, '') }}
+                    onStepRecall={stepRecall}
+                    onClearReply={() =>
+                      setReplyTargets((prev) => ({ ...prev, [current.name]: null }))
+                    }
+                    onRemoveAttachment={handleRemoveAttachment}
+                    onPickAttachments={() => void handlePickAttachments()}
+                    onPasteAttachments={(staged) =>
+                      setPendingAttachments((prev) => ({
+                        ...prev,
+                        [current.name]: [...(prev[current.name] ?? []), ...staged]
+                      }))
+                    }
+                    onToggleDispatch={() => {
+                      setDispatchWorker('')
+                      setShowDispatch((v) => !v)
+                    }}
+                    onModel={(value) => void handleComposerModel(value)}
+                    onEffort={(value) => void handleComposerEffort(value)}
+                    onMode={(choice) => void handleComposerMode(choice)}
+                    onPermission={(choice) => handleComposerPermission(choice)}
+                    onResetPermission={() => handleComposerReset()}
+                    questionPending={homeQuestionPending !== null}
+                    questionRequestId={homeQuestionRequestId}
+                    questionCardRef={homeQuestionCardRef}
+                    heldKeysRef={homeQuestionHeldKeysRef}
+                    scopeKey={homeComposerScopeKey}
+                  />
               </div>
             </div>
           </div>
@@ -32647,7 +33362,7 @@ export default function App(): React.JSX.Element {
               setView('automations')
             }}
             onNewAutomation={() => {
-              setDraftFor(
+              draftStore.set(
                 botDraftKey(current.name, 'main'),
                 translate('次の内容のオートメーションを設定してください： ')
               )
@@ -33474,7 +34189,25 @@ export default function App(): React.JSX.Element {
         onOpenChange={setProjectImportOpen}
         onImported={(names) => void handleProjectsImported(names)}
       />
-      <Toaster position="bottom-right" />
+      {/* Issue #90: the toasts follow the app appearance, as Orca's
+          components/ui/sonner.tsx does — the theme setting rides on
+          the Toaster (Sonner's 'light' default kept every toast white
+          in dark mode), and the --normal-* variables paint the notice
+          surface / text / edge from the --notice-* tokens the
+          stylesheet resolves for the active palette. */}
+      <Toaster
+        theme={hostAppearance?.theme ?? 'system'}
+        position="bottom-right"
+        className="toaster group"
+        style={
+          {
+            '--normal-bg': 'var(--notice-surface)',
+            '--normal-text': 'var(--popover-foreground)',
+            '--normal-border': 'var(--notice-border)',
+            '--border-radius': 'var(--radius)'
+          } as React.CSSProperties
+        }
+      />
     </div>
     </UsageDisplayContext.Provider>
     </ChatBehaviorChangeContext.Provider>
