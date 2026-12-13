@@ -153,6 +153,11 @@ test('guides supplement role instructions and missing or unsupported skills reta
   assert.match(worker, /manta skills get manta-orchestration --reference follow-up/)
   assert.match(worker, /never force-push/)
   assert.match(worker, /exactly one commit path per task/)
+  assert.match(worker, /Do not end this turn with only an announcement/)
+  assert.match(worker, /Keep working in this same turn until the task is done/)
+  assert.doesNotMatch(compact, /Do not end this turn with only an announcement/)
+  assert.match(run('get', 'manta-orchestration'),
+    /do not end with only an announcement that you are starting/)
   assert.match(worker, /Do not poll for a receipt/)
   assert.doesNotMatch(worker, /--reference bots|--reference automations/)
   const go = fixture('go', 'opencode-go')

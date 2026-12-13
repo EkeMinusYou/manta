@@ -2638,6 +2638,7 @@ export function workerBriefText(
   }
   lines.push(
     'For helper or decision details use `manta skills get manta-orchestration --reference follow-up` if available. The current brief and host limits still apply.',
+    'Do not end this turn with only an announcement that you are starting or about to check something. Keep working in this same turn until the task is done, blocked on a specific decision or approval, stopped by a concrete failure, or waiting only on helpers you have reported; a progress announcement is not a final answer. Report that result, blocker, or failure as your final answer, then finish the turn.',
     'Your final answer goes to Manta automatically. Finish the turn after reporting. Do not poll for a receipt or another brief.',
     `Use a gate only for a missing decision by the bot or owner. Never repeat an answered question or duplicate an approval. To park a decision, run ` +
       `\`manta orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +

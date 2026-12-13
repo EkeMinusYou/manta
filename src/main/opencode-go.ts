@@ -27,19 +27,67 @@ export function isGoModel(id: string): boolean {
 // A Go worker can end normally after just announcing its next step.
 // Match a standalone promise, never infer failure from the answer length
 // or the absence of tools. Preserve literal responses requested in the brief.
+//
+// A reply is a preamble only when every sentence/clause is an announcement
+// of intended work: a completed-tense or explanatory sentence (「確認しました」,
+// 「この関数は…検証します」, 「まず確認します。問題はありません。」) is a
+// substantive answer and keeps the reply successful. Trailing markdown
+// fences are normalized away with the sentence punctuation, so a fence
+// left after the last sentence («…確認中。```») cannot hide the
+// announcement, and a chain of announcement sentences («続行します…作業を
+// 開始します。…確認し…実装します。») is judged clause by clause instead of
+// being waved through for containing more than one sentence.
+//
+// Two protections stay conservative. A question anywhere («確認します?»,
+// «まず確認します。続行します?») is a reply the owner must answer, never a
+// preamble to fail. And a progressive form alone («実行中», «作業中です»)
+// is a short status answer, not an announcement: only a future-tense
+// promise (「確認します」) counts on its own, while a progressive clause
+// («…確認中») counts only alongside one — as in the fenced example above.
 export function goWorkerPreamble(reply: string, brief: string): boolean {
-  const text = reply.trim().replace(/[。.!！]+$/u, '')
-  if (!text || brief.includes(text)) return false
-  const statement = text.replace(/^(?:了解しました|承知しました|わかりました|はい)[。！、]\s*/u, '')
-  if (/[。！？!?\n]|\.\s/u.test(statement)) return false
-  if (/^(?:first,?\s+)?i(?:['’]ll| will|['’]m going to) (?:first )?(?:check|inspect|review|investigate|look into|start by|read|explore|examine|run|fix|implement)\b/i.test(statement)) {
-    return true
+  const trimmed = reply.trim()
+  if (!trimmed || /[?？]/.test(trimmed)) return false
+  // One backward scan past any mix of trailing fences, whitespace and
+  // sentence punctuation: linear even for long mixed endings, where a
+  // repeated anchored replace would rescan the tail on every pass.
+  let end = trimmed.length
+  while (end > 0) {
+    const ch = trimmed[end - 1]
+    if (ch === '`' || ch === '~' || ch === '。' || ch === '.' || ch === '!' ||
+      ch === '！' || ch === '…' || /\s/.test(ch)) end--
+    else break
   }
-  // An explanation like 「この関数は入力を検証します」 is a valid answer.
-  const opening = /^(?:まず|これから|最初に|さっそく|早速|今から)/u.test(statement)
-  if (!opening && /[はが]/u.test(statement)) return false
-  return /(?:確認|調査|検証|修正|実装|分析|調整|対応|着手|作業|チェック|実行|開始|把握)(?:します|してみます|していきます|に入ります|を始めます|を進めます)ね?$/u.test(statement) ||
-    (opening && /(?:見ます|見てみます|読みます|調べます|探します|進めます|始めます|取りかかります)$/u.test(statement))
+  const text = trimmed.slice(0, end).trim()
+  if (!text || brief.includes(text)) return false
+  const parts = text.split(/(?:[。！？!?…]+|\.(?=\s|$)|\n+|\s[—–]\s)/u)
+    .map(part => part.trim())
+    .filter(Boolean)
+  if (!parts.length) return false
+  const promiseRe = /(?:確認|調査|検証|修正|実装|分析|調整|対応|着手|作業|チェック|実行|開始|把握|続行|再開)(?:します|してみます|していきます|に入ります|を始めます|を進めます)ね?$/u
+  const progressiveRe = /(?:確認|調査|検証|修正|実装|分析|調整|対応|着手|作業|チェック|実行|開始|把握|続行|再開)(?:しています|中です|中)ね?$/u
+  let announcements = 0
+  for (const part of parts) {
+    const statement = part.replace(/^(?:了解しました|承知しました|わかりました|はい)(?:[。！、]\s*)?/u, '').trim()
+    if (!statement) continue
+    if (/^(?:first,?\s+)?i(?:['’]ll| will|['’]m going to) (?:first )?(?:check|inspect|review|investigate|look into|start by|read|explore|examine|run|fix|implement)\b/i.test(statement)) {
+      announcements++
+      continue
+    }
+    // An explanation like 「この関数は入力を検証します」 is a valid answer.
+    const opening = /^(?:まず|これから|最初に|さっそく|早速|今から)/u.test(statement)
+    if (!opening && /[。！？!?\n…]|[はが]/u.test(statement)) return false
+    if (promiseRe.test(statement) ||
+      (opening && /(?:見ます|見てみます|読みます|調べます|探します|進めます|始めます|取りかかります)$/u.test(statement))) {
+      announcements++
+      continue
+    }
+    // Progressive only («確認中», «実行しています»): a status clause, not
+    // a promise. It neither fails alone nor rescues a substantive reply;
+    // the final `announcements > 0` requires a promise somewhere.
+    if (progressiveRe.test(statement)) continue
+    return false
+  }
+  return announcements > 0
 }
 
 // Only null means the user selected the normal CLI store. Restore its
