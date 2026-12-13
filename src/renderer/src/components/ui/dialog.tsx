@@ -1,7 +1,10 @@
 /*
  * Ported verbatim from Orca (src/renderer/src/components/ui/dialog.tsx),
  * except the @/ import alias rewritten to @renderer/.
- * One adaptation: Orca's i18n layer (useTranslate) is not ported; dialog labels use Orca's own fallback strings ('Minimize' / 'Close') literally.
+ * Two adaptations: Orca's i18n layer (useTranslate) is not ported; dialog labels use Orca's own fallback strings ('Minimize' / 'Close') literally.
+ * The close button's hit area is a 28px box centred on Orca's glyph
+ * position (#137 common-UI pass), so keyboard/pointer targets match
+ * the other icon buttons instead of the bare 16px glyph.
  * Orca is MIT-licensed — Copyright (c) 2026 Lovecast Inc.
  * See THIRD-PARTY-NOTICES.md at the repository root.
  */
@@ -108,7 +111,7 @@ function DialogContentCloseButton({ variant }: { variant: 'close' | 'minimize' }
   const button = (
     <DialogPrimitive.Close
       data-slot="dialog-close"
-      className="absolute top-4 right-4 rounded-xs opacity-70 outline-none transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
+      className="absolute top-2.5 right-2.5 grid size-7 place-items-center rounded-md opacity-70 outline-none transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
     >
       {variant === 'minimize' ? <Minus className="size-3.5" /> : <XIcon />}
       <span className="sr-only">{label}</span>
@@ -254,7 +257,7 @@ function DialogHeader({ className, ...props }: React.ComponentProps<'div'>) {
       className={cn(
         'flex flex-col gap-2 text-center sm:text-left',
         unified && 'gap-0.5 text-left',
-        hasCloseButton && '[&>[data-slot=dialog-title]]:pr-8',
+        hasCloseButton && '[&>[data-slot=dialog-title]]:pr-10',
         className
       )}
       {...props}

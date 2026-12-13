@@ -7965,7 +7965,7 @@ function ItemPane(props: {
       )}
       <div className="mx-2 mb-2 flex shrink-0 flex-col gap-1.5 border-b border-border/60 pb-2">
         <h2
-          className="line-clamp-2 text-[15px] leading-[21px] font-semibold text-foreground [overflow-wrap:anywhere] [@container(height<540px)]:line-clamp-1"
+          className="line-clamp-2 text-settings-heading font-semibold text-foreground [overflow-wrap:anywhere] [@container(height<540px)]:line-clamp-1"
           title={item.title}
         >
           <span className="font-normal text-muted-foreground tabular-nums">#{item.number}</span>{' '}
@@ -12179,7 +12179,7 @@ function StripKeepAwakeButton(props: {
     <button
       type="button"
       className={cn(
-        'flex shrink-0 items-center rounded p-1 hover:bg-accent',
+        'flex shrink-0 items-center rounded p-1.5 outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring',
         active ? 'text-foreground' : 'text-muted-foreground/60 hover:text-foreground'
       )}
       title={translate('スリープ防止')}
@@ -12223,7 +12223,7 @@ function StripCliUpdatePill(props: {
   return (
     <button
       type="button"
-      className="flex shrink-0 items-center gap-1 rounded-full bg-foreground/10 px-2 py-0.5 text-[11px] text-foreground hover:bg-foreground/15"
+      className="flex shrink-0 items-center gap-1 rounded-full bg-foreground/10 px-2 py-0.5 text-2xs text-foreground outline-none hover:bg-foreground/15 focus-visible:ring-1 focus-visible:ring-ring"
       title={translate('更新があります')}
       aria-label={translate('更新があります')}
       onClick={props.onOpenHost}
@@ -12388,7 +12388,7 @@ function UsageStrip(props: {
       {entries !== null && readable.length > 0 && (
         <button
           type="button"
-          className="flex shrink-0 items-center rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="flex shrink-0 items-center rounded p-1.5 text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
           aria-label={translate('使用量を更新')}
           title={translate('使用量を更新')}
           onClick={() => refresh(true)}
@@ -12503,7 +12503,7 @@ function TreeChatMoreButton(props: {
             role="button"
             tabIndex={0}
             aria-label={translate('チャットの操作')}
-            className="relative flex size-5 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="relative flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             onKeyDown={(event) => event.stopPropagation()}
@@ -12657,7 +12657,7 @@ function BotSidebarTree(props: {
             props.onToggleChatFold(parentKey)
           }
         }}
-        className="flex size-4 shrink-0 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
+        className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <ChevronDown
           className={cn('size-3.5 transition-transform', !open && '-rotate-90')}
@@ -12713,7 +12713,7 @@ function BotSidebarTree(props: {
     return null
   }
   const time = (at: number): React.JSX.Element => (
-    <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
+    <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
       {shortAge(at)}
     </span>
   )
@@ -12737,14 +12737,14 @@ function BotSidebarTree(props: {
   const workerMeta = (worker: WorkerSummary): React.JSX.Element | null => {
     if (props.workerAsking[worker.id]) {
       return (
-        <span className="shrink-0 text-3xs text-agent-question">
+        <span className="shrink-0 text-2xs text-agent-question">
           {translate('対応が必要')}
         </span>
       )
     }
     if (worker.status === 'running' && worker.lastTask) {
       return (
-        <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
+        <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
           {formatElapsedDuration(Date.parse(worker.lastTask.createdAt), now)}
         </span>
       )
@@ -12801,7 +12801,7 @@ function BotSidebarTree(props: {
                   role="button"
                   tabIndex={0}
                   aria-label={translate('{name} を停止', { name: workerLabel })}
-                  className="cursor-pointer px-1 text-3xs whitespace-nowrap text-muted-foreground hover:text-foreground"
+                  className="cursor-pointer rounded-sm px-1 text-2xs whitespace-nowrap text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
                   onClick={(event) => {
                     event.stopPropagation()
                     props.onStopWorker(worker.id)
@@ -12872,7 +12872,7 @@ function BotSidebarTree(props: {
             <span className="group/chat-end relative flex shrink-0 items-center justify-end">
               <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
                 {summary !== null ? (
-                  <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  <span className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground tabular-nums">
                     {summary}
                   </span>
                 ) : (
@@ -12890,7 +12890,7 @@ function BotSidebarTree(props: {
               <span
                 className={cn(
                   'absolute top-1/2 -translate-y-1/2',
-                  foldable(parentKey) ? 'right-5' : 'right-0'
+                  foldable(parentKey) ? 'right-6' : 'right-0'
                 )}
               >
                 <TreeChatMoreButton
@@ -12940,7 +12940,7 @@ function BotSidebarTree(props: {
             <span className="group/chat-end relative flex shrink-0 items-center justify-end">
               <span className={cn('flex items-center gap-1.5', TREE_MENU_TAKES_PLACE)}>
                 {!foldOpen('home') && foldSummaryText('home') !== null ? (
-                  <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  <span className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground tabular-nums">
                     {foldSummaryText('home')}
                   </span>
                 ) : (
@@ -12954,7 +12954,7 @@ function BotSidebarTree(props: {
               <span
                 className={cn(
                   'absolute top-1/2 -translate-y-1/2',
-                  foldable('home') ? 'right-5' : 'right-0'
+                  foldable('home') ? 'right-6' : 'right-0'
                 )}
               >
                 <TreeChatMoreButton onOpen={openHome} />
@@ -13003,7 +13003,7 @@ function BotSidebarTree(props: {
             <span className="min-w-0 flex-1 truncate">{schedule.name}</span>
             {!foldOpen(`schedule:${schedule.id}`) &&
               foldSummaryText(`schedule:${schedule.id}`) !== null && (
-                <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                <span className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground tabular-nums">
                   {foldSummaryText(`schedule:${schedule.id}`)}
                 </span>
               )}
@@ -13035,7 +13035,7 @@ function BotSidebarTree(props: {
                   <span className="group/chat-end relative flex shrink-0 items-center justify-end">
                     <span className={cn('flex items-center', TREE_MENU_TAKES_PLACE)}>
                       {summary !== null ? (
-                        <span className="shrink-0 text-3xs whitespace-nowrap text-muted-foreground tabular-nums">
+                        <span className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground tabular-nums">
                           {summary}
                         </span>
                       ) : (
@@ -13048,7 +13048,7 @@ function BotSidebarTree(props: {
                     <span
                       className={cn(
                         'absolute top-1/2 -translate-y-1/2',
-                        foldable(parentKey) ? 'right-5' : 'right-0'
+                        foldable(parentKey) ? 'right-6' : 'right-0'
                       )}
                     >
                       <TreeChatMoreButton
@@ -27997,11 +27997,14 @@ export default function App(): React.JSX.Element {
         onNavigate?.()
         setSettingsPage(page)
       }}
+      // Orca's SettingsSidebar navItemClassName (MIT), current form:
+      // the worktree-sidebar foreground steps and the 3px sidebar-ring
+      // focus ring the earlier port had trimmed away (#137).
       className={cn(
-        'flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px]',
+        'flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] outline-none transition-colors duration-150 focus-visible:ring-[3px] focus-visible:ring-worktree-sidebar-ring/50',
         settingsPage === page
-          ? 'bg-worktree-sidebar-accent font-medium text-foreground ring-1 ring-worktree-sidebar-ring/25'
-          : 'text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground'
+          ? 'bg-worktree-sidebar-accent font-medium text-worktree-sidebar-accent-foreground ring-1 ring-worktree-sidebar-ring/25'
+          : 'text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-accent/60 hover:text-worktree-sidebar-foreground'
       )}
     >
       {icon}
@@ -30482,10 +30485,12 @@ export default function App(): React.JSX.Element {
               <button
                 type="button"
                 onClick={() => setView('chat')}
-                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[13px] font-medium text-foreground hover:bg-worktree-sidebar-accent"
+                // Orca's SettingsSidebar back row (#137): full-width
+                // h-8 rail geometry with the sidebar-ring focus ring.
+                className="flex h-8 w-full items-center gap-2 rounded-lg px-3 text-left text-[13px] font-medium text-muted-foreground outline-none transition-colors hover:bg-worktree-sidebar-accent/60 hover:text-worktree-sidebar-foreground focus-visible:ring-[3px] focus-visible:ring-worktree-sidebar-ring/50"
               >
-                <ArrowLeft className="size-4" />
-                {translate('チャットに戻る')}</button>
+                <ArrowLeft className="size-4 shrink-0" />
+                <span className="truncate">{translate('チャットに戻る')}</span></button>
             </div>
             <div className="shrink-0 px-3 pb-2">
               <Input
@@ -31431,7 +31436,7 @@ export default function App(): React.JSX.Element {
             }}
             aria-current={view === 'automations' ? 'page' : undefined}
             className={cn(
-              'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-medium tracking-tight hover:bg-worktree-sidebar-foreground/8 hover:text-foreground',
+              'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] font-medium tracking-tight outline-none hover:bg-worktree-sidebar-foreground/8 hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring',
               view === 'automations'
                 ? 'bg-worktree-sidebar-foreground/8 text-foreground'
                 : 'text-worktree-sidebar-foreground/60'
@@ -31452,7 +31457,7 @@ export default function App(): React.JSX.Element {
                   : translate('ボットを折りたたむ')
               }
               onClick={() => setBotsSectionClosed((closed) => !closed)}
-              className="flex flex-1 items-center text-left text-xs font-semibold text-muted-foreground/80 hover:text-foreground"
+              className="flex flex-1 items-center rounded-md text-left text-xs font-semibold text-muted-foreground/80 outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring"
             >
               Bots
             </button>
@@ -31469,7 +31474,7 @@ export default function App(): React.JSX.Element {
                   : translate('すべてのボットを展開')
               }
               className={cn(
-                'flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground',
+                'flex size-6 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-worktree-sidebar-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring',
                 SIDEBAR_HEADER_FOLD_REVEAL_CLASS
               )}
               onClick={() => {
@@ -31498,7 +31503,7 @@ export default function App(): React.JSX.Element {
                   type="button"
                   aria-label={translate('ボットのオプション')}
                   title={translate('ボットのオプション')}
-                  className="relative flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                  className="relative flex size-6 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-worktree-sidebar-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring"
                 >
                   <SlidersHorizontal className="size-3.5" />
                   {countActiveBotSidebarFilters(sidebarView) > 0 && (
@@ -31557,7 +31562,7 @@ export default function App(): React.JSX.Element {
               type="button"
               aria-label={translate('ボットを検索')}
               title={translate('ボットを検索')}
-              className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+              className="flex size-6 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-worktree-sidebar-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring"
               onClick={() => setSidebarQuery((query) => (query === null ? '' : null))}
             >
               <Search className="size-3.5" />
@@ -31568,7 +31573,7 @@ export default function App(): React.JSX.Element {
                   type="button"
                   aria-label={translate('新規ボットまたはグループ')}
                   title={translate('新規ボットまたはグループ')}
-                  className="flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                  className="flex size-6 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-worktree-sidebar-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring"
                 >
                   <Plus className="size-3.5" />
                 </button>
@@ -31615,7 +31620,7 @@ export default function App(): React.JSX.Element {
               <button
                 type="button"
                 aria-label={translate('検索を閉じる')}
-                className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-worktree-sidebar-accent hover:text-foreground"
+                className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-worktree-sidebar-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-worktree-sidebar-ring"
                 onClick={() => setSidebarQuery(null)}
               >
                 <X className="size-3.5" />
