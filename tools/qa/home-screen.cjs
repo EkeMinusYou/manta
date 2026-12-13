@@ -1216,7 +1216,7 @@ async function tests({open,shot,check,flush,getPage}){
    await open(350,800,[tasks[1],...running])
    const p=getPage()
    const dock=p.locator('[data-worker-dock-pill]')
-   assert.match(await dock.innerText(),/実行中 4 件/)
+   assert.match(await dock.innerText(),/ワーカー 4 件が実行中/)
    assert.equal(await p.locator('.background-strip').count(),0)
    await shot('10-running-count')
    await dock.click()

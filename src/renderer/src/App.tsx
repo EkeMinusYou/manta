@@ -4868,12 +4868,27 @@ function toolIcon(tool: string): typeof Wrench {
 }
 
 /**
- * One tool call as Orca's tool line: a category icon with the run state
- * as a corner badge. Commands use the available width for their preview.
- * The original command and capped output sit behind the expand toggle.
+ * One tool call as Orca's tool line: a category icon with the settled
+ * run state as a corner badge. A running call pulses its icon instead
+ * of wearing a second corner spinner (#138: the turn's tail status
+ * line owns the one spinner; Orca/T3 Code live rows likewise cue
+ * liveness on the row itself, never with a badge spinner). Commands
+ * use the available width for their preview. The original command
+ * and capped output sit behind the expand toggle.
  */
 function toolPreview(item: ToolItem): string {
   return isCommandTool(item.tool) ? commandPreview(item.summary) : item.summary
+}
+
+/**
+ * The folded run header's trailing label (#138): a command call is
+ * named by its tool, never by its raw command — the full command
+ * sits in the expanded row's detail (Orca keeps its collapsed
+ * header bounded the same way; T3 Code's live label names the
+ * program only). Other calls keep their one-line summary.
+ */
+function toolRunHeadLabel(item: ToolItem): string {
+  return isCommandTool(item.tool) ? item.tool : toolPreview(item)
 }
 
 function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Element {
@@ -4892,12 +4907,12 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Icon
-            className="size-3.5 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground"
+            className={cn(
+              'size-3.5 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground',
+              item.state === 'running' && 'animate-pulse motion-reduce:animate-none'
+            )}
             strokeWidth={1.75}
           />
-          {item.state === 'running' && (
-            <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin text-chat-foreground-faint" />
-          )}
           {item.state === 'failed' && (
             <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
               <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -4910,7 +4925,7 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
         <span className={command ? 'sr-only' : 'shrink-0 font-medium text-chat-foreground-faint'}>
           {item.tool}
         </span>
-        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint" title={command}>
+        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
           {toolPreview(item)}
         </span>
         {expandable &&
@@ -4970,9 +4985,6 @@ function ToolRun(props: {
             className="size-3.5 text-chat-foreground-faint"
             strokeWidth={1.75}
           />
-          {running && (
-            <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin text-chat-foreground-faint" />
-          )}
           {failed && !running && (
             <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
               <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -4992,7 +5004,7 @@ function ToolRun(props: {
           </span>
         )}
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
-          {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
+          {!props.open && props.items.length > 0 && toolRunHeadLabel(props.items[props.items.length - 1])}
         </span>
         {props.open ? (
           <ChevronDown className="size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -5001,7 +5013,7 @@ function ToolRun(props: {
         )}
       </button>
       {props.open && (
-        <div id={bodyId} className="mt-0.5 flex flex-col gap-5">
+        <div id={bodyId} className="mt-0.5 flex flex-col gap-1">
           {props.items.map((item) => (
             <ToolRow
               key={item.id}
@@ -5040,7 +5052,14 @@ function TurnStatusLine(props: {
     label = translate('作業中…')
   }
   return (
-    <div className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint">
+    // #138: the one live spinner of the home turn, pulled up to the
+    // row it follows (Orca's tail activity line joins the same way)
+    // instead of sitting a full transcript gap below it.
+    <div
+      className="turn-status -mt-2 flex items-center gap-1.5 text-[13px] text-chat-foreground-faint"
+      aria-live="polite"
+      aria-atomic="true"
+    >
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
     </div>
@@ -5164,9 +5183,6 @@ function WorkerCard(props: {
     >
       <span className="relative mt-[3px] flex size-3.5 shrink-0 items-center justify-center">
         <Bot className="size-3.5" />
-        {dispatch.status === 'running' && (
-          <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin" />
-        )}
         {dispatch.status === 'failed' && !props.recovered && !props.resuming && !props.superseded && (
           <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
             <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -5178,6 +5194,12 @@ function WorkerCard(props: {
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex min-h-6 items-center gap-1.5">
+          {/* #138: name the subject so a settled home turn's header
+              sitting directly above this card never reads as the
+              same run — the pill below already carries the state. */}
+          <span className="shrink-0 text-xs text-chat-foreground-faint">
+            {translate('ワーカー')}
+          </span>
           {dispatch.workerId && props.onOpenWorker ? (
             <button
               type="button"
@@ -28234,9 +28256,16 @@ export default function App(): React.JSX.Element {
   const liveGroup = turnGrouping.groupByRow.get(transcriptItems.length - 1)
   const clockIndex = liveGroup && !liveGroup.record ? liveGroup.openerIndex : -1
   const turnClock = currentBusy && currentTurnStartedAt && (
-    <div data-turn-clock="" className="flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
-      <Clock className="size-3.5" />
-      {formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)}
+    // #138: Orca's turn bar words the live clock the same way its
+    // settled bar words the duration ("Working for …" / "Worked
+    // for …") — a bare "38s" under the opener said whose time was
+    // passing only by placement. The joined margin keeps the next
+    // row (the turn's first work) a small gap below, as Orca's bar
+    // joins the row under it.
+    <div data-turn-clock="" className="-mb-2 flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
+      {translate('作業中 {value}', {
+        value: formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)
+      })}
     </div>
   )
   const turnGroupExpanded = (group: TurnGroup): boolean =>

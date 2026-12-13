@@ -123,6 +123,11 @@ export function workerDockSummaryOf(
  * running count, and anything else as the plain worker count.
  * Elsewhere running workers append Orca's `· +N`; with no workers of
  * its own, the chip reads as the elsewhere running count.
+ *
+ * #138: the running branches name the subject ("ワーカー N 件が実行中")
+ * instead of Orca's bare running count — in Manta the chip shares the
+ * view with a tool run's own "実行中 N 件", and the identical phrase
+ * for two different subjects is exactly what read as one run.
  */
 export function workerDockChipLabel(
   summary: WorkerDockSummary,
@@ -130,7 +135,7 @@ export function workerDockChipLabel(
   t: Translate
 ): string {
   if (summary.total === 0) {
-    return t('実行中 {count} 件', { count: elsewhereRunning })
+    return t('ワーカー {count} 件が実行中', { count: elsewhereRunning })
   }
   let label: string
   if (summary.failures === summary.total) {
@@ -143,7 +148,7 @@ export function workerDockChipLabel(
           ? t('{count} 件の対応待ち', { count: attention })
           : `${t('{count} 件の対応待ち', { count: attention })} · ${t('{count} 件のワーカー', { count: summary.total })}`
     } else if (summary.running > 0) {
-      label = t('実行中 {count} 件', { count: summary.running })
+      label = t('ワーカー {count} 件が実行中', { count: summary.running })
     } else {
       label = t('{count} 件のワーカー', { count: summary.total })
     }
