@@ -19,6 +19,7 @@ import {
 } from '../shared/failure-item-lineage'
 import {
   noteDispatchRecordWritten,
+  peekWorkerHistoryIndex,
   scheduleWorkerHistoryIndexRefresh,
   WorkerHistoryIndex,
   type WorkerHistoryIndexScope
@@ -5974,6 +5975,14 @@ export class WorkerManager {
 
   /** All task records that ran on one worker, oldest first. */
   private taskRecordsOf(botName: string, workerId: string, retries?: Set<string>): DispatchRecord[] {
+    const indexed = this.taskRecordsFromIndex(botName, workerId, retries)
+    if (indexed) return indexed
+    // Not servable (never built, building, failed, busy, or the
+    // folder changed since the build): the JSON scan below stays
+    // authoritative, and a background refresh is queued so a later
+    // call can serve from the index. (listDispatches also schedules;
+    // this keeps worker-read-only paths covered.)
+    scheduleWorkerHistoryIndexRefresh(workerHistoryScope(botName))
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
@@ -5981,6 +5990,55 @@ export class WorkerManager {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
       if (record?.retryOf) retries?.add(record.retryOf)
+      if (record && record.workerId === workerId) records.push(record)
+    }
+    records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return records
+  }
+
+  /**
+   * The index-backed task history (#157): the index supplies the
+   * candidate ids for this worker (and every retryOf value, which
+   * the scan collects from ALL records as a side effect), then each
+   * record is hydrated through the same readRecord the scan uses —
+   * corrupt files fail hydration exactly as they are skipped by the
+   * scan, and result summaries stay the caller's toSummary. Returns
+   * null whenever the index cannot prove equivalence with the scan:
+   * not built/failed/unavailable, a write awaiting its flush, the
+   * folder changed since the build (directory mtime mismatch), or
+   * the build skipped foreign records (the scan does not bot-filter
+   * its retry collection, so its result could differ).
+   */
+  private taskRecordsFromIndex(
+    botName: string,
+    workerId: string,
+    retries?: Set<string>
+  ): DispatchRecord[] | null {
+    const index = peekWorkerHistoryIndex(workerHistoryScope(botName))
+    if (!index || !index.serveReady()) return null
+    if (index.foreignCountAtBuild() !== 0) return null
+    const builtMtime = index.builtDirMtimeMs()
+    if (builtMtime === null) return null
+    let dirMtime: number
+    try {
+      dirMtime = statSync(dispatchesDir(botName)).mtimeMs
+    } catch {
+      return null
+    }
+    if (dirMtime !== builtMtime) return null
+    const rows = index.listMetadata({ workerId })
+    if (!rows) return null
+    if (retries) {
+      const retryOfValues = index.retryOfValues()
+      if (!retryOfValues) return null
+      for (const value of retryOfValues) retries.add(value)
+    }
+    const records: DispatchRecord[] = []
+    for (const row of rows) {
+      const record = readRecord(botName, row.id)
+      // Index rows name candidates only; the workerId recheck keeps
+      // a hand-edited record from being attributed to the wrong
+      // worker, matching the scan's own filter.
       if (record && record.workerId === workerId) records.push(record)
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))

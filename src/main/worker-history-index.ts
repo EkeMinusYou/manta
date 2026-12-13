@@ -13,32 +13,46 @@
  *
  * Bot isolation is physical first: one index file per bot folder, so
  * rows for two bots cannot mix even if a caller passes the wrong
- * scope. The record's own `botId`/`botName` are still checked at
- * import time (the same matching `listDispatches` applies), so a
- * record filed under the wrong bot is skipped, never indexed under
- * the folder it happens to sit in.
+ * scope. A scope whose bot identity disagrees with the identity
+ * recorded inside an existing index file (same folder, recreated
+ * bot) quarantines that file instead of serving its rows. The
+ * record's own `botId`/`botName` are also checked at import (the
+ * same matching `listDispatches` applies), so a record filed under
+ * the wrong bot is skipped, never indexed under the folder it
+ * happens to sit in.
  *
  * What the index stores is deliberately less than the record: the
  * fields listing and search filter on (identity, worker, status,
- * timestamps, origin, discarded), lengths instead of bodies, short
- * heads of the task and error text for candidate search, and the
- * source file's size/mtime/hash for change detection. Provider
- * session handles, account names, the full task brief, and the full
- * result text are NOT copied into the index — the JSON records and
- * their `.result.md` files already hold those, under the bot
- * folder's existing protections. Search therefore returns
- * candidates; exact verification against the source record belongs
- * to the read path.
+ * timestamps, origin, discarded, retryOf), lengths instead of
+ * bodies, short heads of the task and error text for candidate
+ * search, and the source file's size/mtime/hash for change
+ * detection. Provider session handles, account names, the full task
+ * brief, and the full result text are NOT copied into the index —
+ * the JSON records and their `.result.md` files already hold those.
+ * Search therefore returns candidates; exact verification against
+ * the source record belongs to the read path.
  *
- * Read-path status: this module maintains the index (initial import
- * in yielded chunks, incremental refresh by stat comparison,
- * per-record upserts from the record write hooks, quarantine +
- * rebuild on damage) but does not yet serve `listDispatches`. The
- * current synchronous JSON scan stays authoritative until the
- * follow-up that converts the listing to the async bulk-read path
- * (#154) switches reads over. If node:sqlite is unavailable in the
- * packaged runtime, every entry point degrades to a no-op and the
- * old path carries on unchanged.
+ * Main-thread discipline (the review this module was rewritten
+ * for): the constructor and the record-write hook do NO database
+ * work. Opening (with its quick_check) happens lazily inside the
+ * async build/flush, the write hook only marks the record dirty in
+ * memory, and contention surfaces as a fast busy failure (timeout
+ * 0) that keeps the dirty mark and retries later — never as a
+ * multi-second synchronous wait on the input path. A failed build
+ * (directory unreadable, database locked, ...) leaves previously
+ * indexed rows untouched and reports not-ready; callers fall back
+ * to the JSON records, which is always correct.
+ *
+ * Read-path status: `listDispatches` still serves from the JSON
+ * scan (its async conversion belongs to #154, its IPC summary shape
+ * to #156). The connected read path is `taskRecordsOf` in
+ * workers.ts (worker-read's task history and the resume/send
+ * checks), which serves from this index only when the index is
+ * built, caught up (no dirty records, directory mtime unchanged
+ * since the build), and saw no foreign records at build time —
+ * otherwise it falls back to the scan. Hydration, corrupt-file
+ * handling, and result summaries are unchanged: indexed ids are
+ * re-read through the same record reader the scan uses.
  */
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, renameSync, statSync } from 'node:fs'
@@ -60,6 +74,7 @@ export interface WorkerHistoryRecordLike {
   createdAt: string
   finishedAt?: string
   discarded?: boolean
+  retryOf?: string
   task?: string
   result?: string
   resultFile?: string
@@ -97,12 +112,20 @@ export interface WorkerHistoryIndexRow {
 }
 
 export interface WorkerHistoryIndexStats {
+  /** False when the run could not complete (directory unreadable,
+   * database locked/damaged, sqlite unavailable). A false run never
+   * deletes indexed rows on suspicion — see runBuild. */
+  ok: boolean
   scanned: number
   added: number
   updated: number
   removed: number
   corrupt: number
   skippedForeign: number
+  /** Files that changed between the stat snapshot and apply time;
+   * skipped so a stale read can never overwrite a newer write. The
+   * dirty mark / next refresh picks them up. */
+  skippedChanged: number
 }
 
 export type WorkerHistoryIndexStatus = 'ready' | 'building' | 'unavailable' | 'failed'
@@ -123,6 +146,12 @@ const HEAD_CAP = 160
 const CHUNK = 96
 /** Apply-batch size for the short write transactions. */
 const APPLY_BATCH = 256
+/** Bumped whenever the stored schema changes shape; an index file
+ * whose recorded version differs is quarantined and rebuilt (it is
+ * derived data — rebuilding is always safe). */
+const SCHEMA_VERSION = '2'
+// Statuses a well-formed record can carry (workers.ts isDispatchRecord).
+const RECORD_STATUSES = new Set(['running', 'done', 'failed'])
 
 // --- node:sqlite access (lazy, Orca's sync-database pattern) ------
 // Loaded through process.getBuiltinModule so importing this module
@@ -197,6 +226,11 @@ interface IndexedSource {
   mtimeMs: number
 }
 
+interface DirtyEntry {
+  seq: number
+  workerId: string | null
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS dispatches (
   id TEXT PRIMARY KEY,
@@ -210,6 +244,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
   created_at TEXT NOT NULL,
   finished_at TEXT,
   discarded INTEGER NOT NULL DEFAULT 0,
+  retry_of TEXT,
   task_len INTEGER NOT NULL DEFAULT 0,
   task_head TEXT NOT NULL DEFAULT '',
   result_len INTEGER NOT NULL DEFAULT 0,
@@ -226,24 +261,27 @@ CREATE TABLE IF NOT EXISTS corrupt_dispatches (
   id TEXT PRIMARY KEY,
   source_size INTEGER NOT NULL DEFAULT -1,
   source_mtime_ms INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS index_meta (
+);`
+
+const META_SCHEMA = `CREATE TABLE IF NOT EXISTS index_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
-);`
+)`
 
 const UPSERT_SQL = `INSERT INTO dispatches (
   id, bot_id, bot_name, worker_id, worker_name, agent, status, origin,
-  created_at, finished_at, discarded, task_len, task_head, result_len,
-  has_result_file, error_head, source_size, source_mtime_ms, source_sha256
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  created_at, finished_at, discarded, retry_of, task_len, task_head,
+  result_len, has_result_file, error_head, source_size, source_mtime_ms,
+  source_sha256
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   bot_id = excluded.bot_id, bot_name = excluded.bot_name,
   worker_id = excluded.worker_id, worker_name = excluded.worker_name,
   agent = excluded.agent, status = excluded.status, origin = excluded.origin,
   created_at = excluded.created_at, finished_at = excluded.finished_at,
-  discarded = excluded.discarded, task_len = excluded.task_len,
-  task_head = excluded.task_head, result_len = excluded.result_len,
+  discarded = excluded.discarded, retry_of = excluded.retry_of,
+  task_len = excluded.task_len, task_head = excluded.task_head,
+  result_len = excluded.result_len,
   has_result_file = excluded.has_result_file, error_head = excluded.error_head,
   source_size = excluded.source_size,
   source_mtime_ms = excluded.source_mtime_ms,
@@ -265,6 +303,7 @@ function rowParams(
     record.createdAt,
     record.finishedAt ?? null,
     record.discarded ? 1 : 0,
+    record.retryOf ?? null,
     record.task?.length ?? 0,
     head(record.task),
     // Inline result length only; a resultFile's body already lives in
@@ -276,6 +315,24 @@ function rowParams(
     source.mtimeMs,
     source.sha256
   ]
+}
+
+/** The record-shape rules the JSON listing applies
+ * (workers.ts isDispatchRecord), minus the type narrowing: anything
+ * failing these is corrupt for indexing purposes and is tracked in
+ * the corrupt table under its FILENAME id, never under a claimed id. */
+function isIndexableRecord(value: unknown): value is WorkerHistoryRecordLike {
+  if (typeof value !== 'object' || value === null) return false
+  const r = value as Record<string, unknown>
+  return (
+    typeof r['id'] === 'string' &&
+    typeof r['botName'] === 'string' &&
+    typeof r['task'] === 'string' &&
+    typeof r['status'] === 'string' &&
+    RECORD_STATUSES.has(r['status']) &&
+    typeof r['createdAt'] === 'string' &&
+    !Number.isNaN(Date.parse(r['createdAt']))
+  )
 }
 
 function toRow(r: Record<string, unknown>): WorkerHistoryIndexRow {
@@ -303,8 +360,22 @@ const ROW_COLUMNS = `id, bot_id, bot_name, worker_id, worker_name, agent, status
   origin, created_at, finished_at, discarded, task_len, task_head,
   result_len, has_result_file, error_head`
 
+function emptyStats(): WorkerHistoryIndexStats {
+  return {
+    ok: false,
+    scanned: 0,
+    added: 0,
+    updated: 0,
+    removed: 0,
+    corrupt: 0,
+    skippedForeign: 0,
+    skippedChanged: 0
+  }
+}
+
 /**
- * One bot's worker-history index. Construct through
+ * One bot's worker-history index. Cheap to construct (no database
+ * work until the first async build/flush); obtain through
  * `getWorkerHistoryIndex` (registry) or directly in tests.
  */
 export class WorkerHistoryIndex {
@@ -314,6 +385,16 @@ export class WorkerHistoryIndex {
   private lastError: string | null = null
   private buildPromise: Promise<WorkerHistoryIndexStats> | null = null
   private readonly forceUnavailable: boolean
+  /** True once a build has completed against this file (meta
+   * built_at present). Queries serve rows only then; before that
+   * they return null and callers use the JSON records. */
+  private built = false
+  private cachedDirMtimeMs: number | null = null
+  private cachedForeignCount = 0
+  private dirty = new Map<string, DirtyEntry>()
+  private dirtySeq = 0
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
+  private flushFailures = 0
 
   constructor(
     scope: WorkerHistoryIndexScope,
@@ -325,16 +406,6 @@ export class WorkerHistoryIndex {
       this.forceUnavailable || !isWorkerHistorySqliteAvailable()
         ? 'unavailable'
         : 'building'
-    if (this.state !== 'unavailable') {
-      try {
-        this.open()
-        this.state = 'ready'
-      } catch (error) {
-        this.lastError = error instanceof Error ? error.message : String(error)
-        this.state = isDamagedError(error) ? 'failed' : 'unavailable'
-        this.db = null
-      }
-    }
   }
 
   status(): WorkerHistoryIndexStatus {
@@ -342,8 +413,8 @@ export class WorkerHistoryIndex {
   }
 
   /** True when this instance was forced off by the caller (tests),
-   * as opposed to a runtime that lacks node:sqlite or a transient
-   * open failure — the registry re-creates the latter. */
+   * as opposed to a runtime that lacks node:sqlite — the registry
+   * re-creates the latter after a transient failure. */
   isForceUnavailable(): boolean {
     return this.forceUnavailable
   }
@@ -357,50 +428,125 @@ export class WorkerHistoryIndex {
     return join(botDirPath, 'worker-history-index.sqlite3')
   }
 
-  private open(): void {
+  // --- opening (async contexts only: build/flush) ------------------
+
+  private open(): boolean {
+    if (this.db) return true
+    if (this.state === 'unavailable') return false
     const Ctor = loadDatabaseSync()
-    if (!Ctor) throw new Error('node:sqlite unavailable')
-    const db = new Ctor(this.scope.indexPath, { timeout: 5000 })
-    try {
-      db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA temp_store = MEMORY;`)
-      const check = db.prepare('PRAGMA quick_check').get()
-      const verdict = check ? String(Object.values(check)[0] ?? '') : ''
-      if (verdict !== 'ok') {
-        throw Object.assign(new Error(`quick_check: ${verdict || 'no verdict'}`), {
-          errcode: 11
-        })
-      }
-      db.exec(SCHEMA)
-    } catch (error) {
-      try {
-        db.close()
-      } catch {
-        // A failed close must not mask the original damage.
-      }
-      if (!isDamagedError(error)) throw error
-      this.quarantineDamagedFile()
-      const fresh = new Ctor(this.scope.indexPath, { timeout: 5000 })
-      fresh.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA temp_store = MEMORY;`)
-      fresh.exec(SCHEMA)
-      this.db = fresh
-      this.chmodIndexFile()
-      return
+    if (!Ctor) {
+      this.state = 'unavailable'
+      return false
     }
-    this.db = db
-    this.chmodIndexFile()
+    try {
+      const db = new Ctor(this.scope.indexPath, { timeout: 0 })
+      try {
+        // timeout 0 = busy_timeout 0: contention fails fast and the
+        // caller retries later, instead of blocking this thread.
+        db.exec(`
+          PRAGMA busy_timeout = 0;
+          PRAGMA journal_mode = WAL;
+          PRAGMA synchronous = NORMAL;
+          PRAGMA temp_store = MEMORY;`)
+        const check = db.prepare('PRAGMA quick_check').get()
+        const verdict = check ? String(Object.values(check)[0] ?? '') : ''
+        if (verdict !== 'ok') {
+          throw Object.assign(new Error(`quick_check: ${verdict || 'no verdict'}`), {
+            errcode: 11
+          })
+        }
+        db.exec(META_SCHEMA)
+        const version = this.metaGetOn(db, 'schema_version')
+        const hasDispatches =
+          db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dispatches'"
+            )
+            .get() !== undefined
+        const ownerBotId = this.metaGetOn(db, 'owner_bot_id')
+        const ownerBotName = this.metaGetOn(db, 'owner_bot_name')
+        const staleIdentity =
+          (ownerBotId !== undefined &&
+            this.scope.botId !== null &&
+            ownerBotId !== '' &&
+            ownerBotId !== this.scope.botId) ||
+          (ownerBotName !== undefined &&
+            ownerBotName !== '' &&
+            ownerBotName !== this.scope.botName)
+        if (
+          staleIdentity ||
+          (version !== undefined && version !== SCHEMA_VERSION) ||
+          (version === undefined && hasDispatches)
+        ) {
+          // Wrong schema or a previous bot's rows: derived data, so
+          // quarantine the file and start clean rather than mixing.
+          db.close()
+          this.quarantineDamagedFile()
+          return this.openFresh(Ctor)
+        }
+        db.exec(SCHEMA)
+        this.db = db
+        if (version === undefined) {
+          // Brand-new file (or a meta table created above): record
+          // the schema version and owner now, or the next open
+          // would read it as a legacy file and quarantine it.
+          this.metaSet('schema_version', SCHEMA_VERSION)
+          this.metaSet('owner_bot_id', this.scope.botId ?? '')
+          this.metaSet('owner_bot_name', this.scope.botName)
+        }
+        this.adoptMeta()
+        return true
+      } catch (error) {
+        try {
+          db.close()
+        } catch {
+          // A failed close must not mask the original damage.
+        }
+        if (!isDamagedError(error)) throw error
+        this.quarantineDamagedFile()
+        return this.openFresh(Ctor)
+      }
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error)
+      this.state = 'failed'
+      this.db = null
+      return false
+    }
   }
 
-  /** A damaged index is derived data: move it aside (never deleted
-   * silently — it may be the only copy of a hand-edited file) and
-   * let the next build recreate it from the JSON records. */
+  private openFresh(Ctor: DatabaseSyncCtor): boolean {
+    const db = new Ctor(this.scope.indexPath, { timeout: 0 })
+    db.exec(`
+      PRAGMA busy_timeout = 0;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;`)
+    db.exec(SCHEMA)
+    db.exec(META_SCHEMA)
+    this.db = db
+    this.metaSet('schema_version', SCHEMA_VERSION)
+    this.metaSet('owner_bot_id', this.scope.botId ?? '')
+    this.metaSet('owner_bot_name', this.scope.botName)
+    this.built = false
+    this.cachedDirMtimeMs = null
+    this.cachedForeignCount = 0
+    this.chmodIndexFile()
+    return true
+  }
+
+  private adoptMeta(): void {
+    this.built = this.metaGet('built_at') !== undefined
+    const dirMtime = this.metaGet('dir_mtime_ms')
+    this.cachedDirMtimeMs = dirMtime ? Number(dirMtime) : null
+    const foreign = this.metaGet('foreign_count')
+    this.cachedForeignCount = foreign ? Number(foreign) : 0
+    if (this.built) this.state = 'ready'
+  }
+
+  /** A damaged or superseded index is derived data: move it aside
+   * (never deleted silently — it may be the only copy of a
+   * hand-edited file) and let the next build recreate it from the
+   * JSON records. */
   private quarantineDamagedFile(): void {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const suffix = `.damaged-${stamp}`
@@ -437,12 +583,15 @@ export class WorkerHistoryIndex {
     return record.botId === undefined && record.botName === this.scope.botName
   }
 
-  private metaGet(key: string): string | undefined {
-    if (!this.db) return undefined
-    const row = this.db
+  private metaGetOn(db: SqliteDbLike, key: string): string | undefined {
+    const row = db
       .prepare('SELECT value FROM index_meta WHERE key = ?')
       .get(key)
     return row ? String(row['value']) : undefined
+  }
+
+  private metaGet(key: string): string | undefined {
+    return this.db ? this.metaGetOn(this.db, key) : undefined
   }
 
   private metaSet(key: string, value: string): void {
@@ -475,21 +624,18 @@ export class WorkerHistoryIndex {
     return out
   }
 
+  // --- build / refresh ----------------------------------------------
+
   /**
    * Build if never built, otherwise reconcile against the records
    * folder. Concurrent calls share one run. Never throws: a failed
-   * build leaves the previous index (or the old read path) serving.
+   * run reports `ok: false`, leaves previously indexed rows intact,
+   * and queries keep serving the last completed build (or null when
+   * there never was one).
    */
   ensureBuilt(): Promise<WorkerHistoryIndexStats> {
-    if (this.state === 'unavailable' || !this.db) {
-      return Promise.resolve({
-        scanned: 0,
-        added: 0,
-        updated: 0,
-        removed: 0,
-        corrupt: 0,
-        skippedForeign: 0
-      })
+    if (this.state === 'unavailable') {
+      return Promise.resolve(emptyStats())
     }
     this.buildPromise ??= this.runBuild().finally(() => {
       this.buildPromise = null
@@ -503,20 +649,32 @@ export class WorkerHistoryIndex {
   }
 
   private async runBuild(): Promise<WorkerHistoryIndexStats> {
-    const stats: WorkerHistoryIndexStats = {
-      scanned: 0,
-      added: 0,
-      updated: 0,
-      removed: 0,
-      corrupt: 0,
-      skippedForeign: 0
-    }
+    const stats = emptyStats()
     this.state = 'building'
     try {
+      if (!this.open()) {
+        // open() already recorded unavailable/failed as appropriate.
+        return stats
+      }
+      const db = this.db
+      if (!db) throw new Error('index closed during build')
       const dir = this.scope.dispatchesDir
-      const names = (await readdir(dir).catch(() => [] as string[])).filter(
-        (name) => name.endsWith('.json')
-      )
+
+      // A directory that cannot be listed is NOT an empty directory:
+      // abort without touching indexed rows. (The previous version
+      // caught readdir errors as [] and deleted every row.)
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch (error) {
+        this.lastError =
+          error instanceof Error ? error.message : String(error)
+        this.state = 'failed'
+        return stats
+      }
+      const names = entries
+        .filter((e) => e.isFile() && e.name.endsWith('.json'))
+        .map((e) => e.name)
       const known = this.indexedSources()
       const present = new Set<string>()
       const toRead: { id: string; path: string; stat: SourceStat }[] = []
@@ -524,7 +682,9 @@ export class WorkerHistoryIndex {
       // Phase A: stat-only comparison, chunked with yields. Files
       // whose size+mtime still match the index are trusted without
       // being re-read; that is what makes a restart-time refresh
-      // cheap over a long history.
+      // cheap over a long history. `present` comes from the listing
+      // itself, so a file vanishing mid-scan is kept this round and
+      // reconciled by the next one.
       for (let i = 0; i < names.length; i += CHUNK) {
         const slice = names.slice(i, i + CHUNK)
         for (const name of slice) {
@@ -535,11 +695,7 @@ export class WorkerHistoryIndex {
           if (!st) continue
           stats.scanned++
           const prev = known.get(id)
-          if (
-            prev &&
-            prev.size === st.size &&
-            prev.mtimeMs === st.mtimeMs
-          ) {
+          if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
             continue
           }
           toRead.push({
@@ -551,47 +707,6 @@ export class WorkerHistoryIndex {
         await new Promise((resolve) => setImmediate(resolve))
       }
 
-      // Phase B: read and parse only the changed/new files, still
-      // chunked. Bodies never enter the index (see rowParams).
-      interface Parsed {
-        id: string
-        stat: SourceStat
-        sha256: string
-        record: WorkerHistoryRecordLike | null
-      }
-      const parsed: Parsed[] = []
-      for (let i = 0; i < toRead.length; i += CHUNK) {
-        for (const item of toRead.slice(i, i + CHUNK)) {
-          const bytes = await readFile(item.path).catch(() => null)
-          if (!bytes) continue
-          let record: WorkerHistoryRecordLike | null = null
-          try {
-            const value: unknown = JSON.parse(bytes.toString('utf8'))
-            if (
-              typeof value === 'object' &&
-              value !== null &&
-              typeof (value as { id?: unknown }).id === 'string' &&
-              typeof (value as { createdAt?: unknown }).createdAt === 'string'
-            ) {
-              record = value as WorkerHistoryRecordLike
-            }
-          } catch {
-            record = null
-          }
-          parsed.push({
-            id: item.id,
-            stat: item.stat,
-            sha256: sha256Hex(bytes),
-            record
-          })
-        }
-        await new Promise((resolve) => setImmediate(resolve))
-      }
-
-      // Phase C: short sync transactions, batched so no single tick
-      // holds the main process long.
-      const db = this.db
-      if (!db) throw new Error('index closed during build')
       const upsert = db.prepare(UPSERT_SQL)
       const corruptUpsert = db.prepare(
         `INSERT INTO corrupt_dispatches(id, source_size, source_mtime_ms) VALUES(?, ?, ?)
@@ -602,37 +717,97 @@ export class WorkerHistoryIndex {
       const removeCorrupt = db.prepare(
         'DELETE FROM corrupt_dispatches WHERE id = ?'
       )
-      for (let i = 0; i < parsed.length; i += APPLY_BATCH) {
-        const slice = parsed.slice(i, i + APPLY_BATCH)
-        db.exec('BEGIN IMMEDIATE')
-        try {
-          for (const item of slice) {
-            if (!item.record || !this.matchesBot(item.record)) {
-              if (item.record) {
-                stats.skippedForeign++
+      const appliedIds = new Set<string>()
+
+      // Phase B+C pipelined per chunk: read a chunk, apply it, yield.
+      // Nothing accumulates across chunks, and the apply-time
+      // re-stat refuses to overwrite a file that changed since its
+      // snapshot (a write-hook flush or the next refresh owns it).
+      for (let c = 0; c < toRead.length; c += CHUNK) {
+        const slice = toRead.slice(c, c + CHUNK)
+        const parsed: {
+          id: string
+          path: string
+          stat: SourceStat
+          sha256: string
+          record: WorkerHistoryRecordLike | null
+        }[] = []
+        for (const item of slice) {
+          const bytes = await readFile(item.path).catch(() => null)
+          if (!bytes) continue
+          let record: WorkerHistoryRecordLike | null = null
+          try {
+            const value: unknown = JSON.parse(bytes.toString('utf8'))
+            // The filename is the identity: a record claiming a
+            // different id is corrupt under its filename id.
+            if (isIndexableRecord(value) && value.id === item.id) {
+              record = value
+            }
+          } catch {
+            record = null
+          }
+          parsed.push({
+            id: item.id,
+            path: item.path,
+            stat: item.stat,
+            sha256: sha256Hex(bytes),
+            record
+          })
+        }
+        for (let i = 0; i < parsed.length; i += APPLY_BATCH) {
+          const batch = parsed.slice(i, i + APPLY_BATCH)
+          db.exec('BEGIN IMMEDIATE')
+          try {
+            for (const item of batch) {
+              let current: SourceStat | null = null
+              try {
+                const st = statSync(item.path)
+                current = { size: st.size, mtimeMs: st.mtimeMs }
+              } catch {
+                current = null
+              }
+              if (
+                !current ||
+                current.size !== item.stat.size ||
+                current.mtimeMs !== item.stat.mtimeMs
+              ) {
+                stats.skippedChanged++
                 continue
               }
-              stats.corrupt++
-              removeRow.run(item.id)
-              corruptUpsert.run(item.id, item.stat.size, item.stat.mtimeMs)
-              continue
+              if (!item.record) {
+                stats.corrupt++
+                removeRow.run(item.id)
+                corruptUpsert.run(item.id, item.stat.size, item.stat.mtimeMs)
+                known.set(item.id, item.stat)
+                appliedIds.add(item.id)
+                continue
+              }
+              if (!this.matchesBot(item.record)) {
+                stats.skippedForeign++
+                removeRow.run(item.id)
+                removeCorrupt.run(item.id)
+                known.delete(item.id)
+                continue
+              }
+              const existed = known.has(item.id)
+              removeCorrupt.run(item.id)
+              upsert.run(
+                ...rowParams(item.record, { ...item.stat, sha256: item.sha256 })
+              )
+              known.set(item.id, item.stat)
+              appliedIds.add(item.id)
+              if (existed) stats.updated++
+              else stats.added++
             }
-            const existed = known.has(item.id)
-            removeCorrupt.run(item.id)
-            upsert.run(
-              ...rowParams(item.record, { ...item.stat, sha256: item.sha256 })
-            )
-            if (existed) stats.updated++
-            else stats.added++
+            db.exec('COMMIT')
+          } catch (error) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              // The build error below is the one that matters.
+            }
+            throw error
           }
-          db.exec('COMMIT')
-        } catch (error) {
-          try {
-            db.exec('ROLLBACK')
-          } catch {
-            // The build error below is the one that matters.
-          }
-          throw error
         }
         await new Promise((resolve) => setImmediate(resolve))
       }
@@ -640,12 +815,13 @@ export class WorkerHistoryIndex {
       // Records deleted from disk (bot archive, hand cleanup) leave
       // the index on the next refresh — never the reverse.
       const removedIds = [...known.keys()].filter((id) => !present.has(id))
-      if (removedIds.length && db) {
+      if (removedIds.length) {
         db.exec('BEGIN IMMEDIATE')
         try {
           for (const id of removedIds) {
             removeRow.run(id)
             removeCorrupt.run(id)
+            this.dirty.delete(id)
           }
           db.exec('COMMIT')
         } catch (error) {
@@ -659,59 +835,198 @@ export class WorkerHistoryIndex {
         stats.removed = removedIds.length
       }
 
+      // Dirty marks whose files this build just applied are settled.
+      for (const id of [...this.dirty.keys()]) {
+        if (appliedIds.has(id)) this.dirty.delete(id)
+      }
+
+      const dirStat = await stat(dir).catch(() => null)
+      this.cachedDirMtimeMs = dirStat ? dirStat.mtimeMs : null
+      this.cachedForeignCount = stats.skippedForeign
       this.metaSet('built_at', new Date().toISOString())
-      this.state = 'ready'
+      this.metaSet(
+        'dir_mtime_ms',
+        this.cachedDirMtimeMs === null ? '' : String(this.cachedDirMtimeMs)
+      )
+      this.metaSet('foreign_count', String(this.cachedForeignCount))
+      this.built = true
       this.lastError = null
+      this.flushFailures = 0
+      this.state = 'ready'
+      stats.ok = true
     } catch (error) {
-      this.state = 'failed'
       this.lastError =
         error instanceof Error ? error.message : String(error)
+      this.state = 'failed'
     }
     return stats
   }
 
+  // --- dirty marking + flush (the record-write hook path) ----------
+
   /**
-   * Reflect one just-written record. Synchronous single-row upsert
-   * (sub-millisecond); the caller is the record write hook. Returns
-   * false when the index is unavailable or the record is not this
-   * bot's — the JSON write has already succeeded either way, and
-   * the next refresh reconciles this record from disk regardless.
+   * Mark a just-written record for later indexing. This is the hook
+   * the synchronous record writers call: it touches only an
+   * in-memory map (no stat, no BEGIN, no open) and schedules an
+   * async flush. Returns false when the index is unavailable or the
+   * record is not this bot's. The JSON write has already succeeded
+   * either way, and the next refresh reconciles from disk
+   * regardless.
    */
   noteRecordWritten(record: WorkerHistoryRecordLike): boolean {
-    if (!this.db || this.state === 'unavailable') return false
+    if (this.state === 'unavailable') return false
     if (!this.matchesBot(record)) return false
-    let source: SourceStat = { size: -1, mtimeMs: 0 }
-    try {
-      const st = statSync(join(this.scope.dispatchesDir, `${record.id}.json`))
-      source = { size: st.size, mtimeMs: st.mtimeMs }
-    } catch {
-      // Hook ran before the file landed (or it was renamed): size -1
-      // forces the next refresh to re-read this one record.
+    this.dirty.set(record.id, {
+      seq: ++this.dirtySeq,
+      workerId: record.workerId ?? null
+    })
+    this.scheduleFlush()
+    return true
+  }
+
+  pendingDirtyCount(): number {
+    return this.dirty.size
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer || this.state === 'unavailable') return
+    const timer = setTimeout(() => {
+      this.flushTimer = null
+      void this.flushDirty().catch(() => {
+        // flushDirty records failures itself; dirty marks survive.
+      })
+    }, 0)
+    timer.unref?.()
+    this.flushTimer = timer
+  }
+
+  /**
+   * Apply dirty marks by re-reading their files from disk (the hook
+   * intentionally kept no record bodies in memory). Busy/failure
+   * keeps the marks for the next attempt; after repeated failures
+   * the automatic retry stops and the next scheduled refresh/build
+   * is the retry. Returns how many marks were applied.
+   */
+  async flushDirty(): Promise<number> {
+    if (this.state === 'unavailable' || this.dirty.size === 0) return 0
+    if (!this.open()) return 0
+    const db = this.db
+    if (!db) return 0
+    const snapshot = [...this.dirty.entries()]
+    const rows: { id: string; seq: number; params: unknown[]; stat: SourceStat }[] = []
+    const corrupt: { id: string; stat: SourceStat }[] = []
+    const foreign: string[] = []
+    const missing: string[] = []
+    const unread: string[] = []
+    for (const [id, entry] of snapshot) {
+      const path = join(this.scope.dispatchesDir, `${id}.json`)
+      const st = await stat(path).catch(() => null)
+      if (!st) {
+        // Gone (or unreachable this instant): the refresh reconciles
+        // removals, and a wrongly-removed row is re-imported when
+        // the file reappears with a new stat.
+        missing.push(id)
+        continue
+      }
+      const bytes = await readFile(path).catch(() => null)
+      if (!bytes) {
+        unread.push(id)
+        continue
+      }
+      const fileStat: SourceStat = {
+        size: st?.size ?? -1,
+        mtimeMs: st?.mtimeMs ?? 0
+      }
+      let record: WorkerHistoryRecordLike | null = null
+      try {
+        const value: unknown = JSON.parse(bytes.toString('utf8'))
+        if (isIndexableRecord(value) && value.id === id) record = value
+      } catch {
+        record = null
+      }
+      if (!record) {
+        corrupt.push({ id, stat: fileStat })
+        continue
+      }
+      if (!this.matchesBot(record)) {
+        // Bot identity changed under the mark (recreated bot): the
+        // mark is discarded and any stale row removed below.
+        foreign.push(id)
+        continue
+      }
+      rows.push({
+        id,
+        seq: entry.seq,
+        params: rowParams(record, { ...fileStat, sha256: sha256Hex(bytes) }),
+        stat: fileStat
+      })
     }
     try {
-      this.db.exec('BEGIN IMMEDIATE')
+      const upsert = db.prepare(UPSERT_SQL)
+      const corruptUpsert = db.prepare(
+        `INSERT INTO corrupt_dispatches(id, source_size, source_mtime_ms) VALUES(?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET source_size = excluded.source_size,
+           source_mtime_ms = excluded.source_mtime_ms`
+      )
+      const removeRow = db.prepare('DELETE FROM dispatches WHERE id = ?')
+      const removeCorrupt = db.prepare(
+        'DELETE FROM corrupt_dispatches WHERE id = ?'
+      )
+      db.exec('BEGIN IMMEDIATE')
       try {
-        this.db
-          .prepare('DELETE FROM corrupt_dispatches WHERE id = ?')
-          .run(record.id)
-        this.db.prepare(UPSERT_SQL).run(...rowParams(record, { ...source, sha256: '' }))
-        this.db.exec('COMMIT')
+        for (const row of rows) upsert.run(...row.params)
+        for (const item of corrupt) {
+          removeRow.run(item.id)
+          corruptUpsert.run(item.id, item.stat.size, item.stat.mtimeMs)
+        }
+        for (const id of foreign) removeRow.run(id)
+        for (const id of missing) {
+          removeRow.run(id)
+          removeCorrupt.run(id)
+        }
+        db.exec('COMMIT')
       } catch (error) {
         try {
-          this.db.exec('ROLLBACK')
+          db.exec('ROLLBACK')
         } catch {
-          // the false below is the report
+          // the failure path below is the report
         }
         throw error
       }
-      return true
-    } catch {
-      return false
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error)
+      this.flushFailures++
+      if (this.flushFailures < 3) this.scheduleFlush()
+      return 0
     }
+    this.flushFailures = 0
+    // Only marks settled above are cleared; unread files keep theirs
+    // for the next attempt instead of being silently dropped.
+    const settled = new Set([
+      ...rows.map((r) => r.id),
+      ...corrupt.map((c) => c.id),
+      ...foreign,
+      ...missing
+    ])
+    void unread
+    for (const [id, entry] of snapshot) {
+      if (settled.has(id) && this.dirty.get(id)?.seq === entry.seq) {
+        this.dirty.delete(id)
+      }
+    }
+    // The directory changed when those files were written; refresh
+    // the cached mtime so readers stop falling back to JSON scan.
+    const dirStat = await stat(this.scope.dispatchesDir).catch(() => null)
+    if (dirStat) {
+      this.cachedDirMtimeMs = dirStat.mtimeMs
+      if (this.built) this.metaSet('dir_mtime_ms', String(dirStat.mtimeMs))
+    }
+    return settled.size
   }
 
   /** Drop one dispatch from the index (record file deleted). */
   removeRecord(id: string): void {
+    this.dirty.delete(id)
     if (!this.db) return
     try {
       this.db.prepare('DELETE FROM dispatches WHERE id = ?').run(id)
@@ -723,23 +1038,90 @@ export class WorkerHistoryIndex {
     }
   }
 
-  private queryRows(where: string, params: unknown[]): Record<string, unknown>[] {
-    if (!this.db || this.state === 'unavailable') return []
+  // --- serving -------------------------------------------------------
+
+  /** Whether read paths may serve from the index at all: a completed
+   * build exists, nothing failed since, and no write is awaiting
+   * its flush. Freshness against external edits is the caller's
+   * directory-mtime check on top of this. */
+  serveReady(): boolean {
+    return (
+      this.db !== null &&
+      this.built &&
+      this.state !== 'failed' &&
+      this.state !== 'unavailable' &&
+      this.dirty.size === 0
+    )
+  }
+
+  wasBuilt(): boolean {
+    return this.built
+  }
+
+  /** Directory mtime as of the last completed build/flush, or null
+   * when unknown. Read paths compare it against a fresh stat: a
+   * mismatch means the records folder changed underneath the index
+   * and the JSON scan must serve (and schedule a refresh). */
+  builtDirMtimeMs(): number | null {
+    return this.cachedDirMtimeMs
+  }
+
+  /** Foreign records skipped by the last completed build. The JSON
+   * task scan does not bot-filter its retry collection, so the
+   * index path is only equivalent when this is zero. */
+  foreignCountAtBuild(): number {
+    return this.cachedForeignCount
+  }
+
+  private botClause(): { sql: string; params: unknown[] } {
+    if (this.scope.botId !== null) {
+      return {
+        sql: "(bot_id = ? OR (bot_id = '' AND bot_name = ?))",
+        params: [this.scope.botId, this.scope.botName]
+      }
+    }
+    return {
+      sql: "(bot_id = '' AND bot_name = ?)",
+      params: [this.scope.botName]
+    }
+  }
+
+  private servable(): boolean {
+    return (
+      this.db !== null &&
+      this.built &&
+      this.state !== 'failed' &&
+      this.state !== 'unavailable'
+    )
+  }
+
+  private queryRows(
+    extraWhere: string,
+    params: unknown[],
+    limit: number,
+    offset: number
+  ): Record<string, unknown>[] | null {
+    if (!this.servable() || !this.db) return null
     try {
+      const bot = this.botClause()
+      const where = extraWhere
+        ? `WHERE ${bot.sql} AND ${extraWhere}`
+        : `WHERE ${bot.sql}`
       return this.db
         .prepare(
           `SELECT ${ROW_COLUMNS} FROM dispatches ${where}
-           ORDER BY created_at ASC, id ASC`
+           ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`
         )
-        .all(...params)
+        .all(...bot.params, ...params, limit, offset)
     } catch {
-      return []
+      return null
     }
   }
 
   /** Metadata listing in the same oldest-first order the JSON scan
-   * produces. Empty while unavailable or not yet built. */
-  listMetadata(query: WorkerHistoryListQuery = {}): WorkerHistoryIndexRow[] {
+   * produces, or null when the index cannot serve yet (never built,
+   * failed, unavailable) — callers fall back to the JSON records. */
+  listMetadata(query: WorkerHistoryListQuery = {}): WorkerHistoryIndexRow[] | null {
     const clauses: string[] = []
     const params: unknown[] = []
     if (query.status) {
@@ -750,26 +1132,29 @@ export class WorkerHistoryIndex {
       clauses.push('worker_id = ?')
       params.push(query.workerId)
     }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
-    let rows = this.queryRows(where, params)
-    const offset = Math.max(0, query.offset ?? 0)
-    if (offset > 0) rows = rows.slice(offset)
-    if (query.limit !== undefined) {
-      rows = rows.slice(0, Math.max(0, query.limit))
-    }
-    return rows.map(toRow)
+    const rows = this.queryRows(
+      clauses.join(' AND '),
+      params,
+      query.limit ?? -1,
+      Math.max(0, query.offset ?? 0)
+    )
+    return rows ? rows.map(toRow) : null
   }
 
   /**
-   * Candidate search over the indexed heads and names. Returns
-   * candidates only: a term past the head cap, or inside the result
-   * body, matches nothing here and must be verified (or missed) by
-   * the read path against the source record. ASCII-case-insensitive
-   * per SQLite LIKE — same limits documented for the follow-up.
+   * Candidate search over the indexed heads and names, or null when
+   * not servable. Returns candidates only: a term past the head
+   * cap, or inside the result body, matches nothing here and must
+   * be verified (or missed) by the read path against the source
+   * record. ASCII-case-insensitive per SQLite LIKE.
    */
-  search(term: string, query: WorkerHistoryListQuery = {}): WorkerHistoryIndexRow[] {
+  search(
+    term: string,
+    query: WorkerHistoryListQuery = {}
+  ): WorkerHistoryIndexRow[] | null {
     const trimmed = term.trim()
     if (!trimmed) return []
+    if (!this.servable()) return null
     const pattern = `%${escapeLike(trimmed)}%`
     const clauses = [
       "(task_head LIKE ? ESCAPE '\\' OR worker_name LIKE ? ESCAPE '\\' OR error_head LIKE ? ESCAPE '\\' OR id = ?)"
@@ -783,45 +1168,67 @@ export class WorkerHistoryIndex {
       clauses.push('worker_id = ?')
       params.push(query.workerId)
     }
-    let rows = this.queryRows(`WHERE ${clauses.join(' AND ')}`, params)
-    const offset = Math.max(0, query.offset ?? 0)
-    if (offset > 0) rows = rows.slice(offset)
-    if (query.limit !== undefined) {
-      rows = rows.slice(0, Math.max(0, query.limit))
+    const rows = this.queryRows(
+      clauses.join(' AND '),
+      params,
+      query.limit ?? -1,
+      Math.max(0, query.offset ?? 0)
+    )
+    return rows ? rows.map(toRow) : null
+  }
+
+  /** Every retryOf value in the index (the JSON task scan collects
+   * these from all records as a side effect; the indexed path
+   * reproduces that set from here). Null when not servable. */
+  retryOfValues(): string[] | null {
+    if (!this.servable() || !this.db) return null
+    try {
+      const bot = this.botClause()
+      return this.db
+        .prepare(
+          `SELECT retry_of FROM dispatches WHERE ${bot.sql} AND retry_of IS NOT NULL`
+        )
+        .all(...bot.params)
+        .map((row) => String(row['retry_of']))
+    } catch {
+      return null
     }
-    return rows.map(toRow)
   }
 
   /** Ids whose record files exist but do not parse — the set the
    * listing surfaces as corrupt markers. Still read from disk by
-   * the current path; the index only tracks that they exist. */
-  corruptIds(): string[] {
-    if (!this.db) return []
+   * the current path; the index only tracks that they exist. Null
+   * when not servable. */
+  corruptIds(): string[] | null {
+    if (!this.servable() || !this.db) return null
     try {
       return this.db
         .prepare('SELECT id FROM corrupt_dispatches ORDER BY id ASC')
         .all()
         .map((row) => String(row['id']))
     } catch {
-      return []
+      return null
     }
   }
 
-  count(): number {
-    if (!this.db || this.state === 'unavailable') return 0
+  count(): number | null {
+    if (!this.servable() || !this.db) return null
     try {
-      const row = this.db.prepare('SELECT COUNT(*) AS n FROM dispatches').get()
+      const bot = this.botClause()
+      const row = this.db
+        .prepare(`SELECT COUNT(*) AS n FROM dispatches WHERE ${bot.sql}`)
+        .get(...bot.params)
       return Number(row?.['n'] ?? 0)
     } catch {
-      return 0
+      return null
     }
-  }
-
-  wasBuilt(): boolean {
-    return this.metaGet('built_at') !== undefined
   }
 
   close(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
     if (!this.db) return
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -834,6 +1241,7 @@ export class WorkerHistoryIndex {
       // already closed
     }
     this.db = null
+    this.built = false
   }
 }
 
@@ -844,11 +1252,23 @@ const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const lastRefreshAt = new Map<string, number>()
 /** Minimum spacing between background refreshes per bot: listings
  * can be frequent, and a stat-only reconcile over a long history is
- * cheap but not free. Record writes still upsert synchronously via
- * noteRecordWritten, so throttling only delays reconciliation of
- * changes made outside noteRecordWritten (hand edits, crashed
- * writes) by at most this much. */
+ * cheap but not free. Record writes still mark dirty synchronously
+ * (flushed async), so throttling only delays reconciliation of
+ * changes made outside the write hooks (hand edits, crashed writes)
+ * by at most this much. */
 const REFRESH_THROTTLE_MS = 30_000
+
+function scopeMatches(
+  index: WorkerHistoryIndex,
+  scope: WorkerHistoryIndexScope
+): boolean {
+  return (
+    index.scope.botName === scope.botName &&
+    index.scope.botId === scope.botId &&
+    index.scope.dispatchesDir === scope.dispatchesDir &&
+    index.scope.indexPath === scope.indexPath
+  )
+}
 
 export function getWorkerHistoryIndex(
   scope: WorkerHistoryIndexScope,
@@ -856,13 +1276,14 @@ export function getWorkerHistoryIndex(
 ): WorkerHistoryIndex {
   const existing = registry.get(scope.indexPath)
   if (existing) {
-    // A transient open failure (e.g. the bot folder did not exist
-    // yet) must not pin the bot to "unavailable" for the process
-    // lifetime; a caller-forced instance stays as constructed.
+    // A recreated bot reusing the folder (new stable id, same path)
+    // must not inherit the previous bot's connection or rows; and a
+    // transient unavailable instance is re-created on the next get.
     if (
-      existing.status() === 'unavailable' &&
-      !existing.isForceUnavailable() &&
-      isWorkerHistorySqliteAvailable()
+      !scopeMatches(existing, scope) ||
+      (existing.status() === 'unavailable' &&
+        !existing.isForceUnavailable() &&
+        isWorkerHistorySqliteAvailable())
     ) {
       forgetWorkerHistoryIndex(scope.indexPath)
     } else {
@@ -872,6 +1293,15 @@ export function getWorkerHistoryIndex(
   const index = new WorkerHistoryIndex(scope, opts)
   registry.set(scope.indexPath, index)
   return index
+}
+
+/** Look up without creating: read paths peek so that a bot with no
+ * index activity yet costs nothing and simply falls back. */
+export function peekWorkerHistoryIndex(
+  scope: WorkerHistoryIndexScope
+): WorkerHistoryIndex | undefined {
+  const existing = registry.get(scope.indexPath)
+  return existing && scopeMatches(existing, scope) ? existing : undefined
 }
 
 /** Test/shutdown hygiene: forget one bot's index (closes the DB). */
@@ -885,10 +1315,11 @@ export function forgetWorkerHistoryIndex(indexPath: string): void {
 }
 
 /**
- * The write-hook entry point used by the record writers: upsert the
- * record just written, if this bot's index is usable. Never throws —
- * a failed index update is reconciled by the next refresh and must
- * never fail the record write that legitimately succeeded.
+ * The write-hook entry point used by the record writers: mark the
+ * record dirty for the async flush. Never throws and never touches
+ * the database — a failed index update is reconciled by the next
+ * refresh and must never fail (or stall) the record write that
+ * legitimately succeeded.
  */
 export function noteDispatchRecordWritten(
   scope: WorkerHistoryIndexScope,
@@ -921,8 +1352,14 @@ export function scheduleWorkerHistoryIndexRefresh(
     try {
       const index = getWorkerHistoryIndex(scope)
       if (index.status() !== 'unavailable') {
-        void index.ensureBuilt().catch(() => {
-          // ensureBuilt already records failures in its status.
+        void index.ensureBuilt().then((stats) => {
+          // A failed run must not look like a completed refresh:
+          // allow the next schedule to retry promptly.
+          if (!stats.ok) lastRefreshAt.delete(scope.indexPath)
+          // Marks that arrived during the build flush afterwards.
+          if (index.pendingDirtyCount() > 0) {
+            void index.flushDirty().catch(() => {})
+          }
         })
       }
     } catch {
