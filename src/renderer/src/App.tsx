@@ -4941,6 +4941,9 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
  * starts closed — running or settled, live or history — and only
  * the owner's toggle opens it; the header names the count and any
  * running/failed calls so the closed state still reads at a glance.
+ * The failed count rides in the surrounding neutral colour (Orca's
+ * NativeChatToolRunCallCounts); only the small corner badge keeps
+ * the failure colour, so the header never shouts in red twice.
  * Closed, the rows (and their detail) do not render at all.
  */
 function ToolRun(props: {
@@ -4984,7 +4987,7 @@ function ToolRun(props: {
           </span>
         )}
         {failed && (
-          <span className="shrink-0 text-destructive">
+          <span className="shrink-0 text-chat-foreground-faint">
             {translate('失敗 {count} 件', { count: summary.failed })}
           </span>
         )}
