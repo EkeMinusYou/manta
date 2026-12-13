@@ -177,6 +177,12 @@ async function run(){
       const stats=await page.evaluate(measure,{...flags,count:24,probes})
       console.log(JSON.stringify({name,size,...stats}))
       if(!process.argv[2]){
+        // #127: typing must not re-run the app shell at all (the
+        // measured window starts from a non-empty draft, so even
+        // the empty→non-empty presence transition is excluded);
+        // live stream/tick updates may re-run it, bounded by the
+        // number of injected live events in this harness.
+        assert(stats.renders.App <= (flags.live?48:0), 'app shell re-ran on keystrokes: '+stats.renders.App)
         assert(stats.renders.MarkdownMessage <= (flags.live?24:0), 'unchanged history rendered')
         assert(stats.renders.MessageActions <= (flags.live?26:0), 'unchanged actions rendered')
         assert(stats.renders.groupTurnRows <= (flags.live?24:0), 'unchanged history regrouped on keystrokes')
