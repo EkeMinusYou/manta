@@ -330,6 +330,7 @@ import {
   type ItemDispatchFact
 } from './items'
 import { ItemUsageLimitWaits } from './item-usage-limit-waits'
+import { ItemIdleNotes } from './item-idle-note'
 import type { ItemAskAnswerEntry } from '../shared/item-ask'
 
 // The scheduler settles its fired runs through per-run callbacks
@@ -795,6 +796,25 @@ itemUsageLimitWaits = new ItemUsageLimitWaits({
   items,
   dispatches: (botName) => workers.listDispatches(botName)
 })
+
+/**
+ * Idle-item notes (#115): at every Home turn opening the session
+ * manager asks for the note; it reconciles the bot's In progress
+ * items against the same dispatch/worker/prompt/gate/schedule
+ * reads the item views use, fresh each time, and says which items
+ * nothing runs for — once per item state (item-idle-note.ts). The
+ * note writes nothing: item status stays the bot's to move.
+ */
+const itemIdleNotes = new ItemIdleNotes({
+  items: (bot) => items.listItems(bot),
+  dispatches: (botName) => workers.listDispatches(botName),
+  workers: (botName) => workers.listWorkers(botName),
+  prompts: (botName) => workers.listPendingPrompts(botName),
+  gates: (botName) => workers.listGates(botName),
+  activeAutomations: (botName) =>
+    new Set(listSchedules(botName).filter((schedule) => schedule.enabled).map((schedule) => schedule.id))
+})
+sessions.onHomeTurnNote = (bot) => itemIdleNotes.noteFor(bot)
 
 /**
  * Bot proposals (proposals.ts, F10): a bot proposes another bot; the

@@ -109,6 +109,7 @@ import {
   lookAroundToolDecision
 } from './look-around-policy'
 import { isOpenBotItemStatus, readBotItems } from './items'
+import type { BotTurnNote } from './item-idle-note'
 import { listSchedules, type ScheduleDefinition } from './schedules'
 import {
   addPermissionRules,
@@ -7737,6 +7738,19 @@ export class SessionManager {
     owner?: string
     completion?: { id: string; taskId?: string }
   }) => void
+  /**
+   * The per-turn Home note (item-idle-note.ts, #115), lent by the
+   * host: asked at every turn-opening delivery with the bot's
+   * latest item/worker state, its text rides ahead of the delivered
+   * message to the agent only — the journal and the chat keep the
+   * original words — and `given()` is called once the session has
+   * accepted the text; a provider refusal after that (`retract()`
+   * from the restore path) un-records it so the restored delivery
+   * says it again. Null says nothing this turn. Host-command
+   * turns (compact and its kin) never ask, so a command text is
+   * delivered byte-for-byte.
+   */
+  onHomeTurnNote?: (bot: BotDefinition) => BotTurnNote | null
   private runStates = new Map<string, BotRunState>()
   /**
    * Tool-call inputs seen at `start`, held until the call's `end`
@@ -9681,6 +9695,22 @@ export class SessionManager {
     }
   }
 
+  /**
+   * The Home turn note for a delivery about to open, or null. A
+   * failing note provider must never break the delivery itself:
+   * the message goes out without it (and is reconciled again at
+   * the next turn opening).
+   */
+  private homeTurnNote(bot: BotDefinition): BotTurnNote | null {
+    if (!this.onHomeTurnNote) return null
+    try {
+      return this.onHomeTurnNote(bot)
+    } catch (error) {
+      console.warn('[sessions] home turn note failed', error)
+      return null
+    }
+  }
+
   /** Adjacent worker notices share a provider turn but retain individual provenance. */
   private deliver(state: BotRunState, item: QueuedMessage, rest: QueuedMessage[] = [], trustedHome = false): void {
     state.busy = true
@@ -9712,9 +9742,16 @@ export class SessionManager {
     }
     const name = state.bot.name
     const session = this.getSession(state.bot)
+    const turnNote = item.hostTurn ? null : this.homeTurnNote(state.bot)
+    const outgoing = turnNote ? `${turnNote.text}\n\n${text}` : text
     const restoreRefused = () => {
       if (this.sessions.get(name) !== session || this.runStates.get(name) !== state ||
           this.openTurns.get(name) !== open) return
+      // The provider refused this delivery, so any turn note it
+      // carried was never heard: un-record it, so the restored
+      // delivery below says it again (once — an accepted delivery
+      // keeps its recording and is never repeated).
+      turnNote?.retract?.()
       // Restore the exact rejected prefix ahead of arrivals during turn/start.
       // It already has a history line. A second refusal requires manual release.
       state.busy = false
@@ -9731,10 +9768,11 @@ export class SessionManager {
       this.dispatchNext(name)
     }
     if (session instanceof CodexSession && (!item.compactRetry || isOwnerMessage(item))) {
-      session.send(text, item.attachments, restoreRefused)
+      session.send(outgoing, item.attachments, restoreRefused)
     } else {
-      session.send(text, item.attachments)
+      session.send(outgoing, item.attachments)
     }
+    turnNote?.given()
     if (item.compactRetry) this.emitQueue(name)
     // The owner may already be queued behind this notification. Let the
     // provider enqueue its opener first (Claude pushes it in a microtask).
