@@ -2,7 +2,7 @@ import { encodeDispatchChat, isDispatchChat } from '@shared/dispatch-chat'
 import type { BotItemView, DispatchSummary, WorkerSummary } from '../types'
 import { WORKER_DOCK_FAILURE_MS, type WorkerDockWorkerView } from '@shared/worker-dock'
 import {
-  failureClosedByItem, failureLineageIndex, type FailureItemFact
+  failureClosedByItem, failureLineageIndex, isLineageLink, type FailureItemFact
 } from '@shared/failure-item-lineage'
 
 export const FAILURE_PREFIX = 'manta.workerDock.failure.v1:'
@@ -34,6 +34,36 @@ function replacedFailures(tasks: ReadonlyMap<string, DispatchSummary>): Set<stri
   return replaced
 }
 
+// Display-side twin of the host's send-time link (#148), for tasks
+// already on disk without one (a normal send or queued brief that
+// carried no designation when it started): Orca's dock rule drops
+// a failure when a later dispatch of the SAME Task exists. Manta's
+// same-work proof here is the item ledger — one item naming both
+// the failed task and a later task (validated the way every other
+// hop is: same bot/project/conversation, child not older) makes
+// the later task that failure's successor, whatever its status.
+// A shared worker alone proves nothing, and an unreadable ledger
+// (items null) infers nothing: other work's failures stay.
+function itemReplacedFailures(
+  tasks: ReadonlyMap<string, DispatchSummary>,
+  items: readonly (BotItemView | FailureItemFact)[]
+): Set<string> {
+  const replaced = new Set<string>()
+  for (const item of items) {
+    const linked = item.links
+      .filter((link) => link.kind === 'dispatch')
+      .map((link) => tasks.get(link.ref))
+      .filter((task): task is DispatchSummary => task !== undefined)
+    for (const parent of linked) {
+      if (parent.status !== 'failed' || replaced.has(parent.id)) continue
+      if (linked.some((child) => child.id !== parent.id && isLineageLink(parent, child))) {
+        replaced.add(parent.id)
+      }
+    }
+  }
+  return replaced
+}
+
 export function dockFailures(
   botId: string, workers: readonly WorkerSummary[], history: readonly DispatchSummary[],
   acknowledged: (key: string) => boolean, now = Date.now(),
@@ -55,6 +85,9 @@ export function dockFailures(
     if (!existing || existing.status === 'running') tasks.set(last.id, last)
   }
   const replaced = replacedFailures(tasks)
+  if (items) {
+    for (const id of itemReplacedFailures(tasks, items)) replaced.add(id)
+  }
   const lineage = failureLineageIndex([...tasks.values()])
   const rows = new Map<string, WorkerDockWorkerView[]>()
   for (const task of tasks.values()) {
