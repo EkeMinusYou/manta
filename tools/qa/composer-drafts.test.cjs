@@ -10,7 +10,9 @@ const load = require('jiti').createJiti(__filename, { fsCache: false })
 const {
   COMPOSER_DRAFTS_STORAGE_KEY,
   COMPOSER_DRAFT_PERSIST_DEBOUNCE_MS,
-  createComposerDraftPersister
+  createComposerDraftPersister,
+  recoveredAttachmentsAfterFailedSend,
+  recoveredDraftAfterFailedSend
 } = load('../../src/renderer/src/lib/composer-drafts.ts')
 
 function fakeStorage() {
@@ -115,6 +117,30 @@ test('dispose cancels the window and stops accepting schedules', () => {
   p.schedule({ 'a\nmain': 'y' })
   p.flush()
   assert.equal(storage.writes.length, 0, 'a disposed persister never writes')
+})
+
+test('failed-send recovery restores the sent text ahead of newer typing', () => {
+  // No typing during the send: the sent text comes back verbatim.
+  assert.equal(recoveredDraftAfterFailedSend('失敗で戻る文', ''), '失敗で戻る文')
+  // Typed during the send (another switch-away and back): the
+  // recovered text leads, the newer typing follows — never
+  // overwritten, never dropped.
+  assert.equal(
+    recoveredDraftAfterFailedSend('失敗する文', '後続'),
+    '失敗する文\n後続'
+  )
+  // Attachments staged during the send survive behind the
+  // recovered rows; re-staging a recovered path dedupes.
+  const recovered = [{ path: '/demo/a.png', name: 'a.png' }]
+  const during = [
+    { path: '/demo/b.png', name: 'b.png' },
+    { path: '/demo/a.png', name: 'a.png' }
+  ]
+  assert.deepEqual(recoveredAttachmentsAfterFailedSend(recovered, during), [
+    { path: '/demo/a.png', name: 'a.png' },
+    { path: '/demo/b.png', name: 'b.png' }
+  ])
+  assert.deepEqual(recoveredAttachmentsAfterFailedSend([], during), during)
 })
 
 test('a new burst after a flush arms a fresh window', () => {

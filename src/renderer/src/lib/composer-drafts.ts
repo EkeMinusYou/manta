@@ -134,6 +134,172 @@ export function createComposerDraftPersister(
 }
 
 /**
+ * The scoped external draft store (#127): Orca's
+ * `native-chat-composer-draft-store.ts` (read directly in the
+ * local Orca clone for this continuation) holds drafts in a
+ * conversation-scoped external store so a keystroke notifies only
+ * the composer subscribed to that conversation's scope
+ * (`subscribeToNativeChatComposerDraft` + `useSyncExternalStore`
+ * in `use-native-chat-draft.ts`); its persistence coalesces
+ * typing for 250ms and writes empty-clears immediately
+ * (`native-chat-composer-draft-persistence.ts`, Orca is MIT —
+ * see THIRD-PARTY-NOTICES.md; the same shape was already
+ * recorded in docs/BENCHMARK.md §109). Manta's store is the
+ * text-only localStorage analogue: Orca's document/images/
+ * pasted-files record fields, IndexedDB storage, cross-window
+ * broadcast and submission hand-back journal are not carried
+ * over (they have no counterpart in Manta's textarea drafts).
+ *
+ * This store is that shape with Manta's localStorage persister as
+ * the durability layer (the recorded deviation at §109 stays):
+ * `set` updates the in-memory record synchronously — the latest
+ * value is readable the instant it is set, so send, switch-away
+ * and restore never see a stale draft — but it notifies only the
+ * subscribers of the edited key. A separate presence channel
+ * fires only when the SET of non-empty keys changes (a draft
+ * becoming empty or non-empty), never per keystroke: that is the
+ * one signal the app shell legitimately needs (a side chat with
+ * a draft stays reachable in the tree), and it keeps caret /
+ * composition / ordinary typing from re-rendering the shell,
+ * the history or the sidebar.
+ */
+export interface ComposerDraftStore {
+  /** The latest draft for a key ('' when none). Always current. */
+  get(key: string): string
+  /** Replace one conversation's draft and notify only its subscribers. */
+  set(key: string, value: string): void
+  /** A copy of the whole in-memory record (non-empty drafts only). */
+  getAll(): ComposerDrafts
+  /** Whether the key currently holds a non-empty draft. */
+  hasDraft(key: string): boolean
+  /** Non-empty draft keys under a prefix ('' = all), for reachability. */
+  draftKeysWithPrefix(prefix: string): string[]
+  /** Subscribe to one key's changes. Returns the unsubscribe. */
+  subscribeKey(key: string, listener: () => void): () => void
+  /**
+   * Subscribe to changes of the non-empty key SET (empty↔non-empty
+   * transitions only). Returns the unsubscribe.
+   */
+  subscribePresence(listener: () => void): () => void
+  /** A stable signature of the non-empty key set, for React snapshot reads. */
+  getPresenceSignature(): string
+  /** Flush any coalesced persistence write now. */
+  flush(): void
+  /** Flush, dispose the persister, and drop every subscriber. */
+  dispose(): void
+}
+
+export function createComposerDraftStore(
+  initial: ComposerDrafts,
+  persister?: ComposerDraftPersister
+): ComposerDraftStore {
+  const record: ComposerDrafts = {}
+  for (const [key, value] of Object.entries(initial)) {
+    if (value) record[key] = value
+  }
+  const keyListeners = new Map<string, Set<() => void>>()
+  const presenceListeners = new Set<() => void>()
+  let disposed = false
+  const presenceSignatureOf = (): string =>
+    JSON.stringify(Object.keys(record).sort())
+  let presenceSignature = presenceSignatureOf()
+
+  const set = (key: string, value: string): void => {
+    if (disposed) return
+    const prev = record[key] ?? ''
+    if (prev === value) return
+    if (value) record[key] = value
+    else delete record[key]
+    // Durable write coalesces exactly as before (the persister's
+    // 250ms window); a non-empty → empty transition is a send or
+    // a clear and flushes immediately so sent text cannot
+    // resurrect after a crash inside the window.
+    if (persister) {
+      persister.schedule({ ...record })
+      if (prev !== '' && value === '') persister.flush()
+    }
+    const listeners = keyListeners.get(key)
+    if (listeners) {
+      for (const listener of [...listeners]) listener()
+    }
+    // The presence set can only change when this key flips
+    // empty↔non-empty; ordinary typing must not re-derive the
+    // signature over every other conversation's draft key.
+    if ((prev === '') !== (value === '')) {
+      const nextSignature = presenceSignatureOf()
+      if (nextSignature !== presenceSignature) {
+        presenceSignature = nextSignature
+        for (const listener of [...presenceListeners]) listener()
+      }
+    }
+  }
+
+  return {
+    get: (key) => record[key] ?? '',
+    set,
+    getAll: () => ({ ...record }),
+    hasDraft: (key) => (record[key] ?? '') !== '',
+    draftKeysWithPrefix: (prefix) =>
+      Object.keys(record).filter((key) => key.startsWith(prefix)),
+    subscribeKey: (key, listener) => {
+      let listeners = keyListeners.get(key)
+      if (!listeners) {
+        listeners = new Set()
+        keyListeners.set(key, listeners)
+      }
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) keyListeners.delete(key)
+      }
+    },
+    subscribePresence: (listener) => {
+      presenceListeners.add(listener)
+      return () => {
+        presenceListeners.delete(listener)
+      }
+    },
+    getPresenceSignature: () => presenceSignature,
+    flush: () => persister?.flush(),
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      persister?.flush()
+      persister?.dispose()
+      keyListeners.clear()
+      presenceListeners.clear()
+    }
+  }
+}
+
+/**
+ * The draft to restore after a failed send (#127 side-send
+ * follow-up, Orca's submission-recovery shape): the recovered
+ * sent text first, then anything typed while the send was in
+ * flight — newer typing is never overwritten, and callers pass
+ * only this conversation's own current draft, so another
+ * conversation's text can never be mixed in.
+ */
+export function recoveredDraftAfterFailedSend(sent: string, current: string): string {
+  return [sent, current].filter(Boolean).join('\n')
+}
+
+/**
+ * Attachments to keep after a failed send: the recovered rows
+ * first, then rows staged while the send was in flight (deduped
+ * by path against the recovered rows).
+ */
+export function recoveredAttachmentsAfterFailedSend<T extends { path: string }>(
+  recovered: readonly T[],
+  current: readonly T[]
+): T[] {
+  return [
+    ...recovered,
+    ...current.filter((entry) => !recovered.some((row) => row.path === entry.path))
+  ]
+}
+
+/**
  * Parse the persisted draft record, migrating the pre-AG shape
  * (bot name → text) into per-conversation keys as described above.
  * Non-string values and unrecognizable keys are dropped.
