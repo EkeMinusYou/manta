@@ -65,7 +65,8 @@ export const GO_WORKSPACE_TOOLS = [
   // (owner's brief) or parks the normal approval card inside the
   // endpoint handler, after the local host commit and before
   // anything is pushed, then re-verifies sha/branch/repo.
-  'pull_request_create'
+  'pull_request_create',
+  'headless_run'
 ] as const
 
 const GO_WORKSPACE_TOOL_NAMES: ReadonlySet<string> = new Set(

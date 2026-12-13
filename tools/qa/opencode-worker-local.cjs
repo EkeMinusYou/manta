@@ -76,8 +76,9 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
       if (workspace) {
         const names = request.tools.map(tool=>tool.name)
         // Strictly the current GO_WORKSPACE_TOOLS (opencode-permission.ts):
-        // the eight file/shell tools plus the two #98 headless tools.
-        assert.deepEqual(names.sort(),['diff','edit','glob','grep','headless_check','headless_usage_check','list','read','shell','write'].map(name=>'workspace_'+name))
+        // the eight file/shell tools plus the three headless tools
+        // (the two #98 fixed checks and the #112 generic run).
+        assert.deepEqual(names.sort(),['diff','edit','glob','grep','headless_check','headless_run','headless_usage_check','list','read','shell','write'].map(name=>'workspace_'+name))
         const last = request.input.at(-1)
         if (last.type === 'function_call_output') {
           console.log(last.call_id,last.output.slice(0,180))

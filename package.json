@@ -12,7 +12,8 @@
     "dist": "pnpm run build && electron-builder",
     "pack": "pnpm run build && electron-builder --dir",
     "qa:surface": "node tools/qa/run-all.mjs",
-    "qa:install-headless-shell": "node tools/qa/install-headless-shell.cjs"
+    "qa:install-headless-shell": "node tools/qa/install-headless-shell.cjs",
+    "qa:headless-generic": "node tools/qa/headless-run-generic.cjs"
   },
   "repository": {
     "type": "git",

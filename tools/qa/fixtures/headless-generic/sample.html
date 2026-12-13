@@ -1,0 +1,133 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>headless-generic sample</title>
+<style>
+  body{margin:16px;font:16px system-ui;background:#fff;color:#111}
+  @media (prefers-color-scheme: dark){body{background:#111;color:#eee}}
+  #feed{height:160px;overflow:auto;border:1px solid #888;margin:8px 0}
+  #feed div{height:48px;line-height:48px;padding:0 8px}
+  #toast{display:inline-block;margin:8px 0;padding:8px 12px;background:rgb(200, 60, 60);color:#fff}
+  #toast[hidden]{display:none}
+  #toast.saved{background:rgb(30, 160, 60)}
+  @media (prefers-color-scheme: dark){
+    #toast{background:rgb(120, 30, 20)}
+    #toast.saved{background:rgb(12, 90, 40)}
+  }
+  #list{list-style:none;padding:0;margin:8px 0}
+  #list li{border:1px solid #888;padding:8px;margin:4px 0;touch-action:none;user-select:none}
+  #list li.dragging{opacity:.5}
+  #hlist{list-style:none;padding:0;margin:8px 0}
+  #hlist li{border:1px solid #888;padding:8px;margin:4px 0;user-select:none;cursor:grab}
+  #hlist li.dragging{opacity:.5}
+  input,button{font-size:16px}
+</style>
+<h1>Generic headless sample</h1>
+
+<section aria-label="feed">
+  <button id="append" type="button">append</button>
+  <label><input id="follow" type="checkbox" checked> follow delayed appends to the bottom</label>
+  <div id="feed"><div>Item 1</div><div>Item 2</div><div>Item 3</div></div>
+</section>
+
+<section aria-label="notification">
+  <button id="show-toast" type="button">show notification</button>
+  <span id="toast" hidden>Saving…</span>
+</section>
+
+<section aria-label="reorder">
+  <ul id="list"><li id="item-a">A</li><li id="item-b">B</li><li id="item-c">C</li></ul>
+</section>
+
+<section aria-label="html5 reorder">
+  <ul id="hlist">
+    <li id="hitem-a" draggable="true">A</li>
+    <li id="hitem-b" draggable="true">B</li>
+    <li id="hitem-c" draggable="true">C</li>
+  </ul>
+</section>
+
+<section aria-label="input">
+  <input id="q" placeholder="type here" value="seeded-112">
+  <button id="go" type="button">apply</button>
+  <span id="out"></span>
+</section>
+
+<script>
+  // #88 equivalent: an append lands after a delay, then the feed
+  // follows to the bottom only if the follow toggle is on.
+  var feed = document.getElementById('feed');
+  var itemCount = 3;
+  document.getElementById('append').addEventListener('click', function () {
+    itemCount += 1;
+    var row = document.createElement('div');
+    row.textContent = 'Item ' + itemCount;
+    feed.appendChild(row);
+    if (document.getElementById('follow').checked) {
+      setTimeout(function () { feed.scrollTop = feed.scrollHeight; }, 250);
+    }
+  });
+
+  // #90 equivalent: the notification is already on screen when its
+  // colour changes (Saving -> Saved), in both colour schemes.
+  var toast = document.getElementById('toast');
+  document.getElementById('show-toast').addEventListener('click', function () {
+    toast.hidden = false;
+    toast.classList.remove('saved');
+    toast.textContent = 'Saving…';
+    setTimeout(function () {
+      toast.classList.add('saved');
+      toast.textContent = 'Saved';
+    }, 400);
+  });
+
+  // #93 equivalent: reorder by a real pointer drag. The dragged
+  // row stays put (dimmed); on release the drop target is found
+  // with elementFromPoint and the row moves before/after it.
+  document.querySelectorAll('#list li').forEach(function (li) {
+    li.addEventListener('pointerdown', function (event) {
+      li.classList.add('dragging');
+      try { li.setPointerCapture(event.pointerId); } catch (e) {}
+    });
+    li.addEventListener('pointerup', function (event) {
+      li.classList.remove('dragging');
+      var under = document.elementFromPoint(event.clientX, event.clientY);
+      var target = under && under.closest ? under.closest('#list li') : null;
+      if (target && target !== li) {
+        var r = target.getBoundingClientRect();
+        if (event.clientY >= r.top + r.height / 2) target.after(li);
+        else target.before(li);
+      }
+    });
+  });
+
+  // Native HTML5 drag and drop (draggable elements): the browser
+  // synthesizes dragstart/dragover/drop from the same trusted
+  // pointer press-move-release the pointer list above consumes.
+  var hDrag = null;
+  document.querySelectorAll('#hlist li').forEach(function (li) {
+    li.addEventListener('dragstart', function (event) {
+      hDrag = li;
+      li.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        try { event.dataTransfer.setData('text/plain', li.textContent); } catch (e) {}
+      }
+    });
+    li.addEventListener('dragend', function () {
+      li.classList.remove('dragging');
+      hDrag = null;
+    });
+    li.addEventListener('dragover', function (event) { event.preventDefault(); });
+    li.addEventListener('drop', function (event) {
+      event.preventDefault();
+      if (!hDrag || hDrag === li) return;
+      var r = li.getBoundingClientRect();
+      if (event.clientY >= r.top + r.height / 2) li.after(hDrag);
+      else li.before(hDrag);
+    });
+  });
+
+  document.getElementById('go').addEventListener('click', function () {
+    document.getElementById('out').textContent = 'out:' + document.getElementById('q').value;
+  });
+</script>
