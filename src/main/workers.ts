@@ -1000,6 +1000,8 @@ interface RunOptions {
   goWorkspaceBase?: Map<string, Buffer> | null
   /** The bound project's owner-configured external read-only directories (#70). */
   externalReadDirs?: string[]
+  /** The bound project's owner-registered writable external directories (#99). */
+  externalWritableDirs?: string[]
   agent: AgentKind
   account: string
   model: string | null
@@ -1959,7 +1961,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   const watch: ChildWatch = { child: null }
   const workspace = go && opts.goWorkspaceBase !== undefined
     ? goWorkspace(opts.cwd, goAccountHome(opts.account), undefined, opts.goWorkspaceBase,
-        opts.externalReadDirs ?? []) : null
+        opts.externalReadDirs ?? [], opts.externalWritableDirs ?? []) : null
   if (workspace && !workspace.available) {
     workspace.close()
     throw new Error(t('Workspace access の隔離を開始できません（{reason}）。実行を停止しました。設定を確認してください。', { reason: workspace.reason }))
@@ -4219,6 +4221,7 @@ export class WorkerManager {
         brief,
         goWorkspaceBase,
         externalReadDirs: project.externalReadDirs,
+        externalWritableDirs: project.externalDirs,
         agent: def.agent,
         account: def.account,
         model: modelOverride !== undefined ? modelOverride : def.model,

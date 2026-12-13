@@ -6395,11 +6395,16 @@ class AcpSession implements BotSession {
     this.stderrTail = ''
     const dir = this.go ? goAccountHome(this.bot.account) : null
     if (this.go) this.permissionDirty = false
+    const bound = this.go && this.goMode() === 'workspace'
+      ? resolveBoundProject(this.bot) : null
     const roots = this.go && this.goMode() === 'workspace'
-      ? resolveBoundProject(this.bot)?.externalReadDirs ?? [] : null
-    this.workspaceRoots = JSON.stringify(roots)
+      ? bound?.externalReadDirs ?? [] : null
+    this.workspaceRoots = JSON.stringify(
+      roots === null ? null : [roots, bound?.externalDirs ?? []]
+    )
     const workspace = this.workspace = roots
-      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot), undefined, roots) : null
+      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot), undefined, roots,
+          bound?.externalDirs ?? []) : null
     if (workspace && !workspace.available) {
       workspace.close()
       this.workspace = null
@@ -6748,7 +6753,10 @@ class AcpSession implements BotSession {
   send(text: string, attachments?: SessionAttachment[]): void {
     // The MCP process holds its roots for life. Reopen before the next
     // prompt if the owner revoked or changed a project read grant.
-    if (this.workspace && this.workspaceRoots !== JSON.stringify(resolveBoundProject(this.bot)?.externalReadDirs ?? [])) {
+    const boundNow = this.go && this.goMode() === 'workspace'
+      ? resolveBoundProject(this.bot) : null
+    if (this.workspace && this.workspaceRoots !== JSON.stringify(
+      [boundNow?.externalReadDirs ?? [], boundNow?.externalDirs ?? []])) {
       this.permissionDirty = true
     }
     // A change to or from full access is a launch-flag change: the

@@ -120,10 +120,41 @@ export interface HostProject {
    * Owner-configured external READ-ONLY directories (issue #70):
    * absolute canonical folders a Workspace-access OpenCode Go run may
    * read/list/glob/grep but never write. Absent = none. Ask runs
-   * still confirm each external access individually.
+   * still confirm each external access individually. Entries stored
+   * here are NEVER promoted to writable by the host: making one
+   * writable is only ever the owner's explicit registration under
+   * externalDirs (issue #99, which withdrew #70's read-only-only
+   * requirement for NEW registrations without upgrading old ones).
    */
   externalReadDirs?: string[]
+  /**
+   * Owner-configured external WRITABLE directories (issue #99):
+   * absolute canonical folders the owner explicitly registered for
+   * this project. A Workspace-access run treats each exactly like
+   * its own workspace root — read/list/glob/grep/write/edit/shell
+   * with the same secret, link, .git and network restrictions — so
+   * `git pull` is as impossible there as in the workspace itself.
+   * Absent = none. Ask/full runs keep their existing behaviour.
+   */
+  externalDirs?: string[]
+  /**
+   * Stored external entries that are NOT effective (issue #99):
+   * computed at read time from the raw record so the settings UI can
+   * show each rejected entry and why, instead of the entry silently
+   * vanishing. Never persisted — updateProject strips it on write.
+   */
+  externalDirIssues?: ExternalDirIssue[]
   createdAt: string
+}
+
+/** One stored external-directory entry that did not take effect. */
+export interface ExternalDirIssue {
+  /** The entry as stored (or its string form for malformed entries). */
+  path: string
+  /** Which of the project's two external lists it came from. */
+  list: 'readOnly' | 'writable'
+  /** Why it is rejected (English, main-side wording like other errors). */
+  reason: string
 }
 
 /** A registry project plus the bots referencing it, as shown in the UI. */
@@ -151,6 +182,8 @@ export interface ProjectRef {
   /** The approved repository-setup hash, when one is recorded (#97). */
   approvedRepoSetupHash?: string
   externalReadDirs?: string[]
+  externalDirs?: string[]
+  externalDirIssues?: ExternalDirIssue[]
 }
 
 export interface CreateProjectInput {
@@ -169,6 +202,7 @@ export interface UpdateProjectPatch {
   worktreeBaseRef?: string
   setupCommand?: string
   externalReadDirs?: string[]
+  externalDirs?: string[]
 }
 
 /** Caps for the owner-configured setup command (issue #70). */
@@ -185,52 +219,129 @@ function hasSetupControl(text: string): boolean {
   return false
 }
 
+/** One external directory's verdict: canonical path, or why not (issue #99). */
+type ExternalDirVerdict =
+  | { ok: true; path: string }
+  | { ok: false; reason: string }
+
+const SECRET_SEGMENT_RE =
+  /(?:^|\/)\.(?:ssh|aws|gnupg|config|docker|opencode|codex|claude|kube|azure|git)(?:\/|$)/i
+
 /**
- * One external read-only directory, canonicalized, or null when it is
- * not an existing folder the owner may grant: absolute, must exist,
- * never the filesystem root, the home folder itself, or anything
- * inside/above Manta's own home (accounts and bot stores stay out).
+ * One external directory, canonicalized, or the reason it is not an
+ * existing folder the owner may grant: absolute, must exist, never
+ * the filesystem root, the home folder itself or an ancestor of it,
+ * a protected configuration segment, or anything inside/above
+ * Manta's own home (accounts and bot stores stay out). The same
+ * classifier backs save-time rejection (specific message), read-back
+ * normalization (invalid entries dropped, as before) and the
+ * settings surface's rejected-entry list, so what the owner is told
+ * at save time is exactly what would take effect. A trailing slash
+ * is tolerated; reaching the folder through a symlink is not — the
+ * reason names the canonical folder to enter instead.
  */
-function cleanExternalReadDir(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
+function classifyExternalDir(raw: unknown): ExternalDirVerdict {
+  if (typeof raw !== 'string') return { ok: false, reason: 'not a path string' }
   const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > 512 || !isAbsolute(trimmed) ||
-      /[\n\r]/.test(trimmed) || trimmed.includes('\0')) {
-    return null
+  if (!trimmed) return { ok: false, reason: 'path is empty' }
+  if (trimmed.length > 512) {
+    return { ok: false, reason: 'path is too long (at most 512 characters)' }
   }
+  if (!isAbsolute(trimmed)) return { ok: false, reason: 'path must be absolute' }
+  if (/[\n\r]/.test(trimmed) || trimmed.includes('\0')) {
+    return { ok: false, reason: 'path contains control characters' }
+  }
+  const entered = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed
   let canonical: string
   try {
-    canonical = realpathSync.native(trimmed)
-    if (!statSync(canonical).isDirectory()) return null
+    canonical = realpathSync.native(entered)
   } catch {
-    return null
+    return { ok: false, reason: 'folder does not exist or cannot be read' }
   }
-  if (canonical !== trimmed || canonical === parse(canonical).root ||
-      /(?:^|\/)\.(?:ssh|aws|gnupg|config|docker|opencode|codex|claude|kube|azure|git)(?:\/|$)/i.test(canonical)) return null
+  let isDir: boolean
+  try {
+    isDir = statSync(canonical).isDirectory()
+  } catch {
+    return { ok: false, reason: 'folder does not exist or cannot be read' }
+  }
+  if (!isDir) return { ok: false, reason: 'path is not a folder' }
+  if (canonical !== entered) {
+    return {
+      ok: false,
+      reason: `resolves through a link to ${canonical}; enter that folder directly`
+    }
+  }
+  if (canonical === parse(canonical).root) {
+    return { ok: false, reason: 'the filesystem root cannot be registered' }
+  }
+  if (SECRET_SEGMENT_RE.test(canonical)) {
+    return {
+      ok: false,
+      reason: 'inside a protected configuration folder (.ssh, .aws, .config, …)'
+    }
+  }
   let homeReal = homedir()
   try { homeReal = realpathSync.native(homedir()) } catch { /* lexical fallback */ }
-  if (canonical === homeReal || homeReal.startsWith(canonical + '/')) return null
+  if (canonical === homeReal) {
+    return { ok: false, reason: 'the home folder cannot be registered' }
+  }
+  if (homeReal.startsWith(canonical + '/')) {
+    return { ok: false, reason: 'an ancestor of the home folder cannot be registered' }
+  }
   let manhomeReal = mantaHome()
   try { manhomeReal = realpathSync.native(mantaHome()) } catch { /* lexical fallback */ }
-  if (canonical === manhomeReal || canonical.startsWith(manhomeReal + '/') ||
-      manhomeReal.startsWith(canonical + '/')) {
-    return null
+  if (canonical === manhomeReal || canonical.startsWith(manhomeReal + '/')) {
+    return { ok: false, reason: "inside Manta's own data folder" }
   }
-  return canonical
+  if (manhomeReal.startsWith(canonical + '/')) {
+    return { ok: false, reason: "contains Manta's own data folder" }
+  }
+  return { ok: true, path: canonical }
+}
+
+/**
+ * One external list, read back: valid canonical folders only, in
+ * stored order, capped and deduped as before. Every rejected entry
+ * is also recorded (when `issues` is given) so the settings surface
+ * can show it with its reason instead of dropping it silently.
+ */
+function normalizeExternalDirList(
+  raw: unknown,
+  list: ExternalDirIssue['list'],
+  issues?: ExternalDirIssue[]
+): string[] | undefined {
+  if (raw === undefined) return undefined
+  const shown = (entry: unknown): string =>
+    typeof entry === 'string' ? entry : String(entry)
+  if (!Array.isArray(raw)) {
+    issues?.push({ path: shown(raw), list, reason: 'not a list of folders' })
+    return undefined
+  }
+  const dirs: string[] = []
+  for (const entry of raw) {
+    const verdict = classifyExternalDir(entry)
+    if (!verdict.ok) {
+      issues?.push({ path: shown(entry), list, reason: verdict.reason })
+    } else if (dirs.includes(verdict.path)) {
+      issues?.push({ path: shown(entry), list, reason: 'duplicate entry' })
+    } else if (dirs.length >= MAX_EXTERNAL_READ_DIRS) {
+      issues?.push({
+        path: shown(entry),
+        list,
+        reason: `more than ${MAX_EXTERNAL_READ_DIRS} directories`
+      })
+    } else {
+      dirs.push(verdict.path)
+    }
+  }
+  return dirs.length > 0 ? dirs : undefined
 }
 
 /** External read-only directories, read back: valid canonical folders only. */
 export function normalizeExternalReadDirs(
   raw: unknown
 ): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const dirs: string[] = []
-  for (const entry of raw) {
-    if (dirs.length >= MAX_EXTERNAL_READ_DIRS) break
-    const cleaned = cleanExternalReadDir(entry)
-    if (cleaned && !dirs.includes(cleaned)) dirs.push(cleaned)
-  }
-  return dirs.length > 0 ? dirs : undefined
+  return normalizeExternalDirList(raw, 'readOnly')
 }
 
 /** A recorded repository-setup approval, read back: a SHA-256 hash with its approval time, else absent. */
@@ -349,9 +460,23 @@ function readProject(name: string): HostProject | null {
     const repoSetupTrust = normalizeRepoSetupTrust(parsed.repoSetupTrust)
     if (repoSetupTrust) project.repoSetupTrust = repoSetupTrust
     else delete project.repoSetupTrust
-    const externalReadDirs = normalizeExternalReadDirs(parsed.externalReadDirs)
+    const issues: ExternalDirIssue[] = []
+    const externalReadDirs = normalizeExternalDirList(
+      parsed.externalReadDirs,
+      'readOnly',
+      issues
+    )
     if (externalReadDirs) project.externalReadDirs = externalReadDirs
     else delete project.externalReadDirs
+    const externalDirs = normalizeExternalDirList(
+      parsed.externalDirs,
+      'writable',
+      issues
+    )
+    if (externalDirs) project.externalDirs = externalDirs
+    else delete project.externalDirs
+    if (issues.length > 0) project.externalDirIssues = issues
+    else delete project.externalDirIssues
     return project
   } catch {
     return null
@@ -555,6 +680,20 @@ export function importProjects(paths: string[]): ProjectImportResultEntry[] {
   return results
 }
 
+/** A folder path's canonical form for overlap comparisons (lexical when unreadable). */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return path
+  }
+}
+
+/** Whether two canonical folders are equal or one contains the other. */
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
+}
+
 /**
  * Merge a patch into a registry record. A path change re-detects the
  * kind and must not collide with another entry's folder — the
@@ -569,6 +708,8 @@ export function updateProject(
   const project = readProject(name)
   if (!project) throw new Error(`Unknown project: ${name}`)
   const updated: HostProject = { ...project }
+  // Read-computed diagnostics are a view, never part of the record.
+  delete updated.externalDirIssues
   if (patch.displayName !== undefined) {
     const label = normalizeProjectDisplayName(patch.displayName)
     if (label === null || label === name) delete updated.displayName
@@ -622,23 +763,120 @@ export function updateProject(
     if (setupCommand) updated.setupCommand = setupCommand
     else delete updated.setupCommand
   }
+  // External lists (issue #99): each entry is classified as at
+  // read-back, and NEW entries are additionally refused when they
+  // overlap this project, another registered project, or an
+  // already-registered external folder — a grant for one project
+  // must never quietly include another project's tree. Entries
+  // that already take effect under the same list are grandfathered
+  // exactly as stored (existing settings keep working untouched);
+  // putting a folder into the OTHER list is never grandfathered,
+  // so a read-only registration is promoted only by removing it
+  // there and registering it as writable explicitly.
+  const validateExternalList = (
+    list: ExternalDirIssue['list'],
+    entries: string[]
+  ): string[] => {
+    const label =
+      list === 'readOnly'
+        ? 'External read-only directory'
+        : 'External writable directory'
+    if (entries.length > MAX_EXTERNAL_READ_DIRS) {
+      throw new Error(
+        `${label}s can number at most ${MAX_EXTERNAL_READ_DIRS}.`
+      )
+    }
+    const existingSame = new Set(
+      list === 'readOnly'
+        ? project.externalReadDirs ?? []
+        : project.externalDirs ?? []
+    )
+    const existingOther = new Set(
+      list === 'readOnly'
+        ? project.externalDirs ?? []
+        : project.externalReadDirs ?? []
+    )
+    const ownPath = canonicalPath(updated.path)
+    const others = listProjects()
+      .filter((other) => other.name !== name)
+      .map((other) => ({ name: other.name, path: canonicalPath(other.path) }))
+    const dirs: string[] = []
+    for (const entry of entries) {
+      const verdict = classifyExternalDir(entry)
+      if (!verdict.ok) {
+        throw new Error(`${label} is rejected: ${entry} (${verdict.reason})`)
+      }
+      if (dirs.includes(verdict.path)) continue
+      if (!existingSame.has(verdict.path)) {
+        if (existingOther.has(verdict.path)) {
+          throw new Error(
+            `${label} is rejected: ${entry} (already registered in the other external list; remove it there first)`
+          )
+        }
+        if (pathsOverlap(verdict.path, ownPath)) {
+          throw new Error(
+            `${label} is rejected: ${entry} (overlaps this project's folder ${updated.path}; the workspace root already covers it)`
+          )
+        }
+        for (const other of others) {
+          if (pathsOverlap(verdict.path, other.path)) {
+            throw new Error(
+              `${label} is rejected: ${entry} (overlaps project ${other.name}; register folders under their own project)`
+            )
+          }
+        }
+        for (const existing of [...existingSame, ...existingOther]) {
+          if (pathsOverlap(verdict.path, existing)) {
+            throw new Error(
+              `${label} is rejected: ${entry} (overlaps the already registered external directory ${existing})`
+            )
+          }
+        }
+      }
+      dirs.push(verdict.path)
+    }
+    return dirs
+  }
   if (patch.externalReadDirs !== undefined) {
-    if (!Array.isArray(patch.externalReadDirs) ||
-        patch.externalReadDirs.length > MAX_EXTERNAL_READ_DIRS) {
+    if (!Array.isArray(patch.externalReadDirs)) {
       throw new Error(
         `External read-only directories can number at most ${MAX_EXTERNAL_READ_DIRS}.`
       )
     }
-    const dirs: string[] = []
-    for (const entry of patch.externalReadDirs) {
-      const cleaned = cleanExternalReadDir(entry)
-      if (!cleaned) {
-        throw new Error(`External read directory is not an existing folder: ${entry}`)
-      }
-      if (!dirs.includes(cleaned)) dirs.push(cleaned)
-    }
+    const dirs = validateExternalList('readOnly', patch.externalReadDirs)
     if (dirs.length > 0) updated.externalReadDirs = dirs
     else delete updated.externalReadDirs
+  }
+  if (patch.externalDirs !== undefined) {
+    if (!Array.isArray(patch.externalDirs)) {
+      throw new Error(
+        `External writable directories can number at most ${MAX_EXTERNAL_READ_DIRS}.`
+      )
+    }
+    const dirs = validateExternalList('writable', patch.externalDirs)
+    if (dirs.length > 0) updated.externalDirs = dirs
+    else delete updated.externalDirs
+  }
+  // Lists this patch did not touch keep their RAW stored entries
+  // (issue #99): an unrelated settings save must not silently
+  // discard unresolved entries the owner has not dealt with yet —
+  // they stay visible with their reasons until an explicit external
+  // list edit (the editor's add/remove, or removing an invalid
+  // entry, which sends both lists) replaces them.
+  const rawRecord = readProjectRecord(name)
+  if (patch.externalReadDirs === undefined) {
+    if (rawRecord && 'externalReadDirs' in rawRecord) {
+      updated.externalReadDirs = rawRecord.externalReadDirs
+    } else {
+      delete updated.externalReadDirs
+    }
+  }
+  if (patch.externalDirs === undefined) {
+    if (rawRecord && 'externalDirs' in rawRecord) {
+      updated.externalDirs = rawRecord.externalDirs
+    } else {
+      delete updated.externalDirs
+    }
   }
   assertProjectEnvShape(updated)
   writeJsonFileAtomic(projectFile(name), updated)
@@ -672,7 +910,13 @@ export function setProjectRepoSetupTrust(
   } else {
     delete project.repoSetupTrust
   }
-  writeJsonFileAtomic(projectFile(name), project)
+  // Trust changes leave both raw external lists intact, including unresolved entries.
+  const stored = readProjectRecord(name)
+  if (!stored) throw new Error(`Unknown project: ${name}`)
+  delete stored.externalDirIssues
+  if (project.repoSetupTrust) stored.repoSetupTrust = project.repoSetupTrust
+  else delete stored.repoSetupTrust
+  writeJsonFileAtomic(projectFile(name), stored)
   return project
 }
 
@@ -752,6 +996,10 @@ export function projectRefOf(project: HostProject): ProjectRef {
       : {}),
     ...(project.externalReadDirs
       ? { externalReadDirs: project.externalReadDirs }
+      : {}),
+    ...(project.externalDirs ? { externalDirs: project.externalDirs } : {}),
+    ...(project.externalDirIssues
+      ? { externalDirIssues: project.externalDirIssues }
       : {})
   }
 }
