@@ -28273,9 +28273,14 @@ export default function App(): React.JSX.Element {
     }
   }
   const dockWorkers = current && workersByBot[current.name]
+  // #133: failures of completed/canceled items leave the dock once
+  // the item ledger proves them closed; an unloaded or corrupt
+  // ledger (null) keeps every failure instead of guessing.
+  const dockItemSurface = current ? items[current.name] : undefined
   const failuresByWorker = useMemo(() => dockFailures(current?.id ?? '', dockWorkers ?? [], currentDispatches, key => {
     try { return window.localStorage.getItem(key) === '1' } catch { return false }
-  }), [current?.id, dockWorkers, currentDispatches, failureRevision])
+  }, Date.now(), dockItemSurface && dockItemSurface.corruptCount === 0 ? dockItemSurface.items : null),
+  [current?.id, dockWorkers, currentDispatches, failureRevision, dockItemSurface])
   // Memoized with the other dock derivations (input-responsiveness):
   // per-worker prompt/gate scans ran on every App render, typing
   // included. Dependencies are the whole records these read, so a

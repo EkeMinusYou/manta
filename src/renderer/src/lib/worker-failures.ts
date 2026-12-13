@@ -1,6 +1,9 @@
 import { encodeDispatchChat, isDispatchChat } from '@shared/dispatch-chat'
-import type { DispatchSummary, WorkerSummary } from '../types'
+import type { BotItemView, DispatchSummary, WorkerSummary } from '../types'
 import { WORKER_DOCK_FAILURE_MS, type WorkerDockWorkerView } from '@shared/worker-dock'
+import {
+  failureClosedByItem, failureLineageIndex, type FailureItemFact
+} from '@shared/failure-item-lineage'
 
 export const FAILURE_PREFIX = 'manta.workerDock.failure.v1:'
 
@@ -33,7 +36,13 @@ function replacedFailures(tasks: ReadonlyMap<string, DispatchSummary>): Set<stri
 
 export function dockFailures(
   botId: string, workers: readonly WorkerSummary[], history: readonly DispatchSummary[],
-  acknowledged: (key: string) => boolean, now = Date.now()
+  acknowledged: (key: string) => boolean, now = Date.now(),
+  // The bot item ledger facts (#133): a failure whose linked item
+  // (through its retry lineage) is done/canceled is history, not a
+  // dock failure. Null (ledger not loaded or unreadable) keeps every
+  // failure — exclusion is proved, never assumed. Item views and
+  // ledger rows both fit the fact shape.
+  items?: readonly (BotItemView | FailureItemFact)[] | null
 ): Map<string, WorkerDockWorkerView[]> {
   const instances = new Map(workers.map(worker => [worker.id, worker]))
   const tasks = new Map(history.filter(task => !task.botId || task.botId === botId).map(task => [task.id, task]))
@@ -46,9 +55,16 @@ export function dockFailures(
     if (!existing || existing.status === 'running') tasks.set(last.id, last)
   }
   const replaced = replacedFailures(tasks)
+  const lineage = failureLineageIndex([...tasks.values()])
   const rows = new Map<string, WorkerDockWorkerView[]>()
   for (const task of tasks.values()) {
     if (task.status !== 'failed' || task.discarded || !task.workerId || replaced.has(task.id)) continue
+    // #133: a past failure of a completed/canceled item leaves the
+    // dock count and the resume candidates; its record stays in
+    // history untouched. Links are traced through the retry chain,
+    // so a successor without its own item link still resolves to
+    // the original task's closed item.
+    if (items && failureClosedByItem(task, lineage, items)) continue
     const worker = instances.get(task.workerId)
     if (!worker || worker.status === 'discarded' || !isDispatchChat(worker.chat) ||
         (worker.botId && worker.botId !== botId)) continue

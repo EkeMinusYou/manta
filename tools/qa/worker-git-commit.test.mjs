@@ -14,7 +14,7 @@ import test from 'node:test'
 import { createJiti } from 'jiti'
 
 const load = createJiti(import.meta.url, { fsCache: false })
-const { offerLocalCommit, createWorkerTree } = load('../../src/main/worker-git.ts')
+const { offerLocalCommit, createWorkerTree, verifyWorkerScope } = load('../../src/main/worker-git.ts')
 
 const gitAny = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const git = (cwd, ...args) =>
@@ -81,6 +81,30 @@ function assertBlocked(result, receipts, f) {
   assert.ok(!result.includes(planted), result)
   assert.equal(gitAny(f.workdir, 'rev-parse', 'HEAD'), f.base, 'branch head unchanged')
 }
+
+test('a retry worker scope verifies its source tree only through the stamped owner (#133)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const retryId = 'wk-20261212120100-ef01'
+  // Without the tree owner the scope refuses the tree exactly as
+  // before — this refusal, landing after a task record existed, is
+  // what minted a fresh failure on every retry of a retry worker.
+  await assert.rejects(
+    verifyWorkerScope({ ...f.scope, id: retryId }),
+    /unexpected worker identity or path/
+  )
+  // Naming the stamped owner (the id the caller traced through the
+  // validated retry lineage) verifies the same tree with every
+  // other proof unchanged: path, branch, admin dir, owner record.
+  const verified = await verifyWorkerScope({ ...f.scope, id: retryId, treeId: f.scope.id })
+  assert.equal(verified.head, f.base)
+  assert.ok(verified.dir.endsWith(f.scope.id))
+  // A wrong owner still refuses — the relaxation is ownership
+  // tracing, never a weaker check.
+  await assert.rejects(
+    verifyWorkerScope({ ...f.scope, id: retryId, treeId: 'wk-20261212120200-9999' }),
+    /unexpected worker identity or path|worktree metadata mismatch/
+  )
+})
 
 test('mixed safe, secret, binary and oversized changes block the whole commit and preserve everything', { timeout: 30000 }, async t => {
   const f = await setup(t)

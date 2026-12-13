@@ -103,6 +103,16 @@ export interface Scope {
   root: string
   worker: string
   id: string
+  /**
+   * The dedicated tree's owning worker id when a retry worker
+   * (a NEW worker id from a legitimate --retry-of chain, #133)
+   * reuses the original worker's tree. Absent means the tree is
+   * this worker's own (`id`). The host caller sets it only after
+   * tracing the retry lineage back to that owner; verification
+   * below then holds the tree to exactly the same path, branch,
+   * admin-dir and owner-record proof as a first-party tree.
+   */
+  treeId?: string
   workdir: string
   branch: string
   child: boolean
@@ -145,24 +155,67 @@ export function grant(s: Scope): string[] | null {
   return rule.files
 }
 
+/**
+ * The owner-record half of scope proof, shared by the async
+ * verification and the synchronous reuse judgements (#133): the
+ * admin directory's `manta-owner.json` (written only by
+ * createWorkerTree), the checkout's `.git` file, the back-links
+ * and HEAD must all name exactly this root/workdir/branch, with
+ * the checkout's device/inode matching the record. Throws like
+ * `check` on any mismatch; callers that only judge reusability
+ * catch it into a boolean (`workerTreeOwnershipOk`).
+ */
+function checkWorkerTreeFiles(root: string, workdir: string, branch: string, dir: string): void {
+  const common = join(root, '.git')
+  check(realpathSync.native(dir) === dir && lstatSync(dir).isDirectory() &&
+    [dir, workdir, common].every(path => lstatSync(path).uid === process.getuid!()) &&
+    readRegular(join(dir, 'manta-owner.json')).toString() === ownership(root, workdir, branch) &&
+    readRegular(join(workdir, '.git')).toString().trim() === 'gitdir: ' + dir &&
+    readRegular(join(dir, 'gitdir')).toString().trim() === join(workdir, '.git') &&
+    readRegular(join(dir, 'commondir')).toString().trim() === '../..' &&
+    readRegular(join(dir, 'HEAD')).toString().trim() === 'ref: refs/heads/' + branch,
+    'worktree metadata mismatch')
+}
+
+/**
+ * Synchronous owner-record proof for a dedicated tree (#133):
+ * true only when the exact admin files verifyWorkerScope checks
+ * all reconcile for this root/workdir/branch/tree. Never a
+ * substitute for the async verification — it only decides
+ * whether a retry worker may be offered the tree at all.
+ */
+export function workerTreeOwnershipOk(input: {
+  root: string; workdir: string; branch: string; treeId: string
+}): boolean {
+  try {
+    checkWorkerTreeFiles(
+      input.root, input.workdir, input.branch,
+      join(input.root, '.git', 'worktrees', input.treeId))
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function verifyWorkerScope(s: Scope): Promise<{ dir: string; head: string }> {
   const base = s.child
     ? join(s.home, 'bots', s.folder, 'worktrees')
     : join(s.home, 'worktrees', s.botId)
-  check(/^[a-zA-Z0-9-]+$/.test(s.botId) && /^wk-\d{14}-[0-9a-f]{4}$/.test(s.id) && /^[a-z0-9-]+$/.test(s.folder) &&
-    s.branch === `manta/${s.folder}/${s.id}` && s.workdir === join(base, s.id) &&
+  // #133: a retry worker keeps the ORIGINAL tree (its branch and
+  // workdir end in the source worker's id), so the identity the
+  // path/branch must match is the tree's owner (`treeId`, traced
+  // by the host caller through the retry lineage), not the live
+  // worker id. Every other proof — managed base, owner record,
+  // gitdir links, HEAD, registered-worktree and unique-branch
+  // checks below — is unchanged and still exact for that tree.
+  const treeId = s.treeId ?? s.id
+  check(/^[a-zA-Z0-9-]+$/.test(s.botId) && /^wk-\d{14}-[0-9a-f]{4}$/.test(s.id) &&
+    /^wk-\d{14}-[0-9a-f]{4}$/.test(treeId) && /^[a-z0-9-]+$/.test(s.folder) &&
+    s.branch === `manta/${s.folder}/${treeId}` && s.workdir === join(base, treeId) &&
     realpathSync.native(s.workdir) === s.workdir && realpathSync.native(s.root) === s.root,
     'unexpected worker identity or path')
-  const common = join(s.root, '.git')
-  const dir = join(common, 'worktrees', s.id)
-  check(realpathSync.native(dir) === dir && lstatSync(dir).isDirectory() &&
-    [dir, s.workdir, common].every(path => lstatSync(path).uid === process.getuid!()) &&
-    readRegular(join(dir, 'manta-owner.json')).toString() === ownership(s.root, s.workdir, s.branch) &&
-    readRegular(join(s.workdir, '.git')).toString().trim() === 'gitdir: ' + dir &&
-    readRegular(join(dir, 'gitdir')).toString().trim() === join(s.workdir, '.git') &&
-    readRegular(join(dir, 'commondir')).toString().trim() === '../..' &&
-    readRegular(join(dir, 'HEAD')).toString().trim() === 'ref: refs/heads/' + s.branch,
-    'worktree metadata mismatch')
+  const dir = join(s.root, '.git', 'worktrees', treeId)
+  checkWorkerTreeFiles(s.root, s.workdir, s.branch, dir)
   await safeConfig(s.root)
   await verifyWorkerTree(s.root, s.workdir, s.branch)
   // Refuse symbolic aliases even when their target happens to have the same tip.

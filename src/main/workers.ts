@@ -10,8 +10,13 @@ import { t } from './i18n'
 import {
   checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
   offerWorkerChanges,
-  verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance
+  verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance,
+  workerTreeOwnershipOk
 } from './worker-git'
+import {
+  failureClosedByItem, failureLineageIndex, isLineageLink,
+  type FailureItemFact, type FailureLineageIndex
+} from '../shared/failure-item-lineage'
 import {
   parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
 } from './worker-diff-handoff'
@@ -45,7 +50,7 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { accountDir, accountEnv, goAccountHome, writeJsonFileAtomic } from './accounts'
 import { AcpPeer, AcpRpcError } from './acp'
@@ -3455,6 +3460,40 @@ export class WorkerManager {
     if (sourceWorker.projectPath !== project.path) {
       throw new Error('The original workspace is outside the current bound project. Start a new worker.')
     }
+    // #133 pre-judgement, before any retry worker or task exists:
+    // the same workspace must not run two tasks in parallel (the
+    // source worker may have a NEWER running task even though the
+    // retried dispatch itself settled), a dedicated tree whose
+    // stamped identity cannot be reconciled with its retry lineage
+    // and owner record must not be reused, and a failure whose
+    // linked items are all completed/canceled is history, not a
+    // redo candidate. Each refusal names its reason; nothing is
+    // created, so no new failure is added for the dock to offer.
+    const workspaceInUse =
+      sourceWorker.status === 'running' ||
+      this.liveTaskOf(bot.name, sourceWorker) !== null ||
+      this.taskRecordsOf(bot.name, sourceWorker.id).some((task) => task.status === 'running') ||
+      (!!sourceWorker.workdir && this.occupiedTrees.has(sourceWorker.workdir)) ||
+      this.otherRunningOnWorkdir(bot.name, sourceWorker)
+    if (workspaceInUse) {
+      throw new Error(
+        `The workspace of dispatch ${source.id} is still in use by a running task; ` +
+          'wait for it to settle before retrying it. Nothing was sent.'
+      )
+    }
+    if (this.dedicatedTreeIrreconcilable(bot, sourceWorker)) {
+      throw new Error(
+        `The dedicated worktree of dispatch ${source.id} cannot be verified against its retry lineage ` +
+          `and owner record (workdir ${sourceWorker.workdir}, branch ${sourceWorker.branch}); ` +
+          '--retry-of cannot reuse that workspace. Start a new worker instead. Nothing was sent.'
+      )
+    }
+    if (this.failureClosedByLinkedItem(bot, source)) {
+      throw new Error(
+        `Every item linked to dispatch ${source.id} is completed or canceled; ` +
+          'its past failure is history, not a retry candidate. Nothing was sent.'
+      )
+    }
     const def = this.resolveWorkerDef(bot, sourceWorker, options.coordinator)
     // Retrying a shallower task must not reset a helper's nesting budget.
     const depth = Math.max(sourceWorker.depth ?? 1, callerDepth)
@@ -3580,6 +3619,31 @@ export class WorkerManager {
       throw new Error(
         `Worker ${workerId}'s workdir ${worker.workdir} no longer exists; it cannot be reused on the same workspace. ` +
           'Start a new worker instead. Nothing was sent.'
+      )
+    }
+    // #133 pre-judgement (the send side of --retry-of's): a dedicated
+    // tree whose stamped identity cannot be reconciled with this
+    // worker through a validated retry lineage and the owner record
+    // would only fail in Git scope verification AFTER a task record
+    // exists — the loop that kept minting a fresh failure for the
+    // old card to offer again. Refuse here instead, before any
+    // record, with the reason; a proven retry tree passes this and
+    // its scope below names the stamped owner (`treeId`).
+    if (this.dedicatedTreeIrreconcilable(bot, worker)) {
+      throw new Error(
+        `Worker ${workerId}'s dedicated worktree identity cannot be verified ` +
+          `(workdir ${worker.workdir}, branch ${worker.branch}); it cannot be reused on the same workspace. ` +
+          'Start a new worker instead. Nothing was sent.'
+      )
+    }
+    // #133: a retry successor of this worker may be running in the
+    // same stamped tree under a different id (or vice versa) —
+    // refuse before a task record exists instead of failing in the
+    // launch-time occupancy check after one was created.
+    if (this.otherRunningOnWorkdir(bot.name, worker)) {
+      throw new Error(
+        `Worker ${workerId}'s workspace ${worker.workdir} is in use by another running worker; ` +
+          'wait for it to settle before sending. Nothing was sent.'
       )
     }
     // Compare the clicked failure against disk and claim the next task in
@@ -3792,10 +3856,14 @@ export class WorkerManager {
   ): Promise<IntegrationGrant | undefined> {
     try {
       const checked = this.integrationTarget(bot, worker, receipt.sha, true)
+      // #133: a retry worker's scope names the tree's stamped owner,
+      // traced through its validated retry lineage (see runTask).
+      const treeId = this.workerTreeId(bot, worker)
       const policy = await verifyLocalIntegration({
         home: mantaHome(), botId: bot.id, folder: bot.folder, project: checked.project, root: worker.projectPath,
         worker: worker.workerName, id: worker.id, branch: worker.branch!, workdir: worker.workdir,
-        child: worker.placement === 'new-child'
+        child: worker.placement === 'new-child',
+        ...(treeId ? { treeId } : {})
       }, checked)
       return { target: this.approvalTarget(bot, worker, checked), policy, expires: Date.now() + INTEGRATION_TTL }
     } catch {
@@ -4472,6 +4540,15 @@ export class WorkerManager {
         occupied = record.workdir
         this.occupiedTrees.add(occupied)
       }
+      // #133: a retry worker (a NEW worker id from --retry-of) runs
+      // in its source worker's stamped tree, so every Git scope
+      // below must name that owner (`treeId`, traced through the
+      // validated retry lineage) — without it the scope verification
+      // refused the tree as an identity mismatch AFTER this task
+      // record existed, minting a fresh failure on every retry.
+      // Verification itself is unchanged: path, branch, admin dir
+      // and owner record must still reconcile exactly for that tree.
+      const treeId = this.workerTreeId(bot, worker)
       // The project's worktree setup: the owner's configured command
       // (issue #70) when set, else the repository's orca.yaml script
       // only behind the #97 trust gate (its content hash must match
@@ -4524,7 +4601,8 @@ export class WorkerManager {
             const { dir } = await verifyWorkerScope({
               home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
               worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
-              child: worker.placement === 'new-child'
+              child: worker.placement === 'new-child',
+              ...(treeId ? { treeId } : {})
             })
             if (control.interrupted) throw new Error('Worker interrupted.')
             const setup = await ensureWorktreeSetup(
@@ -4583,6 +4661,7 @@ export class WorkerManager {
             home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
             worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
             child: worker.placement === 'new-child',
+            ...(treeId ? { treeId } : {}),
             secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)
           }
         : undefined
@@ -5211,6 +5290,9 @@ export class WorkerManager {
       try {
         if (!getOrchestrationSettings().worktreeCleanupEnabled) return
         for (const bot of bots) {
+          // #133: one lineage scan per bot per sweep, shared by
+          // every resumable-failure judgement below.
+          const prepared = this.failureLineagePrepared(bot)
           for (const worker of listInstanceRecords(bot.name)) {
             if (worker.status !== 'closed' && worker.status !== 'idle') continue
             if (worker.effectivePlacement !== 'worktree' || worker.worktreeCleanedAt) {
@@ -5228,7 +5310,7 @@ export class WorkerManager {
             if (worker.status === 'idle' && items.state !== 'completed') continue
             // A failed one-shot can still own the session and partial work.
             if (items.state !== 'completed' &&
-                this.resumableFailure(bot, worker, { tasks, retries })) continue
+                this.resumableFailure(bot, worker, { tasks, retries }, prepared)) continue
             try {
               await this.maybeAutoCleanWorktree(bot, worker, last)
             } catch {
@@ -5317,9 +5399,10 @@ export class WorkerManager {
   async autoReleaseIdleWorkers(bots: BotDefinition[]): Promise<void> {
     if (!getOrchestrationSettings().workerAutoReleaseEnabled) return
     for (const bot of bots) {
+      const prepared = this.failureLineagePrepared(bot)
       for (const worker of listInstanceRecords(bot.name)) {
         if (worker.status !== 'idle' || worker.keepOpen) continue
-        if (this.liveTaskOf(bot.name, worker) || this.resumableFailure(bot, worker)) continue
+        if (this.liveTaskOf(bot.name, worker) || this.resumableFailure(bot, worker, undefined, prepared)) continue
         try {
           await this.releaseWorker(bot.name, worker.id)
         } catch {
@@ -5879,6 +5962,134 @@ export class WorkerManager {
     return records
   }
 
+  /** Every task record of a bot, oldest first (#133 lineage walks). */
+  private allTaskRecordsOf(botName: string): DispatchRecord[] {
+    const dir = dispatchesDir(botName)
+    if (!existsSync(dir)) return []
+    const records: DispatchRecord[] = []
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
+      if (record) records.push(record)
+    }
+    records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return records
+  }
+
+  /**
+   * Whether every bot item linked to this task through its retry
+   * lineage is closed (#133): the task itself, its `retryOf`
+   * ancestors (a --retry-of successor on a new worker normally
+   * carries no item link of its own) and `continuedByTaskId`
+   * predecessors, each hop validated. An unreadable ledger
+   * (`readCleanupItems` null) never proves closure.
+   */
+  /**
+   * The lineage facts one closed-item judgement needs (every
+   * dispatch record of the bot indexed, plus the item ledger
+   * facts), computed once per listing/sweep pass and shared by
+   * every candidate — rescanning all records per failed worker
+   * made worker listing grow with failed × total dispatches.
+   * `facts: null` means closure cannot be proved (ledger
+   * unreadable or empty); the judgement then keeps the failure.
+   */
+  private failureLineagePrepared(bot: BotDefinition): {
+    index: FailureLineageIndex
+    facts: FailureItemFact[] | null
+  } {
+    let items: ReturnType<typeof readCleanupItems>
+    try {
+      items = readCleanupItems(bot)
+    } catch {
+      items = null
+    }
+    const facts = items?.length ? items.map((item) => ({
+      status: item.status, question: item.question, links: item.links
+    })) : null
+    return { index: failureLineageIndex(this.allTaskRecordsOf(bot.name)), facts }
+  }
+
+  private failureClosedByLinkedItem(
+    bot: BotDefinition, task: DispatchRecord,
+    prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null }
+  ): boolean {
+    const ready = prepared ?? this.failureLineagePrepared(bot)
+    if (!ready.facts) return false
+    return failureClosedByItem(task, ready.index, ready.facts)
+  }
+
+  /**
+   * Whether a DIFFERENT worker is running on this worker's exact
+   * workdir (#133): a retry-of successor and its source share one
+   * stamped tree under two worker ids, so the same-workspace
+   * checks must look across instances, not only at this worker —
+   * otherwise a send/resume here would only fail in the
+   * launch-time occupancy check, after a doomed task record
+   * already exists.
+   */
+  private otherRunningOnWorkdir(botName: string, worker: WorkerInstance): boolean {
+    if (!worker.workdir) return false
+    return listInstanceRecords(botName).some(
+      (other) =>
+        other.id !== worker.id && other.workdir === worker.workdir && other.status === 'running'
+    )
+  }
+
+  /**
+   * The dedicated tree's owning worker id when this worker is a
+   * retry worker reusing an earlier worker's tree (#133): the
+   * workdir/branch basename names a stamped worker id other than
+   * this worker's, AND this worker's own task lineage walks back
+   * through validated retry hops to a task of that owner on this
+   * exact workdir/branch. Anything less proves nothing, so the
+   * caller falls back to the worker's own id and the Git scope
+   * verification refuses the tree as before.
+   */
+  private workerTreeId(bot: BotDefinition, worker: WorkerInstance): string | undefined {
+    if (worker.effectivePlacement !== 'worktree' || !worker.branch || !worker.workdir) return undefined
+    const treeId = basename(worker.workdir)
+    if (treeId === worker.id || !/^wk-\d{14}-[0-9a-f]{4}$/.test(treeId) ||
+        basename(worker.branch) !== treeId) return undefined
+    const seen = new Set<string>()
+    const stack = this.taskRecordsOf(bot.name, worker.id).filter((task) => task.retryOf)
+    while (stack.length > 0) {
+      const child = stack.pop()!
+      if (seen.has(child.id)) continue
+      seen.add(child.id)
+      const parent = child.retryOf ? readRecord(bot.name, child.retryOf) : null
+      if (!parent || !isLineageLink(parent, child)) continue
+      if (parent.workerId === treeId && parent.workdir === worker.workdir &&
+          parent.branch === worker.branch) return treeId
+      if (parent.retryOf && !seen.has(parent.id)) stack.push(parent)
+    }
+    return undefined
+  }
+
+  /**
+   * Whether this worker's dedicated tree cannot be reconciled at
+   * all (#133): a stamped tree id that the branch does not name,
+   * a first-party branch outside this bot's folder prefix, or a
+   * retry-reused tree whose lineage walk or owner record does
+   * not prove it. Non-dedicated shapes (plain folders, records
+   * predating the stamped naming) are not this case and keep
+   * their existing judgements. An irreconcilable worker is never
+   * a resume candidate and never reused — the refusal happens
+   * before any task record exists, so it adds no new failure;
+   * the full Git verification still runs at scope use.
+   */
+  private dedicatedTreeIrreconcilable(bot: BotDefinition, worker: WorkerInstance): boolean {
+    if (worker.effectivePlacement !== 'worktree' || !worker.branch || !worker.workdir) return false
+    const treeId = basename(worker.workdir)
+    if (!/^wk-\d{14}-[0-9a-f]{4}$/.test(treeId)) return false
+    if (basename(worker.branch) !== treeId) return true
+    if (treeId === worker.id) return worker.branch !== `manta/${bot.folder}/${treeId}`
+    const proven = this.workerTreeId(bot, worker)
+    if (!proven) return true
+    const root = worker.repoRoot ?? worker.projectPath
+    return !root ||
+      !workerTreeOwnershipOk({ root, workdir: worker.workdir, branch: worker.branch, treeId: proven })
+  }
+
   private isHomeWorker(worker: WorkerInstance, bot: BotDefinition): boolean {
     // A direct Home worker: this bot's own agent and account, started
     // by the bot itself (no parent worker). Provider-agnostic (#85):
@@ -5890,7 +6101,7 @@ export class WorkerManager {
   private resumableFailure(bot: BotDefinition, worker: WorkerInstance, history?: {
     tasks: DispatchRecord[]
     retries: Set<string>
-  }): DispatchRecord | undefined {
+  }, prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null }): DispatchRecord | undefined {
     if (worker.botId !== bot.id || worker.stopped || worker.worktreeCleanedAt ||
         worker.queuedBriefs?.length || (worker.status !== 'closed' && worker.status !== 'idle')) return
     const retries = history?.retries ?? new Set<string>()
@@ -5905,13 +6116,22 @@ export class WorkerManager {
         last.projectPath !== worker.projectPath || last.workdir !== worker.workdir ||
         last.effectivePlacement !== worker.effectivePlacement || last.branch !== worker.branch ||
         this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) return
+    // #133: a failure of a completed/canceled item (linked directly
+    // or through the retry chain) and a failure on an irreconcilable
+    // dedicated tree are history, not resume candidates. Records
+    // and history cards are untouched either way.
+    if (this.dedicatedTreeIrreconcilable(bot, worker)) return
+    if (this.failureClosedByLinkedItem(bot, last, prepared)) return
     return last
   }
 
-  private toWorkerSummary(worker: WorkerInstance, owner?: BotDefinition | null): WorkerSummary {
+  private toWorkerSummary(
+    worker: WorkerInstance, owner?: BotDefinition | null,
+    prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null }
+  ): WorkerSummary {
     const retries = new Set<string>()
     const tasks = this.taskRecordsOf(worker.botName, worker.id, retries)
-    const resumableTaskId = owner ? this.resumableFailure(owner, worker, { tasks, retries })?.id : undefined
+    const resumableTaskId = owner ? this.resumableFailure(owner, worker, { tasks, retries }, prepared)?.id : undefined
     const last = tasks[tasks.length - 1]
     const run = last?.status === 'running' ? this.liveRuns.get(this.key(worker.botName, last.id)) : undefined
     let approvalMode: WorkerSummary['approvalMode'] = run?.agent === 'codex' ? {
@@ -6023,6 +6243,20 @@ export class WorkerManager {
         next: startNew
       }
     }
+    // #133: a dedicated tree whose stamped identity cannot be
+    // reconciled through a validated retry lineage and the owner
+    // record is not reusable — say so here (send refuses the same
+    // way before creating any task) instead of offering a reuse
+    // that can only fail in Git scope verification.
+    if (owner && this.dedicatedTreeIrreconcilable(owner, worker)) {
+      return {
+        state: 'unavailable',
+        reusable: false,
+        sessionContext: 'none',
+        reason: `its dedicated worktree identity cannot be verified (workdir ${worker.workdir}, branch ${worker.branch}); the same workspace cannot be reused`,
+        next: startNew
+      }
+    }
     return {
       state: 'reusable',
       reusable: true,
@@ -6044,14 +6278,22 @@ export class WorkerManager {
   listWorkers(botName: string): WorkerSummary[] {
     this.settleStaleTasks(botName)
     const owner = getBot(botName)
+    const instances = listInstanceRecords(botName)
+    // #133: the closed-item lineage facts are computed once for
+    // the whole listing (only when a closed/idle worker could be
+    // a resume candidate) instead of rescanning every dispatch
+    // record and the item ledger per failed worker.
+    const prepared = owner && instances.some((w) => w.status === 'closed' || w.status === 'idle')
+      ? this.failureLineagePrepared(owner)
+      : undefined
     const summaries: WorkerSummary[] = []
-    for (const worker of listInstanceRecords(botName)) {
+    for (const worker of instances) {
       if (worker.botId && owner && worker.botId !== owner.id) continue
       if (worker.status === 'running' && !this.liveTaskOf(botName, worker)) {
         worker.status = worker.oneShot ? 'closed' : 'idle'
         writeInstance(worker)
       }
-      summaries.push(this.toWorkerSummary(worker, owner))
+      summaries.push(this.toWorkerSummary(worker, owner, prepared))
     }
     // Corrupt instance files surface as closed markers, like corrupt
     // dispatch records do in listDispatches — never silently dropped.

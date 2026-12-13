@@ -69,6 +69,39 @@ test('bulk snapshot covers the open roster only, counts live asks and running el
 })
 
 
+test('completed/canceled linked items leave the dock through the retry lineage (#133)',()=>{
+  const item = (status, refs, extra={}) => ({status, links:refs.map(ref=>({kind:'dispatch',ref})), ...extra})
+  const withItems = (tasks, items) =>
+    [...dockFailures('bot',[worker],tasks,()=>false,Date.now(),items).values()].flat()
+  // Direct link: done and canceled both close the case; the failure
+  // record itself stays in history untouched.
+  for (const status of ['done','canceled']) {
+    assert.equal(withItems([old],[item(status,['old'])]).length,0,status)
+  }
+  // Open evidence keeps the failure: working, a waiting question on a
+  // done item, an unreadable ledger (null) and no link at all.
+  assert.equal(withItems([old],[item('working',['old'])]).length,1)
+  assert.equal(withItems([old],[item('done',['old'],{question:{text:'次は？'}})]).length,1)
+  assert.equal(withItems([old],null).length,1)
+  assert.equal(withItems([old],[]).length,1)
+  assert.equal(withItems([old],[item('done',['unrelated'])]).length,1)
+  // A successor with no link of its own resolves through its retry
+  // chain to the original task's closed item (two hops included) —
+  // the re-failed successor is history too, not a fresh card.
+  const second = task('second',{retryOf:'old'})
+  assert.equal(withItems([old,second],[item('done',['old'])]).length,0)
+  const third = task('third',{retryOf:'second'})
+  assert.equal(withItems([old,second,third],[item('done',['old'])]).length,0)
+  // A hop that cannot be proven (different project) stops the walk:
+  // the failure stays visible instead of being silently dropped.
+  assert.equal(withItems([old,{...second,projectPath:'/other'}],[item('done',['old'])]).length,1)
+  // Mixed ledger: only the closed case's failure leaves.
+  const other = task('otherfail')
+  assert.deepEqual(
+    withItems([old,other],[item('done',['old']),item('working',['otherfail'])]).map(row=>row.failure.taskId),
+    ['otherfail'])
+})
+
 test('four hours is exclusive and measured from settlement, not launch',()=>{
   const windowMs=4*60*60*1000
   const tasks=[windowMs+1,windowMs,windowMs-1].map((age,i)=>
