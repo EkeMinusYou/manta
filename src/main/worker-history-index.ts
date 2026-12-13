@@ -325,6 +325,10 @@ function isIndexableRecord(value: unknown): value is WorkerHistoryRecordLike {
   const r = value as Record<string, unknown>
   return (
     typeof r['id'] === 'string' &&
+    // Mirror isDispatchRecord: a non-string botId is not a record
+    // the JSON side can read either, so it must not be accepted
+    // here under any scope matching.
+    (r['botId'] === undefined || typeof r['botId'] === 'string') &&
     typeof r['botName'] === 'string' &&
     typeof r['task'] === 'string' &&
     typeof r['status'] === 'string' &&

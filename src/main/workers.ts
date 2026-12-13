@@ -6026,20 +6026,45 @@ export class WorkerManager {
     // and taskRecordsOf feeds send/resume/dedup decisions, not just
     // display. Any doubt falls back to the JSON scan in the caller.
     if (!index.verifySnapshotSync()) return null
+    // The index is stricter than the JSON reader (filename/id match,
+    // parseable createdAt): records the JSON scan accepts but the
+    // index tracks as corrupt would silently vanish here, retryOf
+    // included. Any corrupt row at all therefore sends decision
+    // reads back to the JSON scan. (verifySnapshotSync counts
+    // corrupt files as matching, which is why this gate lives here
+    // and not in the snapshot check.)
+    const corruptIds = index.corruptIds()
+    if (!corruptIds || corruptIds.length > 0) return null
     const rows = index.listMetadata({ workerId })
     if (!rows) return null
+    // Collect retryOf values locally first: the caller's set is only
+    // touched once every hydration below has been verified, so a
+    // fallback can never leave index values mixed into it.
+    let retryOfValues: string[] | null = null
     if (retries) {
-      const retryOfValues = index.retryOfValues()
+      retryOfValues = index.retryOfValues()
       if (!retryOfValues) return null
-      for (const value of retryOfValues) retries.add(value)
     }
     const records: DispatchRecord[] = []
     for (const row of rows) {
       const record = readRecord(botName, row.id)
-      // Index rows name candidates only; the workerId recheck keeps
-      // a hand-edited record from being attributed to the wrong
-      // worker, matching the scan's own filter.
-      if (record && record.workerId === workerId) records.push(record)
+      // Index rows name candidates only. A re-read that disagrees
+      // with its row (missing, wrong worker, changed identity or
+      // timestamps) is a mismatch: abandon the index path entirely
+      // rather than guess which copy decides.
+      if (
+        !record ||
+        record.id !== row.id ||
+        record.workerId !== workerId ||
+        record.createdAt !== row.createdAt ||
+        record.status !== row.status
+      ) {
+        return null
+      }
+      records.push(record)
+    }
+    if (retries && retryOfValues) {
+      for (const value of retryOfValues) retries.add(value)
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     return records

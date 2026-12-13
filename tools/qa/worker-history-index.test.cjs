@@ -380,13 +380,16 @@ test('only regular files with matching id and valid shape are indexed; the rest 
   const shapeless = fixtureRecord({ id: 'bad2', botId: 'bot-i', botName: 'iota' })
   delete shapeless.task
   recordFile(dir, shapeless)
+  // botId of a non-string type: the JSON reader rejects it too
+  // (isDispatchRecord), so the index must not accept it either.
+  recordFile(dir, fixtureRecord({ id: 'badbot3', botId: 12345, botName: 'iota' }))
 
   const index = getWorkerHistoryIndex(scope)
   const stats = await index.ensureBuilt()
   assert.equal(stats.ok, true)
   assert.equal(index.count(), 1)
   assert.deepEqual(index.listMetadata().map((r) => r.id), ['i1'])
-  assert.deepEqual(index.corruptIds(), ['bad2', 'mismatch'])
+  assert.deepEqual(index.corruptIds(), ['bad2', 'badbot3', 'mismatch'])
 })
 
 test('recreated bot on the same folder: scope change discards the connection and the old rows', async () => {
