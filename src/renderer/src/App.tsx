@@ -258,7 +258,12 @@ import { resolveNewBotAgent } from '@shared/bot-agent-default'
 import { resolveBotDefaultPermission } from '@shared/bot-permission-default'
 import { workerLimitBounds, type WorkerLimit } from '@shared/worker-limits'
 import { selectedWorker } from '@shared/worker-default'
-import { moveWorkerBy, moveWorkerToIndex, workerNameTaken } from '@shared/worker-list'
+import {
+  moveWorkerBy,
+  moveWorkerToInsertIndex,
+  workerInsertIndexAt,
+  workerNameTaken
+} from '@shared/worker-list'
 import {
   isExpressionPrecheckError,
   scheduleExpressionShape
@@ -1365,6 +1370,99 @@ function WorkerDock(props: {
         />
       </button>
     </div>
+  )
+}
+
+/**
+ * The registered-worker row's reorder grip (Orca's
+ * sortable-account-rows shape): one focusable handle that starts
+ * the drag and, on click or keyboard, opens a small menu with the
+ * same move-up/move-down operations; ArrowUp/ArrowDown on the
+ * handle (or inside the menu) steps the row directly. The drag
+ * itself is HTML5 DnD on the button, so the row's dragover/drop
+ * handlers own the insertion line and the save-on-drop.
+ */
+function WorkerReorderHandle(props: {
+  name: string
+  disabled: boolean
+  moveUp: boolean
+  moveDown: boolean
+  onMove: (delta: -1 | 1) => void
+  onDragStart: (event: React.DragEvent<HTMLButtonElement>) => void
+  onDragEnd: () => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const move = (delta: -1 | 1): void => {
+    setOpen(false)
+    props.onMove(delta)
+  }
+  const step = (key: string): boolean => {
+    if (props.disabled) return false
+    if (key === 'ArrowUp' && props.moveUp) {
+      move(-1)
+      return true
+    }
+    if (key === 'ArrowDown' && props.moveDown) {
+      move(1)
+      return true
+    }
+    return false
+  }
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          draggable={!props.disabled}
+          disabled={props.disabled}
+          data-worker-drag-handle={props.name}
+          aria-label={translate('{name}を並べ替え', { name: props.name })}
+          aria-keyshortcuts="ArrowUp ArrowDown"
+          title={translate('ドラッグして並べ替え')}
+          onDragStart={(event) => {
+            setOpen(false)
+            props.onDragStart(event)
+          }}
+          onDragEnd={props.onDragEnd}
+          onKeyDown={(event) => {
+            if (step(event.key)) event.preventDefault()
+          }}
+          className={cn(
+            'flex size-6 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground opacity-60 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none group-hover/worker-row:opacity-100 active:cursor-grabbing',
+            open && 'opacity-100'
+          )}
+        >
+          <GripVertical className="size-3.5" aria-hidden="true" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        sideOffset={4}
+        className="w-44 p-1"
+        onKeyDown={(event) => {
+          if (step(event.key)) event.preventDefault()
+        }}
+      >
+        <button
+          type="button"
+          disabled={props.disabled || !props.moveUp}
+          aria-label={translate('{name}を上へ移動', { name: props.name })}
+          onClick={() => move(-1)}
+          className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+        >
+          {translate('上へ移動')}
+        </button>
+        <button
+          type="button"
+          disabled={props.disabled || !props.moveDown}
+          aria-label={translate('{name}を下へ移動', { name: props.name })}
+          onClick={() => move(1)}
+          className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+        >
+          {translate('下へ移動')}
+        </button>
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -20548,7 +20646,12 @@ export default function App(): React.JSX.Element {
   const [workerSaving, setWorkerSaving] = useState(false)
   const [workerReordering, setWorkerReordering] = useState(false)
   const [dragWorkerName, setDragWorkerName] = useState<string | null>(null)
-  const [workerDropName, setWorkerDropName] = useState<string | null>(null)
+  const [workerDropIndex, setWorkerDropIndex] = useState<number | null>(null)
+  // Synchronous mirror of dragWorkerName for the dragover/drop
+  // handlers: the first dragover of a fast drag can fire before
+  // React flushes the dragstart state update, and gating
+  // preventDefault on the state alone would swallow the drop.
+  const dragWorkerNameRef = useRef<string | null>(null)
   const workerFormRef = useRef<HTMLDivElement>(null)
 
   /**
@@ -24712,8 +24815,9 @@ export default function App(): React.JSX.Element {
   }
 
   /**
-   * Persist a new definition order (the keyboard move buttons and
-   * drag-and-drop share this path): the array order is the stored
+   * Persist a new definition order (the grip's keyboard menu /
+   * arrow-key steps and drag-and-drop share this path): the array
+   * order is the stored
    * order, so saving the reordered list through setBotWorkers is
    * what the settings list, the owner's dispatch picker and the
    * bot's delegation prompt all read back. Names are untouched, so
@@ -27285,38 +27389,90 @@ export default function App(): React.JSX.Element {
         {current.workers.map((worker, workerIndex) => {
           const detail = `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`
           const busy = workerSaving || workerReordering
+          const dragIndex = dragWorkerName
+            ? current.workers.findIndex((entry) => entry.name === dragWorkerName)
+            : -1
+          const insertionChangesOrder =
+            dragIndex >= 0 &&
+            workerDropIndex !== null &&
+            (workerDropIndex > dragIndex ? workerDropIndex - 1 : workerDropIndex) !==
+              dragIndex
+          const showInsertionBefore =
+            insertionChangesOrder && workerDropIndex === workerIndex
+          const showInsertionAfterEnd =
+            insertionChangesOrder &&
+            workerDropIndex === current.workers.length &&
+            workerIndex === current.workers.length - 1
+          const insertIndexAt = (event: React.DragEvent<HTMLDivElement>): number => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            return workerInsertIndexAt(workerIndex, event.clientY, rect.top, rect.height)
+          }
           return (
             <div
               key={worker.name}
               data-inset-row=""
               data-worker-row={worker.name}
               onDragOver={(event) => {
-                if (!dragWorkerName || dragWorkerName === worker.name) return
+                if (!dragWorkerNameRef.current && !dragWorkerName) return
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'
-                setWorkerDropName(worker.name)
+                setWorkerDropIndex(insertIndexAt(event))
               }}
-              onDragLeave={() => {
-                setWorkerDropName((prev) => (prev === worker.name ? null : prev))
+              onDragLeave={(event) => {
+                if (
+                  event.relatedTarget instanceof Node &&
+                  event.currentTarget.contains(event.relatedTarget)
+                ) {
+                  return
+                }
+                setWorkerDropIndex(null)
               }}
               onDrop={(event) => {
                 event.preventDefault()
                 const dragged =
-                  dragWorkerName || event.dataTransfer.getData('text/plain')
+                  dragWorkerNameRef.current ||
+                  dragWorkerName ||
+                  event.dataTransfer.getData('text/plain')
+                const insertIndex = insertIndexAt(event)
+                dragWorkerNameRef.current = null
                 setDragWorkerName(null)
-                setWorkerDropName(null)
-                if (dragged && dragged !== worker.name) {
-                  void persistWorkerOrder(
-                    moveWorkerToIndex(current.workers, dragged, workerIndex)
+                setWorkerDropIndex(null)
+                if (!dragged) return
+                const nextWorkers = moveWorkerToInsertIndex(
+                  current.workers,
+                  dragged,
+                  insertIndex
+                )
+                if (
+                  nextWorkers.every(
+                    (entry, index) => entry.name === current.workers[index].name
                   )
+                ) {
+                  return
                 }
+                void persistWorkerOrder(nextWorkers)
               }}
-              className={cn(
-                workerDropName === worker.name &&
-                  dragWorkerName !== worker.name &&
-                  'bg-accent/60'
-              )}
+              // Hit-testing stays on the row itself (buttons aside):
+              // a fast flick can release before dragover reaches a
+              // deep child element, which would swallow the drop.
+              className="group/worker-row relative [&_*]:pointer-events-none [&_button]:pointer-events-auto"
             >
+              {(showInsertionBefore || showInsertionAfterEnd) && (
+                <div
+                  aria-hidden="true"
+                  data-worker-drop-indicator=""
+                  className={cn(
+                    'pointer-events-none absolute inset-x-3 z-10 flex h-3 items-center',
+                    showInsertionBefore
+                      ? 'top-0 -translate-y-[calc(50%-2px)]'
+                      : 'bottom-0 translate-y-[calc(50%-2px)]'
+                  )}
+                >
+                  <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                  <span className="h-0.5 flex-1 rounded-full bg-primary" />
+                  <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                </div>
+              )}
               <SettingsInsetRow
                 title={
                   <span className="flex items-center gap-2">
@@ -27332,45 +27488,24 @@ export default function App(): React.JSX.Element {
                 detail={<span title={detail}>{detail}</span>}
                 end={
                   <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                    <span
-                      draggable={!busy}
-                      data-worker-drag-handle={worker.name}
-                      title={translate('ドラッグして並べ替え')}
+                    <WorkerReorderHandle
+                      name={worker.name}
+                      disabled={busy}
+                      moveUp={workerIndex > 0}
+                      moveDown={workerIndex < current.workers.length - 1}
+                      onMove={(delta) => moveWorker(worker.name, delta)}
                       onDragStart={(event) => {
+                        dragWorkerNameRef.current = worker.name
                         setDragWorkerName(worker.name)
                         event.dataTransfer.setData('text/plain', worker.name)
                         event.dataTransfer.effectAllowed = 'move'
                       }}
                       onDragEnd={() => {
+                        dragWorkerNameRef.current = null
                         setDragWorkerName(null)
-                        setWorkerDropName(null)
+                        setWorkerDropIndex(null)
                       }}
-                      className="flex size-6 cursor-grab items-center justify-center rounded-md text-muted-foreground active:cursor-grabbing"
-                    >
-                      <GripVertical className="size-3.5" />
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-muted-foreground"
-                      aria-label={translate('{name}を上へ移動', { name: worker.name })}
-                      title={translate('上へ移動')}
-                      disabled={busy || workerIndex === 0}
-                      onClick={() => moveWorker(worker.name, -1)}
-                    >
-                      <ArrowUp className="size-3" />
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-muted-foreground"
-                      aria-label={translate('{name}を下へ移動', { name: worker.name })}
-                      title={translate('下へ移動')}
-                      disabled={busy || workerIndex === current.workers.length - 1}
-                      onClick={() => moveWorker(worker.name, 1)}
-                    >
-                      <ArrowDown className="size-3" />
-                    </Button>
+                    />
                     <Button
                       size="xs"
                       variant="secondary"

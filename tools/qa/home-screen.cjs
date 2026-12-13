@@ -100,6 +100,7 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
       return {models,source:'live',efforts:[]}
     },
     setBotWorkers:async(_,workers)=>{
+      if(window.failSetBotWorkers)throw new Error('保存に失敗しました（検証用）')
       bot.workers=workers
       if(!workers.some(w=>w.name===bot.defaultWorker))bot.defaultWorker=null
     },
@@ -810,18 +811,50 @@ async function approvalAndSettings({open,shot,getPage}){
  assert.equal(await explicitRow.getByRole('combobox').count(),0)
  assert.equal(await explicitRow.getByText(/機密情報/).count(),0)
  assert.match(await explicitRow.innerText(),/Full access/)
- // Keyboard reorder persists the array order; the default stays put.
- await button(explicitRow,'explicitを上へ移動').click()
+ // No always-visible move buttons: reorder runs through the grip
+ // (its menu, or ArrowUp/ArrowDown on the handle) and drag-and-drop.
+ assert.equal(await explicitRow.getByRole('button',{name:'explicitを上へ移動',exact:true}).count(),0)
+ await button(explicitRow,'explicitを並べ替え').click()
+ await button(p,'explicitを上へ移動').click()
  await p.waitForFunction(()=>[...document.querySelectorAll('[data-worker-row]')].map(e=>e.dataset.workerRow).join(',')==='reader,explicit,toolkit')
+ await workers.locator('[data-worker-drag-handle="toolkit"]').focus()
+ await p.keyboard.press('ArrowUp')
+ await p.waitForFunction(()=>[...document.querySelectorAll('[data-worker-row]')].map(e=>e.dataset.workerRow).join(',')==='reader,toolkit,explicit')
+ const savedWorkerOrders=()=>p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').length)
  // Drag reorder through the grip handle lands on the same path.
  await workers.locator('[data-worker-drag-handle="toolkit"]').evaluate(el=>{el.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:new DataTransfer()}))})
  await wait()
- await workers.locator('[data-worker-row="reader"]').evaluate(el=>{el.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:new DataTransfer()}));el.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:new DataTransfer()}))})
+ await workers.locator('[data-worker-row="reader"]').evaluate(el=>{
+   const rect=el.getBoundingClientRect()
+   const init={bubbles:true,cancelable:true,clientY:rect.top+rect.height/4,dataTransfer:new DataTransfer()}
+   el.dispatchEvent(new DragEvent('dragover',init))
+   el.dispatchEvent(new DragEvent('drop',init))
+ })
  await p.waitForFunction(()=>[...document.querySelectorAll('[data-worker-row]')].map(e=>e.dataset.workerRow).join(',')==='toolkit,reader,explicit')
  assert.deepEqual((await p.evaluate(()=>window.calls.filter(c=>c[0]==='setBotWorkers').at(-1)[2])).map(w=>w.name),['toolkit','reader','explicit'])
  assert.equal(await workers.locator('[data-worker-row="toolkit"]').getByText('デフォルト',{exact:true}).count(),1)
  await explicitRow.scrollIntoViewIfNeeded()
  await shot('go-reordered-workers')
+ const savesBeforeCancel=await savedWorkerOrders()
+ await workers.locator('[data-worker-drag-handle="reader"]').evaluate(el=>{el.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:new DataTransfer()}))})
+ await wait()
+ await workers.locator('[data-worker-row="explicit"]').evaluate(el=>{
+   const rect=el.getBoundingClientRect()
+   el.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,clientY:rect.bottom-rect.height/4,dataTransfer:new DataTransfer()}))
+ })
+ await workers.locator('[data-worker-row="explicit"] [data-worker-drop-indicator]').waitFor()
+ assert.equal(await savedWorkerOrders(),savesBeforeCancel)
+ await workers.locator('[data-worker-drag-handle="reader"]').evaluate(el=>{el.dispatchEvent(new DragEvent('dragend',{bubbles:true,cancelable:true}))})
+ await wait()
+ assert.equal(await savedWorkerOrders(),savesBeforeCancel)
+ assert.equal(await p.evaluate(()=>[...document.querySelectorAll('[data-worker-row]')].map(e=>e.dataset.workerRow).join(',')),'toolkit,reader,explicit')
+ await p.evaluate(()=>{window.failSetBotWorkers=true})
+ await button(workers.locator('[data-worker-row="toolkit"]'),'toolkitを並べ替え').click()
+ await button(p,'toolkitを下へ移動').click()
+ await p.getByText('保存に失敗しました（検証用）',{exact:true}).waitFor({state:'attached'})
+ await wait()
+ assert.equal(await p.evaluate(()=>[...document.querySelectorAll('[data-worker-row]')].map(e=>e.dataset.workerRow).join(',')),'toolkit,reader,explicit')
+ await p.evaluate(()=>{window.failSetBotWorkers=false})
  // Cancel discards the edit in flight; nothing is saved.
  await button(workers.locator('[data-worker-row="reader"]'),'編集').click()
  await workers.locator('[data-worker-form-mode="edit"]').waitFor()

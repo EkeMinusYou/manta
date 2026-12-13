@@ -8,6 +8,8 @@ const load = require('jiti').createJiti(__filename, { fsCache: false })
 const {
   moveWorkerBy,
   moveWorkerToIndex,
+  moveWorkerToInsertIndex,
+  workerInsertIndexAt,
   workerNameTaken
 } = load('../../src/shared/worker-list.ts')
 const { selectedWorker } = load('../../src/shared/worker-default.ts')
@@ -27,6 +29,29 @@ test('keyboard and drag reorder share one array-order rule', () => {
   assert.deepEqual(names(moveWorkerToIndex(workers, 'writer', 0)), ['writer', 'reader', 'reviewer'])
   assert.deepEqual(names(moveWorkerToIndex(workers, 'reader', 99)), ['reviewer', 'writer', 'reader'])
   assert.deepEqual(names(workers), ['reader', 'reviewer', 'writer'])
+})
+
+test('the pointer selects an insertion boundary by row half', () => {
+  assert.equal(workerInsertIndexAt(0, 100, 100, 40), 0)
+  assert.equal(workerInsertIndexAt(1, 119, 100, 40), 1)
+  assert.equal(workerInsertIndexAt(1, 120, 100, 40), 2)
+  assert.equal(workerInsertIndexAt(2, 139, 100, 40), 3)
+  assert.equal(workerInsertIndexAt(2, 999, 100, 40), 3)
+})
+
+test('insertion-boundary moves land where the line was drawn, own edges are no-ops', () => {
+  const workers = named('reader', 'reviewer', 'writer')
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'writer', 0)), ['writer', 'reader', 'reviewer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'reader', 3)), ['reviewer', 'writer', 'reader'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'reader', 2)), ['reviewer', 'reader', 'writer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'writer', 1)), ['reader', 'writer', 'reviewer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'reviewer', 1)), ['reader', 'reviewer', 'writer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'reviewer', 2)), ['reader', 'reviewer', 'writer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'writer', -5)), ['writer', 'reader', 'reviewer'])
+  assert.deepEqual(names(moveWorkerToInsertIndex(workers, 'missing', 1)), ['reader', 'reviewer', 'writer'])
+  assert.deepEqual(names(workers), ['reader', 'reviewer', 'writer'])
+  const full = workers.map((w, i) => ({ ...w, model: `m${i}` }))
+  assert.deepEqual(moveWorkerToInsertIndex(full, 'writer', 0)[0], { name: 'writer', model: 'm2' })
 })
 
 test('moving and renaming keep the default designation reachable, Bot inheritance untouched', () => {
