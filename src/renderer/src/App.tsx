@@ -460,8 +460,18 @@ import {
   useComposerDraftPresence
 } from '@renderer/lib/use-composer-draft'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
+import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
 import { commandPreview } from './lib/command-preview'
 import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
+import {
+  foldTranscriptToolRuns,
+  mainConversationToolRunScope,
+  toolRunEffectiveOpen,
+  toolRunSpans,
+  toolRunSummary,
+  withToolRunOpen,
+  type ToolActivityDisplay
+} from './lib/tool-run-fold'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -676,6 +686,21 @@ export type ChatItem =
     }
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
+
+/** Tool-row test for the tool-run fold (#124, lib/tool-run-fold). */
+function isToolChatItem(item: ChatItem): item is ToolItem {
+  return item.kind === 'tool'
+}
+
+/** Empty assistant rows render nothing and never split a tool run. */
+function isEmptyAssistantChatItem(item: ChatItem): boolean {
+  return (
+    item.kind === 'message' &&
+    item.role === 'assistant' &&
+    !item.text.trim() &&
+    !item.scheduleResult
+  )
+}
 
 function systemItem(text: string, tone?: 'error'): ChatItem {
   return {
@@ -4760,8 +4785,11 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
 /**
  * A run of consecutive tool rows folded into one (batch F, Orca's
  * NativeChatToolRun): the header counts the run and its state; the
- * rows themselves sit behind the toggle. A run with anything still
- * running defaults open; a settled run defaults closed.
+ * rows themselves sit behind the toggle. Since #124 a run always
+ * starts closed — running or settled, live or history — and only
+ * the owner's toggle opens it; the header names the count and any
+ * running/failed calls so the closed state still reads at a glance.
+ * Closed, the rows (and their detail) do not render at all.
  */
 function ToolRun(props: {
   items: ToolItem[]
@@ -4769,14 +4797,18 @@ function ToolRun(props: {
   onToggleRun: () => void
   onToggleItem: (id: string) => void
 }): React.JSX.Element {
-  const running = props.items.some((item) => item.state === 'running')
-  const failed = props.items.some((item) => item.state === 'failed')
+  const summary = toolRunSummary(props.items)
+  const running = summary.running > 0
+  const failed = summary.failed > 0
+  const bodyId = useId()
   return (
     <div className="tool-run">
       <button
         type="button"
         className="tool-run-head flex min-h-6.5 w-full items-center gap-2 rounded-md text-left font-sans text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
         onClick={props.onToggleRun}
+        aria-expanded={props.open}
+        aria-controls={bodyId}
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Wrench
@@ -4793,7 +4825,17 @@ function ToolRun(props: {
           )}
         </span>
         <span className="shrink-0 font-medium text-chat-foreground-faint">
-          {translate('ツール')}{props.items.length} {translate('件')}</span>
+          {translate('ツール')}{summary.count} {translate('件')}</span>
+        {running && (
+          <span className="shrink-0 text-chat-foreground-faint">
+            {translate('実行中 {count} 件', { count: summary.running })}
+          </span>
+        )}
+        {failed && (
+          <span className="shrink-0 text-destructive">
+            {translate('失敗 {count} 件', { count: summary.failed })}
+          </span>
+        )}
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
           {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
         </span>
@@ -4804,7 +4846,7 @@ function ToolRun(props: {
         )}
       </button>
       {props.open && (
-        <div className="mt-0.5 flex flex-col gap-5">
+        <div id={bodyId} className="mt-0.5 flex flex-col gap-5">
           {props.items.map((item) => (
             <ToolRow
               key={item.id}
@@ -13751,6 +13793,17 @@ function ApprovalCard(props: {
 function SideChatTranscript(props: {
   items: ChatItem[]
   onToggleTool: (id: string) => void
+  /**
+   * Tool-run folds (#124): the App-owned toggle state (scoped by this
+   * conversation at the call site) or, absent, a local one. Runs
+   * start closed exactly like the home transcript's; the callback
+   * receives the run's next effective state (find-forced opens
+   * included); find opens the current hit's run over the recorded
+   * fold without rewriting it (the turns' unfoldedForFind rule).
+   */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** Set a message as this chat's reply target (batch AM). */
   onReply?: (item: ChatItem) => void
   /** The memory receipt's open-memory action (batch AS). */
@@ -13787,6 +13840,28 @@ function SideChatTranscript(props: {
   const turnGrouping = groupTurnRows(props.items)
   const turnExpanded = (group: TurnGroup): boolean =>
     props.findOpen === true || (props.expandedTurns?.has(group.turnId) ?? false)
+  // #124: consecutive tool calls fold into one closed run, as in the
+  // home transcript. The spans keep raw row indices, so the find
+  // bar's current row and the turn grouping above stay aligned; a
+  // find hit inside a run highlights the run's header instead.
+  const behavior = useContext(ChatBehaviorContext)
+  const spans = toolRunSpans(
+    props.items,
+    behavior.turnActivityDisplay as ToolActivityDisplay,
+    isToolChatItem,
+    isEmptyAssistantChatItem
+  )
+  const [localToolRunOpen, setLocalToolRunOpen] = useState<Record<string, boolean>>({})
+  const runScope = props.toolRunScope ?? `side:${props.turnBot?.name ?? ''}`
+  const runOpenState = props.toolRunOpen ?? localToolRunOpen
+  const toggleRun = (runItems: ToolItem[], defaultOpen: boolean): void => {
+    const next = !toolRunEffectiveOpen(runOpenState, runScope, runItems, defaultOpen)
+    if (props.onToggleToolRun) {
+      props.onToggleToolRun(runItems, next)
+    } else {
+      setLocalToolRunOpen((prev) => withToolRunOpen(prev, runScope, runItems, next))
+    }
+  }
   return (
     <>
       {props.items.map((item, index) => {
@@ -13805,6 +13880,39 @@ function SideChatTranscript(props: {
           return null
         }
         if (item.kind === 'tool') {
+          // #124: rows a run's header already represents render
+          // nothing themselves (and 'hidden' renders no tool rows).
+          if (spans.covered.has(index)) return null
+          const span = spans.runsByStart.get(index)
+          if (span) {
+            const runFindCurrent =
+              props.findCurrentRow != null &&
+              span.indices.includes(props.findCurrentRow)
+            return (
+              <div
+                key={`run-${span.items[0]?.id ?? index}`}
+                data-find-current={runFindCurrent || undefined}
+                className={findRowClass(runFindCurrent)}
+              >
+                <ToolRun
+                  items={span.items}
+                  open={toolRunEffectiveOpen(
+                    runOpenState,
+                    runScope,
+                    span.items,
+                    // #124 follow-up: open for the find bar's current
+                    // hit (its raw index lies inside this span);
+                    // over the recorded fold, without rewriting it.
+                    props.findOpen === true && runFindCurrent === true
+                  )}
+                  onToggleRun={() =>
+                    toggleRun(span.items, props.findOpen === true && runFindCurrent === true)
+                  }
+                  onToggleItem={(id) => props.onToggleTool(id)}
+                />
+              </div>
+            )
+          }
           return (
             <div
               key={item.id}
@@ -15621,6 +15729,10 @@ function SideChatView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
   onToggleTool: (id: string) => void
+  /** Tool-run folds (#124): App-owned toggle state, scoped by the caller. */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** The memory receipt's open-memory action (batch AS). */
   onOpenMemory: () => void
   /** The tidy-up line's review action (batch AS). */
@@ -15827,6 +15939,9 @@ function SideChatView(props: {
             <SideChatTranscript
               items={props.items}
               onToggleTool={props.onToggleTool}
+              toolRunScope={props.toolRunScope}
+              toolRunOpen={props.toolRunOpen}
+              onToggleToolRun={props.onToggleToolRun}
               onOpenMemory={props.onOpenMemory}
               onOpenTidyReview={props.onOpenTidyReview}
               turnBot={{
@@ -21365,11 +21480,10 @@ export default function App(): React.JSX.Element {
   /** The main composer backdrop's inner box (batch AM): scroll sync
    *  is imperative, no re-render per scroll frame. */
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
-  /** The queue row being edited in place, and its working text. */
   // #127: only the edited row's id lives here; its text is local
   // to QueuedEditForm, so editing never re-renders the shell.
   const [queueEdit, setQueueEdit] = useState<{ id: string } | null>(null)
-  /** Grouped tool runs the owner toggled, by first item id. */
+  /** Grouped tool runs the owner toggled, by conversation-scoped first item id (#124). */
   const [toolRunOpen, setToolRunOpen] = useState<Record<string, boolean>>({})
   /**
    * Settled turns the owner opened (batch BJ): turn ids whose detail
@@ -21791,6 +21905,16 @@ export default function App(): React.JSX.Element {
     Record<string, { text: string; at: number }>
   >({})
   const streamTextRef = useRef<Record<string, string>>({})
+  /**
+   * Streaming-text pacing (#125): provider text deltas coalesce per
+   * conversation before they touch display state, so a long reply
+   * costs one transcript append (and one last-bubble Markdown parse)
+   * per flush window instead of per delta. Display-only — the
+   * journal, event order and turn boundaries are unchanged; the
+   * session-event handler flushes ahead of every boundary event.
+   */
+  const [streamCoalescer] = useState(() => createStreamTextCoalescer())
+  useEffect(() => () => streamCoalescer.dispose(), [streamCoalescer])
   /** Deny feedback being written on an approval card, by request id. */
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
   /** The right Bot panel's active tab. */
@@ -22261,7 +22385,11 @@ export default function App(): React.JSX.Element {
         }
         if (history.length > 0) {
           setMessages((prev) => {
-            if ((prev[bot.name] ?? []).length > 0) return prev
+            // Coalesced stream text not yet flushed (#125) counts as
+            // live messages: replacing with the journal here would
+            // merge the in-flight segment into the journal's last
+            // row when its flush lands.
+            if ((prev[bot.name] ?? []).length > 0 || streamCoalescer.hasPending(bot.name)) return prev
             const items = journalToChatItems(history)
             return { ...prev, [bot.name]: items }
           })
@@ -22627,7 +22755,11 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
-      setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // Text deltas set last-activity from their coalesced flush
+      // (#125); every other event keeps the per-event stamp.
+      if (event.type !== 'text') {
+        setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      }
       // A settled turn's context usage (batch BN-6): stored per
       // conversation for the composer ring; nothing renders from
       // the event itself.
@@ -22654,12 +22786,37 @@ export default function App(): React.JSX.Element {
         })
         return
       }
+      // Streaming-text pacing for side chats (#125): deltas coalesce
+      // per chat into one display append per flush window; every
+      // non-text event for the chat flushes pending text first, so
+      // event order and turn boundaries are unchanged.
+      if (event.chatId) {
+        const streamKey = `${botName}\n${event.chatId}`
+        if (event.type === 'text') {
+          streamCoalescer.push(streamKey, event.text, (_key, text) => {
+            setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+            setChatMessages((prev) => {
+              const list = [...(prev[streamKey] ?? [])]
+              const last = list[list.length - 1]
+              if (last && last.kind === 'message' && last.role === 'assistant') {
+                list[list.length - 1] = { ...last, text: last.text + text }
+              } else {
+                list.push({ kind: 'message', role: 'assistant', text })
+              }
+              return { ...prev, [streamKey]: list }
+            })
+          })
+          return
+        }
+        streamCoalescer.flush(streamKey)
+      }
       // Batch K routing: an event tagged with a side chat or a group
       // thread belongs to that conversation's surface, never the
       // bot's home transcript.
       if (event.chatId) {
         const key = `${botName}\n${event.chatId}`
         if (event.type === 'user_message') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -22693,17 +22850,6 @@ export default function App(): React.JSX.Element {
               }
             ]
           }))
-        } else if (event.type === 'text') {
-          setChatMessages((prev) => {
-            const list = [...(prev[key] ?? [])]
-            const last = list[list.length - 1]
-            if (last && last.kind === 'message' && last.role === 'assistant') {
-              list[list.length - 1] = { ...last, text: last.text + event.text }
-            } else {
-              list.push({ kind: 'message', role: 'assistant', text: event.text })
-            }
-            return { ...prev, [key]: list }
-          })
         } else if (event.type === 'tool') {
           setChatMessages((prev) => {
             const list = prev[key] ?? []
@@ -22743,6 +22889,7 @@ export default function App(): React.JSX.Element {
             }
           })
         } else if (event.type === 'error') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -22820,6 +22967,7 @@ export default function App(): React.JSX.Element {
             )
           }))
         } else if (event.type === 'turn_end' || event.type === 'exit') {
+          streamCoalescer.reset(key)
           setChatBusy((prev) => ({ ...prev, [key]: false }))
           setChatMessages((prev) => ({
             ...prev,
@@ -22882,8 +23030,39 @@ export default function App(): React.JSX.Element {
         }
         return
       }
+      // Streaming-text pacing for the home transcript (#125): deltas
+      // coalesce per bot (the finished-turn line buffer and sidebar
+      // stamps move into the flush); every boundary event below —
+      // turn record/end, tool rows, notices, errors — first applies
+      // the pending text, and a cleared conversation drops it so
+      // cleared text cannot resurrect after the reset.
+      if (event.type === 'text') {
+        streamCoalescer.push(botName, event.text, (_key, text) => {
+          // The sidebar row's live line buffer (batch AK): the finished
+          // turn's text becomes the bot's latest line at turn_end.
+          streamTextRef.current[botName] =
+            (streamTextRef.current[botName] ?? '') + text
+          setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+          if (botName !== selectedRef.current) {
+            setUnread((prev) => (prev[botName] ? prev : { ...prev, [botName]: true }))
+          }
+          setMessages((prev) => {
+            const list = [...(prev[botName] ?? [])]
+            const last = list[list.length - 1]
+            if (last && last.kind === 'message' && last.role === 'assistant') {
+              list[list.length - 1] = { ...last, text: last.text + text }
+            } else {
+              list.push({ kind: 'message', role: 'assistant', text, at: new Date().toISOString() })
+            }
+            return { ...prev, [botName]: list }
+          })
+        })
+        return
+      }
+      if (event.type === 'conversation_cleared') streamCoalescer.drop(botName)
+      else streamCoalescer.flush(botName)
+      // ('text' is handled by the coalescing flush above, unread included.)
       const notable =
-        event.type === 'text' ||
         event.type === 'turn_end' ||
         event.type === 'error' ||
         event.type === 'approval_request' ||
@@ -22898,6 +23077,7 @@ export default function App(): React.JSX.Element {
         // A new turn started: the bot's last failure is superseded,
         // and any uncommitted stream buffer belongs to the old turn.
         streamTextRef.current[botName] = ''
+        streamCoalescer.reset(botName)
         setFailures((prev) => {
           if (!prev[botName]) return prev
           const next = { ...prev }
@@ -23005,21 +23185,6 @@ export default function App(): React.JSX.Element {
             pendingContinue: event.pendingContinue
           }
         }))
-      } else if (event.type === 'text') {
-        // The sidebar row's live line buffer (batch AK): the finished
-        // turn's text becomes the bot's latest line at turn_end.
-        streamTextRef.current[botName] =
-          (streamTextRef.current[botName] ?? '') + event.text
-        setMessages((prev) => {
-          const list = [...(prev[botName] ?? [])]
-          const last = list[list.length - 1]
-          if (last && last.kind === 'message' && last.role === 'assistant') {
-            list[list.length - 1] = { ...last, text: last.text + event.text }
-          } else {
-            list.push({ kind: 'message', role: 'assistant', text: event.text, at: new Date().toISOString() })
-          }
-          return { ...prev, [botName]: list }
-        })
       } else if (event.type === 'tool') {
         setMessages((prev) => {
           const list = prev[botName] ?? []
@@ -23101,6 +23266,7 @@ export default function App(): React.JSX.Element {
           return next
         })
       } else if (event.type === 'error') {
+        streamCoalescer.reset(botName)
         setFailures((prev) => ({
           ...prev,
           [botName]: {
@@ -23194,6 +23360,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'permission_rules') {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
+        streamCoalescer.reset(botName)
         setActiveCodexModes(prev => ({ ...prev, [botName]: undefined }))
         // Commit the turn's streamed text as the bot's latest line
         // for the sidebar row (batch AK).
@@ -23230,6 +23397,7 @@ export default function App(): React.JSX.Element {
           return { ...prev, [botName]: list }
         })
       } else if (event.type === 'exit') {
+        streamCoalescer.reset(botName)
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setActivities((prev) => {
           const next = { ...prev }
@@ -23606,7 +23774,8 @@ export default function App(): React.JSX.Element {
         .getThreadHistory(botName, chatId)
         .then((history) =>
           setChatMessages((prev) =>
-            (prev[key] ?? []).length > 0
+            // Same coalesced-text guard as the home history load (#125).
+            (prev[key] ?? []).length > 0 || streamCoalescer.hasPending(key)
               ? prev
               : { ...prev, [key]: journalToChatItems(history) }
           )
@@ -23669,10 +23838,15 @@ export default function App(): React.JSX.Element {
         if (ask.chatId) {
           const key = `${ask.botName}\n${ask.chatId}`
           const history = await window.manta.getThreadHistory(ask.botName, ask.chatId)
+          // The reload replaces the transcript with the truncated
+          // journal: discard coalesced text so a flush landing after
+          // the replace cannot resurrect pre-rewind deltas (#125).
+          streamCoalescer.drop(key)
           setChatMessages((prev) => ({ ...prev, [key]: journalToChatItems(history) }))
           draftStore.set(botDraftKey(ask.botName, { kind: 'chat', id: ask.chatId }), result.text)
         } else {
           const history = await window.manta.getHistory(ask.botName)
+          streamCoalescer.drop(ask.botName)
           setMessages((prev) => ({ ...prev, [ask.botName]: journalToChatItems(history) }))
           draftStore.set(botDraftKey(ask.botName, 'main'), result.text)
         }
@@ -27590,9 +27764,11 @@ export default function App(): React.JSX.Element {
   }, [current?.name, panelOpen, workerPanelKey, view])
 
   /**
-   * The transcript with tool runs folded (batch F): consecutive tool
-   * rows of 3+ collapse into one ToolRun node; shorter runs stay
-   * individual rows, the way Orca's transcript treats them.
+   * The transcript with tool runs folded (batch F; threshold #124):
+   * consecutive tool rows of 2+ collapse into one ToolRun node;
+   * a single call stays an individual row. The turn activity
+   * display still governs the extremes: 'compact' folds every run
+   * into its one summary line, 'hidden' leaves tool rows out.
    */
   type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
   // Memoized (input-responsiveness): the fold below, the turn
@@ -27602,42 +27778,16 @@ export default function App(): React.JSX.Element {
   // included — scanning the whole history each time. Keying them
   // on their inputs keeps the long-history cost in the message
   // updates themselves, where it belongs.
-  const transcriptItems: TranscriptItem[] = useMemo(() => {
-    const items: TranscriptItem[] = []
-    // The turn activity display (batch R): 'full' folds runs of 3+
-    // as always; 'compact' folds every run into its one summary
-    // line; 'hidden' leaves tool rows out of the transcript.
-    const foldAt =
-      chatBehavior.turnActivityDisplay === 'compact'
-        ? 1
-        : chatBehavior.turnActivityDisplay === 'hidden'
-          ? Number.POSITIVE_INFINITY
-          : 3
-    let run: ToolItem[] = []
-    const flushRun = (): void => {
-      if (chatBehavior.turnActivityDisplay === 'hidden') {
-        run = []
-        return
-      }
-      if (run.length >= foldAt) {
-        items.push({ kind: 'toolrun', items: run })
-      } else {
-        for (const toolItem of run) items.push(toolItem)
-      }
-      run = []
-    }
-    for (const item of currentMessages) {
-      if (item.kind === 'message' && item.role === 'assistant' && !item.text.trim() && !item.scheduleResult) continue
-      if (item.kind === 'tool') {
-        run.push(item)
-      } else {
-        flushRun()
-        items.push(item)
-      }
-    }
-    flushRun()
-    return items
-  }, [currentMessages, chatBehavior.turnActivityDisplay])
+  const transcriptItems: TranscriptItem[] = useMemo(
+    () =>
+      foldTranscriptToolRuns(
+        currentMessages,
+        chatBehavior.turnActivityDisplay,
+        isToolChatItem,
+        isEmptyAssistantChatItem
+      ),
+    [currentMessages, chatBehavior.turnActivityDisplay]
+  )
 
   /**
    * Batch BB (AZ-F1): the usage-limit dock's trigger — the home
@@ -31702,6 +31852,13 @@ export default function App(): React.JSX.Element {
                   )
                 }))
               }}
+              toolRunScope={currentChatKey}
+              toolRunOpen={toolRunOpen}
+              onToggleToolRun={(runItems, open) =>
+                setToolRunOpen((prev) =>
+                  withToolRunOpen(prev, currentChatKey, runItems, open)
+                )
+              }
               onOpenMemory={() => openMemoryFacts(current.name)}
               onOpenTidyReview={() => setTidyReviewBot(current.name)}
               botAvatarSrc={avatarSrcFor(current)}
@@ -32012,19 +32169,31 @@ export default function App(): React.JSX.Element {
                       <ToolRun
                         key={`run-${item.items[0]?.id ?? index}`}
                         items={item.items}
-                        open={
-                          toolRunOpen[item.items[0]?.id ?? ''] ??
-                          item.items.some((entry) => entry.state === 'running')
-                        }
+                        open={toolRunEffectiveOpen(
+                          toolRunOpen,
+                          mainConversationToolRunScope(current.name),
+                          item.items,
+                          // #124 follow-up: the find bar's current hit
+                          // opens its run (the search text covers the
+                          // run's summaries) over the recorded fold,
+                          // without rewriting toolRunOpen.
+                          mainFind.open && mainFind.currentRow === index
+                        )}
                         onToggleRun={() => {
-                          const firstId = item.items[0]?.id
-                          if (!firstId) return
-                          setToolRunOpen((prev) => ({
-                            ...prev,
-                            [firstId]:
-                              !(prev[firstId] ??
-                                item.items.some((entry) => entry.state === 'running'))
-                          }))
+                          const scope = mainConversationToolRunScope(current.name)
+                          setToolRunOpen((prev) =>
+                            withToolRunOpen(
+                              prev,
+                              scope,
+                              item.items,
+                              !toolRunEffectiveOpen(
+                                prev,
+                                scope,
+                                item.items,
+                                mainFind.open && mainFind.currentRow === index
+                              )
+                            )
+                          )
                         }}
                         onToggleItem={(id) => current && toggleTool(current.name, id)}
                       />

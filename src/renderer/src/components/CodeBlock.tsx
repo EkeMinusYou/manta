@@ -1,7 +1,12 @@
 import { t } from '../lib/i18n'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { highlightCode, normalizeLanguage } from '../lib/syntax-highlight'
+import {
+  createCodeHighlightGate,
+  peekCodeHighlight,
+  type CodeHighlightGate
+} from '../lib/code-block-highlight'
 
 /**
  * A fenced code block in an assistant reply (batch F, Orca's
@@ -9,29 +14,79 @@ import { highlightCode, normalizeLanguage } from '../lib/syntax-highlight'
  * button over the highlighted code. Highlighting is async (shiki
  * loads lazily); the block shows plain code until its highlight
  * lands, and stays plain for languages Manta does not bundle.
+ *
+ * Streaming (#126): while the reply is still arriving, `code`
+ * changes on every chunk and a whole-block shiki pass costs
+ * ~77–104ms for 400 lines (#122), so the gate in
+ * lib/code-block-highlight only highlights once the code has been
+ * quiet — briefly for a block first seen unchanged, longer once
+ * the code has been observed changing (the #125 paced display
+ * flushes every ~60ms and holds up to ~300ms while typing; the
+ * longer window never fires at those hold boundaries). One
+ * persistent gate per block tracks that history; flights are
+ * single-file globally, stale results discarded, finished HTML
+ * cached for history. The plain fallback below is what streams,
+ * so generated code stays readable (and the copy button always
+ * copies the latest text) until the settled block colors in its
+ * theme/language.
  */
 export function CodeBlock(props: {
   code: string
   language?: string
 }): React.JSX.Element {
-  const [html, setHtml] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
   const lang = normalizeLanguage(props.language)
+  // Settled HTML is keyed to the exact code/lang it was made for, so
+  // a chunk landing between render and effect can never paint the
+  // previous text's colors over the new plain code.
+  const [settled, setSettled] = useState<{
+    code: string
+    lang: string | null
+    html: string
+  } | null>(() => {
+    const html = peekCodeHighlight(props.code, lang)
+    return html ? { code: props.code, lang, html } : null
+  })
+  const [copied, setCopied] = useState(false)
+  const html =
+    settled && settled.code === props.code && settled.lang === lang
+      ? settled.html
+      : null
 
+  // One persistent gate per mounted block, so its seen-changing
+  // history (and any in-flight/queued flight) survives code
+  // updates. The gate is held in state so StrictMode's simulated
+  // remount (dispose + recreate) re-runs the update effect below
+  // with the fresh gate instead of a disposed one. Callbacks read
+  // the latest code/lang from refs, updated below before every
+  // gate.update.
+  const codeRef = useRef(props.code)
+  const langRef = useRef(lang)
+  const [gate, setGate] = useState<CodeHighlightGate | null>(null)
   useEffect(() => {
-    let live = true
-    setHtml(null)
-    if (lang) {
-      highlightCode(props.code, lang)
-        .then((result) => {
-          if (live) setHtml(result)
+    const created = createCodeHighlightGate({
+      highlight: highlightCode,
+      onHtml: (next) => {
+        const code = codeRef.current
+        const currentLang = langRef.current
+        setSettled((prev) => {
+          if (next) return { code, lang: currentLang, html: next }
+          return prev && prev.code === code && prev.lang === currentLang
+            ? null
+            : prev
         })
-        .catch(() => undefined)
-    }
+      }
+    })
+    setGate(created)
     return () => {
-      live = false
+      created.dispose()
+      setGate(null)
     }
-  }, [props.code, lang])
+  }, [])
+  useEffect(() => {
+    codeRef.current = props.code
+    langRef.current = lang
+    gate?.update(props.code, lang)
+  }, [gate, props.code, lang])
 
   const copy = (): void => {
     void navigator.clipboard
