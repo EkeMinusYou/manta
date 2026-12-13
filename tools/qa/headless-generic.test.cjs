@@ -103,6 +103,13 @@ input.on('data',chunk=>{
       if(cfg.hangExpression&&ex.includes(cfg.hangExpression))continue
       let value=null
       if(ex==='document.readyState')value='complete'
+      else if(ex.includes('genericSelectAll')){
+        const m=/\)\((\{[\s\S]*\})\)$/.exec(ex)
+        const p=m?JSON.parse(m[1]):{}
+        if(cfg.selectUnsupported)value={found:true,kind:'unsupported'}
+        else if(p.selector==='#q'){state.qSelectAll=true;value={found:true,kind:'field',start:0,end:state.qValue.length,len:state.qValue.length}}
+        else value={found:true,kind:'unsupported'}
+      }
       else if(ex.includes('headlessProbe')){
         const m=/\)\((\{[\s\S]*\})\)$/.exec(ex)
         const p=m?JSON.parse(m[1]):{}
@@ -138,13 +145,14 @@ input.on('data',chunk=>{
       const p=msg.params||{}
       if(state.qFocus&&p.type==='keyDown'){
         if(p.key==='a'&&p.modifiers===4)state.qSelectAll=true
-        else if(p.key==='Backspace'){state.qValue=state.qSelectAll?'':state.qValue.slice(0,-1);state.qSelectAll=false}
+        else if(p.key==='Home'&&(p.modifiers&8))state.qSelectAll=true
+        else if(p.key==='Backspace'&&!cfg.readonlyQ){state.qValue=state.qSelectAll?'':state.qValue.slice(0,-1);state.qSelectAll=false}
       }
       respond(msg)
     }
     else if(msg.method==='Input.insertText'){
       const t=String((msg.params||{}).text||'')
-      if(state.qFocus){state.qValue=state.qSelectAll?t:state.qValue+t;state.qSelectAll=false}
+      if(state.qFocus&&!cfg.readonlyQ){state.qValue=state.qSelectAll?t:state.qValue+t;state.qSelectAll=false}
       respond(msg)
     }
     else if(msg.method==='Page.captureScreenshot')respond(msg,{data:png(state.width,state.height).toString('base64')})
@@ -371,11 +379,120 @@ test('headless_run executes the generic sample spec: fill replaces seeded value,
     'no wheel at the stale pre-resize center')
   assert.ok(inputs.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Backspace'), 'fill deletes the select-all replacement')
   assert.ok(cdp.some(r => r.cdp === 'Emulation.setEmulatedMedia' && r.params.features[0].value === 'dark'), 'theme switch step')
-  assert.ok(cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'a' && r.params.modifiers === 4), 'fill selects all with the keyboard')
+  // Fill no longer relies on Cmd/Ctrl+A or line-by-line clearing
+  // (both verified unreliable in the real dedicated shell): it
+  // selects all via the parameterized selection probe, deletes
+  // the selection with one Backspace, inserts trusted text and
+  // probes the result. The stub records that sequence; the
+  // gated real-shell tests verify the browser effects.
+  assert.ok(inputs.some(r => r.params && r.params.type === 'keyDown'), 'fill sends key events')
+  assert.ok(cdp.some(r => r.cdp === 'Runtime.evaluate' && String(r.params.expression || '').includes('genericSelectAll')), 'fill selects all content first')
+  assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home'), 'fill selection path needs no line-clearing keys')
+  assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'a' && r.params.modifiers === 4), 'fill does not rely on Cmd+A')
+  assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.type === 'char'), 'press/fill never send a separate char event (CDP would double the keypress pathway)')
+  // Drag settle: interpolation ends at the target centre, then the
+  // release is settled with repeated held moves at the (ceiled)
+  // centre, so dragover/dragend coordinates are the centre itself.
+  const atCentre = (x, y) => dragMoves.filter(r => r.params.x === x && r.params.y === y).length
+  assert.ok(atCentre(166, 311) >= 2, 'pointer drag settles at the target centre before release')
+  assert.ok(atCentre(166, 491) >= 2, 'HTML5 drag settles at the target centre before release')
+  assert.ok(inputs.some(r => r.params && r.params.type === 'mouseReleased' && r.params.x === 166 && r.params.y === 491), 'HTML5 drag releases at the settled centre')
   const fulfilled = cdp.filter(r => r.cdp === 'Fetch.fulfillRequest').map(r => r.params.requestId)
   const failedReq = cdp.filter(r => r.cdp === 'Fetch.failRequest').map(r => r.params.requestId)
   assert.equal(fulfilled.length, 3)
   assert.ok(failedReq.length >= 1, 'external request failed closed')
+})
+
+test('fill replaces the seeded value and type only appends (stub sequence)', t => {
+  const s = setup(t)
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'fill', selector: '#q', text: 'ab' },
+      { action: 'assert', kind: 'value', selector: '#q', equals: 'ab' },
+      { action: 'type', selector: '#q', text: 'c' },
+      { action: 'assert', kind: 'value', selector: '#q', equals: 'abc' },
+      { action: 'fill', selector: '#q', text: '' },
+      { action: 'assert', kind: 'value', selector: '#q', equals: '' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.ok(!result.isError, result.content[0].text)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.ok, true)
+  assert.ok(payload.steps.every(x => x.status === 'ok'))
+  const cdp = s.records().filter(r => r.cdp)
+  const homes = cdp.filter(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home' && r.params.type === 'keyDown')
+  assert.equal(homes.length, 0, 'fill uses select-all, not line clearing; type sends no selection keys')
+  const selects = cdp.filter(r => r.cdp === 'Runtime.evaluate' && String(r.params.expression || '').includes('genericSelectAll'))
+  assert.equal(selects.length, 2, 'each fill selects all content first')
+})
+
+test('fill falls back to line clearing when the selection API is unsupported (stub)', t => {
+  const s = setup(t, { selectUnsupported: true })
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'fill', selector: '#q', text: 'fb-value' },
+      { action: 'assert', kind: 'value', selector: '#q', equals: 'fb-value' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.ok(!result.isError, result.content[0].text)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.ok, true)
+  const cdp = s.records().filter(r => r.cdp)
+  assert.ok(cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home' && r.params.type === 'keyDown' && (r.params.modifiers & 8)),
+    'fallback clears with Shift+Home')
+})
+
+test('fill fails the step instead of reporting success when the value cannot change (stub readonly)', t => {
+  const s = setup(t, { readonlyQ: true })
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'fill', selector: '#q', text: 'changed' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.equal(result.isError, true)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.failure.action, 'fill')
+  assert.match(payload.failure.error, /fill failed/)
+  assert.equal(payload.steps[0].status, 'failed')
+})
+
+test('press sends keydown with text and never a separate char event (stub CDP sequence)', t => {
+  const s = setup(t)
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'press', key: 'Enter' },
+      { action: 'press', key: 'a' },
+      { action: 'press', key: ' ' },
+      { action: 'press', key: 'a', modifiers: ['control'] },
+      { action: 'press', key: 'Backspace' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.ok(!result.isError, result.content[0].text)
+  const keys = s.records().filter(r => r.cdp === 'Input.dispatchKeyEvent')
+  assert.ok(!keys.some(r => r.params.type === 'char'), 'no explicit char events (they double the keypress pathway)')
+  const downs = keys.filter(r => r.params.type === 'keyDown')
+  const ups = keys.filter(r => r.params.type === 'keyUp')
+  assert.equal(downs.length, 5)
+  assert.equal(ups.length, 5)
+  const byKey = k => downs.filter(r => r.params.key === k)
+  assert.equal(byKey('Enter').length, 1)
+  assert.equal(byKey('Enter')[0].params.text, '\r', 'Enter keydown carries its text so Chromium generates exactly one keypress')
+  assert.equal(byKey('a').filter(r => !r.params.modifiers).length, 1)
+  assert.equal(byKey('a').find(r => !r.params.modifiers).params.text, 'a')
+  assert.equal(byKey(' ').length, 1)
+  assert.equal(byKey(' ')[0].params.text, ' ')
+  const ctrlA = byKey('a').find(r => r.params.modifiers === 2)
+  assert.ok(ctrlA, 'control chord is sent as keydown with modifiers')
+  assert.equal(byKey('Backspace')[0].params.text, undefined, 'non-text keys carry no text')
 })
 
 test('headless_run accepts an absolute page path under the workspace root', t => {
@@ -588,4 +705,269 @@ test('headless_run renders the generic sample with the real dedicated shell',
     assert.equal(png.readUInt32BE(20), vh)
     assert.deepEqual(payload.screenshot,
       { width: vw, height: vh, bytes: png.length })
+  })
+
+// Regression for the two real-shell failures found after restart:
+// fill left "seeded-11alpha-112" (Cmd/Ctrl+A over CDP did not
+// select in the dedicated shell) and the HTML5 drag to a centre
+// landed before the target (fractional centre 536.875 truncates
+// to DragEvent y=536, above the 536.875 midpoint). This gated
+// test drives the real page JS: input/textarea/controlled/
+// contenteditable replacement, empty fill, Japanese and multiline
+// text, type-appends, and both drag flavours to their centres.
+// With the old launcher the fill asserts fail ("seeded-11..."),
+// so this captures the failure instead of the stub's scripted
+// probe answers.
+test('headless_run fill replaces values and drags land on centres with the real dedicated shell',
+  { skip: process.env.MANTA_TEST_SEATBELT !== '1', timeout: 120000 }, t => {
+    const fillDragHtml = [
+      '<!doctype html><meta charset="utf-8"><title>fill-drag probe</title>',
+      '<style>body{font:16px system-ui}li{border:1px solid #888;padding:8px;margin:4px 0;user-select:none;touch-action:none}#h li{cursor:grab}</style>',
+      '<label>i <input id="i" value="seeded-i"></label><br>',
+      '<label>ta <textarea id="ta" rows="4" cols="30">line1',
+      'line2',
+      'line3</textarea></label><br>',
+      '<label>ctl <input id="ctl" value="old-ctl"></label> <span id="ctl-out">init</span><br>',
+      '<div id="ce" contenteditable="true">ce-one ce-two</div>',
+      '<textarea id="big" rows="12" cols="30">L1',
+      'L2', 'L3', 'L4', 'L5', 'L6', 'L7', 'L8', 'L9', 'L10', 'L11',
+      'L12</textarea><br>',
+      '<textarea id="wrap" rows="6" cols="20">' + 'a'.repeat(116),
+      'second-line</textarea><br>',
+      '<input id="long" value="' + 'x'.repeat(260) + '"><br>',
+      '<input id="ro" readonly value="keep-ro"><br>',
+      '<input id="num" type="number" value="42"><br>',
+      '<textarea id="el" rows="3">',
+      '', '', 'abc', '',
+      '</textarea><br>',
+      '<ul id="p"><li id="pa">A</li><li id="pb">B</li><li id="pc">C</li></ul>',
+      '<ul id="h"><li id="ha" draggable="true">A</li><li id="hb" draggable="true">B</li><li id="hc" draggable="true">C</li></ul>',
+      '<script>',
+      "document.getElementById('ctl').addEventListener('input',function(){document.getElementById('ctl-out').textContent='in:'+this.value});",
+      "document.querySelectorAll('#p li').forEach(function(li){li.addEventListener('pointerdown',function(e){li.classList.add('dragging');try{li.setPointerCapture(e.pointerId)}catch(x){}});li.addEventListener('pointerup',function(e){li.classList.remove('dragging');var u=document.elementFromPoint(e.clientX,e.clientY);var tg=u&&u.closest?u.closest('#p li'):null;if(tg&&tg!==li){var r=tg.getBoundingClientRect();if(e.clientY>=r.top+r.height/2)tg.after(li);else tg.before(li)}})});",
+      "var hd=null;document.querySelectorAll('#h li').forEach(function(li){li.addEventListener('dragstart',function(e){hd=li;if(e.dataTransfer){e.dataTransfer.effectAllowed='move';try{e.dataTransfer.setData('text/plain',li.textContent)}catch(x){}}});li.addEventListener('dragend',function(){hd=null});li.addEventListener('dragover',function(e){e.preventDefault()});li.addEventListener('drop',function(e){e.preventDefault();if(!hd||hd===li)return;var r=li.getBoundingClientRect();if(e.clientY>=r.top+r.height/2)li.after(hd);else li.before(hd)})});",
+      '</script>'
+    ].join('\n')
+    const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'headless-filldrag-real-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const root = join(dir, 'folder')
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(join(root, 'fill-drag.html'), fillDragHtml)
+    const w = goWorkspace(root, join(dir, 'account'), undefined, new Map())
+    t.after(w.close)
+    assert.equal(w.available, true, w.reason)
+    const [exe, ...args] = JSON.parse(w.env.OPENCODE_CONFIG_CONTENT).mcp.workspace.command
+    const steps = [
+      { action: 'fill', selector: '#i', text: 'alpha-i' },
+      { action: 'assert', kind: 'value', selector: '#i', equals: 'alpha-i' },
+      { action: 'fill', selector: '#i', text: '' },
+      { action: 'assert', kind: 'value', selector: '#i', equals: '' },
+      { action: 'fill', selector: '#i', text: 'ab' },
+      { action: 'press', key: 'End' },
+      { action: 'type', text: 'c' },
+      { action: 'assert', kind: 'value', selector: '#i', equals: 'abc' },
+      { action: 'fill', selector: '#ta', text: '日本語\n2行目' },
+      { action: 'assert', kind: 'value', selector: '#ta', equals: '日本語\n2行目' },
+      { action: 'fill', selector: '#ctl', text: 'new-ctl-日本' },
+      { action: 'assert', kind: 'value', selector: '#ctl', equals: 'new-ctl-日本' },
+      { action: 'assert', kind: 'text', selector: '#ctl-out', equals: 'in:new-ctl-日本' },
+      { action: 'fill', selector: '#ce', text: 'ce-new' },
+      { action: 'assert', kind: 'text', selector: '#ce', equals: 'ce-new' },
+      { action: 'fill', selector: '#big', text: 'NEWSEL' },
+      { action: 'assert', kind: 'value', selector: '#big', equals: 'NEWSEL' },
+      { action: 'fill', selector: '#wrap', text: 'WRAPNEW' },
+      { action: 'assert', kind: 'value', selector: '#wrap', equals: 'WRAPNEW' },
+      { action: 'fill', selector: '#long', text: 'NEW' },
+      { action: 'assert', kind: 'value', selector: '#long', equals: 'NEW' },
+      { action: 'fill', selector: '#el', text: 'X' },
+      { action: 'assert', kind: 'value', selector: '#el', equals: 'X' },
+      { action: 'fill', selector: '#num', text: '7' },
+      { action: 'assert', kind: 'value', selector: '#num', equals: '7' },
+      { action: 'drag', from: '#pa', to: '#pc' },
+      { action: 'assert', kind: 'order', selector: '#p li', texts: ['B', 'C', 'A'] },
+      { action: 'drag', from: '#ha', to: '#hc' },
+      { action: 'assert', kind: 'order', selector: '#h li', texts: ['B', 'C', 'A'] },
+      { action: 'screenshot' }
+    ]
+    const input = JSON.stringify({
+      id: 0, method: 'tools/call',
+      params: {
+        name: 'headless_run',
+        arguments: {
+          page: 'fill-drag.html',
+          steps: JSON.stringify(steps),
+          viewport: '1280x800',
+          theme: 'light',
+          timeoutMs: '60000'
+        }
+      }
+    }) + '\n'
+    const r = spawnSync(exe, args, { cwd: w.cwd, env: {}, input, encoding: 'utf8', timeout: 90000 })
+    assert.equal(r.status, 0, r.stderr)
+    const result = JSON.parse(r.stdout.trim().split('\n')[0]).result
+    if (result.isError) {
+      if (/dedicated headless shell unavailable/.test(result.content[0].text)) {
+        return t.skip('dedicated headless shell not installed on this host: pnpm run qa:install-headless-shell')
+      }
+      throw new Error(result.content[0].text)
+    }
+    const payload = JSON.parse(result.content[0].text)
+    assert.equal(payload.ok, true, JSON.stringify(payload.steps))
+    assert.ok(payload.steps.every(x => x.status === 'ok'))
+    const img = result.content.find(p => p.type === 'image')
+    assert.ok(img && img.mimeType === 'image/png')
+    const png = Buffer.from(img.data, 'base64')
+    assert.equal(png.readUInt32BE(16), 1280)
+    assert.equal(png.readUInt32BE(20), 800)
+    assert.deepEqual(payload.screenshot,
+      { width: 1280, height: 800, bytes: png.length })
+    // Readonly fields must fail the fill step, not report a
+    // false success with the old value still in place.
+    const input2 = JSON.stringify({
+      id: 0, method: 'tools/call',
+      params: {
+        name: 'headless_run',
+        arguments: {
+          page: 'fill-drag.html',
+          steps: JSON.stringify([
+            { action: 'fill', selector: '#ro', text: 'changed' },
+            { action: 'screenshot' }
+          ]),
+          viewport: '1280x800',
+          theme: 'light',
+          timeoutMs: '30000'
+        }
+      }
+    }) + '\n'
+    const r2 = spawnSync(exe, args, { cwd: w.cwd, env: {}, input: input2, encoding: 'utf8', timeout: 90000 })
+    assert.equal(r2.status, 0, r2.stderr)
+    const result2 = JSON.parse(r2.stdout.trim().split('\n')[0]).result
+    assert.equal(result2.isError, true, result2.content[0].text)
+    const payload2 = JSON.parse(result2.content[0].text)
+    assert.equal(payload2.ok, false)
+    assert.equal(payload2.failure.action, 'fill')
+    assert.match(payload2.failure.error, /fill failed/)
+  })
+
+// Regression for press double-dispatch (#112 follow-up): the old
+// launcher sent keyDown with text AND a separate char event, so
+// Chromium produced two keypress pathways per press -- a plain
+// button clicked twice per Enter (pointer 1 -> Enter -> 3
+// total), 'a' inserted twice, Enter making two line breaks /
+// two form submits, Space keypress firing twice, and the extra
+// char firing even when keydown was preventDefaulted. This
+// gated test records keydown/keypress/beforeinput/input/click/
+// submit/keyup order and counts on a synthetic page with the
+// real dedicated shell; with the old sequence every snap below
+// differs. The stub test above pins the CDP sequence itself.
+test('headless_run press fires each key exactly once with the real dedicated shell',
+  { skip: process.env.MANTA_TEST_SEATBELT !== '1', timeout: 120000 }, t => {
+    const pressHtml = `<!doctype html><meta charset="utf-8"><title>press probe</title>
+<button id="btn" type="button">btn</button> <span id="btn-n">0</span><br>
+<button id="btn2" type="button">btn2-pd</button> <span id="btn2-n">0</span><br>
+<input id="inp" value=""><br>
+<textarea id="ta" rows="3" cols="30">ab</textarea><br>
+<textarea id="ta2" rows="3" cols="30">xy</textarea><br>
+<form id="form"><input id="fin" value="f"><span id="sub-n">0</span></form>
+<div id="log">init</div>
+<script>
+window.__ev=[];window.__n={btn:0,btn2:0,sub:0};
+function rec(e){window.__ev.push(e.type+':'+(e.target.id||e.target.tagName)+':'+(e.key||e.data||e.inputType||''))}
+document.addEventListener('keydown',rec,true);
+document.addEventListener('keypress',rec,true);
+document.addEventListener('beforeinput',rec,true);
+document.addEventListener('input',rec,true);
+document.addEventListener('keyup',rec,true);
+document.addEventListener('click',function(e){rec(e);if(e.target.id==='btn'){window.__n.btn++;document.getElementById('btn-n').textContent=window.__n.btn}if(e.target.id==='btn2'){window.__n.btn2++;document.getElementById('btn2-n').textContent=window.__n.btn2}},true);
+document.getElementById('btn2').addEventListener('keydown',function(e){if(e.key==='Enter')e.preventDefault()});
+document.getElementById('ta2').addEventListener('keydown',function(e){if(e.key==='Enter')e.preventDefault()});
+document.getElementById('form').addEventListener('submit',function(e){e.preventDefault();window.__n.sub++;document.getElementById('sub-n').textContent=window.__n.sub;rec(e)});
+function snap(){document.getElementById('log').textContent=JSON.stringify({ev:window.__ev,n:window.__n,inp:document.getElementById('inp').value,ta:document.getElementById('ta').value,ta2:document.getElementById('ta2').value})}
+</script>`
+    const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'headless-press-real-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const root = join(dir, 'folder')
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(join(root, 'press.html'), pressHtml)
+    const w = goWorkspace(root, join(dir, 'account'), undefined, new Map())
+    t.after(w.close)
+    assert.equal(w.available, true, w.reason)
+    const [exe, ...args] = JSON.parse(w.env.OPENCODE_CONFIG_CONTENT).mcp.workspace.command
+    const clear = "window.__ev.length=0; 'cleared'"
+    const snap = "(snap(), document.getElementById('log').textContent)"
+    const atEnd = id => "(function(){var e=document.getElementById('" + id + "');e.focus();e.setSelectionRange(e.value.length,e.value.length);window.__ev.length=0;return 'end'})()"
+    const steps = [
+      { action: 'click', selector: '#btn' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: 'Enter' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#inp' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: 'a' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#btn' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: ' ' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#fin' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: 'Enter' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#btn2' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: 'Enter' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#ta2' },
+      { action: 'evaluate', expression: atEnd('ta2') },
+      { action: 'press', key: 'Enter' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#ta' },
+      { action: 'evaluate', expression: atEnd('ta') },
+      { action: 'press', key: 'Enter' },
+      { action: 'evaluate', expression: snap },
+      { action: 'click', selector: '#inp' },
+      { action: 'evaluate', expression: clear },
+      { action: 'press', key: 'a', modifiers: ['control'] },
+      { action: 'evaluate', expression: snap },
+      { action: 'screenshot' }
+    ]
+    const input = JSON.stringify({
+      id: 0, method: 'tools/call',
+      params: {
+        name: 'headless_run',
+        arguments: {
+          page: 'press.html',
+          steps: JSON.stringify(steps),
+          viewport: '1280x800',
+          theme: 'light',
+          timeoutMs: '60000'
+        }
+      }
+    }) + '\n'
+    const r = spawnSync(exe, args, { cwd: w.cwd, env: {}, input, encoding: 'utf8', timeout: 90000 })
+    assert.equal(r.status, 0, r.stderr)
+    const result = JSON.parse(r.stdout.trim().split('\n')[0]).result
+    if (result.isError) {
+      if (/dedicated headless shell unavailable/.test(result.content[0].text)) {
+        return t.skip('dedicated headless shell not installed on this host: pnpm run qa:install-headless-shell')
+      }
+      throw new Error(result.content[0].text)
+    }
+    const payload = JSON.parse(result.content[0].text)
+    assert.equal(payload.ok, true, JSON.stringify(payload.steps))
+    assert.ok(payload.steps.every(x => x.status === 'ok'))
+    const snaps = payload.steps
+      .filter(x => x.action === 'evaluate' && typeof x.value === 'string' && x.value.startsWith('{'))
+      .map(x => JSON.parse(x.value))
+    const base = { inp: '', ta: 'ab', ta2: 'xy' }
+    assert.deepEqual(snaps, [
+      { ev: ['keydown:btn:Enter', 'keypress:btn:Enter', 'click:btn:', 'keyup:btn:Enter'], n: { btn: 2, btn2: 0, sub: 0 }, ...base },
+      { ev: ['keydown:inp:a', 'keypress:inp:a', 'beforeinput:inp:a', 'input:inp:a', 'keyup:inp:a'], n: { btn: 2, btn2: 0, sub: 0 }, ...base, inp: 'a' },
+      { ev: ['keydown:btn: ', 'keypress:btn: ', 'keyup:btn: ', 'click:btn:'], n: { btn: 4, btn2: 0, sub: 0 }, ...base, inp: 'a' },
+      { ev: ['keydown:fin:Enter', 'keypress:fin:Enter', 'beforeinput:fin:insertLineBreak', 'submit:form:', 'keyup:fin:Enter'], n: { btn: 4, btn2: 0, sub: 1 }, ...base, inp: 'a' },
+      { ev: ['keydown:btn2:Enter', 'keyup:btn2:Enter'], n: { btn: 4, btn2: 1, sub: 1 }, ...base, inp: 'a' },
+      { ev: ['keydown:ta2:Enter', 'keyup:ta2:Enter'], n: { btn: 4, btn2: 1, sub: 1 }, ...base, inp: 'a' },
+      { ev: ['keydown:ta:Enter', 'keypress:ta:Enter', 'beforeinput:ta:insertLineBreak', 'input:ta:insertLineBreak', 'keyup:ta:Enter'], n: { btn: 4, btn2: 1, sub: 1 }, ...base, inp: 'a', ta: 'ab\n' },
+      { ev: ['keydown:inp:a', 'keyup:inp:a'], n: { btn: 4, btn2: 1, sub: 1 }, ...base, inp: 'a', ta: 'ab\n' }
+    ])
   })
