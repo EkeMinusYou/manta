@@ -637,6 +637,14 @@ export interface WorkerHooks {
     task: DispatchSummary
   ) => void
   /**
+   * A running task showed activity (#150): the provider streamed
+   * output/tool progress, opened its session, or the host emitted
+   * the still-running record. The silence watch resets its clock
+   * from this alone — host-side monitor updates never fire it,
+   * and firing it changes no worker state.
+   */
+  onTaskActivity?: (botId: string, botName: string, workerId: string, taskId: string) => void
+  /**
    * A dispatch consumed a gate-held start's parked item number
    * (#113): fired after the record is durable, so the host can link
    * the dispatch to its item now that it exists. A link failure
@@ -1280,6 +1288,13 @@ interface RunOptions {
   projectEnv?: Record<string, string>
   /** Reports the provider session handle this run opened or resumed. */
   onSessionId?: (sessionId: string) => void
+  /**
+   * The provider showed progress (a stream message, a notification,
+   * a tool update) — the worker-silence watch's only activity
+   * signal from inside a run (#150). Fires often; it must stay a
+   * cheap timestamp, never a record write.
+   */
+  onActivity?: () => void
   /** The manager's interrupt handle for this run. */
   control: RunControl
   /** Reports the run's child process (and its end) to the manager. */
@@ -1503,6 +1518,9 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
     })
     for await (const msg of query) {
       sawMessage = true
+      // Every SDK message is provider progress (text, a tool call
+      // or its result, a system note) — the silence watch's signal.
+      opts.onActivity?.()
       if (isRecord(msg) && typeof msg['session_id'] === 'string' && msg['session_id']) {
         opts.onSessionId?.(msg['session_id'])
       }
@@ -1777,6 +1795,9 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
 
   peer = new AcpPeer(child, {
     onRequest: async (method, params) => {
+      // The provider reached out (an approval/question request is
+      // progress, then the prompt hook pauses the silence clock).
+      opts.onActivity?.()
       const p = isRecord(params) ? params : {}
       switch (method) {
         case 'item/commandExecution/requestApproval':
@@ -1930,6 +1951,9 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       ) {
         return
       }
+      // Any notification on this thread (output deltas, tool item
+      // progress, lifecycle) is worker activity for the silence watch.
+      opts.onActivity?.()
       switch (method) {
         case 'thread/started': {
           const id = readCodexThreadId(p)
@@ -2262,6 +2286,9 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   try {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
+        // The provider reached out (a permission/elicitation
+        // request is progress, then the prompt hook pauses).
+        opts.onActivity?.()
         if (method === 'session/request_permission') {
           // The bot session's flow in worker form
           // (AcpSession.handlePermissionRequest): a question request
@@ -2406,6 +2433,9 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
           // Commentary before a tool invocation isn't the final report.
           if (update['sessionUpdate'] === 'tool_call') reportStart = text.length
         }
+        // A live session update (message chunk, tool call/progress)
+        // is worker activity; the load replay above never reaches here.
+        opts.onActivity?.()
         if (update['sessionUpdate'] === 'agent_message_chunk' && isRecord(update['content'])) {
           const content = update['content']
           if (content['type'] === 'text' && typeof content['text'] === 'string') {
@@ -2875,6 +2905,16 @@ export class WorkerManager {
 
   private emit(record: DispatchRecord): void {
     this.listener(record.botName, toSummary(record))
+    // A still-running record the host emits (worktree cut, a turn
+    // starting) is worker progress for the silence watch (#150);
+    // settled/discard emits are not — the settle hook ends the watch.
+    if (record.status === 'running' && !record.discarded && record.workerId) {
+      try {
+        this.hooks.onTaskActivity?.(record.botId, record.botName, record.workerId, record.id)
+      } catch {
+        // A failing activity hook must not break the run it reports on.
+      }
+    }
   }
 
   /**
@@ -4779,6 +4819,19 @@ export class WorkerManager {
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
+          // Opening/resuming the provider session is progress (#150).
+          try {
+            this.hooks.onTaskActivity?.(bot.id, bot.name, worker.id, record.id)
+          } catch {
+            // A failing activity hook must not break the run it reports on.
+          }
+        },
+        onActivity: () => {
+          try {
+            this.hooks.onTaskActivity?.(bot.id, bot.name, worker.id, record.id)
+          } catch {
+            // A failing activity hook must not break the run it reports on.
+          }
         },
         control,
         onChild: (child) => {
