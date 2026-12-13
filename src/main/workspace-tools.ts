@@ -287,7 +287,7 @@ async function headlessUsageCheck(percentText,tmp){
   // Chromium reports only net::ERR_ABORTED for the navigation.
   var hasRenderer=false
   try{hasRenderer=!!rendererAsset('index.html')}catch{hasRenderer=false}
-  if(!hasRenderer)throw Error('built renderer not found under the workspace out/renderer: run npm run build first')
+  if(!hasRenderer)throw Error('built renderer not found under the workspace out/renderer: run pnpm run build first')
   const shell=await launchDedicated(tmp)
   const {cdp,sessionId}=shell
   const diag=newDiag()
@@ -501,15 +501,35 @@ function hidden(home,rel) {
 }
 function hiddenPath(home,rel) {
   if(home===root && records.includes(rel.split('/')[0]))return true
+  const parts=rel.split('/')
+  // A pnpm store id segment encodes the package name judged at
+  // the real segments below it. Exempt the id segment only when
+  // the path below it is shipped: either some prefix of rel is an
+  // exact shipped-dependency path, or rel passes through a store
+  // id whose decoded package path (…/<id>/node_modules/<pkg>) is
+  // shipped. The second form lets traversals reach shipped files
+  // through their id directory (which matches no pattern itself);
+  // ids whose package is not shipped gain no exemption, so
+  // arbitrary store subtrees stay protected through the id alone.
+  const shipped=home===root&&parts.some((_,i)=>dependency.test(parts.slice(0,i+1).join('/')))
+  const pnpmAt=parts.indexOf('.pnpm')
+  let leadsToShipped=false
+  if(home===root&&pnpmAt>0&&parts[pnpmAt-1]==='node_modules'&&parts[pnpmAt+1]){
+    const id=parts[pnpmAt+1]
+    const at=id.indexOf('@',id.startsWith('@')?1:0)
+    const pkg=(at>0?id.slice(0,at):id).replace('+','/')
+    leadsToShipped=dependency.test(parts.slice(0,pnpmAt+2).join('/')+'/node_modules/'+pkg)
+  }
   let parent=''
-  for(const part of rel.split('/')){
+  for(const part of parts){
     parent=parent?parent+'/'+part:part
     if(home===root&&(dependency.test(parent)||/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(parent)))continue
+    if((shipped||leadsToShipped)&&/(^|\/)node_modules\/\.pnpm\/[^/]+$/.test(parent))continue
     if(/^\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|claude|codex|kube|azure|manta|local)/i.test(part)||
       /(secret|credential|password|passwd|token|api[-_]?key|private[-_]?key|service[-_]?account|kubeconfig|keychain|oauth|\.env|\.(pem|p12|pfx|key|jks|kdbx|keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)$)/i.test(part)||
       /^(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)/i.test(part))return true
   }
-  return rel==='node_modules/app-builder-lib/certs/root_certs.keychain'
+  return /^node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?app-builder-lib\/certs\/root_certs\.keychain$/.test(rel)
 }
 // File contents are never judged here: whether an ordinary-name
 // file may be read, written or executed is the agent's judgement.
@@ -605,8 +625,10 @@ function run(command,args,cwd,ok=[0]) {
 }
 // Direct execution is allowed only when this walk proves the tree
 // free of everything Seatbelt name rules cannot see: hardlinks
-// (nlink>1), symlinks other than node_modules/.bin entries that
-// resolve inside the root, and any path that cannot be verified.
+// (nlink>1), symlinks other than node_modules/.bin entries and
+// pnpm virtual-store package links that resolve inside the root
+// (package links only into a node_modules/.pnpm subtree), and any
+// path that cannot be verified.
 // File contents are never inspected here or in recheck() — an
 // ordinary-name file's contents are the agent's judgement to read
 // or write, bounded by the name-based protected paths (hidden())
@@ -627,7 +649,22 @@ function nameDenied(rel){
     /\.local\//.test(padded)||
     /\.manta\/[^/]+\/accounts\//.test(padded)||
     /[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(\/|$)/.test(rel)||
-    rel==='node_modules/app-builder-lib/certs/root_certs.keychain'
+    /^node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?app-builder-lib\/certs\/root_certs\.keychain$/.test(rel)
+}
+// The only symlinks an installer may add to a tree: .bin entries
+// and pnpm virtual-store package links. Shared by the verify walk
+// and the checked-copy staging below so the two can never drift:
+// a link outside this shape is neither trusted for direct
+// execution nor reconstructed in the copy. Package links must
+// additionally resolve into a node_modules/.pnpm subtree of the
+// same tree; .bin entries keep the simpler rule (relative target
+// resolving inside the tree, enforced by the verify caller).
+function installLink(home,rel,target){
+  if(path.isAbsolute(target))return false
+  if(/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel))return true
+  if(!/(^|\/)node_modules\/(\.pnpm\/[^/]+\/node_modules\/[^/]+(\/[^/]+)?|@[^/]+\/[^/]+|[^/]+)$/.test(rel))return false
+  const inside=path.relative(home,path.resolve(path.dirname(path.join(home,rel)),target))
+  return inside!==''&&inside!=='..'&&!inside.startsWith('../')&&/(^|\/)node_modules\/\.pnpm\//.test(inside)
 }
 // One verify walk for one tree (the workspace root or a writable
 // external folder, #99). prior is the recheck fast path: entries
@@ -651,8 +688,7 @@ function walkVerify(home,prior){
         const prev=prior.links.get(rel)
         if(prev&&prev[0]===identity(st)&&prev[1]===target){ links.set(rel,prev); return }
       }
-      const bin=/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)
-      if(!(bin&&!path.isAbsolute(target))){ unsafe=true; return }
+      if(!installLink(home,rel,target)){ unsafe=true; return }
       const resolved=path.resolve(path.dirname(path.join(home,rel)),target)
       if(resolved!==home&&!resolved.startsWith(home+'/')){ unsafe=true; return }
       links.set(rel,[identity(st),target])
@@ -750,11 +786,13 @@ function writeViewFile(rel,bytes,mode){
 // through open() and copied, and copy entries whose source
 // vanished or became protected are pruned. File contents are
 // copied as they are — judging them is the agent's work, bounded
-// by the name-based protected paths skipped above. npm's relative
-// .bin entries are reconstructed inside the copy only if the
-// target was itself checked and copied.
+// by the name-based protected paths skipped above. Only install
+// links (see installLink: .bin entries and pnpm package links)
+// are reconstructed inside the copy, and only when their target
+// was itself checked and copied (a staged file, or a directory
+// holding staged files); every other symlink stays dropped.
 function snapshot(home) {
-  const prior=loadManifest(),files=new Map(),bins=[]
+  const prior=loadManifest(),files=new Map(),links=[]
   if(!fs.lstatSync(view,{throwIfNoEntry:false}))fs.mkdirSync(view,{recursive:true})
   function visit(rel){
     if(hidden(home,rel))return
@@ -762,10 +800,8 @@ function snapshot(home) {
     try {
       const st=fs.lstatSync(file)
       if(st.isSymbolicLink()){
-        if(/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)){
-          const target=fs.readlinkSync(file)
-          if(!path.isAbsolute(target))bins.push([rel,target])
-        }
+        const target=fs.readlinkSync(file)
+        if(installLink(home,rel,target))links.push([rel,target])
         return
       }
       if(st.isDirectory()){
@@ -792,10 +828,28 @@ function snapshot(home) {
   }
   visit('')
   pin(home)
-  const desired=new Map()
-  for(const [rel,target] of bins){
+  const copied=new Set(files.keys())
+  for(const staged of files.keys())for(let d=path.dirname(staged);d&&d!=='.';d=path.dirname(d))copied.add(d)
+  const desired=new Map(),aliases=new Map()
+  for(const [rel,target] of links){
+    if(/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel))continue
     const to=path.join(path.dirname(rel),target)
-    if(!files.has(to))continue
+    if(!copied.has(to))continue
+    aliases.set(rel,to)
+    desired.set(rel,path.relative(path.dirname(path.join(view,rel)),path.join(view,to)))
+  }
+  for(const [rel,target] of links){
+    if(!/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel))continue
+    const to=path.join(path.dirname(rel),target)
+    // A .bin entry may point through a reconstructed package link
+    // (../<pkg>/bin/<cli> where <pkg> is itself a pnpm link into
+    // the store); resolve that one alias hop against the staged
+    // files, never through a link that was not reconstructed.
+    let effective=to
+    for(const [linkRel,linkTo] of aliases){
+      if(to===linkRel||to.startsWith(linkRel+'/')){ effective=linkTo+to.slice(linkRel.length); break }
+    }
+    if(!copied.has(effective))continue
     desired.set(rel,path.relative(path.dirname(path.join(view,rel)),path.join(view,to)))
   }
   const keepDirs=new Set()

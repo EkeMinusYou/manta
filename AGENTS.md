@@ -9,7 +9,7 @@ making design decisions.
 
 - Commit in appropriately sized commits and push directly to `main`. Keep
   going without asking for approval at each step.
-- Verify with `npm run build` (includes typecheck). Do not run UI automation
+- Verify with `pnpm run build` (includes typecheck). Do not run UI automation
   tests on the owner's machine.
 - Development is benchmark-driven: `docs/BENCHMARK.md` lists the acceptance
   criteria derived from Orca Bot's behavior. Work the gaps in order, verify

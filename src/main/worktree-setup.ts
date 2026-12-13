@@ -221,11 +221,17 @@ const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) =>
       guards.join('\n')
     const policyFile = join(scratch, 'setup.sb')
     writeFileSync(policyFile, profile, { mode: 0o600, flag: 'wx' })
+    // pnpm 12.29 uses XDG_RUNTIME_DIR (not TMPDIR) for both locks.
+    // Share it across this project's installs only. Use a distinct
+    // files-format store so existing SQLite stores stay untouched.
     const args = [
       '-i',
       'PATH=/opt/homebrew/bin:/usr/bin:/bin',
       'HOME=' + cacheHome,
       'TMPDIR=' + scratch,
+      'XDG_RUNTIME_DIR=' + cacheHome,
+      'PNPM_CONFIG_STORE_INDEX_FORMAT=files',
+      'PNPM_CONFIG_STORE_DIR=' + join(cacheHome, 'pnpm-files'),
       'XDG_CACHE_HOME=' + join(cacheHome, '.cache'),
       'npm_config_cache=' + join(cacheHome, '.npm'),
       'OPENSSL_CONF=/dev/null',

@@ -17,7 +17,7 @@
 # Prerequisites: same as sign-and-notarize.sh minus the notary key —
 # run inside the owner's GUI login session (herdr `hc run`), with the
 # bundle packaged identity-free first:
-#   npx electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false
+#   pnpm exec electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false
 set -u
 cd "$(dirname "$0")/.."
 APP=${1:-dist/mac-arm64/Manta.app}

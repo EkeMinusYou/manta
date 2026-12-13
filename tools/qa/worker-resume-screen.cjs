@@ -1,4 +1,4 @@
-// Run after npm run build. Fake IPC only, using the dedicated headless shell.
+// Run after pnpm run build. Fake IPC only, using the dedicated headless shell.
 const fs = require('node:fs')
 const { join, resolve } = require('node:path')
 const assert = require('node:assert/strict')

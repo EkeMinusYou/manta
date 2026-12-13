@@ -7,7 +7,7 @@
 // composing segment underlined, the textarea text transparent
 // throughout), matching Orca's editor, which never swaps layers.
 //
-// Run after `npm run build` on a machine with the dedicated
+// Run after `pnpm run build` on a machine with the dedicated
 // Playwright headless shell (tools/qa/headless-shell.cjs). It
 // launches no Chrome GUI and touches no real account: the
 // window.manta fixture records each send locally, including its destination.

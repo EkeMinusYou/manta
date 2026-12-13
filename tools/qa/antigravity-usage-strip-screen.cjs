@@ -1,4 +1,4 @@
-// Run after npm run build. Local renderer and mock IPC only; the
+// Run after pnpm run build. Local renderer and mock IPC only; the
 // dedicated Playwright Chromium headless shell is the only browser
 // (tools/qa/headless-shell.cjs), never Google Chrome.
 const assert = require('node:assert/strict')

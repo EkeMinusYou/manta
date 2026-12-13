@@ -1,4 +1,4 @@
-// Run after npm run build. The optional argument points to a second local renderer build.
+// Run after pnpm run build. The optional argument points to a second local renderer build.
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const { resolve } = require('node:path')

@@ -124,7 +124,7 @@ One command runs all three layers and writes a dated hole list,
   remaining entry is journey e's dispatch feedback, which stays on
   the real-machine round-trip list by design. Recorded in
   `docs/BENCHMARK.md` §17. From the ship step on, the loop is also
-  wired as `npm run qa:surface`.
+  wired as `pnpm run qa:surface`.
 
 ## Files
 

@@ -1,4 +1,4 @@
-// Run after npm run build, on the host (outside a Workspace access
+// Run after pnpm run build, on the host (outside a Workspace access
 // shell). Only the dedicated Chromium headless shell is allowed:
 // Manta's own pinned install (tools/qa/install-headless-shell.cjs,
 // #98) or the Playwright-managed cache. Set PLAYWRIGHT_CORE and
