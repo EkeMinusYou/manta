@@ -16,6 +16,14 @@ const bot = {id:'b1',name,folder:name,agent:'codex',account:'demo',loginStatus:{
   avatar:null, purpose:'検証用の会話', latestLine:null, paused:false, firstRun:false, createdAt:new Date().toISOString(),
   workers:[],tools:[],boundProject:null,disabledSkills:[],skillProjects:[],notifications:{},permissionMode:'ask',model:null,effort:null}
 fs.mkdirSync(join(fake,'bots',name),{recursive:true})
+// The picker's mock must mirror production staging: main only
+// accepts attachment rows staged under the bot's attachments/
+// directory (validateAttachments), so an arbitrary path such as
+// /demo/design.png is dropped at send time and never reaches the
+// journal (#106).
+const stagedAttachmentPath=join(fake,'bots',name,'attachments','staged-design.png')
+fs.mkdirSync(join(fake,'bots',name,'attachments'),{recursive:true})
+fs.writeFileSync(stagedAttachmentPath,'fake-png-bytes')
 const tasks=[],items=[],events=[],sessions=new Map()
 const {loadJournal}=load('../../src/main/journal.ts')
 const {listBotChats,renameBotChat}=load('../../src/main/chats.ts')
@@ -28,16 +36,17 @@ const list=()=>listBotChats(name).map(chat=>({...chat,busy:manager.chatBusy(name
 appendJournal(name,{role:'assistant',text:'ホームだけの記録',at:new Date().toISOString()})
 const prior=manager.createSideChat(bot,'既存の相談')
 appendJournal(name,{role:'assistant',text:'以前の会話だけの記録',at:new Date().toISOString()},{threadId:prior.id})
-function mocks({bot,tasks,items,width}){
+function mocks({bot,tasks,items,width,stagedPath}){
   const handlers={}
   window.emit = event=>handlers.onSessionEvent({botName:bot.name,event})
   const surface={items,corruptCount:0}
   window.calls=[]
+  window.stagedAttachmentPath=stagedPath
   const data={listBots:[bot],listAccounts:[],listDispatches:tasks,listItems:surface,getBotsEnabled:true,
     getPanelWidth:width,getSidebarWidth:220,getLanguage:{language:'ja',locale:'ja'},getChatPermission:'ask',
     getHostAppearance:{theme:'dark',appFontFamily:'',reduceVisualEffects:true},getPermissionRules:[],getBotMemory:null,getMemoryUpkeep:null,getLookAround:null,
     getAgentAvailability:{available:true},getBotAvatarData:null,
-    pickAttachments:[{name:'デザイン案.png',path:'/demo/design.png',mimeType:'image/png'}]}
+    pickAttachments:[{name:'デザイン案.png',path:stagedPath,mimeType:'image/png'}]}
   const api={
     ...Object.fromEntries(['listChats','createChat','getThreadHistory','renameChat','sendChatMessage','clearConversation'].map(k=>[k,(...args)=>window.backend(k,args.slice(1))])),
     getHistory:()=>window.backend('history',[])
@@ -85,7 +94,7 @@ async function run(){
      await flush()
      return ok
    })
-   await page.addInitScript(mocks,{bot,tasks,items,width})
+   await page.addInitScript(mocks,{bot,tasks,items,width,stagedPath:stagedAttachmentPath})
    await page.goto('https://manta.invalid/index.html')
    await page.locator('.composer textarea').first().waitFor()
    await page.waitForTimeout(320)
@@ -209,6 +218,62 @@ async function run(){
    await page.getByRole('tab',{name:'Home Chat'}).click()
    await see('ホームだけの記録')
    await hidden('最初の応答の続き')
+   // #106: files staged in the home composer travel with /side and
+   // /btw — sent with the first message, or staged in the side
+   // composer for a bare command — instead of staying behind.
+   const homeInput=page.locator('.composer textarea').first()
+   const homeAttach=()=>page.getByRole('button',{name:'ファイルを添付'}).first().click()
+   await homeAttach()
+   await see('デザイン案.png')
+   await homeInput.fill('/side 画像の相談')
+   await homeInput.press('Enter')
+   await page.waitForFunction(t=>window.calls.some(c=>c[0]==='sendChatMessage' && c[3]===t && c[4]?.[0]?.path===window.stagedAttachmentPath),'画像の相談')
+   await page.waitForTimeout(180)
+   const handedId=await page.evaluate(()=>window.calls.filter(c=>c[0]==='sendChatMessage').at(-1)[2])
+   const handedRows=loadJournal(name,{threadId:handedId}).filter(m=>m.role==='user')
+   assert(handedRows.some(m=>m.text==='画像の相談' && m.attachments?.includes('デザイン案.png')),JSON.stringify(handedRows))
+   await page.getByRole('tab',{name:'Home Chat'}).click()
+   await hidden('デザイン案.png')
+   await homeAttach()
+   await see('デザイン案.png')
+   await homeInput.fill('/btw')
+   await homeInput.press('Enter')
+   await see('デザイン案.png')
+   await shot('13-side-attachment-handoff')
+   const bareTab=await selected.locator('span').first().innerText()
+   await page.getByRole('tab',{name:'Home Chat'}).click()
+   await hidden('デザイン案.png')
+   await page.getByRole('tab',{name:bareTab}).click()
+   await see('デザイン案.png')
+   await send('添付つきの相談')
+   await page.waitForTimeout(180)
+   const bareId=await page.evaluate(()=>window.calls.filter(c=>c[0]==='sendChatMessage').at(-1)[2])
+   assert.notEqual(bareId,handedId)
+   const bareRows=loadJournal(name,{threadId:bareId}).filter(m=>m.role==='user')
+   assert(bareRows.some(m=>m.text==='添付つきの相談' && m.attachments?.includes('デザイン案.png')),JSON.stringify(bareRows))
+   console.log('PASS /side and /btw attachment hand-off')
+   // The hand-off scenario ends in the bare side chat, but the
+   // narrow pass below measures the HOME composer and the reload
+   // search below keys off `tab`, so return home and pin those
+   // premises: home history intact with no side questions leaked
+   // into it, no chip left staged at home, and every chat the
+   // later steps rely on still listed.
+   await page.getByRole('tab',{name:'Home Chat'}).click()
+   await page.waitForFunction(()=>document.querySelector('[role=tab][aria-selected=true]')?.textContent?.includes('Home Chat'))
+   await see('ホームだけの記録')
+   // Scope the leak check to the home transcript body: a page-wide
+   // text search also matches conversation tab titles (the bare
+   // chat was auto-named from its first message), which are not
+   // part of the home history this pass relies on.
+   const homeTranscript=page.locator('.chat-appearance .scrollbar-sleek.h-full.overflow-y-auto',{hasText:'ホームだけの記録'}).first()
+   assert.equal(await homeTranscript.getByText('画像の相談',{exact:true}).count(),0)
+   assert.equal(await homeTranscript.getByText('添付つきの相談',{exact:true}).count(),0)
+   assert.equal(await homeTranscript.getByText('デザイン案.png',{exact:true}).count(),0)
+   assert(loadJournal(name).some(m=>m.text==='ホームだけの記録'))
+   assert(!loadJournal(name).some(m=>m.text==='画像の相談' || m.text==='添付つきの相談'))
+   assert(list().some(c=>c.title===tab.trim()),'reload-search chat missing')
+   assert(list().some(c=>c.id===handedId))
+   assert(list().some(c=>c.id===bareId))
    await page.setViewportSize({width:920,height:620})
    await shot('07-narrow')
    const sendButton = page.getByRole('button',{name:'送信',exact:true})
