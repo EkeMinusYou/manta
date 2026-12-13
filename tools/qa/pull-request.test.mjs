@@ -204,6 +204,92 @@ test('ahead-only flow needs no host commit and defaults the title from the head'
   assert.ok(!names(host).includes('commit'))
 })
 
+test('resumed task: start head already carries the branch commits, yet the PR is created (#131)', async () => {
+  const branch = nextBranch()
+  // The follow-up task starts at the previous task's committed head:
+  // preview.base === preview.head and the task-relative ahead is
+  // false, with a clean tree. The old gate failed this as
+  // no_changes before ever checking the base-relative diff.
+  const host = fakeHost(branch, {
+    preview: { head: HEAD, base: HEAD, ahead: false, files: [], blocked: [] }
+  })
+  const result = await createPullRequest(host, ctxFor(branch), { title: 'Resumed work' })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.created, true)
+  assert.equal(result.sha, HEAD, 'no host commit: the branch commits are the PR')
+  assert.ok(!names(host).includes('commit'))
+  const historyCalls = host.calls.filter((call) => Array.isArray(call) && call[0] === 'checkHistory')
+  assert.deepEqual(historyCalls[0].slice(1), [HEAD, BASE_SHA],
+    'the gate asks the host port for the diff from the common ancestor of base and head')
+  const pushed = host.calls.find((call) => Array.isArray(call) && call[0] === 'push')
+  assert.equal(pushed[1], HEAD)
+})
+
+test('ledger: a resumed-task retry at the same sha returns before the changes gate (#131)', async () => {
+  const branch = nextBranch()
+  const overrides = {}
+  const host = fakeHost(branch, overrides)
+  const first = await createPullRequest(host, ctxFor(branch), {})
+  assert.equal(first.ok, true)
+  const callsAfterFirst = host.calls.length
+  // A follow-up task in the same process: start head == head, clean
+  // tree, and even a history port that would now report no_changes
+  // (the base has since merged the branch). The ledger entry for
+  // this exact sha is answered first — no gate, push or create.
+  overrides.preview = { head: HEAD, base: HEAD, ahead: false, files: [], blocked: [] }
+  overrides.historyError = new PullRequestError('no_changes', 'history', 'merged since')
+  const second = await createPullRequest(host, ctxFor(branch), {})
+  assert.equal(second.ok, true, JSON.stringify(second))
+  assert.equal(second.duplicate, true)
+  assert.equal(second.url, first.url)
+  const retryCalls = names(host).slice(callsAfterFirst)
+  assert.ok(!retryCalls.includes('checkHistory') && !retryCalls.includes('push') && !retryCalls.includes('createPr'))
+})
+
+test('resumed retry after a pushed-but-uncreated attempt re-fetches the existing PR, never recreates (#131)', async () => {
+  const branch = nextBranch()
+  let found = false
+  const overrides = {
+    preview: { head: HEAD, base: HEAD, ahead: false, files: [], blocked: [] },
+    createError: new PullRequestError('pr_create_failed', 'create', 'transport died'),
+    findPr: () => found ? {
+      number: 11, url: 'https://github.com/EkeMinusYou/manta/pull/11', state: 'OPEN', draft: false, title: 'made it'
+    } : null
+  }
+  const host = fakeHost(branch, overrides)
+  // A previous task (or a lost ledger after a restart) pushed the
+  // branch, but creation never confirmed: nothing is recorded.
+  const first = await createPullRequest(host, ctxFor(branch), {})
+  assert.equal(first.ok, false)
+  assert.equal(first.code, 'pr_create_failed')
+  assert.equal(names(host).filter((name) => name === 'push').length, 1)
+  // The resumed task retries: same start head, same sha. The push is
+  // an up-to-date no-op in reality, the lookup finds the open PR the
+  // first attempt actually made, and no second create is issued.
+  found = true
+  overrides.createError = undefined
+  const second = await createPullRequest(host, ctxFor(branch), {})
+  assert.equal(second.ok, true, JSON.stringify(second))
+  assert.equal(second.created, false)
+  assert.equal(second.duplicate, true)
+  assert.equal(second.number, 11)
+  assert.equal(names(host).filter((name) => name === 'createPr').length, 1, 'exactly one create across both attempts')
+  assert.equal(names(host).filter((name) => name === 'push').length, 2, 'the retry re-pushes the fixed sha (never force)')
+})
+
+test('a merged or closed existing PR is not returned as the open duplicate', async () => {
+  for (const state of ['MERGED', 'CLOSED']) {
+    const branch = nextBranch()
+    const host = fakeHost(branch, {
+      findPr: () => ({ number: 7, url: 'https://github.com/EkeMinusYou/manta/pull/7', state, draft: false, title: 'already there' })
+    })
+    const result = await createPullRequest(host, ctxFor(branch), {})
+    assert.equal(result.ok, true, state)
+    assert.equal(result.created, true, state + ': only OPEN counts as the existing PR; gh remains the authority for the rest')
+    assert.equal(result.number, 42, state)
+  }
+})
+
 test('permission denied: approval refused stops before push and create (commit stays local)', async () => {
   const branch = nextBranch()
   const host = fakeHost(branch, {
@@ -290,13 +376,18 @@ test('extra or rewritten history beyond the approved base is refused before push
 
 test('no changes and blocked files are structured refusals', async () => {
   const branchA = nextBranch()
+  // (#131) The gate is no longer preview.ahead (task-start-relative):
+  // the host port reports an empty substantive diff from the common
+  // ancestor of base and head as no_changes from checkHistory.
   const hostA = fakeHost(branchA, {
-    preview: { head: HEAD, base: '0'.repeat(40), ahead: false, files: [], blocked: [] }
+    preview: { head: HEAD, base: HEAD, ahead: false, files: [], blocked: [] },
+    historyError: new PullRequestError('no_changes', 'history', 'no substantive changes from the common ancestor')
   })
   const none = await createPullRequest(hostA, ctxFor(branchA), {})
   assert.equal(none.ok, false)
   assert.equal(none.code, 'no_changes')
-  assert.ok(!names(hostA).includes('push'))
+  assert.equal(none.stage, 'history')
+  assert.ok(!names(hostA).includes('push') && !names(hostA).includes('createPr') && !names(hostA).includes('commit'))
 
   const branchB = nextBranch()
   const blocked = [{ reason: 'possible secret or binary file', files: ['src/secret-like.ts'] }]

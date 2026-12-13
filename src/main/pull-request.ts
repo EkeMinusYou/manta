@@ -217,8 +217,13 @@ export interface PullRequestHost {
   headSubject(): Promise<string>
   /** The dedicated branch's current head, for the post-approval check. */
   headSha(): Promise<string>
-  /** The approved sha must descend from the approved base snapshot
-   * (merge-base equality) with no merge commits in between. */
+  /** The branch side of sha must carry a substantive tree diff from
+   * its common ancestor with the approved base snapshot, with no
+   * merge commits on the branch side (#131). The base snapshot need
+   * not be an ancestor of sha: when only the base advanced past the
+   * fork point, the common ancestor is that fork point and the
+   * branch-side diff is judged from there. Throws
+   * PullRequestError('no_changes', …) when that diff is empty. */
   checkHistory(sha: string, baseSha: string): Promise<void>
   /** Push exactly this sha to the dedicated branch ref — never a
    * moving branch name, never force. */
@@ -349,14 +354,33 @@ async function executePullRequest(
     }
     if (preview.blocked.length > 0) return blockedFailure('selection', preview.blocked)
     const pendingFiles = preview.files
-    if (!preview.ahead && pendingFiles.length === 0)
-      throw new PullRequestError('no_changes', 'selection', 'The dedicated branch has no commits ahead of its base and no eligible new changes.')
 
+    // The ledger is consulted before the changes gate (#131): a
+    // retry from a resumed task — whose start head already contains
+    // the branch commits — must re-find the PR this process created
+    // for exactly this head instead of failing as "no changes".
     const ledgerKey = repo.toLowerCase() + '#' + branch
     const ledgered = completed.get(ledgerKey)
     if (ledgered && pendingFiles.length === 0 && ledgered.sha === preview.head) {
       const itemLinked = ledgered.itemLinked || recordSafely(ctx, ledgered.url)
       return { ...ledgered, duplicate: true, itemLinked }
+    }
+
+    // (#131) preview.ahead is relative to this task's start head, so
+    // commits a previous task left on the dedicated branch never
+    // make it true in a follow-up task; it must not gate PR creation.
+    // With nothing pending, the gate is the substantive diff from
+    // the common ancestor of the approved base snapshot and the
+    // branch head — judged before approval, so an empty diff (the
+    // branch has not diverged from the base, or its commits net to
+    // no tree change) never reaches the owner or GitHub.
+    if (pendingFiles.length === 0) {
+      try {
+        await host.checkHistory(preview.head, target.baseSha)
+      } catch (error) {
+        if (error instanceof PullRequestError) throw error
+        throw new PullRequestError('target_mismatch', 'history', 'The dedicated branch could not be checked against the approved base.')
+      }
     }
 
     let title = input.title
@@ -432,7 +456,8 @@ async function executePullRequest(
       await host.checkHistory(sha, target.baseSha)
     } catch (error) {
       if (error instanceof PullRequestError) throw error
-      throw new PullRequestError('target_mismatch', 'history', 'The approved commits are not based on the approved base.')
+      throw new PullRequestError('target_mismatch', 'history',
+        'The approved commits do not have a clean history from their common ancestor with the approved base.')
     }
 
     try {
@@ -708,17 +733,36 @@ export function hostPullRequestPort(scope: Scope, ticket: WorkerChangesTicket, a
       return (await gitRead(['rev-parse', '--verify', 'refs/heads/' + scope.branch + '^{commit}'])).trim()
     },
     async checkHistory(sha, baseSha) {
+      // (#131) Judge the branch side from the common ancestor of the
+      // base snapshot and sha — the same three-dot diff GitHub shows
+      // for the PR. The base tip itself need not be an ancestor of
+      // sha: when only the base advanced (behind > 0, ahead from the
+      // fork point unchanged), merge-base still names the fork point
+      // and the branch-side commits/diff are measured from there.
+      // An empty branch side (no commits, or commits whose trees net
+      // to the common ancestor) is not a merge-base failure but a
+      // substantive no-changes result.
       let mergeBase: string
+      let commits: number
       let merges: number
+      let changedFiles: number
       try {
         mergeBase = (await gitRead(['merge-base', baseSha, sha])).trim()
-        merges = Number((await gitRead(['rev-list', '--merges', '--count', baseSha + '..' + sha])).trim())
+        if (!/^[0-9a-f]{40,64}$/.test(mergeBase)) throw new Error('no common ancestor')
+        commits = Number((await gitRead(['rev-list', '--count', mergeBase + '..' + sha])).trim())
+        merges = Number((await gitRead(['rev-list', '--merges', '--count', mergeBase + '..' + sha])).trim())
+        changedFiles = (await gitRead(['diff', '--name-only', '--no-renames',
+          '--no-ext-diff', '--no-textconv', mergeBase, sha]))
+          .split('\n').filter((line) => line.trim()).length
       } catch {
         throw new PullRequestError('target_mismatch', 'history', 'The approved commits could not be checked against the approved base.')
       }
-      if (mergeBase !== baseSha || !Number.isSafeInteger(merges) || merges !== 0)
+      if (!Number.isSafeInteger(commits) || !Number.isSafeInteger(merges) || merges !== 0)
         throw new PullRequestError('target_mismatch', 'history',
-          'The approved commits are not a linear descendant of the approved base; nothing was pushed.')
+          'The approved commits are not a linear descendant of their common ancestor with the approved base; nothing was pushed.')
+      if (commits === 0 || changedFiles === 0)
+        throw new PullRequestError('no_changes', 'history',
+          'The dedicated branch has no substantive changes from its common ancestor with the base branch.')
     },
     async push(sha) {
       try {
