@@ -56,26 +56,42 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
   let homeChat = false
   let workspace = false
   let outputs = []
+  // A failed assertion inside the request handler must fail the test
+  // fast, not hang it: an unanswered request leaves the CLI waiting
+  // on the model, the turn never settles, and the only symptom is a
+  // stopped server. Record the first failure, end the response so
+  // the CLI unblocks, and reject every turn still waiting on it.
+  let failServer
+  const serverFailed = new Promise((_,reject)=>{failServer=reject})
+  serverFailed.catch(()=>{})
   const server = http.createServer(async(req,res)=>{
-    let body = ''
-    for await (const chunk of req) body += chunk
-    const request = JSON.parse(body)
-    if (!request.tools?.length) {
-      console.log('auxiliary model',request.model)
-      return respond(res,'Fixture',++calls)
-    }
-    if (workspace) {
-      const names = request.tools.map(tool=>tool.name)
-      assert.deepEqual(names.sort(),['diff','edit','glob','grep','list','read','shell','write'].map(name=>'workspace_'+name))
-      const last = request.input.at(-1)
-      if (last.type === 'function_call_output') {
-        console.log(last.call_id,last.output.slice(0,180))
-        outputs.push(last.output)
+    try {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const request = JSON.parse(body)
+      if (!request.tools?.length) {
+        console.log('auxiliary model',request.model)
+        return await respond(res,'Fixture',++calls)
       }
+      if (workspace) {
+        const names = request.tools.map(tool=>tool.name)
+        // Strictly the current GO_WORKSPACE_TOOLS (opencode-permission.ts):
+        // the eight file/shell tools plus the two #98 headless tools.
+        assert.deepEqual(names.sort(),['diff','edit','glob','grep','headless_check','headless_usage_check','list','read','shell','write'].map(name=>'workspace_'+name))
+        const last = request.input.at(-1)
+        if (last.type === 'function_call_output') {
+          console.log(last.call_id,last.output.slice(0,180))
+          outputs.push(last.output)
+        }
+      }
+      assert.equal(request.model,model)
+      assert.ok(queue.length,'unexpected inference')
+      await respond(res,queue.shift(),++calls)
+    } catch (error) {
+      failServer(error)
+      if (!res.headersSent) res.writeHead(500,{'Content-Type':'text/plain'})
+      res.end('fixture server failure: '+String(error?.message||error))
     }
-    assert.equal(request.model,model)
-    assert.ok(queue.length,'unexpected inference')
-    await respond(res,queue.shift(),++calls)
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
@@ -179,7 +195,7 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     const opening = worker ? 'session/load' : 'session/new'
     if (worker) await workers.sendToWorker(bots.getBot(bot.name),worker.id,task)
     else worker = workers.startWorker(bots.getBot(bot.name),{workerName:'',task,origin:'ui'}).worker
-    const record = await settled.promise
+    const record = await Promise.race([settled.promise,serverFailed])
     console.log(opening,methods,events,stops,approvals,record.status,record.result,record.errorMessage)
     assert.ok(methods.includes(opening))
     assert.ok(methods.includes('session/set_config_option'))
@@ -240,8 +256,11 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
   fs.writeFileSync(join(project,'sample.js'),'// hello')
   fs.writeFileSync(join(project,'key.PEM'),'dummy')
   fs.mkdirSync(join(project,'keys'))
-  // Test content-based isolation under an ordinary filename. Keep only the
-  // standard PKCS#8 label from a throwaway key. Never write key material.
+  // An ordinary filename holding dummy secret-like content: contents
+  // are the agent's judgement now, so the shell may read and move it
+  // (asserted below), while name-protected paths and links still
+  // refuse. Keep only the standard PKCS#8 label from a throwaway
+  // key. Never write key material.
   const { privateKey } = require('node:crypto').generateKeyPairSync('ed25519')
   const [label] = privateKey.export({type:'pkcs8',format:'pem'}).split('\n',1)
   fs.writeFileSync(join(project,'keys','ordinary.txt'),label+'\nPublic fixture only\n')
@@ -277,7 +296,13 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     shell('env'), 'Boundaries checked'
   ],'done','Boundaries checked')
   assert.equal(outputs.length,13)
-  for(const out of outputs.slice(0,-1)) assert.match(out,/Outside workspace|link or special file|protected path|No such file|Operation not permitted|EPERM/)
+  for(const [i,out] of outputs.entries()){
+    if(i===8){ assert.match(out,/BEGIN PRIVATE KEY/); continue }
+    if(i===9||i===12) continue
+    assert.match(out,/Outside workspace|link or special file|protected path|No such file|Operation not permitted|EPERM/)
+  }
+  assert.equal(fs.existsSync(join(project,'moved','ordinary.txt')),true)
+  assert.equal(fs.existsSync(join(project,'keys','ordinary.txt')),false)
   assert.doesNotMatch(outputs.at(-1),/MANTA|OPENCODE|XDG|API_KEY|TOKEN/)
   assert.equal(fs.readFileSync(join(home,'outside'),'utf8'),'dummy')
   assert.equal(fs.existsSync(join(project,'unwanted')),false)
@@ -335,7 +360,7 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     finished=Promise.withResolvers()
     queue=[step,'Home done']
     chat.send('Check the home fixture')
-    await finished.promise
+    await Promise.race([finished.promise,serverFailed])
     console.log('home',methods,'cards',approvals)
     assert.equal(approvals,cards)
     assert.equal(queue.length,0)

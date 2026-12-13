@@ -59,7 +59,7 @@ const fields = {
 }
 const writableExts=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
 const readonlyExts=policy.roots.slice(1).filter(r=>!r.writable).length
-const shellDescription='Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks, non-.bin symlinks and secret content run in an incremental checked copy instead. Use relative paths for the workspace tree.'+
+const shellDescription='Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks and non-.bin symlinks run in an incremental checked copy instead. Use relative paths for the workspace tree.'+
   (writableExts.length?' Writable external folders registered for this project have the same shell access as the workspace tree: use their real absolute paths ('+writableExts.join(', ')+'). If a real external path is denied, that folder could not be verified for direct execution; its checked copy is at '+writableExts.map((p,i)=>path.join(policy.temp,'extw'+i)+' (copy of '+p+')').join(', ')+' — use that absolute path instead and changes are published back to the real folder.':'')+
   (readonlyExts?' Read-only external folders are available via read/list/grep/glob only, never shell.':'')+
   ' Git metadata and network are denied in the workspace and external folders alike, so git pull/fetch cannot run in any of them.'
@@ -316,7 +316,7 @@ async function headlessUsageCheck(percentText,tmp){
 // serialized by the queue below) by the trusted worker's verify
 // walk, per tree: the workspace root and each registered writable
 // external folder independently. 'direct' only when that tree is
-// provably free of hardlinks, non-.bin symlinks, secret content
+// provably free of hardlinks, non-.bin symlinks
 // and unverifiable paths; otherwise 'copy', the persistent checked
 // copy synced incrementally. A failed verification always lands
 // that tree on 'copy'. Read-only external folders never reach the
@@ -362,7 +362,7 @@ async function call(name,a) {
       // another tool, the owner). Re-verify incrementally before
       // every direct command: unchanged files cost only a stat
       // against the verify manifest, changed/new files get the
-      // full link+content checks, and any violation switches that
+      // full link+readability checks, and any violation switches that
       // tree to its checked copy for good.
       let verdict=''
       try { verdict=checked('recheck',policy.temp,{homeDir:h,verifyFile:homeVerify(h)}) } catch {}
@@ -454,22 +454,13 @@ function hiddenPath(home,rel) {
   }
   return rel==='node_modules/app-builder-lib/certs/root_certs.keychain'
 }
-function secret(bytes,rel){
-  // latin1 preserves byte boundaries in native modules without decoding
-  // hundreds of MB of binary data as UTF-8. Always inspect key material.
-  if((dependency.test(rel)||rel==='src/main/keychain.ts')&&
-    (bytes.length>1048576||(!rel.endsWith('.png')&&bytes.includes(0))))return true
-  const text=bytes.toString('latin1')
-  if(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{16,}/i.test(text)||
-    /(?:AKIA|ASIA)[A-Z0-9]{16}/.test(text))return true
-  // Also check the formerly unscanned binaries and dependencies. Match
-  // identifiers at token boundaries there (e.g. CSS mask- and task-list).
-  const bundled=/^out\/renderer\/assets\/(emacs-lisp|wolfram|wasm)-[\w-]+[.]js$/.test(rel)
-  if(bundled||(rel.split('/').includes('node_modules')&&!dependency.test(rel))||bytes.includes(0)||bytes.length>1048576)
-    return /(?:^|[^\w-])(?:sk-[\w-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})/i.test(text)
-  const plain=rel==='package-lock.json'?text.replace(/^ *"integrity": "sha512-[A-Za-z0-9+/]{86}==",?$/gm,''):text
-  return /(?:AKIA|ASIA)[A-Z0-9]{16}|sk-[\w-]{16,}/i.test(plain)
-}
+// File contents are never judged here: whether an ordinary-name
+// file may be read, written or executed is the agent's judgement.
+// The only content-adjacent guards in Workspace access are the
+// name-based protected paths (hidden() above and the Seatbelt
+// profile's name denies); content-shape scans remain only outside
+// Workspace access, guarding publication, setup and imports
+// (see docs/OPENCODE-GO.md).
 function open(home,rel,mode,fn) {
   if(hidden(home,rel))fail(area(home)+': protected path')
   const file=path.join(home,rel)
@@ -481,8 +472,22 @@ function open(home,rel,mode,fn) {
     const bytes=fs.readFileSync(fd)
     if(identity(fs.fstatSync(fd))!==identity(stat)||identity(fs.lstatSync(file))!==identity(stat))
       fail(area(home)+': file replaced')
-    if(secret(bytes,rel))fail(area(home)+': protected content')
     return fn(bytes,stat,fd)
+  } finally {fs.closeSync(fd)}
+}
+// Link/readability probe for the verify walks: proves the file is a
+// regular, singly-linked, readable file whose identity did not
+// change while it was opened. Contents are deliberately not read:
+// verify/recheck judge links and paths only, never file content.
+function probe(home,rel) {
+  const file=path.join(home,rel)
+  const before=fs.lstatSync(file)
+  const fd=fs.openSync(file,flags|fs.constants.O_RDONLY,0o600)
+  try {
+    const stat=fs.fstatSync(fd)
+    if(!stat.isFile()||stat.nlink!==1||stat.dev!==pin(home).dev||identity(stat)!==identity(before)||identity(fs.lstatSync(file))!==identity(stat))
+      fail(area(home)+': link or replacement')
+    return stat
   } finally {fs.closeSync(fd)}
 }
 function info(home,rel) {
@@ -505,9 +510,10 @@ function entries(home,rel) {
 // check around readdir, but without re-pinning and re-realpathing
 // every directory. Descent is component-by-component from the
 // pinned root (symlinked dirs are never recursed), and every file
-// copied or verified still goes through open()'s NOFOLLOW_ANY,
-// device and identity checks; the root is pinned again at the end
-// of the walk. Single-path tools keep using entries()/info().
+// copied still goes through open()'s NOFOLLOW_ANY, device and
+// identity checks while every file verified goes through probe();
+// the root is pinned again at the end of the walk. Single-path
+// tools keep using entries()/info().
 function walkEntries(home,rel) {
   const dir=path.join(home,rel)
   const before=fs.lstatSync(dir)
@@ -516,7 +522,7 @@ function walkEntries(home,rel) {
   return names
 }
 function store(home,rel,bytes,expected,mode=0o644) {
-  if(hidden(home,rel)||secret(bytes,rel))fail(area(home)+': protected output')
+  if(hidden(home,rel))fail(area(home)+': protected output')
   if(home===root&&/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
   if(!expected){
     pin(home)
@@ -543,9 +549,11 @@ function run(command,args,cwd,ok=[0]) {
 // Direct execution is allowed only when this walk proves the tree
 // free of everything Seatbelt name rules cannot see: hardlinks
 // (nlink>1), symlinks other than node_modules/.bin entries that
-// resolve inside the root, secret content under ordinary names
-// (open() applies the same content check as the read tools), and
-// any path that cannot be verified. Hidden paths are tolerable
+// resolve inside the root, and any path that cannot be verified.
+// File contents are never inspected here or in recheck() — an
+// ordinary-name file's contents are the agent's judgement to read
+// or write, bounded by the name-based protected paths (hidden())
+// that apply in both shell modes. Hidden paths are tolerable
 // only when the shell profile refuses them by name; the mirror
 // below is deliberately case-sensitive, so a name the profile
 // might not refuse (e.g. an upper-case extension) forces copy
@@ -567,7 +575,7 @@ function nameDenied(rel){
 // One verify walk for one tree (the workspace root or a writable
 // external folder, #99). prior is the recheck fast path: entries
 // whose identity is unchanged since verification cost one lstat;
-// changed/new files get the full hardlink and content checks.
+// changed/new files get the full hardlink and readability checks.
 function walkVerify(home,prior){
   let unsafe=false
   const files=new Map(),links=new Map()
@@ -601,7 +609,7 @@ function walkVerify(home,prior){
     }
     if(!st.isFile()||st.nlink!==1){ unsafe=true; return }
     if(prior&&prior.files.get(rel)===identity(st)){ files.set(rel,identity(st)); return }
-    try{ open(home,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
+    try{ files.set(rel,identity(probe(home,rel))) }catch{ unsafe=true }
   }
   try{
     pin(home)
@@ -620,10 +628,11 @@ function verify(){
 // Incremental re-verification before each direct command. The
 // verify manifest holds the identity of every file/link that was
 // clean at verification time. Unchanged entries cost one lstat
-// each; changed or new files get the full hardlink and content
-// checks again, and anything unverifiable (including a missing or
-// malformed manifest) returns 'copy' so the launcher switches
-// this session to the checked copy permanently.
+// each; changed or new files get the hardlink and readability
+// checks again (never a content read), and anything unverifiable
+// (including a missing or malformed manifest) returns 'copy' so
+// the launcher switches this session to the checked copy
+// permanently.
 function recheck(){
   let prior
   try{
@@ -676,12 +685,15 @@ function writeViewFile(rel,bytes,mode){
   fs.writeFileSync(dest,bytes,{flag:'wx',mode:mode&0o755})
   return identity(fs.lstatSync(dest))
 }
-// Materialize only inspected bytes into the persistent copy. Never
-// copy an inode by link or follow a checkout symlink. Unchanged
-// files (source and copy identities both match the manifest) are
-// not re-read or rewritten; changed, new and view-damaged files
-// are rechecked through open() and copied, and copy entries whose
-// source vanished or became protected are pruned. npm's relative
+// Materialize only bytes read through open()'s no-follow identity
+// checks into the persistent copy. Never copy an inode by link or
+// follow a checkout symlink. Unchanged files (source and copy
+// identities both match the manifest) are not re-read or
+// rewritten; changed, new and view-damaged files are rechecked
+// through open() and copied, and copy entries whose source
+// vanished or became protected are pruned. File contents are
+// copied as they are — judging them is the agent's work, bounded
+// by the name-based protected paths skipped above. npm's relative
 // .bin entries are reconstructed inside the copy only if the
 // target was itself checked and copied.
 function snapshot(home) {
@@ -717,7 +729,6 @@ function snapshot(home) {
         })
       }
     }catch(e){
-      if(e.safe&&e.message.endsWith('protected content'))return
       if(e.code==='EPERM'||e.code==='EACCES')return
       throw e
     }
@@ -884,7 +895,6 @@ function tool(){
       const from=path.join(base,name)
       if(hidden(root,name)||!fs.statSync(from).isFile())continue
       const old=fs.readFileSync(from)
-      if(secret(old,name))continue
       const current=fs.lstatSync(path.join(root,name),{throwIfNoEntry:false})
       const to=path.join(job,'current')
       if(current){
