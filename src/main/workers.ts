@@ -6004,10 +6004,13 @@ export class WorkerManager {
    * corrupt files fail hydration exactly as they are skipped by the
    * scan, and result summaries stay the caller's toSummary. Returns
    * null whenever the index cannot prove equivalence with the scan:
-   * not built/failed/unavailable, a write awaiting its flush, the
-   * folder changed since the build (directory mtime mismatch), or
+   * no sealed generation, a write awaiting its flush, any indexed
+   * file's size/mtime no longer matching a fresh stat (in-place
+   * overwrites included — directory mtime cannot see those), or
    * the build skipped foreign records (the scan does not bot-filter
-   * its retry collection, so its result could differ).
+   * its retry collection, so its result could differ). Residual: a
+   * rewrite preserving both size and mtime evades the stat check;
+   * the record files carry the same assumption.
    */
   private taskRecordsFromIndex(
     botName: string,
@@ -6016,16 +6019,13 @@ export class WorkerManager {
   ): DispatchRecord[] | null {
     const index = peekWorkerHistoryIndex(workerHistoryScope(botName))
     if (!index || !index.serveReady()) return null
-    if (index.foreignCountAtBuild() !== 0) return null
-    const builtMtime = index.builtDirMtimeMs()
-    if (builtMtime === null) return null
-    let dirMtime: number
-    try {
-      dirMtime = statSync(dispatchesDir(botName)).mtimeMs
-    } catch {
-      return null
-    }
-    if (dirMtime !== builtMtime) return null
+    // Equivalence proof (#157 review): every file in the folder must
+    // still match its indexed size+mtime, with no foreign records
+    // skipped at build time. Directory mtime is NOT sufficient — it
+    // does not move when an existing file is overwritten in place,
+    // and taskRecordsOf feeds send/resume/dedup decisions, not just
+    // display. Any doubt falls back to the JSON scan in the caller.
+    if (!index.verifySnapshotSync()) return null
     const rows = index.listMetadata({ workerId })
     if (!rows) return null
     if (retries) {

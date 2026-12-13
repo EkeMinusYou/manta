@@ -1,21 +1,20 @@
 // node --test tools/qa/worker-history-readpath.test.mjs
 //
-// #157 read-path connection: WorkerManager.taskRecordsOf (the task
-// history behind worker-read and the resume/send checks) serving
-// from the worker-history index when it can prove equivalence with
-// the JSON scan, and falling back to the scan otherwise.
+// #157 read-path connection: WorkerManager.taskRecordsOf serving
+// from the worker-history index only behind a stat-verified
+// snapshot, and falling back to the JSON scan otherwise (including
+// same-size in-place overwrites, which directory mtime cannot see).
 //
-// Same bundle seams as worker-reuse.test.mjs (in-memory bot ledger,
-// in-memory journal, electron stub) plus one more: the bundle's
-// workerHistoryScope points at an extensionless index filename,
-// because the sandboxed QA shell refuses to create *.sqlite3 files.
-// The production scope helper is untouched.
+// Bundle seams mirror worker-reuse.test.mjs (in-memory bot ledger,
+// in-memory journal, electron stub) plus: the index scope points at
+// an in-memory database, the refresh throttle is disabled, and the
+// index registry accessors are re-exported so the test can drive
+// builds deterministically. Production code is untouched.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { rolldown } from 'rolldown'
-import { DatabaseSync } from 'node:sqlite'
 
 const home = mkdtempSync(join(process.cwd(), '.histindex-test-'))
 const originalHome = process.env.MANTA_HOME
@@ -85,9 +84,8 @@ function testSeams() {
         )
       }
       if (id.endsWith('/src/main/worker-history-index.ts')) {
-        // The 30s refresh throttle would make the foreign-record
-        // refresh wait out the whole poll window; the bundle seam
-        // disables just the throttle (production value untouched).
+        // Disable the 30s refresh throttle so scheduled refreshes
+        // land inside the test windows (production value untouched).
         const code = readFileSync(id, 'utf8')
         const marker = 'const REFRESH_THROTTLE_MS = 30_000'
         assert.ok(code.includes(marker), 'throttle seam: unexpected REFRESH_THROTTLE_MS')
@@ -97,9 +95,9 @@ function testSeams() {
         const code = readFileSync(id, 'utf8')
         const marker = 'WorkerHistoryIndex.indexPathForBotDir(botDir(botName))'
         assert.ok(code.includes(marker), 'index-path seam: unexpected workerHistoryScope shape')
-        return code.replace(
-          marker,
-          "join(botDir(botName), 'worker-history-index-for-test')"
+        return (
+          code.replace(marker, "':memory:'") +
+          "\nexport { getWorkerHistoryIndex, peekWorkerHistoryIndex } from './worker-history-index'\n"
         )
       }
       return undefined
@@ -119,7 +117,9 @@ const electronStub = join(home, 'node_modules', 'electron')
 mkdirSync(electronStub, { recursive: true })
 writeFileSync(join(electronStub, 'package.json'), JSON.stringify({ name: 'electron', version: '0.0.0', main: 'index.js' }))
 writeFileSync(join(electronStub, 'index.js'), 'module.exports = {}\n')
-const { WorkerManager } = (await import(join(home, 'workers.cjs'))).default
+const bundleExports = (await import(join(home, 'workers.cjs'))).default
+const { WorkerManager, getWorkerHistoryIndex } = bundleExports
+assert.equal(typeof getWorkerHistoryIndex, 'function')
 
 const BOT = 'hist'
 const folder = join(home, 'bots', BOT)
@@ -168,7 +168,6 @@ for (let i = 0; i < TOTAL; i++) {
 }
 writeFileSync(join(dispatchesDir, 'corrupt-a.json'), '{broken')
 writeFileSync(join(dispatchesDir, 'corrupt-b.json'), 'also broken')
-// Target worker instance for the readWorker smoke below.
 writeFileSync(join(folder, 'workers', 'wk-7.json'), JSON.stringify({
   id: 'wk-7', botId: 'bot-hist', botName: BOT, workerName: 'worker-7',
   agent: 'codex', account: 'demo', projectPath: project, projectName: BOT,
@@ -177,40 +176,27 @@ writeFileSync(join(folder, 'workers', 'wk-7.json'), JSON.stringify({
   createdAt: '2026-01-01', updatedAt: '2026-01-01'
 }))
 
-const indexPath = join(folder, 'worker-history-index-for-test')
 const manager = new WorkerManager(() => {})
-
-function rawIndexMeta(key) {
-  const db = new DatabaseSync(indexPath, { readOnly: true, timeout: 0 })
-  try {
-    const row = db.prepare('SELECT value FROM index_meta WHERE key = ?').get(key)
-    return row ? String(row.value) : undefined
-  } finally {
-    db.close()
-  }
+const indexScope = {
+  botName: BOT,
+  botId: 'bot-hist',
+  dispatchesDir,
+  indexPath: ':memory:'
 }
-async function waitForBuilt() {
-  const deadline = Date.now() + 30_000
-  for (;;) {
-    try {
-      if (rawIndexMeta('built_at')) return
-    } catch {
-      // index file not created yet / mid-write: keep polling
-    }
-    if (Date.now() > deadline) throw new Error('index did not build within 30s')
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-}
+const index = getWorkerHistoryIndex(indexScope)
 
-test('taskRecordsOf serves from the index when built and caught up, identical to the scan', async (t) => {
-  // Fallback first (also schedules the background build).
+test('taskRecordsOf serves from the index behind stat verification, identical to the scan', async (t) => {
   const retriesScan = new Set()
   const scanStart = performance.now()
   const scanRecords = manager.taskRecordsOf(BOT, 'wk-7', retriesScan)
   const scanMs = performance.now() - scanStart
   assert.equal(scanRecords.length, PER_WORKER)
+  // Not sealed yet: the index path must not have served.
+  assert.equal(index.verifySnapshotSync(), false)
 
-  await waitForBuilt()
+  const built = await index.ensureBuilt()
+  assert.equal(built.ok, true)
+  assert.equal(index.verifySnapshotSync(), true)
 
   const retriesIndex = new Set()
   const indexStart = performance.now()
@@ -221,17 +207,43 @@ test('taskRecordsOf serves from the index when built and caught up, identical to
   assert.deepEqual([...retriesIndex].sort(), [...retriesScan].sort())
   assert.ok(
     indexMs < scanMs,
-    `index path (${indexMs.toFixed(1)}ms) should beat the scan (${scanMs.toFixed(1)}ms)`
+    `index path (${indexMs.toFixed(1)}ms incl. stat verification) should beat the scan (${scanMs.toFixed(1)}ms)`
   )
   t.diagnostic(
-    `records=${TOTAL} workers=${WORKERS} scan=${scanMs.toFixed(1)}ms index=${indexMs.toFixed(1)}ms`
+    `records=${TOTAL} workers=${WORKERS} scan=${scanMs.toFixed(1)}ms index+verify=${indexMs.toFixed(1)}ms`
   )
 
-  // worker-read end to end over the indexed history.
   const read = manager.readWorker(BOT, 'wk-7')
   assert.equal(read.worker.id, 'wk-7')
   assert.equal(read.tasks.length, PER_WORKER)
   assert.match(read.tasks[0].resultText, /result/)
+})
+
+test('same-size in-place overwrite defeats directory mtime but not stat verification', async () => {
+  // w-49 carries retryOf 'w-48'; rewrite it same-length in place.
+  const path = join(dispatchesDir, 'w-49.json')
+  const before = statSync(path)
+  const current = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(current.retryOf, 'w-48')
+  const rewritten = { ...current, retryOf: 'w-99' }
+  const bytes = JSON.stringify(rewritten)
+  assert.equal(bytes.length, before.size)
+  writeFileSync(path, bytes)
+
+  assert.equal(index.verifySnapshotSync(), false)
+  const retries = new Set()
+  const records = manager.taskRecordsOf(BOT, 'wk-7', retries)
+  assert.equal(records.length, PER_WORKER)
+  // Fallback scan sees the new value; a stale index would not.
+  assert.ok(retries.has('w-99'))
+  assert.ok(!retries.has('w-48'))
+
+  const refreshed = await index.ensureBuilt()
+  assert.equal(refreshed.ok, true)
+  assert.equal(index.verifySnapshotSync(), true)
+  const retries2 = new Set()
+  manager.taskRecordsOf(BOT, 'wk-7', retries2)
+  assert.ok(retries2.has('w-99'))
 })
 
 test('a foreign record in the folder disables the index path but never the result', async () => {
@@ -244,27 +256,18 @@ test('a foreign record in the folder disables the index path but never the resul
   }
   writeFileSync(join(dispatchesDir, 'foreign-1.json'), JSON.stringify(foreign))
 
-  // The folder changed, so the next call falls back to the scan
-  // (which, unlike the index, does not bot-filter) and queues a
-  // refresh that records the foreign skip.
   const retries = new Set()
   const records = manager.taskRecordsOf(BOT, 'wk-7', retries)
   assert.equal(records.length, PER_WORKER + 1)
   assert.ok(records.some((r) => r.id === 'foreign-1'))
   assert.ok(retries.has('w-foreign-target'))
 
-  const deadline = Date.now() + 30_000
-  for (;;) {
-    try {
-      if (rawIndexMeta('foreign_count') === '1') break
-    } catch {
-      // keep polling
-    }
-    if (Date.now() > deadline) throw new Error('refresh did not record the foreign skip')
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
+  const refreshed = await index.ensureBuilt()
+  assert.equal(refreshed.ok, true)
+  assert.equal(index.foreignCountAtBuild(), 1)
+  assert.equal(index.verifySnapshotSync(), false)
 
-  // Even after the refresh lands (directory mtime caught up), the
+  // Even with the folder stat-verified against the index, the
   // foreign record keeps the index path off: the scan's unfiltered
   // retry collection could differ from the index's.
   const retries2 = new Set()
