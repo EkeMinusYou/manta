@@ -18,6 +18,12 @@ import {
   type FailureItemFact, type FailureLineageIndex
 } from '../shared/failure-item-lineage'
 import {
+  noteDispatchRecordWritten,
+  scheduleWorkerHistoryIndexRefresh,
+  WorkerHistoryIndex,
+  type WorkerHistoryIndexScope
+} from './worker-history-index'
+import {
   parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
 } from './worker-diff-handoff'
 import {
@@ -816,6 +822,19 @@ export function dispatchesDir(botName: string): string {
   return join(botDir(botName), 'dispatches')
 }
 
+/** The bot's worker-history index scope (#157): the index file lives
+ * in the bot folder beside `dispatches/`, and ownership is the
+ * bot's stable id when the bot is known (null mirrors the
+ * name-only matching listDispatches applies to legacy records). */
+function workerHistoryScope(botName: string): WorkerHistoryIndexScope {
+  return {
+    botName,
+    botId: getBot(botName)?.id ?? null,
+    dispatchesDir: dispatchesDir(botName),
+    indexPath: WorkerHistoryIndex.indexPathForBotDir(botDir(botName))
+  }
+}
+
 function dispatchPath(botName: string, id: string): string {
   return join(dispatchesDir(botName), `${id}.json`)
 }
@@ -890,6 +909,9 @@ function writeRecordExclusive(record: DispatchRecord): void {
     }
     throw error
   }
+  // #157: keep the derived SQLite index in step with the record just
+  // created. Best-effort only — the record file above is authoritative.
+  noteDispatchRecordWritten(workerHistoryScope(botName), record)
 }
 
 function newWorkerId(): string {
@@ -908,6 +930,9 @@ function writeRecord(record: DispatchRecord): void {
   const botName = currentBotName(record)
   mkdirSync(dispatchesDir(botName), { recursive: true })
   writeJsonFileAtomic(dispatchPath(botName, record.id), record)
+  // #157: reflect the settled state in the derived index (also
+  // best-effort; the next refresh reconciles from disk regardless).
+  noteDispatchRecordWritten(workerHistoryScope(botName), record)
 }
 
 function isDispatchRecord(value: unknown): value is DispatchRecord {
@@ -6431,6 +6456,11 @@ export class WorkerManager {
    * not show a worker running forever.
    */
   listDispatches(botName: string): DispatchSummary[] {
+    // #157: keep the derived worker-history index maintained in the
+    // background (debounced + throttled inside the module). The
+    // listing below still serves from the JSON records unchanged;
+    // switching reads to the index follows the async bulk-read work.
+    scheduleWorkerHistoryIndexRefresh(workerHistoryScope(botName))
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
