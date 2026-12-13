@@ -1,20 +1,29 @@
 /**
- * Narrow-window layout (#141, #137 reproduction): when the CSS
- * viewport (which already shrinks under UI zoom) cannot hold the
- * actually-open side panels plus a readable main column, the open
- * panels float over the main column instead of squeezing it to
- * zero. The panels stay mounted — only their positioning changes —
- * so focus, a composer's draft, panel-local state, the manual
- * open/closed choices and the saved widths are untouched, and
- * widening the window (or zooming back out) restores the inline
- * layout exactly as it was.
+ * Narrow-window layout (#141, #137 reproduction; corrected after
+ * PR #43 review): when the CSS viewport (which already shrinks
+ * under UI zoom) cannot hold the actually-open side panels plus a
+ * readable main column, the main column wins outright — it stays
+ * in the foreground, fully operable, and the panels leave the
+ * flow. Opening a panel while narrow is an explicit, temporary
+ * sheet (one side at a time, over the main column), never a
+ * second simultaneous overlay: two fixed panels at 520px cover
+ * the transcript and composer entirely even though the main
+ * column's DOM width is the full viewport (PR #43's first cut).
+ *
+ * The saved open/closed choices and widths are never touched by
+ * narrow mode — neither by entering it nor by opening/closing a
+ * sheet — so widening (or zooming back out) restores the inline
+ * layout exactly as it was. Panels stay mounted while hidden
+ * (inert + display none), so composer drafts, panel-local state
+ * and focus survive; hidden panels contribute no tab stops.
  *
  * Orca clamps the right sidebar's *rendered* width against the
  * window width while keeping the saved width
  * (right-sidebar-width.ts: reserve 320px of non-sidebar area),
- * and T3 Code switches its right panel to a popover/sheet at
- * `max-width: 980px` (rightPanelLayout.ts). Manta combines the
- * two at its own widths: the trigger is computed from the real
+ * and T3 Code switches its right panel to a popover sheet at
+ * `max-width: 980px` (rightPanelLayout.ts — the toggle becomes a
+ * popover trigger, so outside-click/Esc close it). Manta combines
+ * the two at its own widths: the trigger is computed from the real
  * persisted panel widths, not a fixed breakpoint, because both
  * panels can be open at once (280–480px left + 240–560px right).
  */
@@ -22,7 +31,7 @@
 /** The main column (transcript + composer) never shrinks below this in-flow. */
 export const MIN_MAIN_COLUMN_WIDTH = 360
 
-/** An overlay panel leaves at least this sliver of the main column uncovered. */
+/** A sheet panel leaves at least this sliver of the main column uncovered. */
 export const NARROW_OVERLAY_EDGE_GUTTER = 48
 
 export interface NarrowLayoutInput {
@@ -35,9 +44,12 @@ export interface NarrowLayoutInput {
 }
 
 export interface NarrowLayout {
+  /**
+   * True when the saved-open panels cannot fit beside a readable
+   * main column: the main column takes the full viewport in the
+   * foreground and open panels become on-demand sheets.
+   */
   narrow: boolean
-  sidebarOverlay: boolean
-  panelOverlay: boolean
   /** Width the main column gets: the full viewport while narrow, else what's left. */
   mainWidth: number
 }
@@ -54,14 +66,12 @@ export function computeNarrowLayout(input: NarrowLayoutInput): NarrowLayout {
     viewportWidth > 0 && viewportWidth < occupied + MIN_MAIN_COLUMN_WIDTH
   return {
     narrow,
-    sidebarOverlay: narrow && input.sidebarVisible,
-    panelOverlay: narrow && input.panelOpen,
     mainWidth: narrow ? viewportWidth : Math.max(0, viewportWidth - occupied)
   }
 }
 
 /**
- * An overlay panel's rendered width: the saved width, capped so the
+ * A sheet panel's rendered width: the saved width, capped so the
  * panel never covers the whole window. The saved width itself is
  * never rewritten here — widening restores it verbatim.
  */

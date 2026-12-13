@@ -9037,9 +9037,11 @@ function BotPanel(props: {
    * its top strip (Orca's activity bar carries the close; the
    * titlebar's panel toggle shows only while the panel is closed). */
   onClosePanel: () => void
-  /** #141: the capped rendered width while floating over a narrow
-   * window (undefined = inline at the saved width). */
+  /** #141: the capped rendered width while shown as the narrow
+   * sheet (undefined = inline at the saved width). */
   overlayWidth?: number
+  /** #141: mounted but hidden+inert while narrow with no sheet shown. */
+  hidden?: boolean
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -9192,7 +9194,8 @@ function BotPanel(props: {
   )
   return (
     <aside
-      className="bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar"
+      className={`bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar${props.hidden ? ' hidden' : ''}`}
+      inert={props.hidden}
       data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
       style={{ width: props.overlayWidth ?? props.width }}
       aria-label={translate('{name} のパネル', { name: bot.name })}
@@ -9780,8 +9783,10 @@ function GroupPanel(props: {
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
   onClosePanel: () => void
-  /** #141: capped rendered width while floating over a narrow window. */
+  /** #141: capped rendered width while shown as the narrow sheet. */
   overlayWidth?: number
+  /** #141: mounted but hidden+inert while narrow with no sheet shown. */
+  hidden?: boolean
 }): React.JSX.Element {
   const host = props.members[0]
   const mergedItems = props.members
@@ -9830,7 +9835,8 @@ function GroupPanel(props: {
     .join(' · ')
   return (
     <aside
-      className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground [--group-face-ring:var(--sidebar)]"
+      className={`bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground [--group-face-ring:var(--sidebar)]${props.hidden ? ' hidden' : ''}`}
+      inert={props.hidden}
       data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
       style={{ width: props.overlayWidth ?? props.width }}
     >
@@ -9993,8 +9999,10 @@ function WorkerActivityPanel(props: {
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
   onClosePanel: () => void
-  /** #141: capped rendered width while floating over a narrow window. */
+  /** #141: capped rendered width while shown as the narrow sheet. */
   overlayWidth?: number
+  /** #141: mounted but hidden+inert while narrow with no sheet shown. */
+  hidden?: boolean
 }): React.JSX.Element {
   const { nested, originName } = props
   const running = nested.filter((worker) => worker.status === 'running')
@@ -10025,12 +10033,13 @@ function WorkerActivityPanel(props: {
   )
   return (
     <aside
-      className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground"
+      className={`bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground${props.hidden ? ' hidden' : ''}`}
+      inert={props.hidden}
       data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
       aria-label={translate('子ワーカー')}
       style={{
         width: props.overlayWidth ?? props.width,
-        // #141: while floating, the overlay width already caps the
+        // #141: as a sheet the overlay width already caps the
         // panel; the inline clamp below stays for wide windows.
         maxWidth:
           props.overlayWidth !== undefined
@@ -13201,9 +13210,9 @@ function SidebarToggleIcon(): React.JSX.Element {
 function AppTitlebar(props: {
   sidebarVisible: boolean
   sidebarWidth: number
-  /** #141: while the sidebar floats over a narrow window, the titlebar
-   * segment shrinks to its controls so the toggle stays reachable
-   * beside an open right panel (which covers the titlebar's right). */
+  /** #141: while narrow, the sidebar is a sheet rather than an
+   * inline column, so the titlebar segment shrinks to its controls
+   * and the toggle stays reachable (and switchable) from either sheet. */
   sidebarOverlay?: boolean
   /** The sidebar surface treatment (tint/translucency) for the left segment. */
   surfaceStyle: React.CSSProperties
@@ -22449,6 +22458,25 @@ export default function App(): React.JSX.Element {
     return () => window.removeEventListener('resize', onResize)
   }, [])
   /**
+   * #141 (PR #43 review): the panel sheet shown over the main
+   * column while narrow — at most one side at a time, opened only
+   * by an explicit toggle and closed by ×, the backdrop, Esc or
+   * the same toggle. Purely transient: it never writes the saved
+   * open/closed choices, so widening restores them verbatim.
+   */
+  const [narrowSheet, setNarrowSheet] = useState<'sidebar' | 'panel' | null>(null)
+  useEffect(() => {
+    if (!narrowSheet) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      // A menu/dialog open inside the sheet owns this Escape first.
+      if (document.querySelector('[role="dialog"], [role="menu"]')) return
+      setNarrowSheet(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [narrowSheet])
+  /**
    * The left sidebar's width in px (batch M): Orca's chrome layout
    * drags its sidebar and persists the width; Manta persists it in
    * the host settings (settings.ts, next to the window state) and
@@ -24631,6 +24659,38 @@ export default function App(): React.JSX.Element {
   const panelOpen = workerPanelKey
     ? workerPanels[workerPanelKey] ?? (homePanelOpen && nestedWorkers.length > 0)
     : homePanelOpen
+  /**
+   * #141: narrow from the *actual* saved-open widths. While
+   * narrow the main column is the foreground (full viewport) and
+   * both panels leave the flow; a panel returns only as the one
+   * explicit sheet (`narrowSheet`). The settings shell has no
+   * right panel, so only the sidebar can sheet there.
+   */
+  const narrowLayout = computeNarrowLayout({
+    viewportWidth,
+    sidebarWidth,
+    sidebarVisible: !sidebarHidden,
+    panelWidth,
+    panelOpen: view === 'chat' && !!current && panelOpen
+  })
+  const narrow = narrowLayout.narrow
+  const sidebarSheetShown = narrow && narrowSheet === 'sidebar'
+  const panelSheetShown = narrow && narrowSheet === 'panel'
+  const sidebarEffectiveVisible = narrow ? sidebarSheetShown : !sidebarHidden
+  const panelEffectiveVisible = narrow ? panelSheetShown : panelOpen
+  const renderedSidebarWidth = sidebarSheetShown
+    ? overlayPanelWidth(sidebarWidth, viewportWidth)
+    : sidebarWidth
+  const renderedPanelOverlayWidth = panelSheetShown
+    ? overlayPanelWidth(panelWidth, viewportWidth)
+    : undefined
+  // A sheet exists only while narrow and in its view; widening (or
+  // leaving chat for the panel) drops it without touching saved state.
+  useEffect(() => {
+    if (narrowSheet && (!narrow || (narrowSheet === 'panel' && view !== 'chat'))) {
+      setNarrowSheet(null)
+    }
+  }, [narrowSheet, narrow, view])
   const currentChatKey = current && currentChat ? `${current.name}\n${currentChat.id}` : ''
   /**
    * Prompt-suggestion reader interest (batch BP): declared for the
@@ -28009,6 +28069,34 @@ export default function App(): React.JSX.Element {
     }
   }
 
+  /**
+   * #141 narrow toggles: while narrow they flip only the transient
+   * sheet (one side at a time), leaving the saved choices alone;
+   * wide, they keep their original meaning. The sheets' close
+   * buttons follow the same rule, so × in narrow never rewrites
+   * the saved panel state either.
+   */
+  const toggleSidebar = (): void => {
+    if (narrow) {
+      setNarrowSheet((sheet) => (sheet === 'sidebar' ? null : 'sidebar'))
+    } else {
+      setSidebarHidden((hidden) => !hidden)
+    }
+  }
+  const togglePanel = (): void => {
+    if (narrow) {
+      setNarrowSheet((sheet) => (sheet === 'panel' ? null : 'panel'))
+    } else {
+      toggleCurrentPanel()
+    }
+  }
+  const closePanel = (): void => {
+    // Wide, closing follows each surface's own saved choice (the
+    // worker surface flips its workerPanels entry, not Home's).
+    if (narrow) setNarrowSheet(null)
+    else toggleCurrentPanel()
+  }
+
   /** A panel worker row's jump: scroll its card in the transcript into view. */
   const handleOpenDispatch = (dispatchId: string): void => {
     // A dispatch with a persistent worker opens the worker's own
@@ -28097,6 +28185,10 @@ export default function App(): React.JSX.Element {
       onClick={() => {
         onNavigate?.()
         setSettingsPage(page)
+        // #141: choosing a page in the narrow sheet returns the
+        // settings body to the foreground instead of leaving the
+        // sheet over it.
+        setNarrowSheet(null)
       }}
       // Orca's SettingsSidebar navItemClassName (MIT), current form:
       // the worktree-sidebar foreground steps and the 3px sidebar-ring
@@ -28164,7 +28256,7 @@ export default function App(): React.JSX.Element {
           return
         case 'sidebar.left.toggle':
           event.preventDefault()
-          setSidebarHidden((hidden) => !hidden)
+          toggleSidebar()
           return
         case 'zoom.in':
         case 'zoom.out':
@@ -28196,7 +28288,7 @@ export default function App(): React.JSX.Element {
           return
         }
         case 'sidebar.right.toggle':
-          toggleCurrentPanel()
+          togglePanel()
           return
       }
     }
@@ -28257,7 +28349,7 @@ export default function App(): React.JSX.Element {
       window.removeEventListener('keyup', onKeyUpTap)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.name, panelOpen, workerPanelKey, view])
+  }, [current?.name, panelOpen, workerPanelKey, view, narrow])
 
   /**
    * The transcript with tool runs folded (batch F; threshold #124):
@@ -30494,22 +30586,6 @@ export default function App(): React.JSX.Element {
         ? { backgroundColor: 'transparent' }
         : {}
 
-  // #141: from the real open panel widths — the settings shell has
-  // no right panel, so only the sidebar can float there.
-  const narrowLayout = computeNarrowLayout({
-    viewportWidth,
-    sidebarWidth,
-    sidebarVisible: !sidebarHidden,
-    panelWidth,
-    panelOpen: view === 'chat' && !!current && panelOpen
-  })
-  const renderedSidebarWidth = narrowLayout.sidebarOverlay
-    ? overlayPanelWidth(sidebarWidth, viewportWidth)
-    : sidebarWidth
-  const renderedPanelOverlayWidth = narrowLayout.panelOverlay
-    ? overlayPanelWidth(panelWidth, viewportWidth)
-    : undefined
-
   return (
     <WorkerResumeContext.Provider value={new Map(
       (workersByBot[current?.name ?? ''] ?? [])
@@ -30532,20 +30608,20 @@ export default function App(): React.JSX.Element {
           The tab strip lives in it; the Bot panel toggle sits at its
           right end only while the panel is closed. */}
       <AppTitlebar
-        sidebarVisible={!sidebarHidden}
+        sidebarVisible={sidebarEffectiveVisible}
         sidebarWidth={sidebarWidth}
-        sidebarOverlay={narrowLayout.sidebarOverlay}
+        sidebarOverlay={narrow}
         surfaceStyle={view !== 'settings' ? sidebarSurfaceStyle : {}}
         showAppName={hostAppearance?.showTitlebarAppName ?? true}
         onHideAppName={() =>
           void handleHostAppearanceChange({ showTitlebarAppName: false })
         }
-        onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
+        onToggleSidebar={toggleSidebar}
         fullScreen={windowFullScreen}
-        showPanelToggle={view === 'chat' && !!current && !panelOpen}
+        showPanelToggle={view === 'chat' && !!current && !panelEffectiveVisible}
         panelLabel={workerPanelKey ? translate('子ワーカー') : translate('ボットパネル')}
-        panelOpen={panelOpen}
-        onTogglePanel={toggleCurrentPanel}
+        panelOpen={panelEffectiveVisible}
+        onTogglePanel={togglePanel}
       >
         {view === 'chat' && current && (
           <ConversationTabs
@@ -30561,7 +30637,10 @@ export default function App(): React.JSX.Element {
             chatBusy={chatBusy}
             unread={tabUnread}
             attention={currentTabAttention}
-            onActivate={(tab) => activateTab(current.name, tab)}
+            onActivate={(tab) => {
+              activateTab(current.name, tab)
+              setNarrowSheet(null)
+            }}
             onReorder={(ref, toIndex) => {
               setOpenTabs((prev) => ({
                 ...prev,
@@ -30580,6 +30659,7 @@ export default function App(): React.JSX.Element {
             onSettings={() => {
               setSettingsPage('host')
               setView('settings')
+              setNarrowSheet(null)
             }}
             onNewHome={async () => {
               if (!await window.manta.clearConversation(current.name, true)) return false
@@ -30601,15 +30681,19 @@ export default function App(): React.JSX.Element {
           <aside
             className={cn(
               'relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar',
-              sidebarHidden && 'hidden'
+              (sidebarHidden || (narrow && !sidebarSheetShown)) && 'hidden'
             )}
-            data-narrow-overlay={narrowLayout.sidebarOverlay ? 'sidebar' : undefined}
+            inert={narrow && !sidebarSheetShown}
+            data-narrow-overlay={sidebarSheetShown ? 'sidebar' : undefined}
             style={{ width: renderedSidebarWidth }}
           >
             <div className="box-border flex h-12 shrink-0 items-center px-3">
               <button
                 type="button"
-                onClick={() => setView('chat')}
+                onClick={() => {
+                  setView('chat')
+                  setNarrowSheet(null)
+                }}
                 // Orca's SettingsSidebar back row (#137): full-width
                 // h-8 rail geometry with the sidebar-ring focus ring.
                 className="flex h-8 w-full items-center gap-2 rounded-lg px-3 text-left text-[13px] font-medium text-muted-foreground outline-none transition-colors hover:bg-worktree-sidebar-accent/60 hover:text-worktree-sidebar-foreground focus-visible:ring-[3px] focus-visible:ring-worktree-sidebar-ring/50"
@@ -31536,9 +31620,10 @@ export default function App(): React.JSX.Element {
       <aside
         className={cn(
           'sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar',
-          sidebarHidden && 'hidden'
+          (sidebarHidden || (narrow && !sidebarSheetShown)) && 'hidden'
         )}
-        data-narrow-overlay={narrowLayout.sidebarOverlay ? 'sidebar' : undefined}
+        inert={narrow && !sidebarSheetShown}
+        data-narrow-overlay={sidebarSheetShown ? 'sidebar' : undefined}
         style={{
           width: renderedSidebarWidth,
           ...sidebarSurfaceStyle
@@ -31559,6 +31644,7 @@ export default function App(): React.JSX.Element {
             type="button"
             onClick={() => {
               setView('automations')
+              setNarrowSheet(null)
             }}
             aria-current={view === 'automations' ? 'page' : undefined}
             className={cn(
@@ -31822,6 +31908,7 @@ export default function App(): React.JSX.Element {
                     setActiveGroupId(null)
                     setSelected(bot.name)
                     setView('chat')
+                    setNarrowSheet(null)
                   }}
                   onHover={handleRowHover}
                   onHoverEnd={handleRowHoverEnd}
@@ -32001,10 +32088,12 @@ export default function App(): React.JSX.Element {
                 onActivate={(tab) => {
                   setView('chat')
                   activateTab(bot.name, tab)
+                  setNarrowSheet(null)
                 }}
                 onOpenGroup={(groupId) => {
                   setView('chat')
                   openGroup(groupId)
+                  setNarrowSheet(null)
                 }}
                 onDeleteChat={(chat) =>
                   requestDeleteChat(bot.name, chat.id, chat.title)
@@ -32055,6 +32144,7 @@ export default function App(): React.JSX.Element {
             onClick={() => {
               setSettingsPage('accounts')
               setView('settings')
+              setNarrowSheet(null)
             }}
           >
             <Settings className="size-4" />
@@ -33368,14 +33458,29 @@ export default function App(): React.JSX.Element {
       )}
       </div>
       </div>
+        {/* #141: while a narrow sheet is shown, a click outside it
+            closes the sheet (T3 Code's popover-sheet semantics).
+            The sidebar sheet starts below the titlebar so its
+            toggles stay clickable to switch sheets. */}
+        {narrowSheet && (
+          <div
+            data-narrow-backdrop=""
+            aria-hidden="true"
+            className="fixed inset-x-0 bottom-0 z-30 bg-foreground/10"
+            style={{ top: narrowSheet === 'sidebar' ? 'var(--app-header-height)' : 0 }}
+            onClick={() => setNarrowSheet(null)}
+          />
+        )}
         {/* Batch AP: the Bot panel is a full-height sibling of the
             content column now (Orca's RightSidebar), so its top
             strip lines up with the titlebar band. Batch AU (SW-06):
             the panel FOLLOWS the focused surface, the main column's
             own precedence — a group room shows the group's panel, a
             worker conversation its dispatched workers, and home /
-            side chats keep the bot panel. */}
-        {view === 'chat' && current && panelOpen && (
+            side chats keep the bot panel. While narrow it renders
+            for a saved-open panel too, hidden+inert until its
+            sheet is explicitly shown. */}
+        {view === 'chat' && current && (panelOpen || panelSheetShown) && (
           activeGroup ? (
             <GroupPanel
               messages={messages}
@@ -33405,9 +33510,10 @@ export default function App(): React.JSX.Element {
               avatarSrcFor={(bot) => avatarSrcFor(bot)}
               width={panelWidth}
               overlayWidth={renderedPanelOverlayWidth}
+              hidden={narrow && !panelSheetShown}
               onResizePanel={setPanelWidth}
               onCommitPanelWidth={commitPanelWidth}
-              onClosePanel={() => setPanelOpen(current.name, false)}
+              onClosePanel={closePanel}
             />
           ) : workerPanelKey ? (
             <WorkerActivityPanel
@@ -33419,9 +33525,10 @@ export default function App(): React.JSX.Element {
               onStopWorker={(workerId) => handleStopWorker(current.name, workerId)}
               width={panelWidth}
               overlayWidth={renderedPanelOverlayWidth}
+              hidden={narrow && !panelSheetShown}
               onResizePanel={setPanelWidth}
               onCommitPanelWidth={commitPanelWidth}
-              onClosePanel={toggleCurrentPanel}
+              onClosePanel={closePanel}
             />
           ) : (
           <BotPanel
@@ -33429,9 +33536,10 @@ export default function App(): React.JSX.Element {
             bot={current}
             width={panelWidth}
             overlayWidth={renderedPanelOverlayWidth}
+            hidden={narrow && !panelSheetShown}
             onResizePanel={setPanelWidth}
             onCommitPanelWidth={commitPanelWidth}
-            onClosePanel={() => setPanelOpen(current.name, false)}
+            onClosePanel={closePanel}
             avatarSrc={avatarSrcFor(current)}
             tab={panelTab}
             onTabChange={(tab) => {

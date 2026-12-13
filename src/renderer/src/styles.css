@@ -934,17 +934,19 @@
 /*
  * #141 narrow windows: the trigger lives in narrow-layout.ts (the
  * viewport cannot hold the actually-open panels plus 360px of main
- * column), and App.tsx marks the floating panels with
- * data-narrow-overlay instead of squeezing the main column to
- * zero (#137: at 520px, 260 + 360 left the transcript 0px wide).
- * The panels stay mounted — only positioning changes — so focus,
- * composer drafts, manual open/closed choices and saved widths
- * survive, and widening restores the inline layout verbatim.
- * Orca reserves a minimum non-sidebar area by clamping the
- * rendered width (right-sidebar-width.ts); T3 Code switches its
- * right panel to a popover sheet at max-width 980px
- * (rightPanelLayout.ts). Manta's two persistent panels float
- * over the main column under the same rule.
+ * column). While narrow the main column owns the viewport in the
+ * foreground; a panel appears only as the one explicit sheet the
+ * owner opened, marked data-narrow-overlay here (closed by its ×,
+ * the backdrop, Esc or its toggle — see App.tsx). Floating both
+ * panels at once would cover the transcript and composer whole
+ * even at full DOM width (PR #43 review). The panels stay
+ * mounted (hidden+inert while not shown), so focus, composer
+ * drafts, panel-local state, manual open/closed choices and
+ * saved widths survive, and widening restores the inline layout
+ * verbatim. Orca reserves a minimum non-sidebar area by clamping
+ * the rendered width (right-sidebar-width.ts); T3 Code switches
+ * its right panel to a popover sheet at max-width 980px
+ * (rightPanelLayout.ts).
  */
 [data-narrow-overlay='sidebar'] {
   position: fixed;
