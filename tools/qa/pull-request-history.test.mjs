@@ -115,7 +115,7 @@ function wrappedPort(f, ticket, overrides = {}) {
   return { host, calls }
 }
 
-const ctxFor = (f) => ({ branch: f.branch, explicit: true, active: () => true, recordPr: () => true })
+const ctxFor = (f) => ({ branch: f.branch, active: () => true, recordPr: () => true })
 
 test('resumed task: branch commits from a previous task PR against an advanced base (#128 shape)', { timeout: 60000 }, async t => {
   const f = await setup(t)

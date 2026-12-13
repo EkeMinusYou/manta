@@ -16,13 +16,15 @@
 // creating another one — the duplicate-prevention ledger below is
 // only the in-process shortcut, `gh pr view` is the authority.
 //
-// Approval: when the task's own brief (from the owner, by the host's
-// record — never a bot/worker relay) explicitly requests a pull
-// request, creation proceeds without a second prompt. Any other
-// request parks on the normal worker approval card first. The
-// wording check is the closed grammar of
-// integration-authorization.ts applied to PR creation: negations,
-// questions, quotations and conditionals never qualify.
+// No confirmation card (#145): the worker reaches this endpoint
+// only by explicitly calling the dedicated tool, and that call is
+// the request — the host does not judge who sent the brief or how
+// it was worded, and does not park on an approval prompt. This
+// matches Orca's createGitHubPullRequest, which validates the
+// target and calls `gh pr create` with no sender/wording check and
+// no approval step. What remains is verification, not permission:
+// the target is re-resolved and the head re-checked immediately
+// before the fixed-sha push, and a changed target refuses.
 //
 // The port (host) interface is injected so the simulation suite
 // exercises every outcome — normal, permission denied, target
@@ -39,44 +41,6 @@ import { promisify } from 'node:util'
 import type { Scope, WorkerChangePreview, WorkerChangesTicket } from './worker-git'
 
 const execute = promisify(execFile)
-
-// ---------------------------------------------------------------------------
-// Explicit-request grammar (owner wording recorded by the host)
-// ---------------------------------------------------------------------------
-
-const PR_REQUEST_PATTERNS: RegExp[] = [
-  // Japanese: PR / プルリクエスト named with a creation verb, either order.
-  /(?:プルリクエスト|ＰＲ|\bPR\b)[^\n。]{0,24}(?:を作成|を作って|を作成して|を作り|を出して|を出す|を上げて|をあげて|を開いて|を起ち上げて|を立ち上げて)/i,
-  /(?:を作成|作って|出して|上げて|開いて)[^\n。]{0,24}(?:プルリクエスト|ＰＲ|\bPR\b)/i,
-  // English equivalents.
-  /\b(?:create|open|make|submit)\s+(?:a\s+)?(?:pull\s+request|\bPR\b)\b/i,
-  /\bpull\s+request\s+for\s+(?:this|the)\b/i
-]
-
-const PR_NEGATION_PATTERN = /(?:しない|しないで|するな|しないこと|してない|していない|ないで|できません|できない|しなくて|やめて|やめる|キャンセル|保留|まだ[^。\n]*(?:PR|プルリクエスト|作成)|(?:PR|プルリクエスト)[^。\n]*(?:まだ|いらない|不要))/
-const PR_CONDITIONAL_PATTERN = /(?:たら|れば|場合は|場合に|予定|検討|つもり)/
-const PR_QUOTE_PATTERN = /[「」『』]/
-const PR_QUOTE_PREFIX_PATTERN = /^\s*(?:>|"|“|'|`)/
-
-/**
- * Whether one standalone owner message explicitly requests pull
- * request creation. A closed request grammar over the owner's
- * wording — imperative/request forms naming a pull request itself —
- * not a semantic guess: questions, negations, quotations,
- * conditionals and implementation-only briefs never match, and fall
- * back to the normal approval card.
- */
-export function isExplicitPullRequestRequest(text: string): boolean {
-  const value = text.trim()
-  if (!value) return false
-  if (value.includes('?') || value.includes('？')) return false
-  if (/か\s*[。．.]?\s*$/.test(value)) return false
-  if (PR_NEGATION_PATTERN.test(value)) return false
-  if (PR_CONDITIONAL_PATTERN.test(value)) return false
-  if (PR_QUOTE_PATTERN.test(value) || PR_QUOTE_PREFIX_PATTERN.test(value)) return false
-  if (value.split('\n').some((line) => /^\s*>/.test(line))) return false
-  return PR_REQUEST_PATTERNS.some((pattern) => pattern.test(value))
-}
 
 // ---------------------------------------------------------------------------
 // Request shape: the worker supplies content, never a target
@@ -215,10 +179,10 @@ export interface PullRequestHost {
   preview(files?: string[]): Promise<WorkerChangePreview>
   commit(message: string, files: string[] | undefined): Promise<{ sha: string | null; files: string[]; blocked: { reason: string; files: string[] }[] }>
   headSubject(): Promise<string>
-  /** The dedicated branch's current head, for the post-approval check. */
+  /** The dedicated branch's current head, for the just-before-push check. */
   headSha(): Promise<string>
   /** The branch side of sha must carry a substantive tree diff from
-   * its common ancestor with the approved base snapshot, with no
+   * its common ancestor with the base snapshot, with no
    * merge commits on the branch side (#131). The base snapshot need
    * not be an ancestor of sha: when only the base advanced past the
    * fork point, the common ancestor is that fork point and the
@@ -232,23 +196,10 @@ export interface PullRequestHost {
   createPr(args: { repo: string; branch: string; base: string; title: string; body: string; draft: boolean }): Promise<{ url: string }>
 }
 
-export interface PullRequestApprovalPreview {
-  repo: string
-  branch: string
-  base: string
-  title: string
-  draft: boolean
-  files: string[]
-  aheadSha: string
-}
-
 export interface PullRequestContext {
   /** The host-recorded dedicated branch this task owns. */
   branch: string
-  /** The owner's own brief explicitly requested a pull request. */
-  explicit: boolean
   active(): boolean
-  approve?(preview: PullRequestApprovalPreview): Promise<boolean>
   recordPr?(url: string): boolean
 }
 
@@ -370,16 +321,16 @@ async function executePullRequest(
     // commits a previous task left on the dedicated branch never
     // make it true in a follow-up task; it must not gate PR creation.
     // With nothing pending, the gate is the substantive diff from
-    // the common ancestor of the approved base snapshot and the
-    // branch head — judged before approval, so an empty diff (the
+    // the common ancestor of the base snapshot and the
+    // branch head — judged up front, so an empty diff (the
     // branch has not diverged from the base, or its commits net to
-    // no tree change) never reaches the owner or GitHub.
+    // no tree change) never reaches GitHub.
     if (pendingFiles.length === 0) {
       try {
         await host.checkHistory(preview.head, target.baseSha)
       } catch (error) {
         if (error instanceof PullRequestError) throw error
-        throw new PullRequestError('target_mismatch', 'history', 'The dedicated branch could not be checked against the approved base.')
+        throw new PullRequestError('target_mismatch', 'history', 'The dedicated branch could not be checked against the base.')
       }
     }
 
@@ -390,12 +341,11 @@ async function executePullRequest(
     title ??= `Changes on ${branch}`
     const draft = input.draft ?? false
 
-    // The host commit (if any) happens before approval so the owner
-    // approves the exact sha that will be published. A refusal at
-    // this point leaves the commit local on the dedicated branch —
-    // nothing is pushed or created.
+    // The host commit (if any) fixes the exact sha that will be
+    // published; the re-verification below pins that sha. A refusal
+    // after this point leaves the commit local on the dedicated
+    // branch — nothing is pushed or created.
     let sha = preview.head
-    let committedFiles = pendingFiles
     if (pendingFiles.length > 0) {
       let outcome: Awaited<ReturnType<PullRequestHost['commit']>>
       try {
@@ -408,56 +358,43 @@ async function executePullRequest(
       if (!outcome.sha)
         throw new PullRequestError('pr_create_failed', 'commit', 'The host commit could not be created.')
       sha = outcome.sha
-      committedFiles = outcome.files
     }
     if (!/^[0-9a-f]{40,64}$/.test(sha))
       throw new PullRequestError('target_mismatch', 'verify', 'The dedicated branch head is not a verified commit.')
 
-    if (!ctx.explicit) {
-      let approved = false
-      try {
-        approved = !!ctx.approve && await ctx.approve({
-          repo, branch, base, title, draft, files: committedFiles, aheadSha: sha
-        })
-      } catch {
-        approved = false
-      }
-      if (!approved)
-        throw new PullRequestError('permission_denied', 'approval',
-          'Pull request creation needs the owner\'s approval for this task (the brief did not explicitly request one).')
-    }
-
-    // Post-approval reconciliation (#105 continuation): the target,
-    // branch and head must be exactly what was approved. Any
-    // replacement after approval — a moved head, a changed remote
-    // slug (including a changed/multiple push destination, which
-    // target() re-resolves), or rewritten/extra history — refuses
-    // before anything is pushed.
+    // Just-before-push re-verification (#105 continuation, #145):
+    // there is no approval step to reconcile against, so the target,
+    // branch and head are re-resolved now and must still be exactly
+    // the verified commit set. Any replacement in the meantime — a
+    // moved head, a changed remote slug (including a
+    // changed/multiple push destination, which target()
+    // re-resolves), or rewritten/extra history — refuses before
+    // anything is pushed.
     if (!ctx.active()) throw new PullRequestError('permission_denied', 'active', 'This task is no longer active.')
     let retarget: PullRequestTarget
     try {
       retarget = await host.target()
     } catch (error) {
       if (error instanceof PullRequestError) throw error
-      throw new PullRequestError('target_mismatch', 'verify', 'The publication target changed after approval.')
+      throw new PullRequestError('target_mismatch', 'verify', 'The publication target could not be re-verified before push.')
     }
     let currentHead: string
     try {
       currentHead = (await host.headSha()).trim()
     } catch (error) {
       if (error instanceof PullRequestError) throw error
-      throw new PullRequestError('target_mismatch', 'verify', 'The dedicated branch head changed after approval.')
+      throw new PullRequestError('target_mismatch', 'verify', 'The dedicated branch head could not be re-verified before push.')
     }
     if (retarget.repo.toLowerCase() !== repo.toLowerCase() || retarget.branch !== branch || retarget.base !== base ||
       currentHead !== sha)
       throw new PullRequestError('target_mismatch', 'verify',
-        'The repository, branch or head changed after approval; nothing was pushed. Call again to re-preview and re-approve.')
+        'The repository, branch or head changed before push; nothing was pushed. Call again to re-preview.')
     try {
       await host.checkHistory(sha, target.baseSha)
     } catch (error) {
       if (error instanceof PullRequestError) throw error
       throw new PullRequestError('target_mismatch', 'history',
-        'The approved commits do not have a clean history from their common ancestor with the approved base.')
+        'The branch commits do not have a clean history from their common ancestor with the base.')
     }
 
     try {
@@ -755,11 +692,11 @@ export function hostPullRequestPort(scope: Scope, ticket: WorkerChangesTicket, a
           '--no-ext-diff', '--no-textconv', mergeBase, sha]))
           .split('\n').filter((line) => line.trim()).length
       } catch {
-        throw new PullRequestError('target_mismatch', 'history', 'The approved commits could not be checked against the approved base.')
+        throw new PullRequestError('target_mismatch', 'history', 'The branch commits could not be checked against the base.')
       }
       if (!Number.isSafeInteger(commits) || !Number.isSafeInteger(merges) || merges !== 0)
         throw new PullRequestError('target_mismatch', 'history',
-          'The approved commits are not a linear descendant of their common ancestor with the approved base; nothing was pushed.')
+          'The branch commits are not a linear descendant of their common ancestor with the base; nothing was pushed.')
       if (commits === 0 || changedFiles === 0)
         throw new PullRequestError('no_changes', 'history',
           'The dedicated branch has no substantive changes from its common ancestor with the base branch.')

@@ -21,7 +21,7 @@ import {
   parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
 } from './worker-diff-handoff'
 import {
-  createPullRequest, hostPullRequestPort, isExplicitPullRequestRequest, servePullRequestEndpoint,
+  createPullRequest, hostPullRequestPort, servePullRequestEndpoint,
   type PullRequestEndpoint
 } from './pull-request'
 import {
@@ -4678,34 +4678,25 @@ export class WorkerManager {
       // Pull requests (#105): only the isolated Go workspace reaches
       // GitHub, through the dedicated MCP tool's host endpoint. The
       // endpoint exists only for a verified dedicated-worktree scope
-      // in workspace mode, and only while this task runs. Approval
-      // is skipped only when the owner's own brief (the host's
-      // record, by sentBy — never a relayed bot/worker wording)
-      // explicitly requested a pull request; anything else parks on
-      // the normal worker approval card inside the endpoint, after
-      // the local host commit and before anything is pushed.
+      // in workspace mode, and only while this task runs. There is
+      // no confirmation card (#145): the worker's explicit tool call
+      // is the request, whoever sent the brief (Home relay or a
+      // direct message), so the host does not judge sender or
+      // wording and does not park on an approval prompt. The host
+      // still verifies task, repository, dedicated branch, the
+      // exact commit sha and the eligible files, and re-verifies
+      // the target immediately before pushing.
       let prInstruction: string | undefined
       if (scope && !integration && !record.manualResume && def.agent === 'opencode-go' &&
           goRecordMode(def) === 'workspace') {
         const changes = await offerWorkerChanges(scope)
         if (changes) {
-          const explicit = (record.sentBy ?? (record.origin === 'ui' ? 'owner' : 'bot')) === 'owner' &&
-            isExplicitPullRequestRequest(record.task)
           const port = hostPullRequestPort(scope, changes, active)
           try {
           pullRequestEndpoint = servePullRequestEndpoint(join(mantaHome(), 'pr'), async (input) => {
             const result = await createPullRequest(port, {
               branch: scope.branch,
-              explicit,
               active,
-              approve: async (preview) => (await prompts.approval({
-                toolName: 'pull_request_create',
-                summary: [
-                  `${preview.repo} · ${preview.base} <- ${preview.branch}`,
-                  preview.title + (preview.draft ? ' (draft)' : '')
-                ].join('\n'),
-                detail: preview.files.length ? preview.files.join('\n') : '(commits already on the dedicated branch)'
-              })) === 'allow',
               recordPr: (url) => this.hooks.linkPullRequest?.(bot, worker, record, url) ?? false
             }, input)
             if (result.ok) {
@@ -4723,7 +4714,7 @@ export class WorkerManager {
             '(optional title, body, draft, and an optional exact files list — never a repository, branch or base). ' +
             'The host verifies this task, the repository, this dedicated branch and the eligible changes, commits if needed, ' +
             'pushes only this dedicated branch (never main, never force) and creates the PR with gh, returning structured JSON with the URL. ' +
-            'Credentials stay on the host: never run git push or gh yourself for this. If the brief did not explicitly request a PR, the owner is asked first.'
+            'Credentials stay on the host: never run git push or gh yourself for this. Calling the tool is the request — there is no confirmation card, so call it only when a PR is actually wanted.'
         }
       }
       if (control.interrupted) throw new Error('Worker interrupted.')

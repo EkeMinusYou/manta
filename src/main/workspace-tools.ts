@@ -618,8 +618,8 @@ function genericFillState(p){
     if(el.isContentEditable)return{found:true,kind:'contenteditable',eligible:true,visible:visible,focused:focused,disabled:false,readOnly:false}
     if('value' in el){
       var tag=el.tagName,type=String(el.type||'').toLowerCase()
-      var textTypes={text:1,search:1,url:1,tel:1,email:1,password:1,number:1}
-      var eligible=tag==='TEXTAREA'||(tag==='INPUT'&&!!textTypes[type])
+      var textTypes=['text','search','url','tel','email','password','number']
+      var eligible=tag==='TEXTAREA'||(tag==='INPUT'&&textTypes.includes(type))
       return{found:true,kind:eligible?'field':'other',eligible:eligible,visible:visible,focused:focused,disabled:!!el.disabled,readOnly:!!el.readOnly,start:el.selectionStart,end:el.selectionEnd,len:String(el.value||'').length}
     }
     return{found:true,kind:'none',eligible:false,visible:visible,focused:focused,disabled:!!el.disabled,readOnly:false}
@@ -1050,10 +1050,10 @@ let shellModes=null
 // the host endpoint in policy.pr (path + one-task token, no
 // credentials) and returns the host's structured JSON verbatim. The
 // host verifies the task, repository, dedicated branch and change
-// set, asks the owner when the brief did not explicitly request a
-// PR, commits/pushes/creates there, and answers with the PR URL or
-// a coded failure. The wait can park on that approval, so it is
-// bounded only by the task itself (socket close) and a long cap.
+// set, commits/pushes/creates there, and answers with the PR URL or
+// a coded failure. There is no confirmation card (#145): the
+// worker's explicit tool call is the request. The wait is bounded
+// by the task itself (socket close) and a long cap.
 async function prCall(a) {
   if(!policy.pr)return JSON.stringify({ok:false,code:'permission_denied',stage:'availability',message:'pull_request_create is not available for this workspace'})
   return new Promise((resolve,reject)=>{

@@ -1,12 +1,13 @@
 // Simulated verification for host-side pull-request creation (#105):
-// the explicit-request grammar, request/target validation, and the
-// full createPullRequest flow against a fake host port — normal,
-// approval, permission denied, target mismatch, blocked files, no
-// changes, push failure + retry, existing-PR duplicate, ambiguous
-// create, in-flight and ledger deduplication — plus the real
-// per-task socket endpoint and the real workspace MCP launcher
-// forwarding to it. No network, no remote, no credentials, no real
-// push or PR. Run: node --test tools/qa/pull-request.test.mjs
+// request/target validation and the full createPullRequest flow
+// against a fake host port — normal, no confirmation card (#145:
+// the explicit tool call is the request, whoever sent the brief),
+// target mismatch, blocked files, no changes, push failure +
+// retry, existing-PR duplicate, ambiguous create, in-flight and
+// ledger deduplication — plus the real per-task socket endpoint
+// and the real workspace MCP launcher forwarding to it. No network,
+// no remote, no credentials, no real push or PR.
+// Run: node --test tools/qa/pull-request.test.mjs
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -18,7 +19,7 @@ import { createJiti } from 'jiti'
 
 const load = createJiti(import.meta.url, { fsCache: false })
 const {
-  createPullRequest, isExplicitPullRequestRequest, parseGitHubRepoSlug, parsePullRequestInput,
+  createPullRequest, parseGitHubRepoSlug, parsePullRequestInput,
   parsePullRequestUrl, PullRequestError, servePullRequestEndpoint, singlePushSlug
 } = load('../../src/main/pull-request.ts')
 const { toolLauncher } = load('../../src/main/workspace-tools.ts')
@@ -81,7 +82,6 @@ function fakeHost(branch, overrides = {}) {
 function ctxFor(branch, extra = {}) {
   return {
     branch,
-    explicit: true,
     active: () => true,
     recordPr: () => true,
     ...extra
@@ -89,36 +89,6 @@ function ctxFor(branch, extra = {}) {
 }
 
 const names = (host) => host.calls.map((call) => Array.isArray(call) ? call[0] : call)
-
-// --- explicit-request grammar ---------------------------------------------
-
-test('explicit PR requests in any wording qualify', () => {
-  for (const text of [
-    'PRを作成して',
-    'プルリクエストを作成しておいてください',
-    'PRを出しておいて',
-    'この修正でPRを作って',
-    'create a pull request for this',
-    'open a PR',
-    'please submit a pull request'
-  ]) assert.equal(isExplicitPullRequestRequest(text), true, text)
-})
-
-test('questions, negations, quotations and implementation-only briefs never qualify', () => {
-  for (const text of [
-    '',
-    '   ',
-    '修正してテストして',
-    'PRを作成してもいいですか',
-    'まだPRは作成しないで',
-    'PRは作らないこと',
-    '「PRを作成して」',
-    '> PRを作成して',
-    '終わったらPRを作成する予定',
-    '終わったらPRを出して',
-    'PRの作り方を教えて'
-  ]) assert.equal(isExplicitPullRequestRequest(text), false, text)
-})
 
 // --- target and input validation -------------------------------------------
 
@@ -173,11 +143,7 @@ test('normal flow with pending files: commit, push, lookup, create — in order'
   const host = fakeHost(branch, {
     preview: { head: HEAD, base: '0'.repeat(40), ahead: false, files: ['src/a.ts'], blocked: [] }
   })
-  let approvals = 0
-  const result = await createPullRequest(host, ctxFor(branch, {
-    approve: async () => { approvals++; return false }
-  }), { title: 'Add a', body: 'because', draft: true })
-  assert.equal(approvals, 0, 'an explicit owner request needs no second approval')
+  const result = await createPullRequest(host, ctxFor(branch), { title: 'Add a', body: 'because', draft: true })
   assert.deepEqual(result, {
     ok: true, created: true, duplicate: false,
     url: 'https://github.com/EkeMinusYou/manta/pull/42', number: 42,
@@ -187,7 +153,7 @@ test('normal flow with pending files: commit, push, lookup, create — in order'
   assert.deepEqual(names(host),
     ['target', 'preview', 'commit', 'target', 'headSha', 'checkHistory', 'push', 'findPr', 'createPr'])
   const pushed = host.calls.find((call) => Array.isArray(call) && call[0] === 'push')
-  assert.equal(pushed[1], HEAD2, 'pushes the fixed approved sha, not a moving branch name')
+  assert.equal(pushed[1], HEAD2, 'pushes the fixed verified sha, not a moving branch name')
   const history = host.calls.find((call) => Array.isArray(call) && call[0] === 'checkHistory')
   assert.deepEqual(history.slice(1), [HEAD2, BASE_SHA])
   const create = host.calls.find((call) => Array.isArray(call) && call[0] === 'createPr')
@@ -290,32 +256,28 @@ test('a merged or closed existing PR is not returned as the open duplicate', asy
   }
 })
 
-test('permission denied: approval refused stops before push and create (commit stays local)', async () => {
-  const branch = nextBranch()
-  const host = fakeHost(branch, {
-    preview: { head: HEAD, base: '0'.repeat(40), ahead: false, files: ['src/a.ts'], blocked: [] }
-  })
-  let seen
-  const result = await createPullRequest(host, ctxFor(branch, {
-    explicit: false,
-    approve: async (preview) => { seen = preview; return false }
-  }), { title: 'Nope' })
-  assert.deepEqual(result, {
-    ok: false, code: 'permission_denied', stage: 'approval',
-    message: 'Pull request creation needs the owner\'s approval for this task (the brief did not explicitly request one).'
-  })
-  assert.deepEqual(seen, {
-    repo: 'EkeMinusYou/manta', branch, base: 'main', title: 'Nope', draft: false,
-    files: ['src/a.ts'], aheadSha: HEAD2
-  }, 'the owner approves the exact post-commit sha')
-  assert.deepEqual(names(host), ['target', 'preview', 'commit'])
-})
-
-test('approval granted when the brief did not explicitly request a PR', async () => {
-  const branch = nextBranch()
-  const host = fakeHost(branch)
-  const result = await createPullRequest(host, ctxFor(branch, { explicit: false, approve: async () => true }), {})
-  assert.equal(result.ok, true)
+test('no confirmation card (#145): creation proceeds with no approval hook, whatever the brief said', async () => {
+  // The context carries no sender/wording verdict (no `explicit`)
+  // and no approve callback: the worker's explicit tool call is the
+  // request, via Home relay or a direct message alike. A stray
+  // approve hook left in the context by an old caller must be
+  // ignored, never consulted — there is no card to answer.
+  for (const extra of [
+    {},
+    { explicit: false },
+    { approve: async () => { throw new Error('must never be consulted') } }
+  ]) {
+    const branch = nextBranch()
+    const host = fakeHost(branch, {
+      preview: { head: HEAD, base: '0'.repeat(40), ahead: false, files: ['src/a.ts'], blocked: [] }
+    })
+    const result = await createPullRequest(host, ctxFor(branch, extra), { title: 'No card' })
+    assert.equal(result.ok, true, JSON.stringify(extra) + ' -> ' + JSON.stringify(result))
+    assert.equal(result.created, true)
+    assert.deepEqual(names(host),
+      ['target', 'preview', 'commit', 'target', 'headSha', 'checkHistory', 'push', 'findPr', 'createPr'],
+      'commit -> re-verify -> push -> lookup -> create, with no approval wait in between')
+  }
 })
 
 test('target mismatch: unverifiable scope, foreign branch and non-github origin', async () => {
@@ -336,13 +298,13 @@ test('target mismatch: unverifiable scope, foreign branch and non-github origin'
   }
 })
 
-test('post-approval replacement of the head is refused before push', async () => {
+test('replacement of the head before push is refused (just-before-push re-verification)', async () => {
   const branch = nextBranch()
   const host = fakeHost(branch, {
     preview: { head: HEAD, base: BASE_SHA, ahead: false, files: ['src/a.ts'], blocked: [] },
     headShaValue: 'c'.repeat(40)
   })
-  const result = await createPullRequest(host, ctxFor(branch, { explicit: false, approve: async () => true }), {})
+  const result = await createPullRequest(host, ctxFor(branch), {})
   assert.equal(result.ok, false)
   assert.equal(result.code, 'target_mismatch')
   assert.ok(!names(host).includes('push') && !names(host).includes('createPr'))
@@ -362,7 +324,7 @@ test('a repository change at re-verification is refused before push', async () =
   assert.ok(!names(host).includes('push') && !names(host).includes('createPr'))
 })
 
-test('extra or rewritten history beyond the approved base is refused before push', async () => {
+test('extra or rewritten history beyond the base is refused before push', async () => {
   const branch = nextBranch()
   const host = fakeHost(branch, {
     historyError: new PullRequestError('target_mismatch', 'history', 'not a linear descendant')
