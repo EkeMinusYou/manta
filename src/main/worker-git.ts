@@ -113,6 +113,19 @@ export interface Scope {
    * admin-dir and owner-record proof as a first-party tree.
    */
   treeId?: string
+  /**
+   * This task's identity for previous-task work carry-over (#146):
+   * the dispatch record id, its linked item (案件) number when the
+   * host can resolve one, the worker's immediately preceding task,
+   * and its continuation lineage (retry-of / parent task). The host
+   * caller (workers.ts) stamps these from its own records; absent
+   * identity means the caller predates carry-over and selection
+   * falls back to content-hash matching alone.
+   */
+  taskId?: string
+  itemNumber?: number | null
+  previousTaskId?: string
+  lineageTaskIds?: string[]
   workdir: string
   branch: string
   child: boolean
@@ -322,6 +335,20 @@ interface WorkEntry {
   path: string
   sha256: string
   size: number
+  /** The task that recorded this work, when the recording task carried an identity. */
+  taskId?: string
+  /** The item (案件) the recording task belonged to, when resolved. */
+  item?: number | null
+}
+
+type StoredWorkEntry = Omit<WorkEntry, 'path'>
+
+/** The identity a task presents when adopting recorded work (#146). */
+export interface WorkIdentity {
+  taskId?: string
+  itemNumber?: number | null
+  previousTaskId?: string
+  lineageTaskIds?: string[]
 }
 
 function workHash(path: string): { sha256: string; size: number } | null {
@@ -336,7 +363,9 @@ function workHash(path: string): { sha256: string; size: number } | null {
 // Read and strictly validate the previous task's work record. Anything
 // unexpected (missing, corrupt, wrong branch, oversized) yields no
 // adoption at all — the paths simply stay pre-existing, as before #146.
-function recordedWork(dir: string, branch: string): Map<string, WorkEntry> {
+// Entries are exported for the mock-I/O decision tests: this read touches
+// one plain file and no Git state.
+export function recordedWork(dir: string, branch: string): Map<string, WorkEntry> {
   const out = new Map<string, WorkEntry>()
   try {
     const stat = lstatSync(join(dir, WORK_RECORD), { throwIfNoEntry: false })
@@ -346,14 +375,20 @@ function recordedWork(dir: string, branch: string): Map<string, WorkEntry> {
       record.v === 1 && record.branch === branch && typeof record.head === 'string' &&
       /^[0-9a-f]{40,64}$/.test(record.head) && record.files && typeof record.files === 'object' &&
       !Array.isArray(record.files), 'invalid work record')
-    const entries = Object.entries(record.files) as [string, { sha256?: unknown; size?: unknown }][]
+    const entries = Object.entries(record.files) as [string, {
+      sha256?: unknown; size?: unknown; taskId?: unknown; item?: unknown
+    }][]
     if (entries.length > WORK_RECORD_LIMIT) return new Map()
     for (const [path, entry] of entries) {
       if (validPath(path) && !protectedPath(path) && entry && typeof entry.sha256 === 'string' &&
         /^[0-9a-f]{64}$/.test(entry.sha256) && Number.isSafeInteger(entry.size) &&
         (entry.size as number) >= 0 && (entry.size as number) <= 4 * 1024 * 1024) {
+        const taskId = typeof entry.taskId === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(entry.taskId)
+          ? entry.taskId : undefined
+        const item = entry.item === null || entry.item === undefined ? entry.item ?? null
+          : Number.isSafeInteger(entry.item) && (entry.item as number) >= 1 ? entry.item as number : null
         out.set(path.toLowerCase(), {
-          path, sha256: entry.sha256, size: entry.size as number
+          path, sha256: entry.sha256, size: entry.size as number, taskId, item
         })
       }
     }
@@ -363,8 +398,8 @@ function recordedWork(dir: string, branch: string): Map<string, WorkEntry> {
   return out
 }
 
-function writeWorkRecord(dir: string, branch: string, head: string,
-  files: Map<string, { sha256: string; size: number }>): void {
+export function writeWorkRecord(dir: string, branch: string, head: string,
+  files: Map<string, StoredWorkEntry>): void {
   const tmp = join(dir, 'manta-work-' + randomUUID() + '.tmp')
   try {
     writeFileSync(tmp, JSON.stringify({
@@ -378,21 +413,97 @@ function writeWorkRecord(dir: string, branch: string, head: string,
   }
 }
 
+// May this task adopt work recorded by another task? Identity rules
+// (#146 follow-up): when both sides resolve an item (案件) number, only
+// the same item carries over — a follow-up for a different item on the
+// same worker never sweeps the previous item's files into its PR. With
+// no item on one or both sides, lineage decides: the recording task
+// must be this task's immediate predecessor or an ancestor it retries /
+// continues (retry-of, restart continuation, parent). A caller that
+// supplies no identity at all (legacy scopes, tests) keeps the
+// hash-only behaviour from the first #146 cut.
+export function workIdentityCompatible(
+  recorded: { taskId?: string; item?: number | null }, current: WorkIdentity
+): boolean {
+  if (!current.taskId) return true
+  if (recorded.item != null && current.itemNumber != null) return recorded.item === current.itemNumber
+  if (recorded.taskId) {
+    return recorded.taskId === current.previousTaskId ||
+      (current.lineageTaskIds?.includes(recorded.taskId) ?? false)
+  }
+  return false
+}
+
+// The adopted subset of a work record: identity-compatible entries whose
+// current content still hashes exactly as recorded. `hashOf` is injected
+// so the decision runs under mock I/O in tests (no Git repository needed).
+export function adoptedPaths(recorded: Map<string, WorkEntry>,
+  hashOf: (path: string) => { sha256: string; size: number } | null,
+  current: WorkIdentity): Set<string> {
+  const adopted = new Set<string>()
+  for (const [lower, entry] of recorded) {
+    if (!workIdentityCompatible(entry, current)) continue
+    const now = hashOf(entry.path)
+    if (now && now.sha256 === entry.sha256 && now.size === entry.size) adopted.add(lower)
+  }
+  return adopted
+}
+
+// Merge a settling task's own entries with entries recorded by earlier
+// tasks of the same tree: paths this task could have recorded (current
+// candidates) come only from `own` — a candidate it did not record is
+// committed, removed or no longer its work — while entries for paths it
+// did not touch survive, so alternating items on one worker do not erase
+// each other's carry-over record. Pure; exercised by the mock tests.
+export function mergeWorkEntries(existing: Map<string, WorkEntry>,
+  own: Map<string, StoredWorkEntry>, candidates: Set<string>): Map<string, StoredWorkEntry> {
+  const merged = new Map(own)
+  for (const entry of existing.values()) {
+    if (!merged.has(entry.path) && !candidates.has(entry.path)) {
+      merged.set(entry.path, { sha256: entry.sha256, size: entry.size, taskId: entry.taskId, item: entry.item })
+    }
+  }
+  return merged
+}
+
+// Adopted previous work an explicit selection left out, by exact path.
+// Named in the result so a partial explicit list never drops carried-over
+// work silently (#37 shape).
+export function omittedCarriedWork(explicitFiles: string[], candidates: Set<string>,
+  adopted: Set<string>): string[] {
+  const listed = new Set(explicitFiles)
+  return [...candidates].filter(path => adopted.has(path.toLowerCase()) && !listed.has(path))
+}
+
+// Reasons that keep a path out of an implicit selection while naming it
+// as excluded pre-existing work (never silently dropped).
+export const PREEXISTING_REASONS = new Set([
+  'pre-existing change', 'changed since previous task', 'previous task work not carried over'
+])
+
 // Name why a selected file cannot be committed (invalid or protected path,
 // outside the owner restriction, or a pre-existing change), instead of
 // rejecting the whole request. A path the previous task recorded and whose
 // content is unchanged (`adopted`, #146) is this tree's own carried-over
 // work, not a pre-existing change; a recorded path whose content moved on
-// is named as such so the exclusion is never silent.
-function ineligibleReason(file: string, candidates: Set<string>, dirty: Set<string>, rule: string[] | null,
-  adopted: Set<string> = new Set(), recordedPaths: Map<string, WorkEntry> = new Map()): string | null {
+// — or whose task/item identity does not carry over to this task — is
+// named as such so the exclusion is never silent. Pure decision logic,
+// exported for the mock-I/O tests.
+export function ineligibleReason(file: string, candidates: Set<string>, dirty: Set<string>, rule: string[] | null,
+  adopted: Set<string> = new Set(), recordedPaths: Map<string, WorkEntry> = new Map(),
+  identity: WorkIdentity = {}): string | null {
   if (!candidates.has(file)) return 'not a current change'
   if (!validPath(file)) return 'invalid path'
   if (protectedPath(file)) return 'protected path'
   if (rule && !rule.includes(file)) return 'outside owner restriction'
   const lower = file.toLowerCase()
   if (adopted.has(lower)) return null
-  if (recordedPaths.has(lower)) return 'changed since previous task'
+  const recorded = recordedPaths.get(lower)
+  if (recorded) {
+    return workIdentityCompatible(recorded, identity)
+      ? 'changed since previous task'
+      : 'previous task work not carried over'
+  }
   for (let p = lower; p !== '.'; p = dirname(p)) {
     if (dirty.has(p)) return 'pre-existing change'
   }
@@ -413,7 +524,7 @@ export function localCommitInstruction(marker: string, rule: string[] | null): s
   return [
     'Only if explicitly asked to commit and eligible changes are ready, request a host commit instead of committing yourself. Choose exactly one commit path for this task: this host request, or a commit you make yourself — never both, because the host refuses a second commit once the branch head has moved. Do not ask again or open a gate for this request.',
     'The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths.',
-    `Pre-existing edits are excluded — unless the host recorded them as this same tree's previous-task work and their content is unchanged, in which case they are carried over and selected like new work. Ignored files, secrets and deletions are excluded, and excluded pre-existing paths are named in the result. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
+    `Pre-existing edits are excluded — unless the host recorded them as work for this same item/continuation on this tree and their content is unchanged, in which case they are carried over and selected like new work. Ignored files, secrets and deletions are excluded, and excluded pre-existing paths are named in the result. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
     'Report the request as pending. Never claim success before the receipt. The host processes it only after your turn ends successfully.',
     'For this request only, put the following on the last line of your final answer with a short subject, no Markdown and no trailing punctuation.',
     `${marker}{"message":"short subject"}`
@@ -447,16 +558,14 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
   } catch {
     return
   }
-  // #146 adoption, judged once at task start: a path recorded by the
-  // previous task's settle is adopted only while the file on disk still
-  // hashes exactly as recorded. Everything else dirty at start stays
-  // pre-existing — named at selection, never swept in.
+  // #146 adoption, judged once at task start: a path recorded by an
+  // earlier task's settle is adopted only while the file on disk still
+  // hashes exactly as recorded AND the recording task's identity (same
+  // item, or predecessor/lineage) carries over to this task. Everything
+  // else dirty at start stays pre-existing — named at selection, never
+  // swept in.
   const recordedPaths = recordedWork(initial.dir, s.branch)
-  const adopted = new Set<string>()
-  for (const [lower, entry] of recordedPaths) {
-    const now = workHash(join(s.workdir, entry.path))
-    if (now && now.sha256 === entry.sha256 && now.size === entry.size) adopted.add(lower)
-  }
+  const adopted = adoptedPaths(recordedPaths, path => workHash(join(s.workdir, path)), s)
   return {
     rule,
     initial,
@@ -471,14 +580,17 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
       const preExisting: string[] = []
       if (explicitFiles !== undefined) {
         for (const path of explicitFiles) {
-          const reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths)
+          const reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, s)
           if (reason) excludeFile(excluded, path, reason)
           else files.push(path)
         }
+        // Carried-over work the explicit list left out is named, never
+        // silently dropped with the rest of the partial selection.
+        preExisting.push(...omittedCarriedWork(explicitFiles, candidates, adopted))
         return { files, excluded, preExisting }
       }
       for (const path of candidates) {
-        let reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths)
+        let reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, s)
         if (!reason) {
           try {
             const stat = lstatSync(join(s.workdir, path))
@@ -492,7 +604,7 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
         // owner's grant never enter the implicit selection — but the
         // pre-existing ones are named in `preExisting` so their omission
         // is explicit, never silent. A new unsafe path blocks the batch.
-        if (reason === 'pre-existing change' || reason === 'changed since previous task') {
+        if (reason && PREEXISTING_REASONS.has(reason)) {
           preExisting.push(path)
           continue
         }
@@ -508,7 +620,7 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
         check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
         const { dir, head } = await verifyWorkerScope(s)
         const { candidates } = await changes(s, dir)
-        const files = new Map<string, { sha256: string; size: number }>()
+        const own = new Map<string, StoredWorkEntry>()
         for (const path of candidates) {
           // Only this task's own work is recorded: paths created or
           // modified during the task, plus anything adopted at its start
@@ -519,9 +631,16 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
           if (!validPath(path) || protectedPath(path)) continue
           const entry = workHash(join(s.workdir, path))
           if (!entry) continue
-          files.set(path, entry)
-          if (files.size > WORK_RECORD_LIMIT) return false
+          own.set(path, s.taskId
+            ? { ...entry, taskId: s.taskId, item: s.itemNumber ?? null }
+            : entry)
+          if (own.size > WORK_RECORD_LIMIT) return false
         }
+        // Earlier tasks' entries for paths this task never touched
+        // survive (another item's carry-over is not erased by this
+        // task's settle); see mergeWorkEntries.
+        const files = mergeWorkEntries(recordedPaths, own, candidates)
+        if (files.size > WORK_RECORD_LIMIT) return false
         writeWorkRecord(dir, s.branch, head, files)
         return true
       } catch {
@@ -668,6 +787,17 @@ export async function offerWorkerChanges(s: Scope): Promise<WorkerChangesTicket 
       return { sha: outcome.sha, files: outcome.files, blocked: blockedOf(outcome.excluded) }
     }
   }
+}
+
+// Recording-only ticket for tasks that must not replay a host operation
+// (manualResume continuations, #146 follow-up): the same settle record as
+// the commit tickets, but it exposes no instruction, no finish and no
+// commit/preview surface — nothing a manual continuation could use to
+// re-request the original task's host commit or PR. Its baseline is
+// captured at task start exactly like the other tickets.
+export async function offerWorkRecorder(s: Scope): Promise<{ recordWork(): Promise<boolean> } | undefined> {
+  const ctx = await changeContext(s)
+  return ctx ? { recordWork: () => ctx.recordWork() } : undefined
 }
 
 async function commit(s: Scope, dir: string, head: string, message: string, files: string[],

@@ -322,3 +322,50 @@ test('the pull-request ticket carries recorded work over and previews excluded p
   assert.ok(!tree.includes('leftover.ts'), tree)
   assert.ok(existsSync(join(f.workdir, 'leftover.ts')), 'excluded file remains in the worktree')
 })
+
+test('recorded work for a different item is not swept into this task (#146 follow-up)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const first = await offerLocalCommit({ ...f.scope, taskId: 'task-1', itemNumber: 7 })
+  assert.ok(first)
+  write(f.workdir, 'prev-item.ts', safeSource)
+  assert.equal(await first.recordWork(), true)
+
+  // Same worker, next item: even as the immediate predecessor task, the
+  // previous item's recorded work must not enter this task's selection.
+  const receipts = []
+  const scope = { ...f.scope, taskId: 'task-2', itemNumber: 9, previousTaskId: 'task-1' }
+  const ticket = await offerLocalCommit(scope, receipt => receipts.push(receipt))
+  assert.ok(ticket)
+  write(f.workdir, 'new.ts', safeSource)
+  const marker = ticket.instruction.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
+  const result = await ticket.finish(`worker done\n${marker}${JSON.stringify({ message: 'fixture change' })}`, () => true)
+  assert.equal(receipts.length, 1)
+  assert.deepEqual(receipts[0].files, ['new.ts'])
+  assert.ok(result.includes('Manta pre-existing changes excluded and not committed: ["prev-item.ts"]'), result)
+  const tree = gitAny(f.root, 'ls-tree', '-r', '--name-only', receipts[0].sha)
+  assert.ok(!tree.includes('prev-item.ts'), tree)
+  assert.ok(existsSync(join(f.workdir, 'prev-item.ts')), 'excluded file remains in the worktree')
+})
+
+test('an explicit selection omitting carried-over work names it instead of dropping it (#146 follow-up)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const first = await offerLocalCommit({ ...f.scope, taskId: 'task-1', itemNumber: 7 })
+  assert.ok(first)
+  write(f.workdir, 'carried.ts', safeSource)
+  assert.equal(await first.recordWork(), true)
+
+  // Same item follow-up: carried.ts is adopted, but the explicit list
+  // names only the new file — the omission must be reported, not silent.
+  const receipts = []
+  const scope = { ...f.scope, taskId: 'task-2', itemNumber: 7, previousTaskId: 'task-1' }
+  const ticket = await offerLocalCommit(scope, receipt => receipts.push(receipt))
+  assert.ok(ticket)
+  write(f.workdir, 'new.ts', safeSource)
+  const marker = ticket.instruction.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
+  const result = await ticket.finish(
+    `worker done\n${marker}${JSON.stringify({ message: 'fixture change', files: ['new.ts'] })}`, () => true)
+  assert.equal(receipts.length, 1)
+  assert.deepEqual(receipts[0].files, ['new.ts'])
+  assert.ok(result.includes('Manta pre-existing changes excluded and not committed: ["carried.ts"]'), result)
+  assert.ok(existsSync(join(f.workdir, 'carried.ts')), 'omitted carried work remains in the worktree')
+})
