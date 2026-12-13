@@ -1,5 +1,5 @@
 import { itemChatReference } from '../../../shared/item-comment'
-import type { ChatItem } from '../App'
+import type { ChatItem } from './chat-item'
 import type { BotItemDetail, BotItemView, DispatchSummary } from '../types'
 
 type Event = BotItemDetail['events'][number]
