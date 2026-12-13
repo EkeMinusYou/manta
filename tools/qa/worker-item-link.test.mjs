@@ -324,6 +324,44 @@ test('retry-of without --item inherits the unique link', { timeout: 60000 }, asy
   assert.ok(f.dispatchLinks(item.number).some((l) => l.ref === retried.task.id))
 })
 
+test('a completed/canceled item\'s failed dispatch is history: no resume candidate, host refuses resume and retry-of (#133)', { timeout: 60000 }, async (t) => {
+  for (const close of ['done', 'canceled']) {
+    const f = fixture(t)
+    const item = f.makeItem('planned')
+    const started = await runStart(f, { item: item.number })
+    // The fake agent exits 1: the dispatch failed and is a genuine
+    // resume candidate while the item is still open.
+    const openWorker = (await workerList(f)).find((w) => w.id === started.worker.id)
+    assert.equal(openWorker.resumableTaskId, started.task.id, close)
+    if (close === 'done') {
+      f.items.doneItem(f.bot, f.actor, item.uid, { note: 'done' })
+    } else {
+      f.items.cancelItem(f.bot, f.actor, item.uid, { reason: 'no longer needed', force: true })
+    }
+    // Closed case: the host stops offering the failure as resumable
+    // (the record stays in history), and even a stale UI click on
+    // the old card is refused before any new task record exists.
+    const closedWorker = (await workerList(f)).find((w) => w.id === started.worker.id)
+    assert.equal(closedWorker.resumableTaskId, undefined, close)
+    const dispatchesBefore = f.workers.listDispatches(f.bot.name).length
+    const workersBefore = (await workerList(f)).length
+    await assert.rejects(
+      f.workers.sendToWorker(f.bot, started.worker.id, { resumeTaskId: started.task.id }),
+      /no longer eligible|再開できる最新の失敗ではありません/,
+      close
+    )
+    await assert.rejects(
+      start(f, { retryOf: started.task.id }),
+      /completed or canceled/,
+      close
+    )
+    assert.equal(f.workers.listDispatches(f.bot.name).length, dispatchesBefore, close)
+    assert.equal((await workerList(f)).length, workersBefore, close)
+    // The failure record itself is untouched history.
+    assert.equal(f.show(item.number).item.links[0].state, 'failed', close)
+  }
+})
+
 test("a nested worker's start links without moving the item", { timeout: 60000 }, async (t) => {
   const f = fixture(t)
   const item = f.makeItem('planned')

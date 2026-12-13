@@ -288,6 +288,74 @@ test('--retry-of on a retained source makes a NEW worker, same workspace, fresh 
   assert.equal(f.launches[0].record.resumeSessionId, undefined)
 })
 
+test('an irreconcilable dedicated tree is not reusable, and send refuses before any task exists (#133)', async () => {
+  const f = makeFixture('irreconcilable')
+  const treeId = 'wk-20260101000000-aaaa'
+  const workdir = join(home, 'worktrees', f.bot.id, treeId)
+  mkdirSync(workdir, { recursive: true })
+  // The stamped tree id and the branch disagree, and no retry
+  // lineage can prove ownership: the workspace cannot be reused.
+  f.save('workers/wk-20260102000000-bbbb', {
+    ...f.worker, id: 'wk-20260102000000-bbbb', effectivePlacement: 'worktree',
+    workdir, branch: `manta/${f.bot.folder}/wk-99990101000000-cccc`, repoRoot: f.project
+  })
+  const reuse = f.manager.listWorkers(f.bot.name).find((w) => w.id === 'wk-20260102000000-bbbb')?.reuse
+  assert.equal(reuse.state, 'unavailable')
+  assert.equal(reuse.reusable, false)
+  assert.equal(reuse.sessionContext, 'none')
+  assert.match(reuse.reason, /cannot be verified/)
+  const before = f.dispatchCount()
+  await assert.rejects(
+    f.manager.sendToWorker(f.bot, 'wk-20260102000000-bbbb', 'follow up'),
+    (err) => {
+      assert.match(err.message, /cannot be verified/)
+      assert.match(err.message, /Nothing was sent/)
+      return true
+    }
+  )
+  assert.equal(f.dispatchCount(), before, 'no task record may be created')
+  assert.equal(f.launches.length, 0)
+})
+
+test('workerTreeId traces a retry worker back to the stamped tree owner by validated hops (#133)', async () => {
+  const f = makeFixture('treetrace')
+  const treeId = 'wk-20260101000000-aaaa'
+  const retryId = 'wk-20260102000000-bbbb'
+  const workdir = join(home, 'worktrees', f.bot.id, treeId)
+  const branch = `manta/${f.bot.folder}/${treeId}`
+  const treeFields = {
+    projectPath: f.project, workdir, branch, repoRoot: f.project,
+    effectivePlacement: 'worktree', chat: { kind: 'home' }
+  }
+  f.save('workers/src', { ...f.identity, ...treeFields, id: treeId, status: 'closed', taskCount: 1, latestTaskId: 'old' })
+  f.save('dispatches/old', { ...f.identity, ...treeFields, workerId: treeId, id: 'old', task: 'first', status: 'failed', createdAt: '2026-01-01' })
+  f.save('workers/wk', { ...f.identity, ...treeFields, id: retryId, status: 'closed', taskCount: 1, latestTaskId: 'retry1' })
+  f.save('dispatches/retry1', { ...f.identity, ...treeFields, workerId: retryId, id: 'retry1', task: 'redo', status: 'failed', createdAt: '2026-01-02', retryOf: 'old' })
+  const retryWorker = JSON.parse(readFileSync(join(f.folder, 'workers/wk.json'), 'utf8'))
+  assert.equal(f.manager.workerTreeId(f.bot, retryWorker), treeId)
+  // An unproven hop (a different project on the parent record)
+  // stops the trace: no owner is claimed.
+  f.save('dispatches/old', { ...f.identity, ...treeFields, workerId: treeId, id: 'old', task: 'first', status: 'failed', createdAt: '2026-01-01', projectPath: join(home, 'elsewhere') })
+  assert.equal(f.manager.workerTreeId(f.bot, retryWorker), undefined)
+})
+
+test('--retry-of refuses while the source workspace still runs a newer task (#133)', async () => {
+  const f = makeFixture('retrybusy')
+  // The retried dispatch settled, but the source worker has since
+  // started newer work in the same workspace: retrying would run
+  // two tasks in one tree.
+  f.save('dispatches/newer', { ...f.task, id: 'newer', status: 'running', createdAt: '2026-01-02', finishedAt: undefined })
+  const workersBefore = f.workerCount()
+  const dispatchesBefore = f.dispatchCount()
+  assert.throws(
+    () => f.manager.startWorker(f.bot, { workerName: 'default', task: 'redo', origin: 'bot', retryOf: 'old' }),
+    /still in use/
+  )
+  assert.equal(f.workerCount(), workersBefore)
+  assert.equal(f.dispatchCount(), dispatchesBefore)
+  assert.equal(f.launches.length, 0)
+})
+
 test('--retry-of on a discarded/cleaned source refuses before creating a worker or task', async () => {
   for (const [name, change, pattern] of [
     ['retrydiscarded', { status: 'discarded' }, /discarded/],
