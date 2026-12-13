@@ -123,6 +123,10 @@ test('four newest per chat, binary tie break, refill after clear, live rows outs
   assert.deepEqual(summary,{total:6,failures:4,needsYou:1,running:1})
   const t=(key,{count})=>key.replace('{count}',String(count))
   assert.equal(workerDockChipLabel(summary,0,t),'5 件の対応待ち · 6 件のワーカー')
+  // #138: a running roster names its subject so the chip never
+  // reads as a tool run's own 実行中 count in the same view.
+  assert.equal(workerDockChipLabel({total:2,failures:0,needsYou:0,running:2},0,t),'ワーカー 2 件が実行中')
+  assert.equal(workerDockChipLabel({total:0,failures:0,needsYou:0,running:0},3,t),'ワーカー 3 件が実行中')
   const keys=new Set(first.flatMap(row=>row.failure?[row.failure.key]:[]))
   assert.deepEqual(ids(own(keys)),['d','e'])
 })
