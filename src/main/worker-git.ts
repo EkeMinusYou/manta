@@ -270,7 +270,17 @@ type ExcludedFiles = Map<string, string[]>
 const BLOCKED_RECOVERY = 'Recovery: fix or remove the blocked files (omit them from an explicit files list), ' +
   'keep each file at most 4 MiB with no secret or binary content, then request the commit again in a follow-up ' +
   'task. Paths already changed before that task starts stay excluded as pre-existing, so rewrites of blocked ' +
-  'work under a new path are needed. All changes remain uncommitted in the worktree.'
+  'work under a new path are needed — except work the host recorded at the previous task\'s settle on this ' +
+  'tree, which is carried over while its content is unchanged. All changes remain uncommitted in the worktree.'
+
+// Paths dirty at a task's start that the host did not adopt are named, never
+// silently dropped: the worker learns what was left out and the next step.
+function preExistingLines(preExisting: string[]): string[] {
+  return preExisting.length
+    ? [`Manta pre-existing changes excluded and not committed: ${JSON.stringify(preExisting)}`,
+       'Recovery: these paths were already changed before this task and were not part of the previous task\'s recorded work (or their content changed after it ended), so the host did not adopt them. Save such work under a new path in a follow-up task to commit it.']
+    : []
+}
 
 function excludeFile(excluded: ExcludedFiles, file: string, reason: string): void {
   const list = excluded.get(reason)
@@ -283,15 +293,107 @@ function excludedLines(excluded: ExcludedFiles): string[] {
     `Manta blocked files not committed (${reason}): ${JSON.stringify(files)}`)
 }
 
+// ---------------------------------------------------------------------------
+// Previous-task work carry-over (#146)
+//
+// Orca's workers commit and open PRs themselves inside the same worktree
+// (`git worktree add -b`, then the agent's own git/gh), so a follow-up task
+// on that tree naturally sees and can commit everything left dirty. Manta's
+// Seatbelt-isolated Go workers cannot run git, so the host commits for them
+// — and the task-start dirty baseline that protects against adopting
+// unknown-origin changes would otherwise exclude a previous task's
+// uncommitted work forever, one task after another (the #37 silent drop).
+//
+// The bridge is provenance, recorded by the host at task settle: the paths
+// this task itself changed (relative to the baseline it started from, plus
+// anything it adopted), each with a content hash, in the tree's admin dir
+// beside `manta-owner.json`. The next task on the SAME tree adopts a
+// recorded path only while the file still hashes exactly as recorded;
+// changed content, unknown-origin changes and records for another branch
+// are never adopted (they stay excluded, and are named in the result).
+// Adoption never relaxes validPath/protectedPath/grant/secret checks —
+// those re-run at selection and commit exactly as before.
+// ---------------------------------------------------------------------------
+
+const WORK_RECORD = 'manta-work.json'
+const WORK_RECORD_LIMIT = 256
+
+interface WorkEntry {
+  path: string
+  sha256: string
+  size: number
+}
+
+function workHash(path: string): { sha256: string; size: number } | null {
+  try {
+    const data = readRegular(path)
+    return { sha256: createHash('sha256').update(data).digest('hex'), size: data.length }
+  } catch {
+    return null
+  }
+}
+
+// Read and strictly validate the previous task's work record. Anything
+// unexpected (missing, corrupt, wrong branch, oversized) yields no
+// adoption at all — the paths simply stay pre-existing, as before #146.
+function recordedWork(dir: string, branch: string): Map<string, WorkEntry> {
+  const out = new Map<string, WorkEntry>()
+  try {
+    const stat = lstatSync(join(dir, WORK_RECORD), { throwIfNoEntry: false })
+    if (!stat || (stat.mode & 0o777) !== 0o600) return out
+    const record = JSON.parse(readRegular(join(dir, WORK_RECORD)).toString('utf8'))
+    check(record && Object.keys(record).every(key => ['v', 'branch', 'head', 'files'].includes(key)) &&
+      record.v === 1 && record.branch === branch && typeof record.head === 'string' &&
+      /^[0-9a-f]{40,64}$/.test(record.head) && record.files && typeof record.files === 'object' &&
+      !Array.isArray(record.files), 'invalid work record')
+    const entries = Object.entries(record.files) as [string, { sha256?: unknown; size?: unknown }][]
+    if (entries.length > WORK_RECORD_LIMIT) return new Map()
+    for (const [path, entry] of entries) {
+      if (validPath(path) && !protectedPath(path) && entry && typeof entry.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test(entry.sha256) && Number.isSafeInteger(entry.size) &&
+        (entry.size as number) >= 0 && (entry.size as number) <= 4 * 1024 * 1024) {
+        out.set(path.toLowerCase(), {
+          path, sha256: entry.sha256, size: entry.size as number
+        })
+      }
+    }
+  } catch {
+    return new Map()
+  }
+  return out
+}
+
+function writeWorkRecord(dir: string, branch: string, head: string,
+  files: Map<string, { sha256: string; size: number }>): void {
+  const tmp = join(dir, 'manta-work-' + randomUUID() + '.tmp')
+  try {
+    writeFileSync(tmp, JSON.stringify({
+      v: 1, branch, head,
+      files: Object.fromEntries([...files.entries()].sort(([a], [b]) => a.localeCompare(b)))
+    }), { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, join(dir, WORK_RECORD))
+  } catch (error) {
+    try { unlinkSync(tmp) } catch { /* already gone */ }
+    throw error
+  }
+}
+
 // Name why a selected file cannot be committed (invalid or protected path,
 // outside the owner restriction, or a pre-existing change), instead of
-// rejecting the whole request.
-function ineligibleReason(file: string, candidates: Set<string>, dirty: Set<string>, rule: string[] | null): string | null {
+// rejecting the whole request. A path the previous task recorded and whose
+// content is unchanged (`adopted`, #146) is this tree's own carried-over
+// work, not a pre-existing change; a recorded path whose content moved on
+// is named as such so the exclusion is never silent.
+function ineligibleReason(file: string, candidates: Set<string>, dirty: Set<string>, rule: string[] | null,
+  adopted: Set<string> = new Set(), recordedPaths: Map<string, WorkEntry> = new Map()): string | null {
   if (!candidates.has(file)) return 'not a current change'
   if (!validPath(file)) return 'invalid path'
   if (protectedPath(file)) return 'protected path'
   if (rule && !rule.includes(file)) return 'outside owner restriction'
-  for (let p = file.toLowerCase(); p !== '.'; p = dirname(p)) {
+  const lower = file.toLowerCase()
+  if (adopted.has(lower)) return null
+  if (recordedPaths.has(lower)) return 'changed since previous task'
+  for (let p = lower; p !== '.'; p = dirname(p)) {
     if (dirty.has(p)) return 'pre-existing change'
   }
   return null
@@ -311,7 +413,7 @@ export function localCommitInstruction(marker: string, rule: string[] | null): s
   return [
     'Only if explicitly asked to commit and eligible changes are ready, request a host commit instead of committing yourself. Choose exactly one commit path for this task: this host request, or a commit you make yourself — never both, because the host refuses a second commit once the branch head has moved. Do not ask again or open a gate for this request.',
     'The host selects eligible regular files added or modified during this task. You may narrow the request with an optional "files" array of exact relative paths.',
-    `Pre-existing edits, ignored files, secrets and deletions are excluded. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
+    `Pre-existing edits are excluded — unless the host recorded them as this same tree's previous-task work and their content is unchanged, in which case they are carried over and selected like new work. Ignored files, secrets and deletions are excluded, and excluded pre-existing paths are named in the result. If any selected file is not eligible, or looks like a possible secret or binary, unsafe or oversized file, nothing is committed: the result names the blocked files and reasons without their contents, no commit receipt is issued, and this task still finishes with your report. Fix or remove the blocked files and request again in a follow-up task.${restriction} Leave the index untouched.`,
     'Report the request as pending. Never claim success before the receipt. The host processes it only after your turn ends successfully.',
     'For this request only, put the following on the last line of your final answer with a short subject, no Markdown and no trailing punctuation.',
     `${marker}{"message":"short subject"}`
@@ -329,7 +431,9 @@ interface ChangeContext {
   initial: { dir: string; head: string }
   dirty: Set<string>
   policyUnchanged(): void
-  select(explicitFiles: string[] | undefined, dir: string): Promise<{ files: string[]; excluded: ExcludedFiles }>
+  select(explicitFiles: string[] | undefined, dir: string): Promise<{ files: string[]; excluded: ExcludedFiles; preExisting: string[] }>
+  /** Record this task's own uncommitted work for the next task (#146). */
+  recordWork(): Promise<boolean>
 }
 
 async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
@@ -343,6 +447,16 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
   } catch {
     return
   }
+  // #146 adoption, judged once at task start: a path recorded by the
+  // previous task's settle is adopted only while the file on disk still
+  // hashes exactly as recorded. Everything else dirty at start stays
+  // pre-existing — named at selection, never swept in.
+  const recordedPaths = recordedWork(initial.dir, s.branch)
+  const adopted = new Set<string>()
+  for (const [lower, entry] of recordedPaths) {
+    const now = workHash(join(s.workdir, entry.path))
+    if (now && now.sha256 === entry.sha256 && now.size === entry.size) adopted.add(lower)
+  }
   return {
     rule,
     initial,
@@ -354,16 +468,17 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
       const { candidates } = await changes(s, dir)
       const excluded: ExcludedFiles = new Map()
       const files: string[] = []
+      const preExisting: string[] = []
       if (explicitFiles !== undefined) {
         for (const path of explicitFiles) {
-          const reason = ineligibleReason(path, candidates, dirty, rule)
+          const reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths)
           if (reason) excludeFile(excluded, path, reason)
           else files.push(path)
         }
-        return { files, excluded }
+        return { files, excluded, preExisting }
       }
       for (const path of candidates) {
-        let reason = ineligibleReason(path, candidates, dirty, rule)
+        let reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths)
         if (!reason) {
           try {
             const stat = lstatSync(join(s.workdir, path))
@@ -372,15 +487,46 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
             reason = 'unsafe or unreadable file'
           }
         }
-        // Pre-existing changes and paths outside the owner's grant never
-        // enter the implicit selection. A new unsafe path blocks the batch.
-        if (dirty.has(path.toLowerCase()) || (rule && !rule.includes(path))) continue
-        if (reason === 'pre-existing change') continue
+        // Pre-existing changes (unknown origin, or recorded work whose
+        // content changed after the previous task) and paths outside the
+        // owner's grant never enter the implicit selection — but the
+        // pre-existing ones are named in `preExisting` so their omission
+        // is explicit, never silent. A new unsafe path blocks the batch.
+        if (reason === 'pre-existing change' || reason === 'changed since previous task') {
+          preExisting.push(path)
+          continue
+        }
+        if (rule && !rule.includes(path)) continue
         if (reason) excludeFile(excluded, path, reason)
         else files.push(path)
       }
       if (files.length > 64) excludeFile(excluded, '(batch)', 'more than 64 files')
-      return { files, excluded }
+      return { files, excluded, preExisting }
+    },
+    async recordWork(): Promise<boolean> {
+      try {
+        check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
+        const { dir, head } = await verifyWorkerScope(s)
+        const { candidates } = await changes(s, dir)
+        const files = new Map<string, { sha256: string; size: number }>()
+        for (const path of candidates) {
+          // Only this task's own work is recorded: paths created or
+          // modified during the task, plus anything adopted at its start
+          // (carried forward even when untouched this task). Unknown
+          // pre-existing paths are never recorded, however they were
+          // edited meanwhile.
+          if (dirty.has(path.toLowerCase()) && !adopted.has(path.toLowerCase())) continue
+          if (!validPath(path) || protectedPath(path)) continue
+          const entry = workHash(join(s.workdir, path))
+          if (!entry) continue
+          files.set(path, entry)
+          if (files.size > WORK_RECORD_LIMIT) return false
+        }
+        writeWorkRecord(dir, s.branch, head, files)
+        return true
+      } catch {
+        return false
+      }
     }
   }
 }
@@ -393,6 +539,7 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
   const marker = 'MANTA_COMMIT_' + randomUUID() + ' '
   return {
     instruction: localCommitInstruction(marker, rule),
+    recordWork: () => ctx.recordWork(),
     async finish(text: string, active: () => boolean): Promise<string> {
       const line = text.trimEnd().split('\n').at(-1)!
       if (!line.startsWith(marker)) return text
@@ -414,9 +561,11 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
         }
         check(active(), 'stale worker or HEAD')
         const explicit = request.files !== undefined
-        const blockedResult = (excluded: ExcludedFiles): string =>
-          [prefix + 'Manta local commit blocked: no files were committed.', ...excludedLines(excluded), BLOCKED_RECOVERY].join('\n')
+        const blockedResult = (excluded: ExcludedFiles, preExisting: string[] = []): string =>
+          [prefix + 'Manta local commit blocked: no files were committed.', ...excludedLines(excluded),
+            ...preExistingLines(preExisting), BLOCKED_RECOVERY].join('\n')
         let files: string[]
+        let preExisting: string[] = []
         if (explicit) {
           check(Array.isArray(request.files) && request.files.length > 0 && request.files.length <= 64 &&
             new Set(request.files).size === request.files.length &&
@@ -429,13 +578,15 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
         } else {
           const selected = await ctx.select(undefined, dir)
           files = selected.files
-          if (selected.excluded.size > 0 || files.length === 0) return blockedResult(selected.excluded)
+          preExisting = selected.preExisting
+          if (selected.excluded.size > 0 || files.length === 0) return blockedResult(selected.excluded, preExisting)
         }
         const outcome = await commit(s, dir, head, request.message, files, active, policyUnchanged)
         const sha = outcome.sha
-        if (outcome.excluded.size > 0 || !sha) return blockedResult(outcome.excluded)
+        if (outcome.excluded.size > 0 || !sha) return blockedResult(outcome.excluded, preExisting)
         record?.({ project: s.project, base: head, sha, files: outcome.files })
-        return prefix + 'Manta local commit ' + sha + '\n' + outcome.files.join('\n')
+        return [prefix + 'Manta local commit ' + sha, outcome.files.join('\n'),
+          ...preExistingLines(preExisting)].join('\n')
       } catch {
         // A malformed request, stale policy or Git error must not discard
         // the completed report or echo arbitrary command output.
@@ -454,8 +605,9 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
 // grant absent/mismatched/disabled. The preview's task-start
 // baseline (initial.head) governs only which uncommitted files are
 // this task's to select — pre-existing changes stay excluded in
-// every task — never whether the branch already carries commits
-// worth a pull request (#131).
+// every task, except previous-task work recorded at that task's
+// settle and unchanged since (#146) — never whether the branch
+// already carries commits worth a pull request (#131).
 export interface WorkerChangePreview {
   head: string
   /** This task's start head. Named `base` for the local-commit
@@ -469,12 +621,20 @@ export interface WorkerChangePreview {
   ahead: boolean
   files: string[]
   blocked: { reason: string; files: string[] }[]
+  /** Paths already changed at this task's start that stay excluded —
+   * unknown-origin changes and recorded work whose content changed
+   * after the previous task (#146). Named so an implicit selection
+   * never silently leaves previous work behind; unlike `blocked`
+   * they do not stop the PR, they are simply not in it. */
+  preExisting: string[]
 }
 
 export interface WorkerChangesTicket {
   preview(files?: string[]): Promise<WorkerChangePreview>
   commit(message: string, files: string[] | undefined, active: () => boolean):
     Promise<{ sha: string | null; files: string[]; blocked: { reason: string; files: string[] }[] }>
+  /** Record this task's own uncommitted work for the next task (#146). */
+  recordWork(): Promise<boolean>
 }
 
 export async function offerWorkerChanges(s: Scope): Promise<WorkerChangesTicket | undefined> {
@@ -495,9 +655,10 @@ export async function offerWorkerChanges(s: Scope): Promise<WorkerChangesTicket 
     return { dir, head, sel, ahead: Number.isSafeInteger(count) && count > 0 }
   }
   return {
+    recordWork: () => ctx.recordWork(),
     async preview(files?: string[]): Promise<WorkerChangePreview> {
       const r = await selected(files)
-      return { head: r.head, base: ctx.initial.head, ahead: r.ahead, files: r.sel.files, blocked: blockedOf(r.sel.excluded) }
+      return { head: r.head, base: ctx.initial.head, ahead: r.ahead, files: r.sel.files, blocked: blockedOf(r.sel.excluded), preExisting: r.sel.preExisting }
     },
     async commit(message: string, files: string[] | undefined, active: () => boolean) {
       const r = await selected(files)

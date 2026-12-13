@@ -4481,6 +4481,7 @@ export class WorkerManager {
     const { control } = run
     let occupied: string | undefined
     let pullRequestEndpoint: PullRequestEndpoint | undefined
+    let workRecorder: { recordWork(): Promise<boolean> } | undefined
     try {
       // A follow-up, gate or restart can outlive the original binding.
       const project = this.resolveProject(bot, undefined)
@@ -4673,6 +4674,7 @@ export class WorkerManager {
             worker.localCommitTaskId = record.id
           })
         : undefined
+      workRecorder = ticket
       if (control.interrupted) throw new Error('Worker interrupted.')
       const prompts = this.promptChannel(bot, worker, record, run)
       // Pull requests (#105): only the isolated Go workspace reaches
@@ -4723,7 +4725,8 @@ export class WorkerManager {
             '(optional title, body, draft, and an optional exact files list — never a repository, branch or base). ' +
             'The host verifies this task, the repository, this dedicated branch and the eligible changes, commits if needed, ' +
             'pushes only this dedicated branch (never main, never force) and creates the PR with gh, returning structured JSON with the URL. ' +
-            'Credentials stay on the host: never run git push or gh yourself for this. If the brief did not explicitly request a PR, the owner is asked first.'
+            'Credentials stay on the host: never run git push or gh yourself for this. If the brief did not explicitly request a PR, the owner is asked first. ' +
+            'Uncommitted work the host recorded from this tree\'s previous task is included automatically while unchanged; the structured result lists any pre-existing files that were excluded instead.'
         }
       }
       if (control.interrupted) throw new Error('Worker interrupted.')
@@ -4924,6 +4927,13 @@ export class WorkerManager {
         pullRequestEndpoint = undefined
         await endpoint.close().catch(() => {})
       }
+      // Record this task's own uncommitted work for the next task on
+      // this dedicated tree (#146): done or failed, the settle is the
+      // moment the paths become the next task's adoptable baseline.
+      // Best effort by design — a failure only means the next task
+      // names those paths as excluded pre-existing changes instead
+      // of carrying them over; it never fails the settle itself.
+      if (workRecorder) await workRecorder.recordWork().catch(() => {})
       // A settle listener can immediately start a new, separately authorized request.
       if (integration) this.integrating.delete(worker.projectPath)
       if (diffHandoff) this.diffHandoffs.delete(worker.projectPath)

@@ -7,14 +7,14 @@
 // Run from the repository root with: node --test tools/qa/worker-git-commit.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { createJiti } from 'jiti'
 
 const load = createJiti(import.meta.url, { fsCache: false })
-const { offerLocalCommit, createWorkerTree, verifyWorkerScope } = load('../../src/main/worker-git.ts')
+const { offerLocalCommit, offerWorkerChanges, createWorkerTree, verifyWorkerScope } = load('../../src/main/worker-git.ts')
 
 const gitAny = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const git = (cwd, ...args) =>
@@ -61,6 +61,9 @@ function write(workdir, name, data) {
 
 // Mirrors the host flow: the ticket (and its dirty baseline) is taken
 // before the worker edits, then finish() consumes the marker line.
+// The recordWork() call mirrors workers.ts's settle `finally`, which
+// records this task's own uncommitted work for the next task (#146)
+// whether the run finished, failed or was interrupted in-process.
 async function runTask(f, edits, files) {
   const receipts = []
   const ticket = await offerLocalCommit(f.scope, receipt => receipts.push(receipt))
@@ -69,6 +72,7 @@ async function runTask(f, edits, files) {
   const marker = ticket.instruction.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
   const request = { message: 'fixture change', ...(files ? { files } : {}) }
   const result = await ticket.finish(`worker done\n${marker}${JSON.stringify(request)}`, () => true)
+  await ticket.recordWork()
   return { result, receipts }
 }
 
@@ -172,24 +176,24 @@ test('resumed follow-up after a blocked commit commits only new work on the unch
     write(f.workdir, 'scan.png', binaryBytes)
   })
   assertBlocked(first.result, first.receipts, f)
-  // Recovery per the blocked notice: remove the blocked files and save
-  // the corrected work under a new path in the follow-up task. Paths
-  // already changed before this task starts stay excluded as
-  // pre-existing, so safe.ts from the blocked task is not swept in.
+  // Recovery per the blocked notice: remove the blocked (secret/binary)
+  // files and save the corrected work under a new path in the follow-up
+  // task. The blocked task's SAFE work, recorded at its settle (#146),
+  // is carried over unchanged into this task's selection instead of
+  // being swept in silently or lost — safe.ts commits alongside fixed.ts.
   const second = await runTask(f, () => {
     rmSync(join(f.workdir, 'settings.ts'))
     rmSync(join(f.workdir, 'scan.png'))
     write(f.workdir, 'fixed.ts', safeSource)
   })
   assert.equal(second.receipts.length, 1)
-  assert.deepEqual(second.receipts[0].files, ['fixed.ts'])
+  assert.deepEqual([...second.receipts[0].files].sort(), ['fixed.ts', 'safe.ts'])
   assert.equal(second.receipts[0].base, f.base)
   assert.equal(gitAny(f.root, 'rev-list', '--parents', '-1', second.receipts[0].sha),
     second.receipts[0].sha + ' ' + f.base)
   const tree = gitAny(f.root, 'ls-tree', '-r', '--name-only', second.receipts[0].sha)
-  assert.ok(tree.includes('fixed.ts') && tree.includes('seed.txt'), tree)
-  assert.ok(!tree.includes('safe.ts') && !tree.includes('settings.ts') && !tree.includes('scan.png'), tree)
-  assert.ok(existsSync(join(f.workdir, 'safe.ts')), 'blocked-task change remains in the worktree')
+  assert.ok(tree.includes('fixed.ts') && tree.includes('safe.ts') && tree.includes('seed.txt'), tree)
+  assert.ok(!tree.includes('settings.ts') && !tree.includes('scan.png'), tree)
   assert.ok(!existsSync(join(f.workdir, 'settings.ts')) && !existsSync(join(f.workdir, 'scan.png')))
   assert.ok(!second.result.includes(planted), second.result)
 })
@@ -211,4 +215,110 @@ test('a worker self-commit makes the host marker skip instead of creating a seco
   assert.equal(gitAny(f.workdir, 'rev-parse', 'HEAD'), workerSha, 'host created no second commit')
   assert.equal(gitAny(f.workdir, 'rev-list', '--count', f.base + '..HEAD'), '1', 'exactly the worker commit sits on the base')
   assert.equal(gitAny(f.root, 'rev-list', '--parents', '-1', workerSha), workerSha + ' ' + f.base)
+})
+
+test('previous task work recorded at settle carries into the next task after a restart (#146)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  // Task 1 settles WITHOUT a commit (a failure/interruption settle:
+  // recordWork runs from the settle finally, no marker is consumed).
+  const first = await offerLocalCommit(f.scope)
+  assert.ok(first)
+  write(f.workdir, 'carried.ts', safeSource)
+  write(f.workdir, 'seed.txt', 'seed changed by the previous task\n')
+  assert.equal(await first.recordWork(), true)
+  // "Restart": a fresh ticket re-reads the record from the admin dir
+  // and adopts exactly the recorded, unchanged paths alongside the
+  // new task's own work — no re-edit, no rewrite under a new path.
+  const { result, receipts } = await runTask(f, () => {
+    write(f.workdir, 'new.ts', safeSource)
+  })
+  assert.equal(receipts.length, 1)
+  assert.deepEqual([...receipts[0].files].sort(), ['carried.ts', 'new.ts', 'seed.txt'])
+  const tree = gitAny(f.root, 'ls-tree', '-r', '--name-only', receipts[0].sha)
+  assert.ok(tree.includes('carried.ts') && tree.includes('new.ts'), tree)
+  assert.equal(gitAny(f.root, 'show', receipts[0].sha + ':seed.txt'), 'seed changed by the previous task')
+  assert.ok(!result.includes('pre-existing changes excluded'), result)
+})
+
+test('recorded work changed after the previous task is not adopted and is named in both selections (#146)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const first = await offerLocalCommit(f.scope)
+  assert.ok(first)
+  write(f.workdir, 'a.ts', safeSource)
+  assert.equal(await first.recordWork(), true)
+  // Something else edits the recorded file before the next task: its
+  // provenance is no longer certain, so adoption must refuse it.
+  write(f.workdir, 'a.ts', 'export const changedElsewhere = true\n')
+  const explicit = await runTask(f, () => {}, ['a.ts'])
+  assertBlocked(explicit.result, explicit.receipts, f)
+  assert.match(explicit.result, /Manta blocked files not committed \(changed since previous task\): \["a\.ts"\]/)
+  // Implicit selection commits only the new task's work and NAMES the
+  // excluded file (plus the next step) instead of dropping it silently.
+  const second = await runTask(f, () => {
+    write(f.workdir, 'b.ts', safeSource)
+  })
+  assert.equal(second.receipts.length, 1)
+  assert.deepEqual(second.receipts[0].files, ['b.ts'])
+  assert.ok(second.result.includes('Manta pre-existing changes excluded and not committed: ["a.ts"]'), second.result)
+  assert.ok(second.result.includes('Recovery: '), second.result)
+  assert.ok(existsSync(join(f.workdir, 'a.ts')), 'excluded file remains uncommitted in the worktree')
+})
+
+test('unknown-origin changes are never adopted and are named, not silently dropped (#146)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  // Written before any ticket exists: no settle ever recorded it.
+  write(f.workdir, 'leftover.ts', safeSource)
+  const first = await runTask(f, () => {
+    write(f.workdir, 'new.ts', safeSource)
+  })
+  assert.equal(first.receipts.length, 1)
+  assert.deepEqual(first.receipts[0].files, ['new.ts'])
+  assert.ok(first.result.includes('Manta pre-existing changes excluded and not committed: ["leftover.ts"]'), first.result)
+  const explicit = await runTask(f, () => {}, ['leftover.ts'])
+  assertBlocked(explicit.result, explicit.receipts, f)
+  assert.match(explicit.result, /Manta blocked files not committed \(pre-existing change\): \["leftover\.ts"\]/)
+})
+
+test('a work record written for another branch adopts nothing (#146)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const first = await offerLocalCommit(f.scope)
+  assert.ok(first)
+  write(f.workdir, 'a.ts', safeSource)
+  assert.equal(await first.recordWork(), true)
+  const recordPath = join(f.root, '.git', 'worktrees', f.scope.id, 'manta-work.json')
+  const record = JSON.parse(readFileSync(recordPath, 'utf8'))
+  record.branch = 'manta/sample/wk-20261212120000-9999'
+  writeFileSync(recordPath, JSON.stringify(record))
+  const explicit = await runTask(f, () => {}, ['a.ts'])
+  assertBlocked(explicit.result, explicit.receipts, f)
+  assert.match(explicit.result, /Manta blocked files not committed \(pre-existing change\): \["a\.ts"\]/)
+})
+
+test('the pull-request ticket carries recorded work over and previews excluded pre-existing files (#146)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const first = await offerWorkerChanges(f.scope)
+  assert.ok(first)
+  write(f.workdir, 'prev.ts', safeSource)
+  assert.equal(await first.recordWork(), true)
+  // Unknown-origin leftover, present before the next task starts.
+  write(f.workdir, 'leftover.ts', safeSource)
+
+  const ticket = await offerWorkerChanges(f.scope)
+  assert.ok(ticket)
+  const implicit = await ticket.preview()
+  assert.deepEqual(implicit.files, ['prev.ts'], 'recorded previous work is selected implicitly')
+  assert.deepEqual(implicit.blocked, [])
+  assert.deepEqual(implicit.preExisting, ['leftover.ts'], 'excluded pre-existing work is named, not silent')
+  const explicit = await ticket.preview(['prev.ts'])
+  assert.deepEqual(explicit.files, ['prev.ts'])
+  assert.deepEqual(explicit.blocked, [])
+
+  const outcome = await ticket.commit('carry-over work', undefined, () => true)
+  assert.ok(outcome.sha, JSON.stringify(outcome))
+  assert.deepEqual(outcome.files, ['prev.ts'])
+  assert.deepEqual(outcome.blocked, [])
+  const tree = gitAny(f.root, 'ls-tree', '-r', '--name-only', outcome.sha)
+  assert.ok(tree.includes('prev.ts') && tree.includes('seed.txt'), tree)
+  assert.ok(!tree.includes('leftover.ts'), tree)
+  assert.ok(existsSync(join(f.workdir, 'leftover.ts')), 'excluded file remains in the worktree')
 })

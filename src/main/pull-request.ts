@@ -266,6 +266,10 @@ export type PullRequestResult =
       title: string
       draft: boolean
       itemLinked: boolean
+      /** Pre-existing paths at task start that stayed excluded (#146),
+       * named so an implicit creation never silently leaves previous
+       * work behind. Absent when there were none. */
+      preExisting?: string[]
     }
   | {
       ok: false
@@ -354,6 +358,7 @@ async function executePullRequest(
     }
     if (preview.blocked.length > 0) return blockedFailure('selection', preview.blocked)
     const pendingFiles = preview.files
+    const preExisting = preview.preExisting ?? []
 
     // The ledger is consulted before the changes gate (#131): a
     // retry from a resumed task — whose start head already contains
@@ -363,7 +368,8 @@ async function executePullRequest(
     const ledgered = completed.get(ledgerKey)
     if (ledgered && pendingFiles.length === 0 && ledgered.sha === preview.head) {
       const itemLinked = ledgered.itemLinked || recordSafely(ctx, ledgered.url)
-      return { ...ledgered, duplicate: true, itemLinked }
+      return { ...ledgered, duplicate: true, itemLinked,
+        ...(preExisting.length ? { preExisting } : {}) }
     }
 
     // (#131) preview.ahead is relative to this task's start head, so
@@ -471,7 +477,8 @@ async function executePullRequest(
       const itemLinked = recordSafely(ctx, found.url)
       const result: Extract<PullRequestResult, { ok: true }> = {
         ok: true, created, duplicate: !created, url: found.url, number: found.number,
-        repo, branch, base, sha, title: foundTitle || title, draft: isDraft, itemLinked
+        repo, branch, base, sha, title: foundTitle || title, draft: isDraft, itemLinked,
+        ...(preExisting.length ? { preExisting } : {})
       }
       completed.set(ledgerKey, result)
       return result
