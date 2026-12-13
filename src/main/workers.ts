@@ -3,6 +3,7 @@ import { testPublicKey } from './integration-tests'
 import { goWorkspace } from './opencode-workspace'
 import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
 import { ensureWorktreeSetup } from './worktree-setup'
+import { resolveWorktreeSetupPlan, WorktreeSetupTrustError } from './repo-setup'
 import { workerLimitBounds } from '../shared/worker-limits'
 import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, goMissingMessage } from './opencode-go'
 import { t } from './i18n'
@@ -4081,42 +4082,78 @@ export class WorkerManager {
         occupied = record.workdir
         this.occupiedTrees.add(occupied)
       }
-      // The project's owner-configured worktree setup (issue #70):
-      // runs once per fresh worktree, sandboxed and without project
-      // secrets, and the agent starts only after it completes. A
-      // reused worktree with a completed marker skips it; a failed
-      // setup fails this task here, and the next task retries.
-      if (root && !integration && !diffHandoff && project.setupCommand) {
-        try {
-          if (project.path !== root || !record.branch || worker.botId !== bot.id) {
-            throw new Error('Worktree setup: unverified project.')
-          }
-          const { dir } = await verifyWorkerScope({
-            home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
-            worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
-            child: worker.placement === 'new-child'
-          })
-          if (control.interrupted) throw new Error('Worker interrupted.')
-          const setup = await ensureWorktreeSetup(project, record.workdir, { verifiedDir: dir })
-          if (setup.status === 'ran') {
-            journalWorkerLine(bot.name, {
-              role: 'system',
-              text: t('ワークツリーのセットアップが完了しました。'),
-              dispatchId: record.id,
-              workerId: worker.id,
-              at: new Date().toISOString()
-            })
-          }
-        } catch (err) {
+      // The project's worktree setup: the owner's configured command
+      // (issue #70) when set, else the repository's orca.yaml script
+      // only behind the #97 trust gate (its content hash must match
+      // the approval recorded for this project; a change needs
+      // re-approval). Runs once per fresh worktree, sandboxed and
+      // without project secrets, and the agent starts only after it
+      // completes. A reused worktree with a completed marker skips
+      // it; a failed or unapproved setup fails this task here with
+      // the reason, and a retry after fixing/approving re-runs it.
+      if (root && !integration && !diffHandoff) {
+        const failSetup = (err: unknown): never => {
           journalWorkerLine(bot.name, {
             role: 'system',
-            text: t('ワークツリーのセットアップに失敗しました。次の依頼で再実行されます: {error}',
-              { error: err instanceof Error ? err.message : String(err) }),
+            text: err instanceof WorktreeSetupTrustError
+              ? t('ワークツリーのセットアップを実行しませんでした。プロジェクト設定で確認・承認してから再試行してください: {error}',
+                { error: err instanceof Error ? err.message : String(err) })
+              : t('ワークツリーのセットアップに失敗しました。次の依頼で再実行されます: {error}',
+                { error: err instanceof Error ? err.message : String(err) }),
             dispatchId: record.id,
             workerId: worker.id,
             at: new Date().toISOString()
           })
           throw err
+        }
+        let plan: Awaited<ReturnType<typeof resolveWorktreeSetupPlan>> = { kind: 'not-configured' }
+        try {
+          plan = await resolveWorktreeSetupPlan(project, record.workdir)
+        } catch (err) {
+          failSetup(err)
+        }
+        if (plan.kind === 'mismatch') {
+          const short = plan.contentHash.slice(0, 12)
+          failSetup(new WorktreeSetupTrustError(
+            plan.approvedContentHash
+              ? `Worktree setup was not run: the repository's orca.yaml setup changed since it was approved (sha256 ${short}…). Review the new content in project settings and approve it, then retry.`
+              : `Worktree setup was not run: the repository's orca.yaml setup has not been approved for this project (sha256 ${short}…). Review and approve it in project settings, then retry.`,
+            plan.contentHash
+          ))
+        }
+        if (plan.kind === 'invalid') {
+          failSetup(new WorktreeSetupTrustError(
+            `Worktree setup was not run: the repository's orca.yaml setup could not be verified (${plan.reason}) Fix it, or configure the owner's setup command in project settings, then retry.`
+          ))
+        }
+        if (plan.kind === 'owner' || plan.kind === 'repo') {
+          try {
+            if (project.path !== root || !record.branch || worker.botId !== bot.id) {
+              throw new Error('Worktree setup: unverified project.')
+            }
+            const { dir } = await verifyWorkerScope({
+              home: mantaHome(), botId: bot.id, folder: bot.folder, project: project.ref, root,
+              worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
+              child: worker.placement === 'new-child'
+            })
+            if (control.interrupted) throw new Error('Worker interrupted.')
+            const setup = await ensureWorktreeSetup(
+              { ref: project.ref, setupCommand: plan.command, source: plan.kind },
+              record.workdir, { verifiedDir: dir })
+            if (setup.status === 'ran') {
+              journalWorkerLine(bot.name, {
+                role: 'system',
+                text: plan.kind === 'repo'
+                  ? t('ワークツリーのセットアップが完了しました（リポジトリのスクリプト）。')
+                  : t('ワークツリーのセットアップが完了しました。'),
+                dispatchId: record.id,
+                workerId: worker.id,
+                at: new Date().toISOString()
+              })
+            }
+          } catch (err) {
+            failSetup(err)
+          }
         }
       }
       // The registered project's environment (batch L, F8): literal
