@@ -33367,7 +33367,25 @@ export default function App(): React.JSX.Element {
         onOpenChange={setProjectImportOpen}
         onImported={(names) => void handleProjectsImported(names)}
       />
-      <Toaster position="bottom-right" />
+      {/* Issue #90: the toasts follow the app appearance, as Orca's
+          components/ui/sonner.tsx does — the theme setting rides on
+          the Toaster (Sonner's 'light' default kept every toast white
+          in dark mode), and the --normal-* variables paint the notice
+          surface / text / edge from the --notice-* tokens the
+          stylesheet resolves for the active palette. */}
+      <Toaster
+        theme={hostAppearance?.theme ?? 'system'}
+        position="bottom-right"
+        className="toaster group"
+        style={
+          {
+            '--normal-bg': 'var(--notice-surface)',
+            '--normal-text': 'var(--popover-foreground)',
+            '--normal-border': 'var(--notice-border)',
+            '--border-radius': 'var(--radius)'
+          } as React.CSSProperties
+        }
+      />
     </div>
     </UsageDisplayContext.Provider>
     </ChatBehaviorChangeContext.Provider>
