@@ -74,6 +74,11 @@ function fakeCli() {
         const finish = stopReason => send({id,result:{stopReason}})
         if (scenario === 'probe-short') text('42')
         else if (scenario === 'probe-limit') { text('partial'); return finish('max_tokens') }
+        else if (scenario === 'probe-fence') text('Orca旧差分の引継ぎと実コンポーネント検証を開始します — 現行pnpmツリーの該当ファイルと既存QA基盤を確認中。```')
+        else if (scenario === 'probe-multi') {
+          text('続行します…作業を開始します。')
+          text('現在のワークツリーを確認し、旧差分・期待色・既存QA基盤を照合して実装します。')
+        }
         else if (scenario !== 'probe-empty') {
           text('まずコードを')
           text('確認します。')
@@ -340,13 +345,14 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
   assert.equal(trace().match(/policy .*/g).at(-1),'policy load ask')
   for (const [scenario,status] of [
     ['start','failed'],['empty','failed'],['limit','failed'],['tool','failed'],
+    ['fence','failed'],['multi','failed'],
     ['tool-result','done'],['short','done'],['literal 「まずコードを確認します。」','done']
   ]) {
     settled=Promise.withResolvers()
     await auto.sendToWorker(bots.getBot(bot.name),runner.id,'probe-'+scenario)
     const task=await settled.promise
     assert.equal(task.status,status,scenario)
-    if (scenario==='start') assert.match(task.errorMessage,/作業結果/)
+    if (['start','fence','multi'].includes(scenario)) assert.match(task.errorMessage,/作業結果/)
     if (scenario==='short') assert.equal(task.result,'42')
     if (scenario==='tool-result') assert.match(task.result,/問題なし。$/)
   }
@@ -562,6 +568,28 @@ test('Go preambles are distinct from concise reports and requested literal repli
   for (const reply of ['OK','42','異常なし。','確認しました。','この関数は入力を検証します。','まず確認します。問題はありません。','I checked it.']) {
     assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
   }
+  // #90/#130: a trailing markdown fence and a multi-sentence announcement
+  // chain must not wave a start announcement through as a result, while a
+  // completed-tense, explanatory, or question sentence stays a valid reply.
+  for (const reply of [
+    'Orca旧差分の引継ぎと実コンポーネント検証を開始します — 現行pnpmツリーの該当ファイルと既存QA基盤を確認中。```',
+    '続行します…作業を開始します。現在のワークツリーを確認し、旧差分・期待色・既存QA基盤を照合して実装します。'
+  ]) assert.equal(goWorkerPreamble(reply,'inspect'),true,reply)
+  for (const reply of [
+    '確認しました。問題はありませんでした。',
+    '設定を読み込みます。この関数はエラーを返します。',
+    '確認しますか？'
+  ]) assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
+  // A question is never a preamble, however it is phrased or where it sits.
+  for (const reply of ['確認します？','実行します？','まず確認します。続行します？']) {
+    assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
+  }
+  // A standalone progressive status is a short valid answer, not a promise;
+  // a promise plus a progressive clause is still only an announcement chain.
+  for (const reply of ['実行中','作業中です','確認中です','実行しています。']) {
+    assert.equal(goWorkerPreamble(reply,'inspect'),false,reply)
+  }
+  assert.equal(goWorkerPreamble('作業を開始します — 確認中です','inspect'),true)
 })
 
 test('Go record mode requires the exact explicit flag combination', () => {
