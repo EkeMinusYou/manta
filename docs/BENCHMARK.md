@@ -2462,3 +2462,23 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - SBPL の文字列内でバックスラッシュが失われるため、仮想ストアのドットと scoped ID のプラスを文字クラスにした。実依存の balanced-match と password/token 系 ID 直下の必要な peer 名を追加。実 Seatbelt で scoped リンクの作成と保護パス拒否を追加確認。Setup/Workspace QA は実ブラウザ描画2件を除く41件が通過。実依存で Workspace MCP の `pnpm run build` は検査済みコピーで成功。通常のツリーでも SDK の simpleOAuthClient.d.ts が混在ケースの保護判定に当たり、直接実行への移行は確認できていない。
 - **現行 Setup の制限**。固定 PATH で pnpm は解決するが、空の状態からの `pnpm install --frozen-lockfile` は ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK を再現。TMPDIR・HOME を指定しても /private/tmp/pnpm-store-operation-locks-UID が必要で、offline + frozen-store でも同じ。依存導入済みで out のないコピーでは Setup 内の `pnpm run build` が成功した。既存 out がある別コピーでは型検査後に rolldown で失敗し、原因未確定。
 - **一時コピー限定の切り分け**。UID 固有ロックディレクトリの作成・モード変更、all-stores.lock と store/v11 の絶対パスの SHA-256 に対応する .lock の作成・読み書き、CACHE 祖先のメタデータ、専用 store/v11/index.db と配布依存の _pacquet-stage_ 一時名への例外を試し、空キャッシュから実 Setup で `pnpm_config_fetch_retries=0 pnpm install --frozen-lockfile` が prepare まで成功した。copy 指定だけでは一時名の拒否は消えない。途中失敗後の再試行では既存ストアの内容検査で拒否も観測した。UID 共通ロックへの書込は DESIGN §6 の隔離範囲を越えるため、この試験用の権限変更は含めない。現行のまま新規 Setup で導入を完走するコマンドは未確認。§119 の identity=- は署名を伴うので今回使用していない。
+
+## 124. #120・#121 Setup の pnpm 方式（最終形、部分）
+
+- 比較元は §117 の Orca 直接調査記録。Orca は pnpm 12.18.0 固定と frozen install で、CI では global virtual store を切る。Manta は §6 の Setup 隔離と固定版 12.29.0 を維持し、global virtual store は使わない。
+- 最終方式: Setup ではプロジェクト別 cacheHome を HOME と XDG_RUNTIME_DIR に指定し（UID 別の store ロックがプロジェクト内に収まる）、files 形式の専用ストア（`PNPM_CONFIG_STORE_DIR=<cacheHome>/pnpm-files`、`PNPM_CONFIG_STORE_INDEX_FORMAT=files`）を使う。既存 SQLite ストアは変更せず、固定 PATH の Homebrew pnpm 12.29.0 がピンを満たす。
+- 一時名の扱い: 展開時の一時名（数値3区分の stage）は Setup プロファイルで shipped パスに限り扱う。一時ファイルのデータ読取・実行と既存一時名の再利用は禁止し、一時名は rename 後の正規配置でのみ読める。
+- 内容検査と CAFS 例外: 走査はストアも含め維持する。例外は、公開 npm 配布物18件を別途取得して lock の integrity と対象37ファイルの SHA-512 を照合した固定リストに一致し、かつ専用ストアの正規 CAFS 位置（内容ハッシュから決まる配置）が一致する場合だけ（`isPinnedPnpmFile`）。metadata 2件は保護維持。正規の AWS 識別子形は常に検出する。リストは書き換え可能なローカルストアから導かず、依存更新時は独立に再照合し、新しいレビューなしに追加しない。
+- 単独試作の実機結果（合体後の最終 QA とは区別する）: 通常の `pnpm install --frozen-lockfile` で新規成功。別の空ツリーと失敗後の再試行では本体609＋runtime 3を再利用し再取得0、prepare・型検査・build 成功、拒否13例を確認した。
+- 再検証手順: 親隔離のない macOS で `MANTA_TEST_SEATBELT=1 MANTA_TEST_PNPM_SETUP=1 node --test tools/qa/worktree-setup.test.cjs`（一時 TMPDIR・レジストリ通信使用）。合体後の最終 QA はこの手順で再検証し、上記の実機結果は単独試作の記録として扱う。
+
+## 125. #121 仕上げレビュー：QA 複製の除去と通常コマンドでの再利用（2026-12-13、部分）
+
+- 範囲: `seatbelt-profile.ts` の一時名例外と CAFS 固定例外、`worktree-setup.ts` のプロジェクト別 env、QA の3分離を最終形として記録する。比較元は §117 の Orca 直接調査記録（global virtual store を使わない点が Manta の差異）。
+- 一時名例外の範囲と保護: 例外は Setup プロファイル（cacheWrite 時）だけに入り、shipped パターンのパッケージ名・ファイル名への `_pacquet-stage_<数値3区分>` 付与に限る。通常パッケージ内の一時ファイル名もデータ読取・実行拒否の対象へ拡張した（ディレクトリのメタデータは pnpm の rename に必要なため従来どおり）。既存の一時名残骸は `checkTree` が保護対象化して再利用しない。Workspace プロファイルには入らないため他パッケージマネージャの通常実行への影響はない。
+- env の影響: `PNPM_CONFIG_*` は pnpm しか読まない。`XDG_RUNTIME_DIR` は全 Setup 共通でプロジェクト別 cacheHome を指す（従来の HOME と同じ配下の専用ホーム）。files ストアは初回のみ再取得し、既存 SQLite ストアは変更しない。
+- `shippedPatterns` リファクタの等価性: 旧パターン一覧と新一覧を49パス（github 配下・nested balanced-match・SDK 資格情報系を含む）で比較し差異0件を確認した。
+- QA の3分離と再利用の測り方: cold（通常の `pnpm install --frozen-lockfile` でストアを満たす）／warm（新しい空ツリーでの通常オンライン install）／retry（別ツリーで初回だけ install 前に決定的に失敗させ、同一コマンドを再実行）に分離した。再利用は本体 install の最終 Progress 行（resolved 最大の行で runtime 出力と区別）で大半再利用を相対判定し、依存数固定はしない。テスト用複製や全件再取得で通す経路はない。
+- CAFS 例外の単体テスト: `isPinnedPnpmFile` は、正規 CAFS 位置と固定ダイジェストの両方が一致する場合だけ例外とし、書き換え可能なストアからリストを導かず、metadata 保護を維持し、正規 AWS 形を抑止しない。単体テスト1件を追加し、直接依存の固定実ファイル（tailwindcss/dist/lib.mjs）のバイトを正規位置へ置いた場合は保護対象外、同内容の別位置・改変内容・未登録の模擬秘密（その内容通りの正規ハッシュ位置）は保護されることを検証する（ネットワーク・リンク作成は不要）。
+- 検証: 型検査（tsc 2件）が通過。CAFS 単体テストと store 保護維持・生成プロファイル例外・プロファイル構文が通過した（Lockfile 整合テスト1件は従来の fixture mkdir EPERM）。実機の実測値（本体609＋runtime 3再利用・再取得0・拒否13例）は単独試作の結果であり、合体後の最終 QA はホスト再検証で確認する。状態は「部分」のまま。
+- 追補（ファイルのみ stage と CAFS 改変ケース）: 通常パッケージ内でファイルだけに stage 名が付く配置（例 `js-tokens/index.js_pacquet-stage_…`）は、パッケージ名自体への stage を必須とする従来の Setup 例外では実 Seatbelt で書けなかった。Setup 限定の例外に通常パッケージ形も含め（stage 付きパッケージ形と併存）、未完成ファイルのデータ読取・実行拒否と既存 stage 保護は維持した。Workspace プロファイルには入れていない。生成プロファイル検査で Setup 側の正負（通常形の stage ファイル・stage パッケージを許可、未 shipped・任意ファイル・非 `.pnpm` 配置を拒否）と Workspace 側の例外不在を確認した。CAFS 単体テストの改変ケースは、判定後に canonical ファイルをその場で改変し、新しい Set で再走査して保護されることを確認する形へ修正した（未登録内容の正規位置ケースは別途維持）。実 Seatbelt での再確認はホストで実施する。

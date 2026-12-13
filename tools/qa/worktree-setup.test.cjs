@@ -639,6 +639,54 @@ test('Lockfile integrity matches do not suppress credential checks in shipped mo
   assert.ok(guarded().has(code))
 })
 
+test('Setup content scan protects the pnpm files store like other cache content', t => {
+  const { dir, home } = fixture(t)
+  const cache = join(home, 'projects/demo/setup-cache')
+  const storeFile = join(cache, 'pnpm-files/v11/files/ab/' + 'a'.repeat(62))
+  const npmFile = join(cache, '.npm/_cacache/content/ab/' + 'b'.repeat(62))
+  for (const file of [storeFile, npmFile]) {
+    fs.mkdirSync(join(file, '..'), { recursive: true })
+    fs.writeFileSync(file, 'ghp_' + 'Z'.repeat(29) + '\n')
+  }
+  const workdir = join(dir, 'wt'); fs.mkdirSync(workdir)
+  const { workspacePathGuards } = require('jiti').createJiti(__filename, { fsCache: false })('../../src/main/seatbelt-profile.ts')
+  const guards = workspacePathGuards([workdir, cache]).guards.join('\n')
+  assert.ok(guards.includes(storeFile), 'pnpm store content stays scanned')
+  assert.ok(guards.includes(npmFile), 'other cache content is still scanned')
+})
+
+test('pinned pnpm CAFS files are exempt only at their canonical verified location', t => {
+  const { dir, home } = fixture(t)
+  const cache = join(home, 'projects/demo/setup-cache')
+  const filesDir = join(cache, 'pnpm-files/v11/files')
+  // A real installed direct-dependency file from the pinned list,
+  // read as bytes only (never executed). Its content trips the
+  // ordinary detection, which the misplaced case below proves.
+  const real = fs.readFileSync(join(__dirname, '../..', 'node_modules/tailwindcss/dist/lib.mjs'))
+  const { createHash } = require('node:crypto')
+  const place = (bytes, wrongPrefix = false) => {
+    const hex = createHash('sha512').update(bytes).digest('hex')
+    const file = join(filesDir, wrongPrefix ? 'zz' : hex.slice(0, 2), hex.slice(2))
+    fs.mkdirSync(join(file, '..'), { recursive: true })
+    fs.writeFileSync(file, bytes)
+    return file
+  }
+  const canonical = place(real)
+  const misplaced = place(real, true)
+  const unregistered = place(Buffer.from('ghp_' + 'Z'.repeat(29) + '\n'))
+  const workdir = join(dir, 'wt'); fs.mkdirSync(workdir)
+  const { workspacePathGuards } = require('jiti').createJiti(__filename, { fsCache: false })('../../src/main/seatbelt-profile.ts')
+  const scan = () => { const s = new Set(); workspacePathGuards([workdir, cache], s); return s }
+  const before = scan()
+  assert.equal(before.has(canonical), false, 'pinned file at canonical CAFS location')
+  assert.ok(before.has(misplaced), 'same bytes at a wrong location stay protected')
+  assert.ok(before.has(unregistered), 'unregistered secret-shaped bytes at their own hash location stay protected')
+  // Tamper the canonical file in place (detection pattern kept);
+  // the same path must now be protected under a fresh scan.
+  fs.writeFileSync(canonical, Buffer.concat([real, Buffer.from('\nghp_' + 'Z'.repeat(29) + '\n')]))
+  assert.ok(scan().has(canonical), 'tampered bytes at the canonical location stay protected')
+})
+
 test('Setup keeps content guards beyond 128 paths and protects the generated policy',
  {skip:process.env.MANTA_TEST_SEATBELT!=='1'},async t=>{
   const {dir,setup}=fixture(t)
@@ -651,4 +699,86 @@ test('Setup keeps content guards beyond 128 paths and protects the generated pol
   ].join('\n')
   await setup.ensureWorktreeSetup({ref:'demo',setupCommand:command},workdir,{verifiedDir:gitDir})
   assert.equal(fs.readFileSync(join(workdir,'safe {1}'),'utf8'),'ok\n')
+})
+
+test('Setup confines pnpm locks and staging to the project and shipped paths',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'},async t=>{
+  const {dir,home,setup}=fixture(t)
+  const {workdir,gitDir}=linkedWorktree(join(dir,'pnpm'))
+  const other=join(home,'projects','other','setup-cache')
+  fs.mkdirSync(other,{recursive:true})
+  fs.writeFileSync(join(other,'note'),'unchanged')
+  const modules='node_modules/.pnpm/js-tokens@4.0.0/node_modules'
+  const stage=modules+'/js-tokens_pacquet-stage_123_456_789'
+  fs.mkdirSync(join(workdir,modules),{recursive:true})
+  fs.symlinkSync(other,join(workdir,'outside'))
+  const project={ref:'demo',setupCommand:[
+    'test "$XDG_RUNTIME_DIR" = "$HOME"',
+    'test "$PNPM_CONFIG_STORE_INDEX_FORMAT" = files',
+    'test "$PNPM_CONFIG_STORE_DIR" = "$HOME/pnpm-files"',
+    'mkdir -p '+stage,
+    'echo ok > '+stage+'/index.js_pacquet-stage_123_457_790',
+    'if cat '+stage+'/index.js_pacquet-stage_123_457_790; then exit 41; fi',
+    'mkdir -p '+modules+'/js-tokens',
+    'echo ok > '+modules+'/js-tokens/index.js_pacquet-stage_123_457_790',
+    'if cat '+modules+'/js-tokens/index.js_pacquet-stage_123_457_790; then exit 44; fi',
+    'if cat outside/note; then exit 42; fi',
+    'for file in outside/note "$HOME/index.db" "$PNPM_CONFIG_STORE_DIR/index.db" '+
+      stage+'/.env '+stage+'/secret '+modules+'/js-tokens_pacquet-stage_invalid; do '+
+      'if echo bad > "$file"; then exit 43; fi; done'
+  ].join('\n')}
+  await setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir})
+  assert.equal(fs.readFileSync(join(other,'note'),'utf8'),'unchanged')
+  await assert.rejects(setup.ensureWorktreeSetup(
+    {ref:'demo',setupCommand:'echo bad > '+stage+'/index.js'},workdir,{verifiedDir:gitDir}))
+})
+
+// Opt-in network probe for the pinned macOS distribution. Three
+// separate trees, all with the ordinary user command (`pnpm
+// install --frozen-lockfile`, prepare included) and no copying
+// or scratch store: cold populates the shared per-project
+// store; warm is a new empty tree whose first install must
+// mostly reuse it; retry fails deterministically before
+// installing on its first attempt and must succeed on the
+// identical command's re-execution. Reuse is read from the main
+// install's final progress line, separately from the nested
+// runtime's output.
+const ordinaryInstall='pnpm install --frozen-lockfile > install.log 2>&1 || { tail -10 install.log; exit 1; }'
+
+test('live pnpm Setup installs frozen projects with the ordinary command: cold, warm reuse, and retry after failure',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'||process.env.MANTA_TEST_PNPM_SETUP!=='1'},async t=>{
+  const {dir,home,setup}=fixture(t)
+  const runtime='src/main/integration-runtime'
+  const cache=join(home,'projects/demo/setup-cache')
+  const files=['package.json','pnpm-lock.yaml','pnpm-workspace.yaml',
+    runtime+'/package.json',runtime+'/pnpm-lock.yaml']
+  for (const name of ['cold','warm','retry']) {
+    const {workdir,gitDir}=linkedWorktree(join(dir,name))
+    fs.mkdirSync(join(workdir,runtime),{recursive:true})
+    for (const file of files) fs.copyFileSync(join(__dirname,'../..',file),join(workdir,file))
+    const project={ref:'demo',setupCommand:(name==='retry'?
+      'if test ! -f attempt; then touch attempt; exit 7; fi\n':'')+ordinaryInstall}
+    const run=()=>setup.ensureWorktreeSetup(project,workdir,{verifiedDir:gitDir})
+    if(name==='retry') await assert.rejects(run(),/Worktree setup failed/)
+    assert.equal((await run()).status,'ran')
+    assert.equal((await run()).status,'already-done')
+    const log=fs.readFileSync(join(workdir,'install.log'),'utf8')
+    assert.match(log,/prepare: Done/)
+    // The main install's final progress line carries the largest
+    // resolved count (the nested runtime's line is tiny), so
+    // majority reuse is asserted relative to that line alone —
+    // never from runtime output and never a fixed count.
+    const progress=[...log.matchAll(/Progress: resolved (\d+), reused (\d+), downloaded (\d+), added (\d+), done/g)]
+      .map(m=>m.slice(1).map(Number))
+    const main=progress.reduce((best,line)=>best&&best[0]>=line[0]?best:line,null)
+    assert.ok(main,'main install progress line found in '+name)
+    if(name!=='cold') assert.ok(main[1]*2>main[0],name+': majority reused (resolved '+main[0]+', reused '+main[1]+', downloaded '+main[2]+')')
+    t.diagnostic(name+': Progress resolved='+main[0]+' reused='+main[1]+' downloaded='+main[2])
+    assert.ok(fs.existsSync(join(workdir,runtime,'node_modules/quickjs-emscripten-core/package.json')))
+    for(const file of files) assert.deepEqual(fs.readFileSync(join(workdir,file)),fs.readFileSync(join(__dirname,'../..',file)))
+  }
+  const locks=fs.readdirSync(join(cache,'pnpm-store-operation-locks-'+process.geteuid()))
+  assert.ok(locks.includes('all-stores.lock')&&locks.some(f=>/^[0-9a-f]{64}[.]lock$/.test(f)))
+  assert.ok(fs.existsSync(join(cache,'pnpm-files/v11/index')))
+  assert.ok(!fs.existsSync(join(cache,'pnpm-files/v11/index.db')))
 })

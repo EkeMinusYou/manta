@@ -613,6 +613,25 @@ test('generated profile exempts only legitimate pnpm store parents',()=>{
     for(const p of exemptPaths)assert.ok(exempt(p),p)
     for(const p of deniedPaths)assert.equal(exempt(p),false,p)
   }
+  // Setup-only file staging: a staged file inside a normal
+  // package directory (stage suffix on the file only) is exempt
+  // in the Setup profile, as is a staged package directory;
+  // unshipped packages, arbitrary files, and the flat layout are
+  // not. The Workspace profiles carry no stage exception at all.
+  const setupProfile=seatbeltProfile({allowNetwork:true,allowSymlinkCreate:true,cacheWrite:true})
+  const setupFragments=[...setupProfile.matchAll(/"\/node_modules\/([^"]+)\$"/g)].map(m=>m[1])
+  const setupExempt=p=>setupFragments.some(f=>new RegExp('^/wt/node_modules/'+f+'$').test('/wt/'+p))
+  for(const p of [
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/index.js_pacquet-stage_123_457_790',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens_pacquet-stage_123_456_789/index.js'
+  ])assert.ok(setupExempt(p),p)
+  for(const p of [
+    'node_modules/.pnpm/other-pkg@1.0.0/node_modules/other-pkg/index.js_pacquet-stage_1_2_3',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/secret-token.txt',
+    'node_modules/js-tokens/index.js_pacquet-stage_123_457_790'
+  ])assert.equal(setupExempt(p),false,p)
+  for(const profile of [seatbeltProfile(),seatbeltProfile({staging:true})])
+    assert.doesNotMatch(profile,/_pacquet-stage_/)
 })
 
 test('shipped pnpm store parents are traversable end to end (real dependency names)',t=>{
@@ -810,6 +829,11 @@ test('normal Workspace shell profile has no headless browser grants',t=>{
   const params = ['ROOT','TEMP','BASE'].flatMap(name=>['-D',name+'='+dir])
   const r = spawnSync('/usr/bin/sandbox-exec',[...params,'-p',profile,'/bin/true'],{encoding:'utf8',timeout:10000})
   assert.doesNotMatch(String(r.stderr),/syntax error/)
+  // The Setup variant (cacheWrite-gated staging exceptions and
+  // staged-data deny) must parse as SBPL too.
+  const setupProfile = seatbeltProfile({allowNetwork:true,allowSymlinkCreate:true,cacheWrite:true})
+  const sr = spawnSync('/usr/bin/sandbox-exec',[...params,'-D','CACHE='+dir,'-p',setupProfile,'/bin/true'],{encoding:'utf8',timeout:10000})
+  assert.doesNotMatch(String(sr.stderr),/syntax error/)
 })
 
 test('dedicated headless_check tool runs fixed operations only, with no shell browser grants', t=>{
