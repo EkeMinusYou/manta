@@ -3751,6 +3751,14 @@ const MarkdownMessage = memo(function MarkdownMessage(props: { text: string; use
                 {alt ? translate('画像: {alt}', { alt: alt }) : translate('画像')}
               </a>
             ),
+          // Tables scroll inside their own wrapper (#139, Orca's
+          // document variant): a wide GFM table scrolls sideways
+          // instead of widening the chat column at narrow widths.
+          table: ({ children }) => (
+            <div className="markdown-table-wrap">
+              <table>{children}</table>
+            </div>
+          ),
           // Fenced blocks render as CodeBlock (highlighting + copy,
           // batch F): the <pre> carries a single <code> child whose
           // class names the language.
@@ -3868,7 +3876,7 @@ const HomeMessageRow = memo(function HomeMessageRow(props: {
       scheduleId: item.scheduleName
     }, true) ? props.openerId : undefined
     return (
-      <div className="group flex w-full flex-col items-end">
+      <div className="group relative flex w-full flex-col items-end">
         <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
           {item.steered && (
             <div className="message-steered mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
@@ -3895,6 +3903,7 @@ const HomeMessageRow = memo(function HomeMessageRow(props: {
         <MessageActions
           text={item.text}
           at={item.at}
+          align="end"
           onRewind={rewind ? () => props.onRewind(props.botName, rewind) : undefined}
         />
       </div>
@@ -3967,6 +3976,9 @@ function MessageActions(props: {
    * opener row.
    */
   onRewind?: () => void
+  /** User rows hang their actions at the bubble's right edge (Orca's
+   * UserMessageMeta); assistant rows at the text's left edge. */
+  align?: 'start' | 'end'
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = (): void => {
@@ -3981,10 +3993,17 @@ function MessageActions(props: {
   return (
     <div
       className={cn(
-        'flex h-5 items-center gap-1 -ml-[5px]',
+        'flex select-none items-center gap-1',
+        props.align === 'end' ? '-mr-[5px] justify-end' : '-ml-[5px]',
         props.alwaysVisible
-          ? 'opacity-100'
-          : 'opacity-0 transition-opacity group-hover:opacity-100'
+          ? 'h-5 opacity-100'
+          : // #139 (Orca's NativeChatAgentControls / UserMessageMeta):
+            // a non-latest row's actions take no height — a 16px strip
+            // in the gap below the row, buttons overhanging it evenly —
+            // instead of an invisible in-flow h-5 that inflated every
+            // inter-message gap by 20px. Focus inside the row reveals
+            // them too, so keyboard users never tab to invisible controls.
+            'absolute inset-x-0 top-full z-10 h-4 opacity-0 transition-opacity pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
       )}
     >
       <button
@@ -14155,7 +14174,7 @@ function SideChatTranscript(props: {
               <div
                 data-find-current={findCurrent || undefined}
                 className={cn(
-                  'group flex w-full flex-col items-end',
+                  'group relative flex w-full flex-col items-end',
                   findRowClass(findCurrent)
                 )}
               >
@@ -14180,6 +14199,7 @@ function SideChatTranscript(props: {
                 <MessageActions
                   text={item.text}
                   at={item.at}
+                  align="end"
                   onRewind={
                     props.turnBot &&
                     props.onRewindTurn &&
@@ -16084,7 +16104,7 @@ function SideChatView(props: {
           }}
         />
         <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-12 pb-6">
             {props.items.length === 0 && (
               <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
                 <p className="text-sm text-chat-foreground">
@@ -16475,7 +16495,7 @@ function WorkerView(props: {
           ref={attach}
           className="scrollbar-sleek h-full overflow-y-auto [overflow-wrap:anywhere]"
         >
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-[5px] py-3">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 py-3">
             {props.readError ? (
               <div className="worker-unavailable flex flex-col items-center gap-1 py-16 text-center">
                 <p className="text-sm text-chat-foreground">
@@ -17098,7 +17118,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
           key={index}
           data-find-current={props.findCurrentRow === index || undefined}
           className={cn(
-            'group flex w-full flex-col items-end',
+            'group relative flex w-full flex-col items-end',
             findRowClass(props.findCurrentRow === index)
           )}
         >
@@ -17146,7 +17166,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
               </div>
             )}
           </div>
-          <MessageActions text={line.text} at={line.at} />
+          <MessageActions text={line.text} at={line.at} align="end" />
         </div>
           )
         })()
@@ -17155,7 +17175,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
           key={index}
           data-find-current={props.findCurrentRow === index || undefined}
           className={cn(
-            'group flex max-w-full flex-col gap-1',
+            'group relative flex max-w-full flex-col gap-1',
             findRowClass(props.findCurrentRow === index)
           )}
         >
@@ -17559,7 +17579,7 @@ function GroupView(props: {
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
         <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-4 pb-6">
             <GroupTranscript
               lines={props.lines.length === 0 ? EMPTY_GROUP_LINES : props.lines}
               approvals={
@@ -24687,9 +24707,12 @@ export default function App(): React.JSX.Element {
         '--chat-font-size': `${appearance.fontSize}px`,
         '--chat-code-font-size': `${appearance.codeFontSize}px`,
         '--chat-line-height': String(appearance.lineHeight),
+        // Wide follows Orca's 60rem bucket (was 64rem, #139); the
+        // prose measure cap in styles.css keeps long Japanese text
+        // readable at wide/full as well.
         '--chat-content-max-width':
           appearance.width === 'wide'
-            ? '64rem'
+            ? '60rem'
             : appearance.width === 'full'
               ? '100%'
               : '46rem',
@@ -32532,7 +32555,7 @@ export default function App(): React.JSX.Element {
                 ref={attach}
                 className="scrollbar-sleek h-full overflow-y-auto"
               >
-                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
+                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-12 pb-6">
                   {showFirstScreen ? (
                     <BotFirstScreen
                       bot={current}
@@ -32822,7 +32845,7 @@ export default function App(): React.JSX.Element {
               )}
             </div>
             <div className="shrink-0 pb-3">
-              <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
+              <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-4">
                 {current &&
                   (currentDockGroups.own.length > 0 ||
                     currentDockGroups.elsewhere.length > 0) && (
