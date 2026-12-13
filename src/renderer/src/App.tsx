@@ -464,6 +464,10 @@ import {
   useComposerDraft,
   useComposerDraftPresence
 } from '@renderer/lib/use-composer-draft'
+import {
+  computeNarrowLayout,
+  overlayPanelWidth
+} from '@renderer/lib/narrow-layout'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
 import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
 import {
@@ -9033,6 +9037,9 @@ function BotPanel(props: {
    * its top strip (Orca's activity bar carries the close; the
    * titlebar's panel toggle shows only while the panel is closed). */
   onClosePanel: () => void
+  /** #141: the capped rendered width while floating over a narrow
+   * window (undefined = inline at the saved width). */
+  overlayWidth?: number
 }): React.JSX.Element {
   const { bot } = props
   const needsYouItems = (props.itemsSurface?.items ?? []).filter(
@@ -9186,7 +9193,8 @@ function BotPanel(props: {
   return (
     <aside
       className="bot-panel relative flex shrink-0 flex-col border-l border-border bg-sidebar"
-      style={{ width: props.width }}
+      data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
+      style={{ width: props.overlayWidth ?? props.width }}
       aria-label={translate('{name} のパネル', { name: bot.name })}
     >
       <PanelResizeHandle
@@ -9772,6 +9780,8 @@ function GroupPanel(props: {
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
   onClosePanel: () => void
+  /** #141: capped rendered width while floating over a narrow window. */
+  overlayWidth?: number
 }): React.JSX.Element {
   const host = props.members[0]
   const mergedItems = props.members
@@ -9821,7 +9831,8 @@ function GroupPanel(props: {
   return (
     <aside
       className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground [--group-face-ring:var(--sidebar)]"
-      style={{ width: props.width }}
+      data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
+      style={{ width: props.overlayWidth ?? props.width }}
     >
       <PanelResizeHandle
         width={props.width}
@@ -9982,6 +9993,8 @@ function WorkerActivityPanel(props: {
   onResizePanel: (width: number) => void
   onCommitPanelWidth: (width: number) => void
   onClosePanel: () => void
+  /** #141: capped rendered width while floating over a narrow window. */
+  overlayWidth?: number
 }): React.JSX.Element {
   const { nested, originName } = props
   const running = nested.filter((worker) => worker.status === 'running')
@@ -10013,10 +10026,16 @@ function WorkerActivityPanel(props: {
   return (
     <aside
       className="bot-panel relative flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar text-sidebar-foreground"
+      data-narrow-overlay={props.overlayWidth !== undefined ? 'panel' : undefined}
       aria-label={translate('子ワーカー')}
       style={{
-        width: props.width,
-        maxWidth: `max(200px, calc(100vw - ${props.sidebarWidth}px - 320px))`
+        width: props.overlayWidth ?? props.width,
+        // #141: while floating, the overlay width already caps the
+        // panel; the inline clamp below stays for wide windows.
+        maxWidth:
+          props.overlayWidth !== undefined
+            ? undefined
+            : `max(200px, calc(100vw - ${props.sidebarWidth}px - 320px))`
       }}
     >
       <PanelResizeHandle
@@ -13182,6 +13201,10 @@ function SidebarToggleIcon(): React.JSX.Element {
 function AppTitlebar(props: {
   sidebarVisible: boolean
   sidebarWidth: number
+  /** #141: while the sidebar floats over a narrow window, the titlebar
+   * segment shrinks to its controls so the toggle stays reachable
+   * beside an open right panel (which covers the titlebar's right). */
+  sidebarOverlay?: boolean
   /** The sidebar surface treatment (tint/translucency) for the left segment. */
   surfaceStyle: React.CSSProperties
   showAppName: boolean
@@ -13224,7 +13247,9 @@ function AppTitlebar(props: {
       <div
         className="flex shrink-0 items-center bg-worktree-sidebar"
         style={{
-          ...(props.sidebarVisible ? { width: props.sidebarWidth } : {}),
+          ...(props.sidebarVisible && !props.sidebarOverlay
+            ? { width: props.sidebarWidth }
+            : {}),
           ...props.surfaceStyle
         }}
       >
@@ -13246,6 +13271,7 @@ function AppTitlebar(props: {
         <button
           type="button"
           aria-label={translate('サイドバーを切り替え')}
+          aria-expanded={props.sidebarVisible}
           title={translate('サイドバーを切り替え')}
           onClick={props.onToggleSidebar}
           className="flex shrink-0 items-center justify-center rounded px-2 py-1 text-muted-foreground [-webkit-app-region:no-drag] hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
@@ -22408,6 +22434,21 @@ export default function App(): React.JSX.Element {
   /** The left sidebar hidden by the Cmd+B keybinding (batch R). */
   const [sidebarHidden, setSidebarHidden] = useState(false)
   /**
+   * The CSS viewport width (#141): `window.innerWidth` already
+   * reflects UI zoom, and the resize listener re-derives the
+   * narrow layout from the *actual* open panel widths at render
+   * (see narrow-layout.ts). Only positioning changes while
+   * narrow — `sidebarHidden`, `panelClosed` and both saved widths
+   * stay exactly as the owner left them.
+   */
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
+  useEffect(() => {
+    const onResize = (): void => setViewportWidth(window.innerWidth)
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  /**
    * The left sidebar's width in px (batch M): Orca's chrome layout
    * drags its sidebar and persists the width; Manta persists it in
    * the host settings (settings.ts, next to the window state) and
@@ -30453,6 +30494,22 @@ export default function App(): React.JSX.Element {
         ? { backgroundColor: 'transparent' }
         : {}
 
+  // #141: from the real open panel widths — the settings shell has
+  // no right panel, so only the sidebar can float there.
+  const narrowLayout = computeNarrowLayout({
+    viewportWidth,
+    sidebarWidth,
+    sidebarVisible: !sidebarHidden,
+    panelWidth,
+    panelOpen: view === 'chat' && !!current && panelOpen
+  })
+  const renderedSidebarWidth = narrowLayout.sidebarOverlay
+    ? overlayPanelWidth(sidebarWidth, viewportWidth)
+    : sidebarWidth
+  const renderedPanelOverlayWidth = narrowLayout.panelOverlay
+    ? overlayPanelWidth(panelWidth, viewportWidth)
+    : undefined
+
   return (
     <WorkerResumeContext.Provider value={new Map(
       (workersByBot[current?.name ?? ''] ?? [])
@@ -30477,6 +30534,7 @@ export default function App(): React.JSX.Element {
       <AppTitlebar
         sidebarVisible={!sidebarHidden}
         sidebarWidth={sidebarWidth}
+        sidebarOverlay={narrowLayout.sidebarOverlay}
         surfaceStyle={view !== 'settings' ? sidebarSurfaceStyle : {}}
         showAppName={hostAppearance?.showTitlebarAppName ?? true}
         onHideAppName={() =>
@@ -30545,7 +30603,8 @@ export default function App(): React.JSX.Element {
               'relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar',
               sidebarHidden && 'hidden'
             )}
-            style={{ width: sidebarWidth }}
+            data-narrow-overlay={narrowLayout.sidebarOverlay ? 'sidebar' : undefined}
+            style={{ width: renderedSidebarWidth }}
           >
             <div className="box-border flex h-12 shrink-0 items-center px-3">
               <button
@@ -31479,8 +31538,9 @@ export default function App(): React.JSX.Element {
           'sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar',
           sidebarHidden && 'hidden'
         )}
+        data-narrow-overlay={narrowLayout.sidebarOverlay ? 'sidebar' : undefined}
         style={{
-          width: sidebarWidth,
+          width: renderedSidebarWidth,
           ...sidebarSurfaceStyle
         }}
       >
@@ -33344,6 +33404,7 @@ export default function App(): React.JSX.Element {
               onDeleteGroup={() => handleDeleteGroup(activeGroup.id)}
               avatarSrcFor={(bot) => avatarSrcFor(bot)}
               width={panelWidth}
+              overlayWidth={renderedPanelOverlayWidth}
               onResizePanel={setPanelWidth}
               onCommitPanelWidth={commitPanelWidth}
               onClosePanel={() => setPanelOpen(current.name, false)}
@@ -33357,6 +33418,7 @@ export default function App(): React.JSX.Element {
               onOpenWorker={(workerId) => openWorker(current.name, workerId)}
               onStopWorker={(workerId) => handleStopWorker(current.name, workerId)}
               width={panelWidth}
+              overlayWidth={renderedPanelOverlayWidth}
               onResizePanel={setPanelWidth}
               onCommitPanelWidth={commitPanelWidth}
               onClosePanel={toggleCurrentPanel}
@@ -33366,6 +33428,7 @@ export default function App(): React.JSX.Element {
             messages={currentMessages}
             bot={current}
             width={panelWidth}
+            overlayWidth={renderedPanelOverlayWidth}
             onResizePanel={setPanelWidth}
             onCommitPanelWidth={commitPanelWidth}
             onClosePanel={() => setPanelOpen(current.name, false)}

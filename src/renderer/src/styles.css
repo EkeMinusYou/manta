@@ -931,6 +931,39 @@
   --text-chat-code--line-height: var(--chat-line-height, 1.5);
 }
 
+/*
+ * #141 narrow windows: the trigger lives in narrow-layout.ts (the
+ * viewport cannot hold the actually-open panels plus 360px of main
+ * column), and App.tsx marks the floating panels with
+ * data-narrow-overlay instead of squeezing the main column to
+ * zero (#137: at 520px, 260 + 360 left the transcript 0px wide).
+ * The panels stay mounted — only positioning changes — so focus,
+ * composer drafts, manual open/closed choices and saved widths
+ * survive, and widening restores the inline layout verbatim.
+ * Orca reserves a minimum non-sidebar area by clamping the
+ * rendered width (right-sidebar-width.ts); T3 Code switches its
+ * right panel to a popover sheet at max-width 980px
+ * (rightPanelLayout.ts). Manta's two persistent panels float
+ * over the main column under the same rule.
+ */
+[data-narrow-overlay='sidebar'] {
+  position: fixed;
+  left: 0;
+  top: var(--app-header-height);
+  bottom: 0;
+  z-index: 40;
+  box-shadow: 16px 0 40px rgb(0 0 0 / 0.16);
+}
+
+[data-narrow-overlay='panel'] {
+  position: fixed;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 50;
+  box-shadow: -16px 0 40px rgb(0 0 0 / 0.16);
+}
+
 /* Re-evaluate chat colors where the appearance producer supplies their source colors. */
 :root,
 .dark,
