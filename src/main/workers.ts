@@ -312,6 +312,17 @@ export interface DispatchRecord {
    * fire a second one — a claimed record settles as interrupted.
    */
   restartClaimedAt?: string
+  /**
+   * The deterministic continuation task ID recorded with the claim
+   * (#117, after T3 Code's restart-continuation message/command IDs
+   * derived from the source run ID): derived from this record's ID
+   * by `restartContinuationTaskId`, so re-driving recovery after a
+   * crash anywhere inside the resume converges on the same
+   * continuation record instead of minting a second one. Absent on
+   * claims written before this field existed; those resolve by the
+   * legacy `retryOf` scan.
+   */
+  restartContinuationId?: string
   /** The finished dispatch's worktree was auto-cleaned (batch L, 1.4.288). */
   worktreeCleaned?: boolean
   /** Why a finished dispatch's worktree was kept, when it was. */
@@ -676,6 +687,54 @@ function newStampedId(prefix: string): string {
 
 function newDispatchId(): string {
   return newStampedId('w')
+}
+
+/**
+ * The one continuation ID a restart recovery may ever create for a
+ * source record (#117): a pure function of the source ID, so the
+ * claim, any re-driven recovery, and the continuation record itself
+ * all name the same task. Distinct from random dispatch IDs, which
+ * start with `w` followed by the stamp.
+ */
+function restartContinuationTaskId(sourceId: string): string {
+  return `restart-${sourceId}`
+}
+
+/**
+ * A restart continuation record already exists under the
+ * deterministic ID (#117): a concurrent recovery — another app
+ * process booting over the same home, or a re-driven recovery —
+ * created it first. The loser of that race launches nothing and
+ * settles its source naming the winner's record.
+ */
+class RestartContinuationExistsError extends Error {}
+
+/**
+ * Create a dispatch record only if none exists yet (#117): the
+ * destination is created with the exclusive `wx` flag (the same
+ * create-or-fail idiom as the host-commit index lock in
+ * worker-git.ts), which fails with EEXIST instead of overwriting
+ * when a concurrent recovery already created the deterministic
+ * continuation. Exactly one creator wins across processes; the
+ * loser gets `RestartContinuationExistsError` before any run
+ * starts. A crash mid-write can leave a torn record behind — the
+ * corrupt-record handling surfaces it in listings and the claimed
+ * settle flags the lineage for the owner, so it is never silently
+ * lost and never executed twice.
+ */
+function writeRecordExclusive(record: DispatchRecord): void {
+  const botName = currentBotName(record)
+  mkdirSync(dispatchesDir(botName), { recursive: true })
+  try {
+    writeFileSync(dispatchPath(botName, record.id), JSON.stringify(record, null, 2) + '\n',
+      { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new RestartContinuationExistsError(
+        `restart continuation already exists: ${record.id}`)
+    }
+    throw error
+  }
 }
 
 function newWorkerId(): string {
@@ -3869,6 +3928,14 @@ export class WorkerManager {
       decisions?: DecisionGate[]
       /** A post-restart continuation (batch L): the brief override carries the interruption note. */
       restartContinuation?: boolean
+      /**
+       * The caller-chosen record ID for this task (#117): restart
+       * recovery passes `restartContinuationTaskId(sourceId)`, the
+       * ID its durable claim already recorded, so a re-driven
+       * recovery converges on the same record. Unset elsewhere —
+       * every other task keeps a fresh stamped ID.
+       */
+      continuationId?: string
       briefOverride?: string
       /** Who wrote this task's brief (batch AF); absent leaves the record unmarked. */
       sentBy?: TaskSender
@@ -3908,7 +3975,7 @@ export class WorkerManager {
       }
     }
     const record: DispatchRecord = {
-      id: newDispatchId(),
+      id: lineage.continuationId ?? newDispatchId(),
       workerId: worker.id,
       origin: worker.origin,
       chat: worker.chat,
@@ -3951,7 +4018,12 @@ export class WorkerManager {
       }
     }
     record.permissionMode = def.permissionMode
-    writeRecord(record)
+    // A caller-chosen continuation ID is created exclusively
+    // (#117): if a concurrent recovery already created that record,
+    // this task never starts — the caller settles its source
+    // naming the existing record instead.
+    if (lineage.continuationId) writeRecordExclusive(record)
+    else writeRecord(record)
     worker.latestTaskId = record.id
     worker.status = 'running'
     delete worker.stopped
@@ -4827,6 +4899,36 @@ export class WorkerManager {
   }
 
   /**
+   * Settle a claimed source record without ever beginning another
+   * continuation (#117): the continuation is found by the reverse
+   * stamp, then by the deterministic ID the claim recorded, then —
+   * for claims written before that field existed — by the legacy
+   * `retryOf` scan. A continuation on disk settles the source
+   * naming it (the stamp is written here when a crash took the
+   * claim-to-settle window before it could be); none found reads
+   * the same as a corrupt continuation file, so the lineage is
+   * indeterminate — flagged for the owner, never resumed twice,
+   * never left running forever either.
+   */
+  private settleClaimedRestartSource(bot: BotDefinition, record: DispatchRecord): void {
+    const named = record.continuedByTaskId
+      ? readRecord(bot.name, record.continuedByTaskId)
+      : null
+    const recorded = record.restartContinuationId
+      ? readRecord(bot.name, record.restartContinuationId)
+      : null
+    const linked = named ??
+      (recorded?.retryOf === record.id ? recorded : undefined) ??
+      (record.workerId
+        ? this.taskRecordsOf(bot.name, record.workerId).find((task) => task.retryOf === record.id)
+        : undefined)
+    if (linked && !record.continuedByTaskId) record.continuedByTaskId = linked.id
+    this.settleStaleTask(bot.name, record, {
+      needsConfirmation: !linked, wakeBot: !linked, bot
+    })
+  }
+
+  /**
    * Continue one interrupted task, or settle it deterministically.
    * A record that can never honestly continue (no worker, a stopped
    * or discarded worker, no provider session, a gone workdir, a
@@ -4843,20 +4945,7 @@ export class WorkerManager {
    */
   private resumeOneInterrupted(bot: BotDefinition, record: DispatchRecord): void {
     if (record.restartClaimedAt) {
-      const named = record.continuedByTaskId
-        ? readRecord(bot.name, record.continuedByTaskId)
-        : null
-      const linked = named ??
-        (record.workerId
-          ? this.taskRecordsOf(bot.name, record.workerId).find((task) => task.retryOf === record.id)
-          : undefined)
-      // A continuation is on disk: settle naming it. None found: a
-      // corrupt continuation file reads the same as a missing one,
-      // so the lineage is indeterminate — never resume twice, and
-      // never leave the record running forever either.
-      this.settleStaleTask(bot.name, record, {
-        needsConfirmation: !linked, wakeBot: !linked, bot
-      })
+      this.settleClaimedRestartSource(bot, record)
       return
     }
     if (record.localIntegration || record.diffHandoff) {
@@ -4925,7 +5014,25 @@ export class WorkerManager {
     // the app dies inside this resume, the next launch settles the
     // record instead of resuming it twice.
     const def = this.resolveWorkerDef(bot, worker)
+    // The continuation this recovery may create has one stable ID,
+    // derived from the source record (#117): the claim below records
+    // it before anything starts (the shape of T3 Code's
+    // restart-continuation IDs), so a crash anywhere inside this
+    // resume leaves the next boot facing the same continuation —
+    // found by that ID, never minted twice. Re-read the source
+    // first: a stale copy held by a re-driven recovery must notice
+    // an earlier claim (or a continuation already on disk under the
+    // deterministic ID) and settle through the claimed path
+    // instead of beginning another continuation.
+    const continuationId = restartContinuationTaskId(record.id)
+    const fresh = readRecord(bot.name, record.id) ?? record
+    if (fresh.restartClaimedAt || fresh.continuedByTaskId ||
+        readRecord(bot.name, continuationId)) {
+      this.settleClaimedRestartSource(bot, fresh)
+      return
+    }
     record.restartClaimedAt = new Date().toISOString()
+    record.restartContinuationId = continuationId
     writeRecord(record)
     if (record.sessionId) worker.sessionId = record.sessionId
     worker.status = 'running'
@@ -4935,15 +5042,34 @@ export class WorkerManager {
       '前回の実行はアプリの再起動で中断されました。作業フォルダには途中までの成果が残っている可能性があります。' +
       'まず現在の状態を確認し、残りの作業を続けてください。\n\n元のタスク:\n' +
       record.task
-    const continuation = this.beginTask(bot, def, worker, record.task, undefined, {
-      restartContinuation: true,
-      // The continuation names its source (T3 Code's
-      // restartContinuationOfRunId): the link survives even if the
-      // app dies before the source settle below is written.
-      retryOf: record.id,
-      briefOverride: brief,
-      ...(record.sentBy ? { sentBy: record.sentBy } : {})
-    })
+    let continuation: DispatchSummary
+    try {
+      continuation = this.beginTask(bot, def, worker, record.task, undefined, {
+        restartContinuation: true,
+        // The continuation names its source (T3 Code's
+        // restartContinuationOfRunId): the link survives even if the
+        // app dies before the source settle below is written.
+        retryOf: record.id,
+        // The deterministic ID the claim recorded (#117): the
+        // continuation record is created under exactly this ID, so a
+        // re-driven recovery finds it instead of beginning a second.
+        continuationId,
+        briefOverride: brief,
+        ...(record.sentBy ? { sentBy: record.sentBy } : {})
+      })
+    } catch (error) {
+      // A concurrent recovery created the deterministic
+      // continuation first (#117): this process launches nothing
+      // and settles its source naming the existing record, exactly
+      // like the claimed path at entry. Any other failure
+      // propagates — the claim stands, so the next boot settles
+      // the record flagged instead of losing it silently.
+      if (error instanceof RestartContinuationExistsError) {
+        this.settleClaimedRestartSource(bot, record)
+        return
+      }
+      throw error
+    }
     // The original settles now, naming its continuation.
     record.status = 'failed'
     record.finishedAt = new Date().toISOString()
