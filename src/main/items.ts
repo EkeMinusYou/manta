@@ -30,7 +30,11 @@ import {
  * owner, or another bot), and a snooze. Reassigning an item to
  * another bot hands it over and wakes that bot; the wake is a tagged
  * message in the target bot's own conversation (Orca's owed mail,
- * translated to Manta's no-mail model — see index.ts).
+ * translated to Manta's no-mail model — see index.ts). An owner's
+ * own status change (done, cancel and reopen included) wakes the
+ * assignee bot the same way, once, with the from/to statuses;
+ * same-status sets, bot and host writes, and failed writes never do
+ * (#114, setItem).
  *
  * Orca's host keeps one SQLite store per profile and item numbers
  * are global to it. Manta's records are plain files in each bot's
@@ -1383,6 +1387,19 @@ export class ItemManager {
    * you question. Orca's write rules: a bot writes only its own
    * store's items; a closed item's fields change only with a reopen;
    * waiting needs its reason; cancel needs its reason.
+   *
+   * An owner's status change (including done, cancel and reopen,
+   * which reach this same write) wakes the assignee bot once, after
+   * the status event is durably appended — Orca's ownerStatus mail
+   * (bot-items-owner.ts, mail=true on a real move, nothing on a
+   * same-status set) translated onto the existing wake queue: a
+   * tagged message in the assignee's Home conversation. Bot and
+   * host actors never wake this way, a failed write never reaches
+   * it, and an owner-assigned item has no bot to wake. The wake is
+   * only queued behind any running turn; nothing stops or restarts
+   * a worker for it. An owner's comment or answer keeps its own
+   * single wake (commentItem appends its status move directly, so
+   * this path never fires twice for one act).
    */
   setItem(
     storeBot: BotDefinition,
@@ -1497,6 +1514,25 @@ export class ItemManager {
     }
     const updated = this.getItem(storeBot, item.uid)
     this.afterMutation(storeBot)
+    if (
+      actor.kind === 'owner' &&
+      patch.status !== undefined &&
+      patch.status !== item.status &&
+      updated.status === patch.status
+    ) {
+      const assignee = botItemAssignee(updated)
+      const target = assignee.kind === 'bot' ? getBotById(assignee.botId) : null
+      if (target) {
+        this.wake(
+          target,
+          updated,
+          itemStatusWakeText(updated, {
+            from: item.status,
+            comment: ask ? null : (patch.comment?.trim() || null)
+          })
+        )
+      }
+    }
     return updated
   }
 
@@ -2018,6 +2054,53 @@ export function itemHandoffText(
   if (options.note) lines.push(`Note: ${options.note}`)
   lines.push(
     `See the whole item with manta orchestration item-show --item ${item.number}; update it with manta orchestration item-set --item ${item.number} or comment with manta orchestration item-comment --item ${item.number} --text "...".`
+  )
+  return lines.join('\n')
+}
+
+/** Orca's status words for the wake brief (bot-items-mail-text.ts). */
+const BOT_ITEM_STATUS_WORDS: Record<BotItemStatus, string> = {
+  planned: 'Planned',
+  working: 'In progress',
+  waiting: 'Waiting',
+  needs_you: 'Needs you',
+  done: 'Done',
+  canceled: 'Canceled'
+}
+
+/**
+ * The brief delivered to a bot when its owner changed the item's
+ * status (#114; Orca's botItemChangeMail status line): who moved
+ * it, from what to what, and the note the move carried. Orca caps
+ * the note at 400 units inline; the same cap applies here.
+ */
+export function itemStatusWakeText(
+  item: BotItem,
+  options: { from: BotItemStatus; comment?: string | null }
+): string {
+  const to = item.status
+  const verb =
+    to === 'done'
+      ? 'marked it Done'
+      : to === 'canceled'
+        ? 'canceled it'
+        : options.from === 'done' || options.from === 'canceled'
+          ? `reopened it as ${BOT_ITEM_STATUS_WORDS[to]}`
+          : `moved it to ${BOT_ITEM_STATUS_WORDS[to]}`
+  const lines = [
+    `[Manta: your owner ${verb}: item #${item.number} — "${item.title}" (from ${BOT_ITEM_STATUS_WORDS[options.from]} to ${BOT_ITEM_STATUS_WORDS[to]}).]`
+  ]
+  const note =
+    to === 'waiting' ? item.wait?.text : item.closeNote
+  if (note) lines.push(`Note: ${ellipsizeCodeUnits(note, 400)}`)
+  if (options.comment) lines.push(`Comment: ${options.comment}`)
+  if (to === 'waiting') {
+    lines.push(
+      'A Waiting item waits on what its note says: leave it until that happens, and do not start work on it.'
+    )
+  }
+  lines.push(
+    `See the whole item with manta orchestration item-show --item ${item.number}; check it before acting, as it may have changed since.`
   )
   return lines.join('\n')
 }
