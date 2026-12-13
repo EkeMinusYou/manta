@@ -60,11 +60,11 @@ export const GO_WORKSPACE_TOOLS = [
   'diff',
   'headless_check',
   'headless_usage_check',
-  // #105: forwarding this tool to the host endpoint needs no second
-  // prompt of its own — the host applies the explicit-request rule
-  // (owner's brief) or parks the normal approval card inside the
-  // endpoint handler, after the local host commit and before
-  // anything is pushed, then re-verifies sha/branch/repo.
+  // #105/#145: forwarding this tool to the host endpoint needs no
+  // second prompt of its own — there is no pull-request confirmation
+  // card at all. The host verifies task, repository, branch, the
+  // exact sha and the eligible files, re-verifies immediately
+  // before pushing the fixed sha, and creates the PR.
   'pull_request_create',
   'headless_run'
 ] as const
