@@ -466,7 +466,8 @@ import {
 } from '@renderer/lib/use-composer-draft'
 import {
   computeNarrowLayout,
-  overlayPanelWidth
+  overlayPanelWidth,
+  wouldOpenIntoNarrow
 } from '@renderer/lib/narrow-layout'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
 import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
@@ -28076,18 +28077,48 @@ export default function App(): React.JSX.Element {
    * buttons follow the same rule, so × in narrow never rewrites
    * the saved panel state either.
    */
+  /**
+   * The saved-open layout after a toggle flip, for the sheet
+   * decision below: opening a side can itself cross into narrow
+   * (both closed at 520px; the 260px sidebar alone at 640px plus
+   * the right panel), and then it must appear as its sheet in the
+   * same click instead of flipping the saved choice into hiding.
+   */
+  const opensIntoNarrow = (sidebarVisible: boolean, open: boolean): boolean =>
+    wouldOpenIntoNarrow({
+      viewportWidth,
+      sidebarWidth,
+      sidebarVisible,
+      panelWidth,
+      panelOpen: view === 'chat' && !!current ? open : false
+    })
   const toggleSidebar = (): void => {
     if (narrow) {
       setNarrowSheet((sheet) => (sheet === 'sidebar' ? null : 'sidebar'))
     } else {
+      const willShow = sidebarHidden
       setSidebarHidden((hidden) => !hidden)
+      if (willShow && opensIntoNarrow(true, panelOpen)) {
+        setNarrowSheet('sidebar')
+      }
     }
   }
   const togglePanel = (): void => {
     if (narrow) {
-      setNarrowSheet((sheet) => (sheet === 'panel' ? null : 'panel'))
+      if (view === 'chat' && current) {
+        setNarrowSheet((sheet) => (sheet === 'panel' ? null : 'panel'))
+      }
     } else {
+      const willOpen = !panelOpen
       toggleCurrentPanel()
+      if (
+        willOpen &&
+        view === 'chat' &&
+        current &&
+        opensIntoNarrow(!sidebarHidden, true)
+      ) {
+        setNarrowSheet('panel')
+      }
     }
   }
   const closePanel = (): void => {
@@ -28349,7 +28380,7 @@ export default function App(): React.JSX.Element {
       window.removeEventListener('keyup', onKeyUpTap)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.name, panelOpen, workerPanelKey, view, narrow])
+  }, [current?.name, panelOpen, workerPanelKey, view, narrow, viewportWidth, sidebarWidth, panelWidth, sidebarHidden])
 
   /**
    * The transcript with tool runs folded (batch F; threshold #124):
@@ -30681,7 +30712,9 @@ export default function App(): React.JSX.Element {
           <aside
             className={cn(
               'relative flex shrink-0 flex-col border-r border-worktree-sidebar-border bg-worktree-sidebar',
-              (sidebarHidden || (narrow && !sidebarSheetShown)) && 'hidden'
+              // Effective visibility only: a saved-hidden sidebar
+              // shown as the narrow sheet must not stay hidden.
+              (narrow ? !sidebarSheetShown : sidebarHidden) && 'hidden'
             )}
             inert={narrow && !sidebarSheetShown}
             data-narrow-overlay={sidebarSheetShown ? 'sidebar' : undefined}
@@ -31620,7 +31653,9 @@ export default function App(): React.JSX.Element {
       <aside
         className={cn(
           'sidebar relative flex shrink-0 flex-col border-r border-border bg-worktree-sidebar',
-          (sidebarHidden || (narrow && !sidebarSheetShown)) && 'hidden'
+          // Effective visibility only (see the settings aside): a
+          // saved-hidden sidebar shown as the narrow sheet shows.
+          (narrow ? !sidebarSheetShown : sidebarHidden) && 'hidden'
         )}
         inert={narrow && !sidebarSheetShown}
         data-narrow-overlay={sidebarSheetShown ? 'sidebar' : undefined}

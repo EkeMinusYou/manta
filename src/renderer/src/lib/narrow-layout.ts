@@ -71,6 +71,19 @@ export function computeNarrowLayout(input: NarrowLayoutInput): NarrowLayout {
 }
 
 /**
+ * Would showing `panelOpen`/`sidebarVisible` at this viewport land
+ * in the narrow layout? The toggle handlers evaluate this for the
+ * state *after* their flip: opening a panel in a window that fits
+ * it only beside a closed partner (both closed at 520px, or the
+ * 260px sidebar alone at 640px) crosses into narrow the moment it
+ * opens, and the panel must appear as its sheet in the same click
+ * — flipping only the saved choice would leave both panels hidden.
+ */
+export function wouldOpenIntoNarrow(input: NarrowLayoutInput): boolean {
+  return computeNarrowLayout(input).narrow
+}
+
+/**
  * A sheet panel's rendered width: the saved width, capped so the
  * panel never covers the whole window. The saved width itself is
  * never rewritten here — widening restores it verbatim.

@@ -27,7 +27,8 @@ const {
   MIN_MAIN_COLUMN_WIDTH,
   NARROW_OVERLAY_EDGE_GUTTER,
   computeNarrowLayout,
-  overlayPanelWidth
+  overlayPanelWidth,
+  wouldOpenIntoNarrow
 } = load('../../src/renderer/src/lib/narrow-layout.ts')
 
 const appSource = readFileSync(
@@ -100,6 +101,30 @@ test('sheet widths cap against the viewport but never rewrite the saved width', 
   assert.equal(overlayPanelWidth(360, Number.NaN), 360)
 })
 
+test('opening into narrow is judged after the flip, in one click (PR #43 final review)', () => {
+  const opens = (overrides = {}) =>
+    wouldOpenIntoNarrow({
+      viewportWidth: 520,
+      sidebarWidth: 260,
+      sidebarVisible: false,
+      panelWidth: 360,
+      panelOpen: false,
+      ...overrides
+    })
+  // Both closed at 520px: opening either side alone crosses into
+  // narrow (360/260 + 360 > 520), so it must show as a sheet at once.
+  assert.equal(opens({ panelOpen: true }), true)
+  assert.equal(opens({ sidebarVisible: true }), true)
+  // Left 260px alone fits at 640px; opening the right panel crosses.
+  assert.equal(opens({ viewportWidth: 640, sidebarVisible: true }), false)
+  assert.equal(opens({ viewportWidth: 640, sidebarVisible: true, panelOpen: true }), true)
+  // Bug (1) combo: saved-hidden sidebar beside an open 360px panel
+  // at 520px is narrow before and after showing the sidebar sheet.
+  assert.equal(opens({ sidebarVisible: true, panelOpen: true }), true)
+  // Wide windows open inline, no sheet needed.
+  assert.equal(opens({ viewportWidth: 1280, sidebarVisible: true, panelOpen: true }), false)
+})
+
 test('zoom shrinks the CSS viewport into the same rule', () => {
   // A 1280px window at 200% UI zoom presents ~640 CSS px: narrow
   // even though the physical window never resized.
@@ -117,6 +142,22 @@ test('the wiring keeps the main column foreground and sheets one at a time', () 
   assert.match(appSource, /const panelSheetShown = narrow && narrowSheet === 'panel'/)
   assert.match(appSource, /const sidebarEffectiveVisible = narrow \? sidebarSheetShown : !sidebarHidden/)
   assert.match(appSource, /const panelEffectiveVisible = narrow \? panelSheetShown : panelOpen/)
+  // The hidden class follows effective visibility in BOTH sidebars:
+  // a saved-hidden sidebar shown as a sheet must not stay hidden
+  // (final-review bug 1), and an opening toggle whose post-flip
+  // layout is narrow shows its sheet in the same click (bug 2).
+  assert.equal(
+    (appSource.match(/\(narrow \? !sidebarSheetShown : sidebarHidden\) && 'hidden'/g) || []).length,
+    2
+  )
+  assert.match(appSource, /opensIntoNarrow\(true, panelOpen\)/)
+  assert.match(appSource, /opensIntoNarrow\(!sidebarHidden, true\)/)
+  assert.match(appSource, /setNarrowSheet\('sidebar'\)/)
+  assert.match(appSource, /setNarrowSheet\('panel'\)/)
+  // The keybinding effect must re-register when the widths it
+  // judges change, or its closure keeps the pre-resize viewport
+  // and the keyboard open lands in the wrong layout.
+  assert.match(appSource, /view, narrow, viewportWidth, sidebarWidth, panelWidth, sidebarHidden\]/)
   // Toggles route through the sheet while narrow, saved state wide.
   assert.match(appSource, /const toggleSidebar = /)
   assert.match(appSource, /const togglePanel = /)
