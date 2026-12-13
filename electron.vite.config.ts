@@ -21,6 +21,13 @@ export default defineConfig({
         '@renderer': resolve('src/renderer/src')
       }
     },
-    plugins: [react(), tailwindcss()]
+    plugins: [react(), tailwindcss()],
+    // #144: the syntax-highlight worker loads shiki grammars through
+    // dynamic imports; keep the worker an ES module so the bundler
+    // emits those as separate lazy chunks instead of inlining the
+    // whole grammar bundle into one multi-megabyte worker file.
+    worker: {
+      format: 'es'
+    }
   }
 })

@@ -123,19 +123,24 @@ async function run() {
       const paintsDuringBurst = window.__highlightPaints
       window.emitText('\n```')
       window.emitTurnEnd()
-      const deadline = Date.now() + 8000
+      // #144: long blocks apply in line slices from the worker
+      // result, so wait for the full 400-line application rather
+      // than the first token span. The container still paints once.
+      const deadline = Date.now() + 15000
       while (Date.now() < deadline) {
-        if (document.querySelector('.code-block-body .shiki span')) break
+        if (document.querySelectorAll('.code-block-body .shiki .line').length >= 400) break
         await sleep(25)
       }
       const body = document.querySelector('.code-block-body')
       const spans = body?.querySelectorAll('.shiki span') ?? []
+      const lineCount = document.querySelectorAll('.code-block-body .shiki .line').length
       document.querySelector('.code-block button')?.click()
       await sleep(50)
       return {
         paintsDuringBurst,
         paintsTotal: window.__highlightPaints,
         spanCount: spans.length,
+        lineCount,
         dualTheme: (body?.innerHTML ?? '').includes('--shiki-light') &&
           (body?.innerHTML ?? '').includes('--shiki-dark'),
         finalCopyMatches: window.__copied === codeUpTo(400),
@@ -147,6 +152,7 @@ async function run() {
     assert.equal(result.midStreamCopy.copied.split('\n').length, 200, 'mid-stream copy is the latest code')
     assert.equal(result.paintsDuringBurst, 0, 'highlighted body never paints mid-burst')
     assert.ok(result.spanCount > 100, `settled block tokenized (spans=${result.spanCount})`)
+    assert.equal(result.lineCount, 400, 'chunked application applied all 400 lines')
     assert.equal(result.dualTheme, true, 'dual-theme shiki variables present')
     assert.equal(result.finalCopyMatches, true, 'final copy returns the exact code')
     assert.equal(result.paintsTotal, 1, 'highlighted body paints exactly once at settle')
