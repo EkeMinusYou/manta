@@ -127,18 +127,81 @@ async function run() {
     await shot('05-completed')
     await page.setViewportSize({width:1580,height:850})
     await emit({type:'user_message',text:'連続したツールの確認',turnId:'turn3'})
-    for (const id of ['one','two','three']) {
+    for (const id of ['one','two']) {
       await emit({...tool,id,phase:'start'})
-      await emit({...tool,id,phase:'end'})
     }
-    const run=page.locator('.tool-run')
+    // #124: two running calls already fold into one run that starts
+    // closed, its header naming the count and the running calls.
+    const run=page.locator('.tool-run').last()
     await run.waitFor()
+    assert.equal(await run.locator('.tool-run-head').getAttribute('aria-expanded'),'false')
+    assert.match(await run.locator('.tool-run-head').innerText(),/ツール2 件/)
+    assert.match(await run.locator('.tool-run-head').innerText(),/実行中 2 件/)
+    assert.equal(await run.locator('.tool-row').count(),0)
     assert.doesNotMatch(await run.innerText(),/homebrew/)
-    await run.locator('.tool-run-head').click()
+    // Keyboard: focus the header and open it with Enter.
+    await run.locator('.tool-run-head').focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await run.locator('.tool-run-head').getAttribute('aria-expanded'),'true')
+    assert.equal(await run.locator('.tool-row').count(),2)
+    // The owner's open state survives appends and completions
+    // (including a failure, which the header now names).
+    await emit({...tool,id:'three',phase:'start'})
+    await emit({...tool,id:'three',phase:'end',detail:'third output'})
+    await emit({...tool,id:'one',phase:'end',detail:'first output'})
+    await emit({...tool,id:'two',phase:'end',failed:true,detail:'boom output'})
+    assert.equal(await run.locator('.tool-row').count(),3)
+    assert.match(await run.locator('.tool-run-head').innerText(),/失敗 1 件/)
     await run.locator('.tool-row-head').first().click()
-    await run.locator('pre').waitFor()
-    assert.equal(await run.locator('pre').textContent(),command)
+    await run.locator('pre').first().waitFor()
+    assert.equal(await run.locator('pre').first().textContent(),command)
     await shot('06-group')
+    // A manual close sticks through the same streaming redraws.
+    await run.locator('.tool-run-head').click()
+    assert.equal(await run.locator('.tool-row').count(),0)
+    assert.equal(await run.locator('.tool-run-head').getAttribute('aria-expanded'),'false')
+    // Updates after the manual re-close do not reopen the run.
+    await emit({...tool,id:'four',phase:'start'})
+    await emit({...tool,id:'four',phase:'end',detail:'fourth output'})
+    await page.waitForFunction(()=>/ツール4 件/.test(document.querySelector('.tool-run-head')?.textContent??''))
+    assert.equal(await run.locator('.tool-row').count(),0)
+    assert.equal(await run.locator('.tool-run-head').getAttribute('aria-expanded'),'false')
+    assert.match(await run.locator('.tool-run-head').innerText(),/失敗 1 件/)
+    // A single call stays an individual row, outside any run.
+    await emit({type:'user_message',text:'単独ツールの確認',turnId:'turn4'})
+    await emit({type:'tool',tool:'Bash',id:'solo',summary:'echo single-check',phase:'start'})
+    await emit({type:'tool',tool:'Bash',id:'solo',phase:'end',detail:'solo output'})
+    await page.locator('.tool-row').filter({hasText:'echo single-check'}).waitFor()
+    assert.equal(await page.locator('.tool-run').count(),1)
+    assert.match(await page.locator('.tool-row').filter({hasText:'echo single-check'}).innerText(),/echo single-check/)
+    await shot('07-single-and-closed-run')
+    // Find: walking to the hit inside the closed run opens that run;
+    // closing find returns it to the owner's recorded close.
+    await page.keyboard.press('Meta+f')
+    const findInput=page.locator('.find-bar input')
+    await findInput.waitFor()
+    await findInput.fill('worker-read')
+    const findNext=page.locator('.find-bar').getByRole('button',{name:'次の一致'})
+    await findNext.click()
+    await findNext.click()
+    await run.locator('.tool-row').first().waitFor()
+    assert.equal(await run.locator('.tool-row').count(),4)
+    assert.equal(await run.locator('.tool-run-head').getAttribute('aria-expanded'),'true')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(()=>document.querySelector('.tool-run-head')?.getAttribute('aria-expanded')==='false')
+    assert.equal(await page.locator('.find-bar').count(),0)
+    assert.equal(await run.locator('.tool-row').count(),0)
+    // Approval and question cards stay visible while the run is
+    // closed: the fold only ever covers tool rows.
+    await emit({type:'approval_request',requestId:'approval-124',toolName:'Bash',summary:command,detail:'raw arguments'})
+    await page.locator('pre').filter({hasText:'homebrew'}).first().waitFor()
+    assert.equal(await run.locator('.tool-row').count(),0)
+    await emit({type:'approval_resolved',requestId:'approval-124'})
+    await emit({type:'question_request',requestId:'question-124',questions:[{question:'確認の質問です',multiSelect:false,options:[{label:'はい',description:'続ける'},{label:'いいえ',description:'止める'}]}]})
+    await page.getByText('確認の質問です',{exact:true}).waitFor()
+    assert.equal(await run.locator('.tool-row').count(),0)
+    await emit({type:'question_resolved',requestId:'question-124'})
+    await shot('08-find-and-cards')
     assert.deepEqual(errors,[])
     console.log('PASS narrow, history, raw command, approval, dock, conversation, completion and merged delivery')
   } catch(error) {
