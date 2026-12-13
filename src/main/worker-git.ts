@@ -19,7 +19,7 @@ async function git(cwd: string, args: string[], input?: Buffer, index?: string):
   return (await gitBytes(cwd, args, input, index)).toString('utf8')
 }
 
-export async function gitBytes(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
+async function gitBytesNative(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
   const pending = execute('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'submodule.recurse=false',
@@ -38,6 +38,22 @@ export async function gitBytes(cwd: string, args: string[], input?: Buffer, inde
   })
   pending.child.stdin?.on('error', () => {}).end(input)
   return (await pending).stdout
+}
+
+// The Git boundary, swappable for mock-I/O tests (#146 review): the
+// ticket tests drive the real recordWork -> finish/preview paths with a
+// fake runner instead of a real repository, which some sandboxes cannot
+// create. Production always uses gitBytesNative; resetting with null
+// restores it. Never set from any caller-supplied input.
+type GitRunner = (cwd: string, args: string[], input?: Buffer, index?: string) => Promise<Buffer>
+let gitRunner: GitRunner = gitBytesNative
+
+export function gitBytes(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
+  return gitRunner(cwd, args, input, index)
+}
+
+export function setGitRunnerForTest(runner: GitRunner | null): void {
+  gitRunner = runner ?? gitBytesNative
 }
 
 function check(ok: unknown, why: string): asserts ok {
@@ -116,11 +132,12 @@ export interface Scope {
   /**
    * This task's identity for previous-task work carry-over (#146):
    * the dispatch record id, its linked item (案件) number when the
-   * host can resolve one, the worker's immediately preceding task,
-   * and its continuation lineage (retry-of / parent task). The host
-   * caller (workers.ts) stamps these from its own records; absent
-   * identity means the caller predates carry-over and selection
-   * falls back to content-hash matching alone.
+   * host can resolve one, the worker's immediately preceding task
+   * (recorded for context; predecessor alone is NOT carry-over
+   * evidence), and its continuation lineage (retry-of / parent
+   * task). The host caller (workers.ts) stamps these from its own
+   * records; absent identity means the caller predates carry-over
+   * and selection falls back to content-hash matching alone.
    */
   taskId?: string
   itemNumber?: number | null
@@ -414,23 +431,22 @@ export function writeWorkRecord(dir: string, branch: string, head: string,
 }
 
 // May this task adopt work recorded by another task? Identity rules
-// (#146 follow-up): when both sides resolve an item (案件) number, only
-// the same item carries over — a follow-up for a different item on the
-// same worker never sweeps the previous item's files into its PR. With
-// no item on one or both sides, lineage decides: the recording task
-// must be this task's immediate predecessor or an ancestor it retries /
-// continues (retry-of, restart continuation, parent). A caller that
-// supplies no identity at all (legacy scopes, tests) keeps the
+// (#146 follow-up, review fix): automatic carry-over requires positive
+// evidence of the SAME work — either both sides resolve the same item
+// (案件) number, or the recording task is an explicit ancestor of this
+// task (retry-of, restart continuation, parent). Merely being the
+// immediately preceding task on this worker is NOT evidence: workers
+// are reused across items, and an unresolved item on either side then
+// has unknown provenance, so it is excluded (and named) rather than
+// swept in. Contradictory items likewise never carry over. A caller
+// that supplies no identity at all (legacy scopes, tests) keeps the
 // hash-only behaviour from the first #146 cut.
 export function workIdentityCompatible(
   recorded: { taskId?: string; item?: number | null }, current: WorkIdentity
 ): boolean {
   if (!current.taskId) return true
   if (recorded.item != null && current.itemNumber != null) return recorded.item === current.itemNumber
-  if (recorded.taskId) {
-    return recorded.taskId === current.previousTaskId ||
-      (current.lineageTaskIds?.includes(recorded.taskId) ?? false)
-  }
+  if (recorded.taskId && (current.lineageTaskIds?.includes(recorded.taskId) ?? false)) return true
   return false
 }
 
@@ -450,16 +466,24 @@ export function adoptedPaths(recorded: Map<string, WorkEntry>,
 }
 
 // Merge a settling task's own entries with entries recorded by earlier
-// tasks of the same tree: paths this task could have recorded (current
-// candidates) come only from `own` — a candidate it did not record is
-// committed, removed or no longer its work — while entries for paths it
-// did not touch survive, so alternating items on one worker do not erase
-// each other's carry-over record. Pure; exercised by the mock tests.
+// tasks of the same tree (#146 review fix): an earlier entry survives
+// only while its path is STILL an uncommitted candidate and its content
+// still hashes exactly as recorded — i.e. this task neither committed,
+// deleted nor replaced it. Entries for paths that left the candidate
+// set (committed, deleted, restored to HEAD) or whose content moved on
+// are dropped, so stale provenance cannot resurrect later; untouched
+// entries keep their original task/item identity, so alternating items
+// on one worker (A -> B -> A) do not erase each other's carry-over.
+// `hashOf` is injected (the real workHash in production, a fake in
+// tests). Pure apart from that callback; exercised by the mock tests.
 export function mergeWorkEntries(existing: Map<string, WorkEntry>,
-  own: Map<string, StoredWorkEntry>, candidates: Set<string>): Map<string, StoredWorkEntry> {
+  own: Map<string, StoredWorkEntry>, candidates: Set<string>,
+  hashOf: (path: string) => { sha256: string; size: number } | null): Map<string, StoredWorkEntry> {
   const merged = new Map(own)
   for (const entry of existing.values()) {
-    if (!merged.has(entry.path) && !candidates.has(entry.path)) {
+    if (merged.has(entry.path) || !candidates.has(entry.path)) continue
+    const now = hashOf(entry.path)
+    if (now && now.sha256 === entry.sha256 && now.size === entry.size) {
       merged.set(entry.path, { sha256: entry.sha256, size: entry.size, taskId: entry.taskId, item: entry.item })
     }
   }
@@ -636,10 +660,12 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
             : entry)
           if (own.size > WORK_RECORD_LIMIT) return false
         }
-        // Earlier tasks' entries for paths this task never touched
-        // survive (another item's carry-over is not erased by this
-        // task's settle); see mergeWorkEntries.
-        const files = mergeWorkEntries(recordedPaths, own, candidates)
+        // Earlier tasks' entries survive only while still uncommitted
+        // and unchanged (another item's carry-over is not erased by
+        // this task's settle, and stale entries are pruned); see
+        // mergeWorkEntries.
+        const files = mergeWorkEntries(recordedPaths, own, candidates,
+          path => workHash(join(s.workdir, path)))
         if (files.size > WORK_RECORD_LIMIT) return false
         writeWorkRecord(dir, s.branch, head, files)
         return true
@@ -691,9 +717,10 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
             request.files.every((path: unknown) => typeof path === 'string'), 'invalid file selection')
           const selected = await ctx.select(request.files as string[], dir)
           files = selected.files
+          preExisting = selected.preExisting
           // An explicit list naming ineligible files blocks the whole
           // commit instead of silently committing the rest.
-          if (selected.excluded.size > 0) return blockedResult(selected.excluded)
+          if (selected.excluded.size > 0) return blockedResult(selected.excluded, preExisting)
         } else {
           const selected = await ctx.select(undefined, dir)
           files = selected.files

@@ -79,16 +79,23 @@ test('different item on the same worker: previous item work is never swept in', 
   assert.ok(PREEXISTING_REASONS.has(reason), 'implicit selection names it instead of dropping it silently')
 })
 
-test('items unresolved on both sides: the immediate predecessor carries over, older tasks do not', () => {
+test('items unresolved on both sides: predecessor alone is not evidence, lineage is', () => {
   const recorded = new Map([['a.ts', { path: 'a.ts', ...entry('export const a = 1\n', { taskId: 'task-1', item: null }) }]])
   const contents = hashOf({ 'a.ts': 'export const a = 1\n' })
+  // Merely being the immediately preceding task on a reused worker is
+  // not same-work evidence (#146 review): unknown provenance is
+  // excluded and named, never swept in.
   const direct = { taskId: 'task-2', itemNumber: null, previousTaskId: 'task-1' }
-  assert.deepEqual([...adoptedPaths(recorded, contents, direct)], ['a.ts'])
-  // An intervening task ran in between: task-1 is no longer the predecessor.
-  const later = { taskId: 'task-3', itemNumber: null, previousTaskId: 'task-2' }
-  assert.deepEqual([...adoptedPaths(recorded, contents, later)], [])
-  const reason = ineligibleReason('a.ts', new Set(['a.ts']), new Set(['a.ts']), null, new Set(), recorded, later)
+  assert.deepEqual([...adoptedPaths(recorded, contents, direct)], [])
+  const reason = ineligibleReason('a.ts', new Set(['a.ts']), new Set(['a.ts']), null, new Set(), recorded, direct)
   assert.equal(reason, 'previous task work not carried over')
+  assert.ok(PREEXISTING_REASONS.has(reason))
+  // An explicit continuation link (retry-of / restart) is evidence.
+  const continued = { ...direct, lineageTaskIds: ['task-1'] }
+  assert.deepEqual([...adoptedPaths(recorded, contents, continued)], ['a.ts'])
+  // One-sided item knowledge is not a match either.
+  const halfKnown = { taskId: 'task-2', itemNumber: 7, previousTaskId: 'task-1' }
+  assert.deepEqual([...adoptedPaths(recorded, contents, halfKnown)], [])
 })
 
 test('restart/manual continuation lineage carries over through retryOf', () => {
@@ -188,21 +195,26 @@ test('record validation: corrupt, foreign, loose or oversized records adopt noth
   assert.equal(lax.item, null, 'malformed item dropped to unknown')
 })
 
-test('merging entries: own work wins, untouched other-task entries survive, stale candidates drop', () => {
+test('merging entries: unchanged candidates survive, committed/deleted/replaced drop', () => {
   const existing = new Map([
     ['a.ts', { path: 'a.ts', ...entry('old a\n', { taskId: 'task-1', item: 7 }) }],
     ['b.ts', { path: 'b.ts', ...entry('old b\n', { taskId: 'task-1', item: 7 }) }],
-    ['c.ts', { path: 'c.ts', ...entry('old c\n', { taskId: 'task-0', item: 3 }) }]
+    ['c.ts', { path: 'c.ts', ...entry('old c\n', { taskId: 'task-0', item: 3 }) }],
+    ['d.ts', { path: 'd.ts', ...entry('old d\n', { taskId: 'task-0', item: 3 }) }]
   ])
   const own = new Map([
     ['a.ts', entry('new a\n', { taskId: 'task-2', item: 7 })]
   ])
-  // a.ts and b.ts are candidates this task could have recorded; only a.ts is
-  // in own work (b.ts was committed/removed meanwhile — its entry must not
-  // persist). c.ts was never touched: another item's entry survives.
-  const merged = mergeWorkEntries(existing, own, new Set(['a.ts', 'b.ts']))
+  // Current contents: a.ts re-recorded by this task (own wins); b.ts still
+  // an uncommitted candidate with recorded content (untouched by this
+  // task — survives with its original identity, A -> B -> A); c.ts content
+  // was replaced (drops); d.ts left the candidate set (committed/deleted
+  // meanwhile — drops instead of lingering as stale provenance).
+  const contents = hashOf({ 'a.ts': 'new a\n', 'b.ts': 'old b\n', 'c.ts': 'replaced c\n' })
+  const merged = mergeWorkEntries(existing, own, new Set(['a.ts', 'b.ts', 'c.ts']), contents)
   assert.equal(merged.get('a.ts').taskId, 'task-2')
-  assert.ok(!merged.has('b.ts'))
-  assert.equal(merged.get('c.ts').taskId, 'task-0')
-  assert.equal(merged.get('c.ts').item, 3)
+  assert.equal(merged.get('b.ts').taskId, 'task-1')
+  assert.equal(merged.get('b.ts').item, 7)
+  assert.ok(!merged.has('c.ts'), 'replaced content drops the old entry')
+  assert.ok(!merged.has('d.ts'), 'non-candidate drops the old entry')
 })

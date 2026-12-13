@@ -4839,7 +4839,12 @@ export class WorkerManager {
             // predecessor and its continuation lineage, all from the
             // host's own records — never from the worker's wording.
             taskId: record.id,
-            itemNumber: dispatchItemNumber(bot, record, worker),
+            // A getter, not a snapshot: the dispatch->item link is
+            // written just after this dispatch starts (send/start
+            // linking), so each read — adoption at ticket creation,
+            // recording at settle — resolves the item as of that
+            // moment instead of freezing a possibly-too-early miss.
+            get itemNumber() { return dispatchItemNumber(bot, record, worker) },
             ...(record.previousTaskId ? { previousTaskId: record.previousTaskId } : {}),
             lineageTaskIds: [record.retryOf, record.parentTaskId].filter(Boolean) as string[],
             secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)

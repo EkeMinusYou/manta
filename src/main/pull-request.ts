@@ -319,8 +319,12 @@ async function executePullRequest(
     const ledgered = completed.get(ledgerKey)
     if (ledgered && pendingFiles.length === 0 && ledgered.sha === preview.head) {
       const itemLinked = ledgered.itemLinked || recordSafely(ctx, ledgered.url)
-      return { ...ledgered, duplicate: true, itemLinked,
-        ...(preExisting.length ? { preExisting } : {}) }
+      // The fresh preview is authoritative: a stale preExisting list from
+      // the ledgered creation must not survive into the duplicate reply.
+      const duplicate: Extract<PullRequestResult, { ok: true }> = { ...ledgered, duplicate: true, itemLinked }
+      if (preExisting.length) duplicate.preExisting = preExisting
+      else delete duplicate.preExisting
+      return duplicate
     }
 
     // (#131) preview.ahead is relative to this task's start head, so
