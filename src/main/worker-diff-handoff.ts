@@ -31,7 +31,7 @@ import {
   closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
   readFileSync, readSync, renameSync, unlinkSync, writeFileSync, chmodSync, fsyncSync
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 
 function check(ok: unknown, why: string): asserts ok {
   if (!ok) throw new Error('Diff handoff: ' + why)
@@ -167,6 +167,60 @@ function hashRegularFile(path: string, oidLength: number): string {
   }
 }
 
+// The parent chain of a handoff file, walked ROOT-DOWN from the
+// worktree. Walking up from the file and stopping at the first
+// missing directory would never inspect the ancestors above it: a
+// symlinked or nested-checkout ancestor hiding above a not-yet-
+// created directory would be missed, and creating the missing
+// directories would then write outside the target tree. Root-down
+// every existing ancestor is checked before any deeper path is
+// trusted, and once a component is missing every deeper component
+// must be absent too — creation then happens only under verified
+// ancestors.
+function parentChain(workdir: string, file: string): string[] {
+  const parent = dirname(join(workdir, file))
+  const rel = relative(workdir, parent)
+  if (!rel || rel === '.') return []
+  const chain: string[] = []
+  let current = workdir
+  for (const part of rel.split(sep)) {
+    current = join(current, part)
+    chain.push(current)
+  }
+  return chain
+}
+
+export function verifyHandoffParentChain(workdir: string, file: string): void {
+  const chain = parentChain(workdir, file)
+  let missing = false
+  for (const p of chain) {
+    const stat = lstatSync(p, { throwIfNoEntry: false })
+    if (!stat) {
+      missing = true
+      continue
+    }
+    check(!missing, 'unreachable parent directory in target: ' + file)
+    check(stat.isDirectory() && !stat.isSymbolicLink() && !existsSync(join(p, '.git')),
+      'unsafe parent directory in target: ' + file)
+  }
+}
+
+// Create still-missing parent directories only under a verified
+// chain, then re-verify the whole chain before the caller writes
+// and again (verifyHandoffParentChain) immediately before renaming
+// the staged file into place.
+function ensureHandoffParent(s: Scope, file: string): string {
+  verifyHandoffParentChain(s.workdir, file)
+  const parent = dirname(join(s.workdir, file))
+  mkdirSync(parent, { recursive: true })
+  for (const p of parentChain(s.workdir, file)) {
+    const stat = lstatSync(p, { throwIfNoEntry: false })
+    check(stat && stat.isDirectory() && !stat.isSymbolicLink() && !existsSync(join(p, '.git')),
+      'unsafe parent directory in target: ' + file)
+  }
+  return parent
+}
+
 // The target must be exactly at the receipt base: no staged change
 // anywhere, no tracked change anywhere, nothing untracked or ignored
 // sitting on a handoff path, and every handoff path still equal to
@@ -195,12 +249,7 @@ async function verifyTarget(s: Scope, dir: string, head: string, inspected: Insp
   }
   for (const item of inspected) {
     const path = join(s.workdir, item.file)
-    for (let parent = dirname(path); parent !== s.workdir; parent = dirname(parent)) {
-      const stat = lstatSync(parent, { throwIfNoEntry: false })
-      if (!stat) break
-      check(stat.isDirectory() && !stat.isSymbolicLink() && !existsSync(join(parent, '.git')),
-        'unsafe parent directory in target: ' + item.file)
-    }
+    verifyHandoffParentChain(s.workdir, item.file)
     const stat = lstatSync(path, { throwIfNoEntry: false })
     if (item.baseOid === null) {
       check(!stat, 'target already has a file the diff adds: ' + item.file)
@@ -254,6 +303,8 @@ export async function transplantVerifiedDiff(
   const fd = openSync(lock, 'wx', 0o600)
   const tmp = join(dir, 'manta-handoff-index-' + randomUUID())
   let installed = false
+  let refMoved = false
+  let sha = ''
   const written: Inspected[] = []
   try {
     await run(['read-tree', head], undefined, tmp)
@@ -265,7 +316,7 @@ export async function transplantVerifiedDiff(
     check(changed.length === inspected.length && changed.every(path => inspected.some(i => i.file === path)),
       'unexpected tree change')
     const message = 'Manta diff handoff ' + receipt.sha + '\n'
-    const sha = (await run(['commit-tree', tree, '-p', head], Buffer.from(message))).trim()
+    sha = (await run(['commit-tree', tree, '-p', head], Buffer.from(message))).trim()
     check(SHA_RE.test(sha), 'invalid handoff commit')
 
     // Point of no return approaches: re-verify identity, policy and
@@ -278,14 +329,7 @@ export async function transplantVerifiedDiff(
 
     for (const item of inspected) {
       const path = join(s.workdir, item.file)
-      const parent = dirname(path)
-      for (let p = parent; p !== s.workdir; p = dirname(p)) {
-        const stat = lstatSync(p, { throwIfNoEntry: false })
-        if (!stat) break
-        check(stat.isDirectory() && !stat.isSymbolicLink() && !existsSync(join(p, '.git')),
-          'unsafe parent directory in target: ' + item.file)
-      }
-      mkdirSync(parent, { recursive: true })
+      const parent = ensureHandoffParent(s, item.file)
       const staged = join(parent, '.manta-handoff-' + randomUUID())
       const out = openSync(staged, 'wx', 0o600)
       try {
@@ -295,7 +339,15 @@ export async function transplantVerifiedDiff(
       } finally {
         closeSync(out)
       }
-      renameSync(staged, path)
+      // The boundary is guaranteed again at the rename itself, not
+      // only at creation time.
+      try {
+        verifyHandoffParentChain(s.workdir, item.file)
+        renameSync(staged, path)
+      } catch (err) {
+        try { unlinkSync(staged) } catch { /* already gone */ }
+        throw err
+      }
       written.push(item)
     }
 
@@ -304,6 +356,7 @@ export async function transplantVerifiedDiff(
     check(beforeRef.head === head && active() &&
       JSON.stringify(grant(s)) === policy, 'target changed before the branch update')
     await run(['update-ref', '--no-deref', 'refs/heads/' + s.branch, sha, head])
+    refMoved = true
     renameSync(lock, index)
     installed = true
 
@@ -315,6 +368,53 @@ export async function transplantVerifiedDiff(
     }
     return { sha, base: head, sourceSha: receipt.sha, files: inspected.map(item => item.file) }
   } catch (err) {
+    if (refMoved && !installed) {
+      // The branch already points at the new commit, so rolling the
+      // files back to the base would leave branch, index and tree
+      // describing three different states. Recover forward first:
+      // installing the prepared index completes the transplant
+      // exactly as intended, and only a failed installation falls
+      // back to moving the ref back and restoring the base files.
+      let recovered = false
+      let indexInstalled = false
+      try {
+        renameSync(lock, index)
+        indexInstalled = true
+        installed = true
+        recovered = (await verifyWorkerScope(s)).head === sha &&
+          inspected.every(item => {
+            try {
+              return hashRegularFile(join(s.workdir, item.file), item.oid.length) === item.oid
+            } catch {
+              return false
+            }
+          })
+      } catch {
+        recovered = false
+      }
+      if (recovered) {
+        return { sha, base: head, sourceSha: receipt.sha, files: inspected.map(item => item.file) }
+      }
+      if (indexInstalled) {
+        // The prepared index is in place over the advanced ref, so
+        // the forward state is the consistent one to keep; rolling
+        // the ref back under the new index would strand it. Surface
+        // the failure for a manual check instead.
+        throw err
+      }
+      try {
+        await run(['update-ref', '--no-deref', 'refs/heads/' + s.branch, head, sha])
+        refMoved = false
+      } catch {
+        // Neither forward nor back: keep the new files in place (they
+        // match the advanced ref) rather than restoring the base
+        // over them, and surface the original failure for a manual
+        // check of branch, index and tree.
+        throw err
+      }
+      for (const item of written) await restoreBase(s, item)
+      throw err
+    }
     if (!installed) {
       for (const item of written) await restoreBase(s, item)
     }

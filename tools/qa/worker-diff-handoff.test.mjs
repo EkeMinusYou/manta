@@ -8,7 +8,7 @@
 // Run from the repository root with: node --test tools/qa/worker-diff-handoff.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -16,7 +16,7 @@ import { createJiti } from 'jiti'
 
 const load = createJiti(import.meta.url, { fsCache: false })
 const { offerLocalCommit, createWorkerTree } = load('../../src/main/worker-git.ts')
-const { transplantVerifiedDiff, parseDiffHandoffSpec } = load('../../src/main/worker-diff-handoff.ts')
+const { transplantVerifiedDiff, parseDiffHandoffSpec, verifyHandoffParentChain } = load('../../src/main/worker-diff-handoff.ts')
 
 const gitAny = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
 const git = (cwd, ...args) =>
@@ -230,4 +230,62 @@ test('a moved source branch refuses even when the commit still exists', { timeou
   git(f.source.workdir, 'commit', '--no-gpg-sign', '-qm', 'source moved on')
   await assert.rejects(transplantVerifiedDiff(f.target, receipt, f.source.branch), /no longer points/)
   assertTargetUntouched(f)
+})
+
+test('parent chains are verified root-down, including above not-yet-created directories', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const workdir = f.target.workdir
+  // Normal case: still-missing directories under a verified root are
+  // exactly what ensureHandoffParent creates during a transplant.
+  assert.doesNotThrow(() => verifyHandoffParentChain(workdir, 'new/deep/file.ts'))
+  assert.doesNotThrow(() => verifyHandoffParentChain(workdir, 'seed.txt'))
+  // A symlink ancestor sitting above a missing directory must be
+  // refused: an upward walk would stop at the missing directory and
+  // never inspect the link.
+  const outside = join(f.home, 'outside')
+  mkdirSync(outside, { recursive: true })
+  symlinkSync(outside, join(workdir, 'linkd'))
+  assert.throws(() => verifyHandoffParentChain(workdir, 'linkd/deep/file.ts'), /unsafe parent directory/)
+  // A nested checkout marker above a missing directory is refused too.
+  mkdirSync(join(workdir, 'nested', '.git'), { recursive: true })
+  assert.throws(() => verifyHandoffParentChain(workdir, 'nested/deep/file.ts'), /unsafe parent directory/)
+  // A regular file where a directory is needed is refused.
+  assert.throws(() => verifyHandoffParentChain(workdir, 'seed.txt/sub/file.ts'), /unsafe parent directory/)
+})
+
+test('a transplant through a symlinked target directory writes nothing outside', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const outside = join(f.home, 'outside')
+  mkdirSync(outside, { recursive: true })
+  symlinkSync(outside, join(f.target.workdir, 'linkd'))
+  const receipt = plumbingCommit(f, [
+    { mode: '100644', path: 'linkd/evil.ts', content: 'export {}\n' }
+  ])
+  await assert.rejects(transplantVerifiedDiff(f.target, receipt, f.source.branch), /unsaved file|unsafe parent/)
+  assert.ok(!existsSync(join(outside, 'evil.ts')), 'nothing was written through the link')
+  assert.equal(headOf(f.target), f.base)
+})
+
+test('an index replacement failure after the ref update recovers to the base state', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  const receipt = await sourceReceipt(f, () => write(f.source.workdir, 'seed.txt', 'seed\nchanged\n'))
+  // Make the target's real index immutable so installing the prepared
+  // index (rename over it) fails AFTER update-ref has moved the
+  // branch. Recovery must move the ref back and restore the base
+  // file, never leave ref-new with files-old.
+  const indexPath = join(f.root, '.git', 'worktrees', f.target.id, 'index')
+  execFileSync('chflags', ['uchg', indexPath])
+  let failure
+  try {
+    await transplantVerifiedDiff(f.target, receipt, f.source.branch)
+  } catch (err) {
+    failure = err
+  } finally {
+    try { execFileSync('chflags', ['nouchg', indexPath]) } catch { /* already clear */ }
+  }
+  assert.ok(failure, 'the transplant is refused when the index cannot be installed')
+  assert.equal(headOf(f.target), f.base, 'the ref was moved back to the base')
+  assert.equal(readFileSync(join(f.target.workdir, 'seed.txt'), 'utf8'), 'seed\n',
+    'the written file was restored to its base content')
+  assert.equal(statusOf(f.target), '', 'branch, index and tree agree again')
 })
