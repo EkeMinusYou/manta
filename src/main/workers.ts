@@ -278,6 +278,28 @@ export interface DispatchRecord {
   /** The provider session handle this run opened or resumed, when the provider named one. */
   sessionId?: string
   /**
+   * The provider session handle this run was PLANNED to resume — the
+   * worker's stored handle at dispatch (#116). This is intent, not
+   * proof: the provider may reject or replace it. What actually
+   * happened is `sessionContext`; the two must never be conflated in
+   * a receipt (Orca's follow-up delivery says `reopened` only after
+   * the saved conversation really reopened, and `started_fresh`
+   * when the agent began again in the same workspace).
+   */
+  resumeSessionId?: string
+  /**
+   * The actual provider-context outcome once the run opened its
+   * session (#116): `resumed` (the stored handle was accepted),
+   * `fresh` (no handle was planned), or `fresh-after-expired` (the
+   * planned handle was not continued, so this task ran in a NEW
+   * conversation in the same workspace). The last value's name is
+   * retained for record compatibility: a changed id proves only
+   * that a different session ran, never why. Absent until the
+   * provider names a session, and absent for host tasks
+   * (integration / diff-handoff) where no agent runs.
+   */
+  sessionContext?: 'resumed' | 'fresh' | 'fresh-after-expired'
+  /**
    * The nesting depth this task ran at (batch K, F2): the bot's own
    * workers are depth 1, a worker's helpers depth 2, and so on, up
    * to the bot's effective maxWorkerDepth. Absent on pre-batch-K records (= 1).
@@ -456,8 +478,64 @@ export interface WorkerInstance {
   updatedAt: string
 }
 
+/**
+ * Whether an existing worker can be reused by a follow-up `send`
+ * (#116), judged BEFORE any new task is created. `closed` alone
+ * says nothing about reusability: a closed worker whose worktree
+ * was retained reopens on the same id and workspace (Orca's
+ * `send` reopens a closed worker), while a discarded or
+ * auto-cleaned one must refuse up front instead of producing a
+ * doomed task. `sessionContext` here is only the PLAN for the next
+ * send (`resume-planned` = a stored provider handle exists and
+ * will be offered; the provider's actual acceptance is recorded
+ * on the next task as `sessionContext`), never a claim that a
+ * resume already succeeded.
+ */
+export type WorkerReuseState =
+  | 'reusable'
+  | 'busy'
+  | 'gate-blocked'
+  | 'discarded'
+  | 'worktree-cleaned'
+  | 'workdir-missing'
+  | 'project-changed'
+  | 'unavailable'
+
+export interface WorkerReuseInfo {
+  state: WorkerReuseState
+  reusable: boolean
+  /** Planned provider context for the next send; `none` when the worker cannot be reused at all. */
+  sessionContext: 'resume-planned' | 'fresh' | 'none'
+  /** Why the worker cannot be reused (or, when reusable, what a send will do). */
+  reason?: string
+  /** The conditional next command, in Orca worker-list's `next` shape. */
+  next?: string
+}
+
+/**
+ * Classify a run's actual provider context from its planned handle
+ * and the handle the provider finally named (#116). Equality with
+ * the planned handle is the acceptance proof every runner already
+ * produces (Claude reports the resumed session id, Codex the
+ * resumed thread id, ACP the loaded session id); a different id
+ * means the planned session was not continued and the run
+ * continued in a different session in the same workspace. The
+ * cause (expired transcript/thread/conversation, provider-side
+ * replacement, …) is not recorded — displays must not assert it.
+ */
+export function sessionContextOutcome(
+  plannedSessionId: string | undefined,
+  actualSessionId: string | undefined
+): DispatchRecord['sessionContext'] {
+  if (!actualSessionId) return undefined
+  if (!plannedSessionId) return 'fresh'
+  return actualSessionId === plannedSessionId ? 'resumed' : 'fresh-after-expired'
+}
+
 /** A worker instance dressed with its most recent task, for listings. */
 export interface WorkerSummary extends WorkerInstance {
+  /** Reuse judgement for the next follow-up send (#116); absent only on the oldest call paths. */
+  reuse?: WorkerReuseInfo
   resumableTaskId?: string
   /** Live host state only. No reviewer is active during setup or between tasks. */
   approvalMode?: { active?: PermissionMode; next: PermissionMode }
@@ -925,7 +1003,17 @@ function corruptWorkerSummary(botName: string, id: string): WorkerSummary {
     status: 'closed',
     taskCount: 0,
     createdAt: at,
-    updatedAt: at
+    updatedAt: at,
+    // A corrupt record is not an addressable worker (#116): say so
+    // in the listing instead of letting it look like a reusable
+    // closed worker that send would then refuse as unknown.
+    reuse: {
+      state: 'unavailable',
+      reusable: false,
+      sessionContext: 'none',
+      reason: 'the worker record is corrupt and unreadable; it cannot take a follow-up',
+      next: 'repair or remove the corrupt record, then start a new worker if needed'
+    }
   }
 }
 
@@ -3275,7 +3363,28 @@ export class WorkerManager {
     }
     if (sourceWorker.status === 'discarded') {
       throw new Error(
-        `The worker of dispatch ${source.id} was discarded (its worktree is gone); start a new worker instead.`
+        `The worker of dispatch ${source.id} was discarded (its worktree is gone); start a new worker instead. Nothing was sent.`
+      )
+    }
+    // --retry-of reuses the source WORKSPACE, so a source whose
+    // worktree was auto-cleaned (or has since disappeared) has no
+    // workspace left to retry in (#116): refuse before creating the
+    // retry worker/task. This is the retry-of side of the same
+    // pre-judgement `send` makes — and it is also where retry-of
+    // differs from send: send reuses the SAME worker (id and
+    // planned session resume); retry-of always creates a NEW worker
+    // id in the same workspace with a FRESH provider session.
+    if (sourceWorker.worktreeCleanedAt) {
+      throw new Error(
+        `The worker of dispatch ${source.id} is closed and its worktree was auto-cleaned` +
+          `${sourceWorker.branch ? ` (branch ${sourceWorker.branch} is kept)` : ''}; ` +
+          '--retry-of cannot reuse that workspace. Start a new worker instead. Nothing was sent.'
+      )
+    }
+    if (sourceWorker.taskCount > 0 && sourceWorker.workdir && !existsSync(sourceWorker.workdir)) {
+      throw new Error(
+        `The worker of dispatch ${source.id} had its workdir ${sourceWorker.workdir}, which no longer exists; ` +
+          '--retry-of cannot reuse that workspace. Start a new worker instead. Nothing was sent.'
       )
     }
     if (sourceWorker.projectPath !== project.path) {
@@ -3384,7 +3493,28 @@ export class WorkerManager {
     }
     if (worker.status === 'discarded') {
       throw new Error(
-        `Worker ${workerId} was discarded (its worktree is gone); start a new worker instead.`
+        `Worker ${workerId} was discarded (its worktree is gone); start a new worker instead. Nothing was sent.`
+      )
+    }
+    // Reuse pre-judgement (#116): a closed worker whose worktree was
+    // auto-cleaned, or whose workdir has since disappeared, cannot
+    // be reopened on the same workspace — refuse BEFORE any task
+    // record exists instead of creating a doomed task that fails in
+    // tree verification (Orca refuses a follow-up whose workspace
+    // was removed and applies no effects). A worker that has never
+    // settled a task (taskCount 0) may still be waiting for its
+    // first tree to be cut, so the missing-dir check only applies
+    // once a task has settled on it.
+    if (worker.worktreeCleanedAt) {
+      throw new Error(
+        `Worker ${workerId} is closed and its worktree was auto-cleaned${worker.branch ? ` (branch ${worker.branch} is kept)` : ''}; ` +
+          'it cannot be reused on the same workspace. Start a new worker instead. Nothing was sent.'
+      )
+    }
+    if (worker.taskCount > 0 && worker.workdir && !existsSync(worker.workdir)) {
+      throw new Error(
+        `Worker ${workerId}'s workdir ${worker.workdir} no longer exists; it cannot be reused on the same workspace. ` +
+          'Start a new worker instead. Nothing was sent.'
       )
     }
     // Compare the clicked failure against disk and claim the next task in
@@ -3452,6 +3582,25 @@ export class WorkerManager {
       return this.startDiffHandoff(bot, workerId, parsed.sourceWorkerId, parsed.sha, {
         coordinator: options.coordinator, sentBy: 'bot'
       })
+    }
+    // A worker cut for a different project than the bot's current
+    // bound project cannot be reused here (#116): refuse before a
+    // task exists rather than letting the run fail on the mismatch.
+    // (Integration/diff-handoff above carry their own project
+    // checks and keep their own refusals.)
+    if (worker.projectPath) {
+      const boundPath = resolveBoundProject(bot)?.path
+      if (!boundPath) {
+        throw new Error(
+          'This bot has no project bound. Ask the owner to bind a project in Settings first. Nothing was sent.'
+        )
+      }
+      if (worker.projectPath !== boundPath) {
+        throw new Error(
+          `Worker ${workerId} belongs to a different project than this bot's current bound project; ` +
+            'it cannot be reused here. Start a new worker in the bound project instead. Nothing was sent.'
+        )
+      }
     }
     const liveTask = this.liveTaskOf(bot.name, worker)
     if (liveTask) {
@@ -4049,6 +4198,13 @@ export class WorkerManager {
       } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(worker.pendingItemNumber ? { itemNumber: worker.pendingItemNumber } : {}),
+      // The planned resume (#116): the stored handle this run will
+      // offer the provider. Host tasks run no agent, so they plan
+      // nothing. A fresh worker (start / retry-of) has no handle, so
+      // it plans a fresh context by absence.
+      ...(!lineage.integration && !lineage.diffHandoff && worker.sessionId
+        ? { resumeSessionId: worker.sessionId }
+        : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
       ...(lineage.sentBy ? { sentBy: lineage.sentBy } : {}),
       task: spec,
@@ -4559,6 +4715,10 @@ export class WorkerManager {
       if (def.agent !== 'codex') confirm()
       const result = ticket ? (await ticket.finish(text, active)).trim() : text.trim()
       record.status = 'done'
+      // Stamp the actual provider-context outcome (#116) before the
+      // settle write: planned resume vs the session the provider
+      // actually named are different facts.
+      record.sessionContext = sessionContextOutcome(record.resumeSessionId, record.sessionId)
       record.finishedAt = new Date().toISOString()
       if (result.length <= RESULT_INLINE_CAP) {
         record.result = result
@@ -4581,6 +4741,10 @@ export class WorkerManager {
       })
     } catch (err) {
       record.status = 'failed'
+      // A failed run that still opened a session records which
+      // context it actually got (#116); one that never named a
+      // session keeps only the planned handle, outcome unproven.
+      record.sessionContext = sessionContextOutcome(record.resumeSessionId, record.sessionId)
       record.finishedAt = new Date().toISOString()
       if (control.interrupted) {
         if (this.disposing) record.interruptedByRestart = true
@@ -5389,7 +5553,117 @@ export class WorkerManager {
       const next = this.hooks.homeWorkerPermission?.(owner)
       if (next) approvalMode = { next }
     }
-    return { ...worker, resumableTaskId, approvalMode, ...(last ? { lastTask: toSummary(last) } : {}) }
+    return {
+      ...worker,
+      reuse: this.reuseInfo(worker, owner, last),
+      resumableTaskId,
+      approvalMode,
+      ...(last ? { lastTask: toSummary(last) } : {})
+    }
+  }
+
+  /**
+   * Judge, before any new task exists, whether a follow-up `send`
+   * can reuse this worker on the same id and workspace (#116) —
+   * the listing-side twin of the refusals sendToWorker makes.
+   * Orca's worker-list carries the same conditional answer per
+   * worker (`next`): reuse when the workspace and a restartable
+   * session survive, a refusal with the reason when they do not.
+   * The session half is a PLAN only: `resume-planned` says a
+   * stored handle will be offered to the provider; whether it was
+   * accepted is recorded on the next task (`sessionContext`).
+   */
+  private reuseInfo(
+    worker: WorkerInstance,
+    owner: BotDefinition | null | undefined,
+    last?: DispatchRecord
+  ): WorkerReuseInfo {
+    const startNew = 'manta orchestration worker-start --spec "<brief>"'
+    const planned: WorkerReuseInfo['sessionContext'] = worker.sessionId
+      ? 'resume-planned'
+      : 'fresh'
+    if (worker.status === 'discarded') {
+      return {
+        state: 'discarded',
+        reusable: false,
+        sessionContext: 'none',
+        reason: 'discarded — its worktree and branch were removed; only its records remain',
+        next: startNew
+      }
+    }
+    if (worker.worktreeCleanedAt) {
+      return {
+        state: 'worktree-cleaned',
+        reusable: false,
+        sessionContext: 'none',
+        reason:
+          `closed and its worktree was auto-cleaned${worker.branch ? ` (branch ${worker.branch} is kept)` : ''}; ` +
+          'the same workspace cannot be reused',
+        next: startNew
+      }
+    }
+    if (worker.status === 'running') {
+      return {
+        state: 'busy',
+        reusable: false,
+        sessionContext: planned,
+        reason: `busy${last?.id ? ` with task ${last.id}` : ''}`,
+        next: last?.id
+          ? `wait for task ${last.id} to settle, then manta orchestration send --to worker:${worker.id} --body "<follow-up brief>" (or send with --interrupt to replace it)`
+          : undefined
+      }
+    }
+    const gate = this.pendingGateFor(worker.botName, worker.id)
+    if (gate) {
+      return {
+        state: 'gate-blocked',
+        reusable: false,
+        sessionContext: planned,
+        reason: `waiting on decision gate ${gate.id}: "${gate.question}"`,
+        next: `manta orchestration gate-resolve --gate ${gate.id} --resolution "<answer>"`
+      }
+    }
+    if (owner && worker.projectPath) {
+      const bound = resolveBoundProject(owner)
+      if (!bound) {
+        return {
+          state: 'unavailable',
+          reusable: false,
+          sessionContext: 'none',
+          reason: 'this bot has no project bound, so no worker can take a new task',
+          next: 'ask the owner to bind a project in Settings'
+        }
+      }
+      if (worker.projectPath !== bound.path) {
+        return {
+          state: 'project-changed',
+          reusable: false,
+          sessionContext: 'none',
+          reason: 'belongs to a different project than this bot’s current bound project',
+          next: startNew
+        }
+      }
+    }
+    if (worker.taskCount > 0 && worker.workdir && !existsSync(worker.workdir)) {
+      return {
+        state: 'workdir-missing',
+        reusable: false,
+        sessionContext: 'none',
+        reason: `its workdir ${worker.workdir} no longer exists; the same workspace cannot be reused`,
+        next: startNew
+      }
+    }
+    return {
+      state: 'reusable',
+      reusable: true,
+      sessionContext: planned,
+      reason: worker.sessionId
+        ? 'same worker and workspace; resuming the stored provider session is planned (the provider’s acceptance is recorded on the next task)'
+        : worker.releasedAt
+          ? 'same worker and workspace; its provider session was released, so the next send starts a fresh provider context there'
+          : 'same worker and workspace; no stored provider session, so the next send starts a fresh provider context there',
+      next: `manta orchestration send --to worker:${worker.id} --body "<follow-up brief>"`
+    }
   }
 
   /**
@@ -5446,9 +5720,11 @@ export class WorkerManager {
       writeInstance(worker)
     }
     const tasks = this.taskRecordsOf(botName, workerId).map(toSummary)
-    const last = tasks[tasks.length - 1]
+    // The summary carries the same reuse judgement worker-list
+    // shows (#116), so worker-read cannot disagree with the list
+    // about whether a follow-up send would be refused.
     return {
-      worker: { ...worker, ...(last ? { lastTask: last } : {}) },
+      worker: this.toWorkerSummary(worker, getBot(botName)),
       tasks
     }
   }
