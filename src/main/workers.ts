@@ -44,6 +44,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -818,6 +819,22 @@ export function dispatchesDir(botName: string): string {
 
 function dispatchPath(botName: string, id: string): string {
   return join(dispatchesDir(botName), `${id}.json`)
+}
+
+/**
+ * The only dispatch ids `dispatchProgress` may turn into a file name
+ * (#154 review): the canonical stamped form (`w-<14 digits>-<4 hex>`,
+ * optionally `restart-` prefixed — `newDispatchId` /
+ * `restartContinuationTaskId`) or a legacy safe token (pre-stamp
+ * records and fixtures used plain ids like `old`). Anything else —
+ * separators, dots, whitespace, NUL, overlong names — is refused
+ * before any filesystem access, restoring the invariant the listing
+ * scan had: arbitrary IPC input never becomes a path.
+ */
+const CANONICAL_DISPATCH_ID = /^(?:restart-)?w-\d{14}-[0-9a-f]{4}$/
+const LEGACY_DISPATCH_ID = /^[A-Za-z0-9_-]{1,128}$/
+function isSafeDispatchId(id: string): boolean {
+  return CANONICAL_DISPATCH_ID.test(id) || LEGACY_DISPATCH_ID.test(id)
 }
 
 function resultPath(botName: string, id: string): string {
@@ -5822,11 +5839,25 @@ export class WorkerManager {
     // the bot's whole history through listDispatches. The target's own
     // stale settlement and corrupt marker keep their exact listing
     // shapes; settling OTHER stale records stays with the listing
-    // paths, which settle them on their next call as before.
+    // paths, which settle them on their next call as before. The id
+    // becomes a file name only after the review rules above: safe
+    // single name, a regular file directly in this bot's dispatches
+    // dir (links excluded, as in the listing scan), and the record's
+    // own id must match the file name.
+    if (!isSafeDispatchId(id)) return null
+    let regularFile: boolean
+    try {
+      const stat = lstatSync(dispatchPath(botName, id))
+      regularFile = stat.isFile() && !stat.isSymbolicLink()
+    } catch {
+      return null
+    }
+    if (!regularFile) return null
     const state = dispatchRecordState(botName, id)
     if (state.state === 'missing') return null
     if (state.state === 'corrupt') return corruptDispatchSummary(botName, id)
     const record = state.value
+    if (record.id !== id) return null
     const owner = getBot(botName)
     const matches = record.botId
       ? owner !== null && record.botId === owner.id
