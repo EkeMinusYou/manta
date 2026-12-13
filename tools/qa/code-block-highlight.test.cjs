@@ -18,9 +18,33 @@ const load = require('jiti').createJiti(__filename, { fsCache: false })
 const {
   CODE_HIGHLIGHT_QUIET_MS,
   CODE_HIGHLIGHT_CHANGED_QUIET_MS,
+  CODE_HIGHLIGHT_INPUT_IDLE_MS,
+  CODE_HIGHLIGHT_INPUT_RECHECK_MS,
   createCodeHighlightGate,
+  createUserInputActivityTracker,
   peekCodeHighlight
 } = load('../../src/renderer/src/lib/code-block-highlight.ts')
+const {
+  createHighlightWorkerClient,
+  highlightCode,
+  planHighlightedChunks,
+  splitHighlightedHtml,
+  HIGHLIGHT_CHUNK_MIN_LINES,
+  HIGHLIGHT_CHUNK_LINES
+} = load('../../src/renderer/src/lib/syntax-highlight.ts')
+const { highlightCodeWithShiki } = load(
+  '../../src/renderer/src/lib/syntax-highlight-worker.ts'
+)
+
+function htmlToText(html) {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
 
 const flush = async () => {
   await Promise.resolve()
@@ -421,14 +445,18 @@ test('cache byte bound evicts large entries even under the entry bound', async (
   r.gate.dispose()
 })
 
-test('real shiki: a streamed 400-line block settles to one dual-theme highlight of the final code', async () => {
-  const { highlightCode } = load('../../src/renderer/src/lib/syntax-highlight.ts')
+test('real shiki (worker-thread conversion): a streamed 400-line block settles to one dual-theme highlight of the final code', async () => {
+  // The conversion that used to run on the UI thread now runs in
+  // the Web Worker; highlightCodeWithShiki is that worker's entry
+  // function, exercised here directly (no Worker global in Node).
+  // The main-thread highlightCode path is pinned separately below:
+  // it must reject rather than convert synchronously.
   const calls = []
   const shown = []
   const gate = createCodeHighlightGate({
     highlight: (code, lang) => {
       calls.push([code, lang])
-      return highlightCode(code, lang)
+      return highlightCodeWithShiki(code, lang)
     },
     onHtml: (html) => shown.push(html),
     quietMs: 40,
@@ -458,4 +486,350 @@ test('real shiki: a streamed 400-line block settles to one dual-theme highlight 
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&')
   assert.equal(text, lines(400), 'highlighted text is exactly the final code (what copy returns)')
+})
+
+// #144: input priority. The settled pass used to fire on the code's
+// quiet window alone, landing mid-typing (#143). While the owner is
+// entering text (keys / IME composition) a flight must neither
+// start nor apply; it resumes after the input idle window.
+function fakeInputActivity() {
+  const state = { active: false }
+  return { state, activity: { isActive: () => state.active } }
+}
+
+test('input tracker: idle by default, keydown activates until the idle window, modifiers ignored', () => {
+  let nowMs = 1000
+  const tracker = createUserInputActivityTracker({ now: () => nowMs })
+  assert.equal(tracker.isActive(), false, 'no input yet')
+  tracker.noteKeydown('Control')
+  tracker.noteKeydown('Shift')
+  assert.equal(tracker.isActive(), false, 'lone modifiers are not text entry')
+  tracker.noteKeydown('a')
+  assert.equal(tracker.isActive(), true)
+  nowMs += CODE_HIGHLIGHT_INPUT_IDLE_MS - 1
+  assert.equal(tracker.isActive(), true, 'still inside the idle window')
+  nowMs += 1
+  assert.equal(tracker.isActive(), false, 'idle window elapsed')
+  tracker.noteBeforeInput()
+  assert.equal(tracker.isActive(), true, 'beforeinput counts (IME updates included)')
+})
+
+test('input tracker: composition blocks for its whole duration, then restarts the idle window', () => {
+  let nowMs = 0
+  const tracker = createUserInputActivityTracker({ now: () => nowMs })
+  tracker.noteCompositionStart()
+  nowMs += 100000
+  assert.equal(tracker.isActive(), true, 'composition never times out')
+  tracker.noteCompositionEnd()
+  assert.equal(tracker.isActive(), true, 'just committed: idle window runs from composition end')
+  nowMs += CODE_HIGHLIGHT_INPUT_IDLE_MS
+  assert.equal(tracker.isActive(), false)
+})
+
+test('input active at quiet expiry defers the flight start until idle', async () => {
+  const input = fakeInputActivity()
+  input.state.active = true
+  const r = rig({ inputActivity: input.activity })
+  r.gate.update(lines(50), 'typescript')
+  r.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  await flush()
+  assert.equal(r.calls.length, 0, 'no highlight starts under the keys')
+  assert.equal(r.current(), null, 'plain code while typing')
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS * 4)
+  assert.equal(r.calls.length, 0, 'rechecks do not start it either')
+  input.state.active = false
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  await flush()
+  assert.equal(r.calls.length, 1, 'starts promptly once idle')
+  assert.equal(r.current(), marker(lines(50), 'typescript'))
+  r.gate.dispose()
+})
+
+test('a flight finishing while input is active defers application (result still cached)', async () => {
+  const input = fakeInputActivity()
+  const cache = new Map()
+  const r = rig({ manual: true, cache, inputActivity: input.activity })
+  const code = lines(60)
+  r.gate.update(code, 'typescript')
+  r.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  assert.equal(r.calls.length, 1, 'flight started while idle')
+  input.state.active = true
+  r.flights[0].resolve(marker(code, 'typescript'))
+  await flush()
+  await flush()
+  assert.equal(r.current(), null, 'finished HTML is not applied under the keys')
+  assert.equal(
+    peekCodeHighlight(code, 'typescript', cache),
+    marker(code, 'typescript'),
+    'but the result is cached for when it applies'
+  )
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS * 3)
+  assert.equal(r.current(), null, 'still deferred while active')
+  input.state.active = false
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  assert.equal(r.current(), marker(code, 'typescript'), 'applied at the first idle recheck')
+  assert.equal(r.calls.length, 1, 'no second conversion for the deferred application')
+  r.gate.dispose()
+})
+
+test('a queued flight handed over by the global pump defers its start if typing resumed', async () => {
+  const input = fakeInputActivity()
+  const a = rig({ manual: true, inputActivity: input.activity })
+  const b = rig({ manual: true, inputActivity: input.activity })
+  a.gate.update(lines(10), 'typescript')
+  a.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  assert.equal(a.calls.length, 1, 'first block owns the flight')
+  b.gate.update(lines(20), 'typescript')
+  b.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  assert.equal(b.calls.length, 0, 'second block queued behind the lock')
+  input.state.active = true
+  a.flights[0].resolve(marker(lines(10), 'typescript'))
+  await flush()
+  await flush()
+  a.timers.advance(0) // inter-flight yield: the pump hands over
+  assert.equal(b.calls.length, 0, 'pump does not start it under the keys')
+  assert.equal(a.current(), null, 'first result application is deferred too')
+  input.state.active = false
+  a.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  b.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  await flush()
+  assert.equal(a.current(), marker(lines(10), 'typescript'))
+  assert.equal(b.calls.length, 1, 'second block starts once idle')
+  b.flights[0].resolve(marker(lines(20), 'typescript'))
+  await flush()
+  assert.equal(b.current(), marker(lines(20), 'typescript'))
+  a.gate.dispose()
+  b.gate.dispose()
+})
+
+test('a cache hit while input is active defers showing (no conversion either way)', async () => {
+  const cache = new Map()
+  const prime = rig({ cache })
+  const code = lines(30)
+  prime.gate.update(code, 'typescript')
+  prime.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  await flush()
+  prime.gate.dispose()
+
+  const input = fakeInputActivity()
+  input.state.active = true
+  const r = rig({ cache, inputActivity: input.activity })
+  r.gate.update(code, 'typescript')
+  assert.equal(r.current(), null, 'cached HTML waits for idle like any application')
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS * 2)
+  assert.equal(r.current(), null)
+  input.state.active = false
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  assert.equal(r.current(), marker(code, 'typescript'))
+  assert.equal(r.calls.length, 0, 'served from cache, never converted')
+  r.gate.dispose()
+})
+
+test('gate + tracker: IME composition holds the flight across gate timers until composition ends and input idles', async () => {
+  let nowMs = 1000
+  const tracker = createUserInputActivityTracker({ now: () => nowMs })
+  const r = rig({ inputActivity: tracker })
+  tracker.noteKeydown('k')
+  r.gate.update(lines(40), 'typescript')
+  r.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  assert.equal(r.calls.length, 0, 'keystroke shortly before quiet expiry defers the start')
+  tracker.noteCompositionStart()
+  nowMs = 500000 // wall-clock idle window long past, composition still open
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS * 4)
+  assert.equal(r.calls.length, 0, 'composition blocks regardless of elapsed time')
+  tracker.noteCompositionEnd()
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS * 2)
+  assert.equal(r.calls.length, 0, 'idle window runs from composition end')
+  nowMs += CODE_HIGHLIGHT_INPUT_IDLE_MS
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  await flush()
+  assert.equal(r.calls.length, 1, 'flight starts after composition + idle')
+  assert.equal(r.current(), marker(lines(40), 'typescript'))
+  r.gate.dispose()
+})
+
+test('a deferred application is discarded when the code changes underneath it', async () => {
+  const input = fakeInputActivity()
+  const r = rig({ manual: true, inputActivity: input.activity })
+  r.gate.update(lines(10), 'typescript')
+  r.timers.advance(CODE_HIGHLIGHT_QUIET_MS)
+  input.state.active = true
+  r.flights[0].resolve(marker(lines(10), 'typescript'))
+  await flush()
+  await flush()
+  assert.equal(r.current(), null, 'result for lines(10) deferred')
+  r.gate.update(lines(20), 'typescript') // supersedes the deferred show
+  input.state.active = false
+  r.timers.advance(CODE_HIGHLIGHT_INPUT_RECHECK_MS)
+  assert.equal(r.current(), null, 'stale deferred HTML never shows')
+  r.timers.advance(CODE_HIGHLIGHT_CHANGED_QUIET_MS)
+  await flush()
+  assert.equal(r.calls.length, 2, 'latest code converts after its own quiet window')
+  r.flights[1].resolve(marker(lines(20), 'typescript'))
+  await flush()
+  assert.equal(r.current(), marker(lines(20), 'typescript'))
+  r.gate.dispose()
+})
+
+// #144: worker client protocol. The conversion must live off the UI
+// thread; every failure path rejects (plain display) and never
+// falls back to an in-page synchronous conversion.
+function fakeHighlightWorker() {
+  const listeners = { message: [], error: [], messageerror: [] }
+  const messages = []
+  const worker = {
+    messages,
+    terminated: false,
+    postMessage(message) {
+      messages.push(message)
+    },
+    terminate() {
+      worker.terminated = true
+    },
+    addEventListener(type, fn) {
+      listeners[type].push(fn)
+    },
+    respond(data) {
+      for (const fn of listeners.message) fn({ data })
+    },
+    fail() {
+      for (const fn of listeners.error) fn()
+    }
+  }
+  return worker
+}
+
+test('worker client creates one worker lazily, resolves by request id, and reuses it', async () => {
+  const worker = fakeHighlightWorker()
+  let created = 0
+  const client = createHighlightWorkerClient(() => {
+    created++
+    return worker
+  })
+  assert.equal(created, 0, 'no worker before the first highlight')
+  const first = client.highlight('const a = 1', 'typescript')
+  assert.equal(created, 1)
+  assert.deepEqual(worker.messages, [
+    { id: 1, code: 'const a = 1', lang: 'typescript' }
+  ])
+  worker.respond({ id: 99, ok: true, html: 'stray' })
+  worker.respond({ id: 1, ok: true, html: '<pre>one</pre>' })
+  assert.equal(await first, '<pre>one</pre>', 'stray ids do not settle the call')
+  const second = client.highlight('const b = 2', 'typescript')
+  assert.equal(created, 1, 'same worker reused')
+  assert.equal(worker.messages[1].id, 2)
+  worker.respond({ id: 2, ok: true, html: '<pre>two</pre>' })
+  assert.equal(await second, '<pre>two</pre>')
+  client.dispose()
+})
+
+test('worker client: an error response rejects only that call; the next call still works', async () => {
+  const worker = fakeHighlightWorker()
+  const client = createHighlightWorkerClient(() => worker)
+  const failing = client.highlight('const a = 1', 'typescript')
+  worker.respond({ id: 1, ok: false, error: 'grammar exploded' })
+  await assert.rejects(failing, /grammar exploded/)
+  const next = client.highlight('const a = 1', 'typescript')
+  worker.respond({ id: 2, ok: true, html: '<pre>ok</pre>' })
+  assert.equal(await next, '<pre>ok</pre>')
+  client.dispose()
+})
+
+test('worker client: a worker error rejects pending calls, terminates, and latches failed (no recreation)', async () => {
+  const worker = fakeHighlightWorker()
+  let created = 0
+  const client = createHighlightWorkerClient(() => {
+    created++
+    return worker
+  })
+  const first = client.highlight('const a = 1', 'typescript')
+  const second = client.highlight('const b = 2', 'typescript')
+  worker.fail()
+  await assert.rejects(first, /highlight worker failed/)
+  await assert.rejects(second, /highlight worker failed/)
+  assert.equal(worker.terminated, true)
+  await assert.rejects(client.highlight('const c = 3', 'typescript'), /unavailable/)
+  assert.equal(created, 1, 'a latched failure never constructs another worker')
+  client.dispose()
+})
+
+test('worker client: a throwing factory rejects without any synchronous fallback and is not retried', async () => {
+  let attempts = 0
+  const client = createHighlightWorkerClient(() => {
+    attempts++
+    throw new Error('Web Worker unavailable')
+  })
+  await assert.rejects(client.highlight('const a = 1', 'typescript'), /unavailable/)
+  await assert.rejects(client.highlight('const a = 1', 'typescript'), /unavailable/)
+  assert.equal(attempts, 1, 'startup failure latches: plain display, no per-block retries')
+  client.dispose()
+})
+
+test('main-thread highlightCode rejects when no Worker exists (Node) instead of converting synchronously', async () => {
+  assert.equal(typeof Worker, 'undefined', 'test premise: Node has no global Worker')
+  await assert.rejects(highlightCode('const a = 1', 'typescript'), /Worker/)
+})
+
+// #144: chunked application planning. Splitting happens on the
+// worker's whole-block HTML at shiki line boundaries, so syntax
+// spanning lines (template literals, block comments), empty lines
+// and a trailing newline keep their exact places, and the chunk
+// texts reassemble to the precise code (what selection/copy sees).
+test('highlighted HTML splits at line boundaries with context, empty lines and exact text intact', async () => {
+  const code = [
+    'const text = `first',
+    'second ${value} third`;',
+    '/* block',
+    'still comment */',
+    '',
+    'const after = 1;',
+    ''
+  ].join('\n')
+  const html = await highlightCodeWithShiki(code, 'typescript')
+  const parts = splitHighlightedHtml(html)
+  assert.ok(parts, 'shiki shape recognized')
+  assert.equal(parts.lines.length, code.split('\n').length)
+  assert.ok(
+    parts.lines.every((line) => line.startsWith('<span class="line"')),
+    'every part is one complete line span'
+  )
+  assert.equal(parts.lines[4], '<span class="line"></span>', 'empty line preserved')
+  assert.equal(
+    parts.lines[6],
+    '<span class="line"></span>',
+    'trailing newline keeps its empty last line'
+  )
+  assert.ok(
+    parts.lines[2].includes('6A737D') && parts.lines[3].includes('6A737D'),
+    'block-comment context colors both lines identically'
+  )
+  assert.ok(
+    parts.lines[1].includes('--shiki-light') && parts.lines[1].includes('--shiki-dark'),
+    'multi-line template token keeps dual-theme variables on its second line'
+  )
+
+  const plan = planHighlightedChunks(html, code, { minLines: 3, linesPerChunk: 2 })
+  assert.ok(plan)
+  assert.equal(plan.chunks.length, Math.ceil(code.split('\n').length / 2))
+  assert.equal(plan.totalLines, code.split('\n').length)
+  const rejoined = plan.chunks.map(htmlToText).join('\n')
+  assert.equal(rejoined, code, 'chunk texts reassemble to the exact code')
+  for (const chunk of plan.chunks) {
+    assert.ok(chunk.startsWith('<pre'), 'each slice is a complete pre fragment')
+    assert.ok(chunk.endsWith('</code></pre>'), 'each slice is closed')
+  }
+
+  assert.equal(
+    planHighlightedChunks(html, code),
+    null,
+    'below the default line threshold the block renders whole'
+  )
+  assert.equal(
+    planHighlightedChunks(html, code + '\nconst extra = 2;'),
+    null,
+    'a line-count mismatch falls back to whole rendering'
+  )
+  assert.equal(splitHighlightedHtml('<pre>not shiki</pre>'), null)
+  assert.equal(HIGHLIGHT_CHUNK_MIN_LINES, 120)
+  assert.equal(HIGHLIGHT_CHUNK_LINES, 40)
 })

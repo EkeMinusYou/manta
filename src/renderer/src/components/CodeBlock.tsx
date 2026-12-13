@@ -1,10 +1,15 @@
 import { t } from '../lib/i18n'
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
-import { highlightCode, normalizeLanguage } from '../lib/syntax-highlight'
+import {
+  highlightCode,
+  normalizeLanguage,
+  planHighlightedChunks
+} from '../lib/syntax-highlight'
 import {
   createCodeHighlightGate,
   peekCodeHighlight,
+  sharedUserInputActivity,
   type CodeHighlightGate
 } from '../lib/code-block-highlight'
 
@@ -12,8 +17,9 @@ import {
  * A fenced code block in an assistant reply (batch F, Orca's
  * NativeChatCodeBlock): a header strip with the language and a copy
  * button over the highlighted code. Highlighting is async (shiki
- * loads lazily); the block shows plain code until its highlight
- * lands, and stays plain for languages Manta does not bundle.
+ * init/conversion run in a Web Worker, #144); the block shows plain
+ * code until its highlight lands, and stays plain if the worker is
+ * unavailable — never a synchronous main-thread conversion.
  *
  * Streaming (#126): while the reply is still arriving, `code`
  * changes on every chunk and a whole-block shiki pass costs
@@ -29,6 +35,16 @@ import {
  * so generated code stays readable (and the copy button always
  * copies the latest text) until the settled block colors in its
  * theme/language.
+ *
+ * Input priority + chunked application (#144): the gate defers
+ * starting a flight and applying its result while the owner is
+ * typing or composing (see code-block-highlight). A long finished
+ * block is then applied in line slices (planHighlightedChunks):
+ * each frame one more `<pre>` fragment replaces the matching
+ * plain tail lines, yielding between slices and pausing while
+ * input is active. The plain tail keeps every line visible at
+ * full height throughout, so selection, scroll position and the
+ * copy button (always props.code) never observe a partial block.
  */
 export function CodeBlock(props: {
   code: string
@@ -51,6 +67,28 @@ export function CodeBlock(props: {
     settled && settled.code === props.code && settled.lang === lang
       ? settled.html
       : null
+
+  // Long blocks apply progressively: the plan is derived during
+  // render (a string split of the finished HTML), so the first
+  // paint after `html` arrives is already the chunked container
+  // with the plain tail — never a one-shot full insertion.
+  const chunkPlan = useMemo(
+    () => (html ? planHighlightedChunks(html, props.code) : null),
+    [html, props.code]
+  )
+  const [chunkProgress, setChunkProgress] = useState<{
+    code: string
+    lang: string | null
+    html: string
+    done: number
+  } | null>(null)
+  const chunkDone =
+    chunkProgress &&
+    chunkProgress.code === props.code &&
+    chunkProgress.lang === lang &&
+    chunkProgress.html === html
+      ? chunkProgress.done
+      : 0
 
   // One persistent gate per mounted block, so its seen-changing
   // history (and any in-flight/queued flight) survives code
@@ -88,6 +126,58 @@ export function CodeBlock(props: {
     gate?.update(props.code, lang)
   }, [gate, props.code, lang])
 
+  // Advance the chunked application one slice per frame, pausing
+  // while the owner is entering text (the plain tail stays fully
+  // readable in the meantime). Cleanup cancels pending work, so a
+  // superseded html/code never receives a late slice.
+  useEffect(() => {
+    if (!html || !chunkPlan) return
+    let done = chunkDone
+    if (done >= chunkPlan.chunks.length) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let frameId: number | null = null
+    const clearScheduled = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId)
+        frameId = null
+      }
+    }
+    const advance = (): void => {
+      if (cancelled) return
+      done++
+      setChunkProgress({ code: props.code, lang, html, done })
+      if (done < chunkPlan.chunks.length) step()
+    }
+    const step = (): void => {
+      if (cancelled) return
+      if (sharedUserInputActivity().isActive()) {
+        timer = setTimeout(step, 120)
+        return
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        frameId = requestAnimationFrame(() => {
+          frameId = null
+          advance()
+        })
+      } else {
+        timer = setTimeout(advance, 16)
+      }
+    }
+    step()
+    return () => {
+      cancelled = true
+      clearScheduled()
+    }
+    // chunkDone is read once at effect start; `done` tracks progress
+    // in the closure and html/plan identity restarts it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [html, chunkPlan, props.code, lang])
+
   const copy = (): void => {
     void navigator.clipboard
       .writeText(props.code)
@@ -97,6 +187,9 @@ export function CodeBlock(props: {
       })
       .catch(() => undefined)
   }
+
+  const bodyClassName =
+    'code-block-body overflow-x-auto p-2.5 font-mono text-chat-code leading-relaxed [&_pre]:bg-transparent'
 
   return (
     <div className="code-block my-2 overflow-hidden rounded-lg border border-chat-code-border bg-chat-code-surface">
@@ -115,10 +208,31 @@ export function CodeBlock(props: {
         </button>
       </div>
       {html ? (
-        <div
-          className="code-block-body overflow-x-auto p-2.5 font-mono text-chat-code leading-relaxed [&_pre]:bg-transparent"
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
+        chunkPlan ? (
+          <div className={bodyClassName}>
+            {chunkPlan.chunks.slice(0, chunkDone).map((chunk, index) => (
+              <Fragment key={index}>
+                <div dangerouslySetInnerHTML={{ __html: chunk }} />
+                {index + 1 < chunkPlan.chunks.length ? '\n' : null}
+              </Fragment>
+            ))}
+            {chunkDone < chunkPlan.chunks.length ? (
+              <pre className="overflow-x-auto font-mono text-chat-code leading-relaxed text-chat-code-foreground">
+                <code>
+                  {props.code
+                    .split('\n')
+                    .slice(chunkDone * chunkPlan.linesPerChunk)
+                    .join('\n')}
+                </code>
+              </pre>
+            ) : null}
+          </div>
+        ) : (
+          <div
+            className={bodyClassName}
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        )
       ) : (
         <pre className="overflow-x-auto p-2.5 font-mono text-chat-code leading-relaxed text-chat-code-foreground">
           <code>{props.code}</code>
