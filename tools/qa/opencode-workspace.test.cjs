@@ -65,7 +65,7 @@ test('unsafe files are refused on access without downgrading the workspace',t=>{
   assert.equal(fs.readFileSync(join(dir,'private'),'utf8'),'dummy')
 })
 
-test('post-verification hardlink and secret-content additions refuse later direct shells',
+test('post-verification hardlinks switch to the checked copy; ordinary-name secret-like content is the agent\'s call',
  {skip:process.env.MANTA_TEST_SEATBELT!=='1',timeout:60000}, async t=>{
   const {dir,root}=fixture(t)
   fs.writeFileSync(join(root,'note.txt'),'hello\n')
@@ -81,23 +81,40 @@ test('post-verification hardlink and secret-content additions refuse later direc
   assert.ok(!r.isError,r.content[0].text)
   assert.match(r.content[0].text,/hello/)
   // The host then plants, outside any tool call: a hardlink to an
-  // external file, an ordinary-name secret-content file, and an
-  // in-place replacement of the file already read successfully.
+  // external file, an ordinary-name file holding dummy secret-like
+  // content, and an in-place replacement of the file already read.
+  const dummy='ghp_'+'X'.repeat(29)
   fs.linkSync(outside,join(root,'alias'))
-  fs.writeFileSync(join(root,'leak.txt'),'ghp_'+'X'.repeat(29)+'\n')
+  fs.writeFileSync(join(root,'leak.txt'),dummy+'\n')
   fs.writeFileSync(join(root,'note.txt'),'ghp_'+'Y'.repeat(29)+'\n')
-  // Later commands in the same MCP process must re-verify, switch
-  // to the checked copy, and refuse all of them — including a
-  // write through the hardlink, which must not reach outside.
-  for(const command of ['cat alias','cat leak.txt','cat note.txt','echo pwned > alias']){
+  // The hardlink makes the tree unverifiable for direct execution,
+  // so later commands switch to the checked copy and still refuse
+  // the alias link itself.
+  r=await s.call('shell',{command:'cat alias'})
+  assert.equal(r.isError,true,r.content[0].text)
+  assert.doesNotMatch(r.content[0].text,/outside-secret/)
+  // But contents are no longer judged: the dummy secret-like files
+  // under ordinary names stay readable in the copy, exactly as the
+  // agent's judgement decides. (Dummy fixture text only.)
+  for(const command of ['cat leak.txt','cat note.txt']){
     r=await s.call('shell',{command})
-    assert.equal(r.isError,true,command+': '+r.content[0].text)
-    assert.doesNotMatch(r.content[0].text,/ghp_|outside-secret|pwned/)
+    assert.ok(!r.isError,command+': '+r.content[0].text)
+    assert.match(r.content[0].text,/ghp_/)
   }
-  assert.equal(fs.readFileSync(outside,'utf8'),'outside-secret\n')
-  // The trusted read tool keeps refusing the same paths.
-  r=await s.call('read',{path:'leak.txt'})
+  // The trusted read tool refuses the link but not the contents.
+  r=await s.call('read',{path:'alias'})
   assert.equal(r.isError,true)
+  // A shell write to the alias name is created in the copy view,
+  // but publishing it back is refused because the root entry still
+  // exists as the hardlink (O_EXCL create): the outside file is
+  // never reached through the link the copy stage refused to stage.
+  r=await s.call('shell',{command:'echo pwned > alias'})
+  assert.equal(r.isError,true,r.content[0].text)
+  assert.equal(fs.readFileSync(outside,'utf8'),'outside-secret\n')
+  assert.equal(fs.lstatSync(join(root,'alias')).ino,fs.lstatSync(outside).ino)
+  r=await s.call('read',{path:'leak.txt'})
+  assert.ok(!r.isError,r.content[0].text)
+  assert.match(r.content[0].text,/ghp_/)
 })
 
 test('external read-only directories validate fail-closed', t=>{
@@ -208,13 +225,21 @@ test('Workspace isolated read/list/glob/grep have zero permission requests, exte
     ['read',{path:join(path,'note.md')}],['list',{path}],
     ['glob',{pattern:'*.md',path}],['grep',{pattern:marker,path}]
   ])
+  // Dummy secret-like content under an ordinary name (plain.txt) is
+  // no longer refused by the read tools or the shell in the root:
+  // contents are the agent's judgement. What stays blocked is
+  // everything outside the granted roots, links, and name-protected
+  // paths (.env) — including shell access to the external root.
   const blocked=[['read',{path:outside}],['read',{path:join(ext,'link')}],
-    ['read',{path:join(ext,'plain.txt')}],['read',{path:join(root,'.env')}],
+    ['read',{path:join(root,'.env')}],
     ['shell',{command:'cat "'+join(ext,'link')+'"'}],
     ['shell',{command:'cat "'+join(ext,'plain.txt')+'"'}],
     ['shell',{command:'cat "'+join(ext,'.env')+'"'}],
     ['shell',{command:'ln "'+join(ext,'note.md')+'" copy'}]]
-  const requests=[...reads,...blocked].map(([name,a],id)=>JSON.stringify({jsonrpc:'2.0',id,
+  const agentJudged=[['read',{path:join(root,'plain.txt')}],
+    ['read',{path:join(ext,'plain.txt')}],
+    ['shell',{command:'cat plain.txt'}]]
+  const requests=[...reads,...agentJudged,...blocked].map(([name,a],id)=>JSON.stringify({jsonrpc:'2.0',id,
     method:'tools/call',params:{name,arguments:a}}))
   const result=spawnSync(exe,args,{cwd:w.cwd,env:{},input:requests.join('\n')+'\n',encoding:'utf8',timeout:15000})
   assert.equal(result.status,0,result.stderr)
@@ -222,7 +247,8 @@ test('Workspace isolated read/list/glob/grep have zero permission requests, exte
   assert.equal(messages.filter(m=>m.method==='session/request_permission').length,0)
   assert.equal(messages.length,requests.length)
   for (const [id,{result:r}] of messages.entries()) {
-    if (id>=reads.length) { assert.equal(r.isError,true,'protected request '+id); continue }
+    if (id>=reads.length+agentJudged.length) { assert.equal(r.isError,true,'protected request '+id); continue }
+    if (id>=reads.length) { assert.ok(!r.isError,'agent-judged request '+id+': '+r.content[0].text); assert.match(r.content[0].text,/ghp_/); continue }
     const [name]=reads[id]
     assert.deepEqual(config.permissions.filter(p=>p.action==='workspace_'+name),
       [{action:'workspace_'+name,resource:'*',effect:'allow'}])
@@ -276,11 +302,19 @@ test('Workspace permits dependency code only at exact root paths and stays offli
   assert.equal(output.length,requests.length)
   for(const row of output.slice(0,2))assert.match(row.content[0].text,/fixture-code/)
   assert.match(output[2].content[0].text,/\d+\.\d+\.\d+/)
-  // §104 addendum: secret content in the root index.mjs and the
-  // symlink to the external tree make direct execution unsafe, so
-  // the shell uses the checked copy and refuses them; the exact
-  // allowlisted dependency code above stays readable.
-  for(const [id,row] of output.slice(3).entries())assert.equal(row.isError,true,'blocked request '+id)
+  // The exact allowlisted dependency code above stays readable.
+  // Dummy secret-like content in the root index.mjs is no longer
+  // refused (contents are the agent's judgement), while the
+  // name-protected password.json, the external copy of the
+  // allowlisted path, and the symlink to the external tree stay
+  // refused. The symlink also makes direct execution unsafe, so
+  // the shell uses the checked copy, which never stages it.
+  const rest=output.slice(3)
+  assert.equal(rest[0].isError,true,'external allowlisted path read')
+  assert.equal(rest[1].isError,true,'external allowlisted path shell')
+  assert.match(rest[2].content[0].text,/ghp_/,'root index.mjs read is agent-judged')
+  assert.match(rest[3].content[0].text,/ghp_/,'root index.mjs shell is agent-judged')
+  for(const [i,row] of rest.slice(4).entries())assert.equal(row.isError,true,'blocked request '+(i+4))
   const [network]=invoke(w,[['shell',{command:'node -e "require(\'net\').connect(1,\'127.0.0.1\')"'}]])
   assert.equal(network.isError,true)
   assert.match(network.content[0].text,/EPERM|Operation not permitted/)
@@ -308,16 +342,21 @@ test('128, 129 and 4096 protected entries do not change launch grants, even with
     const bytes=w.env.OPENCODE_CONFIG_CONTENT.length
     length??=bytes
     assert.equal(bytes,length)
-    const [first,second,...bad]=invoke(w,[
+    const [first,second,...rest]=invoke(w,[
       ...[root,ext].map(path=>['read',{path:join(path,'safe {1}.txt')}]),
       ...[root,ext].flatMap(path=>['password-{0}.txt','ordinary {1}.txt'].map(file=>['read',{path:join(path,file)}]))
     ])
     for(const row of [first,second])assert.equal(row.content[0].text,'readable')
-    for(const row of bad)assert.equal(row.isError,true)
+    // Name-protected password-{0}.txt stays refused in both roots;
+    // ordinary {1}.txt holds only dummy secret-like text, which is
+    // now the agent's judgement, so it reads back in both roots.
+    const [pwRoot,ordRoot,pwExt,ordExt]=rest
+    for(const row of [pwRoot,pwExt])assert.equal(row.isError,true)
+    for(const row of [ordRoot,ordExt])assert.match(row.content[0].text,/ghp_/)
   }
 })
 
-test('post-launch replacements, secret data, symlinks and Git metadata stay outside the shell',
+test('post-launch replacements, symlinks and protected names stay outside the shell; ordinary-name content is agent-judged',
  {skip:process.env.MANTA_TEST_SEATBELT!=='1'},t=>{
   const {root,dir}=fixture(t),ext=join(dir,'ext')
   fs.mkdirSync(ext)
@@ -328,24 +367,38 @@ test('post-launch replacements, secret data, symlinks and Git metadata stay outs
   const w=goWorkspace(root,null,undefined,new Map(),[ext])
   t.after(w.close)
   assert.ok(w.available,w.reason)
+  const dummy='ghp_'+'X'.repeat(32)
   for(const path of [root,ext]){
-    fs.writeFileSync(join(path,'change'),'ghp_'+'X'.repeat(32))
+    fs.writeFileSync(join(path,'change'),dummy)
     fs.symlinkSync(join(path,'visible'),join(path,'link'))
     fs.linkSync(join(path,'visible'),join(path,'alias'))
     fs.writeFileSync(join(path,'.git'),'dummy')
     fs.writeFileSync(join(path,'key.PEM'),'dummy')
   }
-  const blocked=[root,ext].flatMap(path=>['alias','link','change','.git','key.PEM'].map(file=>['read',{path:join(path,file)}]))
-  // §104 addendum: hardlinks, a symlink, secret content and an
-  // upper-case secret extension make direct execution unsafe, so
-  // the shell runs in the checked copy where every one of these
-  // stays refused without widening any grant.
-  blocked.push(...['cat alias','cat link','cat change','cat key.PEM','cat .git','cat "'+join(ext,'visible')+'"',
-    'echo bad > change','echo bad > alias','ln -s ../outside link2','ln visible alias2'].map(command=>['shell',{command}]))
-  for(const row of invoke(w,blocked)){
-    assert.equal(row.isError,true,row.content[0].text)
-    assert.doesNotMatch(row.content[0].text,/ghp_/)
+  // Links and name-protected paths stay refused by the read tools
+  // in both roots. The in-place replaced ordinary-name file holds
+  // only dummy secret-like text and now reads back: contents are
+  // the agent's judgement, not a host refusal.
+  const reads=invoke(w,[root,ext].flatMap(path=>['alias','link','.git','key.PEM','change'].map(file=>['read',{path:join(path,file)}])))
+  for(const [i,row] of reads.entries()){
+    if(i%5===4){ assert.ok(!row.isError,row.content[0].text); assert.match(row.content[0].text,/ghp_/) }
+    else assert.equal(row.isError,true,row.content[0].text)
   }
+  // Hardlinks, a symlink and an upper-case protected extension make
+  // direct execution unsafe, so the shell runs in the checked copy:
+  // links and name-protected paths stay refused there without
+  // widening any grant, while the ordinary-name file is staged and
+  // its dummy contents are the agent's to read or overwrite.
+  const shells=invoke(w,['cat alias','cat link','cat key.PEM','cat .git','cat "'+join(ext,'visible')+'"',
+    'ln -s ../outside link2','ln visible alias2','cat change','echo bad > change']
+    .map(command=>['shell',{command}]))
+  for(const [i,row] of shells.entries()){
+    if(i<7)assert.equal(row.isError,true,'shell '+i+': '+row.content[0].text)
+  }
+  assert.match(shells[7].content[0].text,/ghp_/)
+  assert.ok(!shells[8].isError,shells[8].content[0].text)
+  assert.equal(fs.readFileSync(join(root,'change'),'utf8'),'bad\n')
+  assert.equal(fs.readFileSync(join(ext,'change'),'utf8'),dummy)
   assert.equal(fs.readFileSync(join(root,'visible'),'utf8'),'hello')
   for(const path of [root,ext]){
     fs.renameSync(path,path+'.previous')

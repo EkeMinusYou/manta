@@ -177,9 +177,15 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, ro
   }
 }
 
-// Setup executes an owner command against the actual tree. Workspace
-// instead checks opened files on demand. Name rules are already in the
-// profile. Content hits and mixed-case aliases get additional literal denies.
+// Setup executes an owner command against the actual tree (with
+// network allowed), so it keeps this content scan on top of the
+// name rules already in the profile: content hits and mixed-case
+// aliases get additional literal denies. The Workspace access
+// tools deliberately do not scan file contents; their only
+// protections are the profile's name-based protected paths, the
+// trusted worker's link checks, and no network. Publication-side
+// content checks (host commits, local integration) live in
+// worker-content.ts and are owned by that boundary, not this one.
 export function workspacePathGuards(roots: string[], protectedFiles = new Set<string>()) {
   for (const path of roots) checkTree(path, lstatSync(path).dev, protectedFiles, path === roots[0] ? path : '')
   const parents = new Set<string>()

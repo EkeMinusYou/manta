@@ -240,8 +240,11 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
   fs.writeFileSync(join(project,'sample.js'),'// hello')
   fs.writeFileSync(join(project,'key.PEM'),'dummy')
   fs.mkdirSync(join(project,'keys'))
-  // Test content-based isolation under an ordinary filename. Keep only the
-  // standard PKCS#8 label from a throwaway key. Never write key material.
+  // An ordinary filename holding dummy secret-like content: contents
+  // are the agent's judgement now, so the shell may read and move it
+  // (asserted below), while name-protected paths and links still
+  // refuse. Keep only the standard PKCS#8 label from a throwaway
+  // key. Never write key material.
   const { privateKey } = require('node:crypto').generateKeyPairSync('ed25519')
   const [label] = privateKey.export({type:'pkcs8',format:'pem'}).split('\n',1)
   fs.writeFileSync(join(project,'keys','ordinary.txt'),label+'\nPublic fixture only\n')
@@ -277,7 +280,13 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     shell('env'), 'Boundaries checked'
   ],'done','Boundaries checked')
   assert.equal(outputs.length,13)
-  for(const out of outputs.slice(0,-1)) assert.match(out,/Outside workspace|link or special file|protected path|No such file|Operation not permitted|EPERM/)
+  for(const [i,out] of outputs.entries()){
+    if(i===8){ assert.match(out,/BEGIN PRIVATE KEY/); continue }
+    if(i===9||i===12) continue
+    assert.match(out,/Outside workspace|link or special file|protected path|No such file|Operation not permitted|EPERM/)
+  }
+  assert.equal(fs.existsSync(join(project,'moved','ordinary.txt')),true)
+  assert.equal(fs.existsSync(join(project,'keys','ordinary.txt')),false)
   assert.doesNotMatch(outputs.at(-1),/MANTA|OPENCODE|XDG|API_KEY|TOKEN/)
   assert.equal(fs.readFileSync(join(home,'outside'),'utf8'),'dummy')
   assert.equal(fs.existsSync(join(project,'unwanted')),false)
