@@ -9,7 +9,7 @@ import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, g
 import { t } from './i18n'
 import {
   checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
-  offerWorkerChanges,
+  offerWorkerChanges, offerWorkRecorder,
   verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance,
   workerTreeOwnershipOk
 } from './worker-git'
@@ -332,6 +332,13 @@ export interface DispatchRecord {
   /** The dispatch this one retries (worker-start --retry-of, batch K). */
   retryOf?: string
   /**
+   * The worker's immediately preceding task when this record was
+   * created (#146): stamped in beginTask before `latestTaskId` moves
+   * to this record, so the previous-task work carry-over can tell a
+   * direct follow-up from an older, unrelated task's remains.
+   */
+  previousTaskId?: string
+  /**
    * The item this dispatch started for (batch #113): stamped when a
    * gate-held start's parked number is consumed at its first task.
    * The durable link itself is the item's `dispatch:<id>` link; this
@@ -551,6 +558,37 @@ export interface WorkerReuseInfo {
  * cause (expired transcript/thread/conversation, provider-side
  * replacement, …) is not recorded — displays must not assert it.
  */
+/**
+ * The item (案件) number a dispatch belongs to, for previous-task work
+ * carry-over identity (#146): the record's own stamp first (a gate-held
+ * start's parked number), then the items ledger's dispatch link for
+ * this record. Null when no item is resolved — carry-over then falls
+ * back to task lineage (previous task / retry-of) in worker-git.ts.
+ * A corrupt ledger reads as unresolved, never as a wrong item.
+ */
+function dispatchItemNumber(
+  bot: BotDefinition, record: DispatchRecord, worker: WorkerInstance
+): { number: number | null; ambiguous: boolean } {
+  if (record.itemNumber) return { number: record.itemNumber, ambiguous: false }
+  if (worker.pendingItemNumber) return { number: worker.pendingItemNumber, ambiguous: false }
+  try {
+    const items = readCleanupItems(bot)
+    const matches = new Set<number>()
+    for (const item of items ?? []) {
+      if (item.links.some(link => link.kind === 'dispatch' && link.ref === record.id)) {
+        matches.add(item.number)
+      }
+    }
+    // Several items linking this dispatch is ambiguity, not a first
+    // match: never guess an item (carry-over then requires explicit
+    // lineage evidence without an item claim — see worker-git.ts).
+    if (matches.size === 1) return { number: [...matches][0]!, ambiguous: false }
+    return { number: null, ambiguous: matches.size > 1 }
+  } catch {
+    return { number: null, ambiguous: false }
+  }
+}
+
 export function sessionContextOutcome(
   plannedSessionId: string | undefined,
   actualSessionId: string | undefined
@@ -4477,6 +4515,7 @@ export class WorkerManager {
       } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(worker.pendingItemNumber ? { itemNumber: worker.pendingItemNumber } : {}),
+      ...(worker.latestTaskId ? { previousTaskId: worker.latestTaskId } : {}),
       // The planned resume (#116): the stored handle this run will
       // offer the provider. Host tasks run no agent, so they plan
       // nothing. A fresh worker (start / retry-of) has no handle, so
@@ -4622,6 +4661,7 @@ export class WorkerManager {
     const { control } = run
     let occupied: string | undefined
     let pullRequestEndpoint: PullRequestEndpoint | undefined
+    let workRecorder: { recordWork(): Promise<boolean> } | undefined
     try {
       // A follow-up, gate or restart can outlive the original binding.
       const project = this.resolveProject(bot, undefined)
@@ -4803,6 +4843,19 @@ export class WorkerManager {
             worker: worker.workerName, id: worker.id, branch: record.branch, workdir: record.workdir,
             child: worker.placement === 'new-child',
             ...(treeId ? { treeId } : {}),
+            // Carry-over identity (#146): this task, its item, its
+            // predecessor and its continuation lineage, all from the
+            // host's own records — never from the worker's wording.
+            taskId: record.id,
+            // A getter, not a snapshot: the dispatch->item link is
+            // written just after this dispatch starts (send/start
+            // linking), so each read — adoption at ticket creation,
+            // recording at settle — resolves the item as of that
+            // moment instead of freezing a possibly-too-early miss.
+            get itemNumber() { return dispatchItemNumber(bot, record, worker).number },
+            get itemAmbiguous() { return dispatchItemNumber(bot, record, worker).ambiguous },
+            ...(record.previousTaskId ? { previousTaskId: record.previousTaskId } : {}),
+            lineageTaskIds: [record.retryOf, record.parentTaskId].filter(Boolean) as string[],
             secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)
           }
         : undefined
@@ -4814,6 +4867,14 @@ export class WorkerManager {
             worker.localCommitTaskId = record.id
           })
         : undefined
+      // A manualResume continuation gets no commit/PR ticket (its click
+      // must not replay the source task's host authorization), but its
+      // settle still records its own work for the next task (#146):
+      // recording is bookkeeping, not a host operation.
+      workRecorder = ticket ?? (scope && !integration && !diffHandoff && record.manualResume &&
+        typeof offerWorkRecorder === 'function'
+        ? await offerWorkRecorder(scope)
+        : undefined)
       if (control.interrupted) throw new Error('Worker interrupted.')
       const prompts = this.promptChannel(bot, worker, record, run)
       // Pull requests (#105): only the isolated Go workspace reaches
@@ -4855,7 +4916,8 @@ export class WorkerManager {
             '(optional title, body, draft, and an optional exact files list — never a repository, branch or base). ' +
             'The host verifies this task, the repository, this dedicated branch and the eligible changes, commits if needed, ' +
             'pushes only this dedicated branch (never main, never force) and creates the PR with gh, returning structured JSON with the URL. ' +
-            'Credentials stay on the host: never run git push or gh yourself for this. Calling the tool is the request — there is no confirmation card, so call it only when a PR is actually wanted.'
+            'Credentials stay on the host: never run git push or gh yourself for this. Calling the tool is the request — there is no confirmation card, so call it only when a PR is actually wanted. ' +
+            'Uncommitted work the host recorded from this tree\'s previous task is included automatically while unchanged; the structured result lists any pre-existing files that were excluded instead.'
         }
       }
       if (control.interrupted) throw new Error('Worker interrupted.')
@@ -5069,6 +5131,13 @@ export class WorkerManager {
         pullRequestEndpoint = undefined
         await endpoint.close().catch(() => {})
       }
+      // Record this task's own uncommitted work for the next task on
+      // this dedicated tree (#146): done or failed, the settle is the
+      // moment the paths become the next task's adoptable baseline.
+      // Best effort by design — a failure only means the next task
+      // names those paths as excluded pre-existing changes instead
+      // of carrying them over; it never fails the settle itself.
+      if (workRecorder) await workRecorder.recordWork?.().catch(() => {})
       // A settle listener can immediately start a new, separately authorized request.
       if (integration) this.integrating.delete(worker.projectPath)
       if (diffHandoff) this.diffHandoffs.delete(worker.projectPath)
