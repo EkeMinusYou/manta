@@ -6019,6 +6019,17 @@ export class WorkerManager {
   ): DispatchRecord[] | null {
     const index = peekWorkerHistoryIndex(workerHistoryScope(botName))
     if (!index || !index.serveReady()) return null
+    // The index is stricter than the JSON reader (filename/id match,
+    // parseable createdAt): records the JSON scan accepts but the
+    // index tracks as corrupt would silently vanish here, retryOf
+    // included. Any corrupt row at all therefore sends decision
+    // reads back to the JSON scan — checked BEFORE the stat
+    // verification below, so a known-corrupt index costs no
+    // full-folder stat pass on its way to falling back.
+    // (verifySnapshotSync counts corrupt files as matching, which is
+    // why this gate lives here and not in the snapshot check.)
+    const corruptIds = index.corruptIds()
+    if (!corruptIds || corruptIds.length > 0) return null
     // Equivalence proof (#157 review): every file in the folder must
     // still match its indexed size+mtime, with no foreign records
     // skipped at build time. Directory mtime is NOT sufficient — it
@@ -6026,15 +6037,6 @@ export class WorkerManager {
     // and taskRecordsOf feeds send/resume/dedup decisions, not just
     // display. Any doubt falls back to the JSON scan in the caller.
     if (!index.verifySnapshotSync()) return null
-    // The index is stricter than the JSON reader (filename/id match,
-    // parseable createdAt): records the JSON scan accepts but the
-    // index tracks as corrupt would silently vanish here, retryOf
-    // included. Any corrupt row at all therefore sends decision
-    // reads back to the JSON scan. (verifySnapshotSync counts
-    // corrupt files as matching, which is why this gate lives here
-    // and not in the snapshot check.)
-    const corruptIds = index.corruptIds()
-    if (!corruptIds || corruptIds.length > 0) return null
     const rows = index.listMetadata({ workerId })
     if (!rows) return null
     // Collect retryOf values locally first: the caller's set is only

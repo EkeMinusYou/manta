@@ -1,17 +1,25 @@
 // node --test tools/qa/worker-history-readpath.test.mjs
 //
 // #157 read-path connection: WorkerManager.taskRecordsOf serving
-// from the worker-history index only behind a stat-verified
-// snapshot, and falling back to the JSON scan otherwise (including
-// same-size in-place overwrites, which directory mtime cannot see).
+// from the worker-history index only behind a stat-verified,
+// corrupt-free snapshot, and falling back to the JSON scan
+// otherwise. Cases are staged so each exercises exactly one path:
+//   1. clean 2000-record folder -> index path (100 JSON reads)
+//   2. same-size in-place overwrite -> stat verification fails
+//   3. lenient-JSON records the index tracks corrupt -> corrupt
+//      gate falls back before any stat verification
+//   4. unparseable files added -> same gate, verify never called
+//   5. foreign record -> fallback, result unchanged via JSON
+// Path proofs are read counts (bundle seam counts readRecordFile
+// calls), verify-call counts, and direct taskRecordsFromIndex
+// null/non-null — timings are median diagnostics, never asserted.
 //
 // Bundle seams mirror worker-reuse.test.mjs (in-memory bot ledger,
-// in-memory journal, electron stub) plus: the index scope points at
-// an in-memory database, the refresh throttle is disabled, and the
-// index registry accessors are re-exported so the test can drive
-// builds deterministically. Production code is untouched.
+// in-memory journal, electron stub) plus: in-memory index scope,
+// refresh throttle disabled, readRecordFile counter, and index
+// registry re-exports so the test can drive builds deterministically.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { rolldown } from 'rolldown'
@@ -27,6 +35,9 @@ after(() => {
 
 globalThis.__mantaTestBots = new Map()
 globalThis.__mantaTestJournal = []
+globalThis.__mantaReadCount = 0
+const resetReads = () => { globalThis.__mantaReadCount = 0 }
+const readCount = () => globalThis.__mantaReadCount
 
 function spliceSpan(source, startMarker, replacement) {
   const start = source.indexOf(startMarker)
@@ -84,19 +95,24 @@ function testSeams() {
         )
       }
       if (id.endsWith('/src/main/worker-history-index.ts')) {
-        // Disable the 30s refresh throttle so scheduled refreshes
-        // land inside the test windows (production value untouched).
         const code = readFileSync(id, 'utf8')
         const marker = 'const REFRESH_THROTTLE_MS = 30_000'
         assert.ok(code.includes(marker), 'throttle seam: unexpected REFRESH_THROTTLE_MS')
         return code.replace(marker, 'const REFRESH_THROTTLE_MS = 0')
       }
       if (id.endsWith('/src/main/workers.ts')) {
-        const code = readFileSync(id, 'utf8')
+        let code = readFileSync(id, 'utf8')
         const marker = 'WorkerHistoryIndex.indexPathForBotDir(botDir(botName))'
         assert.ok(code.includes(marker), 'index-path seam: unexpected workerHistoryScope shape')
+        code = code.replace(marker, "':memory:'")
+        const readMarker = "const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))"
+        assert.equal(code.split(readMarker).length - 1, 1, 'read-count seam: marker not unique')
+        code = code.replace(
+          readMarker,
+          `globalThis.__mantaReadCount = ((globalThis.__mantaReadCount ?? 0) + 1)\n    ${readMarker}`
+        )
         return (
-          code.replace(marker, "':memory:'") +
+          code +
           "\nexport { getWorkerHistoryIndex, peekWorkerHistoryIndex } from './worker-history-index'\n"
         )
       }
@@ -163,11 +179,11 @@ function dispatchRecord(i) {
     ...(i % 50 === 49 ? { retryOf: `w-${i - 1}` } : {})
   }
 }
+// Clean fixture only: corrupt/foreign/lenient cases are staged in
+// later tests so each path is proven in isolation.
 for (let i = 0; i < TOTAL; i++) {
   writeFileSync(join(dispatchesDir, `w-${i}.json`), JSON.stringify(dispatchRecord(i)))
 }
-writeFileSync(join(dispatchesDir, 'corrupt-a.json'), '{broken')
-writeFileSync(join(dispatchesDir, 'corrupt-b.json'), 'also broken')
 writeFileSync(join(folder, 'workers', 'wk-7.json'), JSON.stringify({
   id: 'wk-7', botId: 'bot-hist', botName: BOT, workerName: 'worker-7',
   agent: 'codex', account: 'demo', projectPath: project, projectName: BOT,
@@ -184,37 +200,74 @@ const indexScope = {
   indexPath: ':memory:'
 }
 const index = getWorkerHistoryIndex(indexScope)
+let verifyCalls = 0
+const origVerify = index.verifySnapshotSync.bind(index)
+index.verifySnapshotSync = () => {
+  verifyCalls++
+  return origVerify()
+}
+const jsonFileCount = () =>
+  readdirSync(dispatchesDir).filter((n) => n.endsWith('.json')).length
 
-test('taskRecordsOf serves from the index behind stat verification, identical to the scan', async (t) => {
-  const retriesScan = new Set()
-  const scanStart = performance.now()
-  const scanRecords = manager.taskRecordsOf(BOT, 'wk-7', retriesScan)
-  const scanMs = performance.now() - scanStart
-  assert.equal(scanRecords.length, PER_WORKER)
-  // Not sealed yet: the index path must not have served.
+/** Background refresh ops drain asynchronously; measured calls must
+ * run against a settled index (no operation mid-apply). */
+async function waitSettled() {
+  for (let spins = 0; spins < 2000 && !index.serveReady(); spins++) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal(index.serveReady(), true, 'index never settled')
+}
+
+function medianOfFive(fn) {
+  const times = []
+  let result
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now()
+    result = fn()
+    times.push(performance.now() - start)
+  }
+  times.sort((a, b) => a - b)
+  return { result, medianMs: times[2] }
+}
+
+test('clean folder: index path serves with only the worker records read', async (t) => {
+  // JSON scan medians first (index not built yet, so taskRecordsOf
+  // necessarily takes the scan; it also schedules the build).
+  const scanRetries = new Set()
+  resetReads()
+  const scan = medianOfFive(() => manager.taskRecordsOf(BOT, 'wk-7', scanRetries))
+  assert.equal(scan.result.length, PER_WORKER)
+  // That loop read every file 5 times; isolate one measured call
+  // for the read-count assertion.
+  resetReads()
+  const scanOnce = manager.taskRecordsOf(BOT, 'wk-7', new Set())
+  assert.equal(readCount(), jsonFileCount())
+  assert.deepEqual(scanOnce, scan.result)
   assert.equal(index.verifySnapshotSync(), false)
 
   const built = await index.ensureBuilt()
   assert.equal(built.ok, true)
+  await waitSettled()
   assert.equal(index.verifySnapshotSync(), true)
+  assert.deepEqual(index.corruptIds(), [])
 
-  // Best of 3 for the index path: stat verification over 2000
-  // files is FS-latency sensitive (in this sandbox it can rival
-  // the scan itself; the equality assertions are the contract).
-  let indexRecords = null
-  let retriesIndex = new Set()
-  let indexMs = Infinity
-  for (let attempt = 0; attempt < 3; attempt++) {
-    retriesIndex = new Set()
-    const start = performance.now()
-    indexRecords = manager.taskRecordsOf(BOT, 'wk-7', retriesIndex)
-    indexMs = Math.min(indexMs, performance.now() - start)
-  }
+  verifyCalls = 0
+  resetReads()
+  const indexed = medianOfFive(() => manager.taskRecordsOf(BOT, 'wk-7', new Set()))
+  // One measured call's profile (the loop above ran 5): recount.
+  verifyCalls = 0
+  resetReads()
+  const retriesIndex = new Set()
+  const indexRecords = manager.taskRecordsOf(BOT, 'wk-7', retriesIndex)
+  assert.equal(readCount(), PER_WORKER)
+  assert.equal(verifyCalls, 1)
+  assert.deepEqual(indexRecords, scan.result)
+  assert.deepEqual([...retriesIndex].sort(), [...scanRetries].sort())
+  // Direct index-path probe: non-null on the clean snapshot.
+  assert.notEqual(manager.taskRecordsFromIndex(BOT, 'wk-7'), null)
 
-  assert.deepEqual(indexRecords, scanRecords)
-  assert.deepEqual([...retriesIndex].sort(), [...retriesScan].sort())
   t.diagnostic(
-    `records=${TOTAL} workers=${WORKERS} scan=${scanMs.toFixed(1)}ms index+verify(best-of-3)=${indexMs.toFixed(1)}ms`
+    `records=${TOTAL} workers=${WORKERS} scan-median=${scan.medianMs.toFixed(1)}ms index-median=${indexed.medianMs.toFixed(1)}ms (diagnostic only)`
   )
 
   const read = manager.readWorker(BOT, 'wk-7')
@@ -224,7 +277,6 @@ test('taskRecordsOf serves from the index behind stat verification, identical to
 })
 
 test('same-size in-place overwrite defeats directory mtime but not stat verification', async () => {
-  // w-49 carries retryOf 'w-48'; rewrite it same-length in place.
   const path = join(dispatchesDir, 'w-49.json')
   const before = statSync(path)
   const current = JSON.parse(readFileSync(path, 'utf8'))
@@ -235,10 +287,10 @@ test('same-size in-place overwrite defeats directory mtime but not stat verifica
   writeFileSync(path, bytes)
 
   assert.equal(index.verifySnapshotSync(), false)
+  assert.equal(manager.taskRecordsFromIndex(BOT, 'wk-7'), null)
   const retries = new Set()
   const records = manager.taskRecordsOf(BOT, 'wk-7', retries)
   assert.equal(records.length, PER_WORKER)
-  // Fallback scan sees the new value; a stale index would not.
   assert.ok(retries.has('w-99'))
   assert.ok(!retries.has('w-48'))
 
@@ -250,15 +302,7 @@ test('same-size in-place overwrite defeats directory mtime but not stat verifica
   assert.ok(retries2.has('w-99'))
 })
 
-test('records the JSON reader accepts but the index tracks corrupt still decide via JSON', async () => {
-  // The JSON reader (isDispatchRecord) is lenient: it accepts a
-  // record whose claimed id differs from its filename and one with
-  // an unparseable createdAt. The index is stricter and tracks both
-  // as corrupt — with retryOf values the index path cannot see.
-  // Decision reads must therefore fall back whenever corrupt rows
-  // exist, and must not mix index retryOf values into the caller's
-  // set on the way to falling back. A non-string botId is the
-  // mirror case: both readers reject it.
+test('lenient-JSON records the index tracks corrupt fall back before stat verification', async () => {
   const base = dispatchRecord(7)
   writeFileSync(
     join(dispatchesDir, 'mismatch-1.json'),
@@ -285,18 +329,55 @@ test('records the JSON reader accepts but the index tracks corrupt still decide 
 
   const built = await index.ensureBuilt()
   assert.equal(built.ok, true)
+  await waitSettled()
   const corrupt = index.corruptIds()
   assert.ok(corrupt.includes('mismatch-1'))
   assert.ok(corrupt.includes('baddate-1'))
   assert.ok(corrupt.includes('badbot-1'))
   // Snapshot verification alone would pass (corrupt files are
-  // counted); the decision path's corrupt gate is what falls back.
+  // counted); the decision path's corrupt gate must fire first.
   assert.equal(index.verifySnapshotSync(), true)
+
+  verifyCalls = 0
+  resetReads()
+  assert.equal(manager.taskRecordsFromIndex(BOT, 'wk-7'), null)
+  assert.equal(verifyCalls, 0)
+  assert.equal(readCount(), 0)
 
   const retries2 = new Set(['pre-existing'])
   const records2 = manager.taskRecordsOf(BOT, 'wk-7', retries2)
   assert.deepEqual(records2, scanRecords)
   assert.deepEqual([...retries2].sort(), [...retriesScan, 'pre-existing'].sort())
+})
+
+test('unparseable files: corrupt gate returns null without stat verification or reads', async () => {
+  writeFileSync(join(dispatchesDir, 'corrupt-a.json'), '{broken')
+  writeFileSync(join(dispatchesDir, 'corrupt-b.json'), 'also broken')
+  const built = await index.ensureBuilt()
+  assert.equal(built.ok, true)
+  await waitSettled()
+  assert.ok(index.corruptIds().includes('corrupt-a'))
+  assert.ok(index.corruptIds().includes('corrupt-b'))
+
+  verifyCalls = 0
+  resetReads()
+  assert.equal(manager.taskRecordsFromIndex(BOT, 'wk-7'), null)
+  assert.equal(verifyCalls, 0)
+  assert.equal(readCount(), 0)
+
+  // The JSON path result is unchanged and complete.
+  resetReads()
+  const retries = new Set()
+  const records = manager.taskRecordsOf(BOT, 'wk-7', retries)
+  assert.equal(readCount(), jsonFileCount())
+  const expectedIds = new Set()
+  for (let i = 0; i < TOTAL; i++) {
+    if (i % WORKERS === 7) expectedIds.add(`w-${i}`)
+  }
+  expectedIds.add('claimed-mismatch')
+  expectedIds.add('baddate-1')
+  assert.deepEqual(new Set(records.map((r) => r.id)), expectedIds)
+  assert.equal(records.length, PER_WORKER + 2)
 })
 
 test('a foreign record in the folder disables the index path but never the result', async () => {
@@ -320,10 +401,8 @@ test('a foreign record in the folder disables the index path but never the resul
   assert.equal(refreshed.ok, true)
   assert.equal(index.foreignCountAtBuild(), 1)
   assert.equal(index.verifySnapshotSync(), false)
+  assert.equal(manager.taskRecordsFromIndex(BOT, 'wk-7'), null)
 
-  // Even with the folder stat-verified against the index, the
-  // foreign record keeps the index path off: the scan's unfiltered
-  // retry collection could differ from the index's.
   const retries2 = new Set()
   const again = manager.taskRecordsOf(BOT, 'wk-7', retries2)
   assert.deepEqual(again, records)
