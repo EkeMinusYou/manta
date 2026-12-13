@@ -25066,7 +25066,11 @@ export default function App(): React.JSX.Element {
    * input was one; anything else starting with '/' is an agent
    * command and passes through as a normal message.
    */
-  const runHostCommand = async (name: string, args: string): Promise<boolean> => {
+  const runHostCommand = async (
+    name: string,
+    args: string,
+    attachments?: SessionAttachment[]
+  ): Promise<boolean> => {
     if (!current) return false
     const botName = current.name
     switch (name) {
@@ -25103,20 +25107,54 @@ export default function App(): React.JSX.Element {
         // tree — its own journal and session beside the home chat.
         // The view switches to it; any text after the command is
         // its first message in the empty conversation.
+        // #106: files staged in the home composer travel with the
+        // command — with the first message when there is text, or
+        // staged in the side composer when there is none — instead
+        // of being left behind in the home draft when the view
+        // switches.
         const firstText = args.trim()
+        const handoff = attachments ?? []
+        const stageSide = (chatId: string, staged: SessionAttachment[]): void => {
+          if (staged.length === 0) return
+          const key = `${botName}\n${chatId}`
+          setSideAttachments((prev) => ({
+            ...prev,
+            [key]: [...(prev[key] ?? []), ...staged]
+          }))
+        }
         void (async () => {
           const chatId = await handleCreateChat(botName, !firstText)
           if (!chatId) {
+            // The home staging is untouched, so nothing is lost.
             appendLocalSystem(botName, translate('サイド会話を開けませんでした。'))
             return
+          }
+          // The hand-off owns the staged files from here on; clear
+          // only the handed-over rows so anything staged in the
+          // home composer meanwhile stays put.
+          if (handoff.length > 0) {
+            const paths = new Set(handoff.map((entry) => entry.path))
+            setPendingAttachments((prev) => ({
+              ...prev,
+              [botName]: (prev[botName] ?? []).filter((entry) => !paths.has(entry.path))
+            }))
           }
           openChat(botName, chatId)
           if (firstText) {
             try {
-              await window.manta.sendChatMessage(botName, chatId, firstText)
+              await window.manta.sendChatMessage(
+                botName, chatId, firstText,
+                handoff.length > 0 ? handoff : undefined
+              )
             } catch {
-              // The chat is open; the owner can retry from its composer.
+              // The chat is open; keep the question and its files
+              // in its composer so the owner can send them again
+              // instead of losing the staged images.
+              setDraftFor(botDraftKey(botName, { kind: 'chat', id: chatId }), firstText)
+              stageSide(chatId, handoff)
             }
+          } else {
+            stageSide(chatId, handoff)
           }
         })()
         return true
@@ -25142,8 +25180,10 @@ export default function App(): React.JSX.Element {
     const queue = !(alternate && nativeFollowUp)
     const botName = current.name
     const atts = currentAttachments
-    // Host slash commands run locally; the draft and any picked
-    // files are consumed by the command, not sent as a message.
+    // Host slash commands run locally; the draft is consumed by the
+    // command, not sent as a message. Staged files stay with the
+    // home draft for the other commands, while /side and /btw hand
+    // theirs to the side chat (#106).
     const slashMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(draft.trim())
     const commandName = slashMatch?.[1]
     if (
@@ -25152,7 +25192,10 @@ export default function App(): React.JSX.Element {
     ) {
       setDraft('')
       recallRef.current = null
-      await runHostCommand(commandName ?? '', slashMatch[2] ?? '')
+      await runHostCommand(
+        commandName ?? '', slashMatch[2] ?? '',
+        commandName === 'side' || commandName === 'btw' ? atts : undefined
+      )
       return
     }
     // A reply target quotes itself into the sent text (batch AM,
