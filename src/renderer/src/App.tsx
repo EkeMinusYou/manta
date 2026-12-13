@@ -453,6 +453,17 @@ import {
   type ComposerDraftPersister
 } from '@renderer/lib/composer-drafts'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
+import {
+  captureComposerFocusSnapshot,
+  clampComposerSelection,
+  isComposerInertWhileQuestion,
+  noteQuestionKeyDown,
+  noteQuestionKeyUp,
+  shouldRestoreComposerFocus,
+  shouldSwallowHeldRepeat,
+  type ComposerFocusOwner,
+  type ComposerFocusSnapshot
+} from '@renderer/lib/composer-question-focus'
 import { commandPreview } from './lib/command-preview'
 import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
@@ -3921,6 +3932,20 @@ function QuestionPanel(props: {
   pending: PendingQuestion
   /** Batch BB: the usage-limit dock card sits directly above — square the top corners to join it. */
   joinedTop?: boolean
+  /**
+   * Issue #128: the card's root, so App can hand it focus (the key
+   * sink, never a button) when it arrives mid-draft and take focus
+   * back to the composer afterwards — the card is tabIndex -1 like
+   * Orca's, outline-free because no option is pre-picked by it.
+   */
+  panelRef?: React.RefObject<HTMLDivElement | null>
+  /**
+   * Issue #128 held-key boundary: keys pressed fresh on this card
+   * are remembered here so their auto-repeats can be swallowed by
+   * the Home composer after focus returns (#127 keeps its own
+   * surfaces; only Home passes this).
+   */
+  heldKeysRef?: React.RefObject<Set<string>>
   onAnswer: (requestId: string, answers: QuestionAnswers) => void
   onDismiss: (requestId: string) => void
 }): React.JSX.Element {
@@ -4061,7 +4086,25 @@ function QuestionPanel(props: {
   // use-native-chat-question-keys; the badges already show the
   // numbers). Never while typing — the free-text field keeps its
   // digits, and an IME composition is left alone.
+  /** Where a Space press began (#128): a release over another node must not activate it. */
+  const spaceDownTargetRef = useRef<EventTarget | null>(null)
+
   const onPanelKeyDown = (e: React.KeyboardEvent): void => {
+    if (props.heldKeysRef) noteQuestionKeyDown(props.heldKeysRef.current, e)
+    if (e.key === ' ' && !e.repeat) spaceDownTargetRef.current = e.target
+    // Held Enter/Space auto-repeat must not re-press card buttons
+    // (Orca's ignoreHeldKeysOnButtons): the first press acts, the
+    // repeats are swallowed here — no toggle retraction, no
+    // double confirm, no accidental dismiss.
+    if (
+      e.repeat &&
+      (e.key === 'Enter' || e.key === ' ') &&
+      e.target instanceof HTMLElement &&
+      e.target.closest('button')
+    ) {
+      e.preventDefault()
+      return
+    }
     if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
     if (e.nativeEvent.isComposing) return
     if (isEditableTarget(e.target)) return
@@ -4083,11 +4126,22 @@ function QuestionPanel(props: {
 
   return (
     <div
+      ref={props.panelRef}
+      tabIndex={-1}
       className={cn(
-        'question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm',
+        'question-panel rounded-xl border border-primary/28 bg-chat-canvas bg-[linear-gradient(var(--color-chat-composer-surface),var(--color-chat-composer-surface))] shadow-sm outline-none',
         props.joinedTop && 'rounded-t-none'
       )}
       onKeyDown={onPanelKeyDown}
+      onKeyUp={(e) => {
+        if (props.heldKeysRef) noteQuestionKeyUp(props.heldKeysRef.current, e.key)
+        if (e.key === ' ') {
+          if (spaceDownTargetRef.current && spaceDownTargetRef.current !== e.target) {
+            e.preventDefault()
+          }
+          spaceDownTargetRef.current = null
+        }
+      }}
     >
       <div className="flex min-h-9 items-start gap-1.5 bg-primary/9 py-2 pr-1.5 pl-3.5">
         <MessageCircleQuestionMark className="mt-0.75 size-3.5 shrink-0 text-primary" />
@@ -4172,7 +4226,7 @@ function QuestionPanel(props: {
               if ((texts[index] ?? '').trim() !== '') onTextChange(texts[index] ?? '')
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && isAnswered(index)) {
+              if (e.key === 'Enter' && !e.repeat && isAnswered(index)) {
                 e.preventDefault()
                 confirm()
               }
@@ -20246,6 +20300,27 @@ export default function App(): React.JSX.Element {
    *  is imperative, no re-render per scroll frame. */
   const composerBackdropInnerRef = useRef<HTMLDivElement | null>(null)
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  /**
+   * Issue #128: the Home composer's focus/selection memory across a
+   * question card (see lib/composer-question-focus.ts for the pure
+   * rules and the Orca/T3 references). The textarea stays mounted
+   * while a question stands; this snapshot is what a conditional
+   * restore after the answer/cancel is measured against.
+   */
+  const homeComposerFocusRef = useRef<ComposerFocusSnapshot | null>(null)
+  /** Keys whose press began on the Home question card (#128 held-key boundary). */
+  const homeQuestionHeldKeysRef = useRef<Set<string>>(new Set())
+  /** The standing question card's root (focus hand-off + owner classification). */
+  const homeQuestionCardRef = useRef<HTMLDivElement | null>(null)
+  /** The scheduled post-answer focus restore (rAF, T3's schedule shape), if any. */
+  const homeComposerRestoreRafRef = useRef<number | null>(null)
+  /** The question requestId whose card already took focus, so it is claimed once. */
+  const homeQuestionCardFocusedForRef = useRef<string | null>(null)
+  /** Mirrors of the render-time pending/scope for the rAF callback to re-check. */
+  const homeQuestionPendingRef = useRef(false)
+  const homeComposerScopeRef = useRef('')
+  /** Reactive mirror of the IME hook's composing flag: a live composition delays the inert state. */
+  const [mainComposing, setMainComposing] = useState(false)
   /** The queue row being edited in place, and its working text. */
   const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
   /** Grouped tool runs the owner toggled, by first item id. */
@@ -25646,7 +25721,13 @@ export default function App(): React.JSX.Element {
   /** IME composition ownership for the composer (ported helper). */
   const ime = useImeEnterGestureOwnership()
   const { liveComposition: mainLiveComposition, compositionHandlers: mainCompositionHandlers } =
-    useComposerComposition(ime.setComposing, setDraft)
+    useComposerComposition(
+      (active) => {
+        ime.setComposing(active)
+        setMainComposing(active)
+      },
+      setDraft
+    )
 
   useEffect(() => {
     if (slashTrigger) {
@@ -26495,6 +26576,137 @@ export default function App(): React.JSX.Element {
           questions: currentWorkerQuestion.questions
         }
       : null
+  /**
+   * Issue #128: the Home composer slot's standing question (the bot's
+   * own first, then a worker's — the same precedence the slot had).
+   * The composer now stays mounted under the card, inert while the
+   * question is answerable; the snapshot taken while the owner was
+   * typing in it drives the card's one-time focus claim and the
+   * conditional restore afterwards.
+   */
+  const homeQuestionPending = currentQuestion ?? currentWorkerQuestionPending
+  const homeQuestionRequestId = homeQuestionPending?.requestId ?? null
+  const homeComposerScopeKey = current
+    ? `${current.name}\n${tabIdKey(activeTab)}`
+    : ''
+  homeQuestionPendingRef.current = homeQuestionPending !== null
+  homeComposerScopeRef.current = homeComposerScopeKey
+  const homeComposerInert = isComposerInertWhileQuestion({
+    questionPending: homeQuestionPending !== null,
+    composing: mainComposing
+  })
+  /** Refresh the focus snapshot from the live textarea (focus/select/input/composition-end). */
+  const captureHomeComposerFocus = (el: HTMLTextAreaElement): void => {
+    homeComposerFocusRef.current = captureComposerFocusSnapshot(
+      el,
+      homeComposerScopeKey,
+      document.activeElement === el,
+      ime.isComposing()
+    )
+  }
+  /** Where focus rests now, in the pure module's terms. */
+  const homeComposerFocusOwner = (): ComposerFocusOwner => {
+    const active = document.activeElement
+    if (!active || active === document.body) return 'none'
+    if (active === mainTextareaRef.current) return 'composer'
+    const card = homeQuestionCardRef.current
+    if (card && card.contains(active)) return 'question'
+    return 'other'
+  }
+  /**
+   * The question↔composer focus hand-off (#128):
+   *  - a question landing while the owner is mid-draft in this
+   *    composer claims the card itself once (the key sink — digits
+   *    answer, Enter cannot send), never while composing and never
+   *    from another field/surface (Orca's prompt-card focus rule);
+   *  - when the question clears, restore the composer with its
+   *    captured selection — on rAF, re-checked then (T3's schedule
+   *    shape) — only if the snapshot still names this surface, no
+   *    follow-up question stands, and focus has not moved elsewhere.
+   * A conversation switch changes the scope key, which drops the
+   * snapshot: nothing is restored into a surface the owner left.
+   */
+  useLayoutEffect(() => {
+    const snapshot = homeComposerFocusRef.current
+    if (homeQuestionRequestId) {
+      if (homeComposerRestoreRafRef.current !== null) {
+        cancelAnimationFrame(homeComposerRestoreRafRef.current)
+        homeComposerRestoreRafRef.current = null
+      }
+      if (snapshot && snapshot.scopeKey !== homeComposerScopeKey) {
+        homeComposerFocusRef.current = null
+      }
+      if (
+        !mainComposing &&
+        snapshot?.focused &&
+        snapshot.scopeKey === homeComposerScopeKey &&
+        homeQuestionCardFocusedForRef.current !== homeQuestionRequestId
+      ) {
+        const owner = homeComposerFocusOwner()
+        if (owner === 'none' || owner === 'composer') {
+          homeQuestionCardRef.current?.focus()
+          homeQuestionCardFocusedForRef.current = homeQuestionRequestId
+        }
+      }
+      return
+    }
+    homeQuestionCardFocusedForRef.current = null
+    if (!snapshot) return
+    // Mid-composition the snapshot is not final yet (the end handler
+    // re-captures); the settle re-runs this effect with it current.
+    if (mainComposing) return
+    if (
+      !shouldRestoreComposerFocus({
+        snapshot,
+        scopeKey: homeComposerScopeKey,
+        questionPending: false,
+        focusOwner: homeComposerFocusOwner()
+      })
+    ) {
+      homeComposerFocusRef.current = null
+      return
+    }
+    if (homeComposerRestoreRafRef.current !== null) return
+    homeComposerRestoreRafRef.current = requestAnimationFrame(() => {
+      homeComposerRestoreRafRef.current = null
+      if (homeQuestionPendingRef.current || ime.isComposing()) return
+      const latest = homeComposerFocusRef.current
+      const el = mainTextareaRef.current
+      if (!latest || !el) return
+      if (
+        !shouldRestoreComposerFocus({
+          snapshot: latest,
+          scopeKey: homeComposerScopeRef.current,
+          questionPending: false,
+          focusOwner: homeComposerFocusOwner()
+        })
+      ) {
+        homeComposerFocusRef.current = null
+        return
+      }
+      const selection = clampComposerSelection(latest, el.value.length)
+      el.focus()
+      try {
+        el.setSelectionRange(selection.start, selection.end)
+      } catch {
+        // A selection the platform refuses is not worth losing the focus for.
+      }
+      // Keep the snapshot: a follow-up question arriving right after
+      // this restore re-claims the card from the same claim instead
+      // of arriving to a forgotten focus. It drops naturally — the
+      // blur handler marks it unfocused, a scope change clears it.
+    })
+  }, [homeQuestionRequestId, homeComposerScopeKey, mainComposing])
+  useEffect(
+    () => () => {
+      if (homeComposerRestoreRafRef.current !== null) {
+        cancelAnimationFrame(homeComposerRestoreRafRef.current)
+        homeComposerRestoreRafRef.current = null
+      }
+    },
+    []
+  )
+
   /** The current conversation's permission choice (composer override, else the record). */
   const conversationMode = current?.agent === 'opencode-go'
     ? current.goHomeOverride : current && composerChoices[current.name]
@@ -31676,34 +31888,51 @@ export default function App(): React.JSX.Element {
                     }
                   />
                 )}
-                {currentQuestion ? (
-                  <QuestionPanel
-                    key={currentQuestion.requestId}
-                    pending={currentQuestion}
-                    joinedTop={!!limitDockFailure}
-                    onAnswer={(requestId, answers) =>
-                      void handleAnswerQuestion(requestId, answers)
-                    }
-                    onDismiss={(requestId) => void handleDismissQuestion(requestId)}
-                  />
-                ) : currentWorkerQuestionPending ? (
-                  <QuestionPanel
-                    key={currentWorkerQuestionPending.requestId}
-                    pending={currentWorkerQuestionPending}
-                    joinedTop={!!limitDockFailure}
-                    onAnswer={(requestId, answers) =>
-                      void handleWorkerAnswerQuestion(current.name, requestId, answers)
-                    }
-                    onDismiss={(requestId) =>
-                      void handleWorkerDismissQuestion(current.name, requestId)
-                    }
-                  />
-                ) : (
+                {/* Issue #128: the question card no longer replaces the
+                    composer. The card stands above it, the composer
+                    stays mounted (same DOM node, draft and selection
+                    intact) held inert until the question clears. The
+                    conditional first child keeps the composer's
+                    sibling position stable across the toggle. */}
+                {(currentQuestion || currentWorkerQuestionPending) && (
+                  currentQuestion ? (
+                    <QuestionPanel
+                      key={currentQuestion.requestId}
+                      pending={currentQuestion}
+                      panelRef={homeQuestionCardRef}
+                      heldKeysRef={homeQuestionHeldKeysRef}
+                      joinedTop={!!limitDockFailure}
+                      onAnswer={(requestId, answers) =>
+                        void handleAnswerQuestion(requestId, answers)
+                      }
+                      onDismiss={(requestId) => void handleDismissQuestion(requestId)}
+                    />
+                  ) : currentWorkerQuestionPending ? (
+                    <QuestionPanel
+                      key={currentWorkerQuestionPending.requestId}
+                      pending={currentWorkerQuestionPending}
+                      panelRef={homeQuestionCardRef}
+                      heldKeysRef={homeQuestionHeldKeysRef}
+                      joinedTop={!!limitDockFailure}
+                      onAnswer={(requestId, answers) =>
+                        void handleWorkerAnswerQuestion(current.name, requestId, answers)
+                      }
+                      onDismiss={(requestId) =>
+                        void handleWorkerDismissQuestion(current.name, requestId)
+                      }
+                    />
+                  ) : null
+                )}
                   <div
                     ref={composerRootRef}
+                    inert={homeComposerInert}
+                    data-composer-question-pending={
+                      homeQuestionPending ? '' : undefined
+                    }
                     className={cn(
                       'composer relative rounded-xl border border-chat-composer-border bg-chat-composer-surface p-1.5 shadow-xs',
-                      limitDockFailure && 'rounded-t-none'
+                      limitDockFailure && !homeQuestionPending && 'rounded-t-none',
+                      homeQuestionPending && 'opacity-60'
                     )}
                   >
                     {currentBusy && activeCodexModes[current.name] && nextHomeMode !== 'own' &&
@@ -31712,7 +31941,7 @@ export default function App(): React.JSX.Element {
                           <ApprovalModeStatus mode={{ active: activeCodexModes[current.name], next: nextHomeMode }} />
                         </div>
                       )}
-                    {slashOpen && (
+                    {!homeQuestionPending && slashOpen && (
                       <div className="slash-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
                         {slashItems.map((item, itemIndex) => {
                           // Group headings (batch BN-6): a heading
@@ -31761,7 +31990,7 @@ export default function App(): React.JSX.Element {
                         })}
                       </div>
                     )}
-                    {mentionOpen && (
+                    {!homeQuestionPending && mentionOpen && (
                       <div className="mention-picker scrollbar-sleek absolute inset-x-0 bottom-full z-10 mb-2 max-h-72 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-md">
                         <div className="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground">
                           {translate('ファイル')}
@@ -31851,16 +32080,63 @@ export default function App(): React.JSX.Element {
                         }
                         setDraft(value)
                         setMainCaret(e.target.selectionStart ?? value.length)
+                        captureHomeComposerFocus(e.target)
                       }}
                       onSelect={(e) => {
                         setMainCaret(e.currentTarget.selectionStart ?? 0)
+                        captureHomeComposerFocus(e.currentTarget)
+                      }}
+                      onFocus={(e) => captureHomeComposerFocus(e.currentTarget)}
+                      onBlur={() => {
+                        // Leaving the composer for another surface drops
+                        // its restore claim; leaving for the question
+                        // card (inert landing) keeps it.
+                        const snapshot = homeComposerFocusRef.current
+                        if (
+                          snapshot &&
+                          snapshot.scopeKey === homeComposerScopeKey &&
+                          !homeQuestionPendingRef.current
+                        ) {
+                          homeComposerFocusRef.current = { ...snapshot, focused: false }
+                        }
                       }}
                       {...mainCompositionHandlers}
+                      onCompositionEnd={(e) => {
+                        mainCompositionHandlers.onCompositionEnd(e)
+                        captureHomeComposerFocus(e.currentTarget)
+                      }}
+                      onKeyUp={(e) =>
+                        noteQuestionKeyUp(homeQuestionHeldKeysRef.current, e.key)
+                      }
                       onKeyDown={(e) => {
                         // IME: an Enter that belongs to a composition
                         // (confirming a conversion) must never send,
                         // and no composer shortcut fires mid-composition.
                         if (isComposerComposing(e, ime.isComposing())) return
+                        // Issue #128 held-key boundary: an auto-repeat of
+                        // a press that began on the question card (and
+                        // may have answered it) is swallowed here until
+                        // release — no character insertion, picker pick
+                        // or send from a still-held key after focus
+                        // returns. A fresh press supersedes any stale
+                        // entry; repeats of presses begun in this
+                        // composer are untouched.
+                        if (shouldSwallowHeldRepeat(homeQuestionHeldKeysRef.current, e)) {
+                          e.preventDefault()
+                          return
+                        }
+                        if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                          homeQuestionHeldKeysRef.current.delete(e.key)
+                        }
+                        // Issue #128: while a question stands, Enter here
+                        // is never a normal send (or steer) — the draft
+                        // can only go out after the question clears.
+                        // The composer is inert then, so this guards the
+                        // composition tail and synthetic paths alike.
+                        if (homeQuestionPending && e.key === 'Enter') {
+                          e.preventDefault()
+                          return
+                        }
                         // The suggestion's accept keys (batch AG):
                         // Tab or ArrowRight on an empty composer
                         // fills the draft with the ghost text; it
@@ -32023,6 +32299,8 @@ export default function App(): React.JSX.Element {
                       }
                       rows={2}
                       disabled={current.paused}
+                      readOnly={homeComposerInert}
+                      aria-disabled={homeQuestionPending ? true : undefined}
                       style={
                         chatBehavior.composerMarkdown
                           ? {
@@ -32194,7 +32472,7 @@ export default function App(): React.JSX.Element {
                             else if (showStop) void handleStop()
                             else void handleSend()
                           }}
-                          disabled={!showStop && (current.paused || (!hasDraft && !steerChord.preview))}
+                          disabled={!showStop && (homeQuestionPending !== null || current.paused || (!hasDraft && !steerChord.preview))}
                         >
                           {showStop ? (
                             <Square className="size-3.5 fill-current" />
@@ -32207,7 +32485,6 @@ export default function App(): React.JSX.Element {
                       </div>
                     </div>
                   </div>
-                )}
               </div>
             </div>
           </div>
