@@ -7,6 +7,7 @@
 // the target branch, index and files exactly as they were.
 // Run from the repository root with: node --test tools/qa/worker-diff-handoff.test.mjs
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -81,7 +82,7 @@ function assertTargetUntouched(f, head = f.base) {
 // Build a commit by plumbing, optionally wearing the host identity,
 // so transplant's own checks (not offerLocalCommit's) are exercised.
 function plumbingCommit(f, entries, hostAuthor = true) {
-  const index = join(f.home, 'plumbing-index-' + entries.map(e => e.path).join('-'))
+  const index = join(f.home, 'plumbing-index-' + randomUUID())
   const env = {
     ...process.env, GIT_INDEX_FILE: index,
     GIT_AUTHOR_NAME: hostAuthor ? 'Manta Worker' : 'Fixture',
