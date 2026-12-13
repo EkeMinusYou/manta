@@ -69,7 +69,7 @@ test('invalid setup and external dirs are refused at save time', t => {
       join(dir, 'manta'), join(dir, 'manta', 'projects')]) {
     assert.throws(
       () => projects.updateProject(created.name, { externalReadDirs: [bad] }),
-      /External read directory/, bad)
+      /External read-only directory is rejected:/, bad)
   }
   assert.throws(
     () => projects.updateProject(created.name, { externalReadDirs: Array(17).fill(extDir) }),
@@ -83,6 +83,166 @@ test('invalid setup and external dirs are refused at save time', t => {
   const read = projects.getProject(created.name)
   assert.equal(read.setupCommand, undefined)
   assert.deepEqual(read.externalReadDirs, [extDir])
+})
+
+test('issue #99: writable external dirs, specific rejection reasons, diagnostics, no silent promotion', t => {
+  const { dir, projects, projectPath, extDir } = fixture(t)
+  const created = projects.createProject({ path: projectPath, displayName: 'Demo99' })
+  const file = join(dir, 'a-file')
+  fs.writeFileSync(file, 'x')
+  // Writable registrations save, read back, reach the ref, and clear.
+  const updated = projects.updateProject(created.name, { externalDirs: [extDir] })
+  assert.deepEqual(updated.externalDirs, [extDir])
+  assert.deepEqual(projects.projectRefOf(projects.getProject(created.name)).externalDirs, [extDir])
+  // A trailing slash is the same folder, stored canonical.
+  assert.deepEqual(
+    projects.updateProject(created.name, { externalDirs: [extDir + '/'] }).externalDirs,
+    [extDir])
+  // Rejection reasons name the actual cause, per list.
+  const reasons = [
+    ['relative/path', /must be absolute/],
+    [join(dir, 'missing'), /does not exist/],
+    [file, /not a folder/],
+    ['/', /filesystem root/],
+    [homedir(), /home folder/]
+  ]
+  for (const [bad, pattern] of reasons) {
+    assert.throws(
+      () => projects.updateProject(created.name, { externalDirs: [bad] }),
+      new RegExp(`External writable directory is rejected: .*${pattern.source}`), bad)
+  }
+  const ancestor = require('node:path').parse(fs.realpathSync(homedir())).dir
+  if (ancestor !== '/') {
+    assert.throws(
+      () => projects.updateProject(created.name, { externalDirs: [ancestor] }),
+      /ancestor of the home folder/)
+  }
+  assert.throws(
+    () => projects.updateProject(created.name, { externalDirs: [join(dir, 'manta')] }),
+    /inside Manta's own data folder/)
+  assert.throws(
+    () => projects.updateProject(created.name, { externalDirs: [dir] }),
+    /contains Manta's own data folder/)
+  // A symlink alias is refused with the canonical folder named.
+  // (A parent sandbox that denies symlink creation skips this
+  // sub-check; the host run exercises it, as elsewhere in this QA.)
+  const alias = join(dir, 'alias-link')
+  try {
+    fs.symlinkSync(extDir, alias)
+    assert.throws(
+      () => projects.updateProject(created.name, { externalDirs: [alias] }),
+      new RegExp(`resolves through a link to ${extDir.replace(/\//g, '\\/')}`))
+  } catch (err) {
+    if (err.code !== 'EPERM' && err.code !== 'EACCES') throw err
+  }
+  assert.throws(
+    () => projects.updateProject(created.name, { externalDirs: Array(17).fill(extDir) }),
+    /at most 16/)
+  // Overlaps: this project itself (equal, inside, containing).
+  const nest = join(dir, 'nest')
+  const proj2Path = join(nest, 'proj')
+  const otherPath = join(nest, 'other')
+  fs.mkdirSync(proj2Path, { recursive: true })
+  fs.mkdirSync(join(otherPath, 'sub'), { recursive: true })
+  fs.mkdirSync(join(proj2Path, 'sub'))
+  const proj2 = projects.createProject({ path: proj2Path, displayName: 'Proj2' })
+  const other = projects.createProject({ path: otherPath, displayName: 'Other99' })
+  for (const bad of [proj2Path, join(proj2Path, 'sub'), nest]) {
+    assert.throws(
+      () => projects.updateProject(proj2.name, { externalDirs: [bad] }),
+      /overlaps this project's folder/, bad)
+  }
+  // Overlaps: another registered project (equal, inside, containing).
+  for (const bad of [otherPath, join(otherPath, 'sub'), nest]) {
+    assert.throws(
+      () => projects.updateProject(created.name, { externalDirs: [bad] }),
+      /overlaps project other99/, bad)
+  }
+  assert.throws(
+    () => projects.updateProject(created.name, { externalReadDirs: [otherPath] }),
+    /overlaps project other99/)
+  // Overlap with an already-registered external folder.
+  const holder = join(dir, 'holder')
+  fs.mkdirSync(join(holder, 'inner'), { recursive: true })
+  projects.updateProject(created.name, { externalDirs: [extDir, holder] })
+  assert.throws(
+    () => projects.updateProject(created.name, { externalDirs: [extDir, join(holder, 'inner')] }),
+    /overlaps the already registered external directory/)
+  // No silent promotion: moving a folder between the lists takes
+  // two explicit saves (remove there, register here); a single
+  // save that would put it in both lists is refused.
+  projects.updateProject(created.name, { externalDirs: [] })
+  projects.updateProject(created.name, { externalReadDirs: [extDir] })
+  assert.throws(
+    () => projects.updateProject(created.name, { externalDirs: [extDir] }),
+    /already registered in the other external list/)
+  projects.updateProject(created.name, { externalReadDirs: [] })
+  projects.updateProject(created.name, { externalDirs: [extDir] })
+  assert.equal(projects.getProject(created.name).externalReadDirs, undefined)
+  assert.deepEqual(projects.getProject(created.name).externalDirs, [extDir])
+  // Grandfathering: an overlapping entry that already takes effect
+  // under the same list keeps working and can be re-saved with new
+  // entries; read-back never overlap-checks.
+  const projectFile = join(projects.projectDir(created.name), 'project.json')
+  const rawBefore = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  rawBefore.externalDirs = [otherPath]
+  fs.writeFileSync(projectFile, JSON.stringify(rawBefore))
+  assert.deepEqual(projects.getProject(created.name).externalDirs, [otherPath])
+  const free = join(dir, 'free')
+  fs.mkdirSync(free)
+  assert.deepEqual(
+    projects.updateProject(created.name, { externalDirs: [otherPath, free] }).externalDirs,
+    [otherPath, free])
+  // Diagnostics: hand-edited invalid entries are dropped from the
+  // effective lists but reported with reasons, per list; duplicates
+  // and excess are reported too. Diagnostics are never persisted.
+  const raw = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  raw.externalReadDirs = ['relative/path', extDir, extDir]
+  raw.externalDirs = [join(dir, 'missing-99'), file]
+  fs.writeFileSync(projectFile, JSON.stringify(raw))
+  const read = projects.getProject(created.name)
+  assert.deepEqual(read.externalReadDirs, [extDir])
+  assert.equal(read.externalDirs, undefined)
+  assert.deepEqual(
+    read.externalDirIssues.map(({ path, list }) => ({ path, list })),
+    [
+      { path: 'relative/path', list: 'readOnly' },
+      { path: extDir, list: 'readOnly' },
+      { path: join(dir, 'missing-99'), list: 'writable' },
+      { path: file, list: 'writable' }
+    ])
+  assert.match(read.externalDirIssues[0].reason, /must be absolute/)
+  assert.match(read.externalDirIssues[1].reason, /duplicate/)
+  assert.match(read.externalDirIssues[2].reason, /does not exist/)
+  assert.match(read.externalDirIssues[3].reason, /not a folder/)
+  // An unrelated save keeps the raw unresolved entries byte-for-byte
+  // (and never persists computed diagnostics); they stay reported
+  // until an explicit external-list edit replaces them.
+  projects.updateProject(created.name, { displayName: 'Renamed99' })
+  const persisted = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  assert.equal(persisted.externalDirIssues, undefined)
+  assert.deepEqual(persisted.externalReadDirs, ['relative/path', extDir, extDir])
+  assert.deepEqual(persisted.externalDirs, [join(dir, 'missing-99'), file])
+  assert.equal(projects.getProject(created.name).externalDirIssues.length, 4)
+  for (const trust of [{ contentHash: 'a'.repeat(64), approvedAt: new Date().toISOString() }, null]) {
+    projects.setProjectRepoSetupTrust(created.name, trust)
+    const afterTrust = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+    assert.deepEqual(afterTrust.externalReadDirs, persisted.externalReadDirs)
+    assert.deepEqual(afterTrust.externalDirs, persisted.externalDirs)
+    assert.equal(afterTrust.externalDirIssues, undefined)
+    assert.deepEqual(afterTrust.repoSetupTrust, trust ?? undefined)
+  }
+  // Editing one list preserves the other list's raw entries.
+  projects.updateProject(created.name, { externalDirs: [free] })
+  const kept = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  assert.deepEqual(kept.externalReadDirs, ['relative/path', extDir, extDir])
+  assert.deepEqual(kept.externalDirs, [free])
+  // An explicit both-lists edit (the editor's issue removal) clears them.
+  projects.updateProject(created.name, { externalReadDirs: [extDir], externalDirs: [] })
+  const cleaned = JSON.parse(fs.readFileSync(projectFile, 'utf8'))
+  assert.deepEqual(cleaned.externalReadDirs, [extDir])
+  assert.equal(cleaned.externalDirs, undefined)
+  assert.equal(projects.getProject(created.name).externalDirIssues, undefined)
 })
 
 test('setup runs once per worktree identity and retries after failure', async t => {

@@ -576,12 +576,25 @@ async function approvalAndSettings({open,shot,getPage}){
  const projectFile=join(projects.projectDir(project.name),'project.json')
  const shared={...project,kind:'git',icon:'star',color:'#123456',env:{LANGUAGE:'ja'},
    secrets:[{name:'DEMO',keychainService:'demo'}],worktreeBaseRef:'main'}
+ // Issue #99 fixtures: one effective registration per external list
+ // plus one invalid read-only entry the editor must surface (with
+ // its reason) instead of silently dropping. `shared` is the RAW
+ // stored record written to disk (diagnostics are computed at read
+ // time, never persisted); `sharedDisplay` is the normalized shape
+ // getProject returns for it. Unrelated saves must keep the raw
+ // unresolved entry (asserted below), never normalize it away.
+ const seedRead=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-seed-read-'))
+ const seedWrite=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-seed-write-'))
+ shared.externalReadDirs=['relative/path',seedRead]
+ shared.externalDirs=[seedWrite]
  fs.writeFileSync(projectFile,JSON.stringify(shared))
+ const sharedDisplay={...shared,externalReadDirs:[seedRead],
+   externalDirIssues:[{path:'relative/path',list:'readOnly',reason:'path must be absolute'}]}
  const botFile=join(fake,'bots',name,'bot.json')
  bot.boundProjectRef=project.name
  bot.boundProjectSecretGrants=['DEMO']
  fs.writeFileSync(botFile,JSON.stringify({...bot,boundProject:project.name}))
- bot.boundProject=projects.projectRefOf(shared)
+ bot.boundProject=projects.projectRefOf(sharedDisplay)
  await open(350,680)
  const p=getPage()
  const button=(root,name)=>root.getByRole('button',{name,exact:true})
@@ -682,7 +695,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await button(projectPanel,'保存').click()
  await projectPanel.getByRole('button',{name:/編集/}).waitFor()
  shared.env.LANGUAGE='en'
- assert.deepEqual(projects.getProject(project.name),shared)
+ assert.deepEqual(projects.getProject(project.name),sharedDisplay)
  await p.setViewportSize({width:1280,height:420})
  await panel.locator('[data-settings-page=agent]').first().click()
  const panelTop=await p.evaluate(()=>document.querySelector('[data-settings-screen=agent]')?.scrollTop)
@@ -849,7 +862,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await button(projectPage,'保存').click()
  await wait()
  assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{worktreeBaseRef:'release'}])
- assert.deepEqual(projects.getProject(project.name),{...shared,worktreeBaseRef:'release'})
+ assert.deepEqual(projects.getProject(project.name),{...sharedDisplay,worktreeBaseRef:'release'})
  await scroll(shell,304)
  await button(nav,'プロジェクト').click()
  await wait()
@@ -859,8 +872,8 @@ async function approvalAndSettings({open,shot,getPage}){
  const hostRow=shell.locator('div[data-inset-row]').filter({has:field(p)}).first()
  await hostRow.getByLabel('プロジェクトの色').fill('#22cc88')
  assert.ok(await button(hostRow,'表示を保存').isEnabled())
- // Issue #70: the setup command and external read-only directories
- // save through projects:update like every other project field.
+ // Issue #70/#99: the setup command and both external directory
+ // lists save through projects:update like every other field.
  const extDir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-ext-'))
  const accessRow=shell.locator('[data-project-access="'+project.name+'"]')
  const draft=accessRow.getByLabel('ワークツリーのセットアップ')
@@ -879,19 +892,56 @@ async function approvalAndSettings({open,shot,getPage}){
  await wait()
  assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{setupCommand:'npm ci'}])
  assert.equal(projects.getProject(project.name).setupCommand,'npm ci')
+ // Unrelated saves (env, base ref, setup) keep the unresolved raw
+ // entry and never persist computed diagnostics.
+ assert.ok(fs.readFileSync(projectFile,'utf8').includes('relative/path'))
+ assert.equal(JSON.parse(fs.readFileSync(projectFile,'utf8')).externalDirIssues,undefined)
+ assert.deepEqual(projects.getProject(project.name).externalDirIssues,
+   [{path:'relative/path',list:'readOnly',reason:'path must be absolute'}])
  await draft.fill('')
  assert.equal(await useCandidate.count(),0)
  await draft.fill('npm ci')
+ // Issue #99: the invalid stored entry is shown with its reason
+ // and removable; writable registrations add/remove like the
+ // workspace tree, and the legacy read-only seed is untouched by
+ // either operation (no silent promotion).
+ const issuesRow=shell.locator('[data-external-issues]')
+ await issuesRow.getByText('relative/path',{exact:false}).waitFor()
+ assert.match(await issuesRow.innerText(),/path must be absolute/)
+ await button(issuesRow,'削除').click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead],externalDirs:[seedWrite]}])
+ assert.equal(projects.getProject(project.name).externalDirIssues,undefined)
+ assert.ok(!fs.readFileSync(projectFile,'utf8').includes('relative/path'))
+ const writableGroup=shell.locator('[data-external-writable]')
+ const readonlyGroup=shell.locator('[data-external-readonly]')
+ await writableGroup.locator('div').filter({hasText:seedWrite}).getByRole('button',{name:'削除'}).click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[]}])
+ assert.equal(projects.getProject(project.name).externalDirs,undefined)
+ const writableDir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-extw-'))
+ await writableGroup.getByLabel('外部ディレクトリ（読み書き可能）').fill(writableDir)
+ await button(writableGroup,'追加').click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[writableDir]}])
+ assert.deepEqual(projects.getProject(project.name).externalDirs,[writableDir])
+ await writableGroup.locator('div').filter({hasText:writableDir}).getByRole('button',{name:'削除'}).click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[]}])
+ assert.equal(projects.getProject(project.name).externalDirs,undefined)
+ fs.rmSync(writableDir,{recursive:true,force:true})
  await accessRow.getByLabel('外部読取専用ディレクトリ').fill(extDir)
- await button(accessRow,'追加').click()
+ await button(readonlyGroup,'追加').click()
  await wait()
- assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[extDir]}])
- assert.deepEqual(projects.getProject(project.name).externalReadDirs,[extDir])
- await button(accessRow,'削除').click()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead,extDir]}])
+ assert.deepEqual(projects.getProject(project.name).externalReadDirs,[seedRead,extDir])
+ await readonlyGroup.locator('div').filter({hasText:extDir}).getByRole('button',{name:'削除'}).click()
  await wait()
- assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[]}])
- assert.equal(projects.getProject(project.name).externalReadDirs,undefined)
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead]}])
+ assert.deepEqual(projects.getProject(project.name).externalReadDirs,[seedRead])
  fs.rmSync(extDir,{recursive:true,force:true})
+ fs.rmSync(seedRead,{recursive:true,force:true})
+ fs.rmSync(seedWrite,{recursive:true,force:true})
  await goBot()
  await wait()
  assert.equal(await top(shell),304)

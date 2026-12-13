@@ -1,10 +1,18 @@
-import { dependencyPath, seatbeltProfile } from './seatbelt-profile'
+import { dependencyPath, externalWritableGuards, seatbeltProfile } from './seatbelt-profile'
 
 // Only the fixed launcher runs outside Seatbelt. The workspace reader and
 // user shell are siblings: sandbox-exec cannot install a second profile from
 // inside the first one. Never give the shell the reader's root grants.
 export interface ToolPolicy {
-  roots: { path: string; dev: number; ino: number }[]
+  /**
+   * Pinned roots: roots[0] is the workspace tree itself. External
+   * roots follow; `writable: true` marks the owner's explicitly
+   * registered writable external folders (issue #99), which the
+   * trusted worker and the shell treat exactly like roots[0].
+   * Unmarked external roots stay read-only (the #70 registrations,
+   * never silently promoted).
+   */
+  roots: { path: string; dev: number; ino: number; writable?: boolean }[]
   base: string
   temp: string
   reader: string[]
@@ -25,9 +33,15 @@ export interface ToolPolicy {
 // directly at all is decided by the trusted worker's verification
 // walk (see `verify` below), never by widening this profile.
 export function toolLauncher(policy: ToolPolicy): string {
+  const writableParams = policy.roots
+    .slice(1)
+    .filter((root) => root.writable)
+    .map((_root, index) => 'WEXT' + index)
   return 'const policy=' + JSON.stringify(policy) +
     '\nconst worker=' + JSON.stringify(worker) +
-    '\nconst shellProfile=' + JSON.stringify(seatbeltProfile()) + '\n' + launcher
+    '\nconst shellProfile=' + JSON.stringify(
+      seatbeltProfile({ readGuards: externalWritableGuards(writableParams) })
+    ) + '\n' + launcher
 }
 
 const launcher = String.raw`
@@ -43,11 +57,18 @@ const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
   write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent']
 }
+const writableExts=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
+const readonlyExts=policy.roots.slice(1).filter(r=>!r.writable).length
+const shellDescription='Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks, non-.bin symlinks and secret content run in an incremental checked copy instead. Use relative paths for the workspace tree.'+
+  (writableExts.length?' Writable external folders registered for this project have the same shell access as the workspace tree: use their real absolute paths ('+writableExts.join(', ')+'). If a real external path is denied, that folder could not be verified for direct execution; its checked copy is at '+writableExts.map((p,i)=>path.join(policy.temp,'extw'+i)+' (copy of '+p+')').join(', ')+' — use that absolute path instead and changes are published back to the real folder.':'')+
+  (readonlyExts?' Read-only external folders are available via read/list/grep/glob only, never shell.':'')+
+  ' Git metadata and network are denied in the workspace and external folders alike, so git pull/fetch cannot run in any of them.'
 const tools = Object.entries(fields).map(([name,keys])=>({
-  name, description: name==='shell' ? 'Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks, non-.bin symlinks and secret content run in an incremental checked copy instead. Use relative paths. External folders are available via read/list/grep/glob only.' :
+  name, description: name==='shell' ? shellDescription :
     name==='diff' ? 'Compare tracked source with the verified Git index snapshot.' :
     name==='headless_check' ? 'Render a fixed local test page in the dedicated sandboxed headless shell: fill, click and screenshot it. No scripts, URLs, network or host files; the only input is optional text.' :
-    name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' : name+' in the workspace',
+    name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' :
+    (name==='write'||name==='edit') ? name+' in the workspace'+(writableExts.length?' and in registered writable external folders':'')+(readonlyExts?' (read-only external folders refuse writes)':'') : name+' in the workspace',
   inputSchema:{type:'object',additionalProperties:false,properties:Object.fromEntries(keys.map(k=>[k,{type:'string'}])),
     required:keys.filter(k=>!(name==='headless_check'&&k==='text')&&!(name==='headless_usage_check'&&k==='percent')&&(k!=='path'||['read','edit','write'].includes(name)))}
 }))
@@ -293,11 +314,14 @@ async function headlessUsageCheck(percentText,tmp){
 }
 // Shell mode is decided once per launcher process (calls are
 // serialized by the queue below) by the trusted worker's verify
-// walk: 'direct' only when the tree is provably free of hardlinks,
-// non-.bin symlinks, secret content and unverifiable paths;
-// otherwise 'copy', the persistent checked copy synced
-// incrementally. A failed verification always lands on 'copy'.
-let shellMode=null
+// walk, per tree: the workspace root and each registered writable
+// external folder independently. 'direct' only when that tree is
+// provably free of hardlinks, non-.bin symlinks, secret content
+// and unverifiable paths; otherwise 'copy', the persistent checked
+// copy synced incrementally. A failed verification always lands
+// that tree on 'copy'. Read-only external folders never reach the
+// shell at all.
+let shellModes=null
 async function call(name,a) {
   const tool=tools.find(t=>t.name===name)
   if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string'||a[k].includes('\0')) ||
@@ -305,8 +329,8 @@ async function call(name,a) {
   const job=fs.mkdtempSync(path.join(policy.temp,'operation-'))
   const tmp=path.join(job,'tmp')
   const options={env:{...process.env,HOME:tmp,TMPDIR:tmp},timeout:120000,maxBuffer:1024*1024,encoding:'utf8'}
-  function checked(action,workJob) {
-    const input=JSON.stringify({policy,job:workJob||job,action,a})
+  function checked(action,workJob,extra) {
+    const input=JSON.stringify({policy,job:workJob||job,action,a,...(extra||{})})
     const r=cp.spawnSync('/usr/bin/sandbox-exec',[...policy.reader.map(x=>x==='TEMP='+policy.temp?'TEMP='+(workJob||job):x),'/opt/homebrew/bin/node','-e',worker],{...options,input})
     if(r.status!==0)throw Error('Workspace validation process failed')
     const result=JSON.parse(r.stdout)
@@ -319,28 +343,39 @@ async function call(name,a) {
     if(name==='headless_usage_check')return await headlessUsageCheck(a.percent,tmp)
     if(name!=='shell')return checked(name)
     const root=policy.roots[0].path, view=path.join(policy.temp,'tree')
-    if(shellMode===null){
-      let verdict=''
-      try { verdict=checked('verify',policy.temp) } catch {}
-      shellMode=verdict==='direct'?'direct':'copy'
+    const writableRoots=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
+    const homes=[root,...writableRoots]
+    const homeView=h=>h===root?view:path.join(policy.temp,'extw'+writableRoots.indexOf(h))
+    const homeManifest=h=>path.join(policy.temp,h===root?'manifest':'manifest-extw'+writableRoots.indexOf(h))
+    const homeVerify=h=>path.join(policy.temp,h===root?'verify-manifest':'verify-manifest-extw'+writableRoots.indexOf(h))
+    if(shellModes===null){
+      shellModes=new Map()
+      for(const h of homes){
+        let verdict=''
+        try { verdict=checked('verify',policy.temp,{homeDir:h,verifyFile:homeVerify(h)}) } catch {}
+        shellModes.set(h,verdict==='direct'?'direct':'copy')
+      }
     }
-    if(shellMode==='direct'){
+    for(const h of homes){
+      if(shellModes.get(h)!=='direct')continue
       // The tree may have changed under this session (host setup,
       // another tool, the owner). Re-verify incrementally before
       // every direct command: unchanged files cost only a stat
       // against the verify manifest, changed/new files get the
-      // full link+content checks, and any violation switches this
-      // session to the checked copy for good.
+      // full link+content checks, and any violation switches that
+      // tree to its checked copy for good.
       let verdict=''
-      try { verdict=checked('recheck',policy.temp) } catch {}
-      if(verdict!=='direct')shellMode='copy'
+      try { verdict=checked('recheck',policy.temp,{homeDir:h,verifyFile:homeVerify(h)}) } catch {}
+      if(verdict!=='direct')shellModes.set(h,'copy')
     }
-    const copy=shellMode==='copy'
-    if(copy)checked('stage',policy.temp)
-    const r=cp.spawnSync('/usr/bin/sandbox-exec',['-D','ROOT='+(copy?view:root),'-D','TEMP='+tmp,'-D','BASE='+tmp,
-      '-p',copy?shellProfile:directProfile,'/bin/sh','-c',a.command],{...options,cwd:copy?view:root,stdio:['ignore','pipe','pipe']})
+    for(const h of homes)if(shellModes.get(h)==='copy')checked('stage',policy.temp,{homeDir:h,viewDir:homeView(h),manifestFile:homeManifest(h)})
+    const mainCopy=shellModes.get(root)==='copy'
+    const shellParams=['-D','ROOT='+(mainCopy?view:root),'-D','TEMP='+tmp,'-D','BASE='+tmp]
+    writableRoots.forEach((h,i)=>shellParams.push('-D','WEXT'+i+'='+(shellModes.get(h)==='copy'?homeView(h):h)))
+    const r=cp.spawnSync('/usr/bin/sandbox-exec',[...shellParams,
+      '-p',mainCopy?shellProfile:directProfile,'/bin/sh','-c',a.command],{...options,cwd:mainCopy?view:root,stdio:['ignore','pipe','pipe']})
     if(r.error||r.signal)throw Error('Workspace shell interrupted')
-    if(copy)checked('publish',policy.temp)
+    for(const h of homes)if(shellModes.get(h)==='copy')checked('publish',policy.temp,{homeDir:h,viewDir:homeView(h),manifestFile:homeManifest(h)})
     const text=(r.stdout||'')+(r.stderr||'')
     if(r.status!==0)throw Error('Exit '+r.status+' '+text)
     return text
@@ -378,9 +413,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 // No shell, checkout code, rc files or project tools run under this profile.
 const worker = String.raw`
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process')
-const {policy,job,action,a}=JSON.parse(fs.readFileSync(0,'utf8'))
+const {policy,job,action,a,homeDir,viewDir,manifestFile,verifyFile}=JSON.parse(fs.readFileSync(0,'utf8'))
 const {roots,records,base}=policy, root=roots[0].path
-const view=path.join(job,'tree'), manifest=path.join(job,'manifest'), vmanifest=path.join(job,'verify-manifest')
+// One action runs per worker process, so the stage/publish/verify
+// targets arrive as input fields (the launcher passes them per
+// tree); the defaults are the workspace root's own paths.
+const view=viewDir||path.join(job,'tree'), manifest=manifestFile||path.join(job,'manifest'), vmanifest=verifyFile||path.join(job,'verify-manifest'), home0=homeDir||root
 const dependency=new RegExp(${JSON.stringify(dependencyPath.source)})
 const flags=0x20000000|fs.constants.O_NONBLOCK // Darwin O_NOFOLLOW_ANY, including ancestors
 const identity=s=>[s.dev,s.ino,s.size,s.ctimeMs,s.mtimeMs,s.mode].join(':')
@@ -477,21 +515,21 @@ function walkEntries(home,rel) {
   if(identity(before)!==identity(fs.lstatSync(dir)))fail(area(home)+': directory replaced')
   return names
 }
-function store(rel,bytes,expected,mode=0o644) {
-  if(hidden(root,rel)||secret(bytes,rel))fail('workspace: protected output')
-  if(/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
+function store(home,rel,bytes,expected,mode=0o644) {
+  if(hidden(home,rel)||secret(bytes,rel))fail(area(home)+': protected output')
+  if(home===root&&/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
   if(!expected){
-    pin(root)
+    pin(home)
     let parent=''
     for(const part of rel.split('/').slice(0,-1)){
       parent=path.join(parent,part)
-      const dir=path.join(root,parent)
+      const dir=path.join(home,parent)
       if(!fs.lstatSync(dir,{throwIfNoEntry:false}))fs.mkdirSync(dir)
-      if(!info(root,parent).isDirectory())fail('workspace: invalid parent')
+      if(!info(home,parent).isDirectory())fail(area(home)+': invalid parent')
     }
   }
-  open(root,rel,fs.constants.O_RDWR|(expected?0:fs.constants.O_CREAT|fs.constants.O_EXCL),(old,st,fd)=>{
-    if(expected&&identity(st)!==expected)fail('workspace: concurrent modification')
+  open(home,rel,fs.constants.O_RDWR|(expected?0:fs.constants.O_CREAT|fs.constants.O_EXCL),(old,st,fd)=>{
+    if(expected&&identity(st)!==expected)fail(area(home)+': concurrent modification')
     fs.ftruncateSync(fd,0)
     for(let i=0;i<bytes.length;)i+=fs.writeSync(fd,bytes,i,bytes.length-i,i)
     if(!expected)fs.fchmodSync(fd,mode&0o755)
@@ -526,43 +564,57 @@ function nameDenied(rel){
     /[^/]*\.(keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)(\/|$)/.test(rel)||
     rel==='node_modules/app-builder-lib/certs/root_certs.keychain'
 }
-function verify(){
+// One verify walk for one tree (the workspace root or a writable
+// external folder, #99). prior is the recheck fast path: entries
+// whose identity is unchanged since verification cost one lstat;
+// changed/new files get the full hardlink and content checks.
+function walkVerify(home,prior){
   let unsafe=false
   const files=new Map(),links=new Map()
   function visit(rel){
     if(unsafe)return
-    if(rel&&hidden(root,rel)){
+    if(rel&&hidden(home,rel)){
       if(!nameDenied(rel))unsafe=true
       return
     }
-    const file=path.join(root,rel)
+    const file=path.join(home,rel)
     let st
     try{ st=fs.lstatSync(file) }catch{ unsafe=true; return }
     if(st.isSymbolicLink()){
       const target=fs.readlinkSync(file)
+      if(prior){
+        const prev=prior.links.get(rel)
+        if(prev&&prev[0]===identity(st)&&prev[1]===target){ links.set(rel,prev); return }
+      }
       const bin=/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)
       if(!(bin&&!path.isAbsolute(target))){ unsafe=true; return }
-      const resolved=path.resolve(path.dirname(path.join(root,rel)),target)
-      if(resolved!==root&&!resolved.startsWith(root+'/'))unsafe=true
-      if(!unsafe)links.set(rel,[identity(st),target])
+      const resolved=path.resolve(path.dirname(path.join(home,rel)),target)
+      if(resolved!==home&&!resolved.startsWith(home+'/')){ unsafe=true; return }
+      links.set(rel,[identity(st),target])
       return
     }
     if(st.isDirectory()){
       let names
-      try{ names=walkEntries(root,rel) }catch{ unsafe=true; return }
+      try{ names=walkEntries(home,rel) }catch{ unsafe=true; return }
       for(const child of names)visit(path.join(rel,child))
       return
     }
     if(!st.isFile()||st.nlink!==1){ unsafe=true; return }
-    try{ open(root,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
+    if(prior&&prior.files.get(rel)===identity(st)){ files.set(rel,identity(st)); return }
+    try{ open(home,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
   }
   try{
-    pin(root)
+    pin(home)
     visit('')
-    pin(root)
+    pin(home)
   }catch{ unsafe=true }
-  if(unsafe)return 'copy'
-  writeAtomic(vmanifest,JSON.stringify({files:[...files],links:[...links]}))
+  if(unsafe)return null
+  return {files,links}
+}
+function verify(){
+  const walked=walkVerify(home0,null)
+  if(!walked)return 'copy'
+  writeAtomic(vmanifest,JSON.stringify({files:[...walked.files],links:[...walked.links]}))
   return 'direct'
 }
 // Incremental re-verification before each direct command. The
@@ -580,45 +632,9 @@ function recheck(){
   }catch{ return 'copy' }
   const priorFiles=new Map(prior.files.filter(e=>Array.isArray(e)&&typeof e[0]==='string'&&typeof e[1]==='string'))
   const priorLinks=new Map(prior.links.filter(e=>Array.isArray(e)&&typeof e[0]==='string'&&Array.isArray(e[1])&&e[1].length===2))
-  let unsafe=false
-  const files=new Map(),links=new Map()
-  function visit(rel){
-    if(unsafe)return
-    if(rel&&hidden(root,rel)){
-      if(!nameDenied(rel))unsafe=true
-      return
-    }
-    const file=path.join(root,rel)
-    let st
-    try{ st=fs.lstatSync(file) }catch{ unsafe=true; return }
-    if(st.isSymbolicLink()){
-      const target=fs.readlinkSync(file)
-      const prev=priorLinks.get(rel)
-      if(prev&&prev[0]===identity(st)&&prev[1]===target){ links.set(rel,prev); return }
-      const bin=/(^|\/)node_modules\/\.bin\/[^/]+$/.test(rel)
-      if(!(bin&&!path.isAbsolute(target))){ unsafe=true; return }
-      const resolved=path.resolve(path.dirname(path.join(root,rel)),target)
-      if(resolved!==root&&!resolved.startsWith(root+'/')){ unsafe=true; return }
-      links.set(rel,[identity(st),target])
-      return
-    }
-    if(st.isDirectory()){
-      let names
-      try{ names=walkEntries(root,rel) }catch{ unsafe=true; return }
-      for(const child of names)visit(path.join(rel,child))
-      return
-    }
-    if(!st.isFile()||st.nlink!==1){ unsafe=true; return }
-    if(priorFiles.get(rel)===identity(st)){ files.set(rel,identity(st)); return }
-    try{ open(root,rel,fs.constants.O_RDONLY,(bytes,current)=>files.set(rel,identity(current))) }catch{ unsafe=true }
-  }
-  try{
-    pin(root)
-    visit('')
-    pin(root)
-  }catch{ unsafe=true }
-  if(unsafe)return 'copy'
-  writeAtomic(vmanifest,JSON.stringify({files:[...files],links:[...links]}))
+  const walked=walkVerify(home0,{files:priorFiles,links:priorLinks})
+  if(!walked)return 'copy'
+  writeAtomic(vmanifest,JSON.stringify({files:[...walked.files],links:[...walked.links]}))
   return 'direct'
 }
 function loadManifest(){
@@ -744,7 +760,7 @@ function snapshot(home) {
   }
   writeManifest(files)
 }
-function publish(){
+function publish(home){
   const files=loadManifest(),next=new Map(),visited=new Set()
   function visit(rel){
     const file=path.join(view,rel)
@@ -754,7 +770,7 @@ function publish(){
       return
     }
     if(st.isSymbolicLink()){
-      if(files.has(rel))fail('Workspace shell: replacement link')
+      if(files.has(rel))fail(area(home)+' shell: replacement link')
       return
     }
     const prior=files.get(rel)
@@ -762,20 +778,20 @@ function publish(){
       visited.add(rel)
       if(prior[1]===identity(st)){ next.set(rel,prior); return }
     }
-    if(!st.isFile()||st.nlink!==1)fail('Workspace shell: unsafe output')
+    if(!st.isFile()||st.nlink!==1)fail(area(home)+' shell: unsafe output')
     const fd=fs.openSync(file,flags)
     try {
-      if(identity(st)!==identity(fs.fstatSync(fd)))fail('Workspace shell: output replaced')
-      store(rel,fs.readFileSync(fd),prior?.[0],st.mode)
+      if(identity(st)!==identity(fs.fstatSync(fd)))fail(area(home)+' shell: output replaced')
+      store(home,rel,fs.readFileSync(fd),prior?.[0],st.mode)
     }finally{fs.closeSync(fd)}
-    next.set(rel,[identity(fs.lstatSync(path.join(root,rel))),identity(st)])
+    next.set(rel,[identity(fs.lstatSync(path.join(home,rel))),identity(st)])
   }
   visit('')
   for(const [rel,[original]] of files){
     if(visited.has(rel))continue
-    if(/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
-    if(identity(info(root,rel))!==original)fail('workspace: concurrent deletion')
-    fs.unlinkSync(path.join(root,rel))
+    if(home===root&&/^src\/main\/(keychain|agy-keychain(-message)?)\.ts$/.test(rel))fail('workspace: read-only source')
+    if(identity(info(home,rel))!==original)fail(area(home)+': concurrent deletion')
+    fs.unlinkSync(path.join(home,rel))
   }
   writeManifest(next)
 }
@@ -835,12 +851,17 @@ function search(home,rel){
 function tool(){
   if(action==='verify')return verify()
   if(action==='recheck')return recheck()
-  if(action==='stage')return snapshot(root)
-  if(action==='publish')return publish()
+  if(action==='stage')return snapshot(home0)
+  if(action==='publish')return publish(home0)
   const file=path.resolve(root,a.path||'.')
-  const home=roots.find(r=>file===r.path||file.startsWith(r.path+'/'))?.path
+  // Longest matching root wins: with nested roots of one grant the
+  // most specific folder's pin applies, and a writable root can
+  // never shadow a nested read-only one (launch rejects that mix).
+  const matched=roots.filter(r=>file===r.path||file.startsWith(r.path+'/')).sort((x,y)=>y.path.length-x.path.length)[0]
+  const home=matched?.path
   if(!home)fail('Outside workspace')
-  if(home!==root&&!['read','list','glob','grep'].includes(action))fail('Read-only external directory')
+  const writableHome=home===root||roots.find(r=>r.path===home)?.writable===true
+  if(!writableHome&&!['read','list','glob','grep'].includes(action))fail('Read-only external directory')
   const rel=path.relative(home,file)
   if(hidden(home,rel))fail(area(home)+': protected path')
   pin(home)
@@ -848,11 +869,11 @@ function tool(){
     const current=fs.lstatSync(file,{throwIfNoEntry:false})
     let text=a.content
     if(action==='edit'){
-      const old=open(root,rel,0,b=>b.toString())
+      const old=open(home,rel,0,b=>b.toString())
       if(!a.oldString||old.split(a.oldString).length!==2)fail('Expected one match')
       text=old.replace(a.oldString,()=>a.newString)
     }
-    store(rel,Buffer.from(text),current&&identity(current))
+    store(home,rel,Buffer.from(text),current&&identity(current))
     return action==='edit'?'Edited':'Written'
   }
   if(action==='diff'){
