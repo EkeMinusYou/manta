@@ -455,6 +455,15 @@ import {
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
 import { commandPreview } from './lib/command-preview'
 import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
+import {
+  foldTranscriptToolRuns,
+  mainConversationToolRunScope,
+  toolRunEffectiveOpen,
+  toolRunSpans,
+  toolRunSummary,
+  withToolRunOpen,
+  type ToolActivityDisplay
+} from './lib/tool-run-fold'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
 import type {
   AccountSummary,
@@ -669,6 +678,21 @@ export type ChatItem =
     }
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
+
+/** Tool-row test for the tool-run fold (#124, lib/tool-run-fold). */
+function isToolChatItem(item: ChatItem): item is ToolItem {
+  return item.kind === 'tool'
+}
+
+/** Empty assistant rows render nothing and never split a tool run. */
+function isEmptyAssistantChatItem(item: ChatItem): boolean {
+  return (
+    item.kind === 'message' &&
+    item.role === 'assistant' &&
+    !item.text.trim() &&
+    !item.scheduleResult
+  )
+}
 
 function systemItem(text: string, tone?: 'error'): ChatItem {
   return {
@@ -4749,8 +4773,11 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
 /**
  * A run of consecutive tool rows folded into one (batch F, Orca's
  * NativeChatToolRun): the header counts the run and its state; the
- * rows themselves sit behind the toggle. A run with anything still
- * running defaults open; a settled run defaults closed.
+ * rows themselves sit behind the toggle. Since #124 a run always
+ * starts closed — running or settled, live or history — and only
+ * the owner's toggle opens it; the header names the count and any
+ * running/failed calls so the closed state still reads at a glance.
+ * Closed, the rows (and their detail) do not render at all.
  */
 function ToolRun(props: {
   items: ToolItem[]
@@ -4758,14 +4785,18 @@ function ToolRun(props: {
   onToggleRun: () => void
   onToggleItem: (id: string) => void
 }): React.JSX.Element {
-  const running = props.items.some((item) => item.state === 'running')
-  const failed = props.items.some((item) => item.state === 'failed')
+  const summary = toolRunSummary(props.items)
+  const running = summary.running > 0
+  const failed = summary.failed > 0
+  const bodyId = useId()
   return (
     <div className="tool-run">
       <button
         type="button"
         className="tool-run-head flex min-h-6.5 w-full items-center gap-2 rounded-md text-left font-sans text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
         onClick={props.onToggleRun}
+        aria-expanded={props.open}
+        aria-controls={bodyId}
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Wrench
@@ -4782,7 +4813,17 @@ function ToolRun(props: {
           )}
         </span>
         <span className="shrink-0 font-medium text-chat-foreground-faint">
-          {translate('ツール')}{props.items.length} {translate('件')}</span>
+          {translate('ツール')}{summary.count} {translate('件')}</span>
+        {running && (
+          <span className="shrink-0 text-chat-foreground-faint">
+            {translate('実行中 {count} 件', { count: summary.running })}
+          </span>
+        )}
+        {failed && (
+          <span className="shrink-0 text-destructive">
+            {translate('失敗 {count} 件', { count: summary.failed })}
+          </span>
+        )}
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
           {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
         </span>
@@ -4793,7 +4834,7 @@ function ToolRun(props: {
         )}
       </button>
       {props.open && (
-        <div className="mt-0.5 flex flex-col gap-5">
+        <div id={bodyId} className="mt-0.5 flex flex-col gap-5">
           {props.items.map((item) => (
             <ToolRow
               key={item.id}
@@ -13740,6 +13781,17 @@ function ApprovalCard(props: {
 function SideChatTranscript(props: {
   items: ChatItem[]
   onToggleTool: (id: string) => void
+  /**
+   * Tool-run folds (#124): the App-owned toggle state (scoped by this
+   * conversation at the call site) or, absent, a local one. Runs
+   * start closed exactly like the home transcript's; the callback
+   * receives the run's next effective state (find-forced opens
+   * included); find opens the current hit's run over the recorded
+   * fold without rewriting it (the turns' unfoldedForFind rule).
+   */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** Set a message as this chat's reply target (batch AM). */
   onReply?: (item: ChatItem) => void
   /** The memory receipt's open-memory action (batch AS). */
@@ -13776,6 +13828,28 @@ function SideChatTranscript(props: {
   const turnGrouping = groupTurnRows(props.items)
   const turnExpanded = (group: TurnGroup): boolean =>
     props.findOpen === true || (props.expandedTurns?.has(group.turnId) ?? false)
+  // #124: consecutive tool calls fold into one closed run, as in the
+  // home transcript. The spans keep raw row indices, so the find
+  // bar's current row and the turn grouping above stay aligned; a
+  // find hit inside a run highlights the run's header instead.
+  const behavior = useContext(ChatBehaviorContext)
+  const spans = toolRunSpans(
+    props.items,
+    behavior.turnActivityDisplay as ToolActivityDisplay,
+    isToolChatItem,
+    isEmptyAssistantChatItem
+  )
+  const [localToolRunOpen, setLocalToolRunOpen] = useState<Record<string, boolean>>({})
+  const runScope = props.toolRunScope ?? `side:${props.turnBot?.name ?? ''}`
+  const runOpenState = props.toolRunOpen ?? localToolRunOpen
+  const toggleRun = (runItems: ToolItem[], defaultOpen: boolean): void => {
+    const next = !toolRunEffectiveOpen(runOpenState, runScope, runItems, defaultOpen)
+    if (props.onToggleToolRun) {
+      props.onToggleToolRun(runItems, next)
+    } else {
+      setLocalToolRunOpen((prev) => withToolRunOpen(prev, runScope, runItems, next))
+    }
+  }
   return (
     <>
       {props.items.map((item, index) => {
@@ -13794,6 +13868,39 @@ function SideChatTranscript(props: {
           return null
         }
         if (item.kind === 'tool') {
+          // #124: rows a run's header already represents render
+          // nothing themselves (and 'hidden' renders no tool rows).
+          if (spans.covered.has(index)) return null
+          const span = spans.runsByStart.get(index)
+          if (span) {
+            const runFindCurrent =
+              props.findCurrentRow != null &&
+              span.indices.includes(props.findCurrentRow)
+            return (
+              <div
+                key={`run-${span.items[0]?.id ?? index}`}
+                data-find-current={runFindCurrent || undefined}
+                className={findRowClass(runFindCurrent)}
+              >
+                <ToolRun
+                  items={span.items}
+                  open={toolRunEffectiveOpen(
+                    runOpenState,
+                    runScope,
+                    span.items,
+                    // #124 follow-up: open for the find bar's current
+                    // hit (its raw index lies inside this span);
+                    // over the recorded fold, without rewriting it.
+                    props.findOpen === true && runFindCurrent === true
+                  )}
+                  onToggleRun={() =>
+                    toggleRun(span.items, props.findOpen === true && runFindCurrent === true)
+                  }
+                  onToggleItem={(id) => props.onToggleTool(id)}
+                />
+              </div>
+            )
+          }
           return (
             <div
               key={item.id}
@@ -15404,6 +15511,10 @@ function SideChatView(props: {
   onAnswerQuestion: (requestId: string, answers: QuestionAnswers) => void
   onDismissQuestion: (requestId: string) => void
   onToggleTool: (id: string) => void
+  /** Tool-run folds (#124): App-owned toggle state, scoped by the caller. */
+  toolRunScope?: string
+  toolRunOpen?: Readonly<Record<string, boolean>>
+  onToggleToolRun?: (items: ToolItem[], open: boolean) => void
   /** The memory receipt's open-memory action (batch AS). */
   onOpenMemory: () => void
   /** The tidy-up line's review action (batch AS). */
@@ -15585,6 +15696,9 @@ function SideChatView(props: {
             <SideChatTranscript
               items={props.items}
               onToggleTool={props.onToggleTool}
+              toolRunScope={props.toolRunScope}
+              toolRunOpen={props.toolRunOpen}
+              onToggleToolRun={props.onToggleToolRun}
               onOpenMemory={props.onOpenMemory}
               onOpenTidyReview={props.onOpenTidyReview}
               turnBot={{
@@ -20248,7 +20362,7 @@ export default function App(): React.JSX.Element {
   const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   /** The queue row being edited in place, and its working text. */
   const [queueEdit, setQueueEdit] = useState<{ id: string; text: string } | null>(null)
-  /** Grouped tool runs the owner toggled, by first item id. */
+  /** Grouped tool runs the owner toggled, by conversation-scoped first item id (#124). */
   const [toolRunOpen, setToolRunOpen] = useState<Record<string, boolean>>({})
   /**
    * Settled turns the owner opened (batch BJ): turn ids whose detail
@@ -26683,9 +26797,11 @@ export default function App(): React.JSX.Element {
   }, [current?.name, panelOpen, workerPanelKey, view])
 
   /**
-   * The transcript with tool runs folded (batch F): consecutive tool
-   * rows of 3+ collapse into one ToolRun node; shorter runs stay
-   * individual rows, the way Orca's transcript treats them.
+   * The transcript with tool runs folded (batch F; threshold #124):
+   * consecutive tool rows of 2+ collapse into one ToolRun node;
+   * a single call stays an individual row. The turn activity
+   * display still governs the extremes: 'compact' folds every run
+   * into its one summary line, 'hidden' leaves tool rows out.
    */
   type TranscriptItem = ChatItem | { kind: 'toolrun'; items: ToolItem[] }
   // Memoized (input-responsiveness): the fold below, the turn
@@ -26695,42 +26811,16 @@ export default function App(): React.JSX.Element {
   // included — scanning the whole history each time. Keying them
   // on their inputs keeps the long-history cost in the message
   // updates themselves, where it belongs.
-  const transcriptItems: TranscriptItem[] = useMemo(() => {
-    const items: TranscriptItem[] = []
-    // The turn activity display (batch R): 'full' folds runs of 3+
-    // as always; 'compact' folds every run into its one summary
-    // line; 'hidden' leaves tool rows out of the transcript.
-    const foldAt =
-      chatBehavior.turnActivityDisplay === 'compact'
-        ? 1
-        : chatBehavior.turnActivityDisplay === 'hidden'
-          ? Number.POSITIVE_INFINITY
-          : 3
-    let run: ToolItem[] = []
-    const flushRun = (): void => {
-      if (chatBehavior.turnActivityDisplay === 'hidden') {
-        run = []
-        return
-      }
-      if (run.length >= foldAt) {
-        items.push({ kind: 'toolrun', items: run })
-      } else {
-        for (const toolItem of run) items.push(toolItem)
-      }
-      run = []
-    }
-    for (const item of currentMessages) {
-      if (item.kind === 'message' && item.role === 'assistant' && !item.text.trim() && !item.scheduleResult) continue
-      if (item.kind === 'tool') {
-        run.push(item)
-      } else {
-        flushRun()
-        items.push(item)
-      }
-    }
-    flushRun()
-    return items
-  }, [currentMessages, chatBehavior.turnActivityDisplay])
+  const transcriptItems: TranscriptItem[] = useMemo(
+    () =>
+      foldTranscriptToolRuns(
+        currentMessages,
+        chatBehavior.turnActivityDisplay,
+        isToolChatItem,
+        isEmptyAssistantChatItem
+      ),
+    [currentMessages, chatBehavior.turnActivityDisplay]
+  )
 
   /**
    * Batch BB (AZ-F1): the usage-limit dock's trigger — the home
@@ -30800,6 +30890,13 @@ export default function App(): React.JSX.Element {
                   )
                 }))
               }}
+              toolRunScope={currentChatKey}
+              toolRunOpen={toolRunOpen}
+              onToggleToolRun={(runItems, open) =>
+                setToolRunOpen((prev) =>
+                  withToolRunOpen(prev, currentChatKey, runItems, open)
+                )
+              }
               onOpenMemory={() => openMemoryFacts(current.name)}
               onOpenTidyReview={() => setTidyReviewBot(current.name)}
               botAvatarSrc={avatarSrcFor(current)}
@@ -31106,19 +31203,31 @@ export default function App(): React.JSX.Element {
                       <ToolRun
                         key={`run-${item.items[0]?.id ?? index}`}
                         items={item.items}
-                        open={
-                          toolRunOpen[item.items[0]?.id ?? ''] ??
-                          item.items.some((entry) => entry.state === 'running')
-                        }
+                        open={toolRunEffectiveOpen(
+                          toolRunOpen,
+                          mainConversationToolRunScope(current.name),
+                          item.items,
+                          // #124 follow-up: the find bar's current hit
+                          // opens its run (the search text covers the
+                          // run's summaries) over the recorded fold,
+                          // without rewriting toolRunOpen.
+                          mainFind.open && mainFind.currentRow === index
+                        )}
                         onToggleRun={() => {
-                          const firstId = item.items[0]?.id
-                          if (!firstId) return
-                          setToolRunOpen((prev) => ({
-                            ...prev,
-                            [firstId]:
-                              !(prev[firstId] ??
-                                item.items.some((entry) => entry.state === 'running'))
-                          }))
+                          const scope = mainConversationToolRunScope(current.name)
+                          setToolRunOpen((prev) =>
+                            withToolRunOpen(
+                              prev,
+                              scope,
+                              item.items,
+                              !toolRunEffectiveOpen(
+                                prev,
+                                scope,
+                                item.items,
+                                mainFind.open && mainFind.currentRow === index
+                              )
+                            )
+                          )
                         }}
                         onToggleItem={(id) => current && toggleTool(current.name, id)}
                       />
