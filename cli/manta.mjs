@@ -30,9 +30,10 @@ const RPC_TIMEOUT_MS = 120_000
 const USAGE = `Usage:
   manta skills list
   manta skills get <name> [--reference <name> | --references | --full]
-  manta orchestration worker-start [--worker <definition>] (--spec <text> | --spec-file <file>) [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>]
-    Runs in the bot's bound project. Omit --worker to use the bot's selected worker or inherit its agent, account, model and permissions if unset. --worker selects a definition by name.
-  manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt]
+  manta orchestration worker-start [--worker <definition>] (--spec <text> | --spec-file <file>) [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>] [--item <number>]
+    Runs in the bot's bound project. Omit --worker to use the bot's selected worker or inherit its agent, account, model and permissions if unset. --worker selects a definition by name. --item links the started dispatch to that item.
+  manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt] [--item <number>]
+    --item links the follow-up dispatch to that item.
   manta orchestration worker-list
   manta orchestration worker-read --worker <id> [--task <task-id>]
   manta orchestration worker-stop --worker <id>
@@ -264,7 +265,7 @@ function printWorkerWait(origin) {
 }
 
 function printStartReceipt(result) {
-  const { worker, task, gate } = result
+  const { worker, task, gate, itemNumber } = result
   process.stdout.write(
     `Started worker ${worker.id} (definition "${worker.workerName}", agent ${worker.agent}, account ${worker.account}).\n`
   )
@@ -282,6 +283,9 @@ function printStartReceipt(result) {
   process.stdout.write(
     `Task ${task.id} is ${task.status} in ${task.workdir}${task.branch ? ` (branch ${task.branch})` : ''}.\n`
   )
+  if (itemNumber !== undefined) {
+    process.stdout.write(`Linked to item #${itemNumber}.\n`)
+  }
   process.stdout.write('Nothing is merged automatically.\n')
   printWorkerWait(worker.origin)
 }
@@ -290,6 +294,9 @@ function printSendReceipt(workerId, task) {
   process.stdout.write(
     `Sent to worker ${workerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n`
   )
+  if (task.itemNumber !== undefined) {
+    process.stdout.write(`Linked to item #${task.itemNumber}.\n`)
+  }
   printWorkerWait(task.origin)
 }
 
@@ -438,6 +445,15 @@ function printItemShow(result) {
 
 function itemNumber(flags) {
   const raw = requiredFlag(flags, 'item', USAGE)
+  const number = Number(raw)
+  if (!Number.isInteger(number) || number < 1) fail(`--item must be an item number (got "${raw}").`)
+  return number
+}
+
+/** The optional --item on worker-start/send: absent stays absent. */
+function optionalItemNumber(flags) {
+  if (!flags.has('item')) return undefined
+  const raw = flagText(flags, 'item')
   const number = Number(raw)
   if (!Number.isInteger(number) || number < 1) fail(`--item must be an item number (got "${raw}").`)
   return number
@@ -671,6 +687,7 @@ async function main() {
         gate: flagText(flags, 'gate')
           ? { question: flagText(flags, 'gate') }
           : undefined,
+        item: optionalItemNumber(flags),
         // Nesting: a call from inside a worker run carries that
         // run's identity in its environment (the app set it when the
         // run launched); forwarding it nests the new worker under
@@ -693,7 +710,8 @@ async function main() {
         coordinator: process.env.MANTA_COORDINATOR || undefined,
         parentWorkerId: process.env.MANTA_WORKER_ID || undefined,
         body,
-        interrupt: flags.has('interrupt')
+        interrupt: flags.has('interrupt'),
+        item: optionalItemNumber(flags)
       })
       print(result, (task) => printSendReceipt(workerId, task))
       break

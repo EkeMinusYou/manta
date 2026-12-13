@@ -290,6 +290,13 @@ export interface DispatchRecord {
   /** The dispatch this one retries (worker-start --retry-of, batch K). */
   retryOf?: string
   /**
+   * The item this dispatch started for (batch #113): stamped when a
+   * gate-held start's parked number is consumed at its first task.
+   * The durable link itself is the item's `dispatch:<id>` link; this
+   * stamp is what survives a crash between the two writes.
+   */
+  itemNumber?: number
+  /**
    * This task is the post-restart continuation of an interrupted one
    * (batch L, D7 extension). A continuation is never itself resumed —
    * Orca resumes a lost worker once; a second loss settles.
@@ -413,6 +420,14 @@ export interface WorkerInstance {
    */
   releasedAt?: string
   /**
+   * The explicit item a gate-held start named (#113): parked at
+   * creation, consumed by the first dispatch (stamped onto its
+   * record as `itemNumber`, then deleted here). Cleared by stop /
+   * release / discard and by a gate resolution that cannot begin
+   * the held task, so a later unrelated brief never inherits it.
+   */
+  pendingItemNumber?: number
+  /**
    * When this (closed, one-shot) worker's worktree was auto-cleaned
    * after its final task settled (batch L, 1.4.288). The branch is
    * kept — auto-clean removes the tree, never the work.
@@ -492,6 +507,18 @@ export interface WorkerHooks {
     bot: BotDefinition,
     worker: WorkerInstance,
     task: DispatchSummary
+  ) => void
+  /**
+   * A dispatch consumed a gate-held start's parked item number
+   * (#113): fired after the record is durable, so the host can link
+   * the dispatch to its item now that it exists. A link failure
+   * here never fails the started task.
+   */
+  onItemDispatchStarted?: (
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    task: DispatchSummary,
+    itemNumber: number
   ) => void
   /**
    * A task settled, any origin (the host's notification service
@@ -2638,6 +2665,13 @@ export interface StartWorkerOptions {
    * resolves, with the resolution in front of the brief.
    */
   gate?: { question: string; options?: string[] }
+  /**
+   * The item this start is for (batch #113, worker-start --item).
+   * With a gate, the number parks on the worker instance and links
+   * when the held task begins; without one, the orchestration
+   * server links the started dispatch itself.
+   */
+  itemNumber?: number
 }
 
 /**
@@ -2960,6 +2994,13 @@ export class WorkerManager {
       ? { bot, worker, def: this.resolveWorkerDef(bot, worker) }
       : null
     if (held) this.assertCapacity(held.bot, held.worker.depth)
+    // A held start that can no longer begin (stopped/discarded
+    // worker) must not leave its parked item behind for a later,
+    // unrelated brief to inherit (#113).
+    if (!held && gate.pendingTask && worker.pendingItemNumber) {
+      delete worker.pendingItemNumber
+      writeInstance(worker)
+    }
     gate.status = 'resolved'
     gate.resolution = answer
     gate.resolvedBy = resolvedBy
@@ -3180,6 +3221,9 @@ export class WorkerManager {
         ? { parentWorkerId: parentWorker.id, parentTaskId: options.parent!.taskId }
         : {}),
       ...(options.keepOpen ? { keepOpen: true } : {}),
+      ...(options.gate && options.itemNumber
+        ? { pendingItemNumber: options.itemNumber }
+        : {}),
       // A gate-held start waits idle: its first task begins at the
       // gate's resolution, not now.
       status: options.gate ? 'idle' : 'running',
@@ -4004,6 +4048,7 @@ export class WorkerManager {
         }
       } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
+      ...(worker.pendingItemNumber ? { itemNumber: worker.pendingItemNumber } : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
       ...(lineage.sentBy ? { sentBy: lineage.sentBy } : {}),
       task: spec,
@@ -4027,6 +4072,9 @@ export class WorkerManager {
     worker.latestTaskId = record.id
     worker.status = 'running'
     delete worker.stopped
+    // The parked item number is consumed by this dispatch (stamped
+    // on its record above); the instance no longer carries it.
+    delete worker.pendingItemNumber
     writeInstance(worker)
     journalWorkerLine(bot.name, {
       role: 'worker',
@@ -4036,6 +4084,18 @@ export class WorkerManager {
       workerStatus: 'running',
       at: record.createdAt
     })
+    // A gate-held start's parked item links now that its dispatch
+    // durably exists (#113); the host re-reads the item, so changes
+    // made while the gate was parked (close, move, new question)
+    // win over the parked number.
+    if (record.itemNumber) {
+      try {
+        this.hooks.onItemDispatchStarted?.(bot, { ...worker }, toSummary(record), record.itemNumber)
+      } catch {
+        // A failing link hook must not break the run it announces;
+        // the stamp on the record keeps the intent inspectable.
+      }
+    }
     // An explicit resume source inherits its link to this task at
     // once (manual resume, CLI retry, decision continuation) — the
     // source's failure becomes history from this moment, not a
@@ -5137,6 +5197,7 @@ export class WorkerManager {
     }
     const liveTask = this.liveTaskOf(botName, worker)
     worker.stopped = true
+    delete worker.pendingItemNumber
     writeInstance(worker)
     if (liveTask) {
       await this.interruptLiveTask(botName, liveTask, 'Stopped.')
@@ -5178,6 +5239,7 @@ export class WorkerManager {
     }
     const liveTask = this.liveTaskOf(botName, worker)
     worker.stopped = true
+    delete worker.pendingItemNumber
     writeInstance(worker)
     if (liveTask) {
       await this.interruptLiveTask(botName, liveTask, 'Released.')
@@ -5227,6 +5289,7 @@ export class WorkerManager {
       throw new Error('The worker is still running; wait for it to finish before discarding.')
     }
     worker.stopped = true
+    delete worker.pendingItemNumber
     writeInstance(worker)
     if (liveTask) {
       await this.interruptLiveTask(botName, liveTask, 'Discarded while running.')

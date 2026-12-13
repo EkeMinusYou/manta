@@ -2393,3 +2393,11 @@ BN 監査クラスタA（ホスト設定：一般／外観／アカウント／�
 - 公開対象の照合（承認時の SHA・ブランチ・単一 push 先・repo）： 承認はホストコミット後の確定 SHA に対して行う（拒否時はローカルに留まる）。承認後に repo/branch/base とブランチ先端 SHA を再検証し、承認後の差替えは push 前に拒否する。履歴は承認時の base SHA への merge-base 一致とマージコミットなしを検証し、余計な・書き換えた履歴を拒否する。pushurl は単一で fetch 元と一致しなければ拒否する。push は `<固定 SHA>:refs/heads/<専用ブランチ>` のみで、ブランチ名だけを信用しない。既存 PR の照会（作成前・曖昧な失敗後の再照会）と失敗時の再試行は従来のまま。
 - 検証： 型検査込み `npm run build` 通過。`node --test tools/qa/pull-request.test.mjs tools/qa/worker-content.test.mjs` は合計36件中34件通過・2件スキップ（スキップは unix ソケット bind が親 Seatbelt で拒否される環境依存の2件）。新規に、承認後の先端差替え・repo 差替え・余計な履歴の拒否と固定 SHA push の引数を模擬ホストで確認し、検査器の拡張はリテラル遮断を維持したまま通過を確認した。変更ファイル15点全てで `sensitive()` が false であることも確認した。
 - 未検証： 実 Workspace 隔離下でのソケット接続の往復、実 Git ワークツリーでの履歴検証、実 push・実 PR・実 `gh` 認証は未確認（実 push/PR は Home 担当）。状態は「部分」のまま。
+
+## 117. #113 ワーカー起動・再開時の案件自動紐付け（2026-12-13、部分）
+
+- Orca 根拠（ローカル `~/src/github.com/stablyai/orca`）: `src/main/bots/bot-items-writes.ts` の `linkStartedWorker`（対話要旨は §8 の調査記録と同一）— `worker-start --item` で開始に成功したDispatchを1回だけリンクし、Item自身のBotが起動したときだけ planned/waiting と未回答質問の無い needs_you を In progress へ戻す。closed Itemはリンクを受けず、他者の起動は状態を動かさない。`bot-item-worker-links.ts` がDispatch変更から追従リンクするが、Mantaは記録形（dispatch:<id>行）に合わせて開始成功時に同期でリンクする。
+- 実装: CLI `worker-start --item <n>` / `send --to worker:<id> --item <n>`（`cli/manta.mjs`、番号は明示フラグのみ・本文推測なし）、RPC `worker.start`/`worker.send` の `item`（`orchestration-server.ts`：開始前にItemの存在とopen状態を検証し、closed/unknownはWorkerを作らず拒否）、成功したDispatch IDの重複なし保存と状態遷移（`items.ts` `linkStartedWorker`、既存の `linked`/`status` イベント形のみ使用＝旧形式互換）。未指定のフォローアップと `--retry-of` は、既存リンク先のopen Itemが一意なときだけ継承し、曖昧なときは何もしない。入れ子Workerの開始はリンクするが状態は動かさない。案内はプリアンブル（`sessions.ts`）と同梱スキル（GUIDE/follow-up）に追記。
+- 境界として記録: 所有者の完了/取消ガード（#111 P1）は本件の範囲外で不変。Item状態は従来どおり手動が正であり、失敗した実行で自動では書き換えない。
+- 追補（ゲート保留の保持）: `worker-start --item --gate` は番号をWorkerInstanceの `pendingItemNumber` に保持し、ゲート解決で始まる初Dispatchの記録に `itemNumber` として刻印して消費する（`onItemDispatchStarted` フックが開始成功時のみリンク）。保持中の閉鎖・他Botへの移動・未回答質問の発生・所有者への再割当は解決時に再読して勝ち、停止/解放/破棄と開始できない解決では保持を捨てる。
+- 検証: 新規 `tools/qa/worker-item-link.test.mjs` 23件（ItemManager意味論、フルサーバ経路の開始/send/継承/retry/入れ子、ゲート保持とその競合5件、CLI usage）が通過。Bot台帳はテスト用のメモリ実装（bots.tsエクスポート差し替え＋journal差し替え、#114式）で、bot.json/conversation.jsonl が名前保護されるサンドボックスでも全件実行できる。`npm run build` 通過。実機（実CLI・実Botでのworker-start --item往復）は未確認のため状態は「部分」。
