@@ -27,6 +27,19 @@ Bot 作成時の「権限」、Bot 設定の「権限」、ホーム入力欄、
 - 内容走査が残るのは Workspace access の外だけです。ワークツリーのセットアップ（所有者コマンドが実ツリーで通信しながら動くため: `workspacePathGuards`）、ホストコミットとローカル統合の提出前検査（外部公開の保護: `worker-content.ts` の `sensitive`）、古い Bot ファイルの取り込み読み取り（`bot-import.ts` の行マスク）と見回り結果の検証（`look-around`）、診断やキー入力のログマスクです。これらは Workspace access の操作を拒否しません。
 - macOS の sandbox-exec、/opt/homebrew/bin の Node.js と rg が必要。ルート検査や隔離に失敗した場合は原因を通知して停止する。Ask や Full access へ自動切替しない。リンク作成やネットワークを必要とするテスト・ビルドは失敗する場合がある。
 
+### ローカルWeb画面を汎用に検証する（headless_run、#112）
+
+固定2ツール（`headless_check`／`headless_usage_check`）はそのまま使えます。対象がプロジェクト固有の画面のときは、ケースごとにホストを改修せず、ワーカー自身がページと手順を指定する `headless_run` を使えます。通常の Workspace access のまま使え、通常シェルにブラウザ権限は追加されません。
+
+- 入力はすべて文字列です。`page`（必須）： ワークスペース相対の `.html` ファイル、または `index.html` を含むディレクトリ。登録済みの読み書き可能外部フォルダ配下の絶対パスも可。`steps`（必須）： 下記ステップのJSON配列文字列（1〜100件）。任意： `viewport`（例 `"1280x800"`）、`theme`（`light`｜`dark`）、`init`（ページフォルダ配下の検査済み `.js` をページスクリプトより前に注入。モック差し込み用）、`timeoutMs`（全体、既定30000・上限60000）。
+- ステップの `action`： `goto`（`page`）、`waitFor`（`selector`／`text`、または `kind:"scrollBottom"`＋`tolerance`。`timeoutMs` 既定5000・上限15000）、`wait`（`ms`）、`click`／`hover`（`selector`、実ポインタ）、`fill`（`selector`＋`text`： クリックで焦点→全選択→削除→信頼テキスト入力）、`type`（`selector`任意＋`text`）、`press`（`key`＋任意 `modifiers`）、`scroll`（`selector`任意＋`deltaX`／`deltaY`、実ホイール）、`drag`（`from`→`to`、押下→補間移動→解放の実ポインタ）、`dragBy`（`selector`＋`dx`／`dy`）、`setTheme`（`theme`）、`resize`（`width`／`height`）、`evaluate`（`expression`、ページ文脈だけ。ホストでは実行されません）、`screenshot`、`assert`。
+- `assert` の `kind`： `text`（`selector`＋`equals`／`contains`）、`pageText`、`value`（入力値）、`style`（`selector`＋`property`＋`equals`、計算色など）、`count`、`exists`、`rect`（位置・寸法、`near`許容差）、`scrollBottom`（末尾追従）、`order`（要素テキストの並び、`texts`）。
+- 配信と隔離： 許可ルート（ワークスペースと読み書き可能登録）配下の検査済みファイルだけを仮想オリジンで配信します（リンク・ハードリンク・名前保護対象は拒否、拡張子許可制、1ファイル8MiB・合計32MiB・200リクエストまで）。アセットはルートからのパスを優先し、Builtアプリの絶対パス参照にはページフォルダ配下も配信します（同一ルート内）。URLは指定できません。配信外のリクエストは遮断し、ブラウザには破棄ポートへのプロキシと名前解決不可の指定も付けます。一時プロファイル＋ Chromium サンドボード有効（`--no-sandbox` なし）、Google Chrome と実プロファイルは使いません。Shell はホスト検証済みの専用Shell（所有者導入または Playwright キャッシュ）から自動検出され、環境変数は読みません。未導入時は復旧コマンド（`node tools/qa/install-headless-shell.cjs`）を返します。playwright-core は不要です。
+- 結果： 構造化JSON（`ok`、ステップごとの成否と詳細、失敗ステップ・理由、配信診断、スクリーンショット寸法）にPNG画像を添付します。ステップや検証の失敗でも同じ形で返り（MCPの `isError`）、失敗時点の画像が含まれます。全体・ステップごとのタイムアウトがあり、終了時は必ずブラウザを閉じ一時プロファイルを片付けます。
+- Playwrightテストの再利用について： ワークスペース内の Playwright テストをこのツール経由で実行することはしません（ワーカー編集可能なコードをホストで実行するため）。宣言的ステップが Playwright の基本操作（locator起点のクリック・入力・ドラッグ・検証）に相当します。既存スイートの実行は従来どおり、ホスト端末（Workspace外）で `tools/qa/headless-shell.cjs` の信頼済みランチャーを使います（その場合の `HEADLESS_SHELL`／`PLAYWRIGHT_CORE` は操作者自身の選択です）。
+- 使用例： `tools/qa/fixtures/headless-generic/sample.html` と `sample.spec.json`。遅延後に最下部へ追従するフィード（#88相当）、表示中の通知の色が変わる＋テーマ切替での計算色変化（#90相当）、実ポインタのドラッグ（ポインタ操作とHTML5ドラッグの両方）による並べ替え（#93相当）を1つの汎用サンプルで検証します。
+- ホストで直接検証する最小手順（Workspaceセッションを経由しません）： ホスト端末（親サンドボックス外）で `npm run build` の後に `npm run qa:headless-generic`（`node tools/qa/headless-run-generic.cjs`）。これは信頼ランチャー（`toolLauncher`）をそのまま駆動し、サンプルの構造化結果を標準出力へ、PNGを `out/headless-generic.png` へ出します。終了コードは結果の `ok` に対応します。専用Shellの検出は `HEADLESS_SHELL`（操作者自身の選択）→ 所有者導入（`<MANTA_HOME>/tools/chrome-headless-shell/`）→ Playwrightキャッシュの順で、無ければ復旧コマンドを表示して終了します。任意の仕様JSONを第1引数に、出力先PNGを第2引数に指定できます。
+
 ## ワークツリーのセットアップ
 
 プロジェクト設定（ホストの「プロジェクト」設定）で所有者が設定したコマンドだけを、所有を確認した Git ワークツリーでワーカー開始前にホストが実行し、完了するまで待ちます。既定は空で、何も実行しません。リポジトリ内のファイル（orca.yaml 等）からは読みません。

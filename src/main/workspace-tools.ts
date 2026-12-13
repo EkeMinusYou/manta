@@ -17,9 +17,10 @@ export interface ToolPolicy {
   temp: string
   reader: string[]
   records: string[]
-  /** Host-verified dedicated headless shell for the fixed headless
-   * tools only. It never reaches the shell profile or shell
-   * environment. The launcher spawns it directly and drives CDP over
+  /** Host-verified dedicated headless shell for the dedicated
+   * headless tools only (fixed checks and headless_run, #112). It
+   * never reaches the shell profile or shell environment. The
+   * launcher spawns it directly and drives CDP over
    * --remote-debugging-pipe (#98); no playwright-core is loaded. */
   browser?: { shell: string }
   /** Per-task pull-request endpoint (#105): a Unix socket in the host
@@ -62,8 +63,9 @@ const directProfile = shellProfile + policy.records.map(name=>{
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
   write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent'],
-  pull_request_create:['title','body','draft','files']
+  pull_request_create:['title','body','draft','files'], headless_run:['page','steps','viewport','theme','init','timeoutMs']
 }
+const optionalFields = {headless_check:['text'],headless_usage_check:['percent'],headless_run:['viewport','theme','init','timeoutMs']}
 const writableExts=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
 const readonlyExts=policy.roots.slice(1).filter(r=>!r.writable).length
 const shellDescription='Run offline under Seatbelt in the dedicated workspace tree (no network, no links, no Git metadata). Trees that cannot be verified free of hardlinks and non-.bin symlinks run in an incremental checked copy instead. Use relative paths for the workspace tree.'+
@@ -76,9 +78,10 @@ const tools = Object.entries(fields).map(([name,keys])=>({
     name==='headless_check' ? 'Render a fixed local test page in the dedicated sandboxed headless shell: fill, click and screenshot it. No scripts, URLs, network or host files; the only input is optional text.' :
     name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' :
     name==='pull_request_create' ? 'Create a GitHub pull request for this task dedicated branch. The host verifies the repository, branch and eligible changes, commits if needed, pushes the dedicated branch (never main, never force) and creates the PR with gh; credentials stay on the host and no repository, branch or base can be supplied. Optional title, body, draft and exact files. Returns structured JSON with the PR URL or a coded failure.' :
+    name==='headless_run' ? 'Run a worker-specified local page in the dedicated sandboxed headless shell (#112): page is a workspace-relative .html file or directory (checked files only, served from the workspace or a registered writable external root), steps is a JSON array string of declarative steps: {"action":"goto","page":"sub/index.html"},{"action":"waitFor","selector":"#done"|"kind":"scrollBottom","timeoutMs":5000},{"action":"click","selector":"#go"},{"action":"fill","selector":"input","text":"hi"} (real pointer focus, select-all, trusted text input),{"action":"type","text":"..."},{"action":"press","key":"Enter","modifiers":["meta"]},{"action":"hover","selector":"#x"},{"action":"scroll","selector":"#feed","deltaY":600} (real mouse wheel),{"action":"drag","from":"#a","to":"#b"} / {"action":"dragBy","selector":"#a","dx":0,"dy":80} (real pointer press, interpolated moves, release),{"action":"setTheme","theme":"dark"|"light"},{"action":"resize","width":900,"height":600},{"action":"evaluate","expression":"document.title"} (page-context only),{"action":"wait","ms":400},{"action":"screenshot"},{"action":"assert","kind":"text|value|style|count|exists|rect|scrollBottom|order|pageText","selector":"#x","property":"background-color","equals":"...","contains":"...","texts":["B","A"],"tolerance":4,"near":2}. Optional viewport "1280x800", theme light|dark, init = a checked .js file under the page root injected before page scripts (test mocks), timeoutMs overall (default 30000). Returns structured JSON {ok,page,viewport,theme,steps:[{step,action,status,...}],failure,diagnostics,screenshot} plus a PNG image part; assertion or step failures return isError with the same structure and a screenshot of the failure point. Fresh profile, Chromium sandbox on, every request outside the served workspace files is aborted (plus a discard proxy and unresolvable DNS), no host script ever runs, overall and per-step timeouts are enforced and the browser is always closed. The fixed headless_check/headless_usage_check tools keep their original meaning.' :
     (name==='write'||name==='edit') ? name+' in the workspace'+(writableExts.length?' and in registered writable external folders':'')+(readonlyExts?' (read-only external folders refuse writes)':'') : name+' in the workspace',
   inputSchema:{type:'object',additionalProperties:false,properties:Object.fromEntries(keys.map(k=>[k,{type:'string'}])),
-    required:keys.filter(k=>!(name==='headless_check'&&k==='text')&&!(name==='headless_usage_check'&&k==='percent')&&name!=='pull_request_create'&&(k!=='path'||['read','edit','write'].includes(name)))}
+    required:keys.filter(k=>!(optionalFields[name]||[]).includes(k)&&name!=='pull_request_create'&&(k!=='path'||['read','edit','write'].includes(name)))}
 })).filter(t=>t.name!=='pull_request_create'||!!policy.pr)
 // pull_request_create is the one tool whose inputs are not all strings.
 for(const t of tools)if(t.name==='pull_request_create'){
@@ -216,7 +219,7 @@ async function cdpScreenshot(cdp,sessionId){
   if(png.length<24||![137,80,78,71,13,10,26,10].every((v,i)=>png[i]===v))throw Error('headless screenshot is not a PNG')
   return png
 }
-async function launchDedicated(tmp){
+async function launchDedicated(tmp,extraArgs){
   if(!policy.browser||!policy.browser.shell)throw Error(HEADLESS_RECOVERY)
   const profile=fs.mkdtempSync(path.join(tmp,'profile-'))
   const child=cp.spawn(policy.browser.shell,[
@@ -224,6 +227,7 @@ async function launchDedicated(tmp){
     '--remote-debugging-pipe',
     '--no-first-run','--no-default-browser-check',
     '--disable-background-networking','--disable-sync','--disable-extensions','--disable-gpu',
+    ...(extraArgs||[]),
     '--window-size=1280,800','about:blank'
   ],{stdio:['ignore','pipe','pipe','pipe','pipe'],env:{...process.env,HOME:tmp,TMPDIR:tmp}})
   // Drain shell logs so a chatty browser never blocks on a full pipe.
@@ -237,7 +241,13 @@ async function launchDedicated(tmp){
     if(child.exitCode===null&&!child.killed){
       child.kill('SIGTERM')
       await Promise.race([exited,delayQuiet(3000)])
-      if(child.exitCode===null)child.kill('SIGKILL')
+      if(child.exitCode===null){
+        child.kill('SIGKILL')
+        // Bounded wait for the kill to land: cleanup must not
+        // report success (or remove the job temp dir) while the
+        // browser process is still exiting.
+        await Promise.race([exited,delayQuiet(2000)])
+      }
     }
   }
   try{
@@ -325,6 +335,554 @@ async function headlessUsageCheck(percentText,tmp){
     return {text:JSON.stringify({percent,usage,width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}),image:png.toString('base64')}
   }finally{await shell.close().catch(()=>{})}
 }
+// Generic worker-specified browser run (#112): the worker names a
+// checked local page under an allowed root and a declarative step
+// list; this trusted launcher interprets the steps over the CDP
+// pipe. Prior art: T3 Code packages/contracts/src/previewAutomation.ts
+// (click/type/press/scroll/evaluate/waitFor/resize/setColorScheme/
+// hover/drag operations, bounded timeouts) and Orca's
+// config/scripts/component-fixtures/ fixtures MCP server (image
+// content parts, theme selection). Manta's differences are the
+// invariants: no playwright-core and no worker code ever runs on
+// the host, no URL is accepted (only checked files under the roots
+// are served on a virtual origin), Chromium's sandbox stays on in
+// a fresh profile, and external requests are aborted at the Fetch
+// layer with a discard proxy and unresolvable DNS behind them.
+const GENERIC_ORIGIN='fixture.invalid'
+const GENERIC_TYPES={'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.json':'application/json','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2','.wasm':'application/wasm','.txt':'text/plain','.md':'text/plain','.map':'application/json'}
+const GENERIC_ACTIONS={goto:['page'],waitFor:['selector','text','kind','timeoutMs','tolerance'],wait:['ms'],click:['selector','timeoutMs'],fill:['selector','text','timeoutMs'],type:['selector','text','timeoutMs'],press:['key','modifiers'],hover:['selector','timeoutMs'],scroll:['selector','deltaX','deltaY','intoView','timeoutMs'],drag:['from','to','timeoutMs'],dragBy:['selector','dx','dy','timeoutMs'],setTheme:['theme'],resize:['width','height'],evaluate:['expression'],screenshot:[],assert:['kind','selector','property','equals','contains','texts','tolerance','near']}
+const GENERIC_KEYS={Enter:['Enter','Enter',13,'\r'],Tab:['Tab','Tab',9,'\t'],Escape:['Escape','Escape',27,''],Backspace:['Backspace','Backspace',8,''],Delete:['Delete','Delete',46,''],ArrowDown:['ArrowDown','ArrowDown',40,''],ArrowUp:['ArrowUp','ArrowUp',38,''],ArrowLeft:['ArrowLeft','ArrowLeft',37,''],ArrowRight:['ArrowRight','ArrowRight',39,''],Home:['Home','Home',36,''],End:['End','End',35,''],PageDown:['PageDown','PageDown',34,''],PageUp:['PageUp','PageUp',33,''],' ':[' ','Space',32,' ']}
+function genericStepError(i,msg){return Error('Invalid headless_run: step '+i+' '+msg)}
+function genericStr(v,max){return typeof v==='string'&&v.length<=max&&!/\0/.test(v)?v:null}
+function genericNum(v,min,max){return typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max?v:null}
+function genericKebab(prop){return prop.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())}
+function genericTrunc(v){return typeof v==='string'?v.slice(0,300):v}
+function genericJson(v){try{var t=JSON.stringify(v);if(t===undefined)return null;return t.length>500?t.slice(0,500):JSON.parse(t)}catch{return null}}
+// Media-style bounded race: the losing work settles into a handled
+// branch instead of rejecting unobserved after the browser closes.
+async function raceStep(promise,ms){
+  var settled=promise.then(v=>({v:v}),e=>({e:e}))
+  var r=await Promise.race([settled,delayQuiet(ms).then(()=>({timeout:true}))])
+  if(r.timeout)throw Error('headless_run timed out')
+  if(r.e)throw r.e
+  return r.v
+}
+// Name protection mirrors the trusted worker's hidden() rules and
+// the Seatbelt profile's name denies (case-insensitive), so a page
+// or asset the worker tools would refuse is never served either.
+function genericProtected(rel,isRoot){
+  if(isRoot&&policy.records.includes(rel.split('/')[0]))return true
+  return rel.split('/').some(part=>/^\.(env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|claude|codex|kube|azure|manta|local)/i.test(part)||/(secret|credential|password|passwd|token|api[-_]?key|private[-_]?key|service[-_]?account|kubeconfig|keychain|oauth|\.env|\.(pem|p12|pfx|key|jks|kdbx|keystore|keytab|der|crt|cer|mobileprovision|sqlite3?|db|tfstate|tfvars)$)/i.test(part)||/^(id_(rsa|ecdsa|ed25519|dsa)|auth\.json|bot\.json|session\.json|conversation\.jsonl)/i.test(part))
+}
+function genericBases(){
+  var list=[{path:policy.roots[0].path,isRoot:true}]
+  policy.roots.slice(1).filter(r=>r.writable).forEach(r=>list.push({path:r.path,isRoot:false}))
+  return list
+}
+function genericLocate(input){
+  if(typeof input!=='string'||!input||input.length>512||/[\x00-\x1f\x7f]/.test(input))return null
+  var bases=genericBases(),base=null,rel=null
+  if(path.isAbsolute(input)){
+    for(var i=0;i<bases.length;i++){var b=bases[i];if(input===b.path||input.startsWith(b.path+'/')){base=b;rel=input.slice(b.path.length).replace(/^\//,'');break}}
+    if(!base)return null
+  }else{base=bases[0];rel=input.replace(/^\.\//,'')}
+  var parts=rel.split('/').filter(p=>p&&p!=='.')
+  if(parts.includes('..'))return null
+  return {base:base,rel:parts.join('/')}
+}
+function genericIdentity(st){return [st.dev,st.ino,st.size,st.mtimeMs].join(':')}
+// Every check is made from the fixed authorized root (base), never
+// from a derived sub-root: components are walked one by one from
+// the root, symlinks/hardlinks are refused, '..' segments (raw or
+// URL-decoded) never reach the filesystem, and the real path must
+// stay under the root's real path. The returned identity lets the
+// reader prove the bytes it read still belong to the checked file.
+function genericChecked(base,rel){
+  if(rel==='')rel='index.html'
+  if(rel.split('/').includes('..'))return null
+  if(genericProtected(rel,base.isRoot))return null
+  var rootReal
+  try{rootReal=fs.realpathSync(base.path)}catch{return null}
+  var parts=rel.split('/'),cur=rootReal
+  for(var i=0;i<parts.length;i++){
+    cur=path.join(cur,parts[i])
+    var st
+    try{st=fs.lstatSync(cur)}catch{return null}
+    if(st.isSymbolicLink())return null
+    if(i<parts.length-1&&!st.isDirectory())return null
+    if(i<parts.length-1)continue
+    if(st.isDirectory()){
+      var idxRel=rel+'/index.html'
+      if(genericProtected(idxRel,base.isRoot))return null
+      var idx=path.join(cur,'index.html'),ist
+      try{ist=fs.lstatSync(idx)}catch{return null}
+      if(!ist.isFile()||ist.isSymbolicLink()||ist.nlink!==1||ist.size>8*1024*1024)return null
+      var ireal
+      try{ireal=fs.realpathSync.native(idx)}catch{return null}
+      if(!ireal.startsWith(rootReal+'/'))return null
+      return {file:ireal,rel:idxRel,size:ist.size,id:genericIdentity(ist)}
+    }
+    if(!st.isFile()||st.nlink!==1||st.size>8*1024*1024)return null
+    var real
+    try{real=fs.realpathSync.native(cur)}catch{return null}
+    if(!real.startsWith(rootReal+'/'))return null
+    return {file:real,rel:rel,size:st.size,id:genericIdentity(st)}
+  }
+  return null
+}
+// Read-through check: open with O_NOFOLLOW, prove the opened file
+// has the checked identity, read from that fd, then re-run the
+// whole root-relative check and require the same identity again.
+// A link swap or replacement between check and read therefore
+// fails closed instead of serving bytes from outside the root.
+function genericReadChecked(base,rel){
+  var checked=genericChecked(base,rel)
+  if(!checked)return null
+  var fd
+  try{fd=fs.openSync(checked.file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0))}catch{return null}
+  try{
+    if(genericIdentity(fs.fstatSync(fd))!==checked.id)return null
+    var bytes=fs.readFileSync(fd)
+    if(genericIdentity(fs.fstatSync(fd))!==checked.id)return null
+    var again=genericChecked(base,rel)
+    if(!again||again.id!==checked.id||again.file!==checked.file)return null
+    return {bytes:bytes,rel:checked.rel,size:bytes.length,id:checked.id}
+  }catch{return null}finally{try{fs.closeSync(fd)}catch{}}
+}
+function genericExt(rel){var i=rel.lastIndexOf('.');return i>=0?rel.slice(i).toLowerCase():''}
+function genericUrlPath(rel){return rel.split('/').map(encodeURIComponent).join('/')}
+function genericValidateStep(s,i,base){
+  if(!s||typeof s!=='object'||Array.isArray(s))throw genericStepError(i,'must be an object')
+  var keys=GENERIC_ACTIONS[s.action]
+  if(!keys)throw genericStepError(i,'unknown action')
+  for(var k in s){if(k!=='action'&&!keys.includes(k))throw genericStepError(i,'unknown field '+k)}
+  function str(f,max,required){var v=s[f];if(v===undefined){if(required)throw genericStepError(i,f+' is required');return}if(genericStr(v,max)===null)throw genericStepError(i,f+' is invalid')}
+  function num(f,min,max,required){var v=s[f];if(v===undefined){if(required)throw genericStepError(i,f+' is required');return}if(genericNum(v,min,max)===null)throw genericStepError(i,f+' is invalid')}
+  function tm(){if(s.timeoutMs!==undefined&&genericNum(s.timeoutMs,100,15000)===null)throw genericStepError(i,'timeoutMs is invalid')}
+  if(s.action==='goto'){
+    str('page',512,true)
+    var loc=genericLocate(s.page)
+    if(!loc||loc.base.path!==base.path)throw genericStepError(i,'page is outside the page root')
+    var f=genericChecked(loc.base,loc.rel)
+    if(!f||genericExt(f.rel)!=='.html')throw genericStepError(i,'page is not servable')
+  }else if(s.action==='waitFor'){
+    tm();str('selector',500,false);str('text',1000,false)
+    if(s.kind!==undefined&&['selector','text','scrollBottom'].indexOf(s.kind)<0)throw genericStepError(i,'kind is invalid')
+    if(s.kind==='scrollBottom'){str('selector',500,true);if(s.tolerance!==undefined&&genericNum(s.tolerance,0,1000)===null)throw genericStepError(i,'tolerance is invalid')}
+    else if(!s.selector&&!s.text)throw genericStepError(i,'selector or text is required')
+  }else if(s.action==='wait'){num('ms',0,10000,true)
+  }else if(s.action==='click'){str('selector',500,true);tm()
+  }else if(s.action==='fill'){str('selector',500,true);str('text',2000,true);tm()
+  }else if(s.action==='type'){str('selector',500,false);str('text',2000,true);tm()
+  }else if(s.action==='press'){
+    str('key',32,true)
+    if(s.modifiers!==undefined&&(!Array.isArray(s.modifiers)||s.modifiers.length>4||s.modifiers.some(m=>['alt','control','meta','shift','Alt','Control','Meta','Shift'].indexOf(m)<0)))throw genericStepError(i,'modifiers are invalid')
+  }else if(s.action==='hover'){str('selector',500,true);tm()
+  }else if(s.action==='scroll'){
+    str('selector',500,false);num('deltaX',-10000,10000,false);num('deltaY',-10000,10000,false);tm()
+    if(s.intoView!==undefined&&typeof s.intoView!=='boolean')throw genericStepError(i,'intoView is invalid')
+    if(s.selector===undefined&&s.deltaX===undefined&&s.deltaY===undefined)throw genericStepError(i,'deltaX, deltaY or selector is required')
+  }else if(s.action==='drag'){str('from',500,true);str('to',500,true);tm()
+  }else if(s.action==='dragBy'){str('selector',500,true);num('dx',-4000,4000,true);num('dy',-4000,4000,true);tm()
+  }else if(s.action==='setTheme'){if(s.theme!=='light'&&s.theme!=='dark')throw genericStepError(i,'theme is invalid')
+  }else if(s.action==='resize'){num('width',200,4000,true);num('height',200,4000,true)
+  }else if(s.action==='evaluate'){str('expression',4000,true)
+  }else if(s.action==='screenshot'){
+  }else if(s.action==='assert'){
+    if(['text','value','style','count','exists','rect','scrollBottom','order','pageText'].indexOf(s.kind)<0)throw genericStepError(i,'kind is invalid')
+    if(s.kind!=='pageText')str('selector',500,true)
+    if(s.kind==='style')str('property',64,true)
+    if(s.kind==='text'||s.kind==='pageText'){
+      if(s.equals!==undefined)str('equals',2000,false)
+      if(s.contains!==undefined&&genericStr(s.contains,2000)===null)throw genericStepError(i,'contains is invalid')
+      if(s.equals===undefined&&s.contains===undefined)throw genericStepError(i,'equals or contains is required')
+    }
+    if(s.kind==='value')str('equals',2000,true)
+    if(s.kind==='count'&&(typeof s.equals!=='number'||!Number.isInteger(s.equals)||s.equals<0||s.equals>10000))throw genericStepError(i,'equals is invalid')
+    if(s.kind==='rect'){
+      str('property',32,true)
+      if(['x','y','top','bottom','left','right','width','height'].indexOf(s.property)<0)throw genericStepError(i,'property is invalid')
+      num('equals',-10000,10000,true)
+      if(s.near!==undefined&&genericNum(s.near,0,1000)===null)throw genericStepError(i,'near is invalid')
+    }
+    if(s.kind==='order'&&(!Array.isArray(s.texts)||s.texts.length>50||s.texts.some(t=>typeof t!=='string'||t.length>300)))throw genericStepError(i,'texts is invalid')
+    if(s.kind==='scrollBottom'&&s.tolerance!==undefined&&genericNum(s.tolerance,0,1000)===null)throw genericStepError(i,'tolerance is invalid')
+  }
+}
+function genericParse(a){
+  var located=genericLocate(a.page)
+  if(!located)throw Error('Invalid headless_run page: outside the workspace roots or malformed')
+  var entry=genericChecked(located.base,located.rel)
+  if(!entry)throw Error('headless_run page not found or not servable under the workspace: '+(located.rel||'index.html'))
+  if(genericExt(entry.rel)!=='.html')throw Error('Invalid headless_run page: an .html file or a directory containing index.html is required')
+  var steps
+  try{steps=JSON.parse(a.steps)}catch{throw Error('Invalid headless_run steps: not JSON')}
+  if(!Array.isArray(steps)||!steps.length||steps.length>100)throw Error('Invalid headless_run steps: an array of 1..100 steps is required')
+  var viewport={width:1280,height:800}
+  if(a.viewport!==undefined){
+    var m=/^(\d{2,4})x(\d{2,4})$/.exec(a.viewport)
+    if(!m)throw Error('Invalid headless_run viewport')
+    viewport={width:Number(m[1]),height:Number(m[2])}
+    if(viewport.width<200||viewport.height<200||viewport.width>4000||viewport.height>4000)throw Error('Invalid headless_run viewport')
+  }
+  var theme=null
+  if(a.theme!==undefined){if(a.theme!=='light'&&a.theme!=='dark')throw Error('Invalid headless_run theme');theme=a.theme}
+  var timeoutMs=30000
+  if(a.timeoutMs!==undefined){
+    if(!/^\d+$/.test(a.timeoutMs))throw Error('Invalid headless_run timeoutMs')
+    timeoutMs=Number(a.timeoutMs)
+    if(timeoutMs<1000||timeoutMs>60000)throw Error('Invalid headless_run timeoutMs')
+  }
+  var initSource=null
+  if(a.init!==undefined){
+    var iloc=genericLocate(a.init)
+    if(!iloc||iloc.base.path!==located.base.path)throw Error('Invalid headless_run init: outside the page root')
+    var ifile=genericChecked(iloc.base,iloc.rel)
+    if(!ifile||ifile.size>262144||(genericExt(ifile.rel)!=='.js'&&genericExt(ifile.rel)!=='.mjs'))throw Error('Invalid headless_run init: a checked .js file under the page root is required')
+    var iread=genericReadChecked(iloc.base,iloc.rel)
+    if(!iread||iread.bytes.length>262144)throw Error('Invalid headless_run init: a checked .js file under the page root is required')
+    initSource=iread.bytes.toString('utf8')
+  }
+  steps.forEach((s,i)=>genericValidateStep(s,i,located.base))
+  var entryDir=entry.rel.includes('/')?entry.rel.slice(0,entry.rel.lastIndexOf('/')):''
+  return {base:located.base,entry:entry,entryDir:entryDir,steps:steps,viewport:viewport,theme:theme,timeoutMs:timeoutMs,initSource:initSource}
+}
+// Single page-side probe shape, always parameterized as JSON: the
+// selector and expectations travel as values, never as interpolated
+// code. Kinds mirror what the step drivers and assertions consume.
+function headlessProbe(p){
+  function vis(el){if(!el)return false;var r=el.getBoundingClientRect();var s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
+  function rectOf(el){var r=el.getBoundingClientRect();return{x:r.left,y:r.top,width:r.width,height:r.height,top:r.top,bottom:r.bottom,left:r.left,right:r.right}}
+  try{
+    if(p.kind==='state'){var el=document.querySelector(p.selector);return{found:!!el,visible:vis(el),text:el?(el.innerText||el.textContent||'').slice(0,1000):null}}
+    if(p.kind==='rect'||p.kind==='rectRaw'){var e2=document.querySelector(p.selector);if(!e2)return{found:false};if(p.kind==='rect')e2.scrollIntoView({block:'nearest',behavior:'instant'});var rr=rectOf(e2);rr.found=true;rr.visible=vis(e2);return rr}
+    if(p.kind==='text'){var e3=document.querySelector(p.selector);return{found:!!e3,text:e3?(e3.innerText||e3.textContent||'').slice(0,2000):null}}
+    if(p.kind==='pageText'){return{text:(document.body?document.body.innerText:'').slice(0,4000)}}
+    if(p.kind==='style'){var e4=document.querySelector(p.selector);return{found:!!e4,value:e4?getComputedStyle(e4).getPropertyValue(p.property):null}}
+    if(p.kind==='value'){var e5=document.querySelector(p.selector);return{found:!!e5,value:e5?('value' in e5?String(e5.value):(e5.innerText||'')):null}}
+    if(p.kind==='count'){return{count:document.querySelectorAll(p.selector).length}}
+    if(p.kind==='scroll'){var e6=document.querySelector(p.selector);if(!e6)return{found:false};return{found:true,scrollTop:e6.scrollTop,scrollLeft:e6.scrollLeft,scrollHeight:e6.scrollHeight,scrollWidth:e6.scrollWidth,clientHeight:e6.clientHeight,clientWidth:e6.clientWidth}}
+    if(p.kind==='texts'){return{texts:Array.prototype.map.call(document.querySelectorAll(p.selector),function(e){return(e.innerText||e.textContent||'').trim().slice(0,200)})}}
+  }catch(e){return{found:false,error:true}}
+  return{found:false}
+}
+async function genericProbe(cdp,sessionId,p){
+  return cdpEvaluate(cdp,sessionId,'('+headlessProbe.toString()+')('+JSON.stringify(p)+')')
+}
+async function genericCenter(cdp,sessionId,selector,timeoutMs){
+  var deadline=Date.now()+(timeoutMs||5000),last=null
+  for(;;){
+    try{last=await genericProbe(cdp,sessionId,{kind:'rect',selector:selector})}catch{last=null}
+    if(last&&last.found&&last.visible&&last.width>0&&last.height>0)return{x:last.x+last.width/2,y:last.y+last.height/2}
+    if(Date.now()>deadline)throw Error('timed out waiting for element: '+selector)
+    await delay(80)
+  }
+}
+// Drag endpoints must be one consistent pair: resolving the target
+// can scroll the page (each rect probe scrolls its element into
+// view), which moves the source captured moments earlier -- on a
+// real page the press would land on whatever moved under the stale
+// point. Settle both into view, then re-capture both centers with
+// scroll-free rect probes back to back and press at those.
+async function genericPairCenters(cdp,sessionId,a,b,timeoutMs){
+  var ca=null,cb=null
+  for(var round=0;round<2;round++){
+    ca=await genericCenter(cdp,sessionId,a,timeoutMs)
+    cb=await genericCenter(cdp,sessionId,b,timeoutMs)
+  }
+  try{
+    var ra=await genericProbe(cdp,sessionId,{kind:'rectRaw',selector:a})
+    var rb=await genericProbe(cdp,sessionId,{kind:'rectRaw',selector:b})
+    if(ra&&ra.found&&ra.visible&&rb&&rb.found&&rb.visible){
+      ca={x:ra.x+ra.width/2,y:ra.y+ra.height/2}
+      cb={x:rb.x+rb.width/2,y:rb.y+rb.height/2}
+    }
+  }catch{}
+  return{from:ca,to:cb}
+}
+async function genericMouse(cdp,sessionId,p){await cdp.send('Input.dispatchMouseEvent',p,sessionId)}
+async function genericClickAt(cdp,sessionId,x,y){
+  await genericMouse(cdp,sessionId,{type:'mouseMoved',x:x,y:y})
+  await genericMouse(cdp,sessionId,{type:'mousePressed',x:x,y:y,button:'left',clickCount:1})
+  await genericMouse(cdp,sessionId,{type:'mouseReleased',x:x,y:y,button:'left',clickCount:1})
+}
+async function genericDragBetween(cdp,sessionId,from,to){
+  await genericMouse(cdp,sessionId,{type:'mouseMoved',x:from.x,y:from.y})
+  await genericMouse(cdp,sessionId,{type:'mousePressed',x:from.x,y:from.y,button:'left',clickCount:1})
+  for(var i=1;i<=5;i++){
+    // buttons:1 in addition to button:'left' -- CDP consumers that
+    // track the pressed-button bitmask (including native HTML5
+    // drag initiation in Chromium) only see a held press when the
+    // bitmask is set on the moves.
+    await genericMouse(cdp,sessionId,{type:'mouseMoved',x:from.x+(to.x-from.x)*i/5,y:from.y+(to.y-from.y)*i/5,button:'left',buttons:1})
+    await delay(60)
+  }
+  await genericMouse(cdp,sessionId,{type:'mouseReleased',x:to.x,y:to.y,button:'left',clickCount:1})
+}
+async function genericPressKey(cdp,sessionId,key,modifiers){
+  var mod=0
+  ;(modifiers||[]).forEach(m=>{var l=String(m).toLowerCase();if(l==='alt')mod|=1;else if(l==='control')mod|=2;else if(l==='meta')mod|=4;else if(l==='shift')mod|=8})
+  var km=GENERIC_KEYS[key]
+  var outKey=km?km[0]:key,code=km?km[1]:(key.length===1?'Key'+key.toUpperCase():key),vk=km?km[2]:key.charCodeAt(0),text=km?km[3]:(key.length===1?key:'')
+  var dn={type:'keyDown',key:outKey,code:code,modifiers:mod,windowsVirtualKeyCode:vk}
+  if(text)dn.text=text
+  await cdp.send('Input.dispatchKeyEvent',dn,sessionId)
+  if(text&&!mod)await cdp.send('Input.dispatchKeyEvent',{type:'char',key:outKey,code:code,modifiers:mod,text:text,windowsVirtualKeyCode:vk},sessionId)
+  await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:outKey,code:code,modifiers:mod,windowsVirtualKeyCode:vk},sessionId)
+}
+async function genericWaitFor(cdp,sessionId,s){
+  var timeout=s.timeoutMs||5000,deadline=Date.now()+timeout
+  for(;;){
+    var st=null
+    try{
+      if(s.kind==='scrollBottom'){
+        var sc=await genericProbe(cdp,sessionId,{kind:'scroll',selector:s.selector})
+        st=sc
+        if(sc&&sc.found){var gap=sc.scrollHeight-sc.clientHeight-sc.scrollTop;if(gap<=(s.tolerance===undefined?4:s.tolerance))return{gap:Math.round(gap*10)/10}}
+      }else if(s.text!==undefined&&!s.selector){
+        var pt=await genericProbe(cdp,sessionId,{kind:'pageText'})
+        st=pt
+        if(pt&&pt.text&&pt.text.indexOf(s.text)>=0)return{}
+      }else{
+        var q=await genericProbe(cdp,sessionId,{kind:'state',selector:s.selector})
+        st=q
+        if(q&&q.found&&q.visible&&(!s.text||(q.text||'').indexOf(s.text)>=0))return{}
+      }
+    }catch{st=null}
+    if(Date.now()>deadline)throw Error('timed out waiting for '+(s.kind==='scrollBottom'?'scroll bottom of '+s.selector:(s.selector||'text')))
+    await delay(80)
+  }
+}
+async function genericAssert(cdp,sessionId,s){
+  function fail(actual,expected){
+    var e=Error('assertion failed: '+s.kind)
+    e.detail={kind:s.kind,selector:s.selector||null,actual:actual,expected:expected}
+    throw e
+  }
+  if(s.kind==='text'){
+    var r=await genericProbe(cdp,sessionId,{kind:'text',selector:s.selector})
+    if(!r||!r.found)fail(null,s.equals!==undefined?s.equals:s.contains)
+    var t=r.text||''
+    if(s.equals!==undefined){if(t!==s.equals)fail(genericTrunc(t),s.equals)}
+    else if(t.indexOf(s.contains)<0)fail(genericTrunc(t),s.contains)
+    return{actual:genericTrunc(t)}
+  }
+  if(s.kind==='pageText'){
+    var pr=await genericProbe(cdp,sessionId,{kind:'pageText'})
+    var pt=pr&&pr.text||''
+    if(s.equals!==undefined){if(pt!==s.equals)fail(genericTrunc(pt),genericTrunc(s.equals))}
+    else if(pt.indexOf(s.contains)<0)fail(genericTrunc(pt),s.contains)
+    return{actual:genericTrunc(pt)}
+  }
+  if(s.kind==='value'){
+    var vr=await genericProbe(cdp,sessionId,{kind:'value',selector:s.selector})
+    if(!vr||!vr.found)fail(null,s.equals)
+    if(vr.value!==s.equals)fail(genericTrunc(vr.value),s.equals)
+    return{actual:genericTrunc(vr.value)}
+  }
+  if(s.kind==='style'){
+    var prop=genericKebab(s.property)
+    var sr=await genericProbe(cdp,sessionId,{kind:'style',selector:s.selector,property:prop})
+    if(!sr||!sr.found)fail(null,s.equals)
+    if(sr.value!==s.equals)fail(genericTrunc(sr.value),s.equals)
+    return{actual:genericTrunc(sr.value),property:prop}
+  }
+  if(s.kind==='count'){
+    var cr=await genericProbe(cdp,sessionId,{kind:'count',selector:s.selector})
+    if(!cr||cr.count!==s.equals)fail(cr?cr.count:null,s.equals)
+    return{actual:cr.count}
+  }
+  if(s.kind==='exists'){
+    var er=await genericProbe(cdp,sessionId,{kind:'state',selector:s.selector})
+    if(!er||!er.found)fail(null,'exists')
+    return{actual:{found:true,visible:!!er.visible}}
+  }
+  if(s.kind==='rect'){
+    var rr=await genericProbe(cdp,sessionId,{kind:'rectRaw',selector:s.selector})
+    if(!rr||!rr.found)fail(null,s.equals)
+    var actual=rr[s.property],near=s.near===undefined?2:s.near
+    if(typeof actual!=='number'||Math.abs(actual-s.equals)>near)fail(actual,s.equals)
+    return{actual:Math.round(actual*10)/10,property:s.property}
+  }
+  if(s.kind==='scrollBottom'){
+    var scr=await genericProbe(cdp,sessionId,{kind:'scroll',selector:s.selector})
+    if(!scr||!scr.found)fail(null,'scrollBottom')
+    var gap=scr.scrollHeight-scr.clientHeight-scr.scrollTop,tol=s.tolerance===undefined?4:s.tolerance
+    if(gap>tol)fail(Math.round(gap*10)/10,'<= '+tol)
+    return{actual:Math.round(gap*10)/10}
+  }
+  if(s.kind==='order'){
+    var or=await genericProbe(cdp,sessionId,{kind:'texts',selector:s.selector})
+    var texts=or&&or.texts||[]
+    if(JSON.stringify(texts)!==JSON.stringify(s.texts))fail(texts.map(genericTrunc),s.texts)
+    return{actual:texts}
+  }
+  throw Error('assertion failed: '+s.kind)
+}
+async function genericExecStep(cdp,sessionId,s,spec,ctx){
+  if(s.action==='goto'){
+    var loc=genericLocate(s.page),found=genericChecked(spec.base,loc.rel)
+    await cdpNavigate(cdp,sessionId,'https://'+GENERIC_ORIGIN+'/'+genericUrlPath(found.rel))
+    return{page:found.rel}
+  }
+  if(s.action==='waitFor')return genericWaitFor(cdp,sessionId,s)
+  if(s.action==='wait'){await delay(s.ms);return{ms:s.ms}}
+  if(s.action==='click'){var c=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs);await genericClickAt(cdp,sessionId,c.x,c.y);return{x:Math.round(c.x),y:Math.round(c.y)}}
+  if(s.action==='fill'){
+    var fc=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs)
+    await genericClickAt(cdp,sessionId,fc.x,fc.y)
+    await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'a',code:'KeyA',modifiers:4,windowsVirtualKeyCode:65},sessionId)
+    await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'a',code:'KeyA',modifiers:4,windowsVirtualKeyCode:65},sessionId)
+    await genericPressKey(cdp,sessionId,'Backspace',[])
+    await cdp.send('Input.insertText',{text:s.text},sessionId)
+    return{selector:s.selector}
+  }
+  if(s.action==='type'){
+    if(s.selector){var tc=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs);await genericClickAt(cdp,sessionId,tc.x,tc.y)}
+    await cdp.send('Input.insertText',{text:s.text},sessionId)
+    return{selector:s.selector||null}
+  }
+  if(s.action==='press'){await genericPressKey(cdp,sessionId,s.key,s.modifiers);return{key:s.key}}
+  if(s.action==='hover'){var hc=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs);await genericMouse(cdp,sessionId,{type:'mouseMoved',x:hc.x,y:hc.y});return{x:Math.round(hc.x),y:Math.round(hc.y)}}
+  if(s.action==='scroll'){
+    // Selectorless wheel targets the current viewport center:
+    // ctx.viewport tracks resize steps, unlike spec.viewport
+    // (the initial size reported in the payload). A stale center
+    // from the initial size can fall outside a resized viewport.
+    var vp=ctx.viewport||spec.viewport
+    var sx=vp.width/2,sy=vp.height/2
+    if(s.selector){var sc2=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs);sx=sc2.x;sy=sc2.y}
+    var dx=s.deltaX||0,dy=s.deltaY===undefined?600:s.deltaY
+    await genericMouse(cdp,sessionId,{type:'mouseWheel',x:sx,y:sy,deltaX:dx,deltaY:dy})
+    return{deltaX:dx,deltaY:dy,x:Math.round(sx),y:Math.round(sy)}
+  }
+  if(s.action==='drag'){
+    var pair=await genericPairCenters(cdp,sessionId,s.from,s.to,s.timeoutMs)
+    await genericDragBetween(cdp,sessionId,pair.from,pair.to)
+    return{from:s.from,to:s.to}
+  }
+  if(s.action==='dragBy'){
+    var dc=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs)
+    await genericDragBetween(cdp,sessionId,dc,{x:dc.x+s.dx,y:dc.y+s.dy})
+    return{selector:s.selector,dx:s.dx,dy:s.dy}
+  }
+  if(s.action==='setTheme'){
+    await cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:s.theme}]},sessionId)
+    return{theme:s.theme}
+  }
+  if(s.action==='resize'){
+    await cdp.send('Emulation.setDeviceMetricsOverride',{width:s.width,height:s.height,deviceScaleFactor:1,mobile:false},sessionId)
+    ctx.viewport={width:s.width,height:s.height}
+    return{width:s.width,height:s.height}
+  }
+  if(s.action==='evaluate'){var v=await cdpEvaluate(cdp,sessionId,s.expression);return{value:genericJson(v)}}
+  if(s.action==='screenshot'){var png=await cdpScreenshot(cdp,sessionId);ctx.png=png;ctx.pngStep=ctx.step;return{width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}}
+  if(s.action==='assert')return genericAssert(cdp,sessionId,s)
+  throw Error('unknown action')
+}
+async function headlessRun(a,tmp){
+  if(!policy.browser)throw Error(HEADLESS_RECOVERY)
+  var spec=genericParse(a)
+  // The overall budget starts now and covers setup, navigation,
+  // steps and the failure screenshot. Launch keeps its own bounded
+  // handshake timeouts in launchDedicated (racing it here could
+  // strand a late-starting browser); if launch alone consumed the
+  // budget, setup times out immediately below and cleanup runs.
+  // Cleanup itself (Browser.close -> SIGTERM -> SIGKILL, bounded in
+  // launchDedicated.close) always runs after the budget expires.
+  var deadline=Date.now()+spec.timeoutMs
+  function remaining(){return deadline-Date.now()}
+  var shell=await launchDedicated(tmp,['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE fixture.invalid','--force-webrtc-ip-handling-policy=disable_non_proxied_udp'])
+  var cdp=shell.cdp,sessionId=shell.sessionId
+  var diag=newDiag(),results=[],failure=null,ctx={png:null,pngStep:-1,step:-1,viewport:{width:spec.viewport.width,height:spec.viewport.height}},png=null
+  var served={count:0,bytes:0}
+  try{
+    cdp.on('Runtime.exceptionThrown',params=>{
+      const details=params.exceptionDetails||{}
+      const cls=(details.exception&&details.exception.className)||'error'
+      const kind=String(cls).replace(/[^A-Za-z0-9_.$-]/g,'_').slice(0,40)||'error'
+      diag.jsExceptions[kind]=(diag.jsExceptions[kind]||0)+1
+    })
+    cdp.on('Runtime.consoleAPICalled',params=>{if(params.type==='error')diag.consoleErrors++})
+    cdp.on('Page.javascriptDialogOpening',(params,eventSessionId)=>{cdp.send('Page.handleJavaScriptDialog',{accept:false},eventSessionId||sessionId).catch(()=>{})})
+    // Subframes (OOPIF), new tabs and workers attach as their own
+    // flattened sessions and do not inherit this page's Fetch
+    // interception. Auto-attach them and enable Fetch per session;
+    // paused requests are answered on the session they arrived on.
+    // The discard proxy + unresolvable DNS remain behind this for
+    // any transport Fetch cannot see (e.g. service workers).
+    cdp.on('Target.attachedToTarget',params=>{
+      const sid=params.sessionId
+      if(!sid||sid===sessionId)return
+      cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},sid).catch(()=>{})
+    })
+    cdp.on('Fetch.requestPaused',async(params,eventSessionId)=>{
+      const sid=eventSessionId||sessionId
+      const failReq=external=>cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sid).catch(()=>{}).then(()=>{if(external)diag.abortedExternal++;else diag.missingAsset++})
+      try{
+        const url=new URL(params.request&&params.request.url)
+        if(url.hostname!==GENERIC_ORIGIN)return failReq(true)
+        let rel=decodeURIComponent(url.pathname.replace(/^\//,''))
+        if(!rel||rel.endsWith('/'))rel+='index.html'
+        // Authorized-root-relative reads only. The entry-folder
+        // fallback (built apps reference assets by absolute path)
+        // is expressed as a longer relative path under the same
+        // fixed root -- never as an independently trusted sub-root
+        // -- so component, link and identity checks always walk
+        // from the root the host pinned.
+        let read=genericReadChecked(spec.base,rel)
+        if(!read&&spec.entryDir)read=genericReadChecked(spec.base,spec.entryDir+'/'+rel)
+        if(!read||!GENERIC_TYPES[genericExt(read.rel)]||served.count>=200||served.bytes+read.bytes.length>32*1024*1024)return failReq(false)
+        served.count++;served.bytes+=read.bytes.length
+        await cdp.send('Fetch.fulfillRequest',{requestId:params.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:GENERIC_TYPES[genericExt(read.rel)]}],body:read.bytes.toString('base64')},sid)
+        diag.fulfilled++
+      }catch{diag.handlerErrors++;cdp.send('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'},sid).catch(()=>{})}
+    })
+    await raceStep((async()=>{
+      await cdp.send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:false,flatten:true}).catch(()=>{})
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:spec.viewport.width,height:spec.viewport.height,deviceScaleFactor:1,mobile:false},sessionId)
+      if(spec.theme)await cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:spec.theme}]},sessionId)
+      await cdp.send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},sessionId)
+      if(spec.initSource)await cdp.send('Page.addScriptToEvaluateOnNewDocument',{source:spec.initSource},sessionId)
+      diag.stage='navigation'
+      await cdpNavigate(cdp,sessionId,'https://'+GENERIC_ORIGIN+'/'+genericUrlPath(spec.entry.rel),diag)
+    })(),remaining())
+    for(var i=0;i<spec.steps.length;i++){
+      var s=spec.steps[i],rec={step:i,action:s.action,status:'ok'}
+      try{
+        var left=remaining()
+        if(left<=0)throw Error('headless_run timed out')
+        ctx.step=i
+        var detail=await raceStep(genericExecStep(cdp,sessionId,s,spec,ctx),left)
+        if(detail)Object.assign(rec,detail)
+        results.push(rec)
+      }catch(e){
+        rec.status='failed';rec.error=String((e&&e.message)||e).slice(0,300)
+        if(e&&e.detail)rec.detail=e.detail
+        results.push(rec)
+        failure={step:i,action:s.action,error:rec.error}
+        break
+      }
+    }
+  }catch(e){
+    if(!failure)failure={step:-1,action:null,error:String((e&&e.message)||e).slice(0,300)}
+  }
+  png=ctx.png
+  // A screenshot step earlier in the run is stale once a later step
+  // failed: prefer a fresh capture of the failure point, keeping
+  // the earlier one only if the page can no longer be captured.
+  // The fresh capture is bounded by the overall budget (minus a
+  // small reserve); when the budget is spent, no capture is tried.
+  if(!png||(failure&&failure.step>=0&&ctx.pngStep<failure.step)){
+    var budget=remaining()-250
+    if(budget>0){try{var fresh=await raceStep(cdpScreenshot(cdp,sessionId),Math.min(3000,budget));if(fresh)png=fresh}catch{}}
+  }
+  await shell.close().catch(()=>{})
+  if(!png&&!failure)failure={step:-1,action:null,error:'headless screenshot missing'}
+  var payload={ok:!failure&&!!png,page:spec.entry.rel,theme:spec.theme,viewport:spec.viewport,steps:results,failure:failure,diagnostics:{fulfilled:diag.fulfilled,abortedExternal:diag.abortedExternal,missingAsset:diag.missingAsset,handlerErrors:diag.handlerErrors,consoleErrors:diag.consoleErrors,jsExceptions:diag.jsExceptions},screenshot:png?{width:png.readUInt32BE(16),height:png.readUInt32BE(20),bytes:png.length}:null}
+  if(!png)return {text:JSON.stringify(payload),isError:true}
+  return {text:JSON.stringify(payload),image:png.toString('base64'),isError:!!failure}
+}
 // Shell mode is decided once per launcher process (calls are
 // serialized by the queue below) by the trusted worker's verify
 // walk, per tree: the workspace root and each registered writable
@@ -398,6 +956,7 @@ async function call(name,a) {
       try{return await prCall(a)}
       catch{return JSON.stringify({ok:false,code:'pr_create_failed',stage:'endpoint',message:'The pull request endpoint is unavailable; continue without creating a pull request'})}
     }
+    if(name==='headless_run')return await headlessRun(a,tmp)
     if(name!=='shell')return checked(name)
     const root=policy.roots[0].path, view=path.join(policy.temp,'tree')
     const writableRoots=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
@@ -456,7 +1015,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         // image part: embedding its base64 in the text JSON and then
         // slicing at 64000 cut the JSON mid-string on real
         // screenshots. The text part alone is always valid JSON.
-        if(out&&typeof out==='object'&&typeof out.image==='string')result={content:[{type:'text',text:out.text.slice(0,64000)},{type:'image',data:out.image,mimeType:'image/png'}]}
+        if(out&&typeof out==='object'&&(typeof out.image==='string'||typeof out.text==='string')){
+          const parts=[{type:'text',text:String(out.text||'').slice(0,64000)||'OK'}]
+          if(typeof out.image==='string')parts.push({type:'image',data:out.image,mimeType:'image/png'})
+          result={content:parts,...(out.isError?{isError:true}:{})}
+        }
         else result={content:[{type:'text',text:String(out).slice(0,64000)||'OK'}]}
       }
       else throw Error('Unsupported workspace method')

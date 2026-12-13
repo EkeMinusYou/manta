@@ -42,7 +42,8 @@ export function canMigrateGoTools(): boolean {
   return migrationSupport
 }
 
-// Host-side resolution for the fixed headless tools only. The result
+// Host-side resolution for the dedicated headless tools only (the
+// fixed checks and the generic headless_run, #112). The result
 // goes into the trusted launcher policy; it never reaches the ordinary
 // shell profile or environment. No environment variable is honored.
 //
