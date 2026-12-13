@@ -574,6 +574,11 @@ import { RegisteredProjects } from '@renderer/components/RegisteredProjects'
 import { dockFailures, FAILURE_PREFIX } from './lib/worker-failures'
 import { mergeDispatches, reconcileProgress, recoveredDispatches } from './lib/worker-progress'
 import { dispatchLineageStates } from './lib/worker-lineage'
+import {
+  WorkerListGenerations,
+  mergeWorkerRow,
+  mergeWorkers
+} from './lib/worker-list'
 
 /**
  * A bot template the creation dialog can seed from (G14). Orca's
@@ -22189,6 +22194,50 @@ export default function App(): React.JSX.Element {
   /** Persistent worker instances per bot (batch AF): the dock strip,
    * the worker tabs and the worker conversation read from these. */
   const [workersByBot, setWorkersByBot] = useState<Record<string, WorkerSummary[]>>({})
+  /**
+   * Worker-list generations (lib/worker-list, after Orca's
+   * worker-dock-feed generation): every listWorkers read for a bot
+   * takes the bot's next generation when it starts, and its response
+   * is applied only while still latest. A slow read sampled before a
+   * completion or deletion but delivered after the fresher read it
+   * triggered is discarded whole, so a settled worker never rolls
+   * back to running. Applied rows still merge per row (newer
+   * updatedAt / same-task settlement wins), which also protects a
+   * row written directly (stopWorker) while a read is in flight.
+   */
+  const workersGenerationsRef = useRef<WorkerListGenerations | null>(null)
+  if (!workersGenerationsRef.current) {
+    workersGenerationsRef.current = new WorkerListGenerations()
+  }
+  const applyWorkersList = useCallback((botName: string, list: WorkerSummary[]): void => {
+    setWorkersByBot((prev) => {
+      const merged = mergeWorkers(prev[botName] ?? [], list)
+      return merged === prev[botName] ? prev : { ...prev, [botName]: merged }
+    })
+  }, [])
+  const refreshWorkersByBot = useCallback(async (botName: string): Promise<void> => {
+    const generations = workersGenerationsRef.current!
+    const generation = generations.begin(botName)
+    try {
+      const list = await window.manta.listWorkers(botName)
+      if (!generations.isCurrent(botName, generation)) return
+      applyWorkersList(botName, list)
+    } catch {
+      // A convenience display; the records are in main.
+    }
+  }, [applyWorkersList])
+  const applyWorkerRow = useCallback((botName: string, row: WorkerSummary): void => {
+    setWorkersByBot((prev) => {
+      const list = prev[botName] ?? []
+      const index = list.findIndex((entry) => entry.id === row.id)
+      if (index < 0) return { ...prev, [botName]: [...list, row] }
+      const merged = mergeWorkerRow(list[index], row)
+      if (merged === list[index]) return prev
+      const next = [...list]
+      next[index] = merged
+      return { ...prev, [botName]: next }
+    })
+  }, [])
   /** Worker conversation reads (worker + its tasks), keyed `bot\nworkerId`. */
   const [workerReads, setWorkerReads] = useState<Record<string, WorkerReadResult>>({})
   /** Worker reads that failed (unknown or corrupt record): the view's unavailable state. */
@@ -22809,13 +22858,10 @@ export default function App(): React.JSX.Element {
         // Cards are a convenience display; the records are in main.
       }
       // The persistent workers behind the dispatches (batch AF):
-      // the dock strip and the worker tabs read from these.
-      try {
-        const list = await window.manta.listWorkers(bot.name)
-        setWorkersByBot((prev) => ({ ...prev, [bot.name]: list }))
-      } catch {
-        // Same: a convenience display; the records are in main.
-      }
+      // the dock strip and the worker tabs read from these. Routed
+      // through the generation guard so this reload's read cannot
+      // land after — and roll back — a fresher event read.
+      await refreshWorkersByBot(bot.name)
     }
     // The bot's item board, for the panel's Activity tab. Items
     // change outside session events too (the bot's own CLI writes),
@@ -23166,10 +23212,7 @@ export default function App(): React.JSX.Element {
       })
       // The worker surfaces follow the same event (batch AF): the
       // instance list (dock strip, tabs) and any open worker read.
-      void window.manta
-        .listWorkers(botName)
-        .then((list) => setWorkersByBot((prev) => ({ ...prev, [botName]: list })))
-        .catch(() => {})
+      void refreshWorkersByBot(botName)
       if (dispatch.workerId) {
         const key = `${botName}\n${dispatch.workerId}`
         if (workerReadLoadedRef.current.has(key)) {
@@ -24386,14 +24429,7 @@ export default function App(): React.JSX.Element {
   const handleStopWorker = (botName: string, workerId: string): void => {
     void window.manta
       .stopWorker(botName, workerId)
-      .then((stopped) =>
-        setWorkersByBot((prev) => ({
-          ...prev,
-          [botName]: (prev[botName] ?? []).map((entry) =>
-            entry.id === stopped.id ? stopped : entry
-          )
-        }))
-      )
+      .then((stopped) => applyWorkerRow(botName, stopped))
       .catch(() => {})
   }
 
@@ -25009,10 +25045,7 @@ export default function App(): React.JSX.Element {
         return next === tasks ? prev : { ...prev, [botName]: next }
       })
       // A missed completion also leaves the dock stale.
-      void window.manta
-        .listWorkers(botName)
-        .then((list) => setWorkersByBot((prev) => ({ ...prev, [botName]: list })))
-        .catch(() => {})
+      void refreshWorkersByBot(botName)
     } catch {
       // Retry on the next poll.
     }
@@ -26074,8 +26107,7 @@ export default function App(): React.JSX.Element {
 
   const refreshApprovalModes = async (botName: string, active?: PermissionMode): Promise<void> => {
     setActiveCodexModes(prev => ({ ...prev, [botName]: active }))
-    const list = await window.manta.listWorkers(botName).catch(() => null)
-    if (list) setWorkersByBot(prev => ({ ...prev, [botName]: list }))
+    await refreshWorkersByBot(botName)
   }
 
   /** The composer picker: this conversation's own permission choice. */
@@ -32405,15 +32437,7 @@ export default function App(): React.JSX.Element {
                       setWorkerReads((prev) => ({ ...prev, [key]: read }))
                     )
                     .catch(() => {})
-                  void window.manta
-                    .listWorkers(current.name)
-                    .then((list) =>
-                      setWorkersByBot((prev) => ({
-                        ...prev,
-                        [current.name]: list
-                      }))
-                    )
-                    .catch(() => {})
+                  void refreshWorkersByBot(current.name)
                   return result.queued ? 'queued' : 'sent'
                 } catch (err) {
                   return err instanceof Error ? err.message : String(err)
