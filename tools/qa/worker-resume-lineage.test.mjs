@@ -140,7 +140,11 @@ test('automatic restart recovery links both ways and resumes only once', () => {
   const [launch] = f.launches
   assert.equal(launch.record.restartContinuation, true)
   assert.equal(launch.record.retryOf, 'old')
+  // The continuation ID is deterministic from the source ID (#117)
+  // and was recorded in the claim before the continuation started.
+  assert.equal(launch.record.id, 'restart-old')
   const source = f.manager.taskRecordsOf(f.bot.name, 'wk')[0]
+  assert.equal(source.restartContinuationId, 'restart-old')
   assert.equal(source.status, 'failed')
   assert.equal(source.continuedByTaskId, launch.record.id)
   // The message is localized (t()); accept either catalog form.
@@ -150,6 +154,120 @@ test('automatic restart recovery links both ways and resumes only once', () => {
   // continuation is not settled as stale underneath its run.
   f.manager.resumeInterruptedWork([f.bot])
   assert.equal(f.launches.length, 1)
+})
+
+test('a crash after the continuation was created settles the claimed source without a second launch', () => {
+  const f = resumeFixture('midrecovery')
+  f.save('dispatches/old', {
+    ...f.task, status: 'running', errorMessage: undefined, finishedAt: undefined,
+    restartClaimedAt: '2026-02-01', restartContinuationId: 'restart-old'
+  })
+  f.save('dispatches/restart-old', {
+    ...f.task, id: 'restart-old', status: 'running', errorMessage: undefined, finishedAt: undefined,
+    retryOf: 'old', restartContinuation: true
+  })
+  f.save('workers/wk', { ...f.worker, status: 'running', latestTaskId: 'restart-old' })
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+  const records = f.manager.taskRecordsOf(f.bot.name, 'wk')
+  const source = records.find((task) => task.id === 'old')
+  assert.equal(source.status, 'failed')
+  assert.equal(source.needsConfirmation, undefined)
+  assert.equal(source.continuedByTaskId, 'restart-old')
+  // The continuation itself is never resumed again either.
+  assert.equal(records.find((task) => task.id === 'restart-old').status, 'failed')
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+})
+
+test('a claim whose continuation never reached disk settles flagged and launches nothing', () => {
+  const f = resumeFixture('claimonly')
+  f.save('dispatches/old', {
+    ...f.task, status: 'running', errorMessage: undefined, finishedAt: undefined,
+    restartClaimedAt: '2026-02-01', restartContinuationId: 'restart-old'
+  })
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+  const source = f.manager.taskRecordsOf(f.bot.name, 'wk').find((task) => task.id === 'old')
+  assert.equal(source.status, 'failed')
+  assert.equal(source.needsConfirmation, true)
+  assert.equal(source.continuedByTaskId, undefined)
+})
+
+test('a legacy claim without the deterministic ID still resolves by retryOf scan', () => {
+  const f = resumeFixture('legaclaim')
+  f.save('dispatches/old', {
+    ...f.task, status: 'running', errorMessage: undefined, finishedAt: undefined,
+    restartClaimedAt: '2026-02-01'
+  })
+  f.save('dispatches/w-legacy', {
+    ...f.task, id: 'w-legacy', status: 'running', errorMessage: undefined, finishedAt: undefined,
+    retryOf: 'old', restartContinuation: true
+  })
+  f.save('workers/wk', { ...f.worker, status: 'running', latestTaskId: 'w-legacy' })
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+  const source = f.manager.taskRecordsOf(f.bot.name, 'wk').find((task) => task.id === 'old')
+  assert.equal(source.status, 'failed')
+  assert.equal(source.needsConfirmation, undefined)
+  assert.equal(source.continuedByTaskId, 'w-legacy')
+})
+
+test('recovery never begins a second continuation when the deterministic record already exists', () => {
+  const f = resumeFixture('redrive')
+  // No claim on the source, but the continuation record from an
+  // interrupted earlier attempt is already on disk under the
+  // deterministic ID (#117): re-driven recovery must settle the
+  // source naming it, not begin another.
+  f.save('dispatches/old', {
+    ...f.task, status: 'running', errorMessage: undefined, finishedAt: undefined
+  })
+  f.save('dispatches/restart-old', {
+    ...f.task, id: 'restart-old', status: 'running', errorMessage: undefined, finishedAt: undefined,
+    retryOf: 'old', restartContinuation: true
+  })
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+  const source = f.manager.taskRecordsOf(f.bot.name, 'wk').find((task) => task.id === 'old')
+  assert.equal(source.status, 'failed')
+  assert.equal(source.needsConfirmation, undefined)
+  assert.equal(source.continuedByTaskId, 'restart-old')
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+})
+
+test('a concurrent recovery that creates the continuation first wins; the loser launches nothing', () => {
+  const f = resumeFixture('concurrent')
+  f.save('dispatches/old', {
+    ...f.task, status: 'running', errorMessage: undefined, finishedAt: undefined
+  })
+  f.save('workers/wk', { ...f.worker, status: 'running' })
+  // Simulate the race the deterministic ID + exclusive create exist
+  // for (#117): a concurrent recovery (another app process over the
+  // same home) creates the continuation record after this manager's
+  // existence check but before its own create. The exclusive create
+  // must lose cleanly: no launch here, source settled naming the
+  // winner's record.
+  const originalBeginTask = f.manager.beginTask.bind(f.manager)
+  f.manager.beginTask = (...args) => {
+    f.save('dispatches/restart-old', {
+      ...f.task, id: 'restart-old', status: 'running', errorMessage: undefined, finishedAt: undefined,
+      retryOf: 'old', restartContinuation: true
+    })
+    return originalBeginTask(...args)
+  }
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
+  const source = f.manager.taskRecordsOf(f.bot.name, 'wk').find((task) => task.id === 'old')
+  assert.equal(source.status, 'failed')
+  assert.equal(source.needsConfirmation, undefined)
+  assert.equal(source.continuedByTaskId, 'restart-old')
+  assert.equal(source.restartContinuationId, 'restart-old')
+  // The deterministic ID keeps the dispatch ID shape (word chars and
+  // hyphens only, like the stamped IDs it sits beside).
+  assert.match(source.restartContinuationId, /^restart-[\w-]+$/)
+  f.manager.resumeInterruptedWork([f.bot])
+  assert.equal(f.launches.length, 0)
 })
 
 test('boot settles what can never resume and flags indeterminate lineage', () => {
