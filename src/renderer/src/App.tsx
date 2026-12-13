@@ -1214,7 +1214,7 @@ function WorkerDockGlyphMark(props: {
 }): React.JSX.Element {
   if (props.glyph === 'running') {
     return (
-      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
     )
   }
   return (
@@ -1374,7 +1374,7 @@ function WorkerDock(props: {
                     onClick={() => props.onOpenElsewhere(group.key)}
                     className="worker-dock-elsewhere-row flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left enabled:hover:bg-foreground/5 disabled:cursor-default focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                   >
-                    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="truncate text-xs text-foreground">
                         {group.title}
@@ -3751,6 +3751,14 @@ const MarkdownMessage = memo(function MarkdownMessage(props: { text: string; use
                 {alt ? translate('画像: {alt}', { alt: alt }) : translate('画像')}
               </a>
             ),
+          // Tables scroll inside their own wrapper (#139, Orca's
+          // document variant): a wide GFM table scrolls sideways
+          // instead of widening the chat column at narrow widths.
+          table: ({ children }) => (
+            <div className="markdown-table-wrap">
+              <table>{children}</table>
+            </div>
+          ),
           // Fenced blocks render as CodeBlock (highlighting + copy,
           // batch F): the <pre> carries a single <code> child whose
           // class names the language.
@@ -3795,7 +3803,7 @@ function ReplyQuoteChip(props: {
   const firstLine = props.excerpt.split('\n')[0] ?? ''
   return (
     <div
-      className="reply-quote-chip mb-1.5 flex items-start gap-1.5 rounded-md bg-foreground/5 px-2 py-1"
+      className="reply-quote-chip mb-1 flex items-start gap-1.5 rounded-md bg-foreground/5 px-2 py-1"
       title={props.excerpt}
     >
       <Reply className="mt-0.5 size-3 shrink-0 text-chat-foreground-faint" />
@@ -3815,7 +3823,7 @@ function ReplyQuoteChip(props: {
           aria-label={translate('返信を取り消す')}
           title={translate('返信を取り消す')}
           onClick={props.onClear}
-          className="flex size-4 shrink-0 items-center justify-center rounded text-chat-foreground-faint hover:bg-foreground/10 hover:text-chat-foreground"
+          className="flex size-5 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint hover:bg-foreground/10 hover:text-chat-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
           <X className="size-3" />
         </button>
@@ -3868,7 +3876,7 @@ const HomeMessageRow = memo(function HomeMessageRow(props: {
       scheduleId: item.scheduleName
     }, true) ? props.openerId : undefined
     return (
-      <div className="group flex w-full flex-col items-end">
+      <div className="group relative flex w-full flex-col items-end">
         <div className="min-w-0 max-w-[80%] rounded-xl border border-chat-user-border bg-chat-user-surface px-3.5 py-2.5 text-sm text-chat-foreground-strong">
           {item.steered && (
             <div className="message-steered mb-1 flex items-center gap-1 text-xs text-chat-foreground-faint">
@@ -3895,6 +3903,7 @@ const HomeMessageRow = memo(function HomeMessageRow(props: {
         <MessageActions
           text={item.text}
           at={item.at}
+          align="end"
           onRewind={rewind ? () => props.onRewind(props.botName, rewind) : undefined}
         />
       </div>
@@ -3967,6 +3976,9 @@ function MessageActions(props: {
    * opener row.
    */
   onRewind?: () => void
+  /** User rows hang their actions at the bubble's right edge (Orca's
+   * UserMessageMeta); assistant rows at the text's left edge. */
+  align?: 'start' | 'end'
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
   const copy = (): void => {
@@ -3981,10 +3993,17 @@ function MessageActions(props: {
   return (
     <div
       className={cn(
-        'flex h-5 items-center gap-1 -ml-[5px]',
+        'flex select-none items-center gap-1',
+        props.align === 'end' ? '-mr-[5px] justify-end' : '-ml-[5px]',
         props.alwaysVisible
-          ? 'opacity-100'
-          : 'opacity-0 transition-opacity group-hover:opacity-100'
+          ? 'h-5 opacity-100'
+          : // #139 (Orca's NativeChatAgentControls / UserMessageMeta):
+            // a non-latest row's actions take no height — a 16px strip
+            // in the gap below the row, buttons overhanging it evenly —
+            // instead of an invisible in-flow h-5 that inflated every
+            // inter-message gap by 20px. Focus inside the row reveals
+            // them too, so keyboard users never tab to invisible controls.
+            'absolute inset-x-0 top-full z-10 h-4 opacity-0 transition-opacity pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
       )}
     >
       <button
@@ -4868,12 +4887,27 @@ function toolIcon(tool: string): typeof Wrench {
 }
 
 /**
- * One tool call as Orca's tool line: a category icon with the run state
- * as a corner badge. Commands use the available width for their preview.
- * The original command and capped output sit behind the expand toggle.
+ * One tool call as Orca's tool line: a category icon with the settled
+ * run state as a corner badge. A running call pulses its icon instead
+ * of wearing a second corner spinner (#138: the turn's tail status
+ * line owns the one spinner; Orca/T3 Code live rows likewise cue
+ * liveness on the row itself, never with a badge spinner). Commands
+ * use the available width for their preview. The original command
+ * and capped output sit behind the expand toggle.
  */
 function toolPreview(item: ToolItem): string {
   return isCommandTool(item.tool) ? commandPreview(item.summary) : item.summary
+}
+
+/**
+ * The folded run header's trailing label (#138): a command call is
+ * named by its tool, never by its raw command — the full command
+ * sits in the expanded row's detail (Orca keeps its collapsed
+ * header bounded the same way; T3 Code's live label names the
+ * program only). Other calls keep their one-line summary.
+ */
+function toolRunHeadLabel(item: ToolItem): string {
+  return isCommandTool(item.tool) ? item.tool : toolPreview(item)
 }
 
 function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Element {
@@ -4889,15 +4923,23 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
         onClick={props.onToggle}
         disabled={!expandable}
         aria-expanded={expandable ? item.open : undefined}
+        aria-label={
+          item.state === 'running'
+            ? `${translate('実行中')} · ${item.tool} ${toolPreview(item)}`
+            : undefined
+        }
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Icon
-            className="size-3.5 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground"
+            className={cn(
+              'size-3.5 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground',
+              // #138: the pulse is only the motion cue — a running
+              // icon also takes the strong colour, so the state
+              // survives reduced-motion settings with no animation.
+              item.state === 'running' && 'animate-pulse text-chat-foreground motion-reduce:animate-none'
+            )}
             strokeWidth={1.75}
           />
-          {item.state === 'running' && (
-            <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin text-chat-foreground-faint" />
-          )}
           {item.state === 'failed' && (
             <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
               <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -4910,7 +4952,7 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
         <span className={command ? 'sr-only' : 'shrink-0 font-medium text-chat-foreground-faint'}>
           {item.tool}
         </span>
-        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint" title={command}>
+        <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
           {toolPreview(item)}
         </span>
         {expandable &&
@@ -4970,9 +5012,6 @@ function ToolRun(props: {
             className="size-3.5 text-chat-foreground-faint"
             strokeWidth={1.75}
           />
-          {running && (
-            <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin text-chat-foreground-faint" />
-          )}
           {failed && !running && (
             <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
               <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -4992,7 +5031,7 @@ function ToolRun(props: {
           </span>
         )}
         <span className="min-w-0 flex-1 truncate text-chat-foreground-faint">
-          {!props.open && props.items.length > 0 && toolPreview(props.items[props.items.length - 1])}
+          {!props.open && props.items.length > 0 && toolRunHeadLabel(props.items[props.items.length - 1])}
         </span>
         {props.open ? (
           <ChevronDown className="size-3.5 shrink-0 text-chat-foreground-faint" />
@@ -5001,7 +5040,7 @@ function ToolRun(props: {
         )}
       </button>
       {props.open && (
-        <div id={bodyId} className="mt-0.5 flex flex-col gap-5">
+        <div id={bodyId} className="mt-0.5 flex flex-col gap-1">
           {props.items.map((item) => (
             <ToolRow
               key={item.id}
@@ -5026,21 +5065,32 @@ function TurnStatusLine(props: {
     icon = <Hand className="size-3.5 shrink-0 text-chat-warning" />
     label = translate('承認・回答を待っています')
   } else if (props.activity?.kind === 'thinking') {
-    icon = <Brain className="size-3.5 shrink-0 animate-pulse text-chat-foreground-faint" />
+    icon = <Brain className="size-3.5 shrink-0 animate-pulse text-chat-foreground-faint motion-reduce:animate-none" />
     label = translate('考え中…')
   } else if (props.activity?.kind === 'retrying') {
     icon = (
-      <RefreshCw className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+      <RefreshCw className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint motion-reduce:animate-none" />
     )
     label = props.activity.text ? translate('再試行中： {text}', { text: props.activity.text }) : translate('再試行中…')
   } else {
     icon = (
-      <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint motion-reduce:animate-none" />
     )
     label = translate('作業中…')
   }
   return (
-    <div className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint">
+    // #138: the tail line carries only what the turn is doing now —
+    // the clock under the opener carries how long it has taken, so
+    // the two never repeat each other. Waiting/thinking/retrying
+    // stay named here word for word. Motion stops under
+    // reduced-motion settings; the words above remain the cue.
+    // Spacing to the row above is the transcript's gap (#139),
+    // not a negative margin here.
+    <div
+      className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint"
+      aria-live="polite"
+      aria-atomic="true"
+    >
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
     </div>
@@ -5164,9 +5214,6 @@ function WorkerCard(props: {
     >
       <span className="relative mt-[3px] flex size-3.5 shrink-0 items-center justify-center">
         <Bot className="size-3.5" />
-        {dispatch.status === 'running' && (
-          <Loader2 className="absolute -right-1 -bottom-1 size-2 animate-spin" />
-        )}
         {dispatch.status === 'failed' && !props.recovered && !props.resuming && !props.superseded && (
           <span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">
             <X className="size-1.5 text-white" strokeWidth={3.5} />
@@ -5178,6 +5225,12 @@ function WorkerCard(props: {
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex min-h-6 items-center gap-1.5">
+          {/* #138: name the subject so a settled home turn's header
+              sitting directly above this card never reads as the
+              same run — the pill below already carries the state. */}
+          <span className="shrink-0 text-xs text-chat-foreground-faint">
+            {translate('ワーカー')}
+          </span>
           {dispatch.workerId && props.onOpenWorker ? (
             <button
               type="button"
@@ -14155,7 +14208,7 @@ function SideChatTranscript(props: {
               <div
                 data-find-current={findCurrent || undefined}
                 className={cn(
-                  'group flex w-full flex-col items-end',
+                  'group relative flex w-full flex-col items-end',
                   findRowClass(findCurrent)
                 )}
               >
@@ -14180,6 +14233,7 @@ function SideChatTranscript(props: {
                 <MessageActions
                   text={item.text}
                   at={item.at}
+                  align="end"
                   onRewind={
                     props.turnBot &&
                     props.onRewindTurn &&
@@ -14805,15 +14859,15 @@ function ModelEffortChips(props: {
           type="button"
           aria-label={translate('{subject}のモデル', { subject: props.subject })}
           title={translate('{subject}のモデル', { subject: props.subject })}
-          className="model-chip flex max-w-64 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="model-chip flex h-7 max-w-64 min-w-0 items-center gap-1 rounded-full bg-foreground/5 px-2 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
           {props.agent === 'claude-code' ||
           props.agent === 'codex' ||
           props.agent === 'antigravity' || props.agent === 'opencode-go' ? (
-            <ProviderIcon provider={props.agent} size={12} />
+            <ProviderIcon provider={props.agent} size={14} />
           ) : null}
-          <span className="truncate">{pillLabel}</span>
-          <ChevronDown className="size-3 shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-left">{pillLabel}</span>
+          <ChevronDown className="size-3.5 shrink-0" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80">
@@ -16084,7 +16138,7 @@ function SideChatView(props: {
           }}
         />
         <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-12 pb-6">
             {props.items.length === 0 && (
               <div className="chat-empty flex flex-col items-center gap-1 py-16 text-center">
                 <p className="text-sm text-chat-foreground">
@@ -16475,7 +16529,7 @@ function WorkerView(props: {
           ref={attach}
           className="scrollbar-sleek h-full overflow-y-auto [overflow-wrap:anywhere]"
         >
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-[5px] py-3">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 py-3">
             {props.readError ? (
               <div className="worker-unavailable flex flex-col items-center gap-1 py-16 text-center">
                 <p className="text-sm text-chat-foreground">
@@ -17098,7 +17152,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
           key={index}
           data-find-current={props.findCurrentRow === index || undefined}
           className={cn(
-            'group flex w-full flex-col items-end',
+            'group relative flex w-full flex-col items-end',
             findRowClass(props.findCurrentRow === index)
           )}
         >
@@ -17146,7 +17200,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
               </div>
             )}
           </div>
-          <MessageActions text={line.text} at={line.at} />
+          <MessageActions text={line.text} at={line.at} align="end" />
         </div>
           )
         })()
@@ -17155,7 +17209,7 @@ const GroupTranscript = memo(function GroupTranscript(props: {
           key={index}
           data-find-current={props.findCurrentRow === index || undefined}
           className={cn(
-            'group flex max-w-full flex-col gap-1',
+            'group relative flex max-w-full flex-col gap-1',
             findRowClass(props.findCurrentRow === index)
           )}
         >
@@ -17559,7 +17613,7 @@ function GroupView(props: {
       <div className="relative min-h-0 flex-1">
         {find.open && <FindBar find={find} />}
         <div ref={attach} className="scrollbar-sleek h-full overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-4 pb-6">
+          <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-4 pb-6">
             <GroupTranscript
               lines={props.lines.length === 0 ? EMPTY_GROUP_LINES : props.lines}
               approvals={
@@ -20490,7 +20544,7 @@ function IntegrationVerification({ name }: { name: string }): React.JSX.Element 
   return (
     <>
       <button type="button" aria-label={title} title={title}
-        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5"
+        className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => { setStatus(undefined); setOpen(true) }}>
         <GitMerge className="size-4" />
       </button>
@@ -21192,7 +21246,7 @@ function HomeComposer(props: {
         {chatBehavior.composerMarkdown && (
           <ComposerBackdrop
             text={mainLiveComposition?.text ?? draft}
-            metricsClassName="px-2 pt-1.5 text-sm"
+            metricsClassName="px-2 py-1.5 text-sm leading-5"
             barLeft={-5}
             innerRef={composerBackdropInnerRef}
             composing={mainLiveComposition}
@@ -21440,7 +21494,7 @@ function HomeComposer(props: {
                   : translate('応答中… Enter でキュー')
                 : translate('何でも聞いてください、@ または /')
         }
-        rows={2}
+        rows={1}
         disabled={current.paused}
         readOnly={homeComposerInert}
         aria-disabled={props.questionPending ? true : undefined}
@@ -21452,21 +21506,21 @@ function HomeComposer(props: {
               }
             : undefined
         }
-        className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+        className="scrollbar-sleek max-h-[8lh] min-h-8 w-full field-sizing-content resize-none bg-transparent px-2 py-1.5 text-sm leading-5 text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
         />
         {promptSuggestion && (
           <PromptSuggestionGhost
             suggestion={promptSuggestion}
-            metricsClassName="px-2 pt-1.5 text-sm"
+            metricsClassName="px-2 py-1.5 text-sm leading-5"
             onAccept={() => setDraft(promptSuggestion)}
           />
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 px-0.5 pt-0.5">
+      <div className="flex flex-wrap items-center gap-1 px-0.5 pt-1">
         <button
           type="button"
           className={cn(
-            'dispatch-toggle flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+            'dispatch-toggle flex size-7 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
             showDispatch
               ? 'bg-foreground/5 text-foreground'
               : 'text-muted-foreground hover:bg-foreground/5'
@@ -21480,7 +21534,7 @@ function HomeComposer(props: {
         </button>
         <button
           type="button"
-          className="attach-button flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+          className="attach-button flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
           aria-label={translate('ファイルを添付')}
           title={translate('ファイルを添付')}
           disabled={current.paused}
@@ -21498,7 +21552,7 @@ function HomeComposer(props: {
               aria-label={translate('この会話の権限モード')}
               title={translate('この会話の権限モード')}
               className={cn(
-                'permission-chip flex shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                'permission-chip flex h-7 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
                 currentPermissionChoice === 'full-access'
                   ? 'text-destructive'
                   : 'text-muted-foreground'
@@ -21511,9 +21565,11 @@ function HomeComposer(props: {
                     : PERMISSION_MODE_ICONS[
                         currentPermissionChoice as PermissionMode
                       ]
-                return <Icon className="size-3" />
+                return <Icon className="size-3.5 shrink-0" />
               })()}
-              {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+              <span className="min-w-0 truncate">
+                {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+              </span>
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-72">
@@ -21571,7 +21627,7 @@ function HomeComposer(props: {
           <button
             type="button"
             className={cn(
-              'plan-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              'plan-chip flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
               currentCatalog.planOn
                 ? 'bg-foreground/10 text-foreground'
                 : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
@@ -21581,7 +21637,7 @@ function HomeComposer(props: {
             title={translate('プランモードのオン / オフ')}
             onClick={() => props.onHostCommand('plan')}
           >
-            <ListTodo className="size-3" />
+            <ListTodo className="size-3.5 shrink-0" />
             {translate('プラン')}
           </button>
         )}
@@ -21595,12 +21651,13 @@ function HomeComposer(props: {
           onEffort={props.onEffort}
           onMode={props.onMode}
         />
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="ml-auto flex items-center gap-1">
           {contextUsage && (
             <ContextUsageRing usage={contextUsage} />
           )}
           <Button
             size="icon-round"
+            className="size-7"
             variant={showStop ? 'secondary' : 'default'}
             aria-label={primaryLabel}
             title={primaryLabel}
@@ -24687,9 +24744,12 @@ export default function App(): React.JSX.Element {
         '--chat-font-size': `${appearance.fontSize}px`,
         '--chat-code-font-size': `${appearance.codeFontSize}px`,
         '--chat-line-height': String(appearance.lineHeight),
+        // Wide follows Orca's 60rem bucket (was 64rem, #139); the
+        // prose measure cap in styles.css keeps long Japanese text
+        // readable at wide/full as well.
         '--chat-content-max-width':
           appearance.width === 'wide'
-            ? '64rem'
+            ? '60rem'
             : appearance.width === 'full'
               ? '100%'
               : '46rem',
@@ -28237,9 +28297,15 @@ export default function App(): React.JSX.Element {
   const liveGroup = turnGrouping.groupByRow.get(transcriptItems.length - 1)
   const clockIndex = liveGroup && !liveGroup.record ? liveGroup.openerIndex : -1
   const turnClock = currentBusy && currentTurnStartedAt && (
+    // #138: the clock says only how long the turn has taken
+    // ("38s 経過", mirroring the settled bar's "{value} で完了");
+    // what it is doing now — working, thinking, retrying, or
+    // waiting on the owner — belongs to the tail status line, so
+    // the two lines never repeat "作業中" at once.
     <div data-turn-clock="" className="flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
-      <Clock className="size-3.5" />
-      {formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)}
+      {translate('{value} 経過', {
+        value: formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)
+      })}
     </div>
   )
   const turnGroupExpanded = (group: TurnGroup): boolean =>
@@ -32537,7 +32603,7 @@ export default function App(): React.JSX.Element {
                 ref={attach}
                 className="scrollbar-sleek h-full overflow-y-auto"
               >
-                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-5 px-[5px] pt-12 pb-6">
+                <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-4 px-4 pt-12 pb-6">
                   {showFirstScreen ? (
                     <BotFirstScreen
                       bot={current}
@@ -32827,7 +32893,7 @@ export default function App(): React.JSX.Element {
               )}
             </div>
             <div className="shrink-0 pb-3">
-              <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-[5px]">
+              <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 px-4">
                 {current &&
                   (currentDockGroups.own.length > 0 ||
                     currentDockGroups.elsewhere.length > 0) && (

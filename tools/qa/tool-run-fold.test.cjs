@@ -267,6 +267,36 @@ test('app wiring: runs fold at 2+, start closed, and stay toggleable in both tra
     appSource,
     /\{failed && !running && \(\s*\n\s*<span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">/
   )
+  // #138: no corner spinner badges remain on tool rows, run headers
+  // or worker cards — the tail status line owns the home turn's one
+  // spinner, a running tool row pulses its icon, and a worker card's
+  // state pill already says 実行中.
+  assert.doesNotMatch(appSource, /size-2 animate-spin/)
+  // #138 follow-up: a running row's identification does not depend
+  // on motion — the icon takes the strong colour statically, the
+  // pulse stops under reduced-motion, and the row names its
+  // running state to assistive tech.
+  assert.match(appSource, /item\.state === 'running' && 'animate-pulse text-chat-foreground motion-reduce:animate-none'/)
+  assert.match(appSource, /translate\('実行中'\)\} · \$\{item\.tool\} \$\{toolPreview\(item\)\}/)
+  // #138: the folded header names a command call by its tool, never
+  // by the raw command (that stays in the expanded row's detail).
+  assert.match(appSource, /toolRunHeadLabel\(props\.items\[props\.items\.length - 1\]\)/)
+  assert.doesNotMatch(appSource, /toolPreview\(props\.items\[props\.items\.length - 1\]\)/)
+  assert.match(appSource, /return isCommandTool\(item\.tool\) \? item\.tool : toolPreview\(item\)/)
+  // #138: the expanded run's rows sit one small gap apart, and the
+  // worker card names its subject (ワーカー) so a settled home
+  // turn's header above it never reads as the same run.
+  assert.match(appSource, /id=\{bodyId\} className="mt-0\.5 flex flex-col gap-1"/)
+  assert.match(appSource, /<span className="shrink-0 text-xs text-chat-foreground-faint">\s*\n\s*\{translate\('ワーカー'\)\}/)
+  // #138 follow-up: the live clock carries only the elapsed time
+  // ("{value} 経過", mirroring the settled bar's "{value} で完了");
+  // the tail line alone says what the turn is doing now, so the
+  // two never both read 作業中. Neither carries a negative margin
+  // into the transcript gap (#139 owns that spacing).
+  assert.match(appSource, /'\{value\} 経過'/)
+  assert.doesNotMatch(appSource, /'作業中 \{value\}'/)
+  assert.doesNotMatch(appSource, /data-turn-clock="" className="-mb-2/)
+  assert.doesNotMatch(appSource, /turn-status -mt-2/)
   // The side-chat transcript folds through the span helper, keyed by
   // its own conversation at the call site.
   assert.match(appSource, /toolRunSpans\(/)

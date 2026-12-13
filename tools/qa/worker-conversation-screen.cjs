@@ -189,7 +189,7 @@ async function exercise(browser,width) {
     await page.goto('https://manta.invalid/index.html')
     const dock=page.locator('[data-worker-dock-pill]')
     await dock.waitFor()
-    assert.match(await dock.innerText(),/実行中 \d+ 件/)
+    assert.match(await dock.innerText(),/ワーカー \d+ 件が実行中/)
     await panel.waitFor()
     await open('w1')
     await details.waitFor()
