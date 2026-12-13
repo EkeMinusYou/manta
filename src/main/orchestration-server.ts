@@ -56,6 +56,7 @@ import { decodeDispatchChat } from '../shared/dispatch-chat'
 import { getOrchestrationSettings } from './settings'
 import {
   botItemActor,
+  isOpenBotItemStatus,
   parseBotItemLinkRef,
   viewItem,
   type BotItemAsk,
@@ -310,7 +311,9 @@ export class OrchestrationServer {
       }
       case 'worker.start': {
         const bot = this.botFor(params)
-        return this.workers.startWorker(bot, {
+        const itemNumber = this.explicitItemNumber(params)
+        if (itemNumber !== undefined) this.requireOpenItem(bot, itemNumber)
+        const started = this.workers.startWorker(bot, {
           // Leave omission distinct from an explicit definition named default.
           workerName: optionalStringParam(params, 'workerName') ?? '',
           coordinator: optionalStringParam(params, 'coordinator'),
@@ -342,6 +345,9 @@ export class OrchestrationServer {
             ? { chat: decodeDispatchChat(optionalStringParam(params, 'chat')) }
             : {}),
           ...(params['keepOpen'] === true ? { keepOpen: true } : {}),
+          // Gate-held starts park the number on the worker; the
+          // manager stamps and links it when the held task begins.
+          ...(itemNumber !== undefined ? { itemNumber } : {}),
           ...(optionalStringParam(params, 'retryOf')
             ? { retryOf: optionalStringParam(params, 'retryOf') }
             : {}),
@@ -360,6 +366,27 @@ export class OrchestrationServer {
               }
             : {})
         })
+        // A gate-held start has no dispatch yet, so there is nothing
+        // to link; the link lands when a real dispatch starts.
+        if (!started.task) return started
+        const retryOf = optionalStringParam(params, 'retryOf')
+        const refs = [started.worker.id, started.task.id]
+        if (retryOf) {
+          refs.push(retryOf)
+          const source = this.dispatchFacts(bot.name).find((fact) => fact.id === retryOf)
+          if (source?.workerId) {
+            refs.push(
+              source.workerId,
+              ...this.dispatchFacts(bot.name)
+                .filter((fact) => fact.workerId === source.workerId)
+                .map((fact) => fact.id)
+            )
+          }
+        }
+        const linked = this.linkDispatchToItem(bot, started.task.id, itemNumber, refs, {
+          moveToWorking: !optionalStringParam(params, 'parentWorkerId')
+        })
+        return linked !== undefined ? { ...started, itemNumber: linked } : started
       }
       case 'worker.release': {
         const bot = this.botFor(params)
@@ -439,11 +466,24 @@ export class OrchestrationServer {
       }
       case 'worker.send': {
         const bot = this.botFor(params)
-        return this.workers.sendToWorker(bot, stringParam(params, 'workerId'), stringParam(params, 'body'), {
+        const itemNumber = this.explicitItemNumber(params)
+        if (itemNumber !== undefined) this.requireOpenItem(bot, itemNumber)
+        const workerId = stringParam(params, 'workerId')
+        const task = await this.workers.sendToWorker(bot, workerId, stringParam(params, 'body'), {
           interrupt: params['interrupt'] === true,
           coordinator: optionalStringParam(params, 'coordinator'),
           sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot'
         })
+        const refs = [
+          workerId,
+          ...this.dispatchFacts(bot.name)
+            .filter((fact) => fact.workerId === workerId)
+            .map((fact) => fact.id)
+        ]
+        const linked = this.linkDispatchToItem(bot, task.id, itemNumber, refs, {
+          moveToWorking: !optionalStringParam(params, 'parentWorkerId')
+        })
+        return linked !== undefined ? { ...task, itemNumber: linked } : task
       }
       case 'worker.diffHandoff': {
         const bot = this.botFor(params)
@@ -731,6 +771,72 @@ export class OrchestrationServer {
   private itemManager(): ItemManager {
     if (!this.items) throw new Error('Items are not available on this server.')
     return this.items
+  }
+
+  /**
+   * The explicit --item number on worker-start/send, when given. Only
+   * the caller's own flag names an item — a number inside the brief
+   * text is never guessed at.
+   */
+  private explicitItemNumber(params: Record<string, unknown>): number | undefined {
+    const raw = params['item']
+    if (raw === undefined) return undefined
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) {
+      throw new Error('--item must be an item number.')
+    }
+    return raw
+  }
+
+  /** An explicit --item must name an open item in the calling bot's store. */
+  private requireOpenItem(bot: BotDefinition, number: number): void {
+    const item = this.itemManager().getItem(bot, number)
+    if (!isOpenBotItemStatus(item.status)) {
+      throw new Error(
+        `Item #${number} is ${item.status}; reopen it before starting work on it.`
+      )
+    }
+  }
+
+  /**
+   * Link a dispatch that just started successfully to its item
+   * (Orca's linkStartedWorker, #113): the explicit --item number when
+   * given, else — for a follow-up or retry with no number — the one
+   * open item already linked to this worker's dispatches, but only
+   * when that relationship is unique. Returns the linked item's
+   * number, or undefined when nothing was linked. A link failure
+   * after a successful start never fails the start: the dispatch is
+   * already running and its receipt is the starter's to act on.
+   */
+  private linkDispatchToItem(
+    bot: BotDefinition,
+    dispatchId: string,
+    explicitNumber: number | undefined,
+    inheritRefs: readonly string[],
+    options: { moveToWorking: boolean }
+  ): number | undefined {
+    try {
+      if (explicitNumber !== undefined) {
+        return this.itemManager().linkStartedWorker(
+          bot,
+          botItemActor(bot),
+          explicitNumber,
+          dispatchId,
+          options
+        )?.number
+      }
+      if (!this.items) return undefined
+      const candidates = this.items.itemsLinkingDispatches(bot, inheritRefs)
+      if (candidates.length !== 1) return undefined
+      return this.items.linkStartedWorker(
+        bot,
+        botItemActor(bot),
+        candidates[0]!.uid,
+        dispatchId,
+        options
+      )?.number
+    } catch {
+      return undefined
+    }
   }
 
   /** A bot's dispatch records as item-link facts (the close guard's view). */

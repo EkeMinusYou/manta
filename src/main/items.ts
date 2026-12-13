@@ -1766,6 +1766,69 @@ export class ItemManager {
     return updated
   }
 
+  /**
+   * Orca's linkStartedWorker (bot-items-writes.ts): a dispatch that
+   * started successfully for an item (worker-start/send --item) links
+   * once by its dispatch id, and when the item's own bot started it a
+   * planned/waiting item — or a needs_you with no open question —
+   * moves back to In progress (unless the item is currently
+   * assigned to the owner). Anyone else's start links without
+   * moving it (`moveToWorking: false`, e.g. a nested worker's start),
+   * and a closed item takes no link, so a retry keeps its first
+   * start's item. Returns the updated item, or null when nothing was
+   * linked (closed, already linked, or the link cap is full). Never
+   * wakes anyone: the starter already holds the receipt.
+   */
+  linkStartedWorker(
+    storeBot: BotDefinition,
+    actor: BotItemActor,
+    ref: string | number,
+    dispatchId: string,
+    options: { moveToWorking?: boolean } = {}
+  ): BotItem | null {
+    const item = this.getItem(storeBot, ref)
+    this.assertWritable(storeBot, actor, item)
+    if (!isOpenBotItemStatus(item.status)) return null
+    if (item.links.length >= BOT_ITEM_LIMITS.links) return null
+    if (item.links.some((link) => link.kind === 'dispatch' && link.ref === dispatchId)) {
+      return null
+    }
+    const at = this.now()
+    this.append(storeBot, readStore(storeBot), item.uid, 'linked', actor, {
+      link: { kind: 'dispatch', ref: dispatchId }
+    }, at)
+    const movesToWorking =
+      options.moveToWorking !== false &&
+      actor.kind === 'bot' &&
+      actor.botId === storeBot.id &&
+      // An item reassigned to the owner while its start was parked
+      // (gate-held) is not moved by the bot's start any more (#113).
+      botItemAssignee(item).kind === 'bot' &&
+      (item.status === 'planned' ||
+        item.status === 'waiting' ||
+        (item.status === 'needs_you' && item.question === null))
+    if (movesToWorking) {
+      this.append(storeBot, readStore(storeBot), item.uid, 'status', actor, {
+        from: item.status,
+        to: 'working'
+      }, at)
+    }
+    const updated = this.getItem(storeBot, item.uid)
+    this.afterMutation(storeBot)
+    return updated
+  }
+
+  /** Open items linking any of these refs (dispatch ids or worker ids). */
+  itemsLinkingDispatches(bot: BotDefinition, refs: readonly string[]): BotItem[] {
+    const wanted = new Set(refs)
+    if (wanted.size === 0) return []
+    return this.listItems(bot).filter(
+      (item) =>
+        isOpenBotItemStatus(item.status) &&
+        item.links.some((link) => link.kind === 'dispatch' && wanted.has(link.ref))
+    )
+  }
+
   /** Hide an open item until a time, keeping its status (owner action). */
   snoozeItem(storeBot: BotDefinition, ref: string | number, until: number): BotItem {
     const item = this.getItem(storeBot, ref)

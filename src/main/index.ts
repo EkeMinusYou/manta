@@ -318,6 +318,7 @@ import {
 } from './workers'
 import {
   ItemManager,
+  botItemActor,
   botItemAskOf,
   botItemAskText,
   botItemPrRefOfUrl,
@@ -639,6 +640,11 @@ const workers = new WorkerManager(
     onTaskStarted: () => {
       keepAwake.workStarted()
     },
+    // A gate-held start named an item (#113): link its first dispatch
+    // now that the dispatch exists.
+    onItemDispatchStarted: (bot, _worker, task, itemNumber) => {
+      linkParkedItemDispatch(bot, task, itemNumber)
+    },
     // Every worker outcome reaches the notification service (the bot
     // wake above stays bot-origin only).
     onTaskSettled: (bot, _worker, task) => {
@@ -755,6 +761,25 @@ const items = new ItemManager(
       }))
   }
 )
+
+/**
+ * Link a gate-held start's first dispatch to the item it named when
+ * the gate was parked (#113). ItemManager re-reads the item, so a
+ * close, a cross-bot move, a reassignment to the owner, or a new
+ * question made while the gate was parked all win over the parked
+ * number; a failed link never fails the started dispatch.
+ */
+function linkParkedItemDispatch(
+  bot: BotDefinition,
+  task: DispatchSummary,
+  itemNumber: number
+): void {
+  try {
+    items.linkStartedWorker(bot, botItemActor(bot), itemNumber, task.id)
+  } catch {
+    // The dispatch record carries the number; the link can be made by hand.
+  }
+}
 
 /**
  * Item usage-limit waits (batch BU, BE §G-16): In progress items
