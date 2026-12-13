@@ -568,16 +568,24 @@ export interface WorkerReuseInfo {
  */
 function dispatchItemNumber(
   bot: BotDefinition, record: DispatchRecord, worker: WorkerInstance
-): number | null {
-  if (record.itemNumber) return record.itemNumber
-  if (worker.pendingItemNumber) return worker.pendingItemNumber
+): { number: number | null; ambiguous: boolean } {
+  if (record.itemNumber) return { number: record.itemNumber, ambiguous: false }
+  if (worker.pendingItemNumber) return { number: worker.pendingItemNumber, ambiguous: false }
   try {
     const items = readCleanupItems(bot)
-    const hit = items?.find(item =>
-      item.links.some(link => link.kind === 'dispatch' && link.ref === record.id))
-    return hit?.number ?? null
+    const matches = new Set<number>()
+    for (const item of items ?? []) {
+      if (item.links.some(link => link.kind === 'dispatch' && link.ref === record.id)) {
+        matches.add(item.number)
+      }
+    }
+    // Several items linking this dispatch is ambiguity, not a first
+    // match: never guess an item (carry-over then requires explicit
+    // lineage evidence without an item claim — see worker-git.ts).
+    if (matches.size === 1) return { number: [...matches][0]!, ambiguous: false }
+    return { number: null, ambiguous: matches.size > 1 }
   } catch {
-    return null
+    return { number: null, ambiguous: false }
   }
 }
 
@@ -4844,7 +4852,8 @@ export class WorkerManager {
             // linking), so each read — adoption at ticket creation,
             // recording at settle — resolves the item as of that
             // moment instead of freezing a possibly-too-early miss.
-            get itemNumber() { return dispatchItemNumber(bot, record, worker) },
+            get itemNumber() { return dispatchItemNumber(bot, record, worker).number },
+            get itemAmbiguous() { return dispatchItemNumber(bot, record, worker).ambiguous },
             ...(record.previousTaskId ? { previousTaskId: record.previousTaskId } : {}),
             lineageTaskIds: [record.retryOf, record.parentTaskId].filter(Boolean) as string[],
             secrets: project.secrets?.map(({ name }) => projectEnv?.[name] ?? '').filter(Boolean)

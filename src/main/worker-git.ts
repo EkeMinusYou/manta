@@ -141,6 +141,9 @@ export interface Scope {
    */
   taskId?: string
   itemNumber?: number | null
+  /** True when item resolution found several candidate items for this
+   * dispatch — item identity is then ambiguous, not merely unknown. */
+  itemAmbiguous?: boolean
   previousTaskId?: string
   lineageTaskIds?: string[]
   workdir: string
@@ -364,6 +367,7 @@ type StoredWorkEntry = Omit<WorkEntry, 'path'>
 export interface WorkIdentity {
   taskId?: string
   itemNumber?: number | null
+  itemAmbiguous?: boolean
   previousTaskId?: string
   lineageTaskIds?: string[]
 }
@@ -445,9 +449,14 @@ export function workIdentityCompatible(
   recorded: { taskId?: string; item?: number | null }, current: WorkIdentity
 ): boolean {
   if (!current.taskId) return true
+  const lineage = recorded.taskId && (current.lineageTaskIds?.includes(recorded.taskId) ?? false)
+  // Ambiguous current item (several items link this dispatch): a
+  // recorded item claim cannot be told apart from the wrong item, so
+  // even lineage evidence must not pick one up — only recorded work
+  // with no item claim of its own carries over, via lineage.
+  if (current.itemAmbiguous) return recorded.item == null && !!lineage
   if (recorded.item != null && current.itemNumber != null) return recorded.item === current.itemNumber
-  if (recorded.taskId && (current.lineageTaskIds?.includes(recorded.taskId) ?? false)) return true
-  return false
+  return !!lineage
 }
 
 // The adopted subset of a work record: identity-compatible entries whose
@@ -456,9 +465,21 @@ export function workIdentityCompatible(
 export function adoptedPaths(recorded: Map<string, WorkEntry>,
   hashOf: (path: string) => { sha256: string; size: number } | null,
   current: WorkIdentity): Set<string> {
+  // Snapshot the identity ONCE, before the loop: callers may back
+  // itemNumber/itemAmbiguous with a getter that re-resolves the item
+  // ledger on every read, and per-file reads of that getter are the
+  // #152-style blow-up this avoids. The loop then only ever touches
+  // these plain locals.
+  const snapshot: WorkIdentity = {
+    taskId: current.taskId,
+    itemNumber: current.itemNumber ?? null,
+    itemAmbiguous: current.itemAmbiguous ?? false,
+    previousTaskId: current.previousTaskId,
+    lineageTaskIds: current.lineageTaskIds
+  }
   const adopted = new Set<string>()
   for (const [lower, entry] of recorded) {
-    if (!workIdentityCompatible(entry, current)) continue
+    if (!workIdentityCompatible(entry, snapshot)) continue
     const now = hashOf(entry.path)
     if (now && now.sha256 === entry.sha256 && now.size === entry.size) adopted.add(lower)
   }
@@ -589,7 +610,18 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
   // else dirty at start stays pre-existing — named at selection, never
   // swept in.
   const recordedPaths = recordedWork(initial.dir, s.branch)
-  const adopted = adoptedPaths(recordedPaths, path => workHash(join(s.workdir, path)), s)
+  // Resolve this task's identity exactly once per stage (#146 review):
+  // adoption/selection below use this snapshot, never the scope's
+  // possibly-getter-backed fields per file. recordWork re-reads the
+  // scope once at settle so a late-landing item link is still recorded.
+  const identity: WorkIdentity = {
+    taskId: s.taskId,
+    itemNumber: s.itemNumber ?? null,
+    itemAmbiguous: s.itemAmbiguous ?? false,
+    previousTaskId: s.previousTaskId,
+    lineageTaskIds: s.lineageTaskIds
+  }
+  const adopted = adoptedPaths(recordedPaths, path => workHash(join(s.workdir, path)), identity)
   return {
     rule,
     initial,
@@ -604,7 +636,7 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
       const preExisting: string[] = []
       if (explicitFiles !== undefined) {
         for (const path of explicitFiles) {
-          const reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, s)
+          const reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, identity)
           if (reason) excludeFile(excluded, path, reason)
           else files.push(path)
         }
@@ -614,7 +646,7 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
         return { files, excluded, preExisting }
       }
       for (const path of candidates) {
-        let reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, s)
+        let reason = ineligibleReason(path, candidates, dirty, rule, adopted, recordedPaths, identity)
         if (!reason) {
           try {
             const stat = lstatSync(join(s.workdir, path))
@@ -644,6 +676,10 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
         check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
         const { dir, head } = await verifyWorkerScope(s)
         const { candidates } = await changes(s, dir)
+        // Re-resolve the item once at settle (a link written after this
+        // task started is picked up), then loop over the fixed value —
+        // never a per-file getter read.
+        const settledItem = s.itemNumber ?? null
         const own = new Map<string, StoredWorkEntry>()
         for (const path of candidates) {
           // Only this task's own work is recorded: paths created or
@@ -656,7 +692,7 @@ async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
           const entry = workHash(join(s.workdir, path))
           if (!entry) continue
           own.set(path, s.taskId
-            ? { ...entry, taskId: s.taskId, item: s.itemNumber ?? null }
+            ? { ...entry, taskId: s.taskId, item: settledItem }
             : entry)
           if (own.size > WORK_RECORD_LIMIT) return false
         }

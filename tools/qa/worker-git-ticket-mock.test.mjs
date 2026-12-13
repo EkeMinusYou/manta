@@ -8,18 +8,48 @@
 // files on disk, and the read-tree/hash-object/update-index/write-tree/
 // commit-tree/update-ref sequence) over an in-memory HEAD.
 //
-// Where creating the fixture's `.git` admin directory is denied (the
-// Seatbelt sandbox), setup skips with the reason — rerun on the host
-// for the full pass. The pure decision functions are covered
-// unconditionally by worker-git-work-record.test.mjs.
+// The fixture's `.git` admin directory is simulated on plain mapped
+// paths (see the fs remap below), so no real repository and no `.git`
+// creation is needed anywhere. The pure decision functions are covered
+// by worker-git-work-record.test.mjs.
 // Run: node --test tools/qa/worker-git-ticket-mock.test.mjs
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createJiti } from 'jiti'
+
+// QA-side I/O simulation (no production seam beyond the git runner):
+// some sandboxes refuse to create anything named `.git`. Before loading
+// worker-git.ts, remap its fs paths under a `.git` segment (and a
+// trailing `.git` file) onto plain sibling names in the real fixture
+// tree, translating realpath results back — so the scope proof
+// (realpath(path) === path) sees exactly the logical paths it expects.
+// This file's own named fs imports keep the original functions; only
+// the module loaded below (which captures references at load) is remapped.
+{
+  const toReal = (p) => typeof p !== 'string' ? p
+    : p.replace(/\/\.git\//g, '/__adminfs__/').replace(/\/\.git$/, '/__adminfs__')
+  const toLogical = (p) => typeof p !== 'string' ? p
+    : p.replace(/\/__adminfs__\//g, '/.git/').replace(/\/__adminfs__$/, '/.git')
+  const wrapPath = (name) => {
+    const orig = fs[name]
+    fs[name] = (...args) => orig(toReal(args[0]), ...args.slice(1))
+  }
+  for (const name of ['existsSync', 'lstatSync', 'openSync', 'readFileSync', 'writeFileSync', 'unlinkSync']) {
+    wrapPath(name)
+  }
+  const origRename = fs.renameSync
+  fs.renameSync = (from, to, ...rest) => origRename(toReal(from), toReal(to), ...rest)
+  const origRealpath = fs.realpathSync
+  const origNative = origRealpath.native
+  fs.realpathSync = Object.assign(
+    (p, ...rest) => toLogical(origRealpath(toReal(p), ...rest)),
+    { native: (p, ...rest) => toLogical(origNative(toReal(p), ...rest)) })
+}
 
 const load = createJiti(import.meta.url, { fsCache: false })
 const {
@@ -30,6 +60,12 @@ const {
 // ---------------------------------------------------------------------------
 // Fake git runner: just enough plumbing, driven by the real worktree files.
 // ---------------------------------------------------------------------------
+
+// The index path arrives logical (.git segment); the real file lives
+// under the mapped name (see the fs remap above).
+function realIndexPath(p) {
+  return p.replace(/\/\.git\//g, '/__adminfs__/').replace(/\/\.git$/, '/__adminfs__')
+}
 
 class FakeGit {
   constructor({ root, workdir, branch, admin }) {
@@ -51,7 +87,7 @@ class FakeGit {
     const walk = (rel) => {
       for (const entry of readdirSync(join(this.workdir, rel), { withFileTypes: true })) {
         const name = rel ? rel + '/' + entry.name : entry.name
-        if (!rel && entry.name === '.git') continue
+        if (!rel && (entry.name === '.git' || entry.name === '__adminfs__')) continue
         if (entry.isDirectory()) walk(name)
         else if (entry.isFile()) out.push(name)
       }
@@ -114,7 +150,7 @@ class FakeGit {
       case 'rev-list': return Buffer.from('0\n')
       case 'diff-index': return Buffer.from('')
       case 'read-tree':
-        writeFileSync(index, JSON.stringify({ staged: {} }))
+        writeFileSync(realIndexPath(index), JSON.stringify({ staged: {} }))
         return Buffer.from('')
       case 'hash-object': {
         const data = input ?? Buffer.from('')
@@ -123,17 +159,17 @@ class FakeGit {
         return Buffer.from(oid + '\n')
       }
       case 'update-index': {
-        const state = JSON.parse(readFileSync(index, 'utf8'))
+        const state = JSON.parse(readFileSync(realIndexPath(index), 'utf8'))
         for (const line of (input ?? Buffer.from('')).toString('utf8').split('\0').filter(Boolean)) {
           const match = /^\d+ ([0-9a-f]+)\t(.+)$/.exec(line)
           assert.ok(match, 'update-index line: ' + line)
           state.staged[match[2]] = this.blobs.get(match[1])
         }
-        writeFileSync(index, JSON.stringify(state))
+        writeFileSync(realIndexPath(index), JSON.stringify(state))
         return Buffer.from('')
       }
       case 'write-tree': {
-        const state = JSON.parse(readFileSync(index, 'utf8'))
+        const state = JSON.parse(readFileSync(realIndexPath(index), 'utf8'))
         const tree = 'tree-' + (++this.treeSeq)
         this.trees.set(tree, { ...state.staged })
         return Buffer.from(tree + '\n')
@@ -177,17 +213,19 @@ async function setupRepo(t) {
   const root = join(home, 'repo')
   const workdir = join(home, 'worktrees', 'fixture-bot', id)
   const branch = `manta/sample/${id}`
+  // Logical admin path (what worker-git.ts constructs and verifies);
+  // the fs remap above stores it under __adminfs__ on the real disk.
   const admin = join(root, '.git', 'worktrees', id)
-  mkdirSync(join(root, '.git'), { recursive: true })
-  mkdirSync(admin, { recursive: true })
+  const adminReal = join(root, '__adminfs__', 'worktrees', id)
+  mkdirSync(adminReal, { recursive: true })
   mkdirSync(workdir, { recursive: true })
   writeFileSync(join(workdir, 'seed.txt'), 'seed\n')
-  writeFileSync(join(workdir, '.git'), 'gitdir: ' + admin + '\n')
-  writeFileSync(join(admin, 'gitdir'), join(workdir, '.git') + '\n')
-  writeFileSync(join(admin, 'commondir'), '../..\n')
-  writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/' + branch + '\n')
+  writeFileSync(join(workdir, '__adminfs__'), 'gitdir: ' + admin + '\n')
+  writeFileSync(join(adminReal, 'gitdir'), join(workdir, '.git') + '\n')
+  writeFileSync(join(adminReal, 'commondir'), '../..\n')
+  writeFileSync(join(adminReal, 'HEAD'), 'ref: refs/heads/' + branch + '\n')
   const { dev, ino } = lstatSync(workdir, { bigint: true })
-  writeFileSync(join(admin, 'manta-owner.json'),
+  writeFileSync(join(adminReal, 'manta-owner.json'),
     JSON.stringify({ root, workdir, branch, device: String(dev), inode: String(ino) }))
 
   const fake = new FakeGit({ root, workdir, branch, admin })
@@ -351,4 +389,45 @@ test('the recording-only ticket records without any commit surface (manualResume
   // The next same-item task adopts it like any recorded work.
   const next = await localTask(f, { ...f.scope, taskId: 'task-2', itemNumber: 7, previousTaskId: 'task-m' }, () => {})
   assert.deepEqual(next.receipts[0].files, ['m.ts'])
+})
+
+test('identity getters are read once per stage, not per file (#152 regression)', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  if (!f) return
+  let itemReads = 0
+  let ambiguousReads = 0
+  const scope = {
+    ...f.scope, taskId: 'task-1',
+    get itemNumber() { itemReads++; return 7 },
+    get itemAmbiguous() { ambiguousReads++; return false }
+  }
+  const ticket = await offerLocalCommit(scope)
+  assert.ok(ticket)
+  write(f.workdir, 'a.ts', SRC)
+  write(f.workdir, 'b.ts', SRC)
+  write(f.workdir, 'c.ts', SRC)
+  assert.equal(await ticket.recordWork(), true)
+  // One resolution at ticket creation (adoption snapshot) + one at
+  // settle (recording) — bounded constants, never per-file reads.
+  assert.ok(itemReads <= 2, `itemNumber reads: ${itemReads}`)
+  assert.ok(ambiguousReads <= 1, `itemAmbiguous reads: ${ambiguousReads}`)
+  assert.equal(recordedWork(f.admin, f.branch).get('a.ts')?.item, 7)
+})
+
+test('ambiguous current item blocks lineage adoption of an item claim', { timeout: 30000 }, async t => {
+  const f = await setup(t)
+  if (!f) return
+  const first = await offerLocalCommit({ ...f.scope, taskId: 'task-1', itemNumber: 7 })
+  assert.ok(first)
+  write(f.workdir, 'p.ts', SRC)
+  assert.equal(await first.recordWork(), true)
+
+  const ticket = await offerWorkerChanges({
+    ...f.scope, taskId: 'task-2', itemNumber: null, itemAmbiguous: true,
+    previousTaskId: 'task-1', lineageTaskIds: ['task-1']
+  })
+  assert.ok(ticket)
+  const preview = await ticket.preview()
+  assert.deepEqual(preview.files, [], 'ambiguous item: lineage alone must not adopt the claim')
+  assert.deepEqual(preview.preExisting, ['p.ts'])
 })

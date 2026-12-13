@@ -105,6 +105,42 @@ test('restart/manual continuation lineage carries over through retryOf', () => {
   assert.deepEqual([...adoptedPaths(recorded, hashOf({ 'a.ts': 'export const a = 1\n' }), current)], ['a.ts'])
 })
 
+test('ambiguous current item: lineage must not pick up an item claim', () => {
+  const claimed = new Map([['a.ts', { path: 'a.ts', ...entry('export const a = 1\n', { taskId: 'task-1', item: 7 }) }]])
+  const unclaimed = new Map([['a.ts', { path: 'a.ts', ...entry('export const a = 1\n', { taskId: 'task-1', item: null }) }]])
+  const contents = hashOf({ 'a.ts': 'export const a = 1\n' })
+  // Several items link this dispatch: even with a retryOf lineage link
+  // to the recording task, its item claim (7) must not be picked up.
+  const ambiguous = { taskId: 'task-2', itemNumber: null, itemAmbiguous: true, lineageTaskIds: ['task-1'] }
+  assert.deepEqual([...adoptedPaths(claimed, contents, ambiguous)], [])
+  assert.equal(workIdentityCompatible(claimed.get('a.ts'), ambiguous), false)
+  // Recorded work with NO item claim still carries over via lineage.
+  assert.deepEqual([...adoptedPaths(unclaimed, contents, ambiguous)], ['a.ts'])
+  const reason = ineligibleReason('a.ts', new Set(['a.ts']), new Set(['a.ts']), null, new Set(), claimed, ambiguous)
+  assert.equal(reason, 'previous task work not carried over')
+})
+
+test('identity resolution is read once per stage, not per file', () => {
+  const recorded = new Map(['a', 'b', 'c', 'd', 'e'].map(name => [
+    `${name}.ts`,
+    { path: `${name}.ts`, ...entry('export const v = 1\n', { taskId: 'task-1', item: 7 }) }
+  ]))
+  const contents = hashOf(Object.fromEntries(
+    ['a', 'b', 'c', 'd', 'e'].map(name => [`${name}.ts`, 'export const v = 1\n'])))
+  let itemReads = 0
+  let ambiguousReads = 0
+  const counting = {
+    taskId: 'task-2',
+    get itemNumber() { itemReads++; return 7 },
+    get itemAmbiguous() { ambiguousReads++; return false },
+    previousTaskId: 'task-1'
+  }
+  const adopted = adoptedPaths(recorded, contents, counting)
+  assert.equal(adopted.size, 5)
+  assert.equal(itemReads, 1, 'adoption resolves the item once for the whole batch')
+  assert.equal(ambiguousReads, 1)
+})
+
 test('a caller with no identity keeps the hash-only behaviour (legacy scopes/tests)', () => {
   const recorded = new Map([['a.ts', { path: 'a.ts', ...entry('export const a = 1\n', { taskId: 'task-1', item: 7 }) }]])
   assert.deepEqual([...adoptedPaths(recorded, hashOf({ 'a.ts': 'export const a = 1\n' }), {})], ['a.ts'])
