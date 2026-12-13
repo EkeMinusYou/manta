@@ -453,6 +453,7 @@ import {
   type ComposerDraftPersister
 } from '@renderer/lib/composer-drafts'
 import { isComposerComposing } from '@renderer/lib/composer-keydown'
+import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
 import { commandPreview } from './lib/command-preview'
 import { appendDelivery, workerEventPlan, type DeliveryNotice } from './lib/home-delivery'
 import { sentPromptsFromItems } from '@renderer/lib/prompt-suggestion'
@@ -20667,6 +20668,16 @@ export default function App(): React.JSX.Element {
     Record<string, { text: string; at: number }>
   >({})
   const streamTextRef = useRef<Record<string, string>>({})
+  /**
+   * Streaming-text pacing (#125): provider text deltas coalesce per
+   * conversation before they touch display state, so a long reply
+   * costs one transcript append (and one last-bubble Markdown parse)
+   * per flush window instead of per delta. Display-only — the
+   * journal, event order and turn boundaries are unchanged; the
+   * session-event handler flushes ahead of every boundary event.
+   */
+  const [streamCoalescer] = useState(() => createStreamTextCoalescer())
+  useEffect(() => () => streamCoalescer.dispose(), [streamCoalescer])
   /** Deny feedback being written on an approval card, by request id. */
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({})
   /** The right Bot panel's active tab. */
@@ -21137,7 +21148,11 @@ export default function App(): React.JSX.Element {
         }
         if (history.length > 0) {
           setMessages((prev) => {
-            if ((prev[bot.name] ?? []).length > 0) return prev
+            // Coalesced stream text not yet flushed (#125) counts as
+            // live messages: replacing with the journal here would
+            // merge the in-flight segment into the journal's last
+            // row when its flush lands.
+            if ((prev[bot.name] ?? []).length > 0 || streamCoalescer.hasPending(bot.name)) return prev
             const items = journalToChatItems(history)
             return { ...prev, [bot.name]: items }
           })
@@ -21503,7 +21518,11 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const off = window.manta.onSessionEvent(({ botName, event }) => {
-      setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // Text deltas set last-activity from their coalesced flush
+      // (#125); every other event keeps the per-event stamp.
+      if (event.type !== 'text') {
+        setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      }
       // A settled turn's context usage (batch BN-6): stored per
       // conversation for the composer ring; nothing renders from
       // the event itself.
@@ -21530,12 +21549,37 @@ export default function App(): React.JSX.Element {
         })
         return
       }
+      // Streaming-text pacing for side chats (#125): deltas coalesce
+      // per chat into one display append per flush window; every
+      // non-text event for the chat flushes pending text first, so
+      // event order and turn boundaries are unchanged.
+      if (event.chatId) {
+        const streamKey = `${botName}\n${event.chatId}`
+        if (event.type === 'text') {
+          streamCoalescer.push(streamKey, event.text, (_key, text) => {
+            setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+            setChatMessages((prev) => {
+              const list = [...(prev[streamKey] ?? [])]
+              const last = list[list.length - 1]
+              if (last && last.kind === 'message' && last.role === 'assistant') {
+                list[list.length - 1] = { ...last, text: last.text + text }
+              } else {
+                list.push({ kind: 'message', role: 'assistant', text })
+              }
+              return { ...prev, [streamKey]: list }
+            })
+          })
+          return
+        }
+        streamCoalescer.flush(streamKey)
+      }
       // Batch K routing: an event tagged with a side chat or a group
       // thread belongs to that conversation's surface, never the
       // bot's home transcript.
       if (event.chatId) {
         const key = `${botName}\n${event.chatId}`
         if (event.type === 'user_message') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -21569,17 +21613,6 @@ export default function App(): React.JSX.Element {
               }
             ]
           }))
-        } else if (event.type === 'text') {
-          setChatMessages((prev) => {
-            const list = [...(prev[key] ?? [])]
-            const last = list[list.length - 1]
-            if (last && last.kind === 'message' && last.role === 'assistant') {
-              list[list.length - 1] = { ...last, text: last.text + event.text }
-            } else {
-              list.push({ kind: 'message', role: 'assistant', text: event.text })
-            }
-            return { ...prev, [key]: list }
-          })
         } else if (event.type === 'tool') {
           setChatMessages((prev) => {
             const list = prev[key] ?? []
@@ -21619,6 +21652,7 @@ export default function App(): React.JSX.Element {
             }
           })
         } else if (event.type === 'error') {
+          streamCoalescer.reset(key)
           setChatMessages((prev) => ({
             ...prev,
             [key]: [
@@ -21696,6 +21730,7 @@ export default function App(): React.JSX.Element {
             )
           }))
         } else if (event.type === 'turn_end' || event.type === 'exit') {
+          streamCoalescer.reset(key)
           setChatBusy((prev) => ({ ...prev, [key]: false }))
           setChatMessages((prev) => ({
             ...prev,
@@ -21758,8 +21793,39 @@ export default function App(): React.JSX.Element {
         }
         return
       }
+      // Streaming-text pacing for the home transcript (#125): deltas
+      // coalesce per bot (the finished-turn line buffer and sidebar
+      // stamps move into the flush); every boundary event below —
+      // turn record/end, tool rows, notices, errors — first applies
+      // the pending text, and a cleared conversation drops it so
+      // cleared text cannot resurrect after the reset.
+      if (event.type === 'text') {
+        streamCoalescer.push(botName, event.text, (_key, text) => {
+          // The sidebar row's live line buffer (batch AK): the finished
+          // turn's text becomes the bot's latest line at turn_end.
+          streamTextRef.current[botName] =
+            (streamTextRef.current[botName] ?? '') + text
+          setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+          if (botName !== selectedRef.current) {
+            setUnread((prev) => (prev[botName] ? prev : { ...prev, [botName]: true }))
+          }
+          setMessages((prev) => {
+            const list = [...(prev[botName] ?? [])]
+            const last = list[list.length - 1]
+            if (last && last.kind === 'message' && last.role === 'assistant') {
+              list[list.length - 1] = { ...last, text: last.text + text }
+            } else {
+              list.push({ kind: 'message', role: 'assistant', text, at: new Date().toISOString() })
+            }
+            return { ...prev, [botName]: list }
+          })
+        })
+        return
+      }
+      if (event.type === 'conversation_cleared') streamCoalescer.drop(botName)
+      else streamCoalescer.flush(botName)
+      // ('text' is handled by the coalescing flush above, unread included.)
       const notable =
-        event.type === 'text' ||
         event.type === 'turn_end' ||
         event.type === 'error' ||
         event.type === 'approval_request' ||
@@ -21774,6 +21840,7 @@ export default function App(): React.JSX.Element {
         // A new turn started: the bot's last failure is superseded,
         // and any uncommitted stream buffer belongs to the old turn.
         streamTextRef.current[botName] = ''
+        streamCoalescer.reset(botName)
         setFailures((prev) => {
           if (!prev[botName]) return prev
           const next = { ...prev }
@@ -21881,21 +21948,6 @@ export default function App(): React.JSX.Element {
             pendingContinue: event.pendingContinue
           }
         }))
-      } else if (event.type === 'text') {
-        // The sidebar row's live line buffer (batch AK): the finished
-        // turn's text becomes the bot's latest line at turn_end.
-        streamTextRef.current[botName] =
-          (streamTextRef.current[botName] ?? '') + event.text
-        setMessages((prev) => {
-          const list = [...(prev[botName] ?? [])]
-          const last = list[list.length - 1]
-          if (last && last.kind === 'message' && last.role === 'assistant') {
-            list[list.length - 1] = { ...last, text: last.text + event.text }
-          } else {
-            list.push({ kind: 'message', role: 'assistant', text: event.text, at: new Date().toISOString() })
-          }
-          return { ...prev, [botName]: list }
-        })
       } else if (event.type === 'tool') {
         setMessages((prev) => {
           const list = prev[botName] ?? []
@@ -21977,6 +22029,7 @@ export default function App(): React.JSX.Element {
           return next
         })
       } else if (event.type === 'error') {
+        streamCoalescer.reset(botName)
         setFailures((prev) => ({
           ...prev,
           [botName]: {
@@ -22070,6 +22123,7 @@ export default function App(): React.JSX.Element {
       } else if (event.type === 'permission_rules') {
         setRules((prev) => ({ ...prev, [botName]: event.rules }))
       } else if (event.type === 'turn_end') {
+        streamCoalescer.reset(botName)
         setActiveCodexModes(prev => ({ ...prev, [botName]: undefined }))
         // Commit the turn's streamed text as the bot's latest line
         // for the sidebar row (batch AK).
@@ -22106,6 +22160,7 @@ export default function App(): React.JSX.Element {
           return { ...prev, [botName]: list }
         })
       } else if (event.type === 'exit') {
+        streamCoalescer.reset(botName)
         setBusy((prev) => ({ ...prev, [botName]: false }))
         setActivities((prev) => {
           const next = { ...prev }
@@ -22482,7 +22537,8 @@ export default function App(): React.JSX.Element {
         .getThreadHistory(botName, chatId)
         .then((history) =>
           setChatMessages((prev) =>
-            (prev[key] ?? []).length > 0
+            // Same coalesced-text guard as the home history load (#125).
+            (prev[key] ?? []).length > 0 || streamCoalescer.hasPending(key)
               ? prev
               : { ...prev, [key]: journalToChatItems(history) }
           )
@@ -22545,10 +22601,15 @@ export default function App(): React.JSX.Element {
         if (ask.chatId) {
           const key = `${ask.botName}\n${ask.chatId}`
           const history = await window.manta.getThreadHistory(ask.botName, ask.chatId)
+          // The reload replaces the transcript with the truncated
+          // journal: discard coalesced text so a flush landing after
+          // the replace cannot resurrect pre-rewind deltas (#125).
+          streamCoalescer.drop(key)
           setChatMessages((prev) => ({ ...prev, [key]: journalToChatItems(history) }))
           setDraftFor(botDraftKey(ask.botName, { kind: 'chat', id: ask.chatId }), result.text)
         } else {
           const history = await window.manta.getHistory(ask.botName)
+          streamCoalescer.drop(ask.botName)
           setMessages((prev) => ({ ...prev, [ask.botName]: journalToChatItems(history) }))
           setDraftFor(botDraftKey(ask.botName, 'main'), result.text)
         }
