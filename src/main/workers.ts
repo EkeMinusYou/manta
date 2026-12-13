@@ -14,7 +14,7 @@ import {
   workerTreeOwnershipOk
 } from './worker-git'
 import {
-  failureClosedByItem, failureLineageIndex, isLineageLink,
+  failureClosedByItem, failureLineageIndex, failureLineageRefs, isLineageLink,
   type FailureItemFact, type FailureLineageIndex
 } from '../shared/failure-item-lineage'
 import {
@@ -38,7 +38,7 @@ import {
   type CleanupProtections,
   type CleanupReasonCode
 } from './worktree-cleanup'
-import { readCleanupItems } from './items'
+import { isOpenBotItemStatus, readCleanupItems } from './items'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -384,6 +384,14 @@ export interface DispatchSummary extends DispatchRecord {
   resultText: string
   /** The display text was cut at the display cap; the full text is in resultFile. */
   resultTruncated: boolean
+  /**
+   * Ephemeral send-receipt fact (#148), never written to the record:
+   * the resumable failed task this normal send did NOT link as its
+   * predecessor (no explicit --continue-of and no certain same-item
+   * grounds), so its failure stays in the dock/history instead of
+   * being silently replaced by this follow-up.
+   */
+  unlinkedPreviousFailureId?: string
 }
 
 /**
@@ -3622,7 +3630,24 @@ export class WorkerManager {
     bot: BotDefinition,
     workerId: string,
     brief: string | { resumeTaskId: string },
-    options: { interrupt?: boolean; sentBy?: TaskSender; coordinator?: string } = {}
+    /**
+     * `continueOf` (#148): the caller explicitly designates this
+     * normal send as the successor of that resumable failed task
+     * (validated below against the fresh resumable failure; a
+     * mismatch refuses before any task exists). `itemNumber` is the
+     * explicit --item of this send: when that item already links
+     * the failed task (through its retry lineage), the same-work
+     * successor link is certain and is stamped without an explicit
+     * designation. With neither, a unique open item linked to this
+     * worker's dispatches and to the failure also proves it; every
+     * other case links nothing — the latest failure is never
+     * replaced on a guess — and the returned summary names the
+     * unlinked predecessor (`unlinkedPreviousFailureId`).
+     */
+    options: {
+      interrupt?: boolean; sentBy?: TaskSender; coordinator?: string
+      continueOf?: string; itemNumber?: number
+    } = {}
   ): Promise<DispatchSummary> {
     const resume = typeof brief !== 'string'
     if (resume && (!/^[\w-]+$/.test(workerId) || !brief.resumeTaskId)) {
@@ -3811,10 +3836,78 @@ export class WorkerManager {
           'Continue only unfinished work. Do not repeat completed actions, reuse approvals or replay host commands.\n\n' + spec
       })
     }
-    return this.beginTask(bot, def, worker, spec, undefined, {
+    // #148: a normal send that continues the worker's resumable
+    // failure carries the same successor link a manual resume or
+    // --retry-of stamps (retryOf here, continuedByTaskId on the
+    // source), so the dock, the history lineage, the resume
+    // candidate and the count all derive one latest state. The
+    // link needs certain grounds — an explicit designation, the
+    // explicit --item already linking the failure, or the unique
+    // open item this worker's dispatches link to — never merely
+    // "the latest task failed": a worker reused for other work
+    // keeps that work's failure untouched, and the receipt says
+    // the predecessor stayed unlinked.
+    const predecessor = this.resumableFailure(bot, worker)
+    if (options.continueOf !== undefined &&
+        (!predecessor || predecessor.id !== options.continueOf)) {
+      throw new Error(
+        `Task ${options.continueOf} is not this worker's resumable latest failure; nothing was sent. ` +
+        'Omit --continue-of or name the current resumable failure.'
+      )
+    }
+    const linked = !!predecessor && (
+      options.continueOf === predecessor.id ||
+      this.sendLinksPreviousFailure(bot, worker, predecessor, options.itemNumber)
+    )
+    const summary = this.beginTask(bot, def, worker, spec, undefined, {
       coordinator: options.coordinator,
-      sentBy: options.sentBy ?? 'bot'
+      sentBy: options.sentBy ?? 'bot',
+      ...(linked && predecessor
+        ? { retryOf: predecessor.id, linkedContinuation: true }
+        : {})
     })
+    return predecessor && !linked
+      ? { ...summary, unlinkedPreviousFailureId: predecessor.id }
+      : summary
+  }
+
+  /**
+   * Whether this send certainly continues the predecessor failure's
+   * work (#148): the explicit --item already links the failed task
+   * (through its validated retry lineage), or — with no number —
+   * exactly one open item links this worker's dispatches and that
+   * item links the failure. An unreadable ledger, a different
+   * item, or several candidate items prove nothing.
+   */
+  private sendLinksPreviousFailure(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    predecessor: DispatchRecord,
+    itemNumber: number | undefined
+  ): boolean {
+    let items: ReturnType<typeof readCleanupItems>
+    try {
+      items = readCleanupItems(bot)
+    } catch {
+      items = null
+    }
+    if (!items?.length) return false
+    const refs = failureLineageRefs(
+      predecessor, failureLineageIndex(this.allTaskRecordsOf(bot.name)))
+    const linksPredecessor = (item: (typeof items)[number]): boolean =>
+      item.links.some((link) => link.kind === 'dispatch' && refs.has(link.ref))
+    if (itemNumber !== undefined) {
+      const item = items.find((candidate) => candidate.number === itemNumber)
+      return !!item && linksPredecessor(item)
+    }
+    const workerRefs = new Set([
+      worker.id,
+      ...this.taskRecordsOf(bot.name, worker.id).map((task) => task.id)
+    ])
+    const candidates = items.filter((item) =>
+      isOpenBotItemStatus(item.status) &&
+      item.links.some((link) => link.kind === 'dispatch' && workerRefs.has(link.ref)))
+    return candidates.length === 1 && linksPredecessor(candidates[0]!)
   }
 
   // The originating task changes when another brief or even a denied
@@ -4290,6 +4383,13 @@ export class WorkerManager {
     lineage: {
       coordinator?: string
       retryOf?: string
+      /**
+       * A normal send linked to its predecessor failure (#148):
+       * the retryOf lineage link only — the caller, turn and home
+       * identity of this send are unchanged, so verifiedHome keeps
+       * applying (a manual resume / --retry-of do not pass this).
+       */
+      linkedContinuation?: boolean
       manualResume?: boolean
       integration?: IntegrationRequest
       diffHandoff?: DiffHandoffRequest
@@ -4456,7 +4556,8 @@ export class WorkerManager {
       control, settled, botId: bot.id, agent: def.agent, account: def.account,
       verifiedHome: !lineage.manualResume && fromHome && this.isHomeWorker(worker, bot) && def.account === worker.account &&
         def.agent === worker.agent && !lineage.restartContinuation &&
-        !lineage.retryOf && !worker.parentTaskId && (worker.depth ?? 1) === 1,
+        (!lineage.retryOf || lineage.linkedContinuation) &&
+        !worker.parentTaskId && (worker.depth ?? 1) === 1,
       // A home caller sending to another conversation cannot carry Auto across.
       permissionMode: derived && fromHome && lineage.coordinator && !home ? 'ask' : def.permissionMode
     }
