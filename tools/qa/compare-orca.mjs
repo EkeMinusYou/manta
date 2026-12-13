@@ -34,7 +34,30 @@ const orcaIdx = process.argv.indexOf('--orca')
 const ORCA = orcaIdx >= 0 ? resolve(process.argv[orcaIdx + 1]) : resolve(process.env['HOME'] ?? '', 'src/github.com/stablyai/orca')
 
 const read = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null)
-const mantaApp = read(join(scaffoldRoot, 'src', 'renderer', 'src', 'App.tsx')) ?? ''
+// #151: App.tsx split into feature modules (components/chat,
+// composer, groups, items, layout, panel, schedule, settings,
+// sidechat, sidebar, usage, worker + lib/*). The extractors below
+// read the same surface text across the split — App root first,
+// then the moved modules — so no fact is lost (#151 brief).
+const SPLIT_DIRS = ['chat', 'composer', 'groups', 'items', 'layout', 'panel', 'schedule', 'settings', 'sidechat', 'sidebar', 'usage', 'worker']
+function readSplitSurface() {
+  const base = join(scaffoldRoot, 'src', 'renderer', 'src')
+  const parts = [read(join(base, 'App.tsx')) ?? '']
+  const walk = (dir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name)
+      if (statSync(p).isDirectory()) walk(p)
+      else if (/\.(ts|tsx)$/.test(name)) parts.push(read(p) ?? '')
+    }
+  }
+  for (const d of SPLIT_DIRS) {
+    const dir = join(base, 'components', d)
+    if (existsSync(dir)) walk(dir)
+  }
+  parts.push(read(join(base, 'components', 'ApprovalModeStatus.tsx')) ?? '')
+  return parts.join('\n')
+}
+const mantaApp = readSplitSurface()
 
 // ------------------------------------------------------------- extractors
 function orcaSidebarResizable() {
@@ -128,7 +151,7 @@ function mantaPanelTabs() {
   // now resolve through the catalog (translate('…') form, batch S).
   const tabs = [...mantaApp.matchAll(/id: '(activity|chats)'[\s\S]{0,120}?label: translate\('([^']+)'\)/g)]
     .map((m) => `${m[2]} (${m[1]})`)
-  return tabs.length ? { value: `bot-dedicated right panel with tabs: ${tabs.join(' / ')}`, evidence: 'src/renderer/src/App.tsx panel tab array' } : null
+  return tabs.length ? { value: `bot-dedicated right panel with tabs: ${tabs.join(' / ')}`, evidence: 'src/renderer/src/components/panel/BotPanel.tsx panel tab array' } : null
 }
 function mantaSidebarSearch() {
   // Batch S: the placeholder resolves through the catalog now, so the
@@ -145,7 +168,7 @@ const facts = []
   const o = orcaSidebarResizable()
   facts.push(F('sidebar', 'Sidebar width is user-resizable and persisted',
     o ?? { value: 'unknown', evidence: 'extractor found nothing' },
-    { value: 'SidebarResizeHandle + persisted sidebarWidth (batch M)', evidence: 'src/renderer/src/App.tsx' },
+    { value: 'SidebarResizeHandle + persisted sidebarWidth (batch M)', evidence: 'src/renderer/src/components/layout/ResizeHandles.tsx' },
     o ? 'match' : 'unknown'))
 }
 {
@@ -190,8 +213,8 @@ facts.push(F('chat', 'Permission mode is changeable per conversation',
   facts.push(F('panel', 'Panel width is user-resizable',
     o ?? { value: 'unknown', evidence: '' },
     mantaResizable
-      ? { value: 'yes — PanelResizeHandle + persisted panelWidth (batch Q)', evidence: 'src/renderer/src/App.tsx .bot-panel' }
-      : { value: 'no — fixed w-80 (320px), no resize handle, not persisted', evidence: 'src/renderer/src/App.tsx .bot-panel' },
+      ? { value: 'yes — PanelResizeHandle + persisted panelWidth (batch Q)', evidence: 'src/renderer/src/components/layout/ResizeHandles.tsx + panel/BotPanel.tsx' }
+      : { value: 'no — fixed w-80 (320px), no resize handle, not persisted', evidence: 'src/renderer/src/components/layout/ResizeHandles.tsx + panel/BotPanel.tsx' },
     mantaResizable ? 'match' : 'differs', mantaResizable ? '' : 'Same hole as static rule R6.'))
 }
 {
@@ -219,7 +242,7 @@ facts.push(F('settings', 'Where bot settings live',
   facts.push(F('chat', 'Conversation tabs above the chat area',
     o ?? { value: 'unknown', evidence: 'extractor found nothing' },
     hasTabs
-      ? { value: 'yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot', evidence: 'src/renderer/src/App.tsx ConversationTabs + lib/conversation-tabs.ts' }
+      ? { value: 'yes — a conversation tab bar (batch T): the main conversation pinned first, opened side/group chats closable, the open set persisted per bot', evidence: 'src/renderer/src/components/sidebar/SidebarChrome.tsx ConversationTabs + lib/conversation-tabs.ts' }
       : { value: 'no conversation tab bar found', evidence: 'src/renderer/src/App.tsx' },
     hasTabs ? 'differs-by-design' : 'differs',
     'Same element, different scope: Orca’s strip is workspace-scoped, Manta’s is conversation-scoped (BENCHMARK §20). per-use: workspace surfaces = ADE-only, bot conversations = reflected (batch T), pinned bot home slot = reflected, right-panel sections = reflected, tab cycling / order = ADE-only. per-use: register#panel'))
@@ -230,7 +253,7 @@ facts.push(F('settings', 'Where bot settings live',
   facts.push(F('chat', 'Bottom status bar with account usage',
     o ?? { value: 'unknown', evidence: 'extractor found nothing' },
     hasStrip
-      ? { value: 'yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by " · ", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts', evidence: 'src/renderer/src/App.tsx UsageStrip' }
+      ? { value: 'yes — a bottom usage strip (batch T, h-8; anatomy batch AN) showing the selected bot’s account: ONE mini bar for the tightest window (≥80% turns amber, §20), then every window’s own segment — percent + its own reset duration — joined by " · ", plus reset-credit / credit-balance lines where the provider reports them; a click opens Settings → Accounts', evidence: 'src/renderer/src/components/usage/UsageStrip.tsx' }
       : { value: 'no bottom usage strip found', evidence: 'src/renderer/src/App.tsx' },
     hasStrip ? 'differs-by-design' : 'differs',
     'Orca’s bar is a general status bar with a provider roster; Manta’s strip is usage-only for the one selected bot (BENCHMARK §20). per-use: account usage = reflected (batch T), attention / notifications = reflected (dock badge + needs-you, batch E), source control = ADE-only, plugin segments = ADE-only, app status = not-adopted. per-use: register#badge'))

@@ -14,7 +14,7 @@ import {
   workerTreeOwnershipOk
 } from './worker-git'
 import {
-  failureClosedByItem, failureLineageIndex, isLineageLink,
+  failureClosedByItem, failureLineageIndex, failureLineageRefs, isLineageLink,
   type FailureItemFact, type FailureLineageIndex
 } from '../shared/failure-item-lineage'
 import {
@@ -38,7 +38,7 @@ import {
   type CleanupProtections,
   type CleanupReasonCode
 } from './worktree-cleanup'
-import { readCleanupItems } from './items'
+import { isOpenBotItemStatus, readCleanupItems } from './items'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -384,6 +384,14 @@ export interface DispatchSummary extends DispatchRecord {
   resultText: string
   /** The display text was cut at the display cap; the full text is in resultFile. */
   resultTruncated: boolean
+  /**
+   * Ephemeral send-receipt fact (#148), never written to the record:
+   * the resumable failed task this normal send did NOT link as its
+   * predecessor (no explicit --continue-of and no certain same-item
+   * grounds), so its failure stays in the dock/history instead of
+   * being silently replaced by this follow-up.
+   */
+  unlinkedPreviousFailureId?: string
 }
 
 /**
@@ -636,6 +644,14 @@ export interface WorkerHooks {
     worker: WorkerInstance,
     task: DispatchSummary
   ) => void
+  /**
+   * A running task showed activity (#150): the provider streamed
+   * output/tool progress, opened its session, or the host emitted
+   * the still-running record. The silence watch resets its clock
+   * from this alone — host-side monitor updates never fire it,
+   * and firing it changes no worker state.
+   */
+  onTaskActivity?: (botId: string, botName: string, workerId: string, taskId: string) => void
   /**
    * A dispatch consumed a gate-held start's parked item number
    * (#113): fired after the record is durable, so the host can link
@@ -1280,6 +1296,13 @@ interface RunOptions {
   projectEnv?: Record<string, string>
   /** Reports the provider session handle this run opened or resumed. */
   onSessionId?: (sessionId: string) => void
+  /**
+   * The provider showed progress (a stream message, a notification,
+   * a tool update) — the worker-silence watch's only activity
+   * signal from inside a run (#150). Fires often; it must stay a
+   * cheap timestamp, never a record write.
+   */
+  onActivity?: () => void
   /** The manager's interrupt handle for this run. */
   control: RunControl
   /** Reports the run's child process (and its end) to the manager. */
@@ -1503,6 +1526,9 @@ async function runClaudeOnce(opts: RunOptions): Promise<string> {
     })
     for await (const msg of query) {
       sawMessage = true
+      // Every SDK message is provider progress (text, a tool call
+      // or its result, a system note) — the silence watch's signal.
+      opts.onActivity?.()
       if (isRecord(msg) && typeof msg['session_id'] === 'string' && msg['session_id']) {
         opts.onSessionId?.(msg['session_id'])
       }
@@ -1777,6 +1803,9 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
 
   peer = new AcpPeer(child, {
     onRequest: async (method, params) => {
+      // The provider reached out (an approval/question request is
+      // progress, then the prompt hook pauses the silence clock).
+      opts.onActivity?.()
       const p = isRecord(params) ? params : {}
       switch (method) {
         case 'item/commandExecution/requestApproval':
@@ -1930,6 +1959,9 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
       ) {
         return
       }
+      // Any notification on this thread (output deltas, tool item
+      // progress, lifecycle) is worker activity for the silence watch.
+      opts.onActivity?.()
       switch (method) {
         case 'thread/started': {
           const id = readCodexThreadId(p)
@@ -2262,6 +2294,9 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   try {
     peer = new AcpPeer(child, {
       onRequest: async (method, params) => {
+        // The provider reached out (a permission/elicitation
+        // request is progress, then the prompt hook pauses).
+        opts.onActivity?.()
         if (method === 'session/request_permission') {
           // The bot session's flow in worker form
           // (AcpSession.handlePermissionRequest): a question request
@@ -2406,6 +2441,9 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
           // Commentary before a tool invocation isn't the final report.
           if (update['sessionUpdate'] === 'tool_call') reportStart = text.length
         }
+        // A live session update (message chunk, tool call/progress)
+        // is worker activity; the load replay above never reaches here.
+        opts.onActivity?.()
         if (update['sessionUpdate'] === 'agent_message_chunk' && isRecord(update['content'])) {
           const content = update['content']
           if (content['type'] === 'text' && typeof content['text'] === 'string') {
@@ -2875,6 +2913,16 @@ export class WorkerManager {
 
   private emit(record: DispatchRecord): void {
     this.listener(record.botName, toSummary(record))
+    // A still-running record the host emits (worktree cut, a turn
+    // starting) is worker progress for the silence watch (#150);
+    // settled/discard emits are not — the settle hook ends the watch.
+    if (record.status === 'running' && !record.discarded && record.workerId) {
+      try {
+        this.hooks.onTaskActivity?.(record.botId, record.botName, record.workerId, record.id)
+      } catch {
+        // A failing activity hook must not break the run it reports on.
+      }
+    }
   }
 
   /**
@@ -3582,7 +3630,24 @@ export class WorkerManager {
     bot: BotDefinition,
     workerId: string,
     brief: string | { resumeTaskId: string },
-    options: { interrupt?: boolean; sentBy?: TaskSender; coordinator?: string } = {}
+    /**
+     * `continueOf` (#148): the caller explicitly designates this
+     * normal send as the successor of that resumable failed task
+     * (validated below against the fresh resumable failure; a
+     * mismatch refuses before any task exists). `itemNumber` is the
+     * explicit --item of this send: when that item already links
+     * the failed task (through its retry lineage), the same-work
+     * successor link is certain and is stamped without an explicit
+     * designation. With neither, a unique open item linked to this
+     * worker's dispatches and to the failure also proves it; every
+     * other case links nothing — the latest failure is never
+     * replaced on a guess — and the returned summary names the
+     * unlinked predecessor (`unlinkedPreviousFailureId`).
+     */
+    options: {
+      interrupt?: boolean; sentBy?: TaskSender; coordinator?: string
+      continueOf?: string; itemNumber?: number
+    } = {}
   ): Promise<DispatchSummary> {
     const resume = typeof brief !== 'string'
     if (resume && (!/^[\w-]+$/.test(workerId) || !brief.resumeTaskId)) {
@@ -3771,10 +3836,78 @@ export class WorkerManager {
           'Continue only unfinished work. Do not repeat completed actions, reuse approvals or replay host commands.\n\n' + spec
       })
     }
-    return this.beginTask(bot, def, worker, spec, undefined, {
+    // #148: a normal send that continues the worker's resumable
+    // failure carries the same successor link a manual resume or
+    // --retry-of stamps (retryOf here, continuedByTaskId on the
+    // source), so the dock, the history lineage, the resume
+    // candidate and the count all derive one latest state. The
+    // link needs certain grounds — an explicit designation, the
+    // explicit --item already linking the failure, or the unique
+    // open item this worker's dispatches link to — never merely
+    // "the latest task failed": a worker reused for other work
+    // keeps that work's failure untouched, and the receipt says
+    // the predecessor stayed unlinked.
+    const predecessor = this.resumableFailure(bot, worker)
+    if (options.continueOf !== undefined &&
+        (!predecessor || predecessor.id !== options.continueOf)) {
+      throw new Error(
+        `Task ${options.continueOf} is not this worker's resumable latest failure; nothing was sent. ` +
+        'Omit --continue-of or name the current resumable failure.'
+      )
+    }
+    const linked = !!predecessor && (
+      options.continueOf === predecessor.id ||
+      this.sendLinksPreviousFailure(bot, worker, predecessor, options.itemNumber)
+    )
+    const summary = this.beginTask(bot, def, worker, spec, undefined, {
       coordinator: options.coordinator,
-      sentBy: options.sentBy ?? 'bot'
+      sentBy: options.sentBy ?? 'bot',
+      ...(linked && predecessor
+        ? { retryOf: predecessor.id, linkedContinuation: true }
+        : {})
     })
+    return predecessor && !linked
+      ? { ...summary, unlinkedPreviousFailureId: predecessor.id }
+      : summary
+  }
+
+  /**
+   * Whether this send certainly continues the predecessor failure's
+   * work (#148): the explicit --item already links the failed task
+   * (through its validated retry lineage), or — with no number —
+   * exactly one open item links this worker's dispatches and that
+   * item links the failure. An unreadable ledger, a different
+   * item, or several candidate items prove nothing.
+   */
+  private sendLinksPreviousFailure(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    predecessor: DispatchRecord,
+    itemNumber: number | undefined
+  ): boolean {
+    let items: ReturnType<typeof readCleanupItems>
+    try {
+      items = readCleanupItems(bot)
+    } catch {
+      items = null
+    }
+    if (!items?.length) return false
+    const refs = failureLineageRefs(
+      predecessor, failureLineageIndex(this.allTaskRecordsOf(bot.name)))
+    const linksPredecessor = (item: (typeof items)[number]): boolean =>
+      item.links.some((link) => link.kind === 'dispatch' && refs.has(link.ref))
+    if (itemNumber !== undefined) {
+      const item = items.find((candidate) => candidate.number === itemNumber)
+      return !!item && linksPredecessor(item)
+    }
+    const workerRefs = new Set([
+      worker.id,
+      ...this.taskRecordsOf(bot.name, worker.id).map((task) => task.id)
+    ])
+    const candidates = items.filter((item) =>
+      isOpenBotItemStatus(item.status) &&
+      item.links.some((link) => link.kind === 'dispatch' && workerRefs.has(link.ref)))
+    return candidates.length === 1 && linksPredecessor(candidates[0]!)
   }
 
   // The originating task changes when another brief or even a denied
@@ -4250,6 +4383,13 @@ export class WorkerManager {
     lineage: {
       coordinator?: string
       retryOf?: string
+      /**
+       * A normal send linked to its predecessor failure (#148):
+       * the retryOf lineage link only — the caller, turn and home
+       * identity of this send are unchanged, so verifiedHome keeps
+       * applying (a manual resume / --retry-of do not pass this).
+       */
+      linkedContinuation?: boolean
       manualResume?: boolean
       integration?: IntegrationRequest
       diffHandoff?: DiffHandoffRequest
@@ -4416,7 +4556,8 @@ export class WorkerManager {
       control, settled, botId: bot.id, agent: def.agent, account: def.account,
       verifiedHome: !lineage.manualResume && fromHome && this.isHomeWorker(worker, bot) && def.account === worker.account &&
         def.agent === worker.agent && !lineage.restartContinuation &&
-        !lineage.retryOf && !worker.parentTaskId && (worker.depth ?? 1) === 1,
+        (!lineage.retryOf || lineage.linkedContinuation) &&
+        !worker.parentTaskId && (worker.depth ?? 1) === 1,
       // A home caller sending to another conversation cannot carry Auto across.
       permissionMode: derived && fromHome && lineage.coordinator && !home ? 'ask' : def.permissionMode
     }
@@ -4770,6 +4911,19 @@ export class WorkerManager {
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
+          // Opening/resuming the provider session is progress (#150).
+          try {
+            this.hooks.onTaskActivity?.(bot.id, bot.name, worker.id, record.id)
+          } catch {
+            // A failing activity hook must not break the run it reports on.
+          }
+        },
+        onActivity: () => {
+          try {
+            this.hooks.onTaskActivity?.(bot.id, bot.name, worker.id, record.id)
+          } catch {
+            // A failing activity hook must not break the run it reports on.
+          }
         },
         control,
         onChild: (child) => {

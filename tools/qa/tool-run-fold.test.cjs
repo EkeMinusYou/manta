@@ -22,10 +22,16 @@ const {
   withToolRunOpen,
 } = load('../../src/renderer/src/lib/tool-run-fold.ts')
 
-const appSource = readFileSync(
-  join(__dirname, '../../src/renderer/src/App.tsx'),
-  'utf8'
-)
+// #151: the fold's wiring lives in the App root (the calls) and in
+// the split-out surfaces it folds (ToolRun rows, the worker card,
+// the side-chat transcript). Same assertions, read across the split.
+const readSrc = (rel) => readFileSync(join(__dirname, '../../src/renderer/src', rel), 'utf8')
+const appSource = [
+  readSrc('App.tsx'),
+  readSrc('components/chat/ToolRows.tsx'),
+  readSrc('components/worker/WorkerView.tsx'),
+  readSrc('components/sidechat/SideChatView.tsx')
+].join('\n')
 
 const tool = (id, state = 'completed') => ({
   kind: 'tool', id, tool: 'Bash', summary: `run ${id}`, detail: `detail ${id}`, state, open: false,
