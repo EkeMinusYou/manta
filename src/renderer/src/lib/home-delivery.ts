@@ -1,11 +1,10 @@
-import type { ChatItem } from '../App'
+import type { ChatItem, DeliveryNotice } from './chat-item'
 import type { JournalMessage } from '../types'
 
-export type DeliveryNotice =
-  | { kind: 'worker'; names: string[]; dispatchId?: string }
-  | { kind: 'item'; uid?: string; number?: number; title?: string }
-  | { kind: 'schedule'; name: string }
-  | { kind: 'continue' }
+// DeliveryNotice lives with ChatItem (lib/chat-item.ts) so the chat
+// row type does not depend on this module; re-exported here for the
+// existing importers of either shape.
+export type { DeliveryNotice }
 
 type Delivery = Omit<JournalMessage, 'role' | 'at'> & { at?: string }
 
@@ -90,4 +89,86 @@ export function workerEventPlan(rows: readonly EventRow[], dispatches: ReadonlyM
     previous = { index, dispatchId, reports }
   })
   return { hidden, merged }
+}
+
+/**
+ * A journal stream as chat rows (the home history loader's mapping,
+ * shared with side-chat threads in batch K): tool lines become tool
+ * rows, a dispatch's lines fold into its card, the rest are messages
+ * with their recorded tags.
+ */
+export function journalToChatItems(history: JournalMessage[]): ChatItem[] {
+  const items: ChatItem[] = []
+  const seenDispatches = new Set<string>()
+  history.forEach((entry, index) => {
+    if (entry.role === 'user') {
+      appendDelivery(items, entry)
+    } else if (entry.role === 'tool') {
+      items.push({
+        kind: 'tool',
+        id: `history-${index}`,
+        tool: entry.toolName ?? 'tool',
+        summary: entry.text,
+        ...((entry.toolOutput ?? entry.toolInput)
+          ? { detail: entry.toolOutput ?? entry.toolInput }
+          : {}),
+        state: entry.failed ? 'failed' : 'completed',
+        open: false
+      })
+    } else if (entry.role === 'worker') {
+      if (entry.dispatchId) {
+        if (seenDispatches.has(entry.dispatchId)) return
+        seenDispatches.add(entry.dispatchId)
+        items.push({ kind: 'worker', dispatchId: entry.dispatchId })
+      } else {
+        items.push({ kind: 'message', role: 'system', text: entry.text })
+      }
+    } else if (
+      entry.role === 'assistant' &&
+      !entry.scheduleResult &&
+      items.length > 0 &&
+      items[items.length - 1].kind === 'message' &&
+      (items[items.length - 1] as { role?: string }).role === 'assistant' &&
+      !(items[items.length - 1] as { scheduleResult?: boolean }).scheduleResult
+    ) {
+      // Coalesce (batch R, BUG 2): consecutive assistant records of
+      // one turn — segments split by a steering boundary or an
+      // interleaved flush — rebuild as the ONE message the live
+      // transcript showed, never one bubble per record. The live
+      // view concatenates raw, so the rebuild does the same. A
+      // delivered schedule result (batch AH) is never part of a
+      // coalesce, in either direction: it is another conversation's
+      // output landing here, not this turn's text.
+      const last = items[items.length - 1]
+      if (last.kind === 'message') {
+        items[items.length - 1] = { ...last, text: last.text + entry.text }
+      }
+    } else {
+      items.push({
+        kind: 'message',
+        role: entry.role,
+        text: entry.text,
+        ...(entry.at ? { at: entry.at } : {}),
+        ...(entry.scheduleName ? { scheduleName: entry.scheduleName } : {}),
+        ...(entry.scheduleResult ? { scheduleResult: true } : {}),
+        ...(entry.hostTurn ? { hostTurn: entry.hostTurn } : {}),
+        ...(entry.kickoff ? { kickoff: true } : {}),
+        ...(entry.memoryUpdated ? { memoryUpdated: entry.memoryUpdated } : {}),
+        ...(entry.tidyUp ? { tidyUp: entry.tidyUp } : {}),
+        ...(entry.steered ? { steered: true } : {}),
+        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        ...(entry.turnId ? { turnId: entry.turnId } : {}),
+        ...(entry.turn ? { turnRecord: entry.turn } : {}),
+        ...(entry.failureKind
+          ? {
+              failure: {
+                kind: entry.failureKind,
+                ...(entry.failureResetsAt ? { resetsAt: entry.failureResetsAt } : {})
+              }
+            }
+          : {})
+      })
+    }
+  })
+  return items
 }

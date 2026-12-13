@@ -332,6 +332,7 @@ import {
 } from './items'
 import { ItemUsageLimitWaits } from './item-usage-limit-waits'
 import { ItemIdleNotes } from './item-idle-note'
+import { WorkerSilenceWatch, workerSilenceNoticeText } from './worker-silence-watch'
 import type { ItemAskAnswerEntry } from '../shared/item-ask'
 
 // The scheduler settles its fired runs through per-run callbacks
@@ -348,6 +349,30 @@ let updates: UpdateService | null = null
 // and the worker manager exist (below); the scheduler's tick and the
 // change hooks below only ever call it through this cell.
 let itemUsageLimitWaits: ItemUsageLimitWaits | null = null
+// Issue #150: the worker-silence watch, built once the worker
+// manager, item store and session manager exist (below); the
+// worker hooks only ever call it through this cell.
+let workerSilenceWatch: WorkerSilenceWatch | null = null
+/** Parked worker prompts by task, so a resolution unpauses exactly its task (#150). */
+const silencePromptTasks = new Map<string, Set<string>>()
+
+function silencePromptParked(prompt: WorkerPrompt): void {
+  const parked = silencePromptTasks.get(prompt.taskId) ?? new Set<string>()
+  parked.add(prompt.requestId)
+  silencePromptTasks.set(prompt.taskId, parked)
+  workerSilenceWatch?.setWaiting(prompt.taskId, true)
+}
+
+function silencePromptResolved(requestId: string): void {
+  for (const [taskId, parked] of silencePromptTasks) {
+    if (!parked.delete(requestId)) continue
+    if (parked.size === 0) {
+      silencePromptTasks.delete(taskId)
+      workerSilenceWatch?.setWaiting(taskId, false)
+    }
+    return
+  }
+}
 
 function broadcast(channel: string, payload: unknown): void {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -643,8 +668,26 @@ const workers = new WorkerManager(
       })
     },
     // A worker task started: keep-awake counts it until its settle.
-    onTaskStarted: () => {
+    onTaskStarted: (bot, worker, task) => {
       keepAwake.workStarted()
+      // The silence watch (#150) covers bot-launched agent tasks
+      // only: UI one-shots are the owner's own surface, and the
+      // host's integration/diff-handoff operations run no agent.
+      if (task.origin === 'bot' && !task.localIntegration && !task.diffHandoff) {
+        workerSilenceWatch?.begin({
+          botId: bot.id,
+          botName: bot.name,
+          workerId: worker.id,
+          workerName: worker.workerName,
+          taskId: task.id,
+          ...(task.itemNumber ? { itemNumber: task.itemNumber } : {})
+        })
+      }
+    },
+    // Worker activity (output/tool progress, #150): the silence
+    // watch's clock resets from the worker's own stream only.
+    onTaskActivity: (_botId, _botName, _workerId, taskId) => {
+      workerSilenceWatch?.noteActivity(taskId)
     },
     // A gate-held start named an item (#113): link its first dispatch
     // now that the dispatch exists.
@@ -654,6 +697,8 @@ const workers = new WorkerManager(
     // Every worker outcome reaches the notification service (the bot
     // wake above stays bot-origin only).
     onTaskSettled: (bot, _worker, task) => {
+      // The task is done running: its silence watch ends with it (#150).
+      workerSilenceWatch?.end(task.id)
       keepAwake.workFinished()
       if (task.status === 'done') {
         notifications.workSettled(bot.name, { kind: 'completed', quiet: false })
@@ -670,10 +715,13 @@ const workers = new WorkerManager(
     onPrompt: (prompt: WorkerPrompt) => {
       broadcast('worker:prompt', { prompt })
       notifications.promptOpened(prompt.botName)
+      // Waiting on the owner/bot pauses the silence clock (#150).
+      silencePromptParked(prompt)
     },
     onPromptResolved: (botName, requestId) => {
       broadcast('worker:promptResolved', { botName, requestId })
       notifications.promptClosed(botName)
+      silencePromptResolved(requestId)
     },
     // Decision gates (batch K, F2): the renderer's gate cards follow
     // the same broadcast shape as worker prompts.
@@ -820,6 +868,56 @@ const itemIdleNotes = new ItemIdleNotes({
     new Set(listSchedules(botName).filter((schedule) => schedule.enabled).map((schedule) => schedule.id))
 })
 sessions.onHomeTurnNote = (bot) => itemIdleNotes.noteFor(bot)
+
+/**
+ * Worker silence watch (#150, worker-silence-watch.ts — Orca's
+ * chat-worker-model-wait, adapted): a bot-launched worker with no
+ * output or tool progress for 15 continuous minutes gets ONE
+ * notice in its bot's Home, still running, nothing stopped. The
+ * watch is its own module and effect: it never stops, retries, or
+ * completes a worker, and it shares no state with the settle
+ * judgment (#147), the send paths (#148), or the approval
+ * prompts (#145) beyond reading their records at fire time. The
+ * notice rides the worker-option send (an async host report,
+ * queued even behind a busy or paused Home turn) without a
+ * taskId, so it can never occupy a settle wake's dedupe slot.
+ */
+workerSilenceWatch = new WorkerSilenceWatch({
+  deliver: (notice) => {
+    try {
+      const bot = listBots().find((entry) => entry.id === notice.botId)
+      if (!bot) return false
+      const itemNumber =
+        notice.itemNumber ??
+        items
+          .listItems(bot)
+          .find((item) =>
+            item.links.some((link) => link.kind === 'dispatch' && link.ref === notice.taskId)
+          )?.number
+      sessions.send(
+        bot,
+        workerSilenceNoticeText({ ...notice, ...(itemNumber ? { itemNumber } : {}) }),
+        { worker: { id: notice.workerId, name: notice.workerName } }
+      )
+      return true
+    } catch {
+      return false
+    }
+  },
+  isRunning: (target) => {
+    const bot = listBots().find((entry) => entry.id === target.botId)
+    if (!bot) return false
+    const task = workers.listDispatches(bot.name).find((entry) => entry.id === target.taskId)
+    return !!task && task.status === 'running' && !task.discarded
+  },
+  isWaiting: (target) => {
+    const bot = listBots().find((entry) => entry.id === target.botId)
+    if (!bot) return false
+    return workers
+      .listPendingPrompts(bot.name)
+      .some((prompt) => prompt.taskId === target.taskId)
+  }
+})
 
 /**
  * Bot proposals (proposals.ts, F10): a bot proposes another bot; the
@@ -3251,6 +3349,7 @@ app.on('before-quit', () => {
   worktreeCleanup?.stop()
   sessions.disposeAll()
   logins.disposeAll()
+  workerSilenceWatch?.dispose()
   workers.disposeAll()
   orchestration.dispose()
   keepAwake.dispose()

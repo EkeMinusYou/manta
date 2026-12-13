@@ -168,7 +168,18 @@ test('the wiring keeps the main column foreground and sheets one at a time', () 
   assert.match(appSource, /inert=\{narrow && !sidebarSheetShown\}/)
   assert.match(appSource, /hidden=\{narrow && !panelSheetShown\}/)
   // Both sidebars and all three right panels carry the sheet mark.
-  assert.equal((appSource.match(/data-narrow-overlay=\{/g) || []).length, 5)
+  // #151: the two sidebars stay in App.tsx; the three right panels
+  // (BotPanel / GroupPanel / WorkerActivityPanel) moved to
+  // components/panel/BotPanel.tsx — the count is over both files.
+  const panelSource = readFileSync(
+    join(__dirname, '../../src/renderer/src/components/panel/BotPanel.tsx'),
+    'utf8'
+  )
+  assert.equal(
+    ((appSource.match(/data-narrow-overlay=\{/g) || []).length) +
+      ((panelSource.match(/data-narrow-overlay=\{/g) || []).length),
+    5
+  )
   // The backdrop closes the sheet on an outside click; Esc does too
   // (unless a menu/dialog inside the sheet owns the Escape first).
   assert.match(appSource, /data-narrow-backdrop/)
@@ -181,7 +192,12 @@ test('the wiring keeps the main column foreground and sheets one at a time', () 
   assert.match(appSource, /setSettingsPage\(page\)[\s\S]{0,200}?setNarrowSheet\(null\)/)
   // The titlebar segment stops taking the sidebar's width while
   // narrow, so its toggle stays reachable from either sheet.
-  assert.match(appSource, /props\.sidebarVisible && !props\.sidebarOverlay/)
+  // #151: AppTitlebar moved to components/sidebar/SidebarChrome.tsx.
+  const chromeSource = readFileSync(
+    join(__dirname, '../../src/renderer/src/components/sidebar/SidebarChrome.tsx'),
+    'utf8'
+  )
+  assert.match(chromeSource, /props\.sidebarVisible && !props\.sidebarOverlay/)
   assert.match(appSource, /sidebarOverlay=\{narrow\}/)
   // Panels receive the capped width as a separate prop: the saved
   // width still drives the resize handles and is never rewritten.
