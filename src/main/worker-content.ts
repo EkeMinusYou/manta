@@ -83,6 +83,17 @@ function nonLiteralEnds(text: string, tsx: boolean): Set<number> {
         forwardsIpc(node.value)) {
       ends.add(node.key.end)
     }
+    // An object property whose value is a runtime reference (a member
+    // access or a member call over references) cannot be a literal
+    // secret in the source, exactly like a declarator with such an
+    // initializer (#105: options objects carrying a generated
+    // endpoint token by reference). Literal values — quoted or not —
+    // keep failing closed above.
+    if (node.type === 'ObjectProperty' &&
+        !node.computed && node.key.type === 'Identifier' && node.key.end != null &&
+        nonLiteral(node.value)) {
+      ends.add(node.key.end)
+    }
     // Type positions never hold a runtime value: a parameter's type, a
     // type member or a type alias name. A default or initializer beside
     // a type keeps the fail-closed behaviour above/worker tests pin.

@@ -59,7 +59,13 @@ export const GO_WORKSPACE_TOOLS = [
   'shell',
   'diff',
   'headless_check',
-  'headless_usage_check'
+  'headless_usage_check',
+  // #105: forwarding this tool to the host endpoint needs no second
+  // prompt of its own — the host applies the explicit-request rule
+  // (owner's brief) or parks the normal approval card inside the
+  // endpoint handler, after the local host commit and before
+  // anything is pushed, then re-verifies sha/branch/repo.
+  'pull_request_create'
 ] as const
 
 const GO_WORKSPACE_TOOL_NAMES: ReadonlySet<string> = new Set(
