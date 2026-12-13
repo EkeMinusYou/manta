@@ -3795,7 +3795,7 @@ function ReplyQuoteChip(props: {
   const firstLine = props.excerpt.split('\n')[0] ?? ''
   return (
     <div
-      className="reply-quote-chip mb-1.5 flex items-start gap-1.5 rounded-md bg-foreground/5 px-2 py-1"
+      className="reply-quote-chip mb-1 flex items-start gap-1.5 rounded-md bg-foreground/5 px-2 py-1"
       title={props.excerpt}
     >
       <Reply className="mt-0.5 size-3 shrink-0 text-chat-foreground-faint" />
@@ -3815,7 +3815,7 @@ function ReplyQuoteChip(props: {
           aria-label={translate('返信を取り消す')}
           title={translate('返信を取り消す')}
           onClick={props.onClear}
-          className="flex size-4 shrink-0 items-center justify-center rounded text-chat-foreground-faint hover:bg-foreground/10 hover:text-chat-foreground"
+          className="flex size-5 shrink-0 items-center justify-center rounded-full text-chat-foreground-faint hover:bg-foreground/10 hover:text-chat-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
           <X className="size-3" />
         </button>
@@ -14839,15 +14839,15 @@ function ModelEffortChips(props: {
           type="button"
           aria-label={translate('{subject}のモデル', { subject: props.subject })}
           title={translate('{subject}のモデル', { subject: props.subject })}
-          className="model-chip flex max-w-64 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="model-chip flex h-7 max-w-64 min-w-0 items-center gap-1 rounded-full bg-foreground/5 px-2 text-2xs font-medium text-muted-foreground hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
           {props.agent === 'claude-code' ||
           props.agent === 'codex' ||
           props.agent === 'antigravity' || props.agent === 'opencode-go' ? (
-            <ProviderIcon provider={props.agent} size={12} />
+            <ProviderIcon provider={props.agent} size={14} />
           ) : null}
-          <span className="truncate">{pillLabel}</span>
-          <ChevronDown className="size-3 shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-left">{pillLabel}</span>
+          <ChevronDown className="size-3.5 shrink-0" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80">
@@ -20524,7 +20524,7 @@ function IntegrationVerification({ name }: { name: string }): React.JSX.Element 
   return (
     <>
       <button type="button" aria-label={title} title={title}
-        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5"
+        className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => { setStatus(undefined); setOpen(true) }}>
         <GitMerge className="size-4" />
       </button>
@@ -21226,7 +21226,7 @@ function HomeComposer(props: {
         {chatBehavior.composerMarkdown && (
           <ComposerBackdrop
             text={mainLiveComposition?.text ?? draft}
-            metricsClassName="px-2 pt-1.5 text-sm"
+            metricsClassName="px-2 py-1.5 text-sm leading-5"
             barLeft={-5}
             innerRef={composerBackdropInnerRef}
             composing={mainLiveComposition}
@@ -21474,7 +21474,7 @@ function HomeComposer(props: {
                   : translate('応答中… Enter でキュー')
                 : translate('何でも聞いてください、@ または /')
         }
-        rows={2}
+        rows={1}
         disabled={current.paused}
         readOnly={homeComposerInert}
         aria-disabled={props.questionPending ? true : undefined}
@@ -21486,21 +21486,21 @@ function HomeComposer(props: {
               }
             : undefined
         }
-        className="scrollbar-sleek max-h-[8lh] min-h-12 w-full field-sizing-content resize-none bg-transparent px-2 pt-1.5 text-sm text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
+        className="scrollbar-sleek max-h-[8lh] min-h-8 w-full field-sizing-content resize-none bg-transparent px-2 py-1.5 text-sm leading-5 text-chat-foreground-strong outline-none placeholder:text-chat-foreground-faint disabled:opacity-60"
         />
         {promptSuggestion && (
           <PromptSuggestionGhost
             suggestion={promptSuggestion}
-            metricsClassName="px-2 pt-1.5 text-sm"
+            metricsClassName="px-2 py-1.5 text-sm leading-5"
             onAccept={() => setDraft(promptSuggestion)}
           />
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 px-0.5 pt-0.5">
+      <div className="flex flex-wrap items-center gap-1 px-0.5 pt-1">
         <button
           type="button"
           className={cn(
-            'dispatch-toggle flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+            'dispatch-toggle flex size-7 shrink-0 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
             showDispatch
               ? 'bg-foreground/5 text-foreground'
               : 'text-muted-foreground hover:bg-foreground/5'
@@ -21514,7 +21514,7 @@ function HomeComposer(props: {
         </button>
         <button
           type="button"
-          className="attach-button flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+          className="attach-button flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/5 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
           aria-label={translate('ファイルを添付')}
           title={translate('ファイルを添付')}
           disabled={current.paused}
@@ -21532,7 +21532,7 @@ function HomeComposer(props: {
               aria-label={translate('この会話の権限モード')}
               title={translate('この会話の権限モード')}
               className={cn(
-                'permission-chip flex shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+                'permission-chip flex h-7 shrink-0 items-center gap-1 rounded-full bg-foreground/5 px-2 text-2xs font-medium hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
                 currentPermissionChoice === 'full-access'
                   ? 'text-destructive'
                   : 'text-muted-foreground'
@@ -21545,9 +21545,11 @@ function HomeComposer(props: {
                     : PERMISSION_MODE_ICONS[
                         currentPermissionChoice as PermissionMode
                       ]
-                return <Icon className="size-3" />
+                return <Icon className="size-3.5 shrink-0" />
               })()}
-              {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+              <span className="min-w-0 truncate">
+                {permissionChoiceLabel(currentPermissionChoice, current.agent)}
+              </span>
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-72">
@@ -21605,7 +21607,7 @@ function HomeComposer(props: {
           <button
             type="button"
             className={cn(
-              'plan-chip flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
+              'plan-chip flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-2xs font-medium focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none',
               currentCatalog.planOn
                 ? 'bg-foreground/10 text-foreground'
                 : 'bg-foreground/5 text-muted-foreground hover:bg-foreground/10'
@@ -21615,7 +21617,7 @@ function HomeComposer(props: {
             title={translate('プランモードのオン / オフ')}
             onClick={() => props.onHostCommand('plan')}
           >
-            <ListTodo className="size-3" />
+            <ListTodo className="size-3.5 shrink-0" />
             {translate('プラン')}
           </button>
         )}
@@ -21629,12 +21631,13 @@ function HomeComposer(props: {
           onEffort={props.onEffort}
           onMode={props.onMode}
         />
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="ml-auto flex items-center gap-1">
           {contextUsage && (
             <ContextUsageRing usage={contextUsage} />
           )}
           <Button
             size="icon-round"
+            className="size-7"
             variant={showStop ? 'secondary' : 'default'}
             aria-label={primaryLabel}
             title={primaryLabel}

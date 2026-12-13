@@ -127,7 +127,7 @@ const AttachmentChip = memo(function AttachmentChip({
       className={
         src
           ? 'absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-chat-canvas text-muted-foreground shadow-xs hover:text-foreground focus-visible:ring-2'
-          : 'flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground'
+          : 'flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none'
       }
       onClick={() => onRemove(row.path)}
     >
