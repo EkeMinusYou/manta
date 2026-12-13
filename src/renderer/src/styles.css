@@ -1445,10 +1445,22 @@
    and quotes take the chat token family. */
 .markdown {
   overflow-wrap: anywhere;
-  /* Chat prose line height (batch BI): Orca's transcript prose
-     measures a fixed 20px; the row's leading-relaxed ratio read
-     21.125px on the same text in the paired rig. */
-  line-height: 20px;
+  /* Prose follows the chat line-height setting (Orca's
+     --chat-prose-line-height), so the setting the owner picked
+     applies to assistant and user text alike instead of a fixed
+     20px (batch BI's rig value at the 1.5 default). */
+  line-height: var(--chat-line-height, 1.5);
+}
+
+/* Japanese reading measure (#139): at the comfortable 46rem column a
+   full-width line runs to ~56 Japanese characters, and the wide/full
+   settings stretch it further. Cap prose blocks (not code, tables or
+   media, which keep the column) at 44em of the chat font size —
+   roughly 44 full-width characters at any setting — so long-form
+   Japanese keeps a calm measure in a wide window while the column,
+   composer and cards still follow the width setting. */
+.markdown :is(p, li, blockquote, h1, h2, h3, h4, h5, h6) {
+  max-width: 44em;
 }
 
 .markdown > :first-child {
@@ -1460,7 +1472,7 @@
 }
 
 .markdown p {
-  margin: 0 0 0.6em;
+  margin: 0 0 0.75em;
 }
 
 .markdown h1,
@@ -1469,10 +1481,16 @@
 .markdown h4,
 .markdown h5,
 .markdown h6 {
-  margin: 1em 0 0.4em;
+  margin: 1.25em 0 0.5em;
   line-height: 1.35;
   font-weight: 600;
   color: var(--chat-foreground-strong);
+}
+
+/* Orca's chat rule: bold at the headings' 600, in the surrounding
+   color, instead of the browser's bolder (700) out-weighing them. */
+.markdown :is(strong, b) {
+  font-weight: 600;
 }
 
 .markdown h1 {
@@ -1492,8 +1510,19 @@
 
 .markdown ul,
 .markdown ol {
-  margin: 0 0 0.6em;
+  margin: 0 0 0.75em;
   padding-left: 1.4em;
+}
+
+/* GFM task items carry their own checkbox, so the disc/number marker
+   would double it (Orca's document variant suppresses it too). */
+.markdown li.task-list-item {
+  list-style: none;
+}
+
+.markdown li > input[type='checkbox'] {
+  margin: 0 0.4em 0 0;
+  vertical-align: -0.125em;
 }
 
 .markdown ul {
@@ -1528,7 +1557,7 @@
   border: 1px solid var(--chat-code-border);
   border-radius: 8px;
   padding: 10px 12px;
-  margin: 0 0 0.6em;
+  margin: 0 0 0.75em;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: var(--text-chat-code);
@@ -1593,16 +1622,46 @@
   color: var(--chat-foreground-faint);
 }
 
+/* Tables (#139; T3 Code's chat table, Orca's document variant):
+   the header reads by weight and a stronger bottom rule, body rows
+   by faint horizontal rules only — no vertical cell borders and no
+   centered headings (the <th> default), so the grid stops shouting
+   over the prose. GFM alignment still lands via the inline
+   text-align react-markdown emits, which beats text-align: start.
+   The wrapper (MarkdownMessage's table renderer) owns horizontal
+   scrolling, so a wide table scrolls inside the column instead of
+   widening the chat at narrow widths. */
+.markdown-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 0 0 0.75em;
+}
+
+/* One step under body text, as a ratio so the table follows the
+   chat font-size setting (Orca native-chat: 0.9286em at 14px). */
 .markdown table {
   border-collapse: collapse;
-  margin: 0 0 0.6em;
-  font-size: 13px;
+  font-size: 0.9286em;
 }
 
 .markdown th,
 .markdown td {
-  border: 1px solid var(--chat-code-border);
-  padding: 4px 8px;
+  min-width: 4.5rem;
+  padding: 6px 8px;
+  text-align: start;
+  vertical-align: top;
+}
+
+.markdown thead th {
+  font-weight: 600;
+  color: var(--chat-foreground-strong);
+  background: color-mix(in srgb, var(--chat-source-foreground) 3.5%, transparent);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--chat-source-foreground) 20%, transparent);
+}
+
+.markdown tbody td {
+  border-bottom: 1px solid var(--chat-code-border);
 }
 
 .markdown hr {
