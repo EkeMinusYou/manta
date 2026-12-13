@@ -99,13 +99,23 @@ export interface HostProject {
    * The owner-configured worktree setup command (issue #70): a shell
    * command the HOST runs inside a fresh worker worktree before the
    * agent starts, and waits for. Absent = no setup (the default).
-   * Only the owner's project-settings edit can set this — nothing is
-   * ever read from repository files (Orca's orca.yaml scripts.setup
-   * shape is deliberately not adopted: repo-originated scripts are
-   * untrusted). Executed sandboxed, without project secrets, in
-   * worktree-setup.ts.
+   * Only the owner's project-settings edit can set this. When set,
+   * it takes precedence over any repository script (#97): the
+   * owner's command is the only setup that runs. Executed
+   * sandboxed, without project secrets, in worktree-setup.ts.
    */
   setupCommand?: string
+  /**
+   * The owner's recorded approval of a repository-originated setup
+   * script (issue #97): the SHA-256 of the trimmed
+   * `orca.yaml` `scripts.setup` content the owner reviewed in
+   * project settings, bound to this project. Only a worktree
+   * script hashing to exactly this value may run (repo-setup.ts,
+   * modelled on Orca's checkCreatedWorktreeSetupTrust); any
+   * change is a mismatch until the owner re-approves. Absent =
+   * nothing repository-originated runs.
+   */
+  repoSetupTrust?: { contentHash: string; approvedAt: string }
   /**
    * Owner-configured external READ-ONLY directories (issue #70):
    * absolute canonical folders a Workspace-access OpenCode Go run may
@@ -138,6 +148,8 @@ export interface ProjectRef {
   color?: string
   worktreeBaseRef?: string
   setupCommand?: string
+  /** The approved repository-setup hash, when one is recorded (#97). */
+  approvedRepoSetupHash?: string
   externalReadDirs?: string[]
 }
 
@@ -219,6 +231,21 @@ export function normalizeExternalReadDirs(
     if (cleaned && !dirs.includes(cleaned)) dirs.push(cleaned)
   }
   return dirs.length > 0 ? dirs : undefined
+}
+
+/** A recorded repository-setup approval, read back: a SHA-256 hash with its approval time, else absent. */
+export function normalizeRepoSetupTrust(
+  raw: unknown
+): { contentHash: string; approvedAt: string } | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const contentHash = record['contentHash']
+  const approvedAt = record['approvedAt']
+  if (typeof contentHash !== 'string' || !/^[0-9a-f]{64}$/.test(contentHash) ||
+      typeof approvedAt !== 'string' || !approvedAt) {
+    return undefined
+  }
+  return { contentHash, approvedAt }
 }
 
 /** The setup command, read back: trimmed non-empty within the cap, else absent. */
@@ -319,6 +346,9 @@ function readProject(name: string): HostProject | null {
     const setupCommand = normalizeSetupCommand(parsed.setupCommand)
     if (setupCommand) project.setupCommand = setupCommand
     else delete project.setupCommand
+    const repoSetupTrust = normalizeRepoSetupTrust(parsed.repoSetupTrust)
+    if (repoSetupTrust) project.repoSetupTrust = repoSetupTrust
+    else delete project.repoSetupTrust
     const externalReadDirs = normalizeExternalReadDirs(parsed.externalReadDirs)
     if (externalReadDirs) project.externalReadDirs = externalReadDirs
     else delete project.externalReadDirs
@@ -620,6 +650,32 @@ export function updateProject(
  * displayName field changes — the folder, the slug and every bot
  * reference stay exactly as they were (the accounts rename rule).
  */
+/**
+ * Record (or clear, with null) a project's repository-setup
+ * approval (#97). The hash always comes from a host-side read of
+ * the project folder (repo-setup.ts); this only persists it.
+ */
+export function setProjectRepoSetupTrust(
+  name: string,
+  trust: { contentHash: string; approvedAt: string } | null
+): HostProject {
+  const project = readProject(name)
+  if (!project) throw new Error(`Unknown project: ${name}`)
+  if (trust) {
+    if (!/^[0-9a-f]{64}$/.test(trust.contentHash)) {
+      throw new Error('Invalid repository setup hash.')
+    }
+    project.repoSetupTrust = {
+      contentHash: trust.contentHash,
+      approvedAt: trust.approvedAt || new Date().toISOString()
+    }
+  } else {
+    delete project.repoSetupTrust
+  }
+  writeJsonFileAtomic(projectFile(name), project)
+  return project
+}
+
 export function setProjectDisplayName(
   name: string,
   input: string | null | undefined
@@ -691,6 +747,9 @@ export function projectRefOf(project: HostProject): ProjectRef {
       ? { worktreeBaseRef: project.worktreeBaseRef }
       : {}),
     ...(project.setupCommand ? { setupCommand: project.setupCommand } : {}),
+    ...(project.repoSetupTrust
+      ? { approvedRepoSetupHash: project.repoSetupTrust.contentHash }
+      : {}),
     ...(project.externalReadDirs
       ? { externalReadDirs: project.externalReadDirs }
       : {})

@@ -25,7 +25,8 @@ function fixture(t) {
     dir, home, projectPath, extDir,
     projects: load('../../src/main/projects.ts'),
     suggest: load('../../src/main/setup-suggestion.ts').suggestProjectSetup,
-    setup: load('../../src/main/worktree-setup.ts')
+    setup: load('../../src/main/worktree-setup.ts'),
+    repo: load('../../src/main/repo-setup.ts')
   }
 }
 
@@ -94,7 +95,7 @@ test('setup runs once per worktree identity and retries after failure', async t 
   assert.equal(calls.length, 0)
   const first = await setup.ensureWorktreeSetup(
     { ref: 'demo', setupCommand: 'npm ci', externalReadDirs: [] }, workdir, { verifiedDir: gitDir, run: ok })
-  assert.deepEqual(first, { status: 'ran' })
+  assert.deepEqual(first, { status: 'ran', source: 'owner' })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].command, 'npm ci')
   assert.equal(calls[0].workdir, workdir)
@@ -104,11 +105,11 @@ test('setup runs once per worktree identity and retries after failure', async t 
   assert.equal(marker.commandHash, setup.setupCommandHash('npm ci'))
   // Reuse and resume: same command, same tree — never re-run.
   assert.deepEqual(await setup.ensureWorktreeSetup(
-    { ref: 'demo', setupCommand: 'npm ci' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'already-done' })
+    { ref: 'demo', setupCommand: 'npm ci' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'already-done', source: 'owner' })
   assert.equal(calls.length, 1)
   // A changed command is a new identity and runs again.
   assert.deepEqual(await setup.ensureWorktreeSetup(
-    { ref: 'demo', setupCommand: 'npm run build' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'ran' })
+    { ref: 'demo', setupCommand: 'npm run build' }, workdir, { verifiedDir: gitDir, run: ok }), { status: 'ran', source: 'owner' })
   assert.equal(calls.length, 2)
 })
 
@@ -117,18 +118,140 @@ test('a failed setup fails the task and the next attempt retries', async t => {
   const { gitDir, workdir } = linkedWorktree(join(dir, 'trees'))
   let calls = 0
   const failing = async () => { calls++; return { code: 3, output: 'boom output' } }
+  // The failure reason (exit code + output tail) rides the error the
+  // task card and journal show; the marker on disk stores no output.
   await assert.rejects(
     setup.ensureWorktreeSetup({ ref: 'demo', setupCommand: 'false' }, workdir, { verifiedDir: gitDir, run: failing }),
-    /Worktree setup failed \(exit 3\)$/)
+    /Worktree setup failed \(exit 3\):\nboom output$/)
   const marker = JSON.parse(fs.readFileSync(join(gitDir, 'manta-setup.json'), 'utf8'))
   assert.equal(marker.status, 'failed')
   assert.equal(marker.code, 3)
+  assert.equal(marker.source, 'owner')
   assert.ok(!JSON.stringify(marker).includes('boom output'))
   const recovered = await setup.ensureWorktreeSetup(
     { ref: 'demo', setupCommand: 'false' }, workdir,
     { verifiedDir: gitDir, run: async () => { calls++; return { code: 0, output: '' } } })
-  assert.deepEqual(recovered, { status: 'ran' })
+  assert.deepEqual(recovered, { status: 'ran', source: 'owner' })
   assert.equal(calls, 2)
+})
+
+test('the failure output tail is sanitized before it is shown', t => {
+  const { setup } = fixture(t)
+  const tail = setup.setupOutputTail('\u001b[31mred\u001b[0m token=abc123 ghp_' + 'X'.repeat(20) + ' done')
+  assert.ok(!tail.includes('\u001b'))
+  assert.ok(!tail.includes('abc123'))
+  assert.ok(!tail.includes('ghp_'))
+  assert.match(tail, /\[redacted\]/)
+})
+
+test('repository setup is hashed and runs only on the approved content (#97)', async t => {
+  const { dir, setup, repo } = fixture(t)
+  const { gitDir, workdir } = linkedWorktree(join(dir, 'trees'))
+  let calls = 0
+  const ok = async () => { calls++; return { code: 0, output: '' } }
+  // No orca.yaml: nothing to approve, nothing runs.
+  assert.deepEqual(await repo.resolveWorktreeSetupPlan({}, workdir), { kind: 'not-configured' })
+  fs.writeFileSync(join(workdir, 'orca.yaml'), 'scripts:\n  setup: |\n    npm ci\n    npm run build\n')
+  const read = await repo.readRepoSetup(workdir)
+  assert.equal(read.status, 'found')
+  assert.equal(read.command, 'npm ci\nnpm run build')
+  assert.equal(read.contentHash, setup.setupCommandHash('npm ci\nnpm run build'))
+  // Unapproved: a mismatch carrying the content for review, no run.
+  const unapproved = await repo.resolveWorktreeSetupPlan({}, workdir)
+  assert.equal(unapproved.kind, 'mismatch')
+  assert.equal(unapproved.scriptContent, 'npm ci\nnpm run build')
+  assert.equal(unapproved.approvedContentHash, undefined)
+  // Approved hash: the plan is the repository command, sourced as such.
+  const approved = await repo.resolveWorktreeSetupPlan({ approvedRepoSetupHash: read.contentHash }, workdir)
+  assert.deepEqual(approved, { kind: 'repo', command: 'npm ci\nnpm run build', contentHash: read.contentHash })
+  assert.deepEqual(await setup.ensureWorktreeSetup(
+    { ref: 'demo', setupCommand: approved.command, source: 'repo' }, workdir,
+    { verifiedDir: gitDir, run: ok }), { status: 'ran', source: 'repo' })
+  assert.equal(calls, 1)
+  const marker = JSON.parse(fs.readFileSync(join(gitDir, 'manta-setup.json'), 'utf8'))
+  assert.equal(marker.source, 'repo')
+  // Changed content mismatches the recorded approval: re-confirm first.
+  fs.writeFileSync(join(workdir, 'orca.yaml'), 'scripts:\n  setup: npm ci --ignore-scripts\n')
+  const changed = await repo.resolveWorktreeSetupPlan({ approvedRepoSetupHash: read.contentHash }, workdir)
+  assert.equal(changed.kind, 'mismatch')
+  assert.equal(changed.scriptContent, 'npm ci --ignore-scripts')
+  assert.equal(changed.approvedContentHash, read.contentHash)
+  // The owner's own command still wins over any repository script.
+  assert.deepEqual(await repo.resolveWorktreeSetupPlan(
+    { setupCommand: 'npm ci', approvedRepoSetupHash: read.contentHash }, workdir),
+    { kind: 'owner', command: 'npm ci' })
+})
+
+test('repository approval is stored per project and re-confirmed after a change (#97)', async t => {
+  const { projects, projectPath, setup, repo } = fixture(t)
+  const name = 'demo'
+  fs.mkdirSync(projects.projectDir(name), { recursive: true })
+  fs.writeFileSync(join(projects.projectDir(name), 'project.json'), JSON.stringify({
+    name, path: projectPath, kind: 'git', createdAt: '2026-12-13T00:00:00.000Z'
+  }))
+  fs.writeFileSync(join(projectPath, 'orca.yaml'), 'scripts:\n  setup: npm ci\n')
+  let summary = await repo.repoSetupForProject(name)
+  assert.equal(summary.status, 'found')
+  assert.equal(summary.approval, 'unapproved')
+  assert.equal(summary.command, 'npm ci')
+  // Approval is pinned to the displayed hash: a missing hash, a
+  // wrong hash, and a script substituted after display all save
+  // nothing and hand back the latest content for a fresh review.
+  const displayedHash = summary.contentHash
+  for (const attempt of [undefined, '', '0'.repeat(64), displayedHash.toUpperCase()]) {
+    const refused = await repo.approveProjectRepoSetup(name, attempt)
+    assert.equal(refused.approval, 'unapproved', String(attempt))
+    assert.equal(projects.getProject(name).repoSetupTrust, undefined)
+  }
+  fs.writeFileSync(join(projectPath, 'orca.yaml'), 'scripts:\n  setup: pnpm install\n')
+  const substituted = await repo.approveProjectRepoSetup(name, displayedHash)
+  assert.equal(substituted.command, 'pnpm install')
+  assert.equal(substituted.approval, 'unapproved')
+  assert.equal(projects.getProject(name).repoSetupTrust, undefined)
+  fs.writeFileSync(join(projectPath, 'orca.yaml'), 'scripts:\n  setup: npm ci\n')
+  summary = await repo.approveProjectRepoSetup(name, displayedHash)
+  assert.equal(summary.approval, 'approved')
+  assert.equal(summary.contentHash, setup.setupCommandHash('npm ci'))
+  const stored = projects.getProject(name)
+  assert.equal(stored.repoSetupTrust.contentHash, summary.contentHash)
+  assert.equal(projects.projectRefOf(stored).approvedRepoSetupHash, summary.contentHash)
+  assert.equal((await repo.repoSetupForProject(name)).approval, 'approved')
+  // A content change is a mismatch until the owner approves again.
+  fs.writeFileSync(join(projectPath, 'orca.yaml'), 'scripts:\n  setup: pnpm install\n')
+  summary = await repo.repoSetupForProject(name)
+  assert.equal(summary.approval, 'changed')
+  assert.equal(summary.approvedContentHash, setup.setupCommandHash('npm ci'))
+  summary = await repo.approveProjectRepoSetup(name, summary.contentHash)
+  assert.equal(summary.approval, 'approved')
+  assert.equal(summary.contentHash, setup.setupCommandHash('pnpm install'))
+  // Revoking clears the stored approval; invalid hand-edits read back absent.
+  summary = await repo.revokeProjectRepoSetup(name)
+  assert.equal(summary.approval, 'unapproved')
+  assert.equal(projects.getProject(name).repoSetupTrust, undefined)
+  const file = join(projects.projectDir(name), 'project.json')
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  raw.repoSetupTrust = { contentHash: 'not-a-hash', approvedAt: 'x' }
+  fs.writeFileSync(file, JSON.stringify(raw))
+  assert.equal(projects.getProject(name).repoSetupTrust, undefined)
+})
+
+test('repository setup parsing refuses links and unverifiable shapes (#97)', async t => {
+  const { dir, repo } = fixture(t)
+  const workdir = join(dir, 'plain-tree')
+  fs.mkdirSync(workdir)
+  const outside = join(dir, 'outside.yaml')
+  fs.writeFileSync(outside, 'scripts:\n  setup: npm ci\n')
+  fs.symlinkSync(outside, join(workdir, 'orca.yaml'))
+  assert.equal((await repo.readRepoSetup(workdir)).status, 'invalid')
+  fs.unlinkSync(join(workdir, 'orca.yaml'))
+  assert.equal(repo.extractRepoSetup('scripts:\n  setup: &a npm ci\n'), null)
+  assert.equal(repo.extractRepoSetup('scripts:\n  setup: npm ci\n  setup: pnpm install\n'), null)
+  assert.equal(repo.extractRepoSetup('scripts: {setup: "npm ci"}\n'), null)
+  assert.equal(repo.extractRepoSetup('scripts:\n  setup: "npm ci"\n'), 'npm ci')
+  assert.equal(repo.extractRepoSetup("scripts:\n  setup: 'npm ci'\n"), 'npm ci')
+  assert.equal(repo.extractRepoSetup('scripts:\n  setup: npm ci # pinned\n'), 'npm ci')
+  assert.equal(repo.extractRepoSetup('other: 1\n'), undefined)
+  assert.equal(repo.extractRepoSetup('scripts:\n  archive: touch x\n'), undefined)
 })
 
 test('the marker gitdir must have the linked-worktree shape', async t => {

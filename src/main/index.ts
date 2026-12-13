@@ -234,6 +234,11 @@ import {
   type LookAroundView
 } from './look-around'
 import { suggestProjectSetup } from './setup-suggestion'
+import {
+  approveProjectRepoSetup,
+  repoSetupForProject,
+  revokeProjectRepoSetup
+} from './repo-setup'
 import { updateBotLookAround } from './bots'
 import {
   createProject,
@@ -1834,6 +1839,12 @@ void app.whenReady().then(() => {
     referencingBots: referencingBots(project.name)
   })
   ipcMain.handle('projects:suggestSetup', (_event, name: string) => suggestProjectSetup(name))
+  // Repository setup trust (#97): the host reads the project's
+  // orca.yaml itself; approval records that read's content hash
+  // against the project, and a later change mismatches again.
+  ipcMain.handle('projects:repoSetup', (_event, name: string) => repoSetupForProject(name))
+  ipcMain.handle('projects:approveRepoSetup', (_event, name: string, contentHash: string) => approveProjectRepoSetup(name, contentHash))
+  ipcMain.handle('projects:revokeRepoSetup', (_event, name: string) => revokeProjectRepoSetup(name))
   ipcMain.handle('projects:list', (): ProjectSummary[] =>
     listProjects().map(projectSummary)
   )

@@ -12,6 +12,13 @@ const load = require('jiti').createJiti(__filename, {fsCache:false})
 const {SessionManager} = load('../../src/main/sessions.ts')
 const {loadHomeHistory, appendJournal} = load('../../src/main/journal.ts')
 const projects=load('../../src/main/projects.ts')
+// Preload the per-row setup modules once, before the browser starts:
+// the backend handlers below used to jiti-load them on each call, so
+// the first candidate/trust lookups paid the transpile cost inside
+// the page's timed waits (the alpha candidate wait timed out at 6s
+// once the trust surface added its own lookup next to the candidate).
+const {suggestProjectSetup}=load('../../src/main/setup-suggestion.ts')
+const repoSetupHost=load('../../src/main/repo-setup.ts')
 const {updateBotBoundProject}=load('../../src/main/bots.ts')
 const name = 'Studio'
 const bot = {id:'b1',name,folder:name,agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,
@@ -65,6 +72,9 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
   const api={
     pickFolder:async()=>window.folderChoice??null,
     suggestProjectSetup:ref=>window.backend('suggest',[ref]),
+    repoSetup:ref=>window.backend('repoSetup',[ref]),
+    approveRepoSetup:(ref,hash)=>window.backend('approveRepoSetup',[ref,hash]),
+    revokeRepoSetup:ref=>window.backend('revokeRepoSetup',[ref]),
     createProject:input=>window.backend('create',[input]),
     deleteProject:ref=>window.backend('delete',[ref]),
     listProjects:()=>window.backend('projects',[]),
@@ -204,7 +214,10 @@ async function run(){
        assert.ok(projects.isValidProjectName(args[0]))
        return projects.deleteProject(args[0])
      }
-     if(action==='suggest')return load('../../src/main/setup-suggestion.ts').suggestProjectSetup(args[0])
+     if(action==='suggest')return suggestProjectSetup(args[0])
+     if(action==='repoSetup')return repoSetupHost.repoSetupForProject(args[0])
+     if(action==='approveRepoSetup')return repoSetupHost.approveProjectRepoSetup(args[0],args[1])
+     if(action==='revokeRepoSetup')return repoSetupHost.revokeProjectRepoSetup(args[0])
      if(action==='projects')return projects.listProjects().map(project=>({
        ...project,referencingBots:projects.referencingBots(project.name)
      }))
@@ -249,7 +262,7 @@ async function run(){
  }
  try{
    if(process.argv.includes('--setup-only')){
-     const refs=['alpha','beta','conflict','empty',...Array.from({length:100},(_,i)=>'sample-'+i)]
+     const refs=['alpha','beta','conflict','empty','reposetup',...Array.from({length:100},(_,i)=>'sample-'+i)]
      for(const ref of refs){
        const path=join(fake,ref==='alpha'?'Custom-Workspace':ref)
        const displayName=ref==='alpha'?'Orchid Studio':ref==='beta'?'Beta '+'long project '.repeat(8):ref
@@ -259,6 +272,7 @@ async function run(){
        if(ref!=='empty')fs.writeFileSync(join(path,'package.json'),'{}')
        if(ref!=='empty')fs.writeFileSync(join(path,ref==='alpha'?'yarn.lock':'pnpm-lock.yaml'),'')
        if(ref==='conflict')fs.writeFileSync(join(path,'bun.lock'),'')
+       if(ref==='reposetup')fs.writeFileSync(join(path,'orca.yaml'),'scripts:\n  setup: |\n    npm ci\n    echo repo-setup-ok\n')
      }
      await open(1100,800)
      const button=(root,name)=>root.getByRole('button',{name,exact:true})
@@ -341,6 +355,34 @@ async function run(){
      await page.waitForSelector('[data-project-access="beta"] textarea:enabled')
      assert.equal(projects.getProject('beta').setupCommand,'pnpm install --offline')
      assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.deepEqual(errors,[])
+     // #97: the repository script shows its exact content and approval
+     // state; approving stores the host-computed hash, and a changed
+     // script reads as changed until it is approved again.
+     const repoSha=text=>require('node:crypto').createHash('sha256').update(text).digest('hex')
+     await search.fill('reposetup')
+     await toggle('reposetup').press('Enter')
+     await row('reposetup').getByText(/echo repo-setup-ok/).waitFor()
+     await row('reposetup').getByText('承認されていません。実行されません。内容を確認して承認してください。').waitFor()
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('npm ci\necho repo-setup-ok'))
+     await shot('repo-setup-trust')
+     fs.writeFileSync(join(fake,'reposetup','orca.yaml'),'scripts:\n  setup: pnpm install\n')
+     await toggle('reposetup').click()
+     await toggle('reposetup').click()
+     await row('reposetup').getByText('前回承認した内容から変更されています。実行されません。新しい内容を確認して承認し直してください。').waitFor()
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('pnpm install'))
+     await button(row('reposetup'),'承認を取り消す').click()
+     await row('reposetup').getByText('承認されていません。実行されません。内容を確認して承認してください。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust,undefined)
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('pnpm install'))
+     await search.fill('')
+     assert.equal(await visible.count(),refs.length)
      assert.deepEqual(errors,[])
      const added=join(fake,'addition')
      fs.mkdirSync(added)

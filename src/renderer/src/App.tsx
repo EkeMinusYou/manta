@@ -17894,11 +17894,92 @@ function SetupCandidate({ name, onUse }: {
 }
 
 /**
+ * The repository script's trust surface (#97, modelled on Orca's
+ * OrcaYamlTrustDialog): the host reads orca.yaml and reports the
+ * exact content with its approval state for this project. Nothing
+ * runs until the owner approves this content; a changed script
+ * reads as changed and needs a fresh approval. Approving re-reads
+ * on the host, so the recorded hash is always of bytes main saw.
+ */
+function RepoSetupTrust(props: {
+  name: string
+  ownerSetup: boolean
+  onChanged?: () => Promise<void>
+}): React.JSX.Element | null {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof window.manta.repoSetup>>>()
+  const [busy, setBusy] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const load = useCallback(() => {
+    if (!window.manta.repoSetup) return Promise.resolve()
+    return window.manta.repoSetup(props.name).then(
+      (value) => { setResult(value) },
+      () => { setResult({ status: 'none' }) }
+    )
+  }, [props.name])
+  useEffect(() => { void load() }, [load])
+  // The editor stays mounted while its details row is collapsed, so a
+  // reopen is the cue to re-check whether the script changed (#97).
+  useEffect(() => {
+    const details = rootRef.current?.closest('details')
+    if (!details) return
+    const onToggle = () => { if (details.open) void load() }
+    details.addEventListener('toggle', onToggle)
+    return () => details.removeEventListener('toggle', onToggle)
+  }, [load, result])
+  if (!result || result.status === 'none') return null
+  if (result.status !== 'found') {
+    return (
+      <p role="status" className="leading-relaxed">
+        {translate('orca.yaml のセットアップを確認できませんでした。実行されません。')}
+      </p>
+    )
+  }
+  const act = (kind: 'approve' | 'revoke') => {
+    setBusy(true)
+    void (kind === 'approve'
+      ? window.manta.approveRepoSetup(props.name, result.contentHash)
+      : window.manta.revokeRepoSetup(props.name)
+    ).then(async (value) => {
+      setResult(value)
+      await props.onChanged?.()
+    }, () => {}).finally(() => setBusy(false))
+  }
+  return (
+    <div ref={rootRef} role="status" className="grid gap-1.5" data-repo-setup={props.name}>
+      <span>{translate('リポジトリのセットアップ（orca.yaml）')}</span>
+      <p className="leading-relaxed">
+        {props.ownerSetup
+          ? translate('所有者のセットアップが設定されているため、リポジトリのスクリプトは実行しません。')
+          : result.approval === 'approved'
+            ? translate('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。')
+            : result.approval === 'changed'
+              ? translate('前回承認した内容から変更されています。実行されません。新しい内容を確認して承認し直してください。')
+              : translate('承認されていません。実行されません。内容を確認して承認してください。')}
+      </p>
+      <pre className="max-h-48 overflow-auto rounded-md border border-border/70 bg-muted/35 px-3 py-2 font-mono text-[13px] whitespace-pre-wrap break-all text-foreground">{result.command}</pre>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <code className="flex-auto basis-56 break-all">sha256 {result.contentHash}</code>
+        {result.approval === 'approved' ? (
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => act('revoke')}>
+            {translate('承認を取り消す')}
+          </Button>
+        ) : (
+          <Button size="xs" variant="secondary" disabled={busy} onClick={() => act('approve')}>
+            {translate('この内容で承認')}
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
  * One project's access editor (issue #70): the owner-configured
  * worktree setup command and the external read-only directories a
  * Workspace access run may reference. Both save to the host registry
  * (projects:update); adding or removing a directory saves at once,
  * and both default to empty (no setup, no external directories).
+ * Below them sits the repository script's trust surface (#97).
  */
 function ProjectAccessEditor(props: {
   project: ProjectRef
@@ -17906,6 +17987,7 @@ function ProjectAccessEditor(props: {
     setupCommand?: string
     externalReadDirs?: string[]
   }) => Promise<void>
+  onRepoTrustChanged?: () => Promise<void>
 }): React.JSX.Element {
   const { project } = props
   const [setupDraft, setSetupDraft] = useState(project.setupCommand ?? '')
@@ -17952,6 +18034,13 @@ function ProjectAccessEditor(props: {
           {translate('セットアップを保存')}
         </Button>
       </div>
+      {project.kind === 'git' && (
+        <RepoSetupTrust
+          name={project.ref}
+          ownerSetup={!!project.setupCommand}
+          onChanged={props.onRepoTrustChanged}
+        />
+      )}
       <div className="grid gap-1.5">
         <span>{translate('外部読取専用ディレクトリ')}</span>
         <p className="leading-relaxed">
@@ -24167,6 +24256,9 @@ export default function App(): React.JSX.Element {
       ? { worktreeBaseRef: project.worktreeBaseRef }
       : {}),
     ...(project.setupCommand ? { setupCommand: project.setupCommand } : {}),
+    ...(project.repoSetupTrust
+      ? { approvedRepoSetupHash: project.repoSetupTrust.contentHash }
+      : {}),
     ...(project.externalReadDirs
       ? { externalReadDirs: project.externalReadDirs }
       : {})
@@ -28985,6 +29077,7 @@ export default function App(): React.JSX.Element {
                               onSave={(patch) =>
                                 handleSaveProjectAccess(project.name, patch)
                               }
+                              onRepoTrustChanged={() => refresh()}
                             />
                           </>
                         )
