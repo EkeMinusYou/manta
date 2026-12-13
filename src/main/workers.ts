@@ -10,6 +10,9 @@ import {
   checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
   verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
+import {
+  parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
+} from './worker-diff-handoff'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -212,6 +215,9 @@ export type WorkerStatus = 'running' | 'idle' | 'closed' | 'discarded'
 export interface DispatchRecord {
   /** A host operation must never resume as an agent task. */
   localIntegration?: true
+  /** A verified-diff handoff host operation (#86/#95); never resumes as an agent task. */
+  diffHandoff?: true
+  diffHandoffFrom?: { workerId: string; taskId: string; sha: string; base: string }
   manualResume?: true
   id: string
   /** The persistent worker this task ran on (absent on pre-worker-layer records). */
@@ -2622,7 +2628,7 @@ export class WorkerManager {
     return {
       approval: (request) =>
         new Promise<ApprovalDecision | 'dismissed'>((resolve) => {
-          const ownerOnly = record.localIntegration || run.agent === 'opencode-go' || (run.agent === 'codex' && run.permissionMode === 'auto')
+          const ownerOnly = record.localIntegration || record.diffHandoff || run.agent === 'opencode-go' || (run.agent === 'codex' && run.permissionMode === 'auto')
           const prompt: WorkerApprovalPrompt = {
             kind: 'approval',
             ...(ownerOnly ? { ownerOnly: true } : {}),
@@ -3048,6 +3054,7 @@ export class WorkerManager {
   ): { worker: WorkerSummary; task?: DispatchSummary; gate?: DecisionGate } {
     const spec = this.validateTask(options.task)
     if (spec.startsWith('/integrate-local')) throw new Error('Integration requires a direct owner message.')
+    if (spec.startsWith('/diff-handoff')) throw new Error('Diff handoff requires a direct owner message or a verified home coordinator.')
     const project = this.resolveProject(bot, options.project)
     let parentWorker: WorkerInstance | null = null
     let depth = 1
@@ -3301,6 +3308,17 @@ export class WorkerManager {
       }
       return this.startIntegration(bot, worker, workerId, spec, true)
     }
+    if (spec.startsWith('/diff-handoff')) {
+      if (bot.paused || options.sentBy !== 'bot' || options.interrupt || !options.coordinator ||
+          this.hooks.coordinatorPermission?.(bot, options.coordinator) === undefined) {
+        throw new Error('Diff handoff requires a direct owner message or a verified home coordinator.')
+      }
+      const parsed = parseDiffHandoffSpec(spec)
+      if (!parsed) throw new Error('Expected /diff-handoff <source-worker-id> <full SHA>.')
+      return this.startDiffHandoff(bot, workerId, parsed.sourceWorkerId, parsed.sha, {
+        coordinator: options.coordinator, sentBy: 'bot'
+      })
+    }
     const liveTask = this.liveTaskOf(bot.name, worker)
     if (liveTask) {
       if (resume || !options.interrupt) {
@@ -3410,7 +3428,7 @@ export class WorkerManager {
     if (!id || worker.localCommitTaskId !== id || !/^w-\d{14}-[0-9a-f]{4}$/.test(id)) return
     const task = readRecord(bot.name, id)
     if (task && task.id === id && task.botId === bot.id && task.workerId === worker.id &&
-        task.status === 'done' && !task.localIntegration && task.branch === worker.branch &&
+        task.status === 'done' && !task.localIntegration && !task.diffHandoff && task.branch === worker.branch &&
         task.workdir === worker.workdir && task.projectPath === worker.projectPath &&
         task.chat?.kind === 'home' && !task.parentWorkerId) return id
   }
@@ -3562,6 +3580,80 @@ export class WorkerManager {
     })
   }
 
+  private diffHandoffs = new Set<string>()
+
+  /**
+   * Hand a verified host commit from one worker of this bot to
+   * another worker of the same bot in the same bound project
+   * (#86/#95). The receipt is taken from the host's own record on
+   * the source worker — never from the caller — and re-verified
+   * against the commit objects host-side before anything is
+   * written (worker-diff-handoff.ts). The call sites are the
+   * owner's direct line in the target's conversation and the
+   * verified Home coordinator through the CLI; helper workers and
+   * every other caller are refused, mirroring local integration.
+   * The transplant itself runs as a host task on the target (no
+   * agent starts), like integration.
+   */
+  startDiffHandoff(
+    bot: BotDefinition, targetWorkerId: string, sourceWorkerId: string, sha: string,
+    options: { coordinator?: string; sentBy?: 'owner' | 'bot' } = {}
+  ): DispatchSummary {
+    const expected = 'Expected /diff-handoff <source-worker-id> <full SHA>.'
+    if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(sha)) throw new Error(expected)
+    if (bot.paused) throw new Error('Diff handoff requires an active bot.')
+    if (options.sentBy !== 'owner' &&
+        (!options.coordinator || this.hooks.coordinatorPermission?.(bot, options.coordinator) === undefined)) {
+      throw new Error('Diff handoff requires a direct owner message or a verified home coordinator.')
+    }
+    const project = this.resolveProject(bot, undefined)
+    const target = readInstance(bot.name, targetWorkerId)
+    const source = readInstance(bot.name, sourceWorkerId)
+    if (!target || target.botId !== bot.id || target.id === sourceWorkerId ||
+        target.status === 'discarded' || !target.branch || target.effectivePlacement !== 'worktree') {
+      throw new Error(`Diff handoff target ${targetWorkerId} is not a live worktree worker of this bot.`)
+    }
+    if (target.status === 'running' || target.stopped || target.worktreeCleanedAt ||
+        this.liveTaskOf(bot.name, target) || target.queuedBriefs?.length ||
+        this.pendingGateFor(bot.name, target.id) || this.unconsumedGateFor(bot.name, target.id)) {
+      throw new Error('Diff handoff requires an idle target worker with no outstanding decisions or messages.')
+    }
+    if (!source || source.botId !== bot.id || source.status === 'discarded' || !source.branch ||
+        source.effectivePlacement !== 'worktree') {
+      throw new Error(`Diff handoff source ${sourceWorkerId} is not a live worktree worker of this bot.`)
+    }
+    if (source.projectPath !== target.projectPath || source.projectPath !== project.path ||
+        target.projectPath !== project.path) {
+      throw new Error('Diff handoff requires both workers in the same bound project (same_bot).')
+    }
+    const receipt = source.localCommit
+    const sourceTaskId = source.localCommitTaskId
+    if (!receipt || receipt.sha !== sha || receipt.project !== project.ref || !sourceTaskId ||
+        !/^w-\d{14}-[0-9a-f]{4}$/.test(sourceTaskId)) {
+      throw new Error('Expected the full SHA of the source worker’s latest host commit.')
+    }
+    const sourceTask = readRecord(bot.name, sourceTaskId)
+    if (!sourceTask || sourceTask.id !== sourceTaskId || sourceTask.botId !== bot.id ||
+        sourceTask.workerId !== source.id || sourceTask.status !== 'done' ||
+        sourceTask.localIntegration || sourceTask.diffHandoff ||
+        sourceTask.branch !== source.branch || sourceTask.workdir !== source.workdir ||
+        sourceTask.projectPath !== source.projectPath) {
+      throw new Error('The source receipt task is not a completed host-commit task of the source worker.')
+    }
+    if (this.diffHandoffs.has(target.projectPath)) {
+      throw new Error('A diff handoff for this project is already in progress.')
+    }
+    const def = this.resolveWorkerDef(bot, target)
+    this.assertCapacity(bot, target.depth)
+    return this.beginTask(bot, def, target, `/diff-handoff ${sourceWorkerId} ${sha}`, undefined, {
+      sentBy: options.sentBy === 'owner' ? 'owner' : 'bot',
+      diffHandoff: {
+        receipt: { ...receipt, files: [...receipt.files] },
+        sourceWorkerId: source.id, sourceTaskId, sourceBranch: source.branch
+      }
+    })
+  }
+
   /**
    * The owner's direct message to a worker (batch AF — the worker
    * conversation's send): the words are the owner's own, recorded
@@ -3590,6 +3682,11 @@ export class WorkerManager {
     const spec = this.validateTask(text)
     if (spec.startsWith('/integrate-local')) {
       return { queued: false, task: this.startIntegration(bot, worker, workerId, spec) }
+    }
+    if (spec.startsWith('/diff-handoff')) {
+      const parsed = parseDiffHandoffSpec(spec)
+      if (!parsed) throw new Error('Expected /diff-handoff <source-worker-id> <full SHA>.')
+      return { queued: false, task: this.startDiffHandoff(bot, workerId, parsed.sourceWorkerId, parsed.sha, { sentBy: 'owner' }) }
     }
     if (this.liveTaskOf(bot.name, worker) || this.pendingGateFor(bot.name, workerId) ||
         worker.queuedBriefs?.length || this.decisions(bot, worker).length) {
@@ -3736,6 +3833,7 @@ export class WorkerManager {
       retryOf?: string
       manualResume?: boolean
       integration?: IntegrationRequest
+      diffHandoff?: DiffHandoffRequest
       gateResolution?: DecisionGate
       decisions?: DecisionGate[]
       /** A post-restart continuation (batch L): the brief override carries the interruption note. */
@@ -3800,6 +3898,13 @@ export class WorkerManager {
       ...(worker.parentTaskId ? { parentTaskId: worker.parentTaskId } : {}),
       ...(lineage.manualResume ? { manualResume: true as const } : {}),
       ...(lineage.integration ? { localIntegration: true as const } : {}),
+      ...(lineage.diffHandoff ? {
+        diffHandoff: true as const,
+        diffHandoffFrom: {
+          workerId: lineage.diffHandoff.sourceWorkerId, taskId: lineage.diffHandoff.sourceTaskId,
+          sha: lineage.diffHandoff.receipt.sha, base: lineage.diffHandoff.receipt.base
+        }
+      } : {}),
       ...(lineage.retryOf ? { retryOf: lineage.retryOf } : {}),
       ...(lineage.restartContinuation ? { restartContinuation: true } : {}),
       ...(lineage.sentBy ? { sentBy: lineage.sentBy } : {}),
@@ -3867,7 +3972,7 @@ export class WorkerManager {
     if (request) {
       // A second task, an unrelated dispatch or any integration (even
       // one subsequently denied) ends the previous association.
-      if (!lineage.integration && !request.dispatch && run.verifiedHome && lineage.coordinator &&
+      if (!lineage.integration && !lineage.diffHandoff && !request.dispatch && run.verifiedHome && lineage.coordinator &&
           this.hooks.homeTurnId?.(bot, lineage.coordinator) === request.turnId) {
         request.dispatch = { workerId: worker.id, taskId: record.id }
       } else {
@@ -3878,6 +3983,7 @@ export class WorkerManager {
     // rejected integration or an unrelated follow-up with no new commit.
     const commitKey = this.key(bot.id, worker.id)
     if (lineage.integration) this.integrating.add(worker.projectPath)
+    if (lineage.diffHandoff) this.diffHandoffs.add(worker.projectPath)
     this.hostCommits.delete(commitKey)
     this.liveRuns.set(this.key(bot.name, record.id), run)
     this.emit(record)
@@ -3886,7 +3992,7 @@ export class WorkerManager {
     } catch {
       // A failing host hook must not break the run it announces.
     }
-    void this.runTask(bot, def, worker, record, modelOverride, run, brief, lineage.decisions, lineage.integration).finally(
+    void this.runTask(bot, def, worker, record, modelOverride, run, brief, lineage.decisions, lineage.integration, lineage.diffHandoff).finally(
       () => {
         this.liveRuns.delete(this.key(bot.name, record.id))
         markSettled()
@@ -3911,7 +4017,8 @@ export class WorkerManager {
     /** The brief the agent reads: the spec, with any gate resolution in front. */
     brief: string,
     decisions: DecisionGate[] = [],
-    integration?: IntegrationRequest
+    integration?: IntegrationRequest,
+    diffHandoff?: DiffHandoffRequest
   ): Promise<void> {
     const { control } = run
     let occupied: string | undefined
@@ -3979,7 +4086,7 @@ export class WorkerManager {
       // secrets, and the agent starts only after it completes. A
       // reused worktree with a completed marker skips it; a failed
       // setup fails this task here, and the next task retries.
-      if (root && !integration && project.setupCommand) {
+      if (root && !integration && !diffHandoff && project.setupCommand) {
         try {
           if (project.path !== root || !record.branch || worker.botId !== bot.id) {
             throw new Error('Worktree setup: unverified project.')
@@ -4020,9 +4127,9 @@ export class WorkerManager {
       // resolution notes (what was skipped) are journaled; values
       // never are.
       let projectEnv: Record<string, string> | undefined
-      if ((!integration && project.env) || project.secrets?.length) {
+      if ((!integration && !diffHandoff && project.env) || project.secrets?.length) {
         const resolved = await resolveProjectEnv(project)
-        if (integration && resolved.notes.length) throw new Error('Cannot verify project secrets.')
+        if ((integration || diffHandoff) && resolved.notes.length) throw new Error('Cannot verify project secrets.')
         projectEnv = resolved.env
         for (const note of resolved.notes) {
           journalWorkerLine(bot.name, {
@@ -4053,7 +4160,8 @@ export class WorkerManager {
           }
         : undefined
       if (integration && !scope) throw new Error('Integration requires the original repository.')
-      const ticket = scope && !integration && !record.manualResume
+      if (diffHandoff && !scope) throw new Error('Diff handoff requires the original repository.')
+      const ticket = scope && !integration && !diffHandoff && !record.manualResume
         ? await offerLocalCommit(scope, receipt => {
             worker.localCommit = receipt
             worker.localCommitTaskId = record.id
@@ -4170,6 +4278,16 @@ export class WorkerManager {
         }
         text = await integrateLocalCommit(scope, receipt, valid, policy)
         if (passed) text += '\nManta verified tests: ' + passed + ' ' + receipt.sha
+      } else if (diffHandoff && scope) {
+        // No agent runs for a handoff: the host re-verifies the
+        // source receipt against the commit objects and transplants
+        // it onto the target branch (worker-diff-handoff.ts). Any
+        // mismatch refuses the task with the target untouched.
+        if (!active()) throw new Error('Diff handoff request expired or changed.')
+        const handed = await transplantVerifiedDiff(
+          scope, diffHandoff.receipt, diffHandoff.sourceBranch, active)
+        text = 'Manta diff handoff ' + handed.sha + ' from ' + diffHandoff.sourceWorkerId +
+          ' ' + handed.sourceSha + ' (base ' + handed.base + ')\n' + handed.files.join('\n')
       } else {
         text = await runAgent()
       }
@@ -4230,6 +4348,7 @@ export class WorkerManager {
     } finally {
       // A settle listener can immediately start a new, separately authorized request.
       if (integration) this.integrating.delete(worker.projectPath)
+      if (diffHandoff) this.diffHandoffs.delete(worker.projectPath)
       if (occupied) this.occupiedTrees.delete(occupied)
       // The worker takes the run's outcome: its session handle is the
       // one this task opened or resumed, and its status settles to
@@ -4608,7 +4727,7 @@ export class WorkerManager {
       })
       return
     }
-    if (record.localIntegration) {
+    if (record.localIntegration || record.diffHandoff) {
       // A host operation never wakes the bot as an agent failure.
       this.settleStaleTask(bot.name, record, { bot })
       return
@@ -4925,7 +5044,8 @@ export class WorkerManager {
     if (!last || last.status !== 'failed' || last.botId !== bot.id || last.workerId !== worker.id ||
         (worker.latestTaskId && worker.latestTaskId !== last.id) || tasks.some(task => task.status === 'running') ||
         last.discarded || last.worktreeCleaned || last.continuedByTaskId || retries.has(last.id) ||
-        last.localIntegration || last.task.trimStart().startsWith('/integrate-local') ||
+        last.localIntegration || last.diffHandoff || last.task.trimStart().startsWith('/integrate-local') ||
+        last.task.trimStart().startsWith('/diff-handoff') ||
         last.workerName !== worker.workerName || last.agent !== worker.agent || last.account !== worker.account ||
         last.projectPath !== worker.projectPath || last.workdir !== worker.workdir ||
         last.effectivePlacement !== worker.effectivePlacement || last.branch !== worker.branch ||
@@ -5048,7 +5168,7 @@ export class WorkerManager {
       at: record.finishedAt
     })
     this.emit(record)
-    if (opts.wakeBot && record.origin === 'bot' && !record.localIntegration &&
+    if (opts.wakeBot && record.origin === 'bot' && !record.localIntegration && !record.diffHandoff &&
         record.workerId) {
       const bot = opts.bot ?? getBot(botName)
       const worker = bot ? readInstance(botName, record.workerId) : null
