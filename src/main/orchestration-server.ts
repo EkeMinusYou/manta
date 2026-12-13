@@ -472,7 +472,14 @@ export class OrchestrationServer {
         const task = await this.workers.sendToWorker(bot, workerId, stringParam(params, 'body'), {
           interrupt: params['interrupt'] === true,
           coordinator: optionalStringParam(params, 'coordinator'),
-          sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot'
+          sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot',
+          // #148: the explicit successor designation and the
+          // explicit --item both reach the manager's send-time
+          // lineage judgement (certain grounds only).
+          ...(itemNumber !== undefined ? { itemNumber } : {}),
+          ...(optionalStringParam(params, 'continueOf')
+            ? { continueOf: optionalStringParam(params, 'continueOf') }
+            : {})
         })
         const refs = [
           workerId,

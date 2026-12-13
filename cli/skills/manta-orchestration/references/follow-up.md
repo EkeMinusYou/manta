@@ -4,6 +4,8 @@ A bot can pass a longer brief via `manta orchestration worker-start --spec-file 
 
 Pass `--item <number>` on worker-start or send to link the new dispatch to that item; a number inside the brief text is never guessed. Without `--item`, a follow-up (or a `--retry-of` start) inherits the link only when the worker's dispatches already link to exactly one open item — otherwise nothing is linked and item status is left alone.
 
+When the worker's latest task failed and your brief continues that same work, make the succession explicit so the old failure leaves the dock as history instead of double-displaying: pass `--item <number>` for the item that already links the failed task, or `--continue-of <failed-task-id>` to designate the successor directly (it must name the worker's current resumable failure, or the send refuses and creates nothing). The send links itself only on those grounds (or the unique-open-item inheritance above); when the receipt says the previous failure was NOT linked, that failure stays in the dock/history untouched — do not claim it was continued.
+
 ## Reusing an existing worker (#116)
 
 Check `manta orchestration worker-list` before starting anything new. Each row carries a `reuse:` judgement (state, reason, conditional `next`):

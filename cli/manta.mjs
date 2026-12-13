@@ -32,8 +32,8 @@ const USAGE = `Usage:
   manta skills get <name> [--reference <name> | --references | --full]
   manta orchestration worker-start [--worker <definition>] (--spec <text> | --spec-file <file>) [--one-shot] [--model <id>] [--keep-open] [--retry-of <task-id>] [--gate <question>] [--item <number>]
     Runs in the bot's bound project. Omit --worker to use the bot's selected worker or inherit its agent, account, model and permissions if unset. --worker selects a definition by name. --item links the started dispatch to that item.
-  manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt] [--item <number>]
-    --item links the follow-up dispatch to that item.
+  manta orchestration send --to worker:<id> --body <text> | --body-file <file> [--interrupt] [--item <number>] [--continue-of <task-id>]
+    --item links the follow-up dispatch to that item. --continue-of <task-id> explicitly designates this send as the successor of that resumable failed task (the earlier failure then leaves the dock as this task's history).
   manta orchestration worker-list
   manta orchestration worker-read --worker <id> [--task <task-id>]
   manta orchestration worker-stop --worker <id>
@@ -352,6 +352,21 @@ function printSendReceipt(workerId, task) {
   )
   if (task.itemNumber !== undefined) {
     process.stdout.write(`Linked to item #${task.itemNumber}.\n`)
+  }
+  // #148: name the failure lineage either way — a linked send
+  // replaces the earlier failure in the dock; an unlinked one
+  // leaves it standing, and the receipt must not hide that.
+  if (task.retryOf) {
+    process.stdout.write(
+      `Continues failed task ${task.retryOf}: linked as its successor, so the earlier failure is history under this task (its record stays in history).\n`
+    )
+  }
+  if (task.unlinkedPreviousFailureId) {
+    process.stdout.write(
+      `Note: previous failed task ${task.unlinkedPreviousFailureId} on this worker was NOT linked as continued ` +
+      '(no explicit --continue-of and no certain same-item grounds); it remains in the dock/history. ' +
+      `Re-send with --continue-of ${task.unlinkedPreviousFailureId} (or --item for its item) when a brief continues that work.\n`
+    )
   }
   process.stdout.write(`${plannedContextText(task)}\n`)
   printWorkerWait(task.origin)
@@ -801,6 +816,7 @@ async function main() {
         parentWorkerId: process.env.MANTA_WORKER_ID || undefined,
         body,
         interrupt: flags.has('interrupt'),
+        continueOf: flagText(flags, 'continue-of'),
         item: optionalItemNumber(flags)
       })
       print(result, (task) => printSendReceipt(workerId, task))

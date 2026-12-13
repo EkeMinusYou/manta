@@ -92,6 +92,12 @@
       "rule": "R1"
     },
     {
+      "file": "src/renderer/src/components/settings/ProjectSettings.tsx",
+      "match": "placeholder=\"/Users/you/src/other-project\"",
+      "reason": "Example filesystem path in the project secondary-path field (moved from App.tsx by #151). Paths are identifiers, not copy — same precedent as the project-path field entry.",
+      "rule": "R1"
+    },
+    {
       "file": "src/renderer/src/components/ProjectImportDialog.tsx",
       "match": "placeholder=\"/Users/you/src\"",
       "reason": "Example filesystem path in the import folder-path field (batch BV). Same precedent as the project-path field: paths are identifiers, not copy.",
@@ -105,13 +111,13 @@
     },
     {
       "rule": "R1",
-      "file": "src/renderer/src/App.tsx",
+      "file": "src/renderer/src/components/settings/HostSettingsPages.tsx",
       "match": "placeholder=\"http://proxy.example:8080\"",
       "reason": "Example proxy URL in the proxy field — a format example the user replaces, not UI copy."
     },
     {
       "rule": "R1",
-      "file": "src/renderer/src/App.tsx",
+      "file": "src/renderer/src/components/settings/HostSettingsPages.tsx",
       "match": "placeholder=\"localhost, 127.0.0.1\"",
       "reason": "Example host list in the proxy-bypass field — identifiers, not copy."
     },
@@ -200,7 +206,7 @@
       "reason": "Same restart-continuation prompt as above (schedules.ts) — prompt text for the resuming agent, not UI copy."
     },
     {
-      "file": "src/renderer/src/App.tsx",
+      "file": "src/renderer/src/components/panel/BotPanel.tsx",
       "match": "boardKey={props.group.id}",
       "reason": "boardKey is ItemsBoard's internal reset/identity key prop (batch AU) — it keys the board's effects and is never rendered as text.",
       "rule": "R5"

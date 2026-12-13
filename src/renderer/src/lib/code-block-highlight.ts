@@ -32,12 +32,34 @@
  * that renders MarkdownMessage. While a block is unsettled it shows
  * plain code (the caller's fallback), which stays readable and
  * copyable throughout.
+ *
+ * Input priority (#144): the quiet windows above are measured from
+ * the code's last change, but that is exactly when the owner starts
+ * typing the reply (#143: stream ends, keys every ~180ms, and the
+ * settled pass fired mid-typing). The gate therefore also defers
+ * both starting a flight and applying its result while the owner
+ * is actively entering text — keystrokes, beforeinput and IME
+ * composition tracked by `sharedUserInputActivity` — and resumes
+ * once input has been idle for CODE_HIGHLIGHT_INPUT_IDLE_MS. The
+ * conversion itself now runs in a Web Worker
+ * (syntax-highlight.ts), so the deferred application is the only
+ * UI-thread work left to schedule around typing, and long results
+ * are applied in line slices by the caller (planHighlightedChunks).
  */
 
 export const CODE_HIGHLIGHT_QUIET_MS = 300
 export const CODE_HIGHLIGHT_CHANGED_QUIET_MS = 1000
 export const CODE_HIGHLIGHT_CACHE_MAX_ENTRIES = 48
 export const CODE_HIGHLIGHT_CACHE_MAX_BYTES = 8 * 1024 * 1024
+/**
+ * Input is "active" from the last keystroke / beforeinput /
+ * composition activity until this much quiet has passed (and for
+ * the whole IME composition, however long). Flights neither start
+ * nor apply while active; a settled block waits for real idle.
+ */
+export const CODE_HIGHLIGHT_INPUT_IDLE_MS = 600
+/** Poll cadence for a gate deferred by active input. */
+export const CODE_HIGHLIGHT_INPUT_RECHECK_MS = 120
 
 export type CodeHighlightFn = (code: string, lang: string) => Promise<string>
 
@@ -50,6 +72,109 @@ const defaultTimers: CodeHighlightTimers = {
   setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimeout: (handle) =>
     globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>)
+}
+
+/** What the gate asks before starting a flight or applying a result. */
+export interface CodeHighlightInputActivity {
+  isActive(): boolean
+}
+
+export interface UserInputActivityTracker extends CodeHighlightInputActivity {
+  /** A keydown; lone modifier presses do not count as entering text. */
+  noteKeydown(key?: string): void
+  noteBeforeInput(): void
+  noteCompositionStart(): void
+  noteCompositionEnd(): void
+}
+
+const MODIFIER_ONLY_KEYS = new Set([
+  'Control',
+  'Meta',
+  'Shift',
+  'Alt',
+  'CapsLock'
+])
+
+/**
+ * Pure activity tracker (clock injectable for tests): active while
+ * an IME composition is open, or within `idleMs` of the last
+ * keystroke / beforeinput / composition event.
+ */
+export function createUserInputActivityTracker(options?: {
+  idleMs?: number
+  now?: () => number
+}): UserInputActivityTracker {
+  const idleMs = options?.idleMs ?? CODE_HIGHLIGHT_INPUT_IDLE_MS
+  const now = options?.now ?? (() => Date.now())
+  let lastActivityAt: number | null = null
+  let composing = false
+  const note = (): void => {
+    lastActivityAt = now()
+  }
+  return {
+    isActive() {
+      if (composing) return true
+      return lastActivityAt !== null && now() - lastActivityAt < idleMs
+    },
+    noteKeydown(key) {
+      if (key !== undefined && MODIFIER_ONLY_KEYS.has(key)) return
+      note()
+    },
+    noteBeforeInput() {
+      note()
+    },
+    noteCompositionStart() {
+      composing = true
+      note()
+    },
+    noteCompositionEnd() {
+      composing = false
+      note()
+    }
+  }
+}
+
+let sharedTracker: UserInputActivityTracker | null = null
+let sharedTrackerInstalled = false
+
+/**
+ * The app-wide tracker the gates (and the caller's chunked
+ * application) consult. Document listeners are installed exactly
+ * once, on first use: keydown and beforeinput in the capture
+ * phase (noted before any composer handler runs), plus
+ * compositionstart/end so IME conversion blocks settling for its
+ * whole duration. Outside a DOM (Node tests) it simply never
+ * becomes active unless noted by hand.
+ */
+export function sharedUserInputActivity(): UserInputActivityTracker {
+  sharedTracker ??= createUserInputActivityTracker()
+  if (!sharedTrackerInstalled) {
+    sharedTrackerInstalled = true
+    const doc = (globalThis as { document?: Document }).document
+    if (doc && typeof doc.addEventListener === 'function') {
+      const tracker = sharedTracker
+      doc.addEventListener(
+        'keydown',
+        (event) => tracker.noteKeydown((event as KeyboardEvent).key),
+        { capture: true, passive: true }
+      )
+      doc.addEventListener('beforeinput', () => tracker.noteBeforeInput(), {
+        capture: true,
+        passive: true
+      })
+      doc.addEventListener(
+        'compositionstart',
+        () => tracker.noteCompositionStart(),
+        { capture: true, passive: true }
+      )
+      doc.addEventListener(
+        'compositionend',
+        () => tracker.noteCompositionEnd(),
+        { capture: true, passive: true }
+      )
+    }
+  }
+  return sharedTracker
 }
 
 /** Finished HTML by `lang\ncode`, shared across blocks and remounts. */
@@ -148,6 +273,14 @@ export interface CodeHighlightGateOptions {
   quietMs?: number
   /** Quiet window once a block's code has changed (still generating). */
   changedQuietMs?: number
+  /**
+   * Owner text-entry activity; while active, flights do not start
+   * and finished results (including cache hits) are not applied.
+   * Defaults to the shared document tracker.
+   */
+  inputActivity?: CodeHighlightInputActivity
+  /** Recheck cadence while deferred by active input. */
+  inputRecheckMs?: number
   timers?: CodeHighlightTimers
   cache?: Map<string, string>
   cacheMaxEntries?: number
@@ -176,6 +309,9 @@ export function createCodeHighlightGate(
   const cache = options.cache ?? sharedCache
   const maxEntries = options.cacheMaxEntries ?? CODE_HIGHLIGHT_CACHE_MAX_ENTRIES
   const maxBytes = options.cacheMaxBytes ?? CODE_HIGHLIGHT_CACHE_MAX_BYTES
+  const inputActivity = options.inputActivity ?? sharedUserInputActivity()
+  const inputRecheckMs =
+    options.inputRecheckMs ?? CODE_HIGHLIGHT_INPUT_RECHECK_MS
 
   let disposed = false
   let latestKey: string | null = null
@@ -189,12 +325,36 @@ export function createCodeHighlightGate(
   let shownKey: string | null = null
   let queuedWaiter: FlightWaiter | null = null
   let holdsFlight = false
+  let inputTimer: unknown = null
+  /** Finished HTML waiting for an idle moment before it is shown. */
+  let pendingShow: { key: string; generation: number; html: string } | null =
+    null
 
   const clearTimer = (): void => {
     if (timer !== null) {
       timers.clearTimeout(timer)
       timer = null
     }
+  }
+
+  const inputActiveNow = (): boolean => {
+    try {
+      return inputActivity.isActive()
+    } catch {
+      return false
+    }
+  }
+
+  const clearInputTimer = (): void => {
+    if (inputTimer !== null) {
+      timers.clearTimeout(inputTimer)
+      inputTimer = null
+    }
+  }
+
+  const armInputRecheck = (): void => {
+    if (disposed || inputTimer !== null) return
+    inputTimer = timers.setTimeout(onInputRecheck, inputRecheckMs)
   }
 
   const showPlain = (): void => {
@@ -223,8 +383,41 @@ export function createCodeHighlightGate(
     timer = timers.setTimeout(onQuiet, wait)
   }
 
+  function applyPendingShow(): void {
+    const pending = pendingShow
+    if (!pending) return
+    if (pending.generation !== generation || pending.key !== latestKey) {
+      pendingShow = null
+      return
+    }
+    if (inputActiveNow()) {
+      armInputRecheck()
+      return
+    }
+    pendingShow = null
+    if (shownKey !== pending.key) show(pending.key, pending.html)
+  }
+
+  function onInputRecheck(): void {
+    inputTimer = null
+    if (disposed) return
+    if (pendingShow !== null) {
+      applyPendingShow()
+      return
+    }
+    requestFlight()
+  }
+
   const beginFlight = (): void => {
     if (disposed || latestKey === null || latestLang === null) {
+      releaseFlight()
+      return
+    }
+    // The global pump may start this flight after the owner resumed
+    // typing since queueing; hand the flight back and retry at idle
+    // instead of converting (or applying a cache hit) under the keys.
+    if (inputActiveNow()) {
+      armInputRecheck()
       releaseFlight()
       return
     }
@@ -250,7 +443,16 @@ export function createCodeHighlightGate(
       }
       // Failure for the latest code stays plain; only a distinct
       // later update retries (via its own quiet window).
-      if (html) show(key, html)
+      if (html) {
+        // Typing resumed while the flight ran: the HTML is already
+        // cached, but applying it waits for an idle moment.
+        if (inputActiveNow()) {
+          pendingShow = { key, generation: flightGeneration, html }
+          armInputRecheck()
+          return
+        }
+        show(key, html)
+      }
     }
     let flight: Promise<string>
     try {
@@ -264,6 +466,10 @@ export function createCodeHighlightGate(
   const requestFlight = (): void => {
     if (disposed || inFlightKey !== null || queuedWaiter !== null) return
     if (!quietElapsed || latestKey === null || latestLang === null) return
+    if (inputActiveNow()) {
+      armInputRecheck()
+      return
+    }
     const hit = cacheRead(cache, latestKey)
     if (hit !== undefined) {
       if (shownKey !== latestKey) show(latestKey, hit)
@@ -298,6 +504,8 @@ export function createCodeHighlightGate(
       const key = code && lang ? cacheKey(code, lang) : null
       if (key === latestKey) return
       generation++
+      // A deferred application belonged to the superseded code.
+      pendingShow = null
       if (key !== null) sightings++
       latestKey = key
       latestCode = code
@@ -312,6 +520,11 @@ export function createCodeHighlightGate(
       if (hit !== undefined) {
         clearTimer()
         quietElapsed = true
+        if (inputActiveNow()) {
+          pendingShow = { key, generation, html: hit }
+          armInputRecheck()
+          return
+        }
         show(key, hit)
         return
       }
@@ -321,6 +534,8 @@ export function createCodeHighlightGate(
     dispose() {
       disposed = true
       clearTimer()
+      clearInputTimer()
+      pendingShow = null
       if (queuedWaiter !== null) {
         queuedWaiter.cancelled = true
         queuedWaiter = null
