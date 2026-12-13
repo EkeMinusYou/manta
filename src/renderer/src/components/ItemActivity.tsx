@@ -112,7 +112,7 @@ function ImageTile({
   return (
     <div
       ref={tile}
-      className="flex min-w-0 max-w-full flex-col gap-0.5 text-[11px] text-muted-foreground"
+      className="flex min-w-0 max-w-full flex-col gap-0.5 text-2xs text-muted-foreground"
     >
       {src ? (
         <Dialog>
@@ -262,7 +262,7 @@ export const ItemActivity = memo(function ItemActivity({
                   </span>
                 )}
                 <time
-                  className="ml-auto max-w-[40%] shrink-0 text-right text-[11px] text-muted-foreground"
+                  className="ml-auto max-w-[40%] shrink-0 text-right text-2xs text-muted-foreground"
                   title={new Date(row.at).toLocaleString()}
                 >
                   {itemTime(row.at)}

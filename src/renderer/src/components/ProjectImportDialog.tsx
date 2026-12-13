@@ -227,16 +227,16 @@ export function ProjectImportDialog(props: {
                   <input
                     ref={selectAllRef}
                     type="checkbox"
-                    className="size-3.5"
+                    className="size-4 shrink-0 accent-foreground"
                     checked={allSelected}
                     disabled={selectable.length === 0 || importing}
                     onChange={toggleAll}
                     aria-label={allSelected ? t('選択を解除') : t('すべて選択')}
                   />
-                  <span className="min-w-0 truncate text-[12.5px] font-semibold text-foreground">
+                  <span className="min-w-0 truncate text-[13px] font-semibold text-foreground">
                     {allSelected ? t('選択を解除') : t('すべて選択')}
                   </span>
-                  <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
+                  <span className="ml-auto shrink-0 text-2xs text-muted-foreground">
                     {t('{total} 件中 {selected} 件を選択', {
                       total: selectable.length,
                       selected: selected.size
@@ -254,7 +254,7 @@ export function ProjectImportDialog(props: {
                       >
                         <input
                           type="checkbox"
-                          className="size-3.5 shrink-0"
+                          className="size-4 shrink-0 accent-foreground"
                           checked={
                             candidate.alreadyRegistered
                               ? false
@@ -280,11 +280,11 @@ export function ProjectImportDialog(props: {
                           {candidate.path}
                         </span>
                         {candidate.alreadyRegistered ? (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                          <span className="shrink-0 text-2xs text-muted-foreground">
                             {t('登録済み')}
                           </span>
                         ) : (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                          <span className="shrink-0 text-2xs text-muted-foreground">
                             {candidate.suggestedName}
                           </span>
                         )}
@@ -295,7 +295,7 @@ export function ProjectImportDialog(props: {
               </div>
             )}
             {scan?.truncated && (
-              <div className="text-[11px] text-muted-foreground">
+              <div className="text-2xs text-muted-foreground">
                 <p>{t('一部のスキャン結果のみ表示しています')}</p>
                 <p>
                   {t('スキャンは {depth} 階層まで、最大 {repos} 件で止まります。', {

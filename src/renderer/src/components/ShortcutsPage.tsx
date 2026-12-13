@@ -48,7 +48,7 @@ function ShortcutKeyCombo(props: { binding: string }): React.JSX.Element {
       {parts.map((part, index) => (
         <kbd
           key={index}
-          className="flex h-5 min-w-5 items-center justify-center rounded border border-border bg-muted px-1 text-[10px] font-medium text-muted-foreground"
+          className="flex h-5 min-w-5 items-center justify-center rounded border border-border bg-muted px-1 text-3xs font-medium text-muted-foreground"
         >
           {part}
         </kbd>
@@ -635,7 +635,7 @@ export function ShortcutsPage(): React.JSX.Element {
               <label htmlFor="shortcut-filter-search" className="text-xs font-medium">
                 {t('ショートカットを検索')}
               </label>
-              <span className="text-[11px] text-muted-foreground">
+              <span className="text-2xs text-muted-foreground">
                 {visibleRows.length}/{rows.length}
               </span>
             </div>
@@ -663,7 +663,7 @@ export function ShortcutsPage(): React.JSX.Element {
             </div>
           </div>
           <nav aria-label={t('ショートカットの状態フィルター')} className="shrink-0 space-y-2">
-            <p className="text-[11px] font-semibold tracking-[0.05em] text-muted-foreground uppercase">
+            <p className="text-2xs font-semibold tracking-[0.05em] text-muted-foreground uppercase">
               {t('状態')}
             </p>
             <div className="grid gap-1">
@@ -680,7 +680,7 @@ export function ShortcutsPage(): React.JSX.Element {
                   )}
                 >
                   <span className="truncate">{option.label}</span>
-                  <span className="text-[11px] tabular-nums opacity-80">
+                  <span className="text-2xs tabular-nums opacity-80">
                     {filterCounts[option.id]}
                   </span>
                 </button>
