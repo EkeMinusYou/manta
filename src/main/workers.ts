@@ -1075,17 +1075,30 @@ function writeInstance(worker: WorkerInstance): void {
   writeJsonFileAtomic(workerPath(worker.botName, worker.id), worker)
 }
 
-function listInstanceRecords(botName: string): WorkerInstance[] {
+/**
+ * One pass over a bot's instance files (#154): the readable workers
+ * (oldest first, exactly as `listInstanceRecords` returned them) plus
+ * the corrupt files' ids in directory order, so `listWorkers` can
+ * surface its corrupt markers without a second read of every file.
+ */
+function listInstanceScan(botName: string): { workers: WorkerInstance[]; corruptIds: string[] } {
   const dir = workersDir(botName)
-  if (!existsSync(dir)) return []
+  if (!existsSync(dir)) return { workers: [], corruptIds: [] }
   const workers: WorkerInstance[] = []
+  const corruptIds: string[] = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-    const worker = readInstance(botName, entry.name.slice(0, -'.json'.length))
-    if (worker) workers.push(worker)
+    const id = entry.name.slice(0, -'.json'.length)
+    const state = workerInstanceState(botName, id)
+    if (state.state === 'ok') workers.push(state.value)
+    else if (state.state === 'corrupt') corruptIds.push(id)
   }
   workers.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  return workers
+  return { workers, corruptIds }
+}
+
+function listInstanceRecords(botName: string): WorkerInstance[] {
+  return listInstanceScan(botName).workers
 }
 
 function toSummary(record: DispatchRecord): DispatchSummary {
@@ -2991,9 +3004,11 @@ export class WorkerManager {
   // -----------------------------------------------------------------
 
   /** A worker's pending gate (including a held first task), when one is parked on it. */
-  private pendingGateFor(botName: string, workerId: string): DecisionGate | null {
+  private pendingGateFor(
+    botName: string, workerId: string, gates?: readonly DecisionGate[]
+  ): DecisionGate | null {
     return (
-      listGateRecords(botName).find(
+      (gates ?? listGateRecords(botName)).find(
         (gate) =>
           gate.workerId === workerId && gate.status === 'pending'
       ) ?? null
@@ -3012,10 +3027,12 @@ export class WorkerManager {
     )
   }
 
-  private decisions(bot: BotDefinition, worker: WorkerInstance): DecisionGate[] {
+  private decisions(
+    bot: BotDefinition, worker: WorkerInstance, gates?: readonly DecisionGate[]
+  ): DecisionGate[] {
     if (!worker.latestTaskId || worker.stopped || worker.status === 'discarded' ||
         worker.botId !== bot.id || worker.worktreeCleanedAt) return []
-    return listGateRecords(bot.name).filter(gate =>
+    return (gates ?? listGateRecords(bot.name)).filter(gate =>
       gate.botId === bot.id && gate.workerId === worker.id && gate.taskId === worker.latestTaskId &&
       !gate.pendingTask && gate.status === 'resolved' && gate.resolution &&
       !gate.consumedAt && !gate.deliveryTaskId)
@@ -5801,8 +5818,24 @@ export class WorkerManager {
         await this.stopWorker(botName, task.workerId)
       }
     }
-    // Use normal stale-run settlement and corrupt markers on a missed event.
-    return this.listDispatches(botName).find((task) => task.id === id) ?? null
+    // Missed event (#154): reference the one record instead of scanning
+    // the bot's whole history through listDispatches. The target's own
+    // stale settlement and corrupt marker keep their exact listing
+    // shapes; settling OTHER stale records stays with the listing
+    // paths, which settle them on their next call as before.
+    const state = dispatchRecordState(botName, id)
+    if (state.state === 'missing') return null
+    if (state.state === 'corrupt') return corruptDispatchSummary(botName, id)
+    const record = state.value
+    const owner = getBot(botName)
+    const matches = record.botId
+      ? owner !== null && record.botId === owner.id
+      : record.botName === botName
+    if (!matches) return null
+    if (record.status === 'running' && !this.liveRuns.has(this.key(botName, record.id))) {
+      this.settleStaleTask(botName, record, { wakeBot: true, bot: owner })
+    }
+    return toSummary(record)
   }
 
   /** Stop a worker: interrupt its live task, if any, and close it. */
@@ -5947,6 +5980,36 @@ export class WorkerManager {
     return this.toWorkerSummary(worker)
   }
 
+  /**
+   * One consistent read of a bot's dispatch records, grouped for the
+   * listing path (#154): every record oldest-first, the same records
+   * bucketed by worker, and every `retryOf` target in the bot (the set
+   * `taskRecordsOf` used to rebuild per worker — it only ever depended
+   * on the bot's records, never on the worker). This shape is the seam
+   * #157's index-backed store replaces: the summary and permission
+   * judgements below consume only this snapshot (and the shared gate
+   * list), never the file layout, so an indexed implementation can
+   * feed the same shape without touching them.
+   */
+  private dispatchSnapshot(botName: string, prefetched?: readonly DispatchRecord[]): {
+    all: DispatchRecord[]
+    byWorker: Map<string, DispatchRecord[]>
+    retryOfTargets: Set<string>
+  } {
+    const all = prefetched ? [...prefetched] : this.allTaskRecordsOf(botName)
+    all.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    const byWorker = new Map<string, DispatchRecord[]>()
+    const retryOfTargets = new Set<string>()
+    for (const record of all) {
+      if (record.retryOf) retryOfTargets.add(record.retryOf)
+      if (!record.workerId) continue
+      const bucket = byWorker.get(record.workerId)
+      if (bucket) bucket.push(record)
+      else byWorker.set(record.workerId, [record])
+    }
+    return { all, byWorker, retryOfTargets }
+  }
+
   /** All task records that ran on one worker, oldest first. */
   private taskRecordsOf(botName: string, workerId: string, retries?: Set<string>): DispatchRecord[] {
     const dir = dispatchesDir(botName)
@@ -5993,7 +6056,9 @@ export class WorkerManager {
    * `facts: null` means closure cannot be proved (ledger
    * unreadable or empty); the judgement then keeps the failure.
    */
-  private failureLineagePrepared(bot: BotDefinition): {
+  private failureLineagePrepared(
+    bot: BotDefinition, records?: readonly DispatchRecord[]
+  ): {
     index: FailureLineageIndex
     facts: FailureItemFact[] | null
   } {
@@ -6006,7 +6071,7 @@ export class WorkerManager {
     const facts = items?.length ? items.map((item) => ({
       status: item.status, question: item.question, links: item.links
     })) : null
-    return { index: failureLineageIndex(this.allTaskRecordsOf(bot.name)), facts }
+    return { index: failureLineageIndex(records ?? this.allTaskRecordsOf(bot.name)), facts }
   }
 
   private failureClosedByLinkedItem(
@@ -6045,13 +6110,15 @@ export class WorkerManager {
    * caller falls back to the worker's own id and the Git scope
    * verification refuses the tree as before.
    */
-  private workerTreeId(bot: BotDefinition, worker: WorkerInstance): string | undefined {
+  private workerTreeId(
+    bot: BotDefinition, worker: WorkerInstance, tasks?: readonly DispatchRecord[]
+  ): string | undefined {
     if (worker.effectivePlacement !== 'worktree' || !worker.branch || !worker.workdir) return undefined
     const treeId = basename(worker.workdir)
     if (treeId === worker.id || !/^wk-\d{14}-[0-9a-f]{4}$/.test(treeId) ||
         basename(worker.branch) !== treeId) return undefined
     const seen = new Set<string>()
-    const stack = this.taskRecordsOf(bot.name, worker.id).filter((task) => task.retryOf)
+    const stack = (tasks ?? this.taskRecordsOf(bot.name, worker.id)).filter((task) => task.retryOf)
     while (stack.length > 0) {
       const child = stack.pop()!
       if (seen.has(child.id)) continue
@@ -6077,13 +6144,15 @@ export class WorkerManager {
    * before any task record exists, so it adds no new failure;
    * the full Git verification still runs at scope use.
    */
-  private dedicatedTreeIrreconcilable(bot: BotDefinition, worker: WorkerInstance): boolean {
+  private dedicatedTreeIrreconcilable(
+    bot: BotDefinition, worker: WorkerInstance, tasks?: readonly DispatchRecord[]
+  ): boolean {
     if (worker.effectivePlacement !== 'worktree' || !worker.branch || !worker.workdir) return false
     const treeId = basename(worker.workdir)
     if (!/^wk-\d{14}-[0-9a-f]{4}$/.test(treeId)) return false
     if (basename(worker.branch) !== treeId) return true
     if (treeId === worker.id) return worker.branch !== `manta/${bot.folder}/${treeId}`
-    const proven = this.workerTreeId(bot, worker)
+    const proven = this.workerTreeId(bot, worker, tasks)
     if (!proven) return true
     const root = worker.repoRoot ?? worker.projectPath
     return !root ||
@@ -6101,7 +6170,8 @@ export class WorkerManager {
   private resumableFailure(bot: BotDefinition, worker: WorkerInstance, history?: {
     tasks: DispatchRecord[]
     retries: Set<string>
-  }, prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null }): DispatchRecord | undefined {
+  }, prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null },
+  gates?: readonly DecisionGate[]): DispatchRecord | undefined {
     if (worker.botId !== bot.id || worker.stopped || worker.worktreeCleanedAt ||
         worker.queuedBriefs?.length || (worker.status !== 'closed' && worker.status !== 'idle')) return
     const retries = history?.retries ?? new Set<string>()
@@ -6115,23 +6185,36 @@ export class WorkerManager {
         last.workerName !== worker.workerName || last.agent !== worker.agent || last.account !== worker.account ||
         last.projectPath !== worker.projectPath || last.workdir !== worker.workdir ||
         last.effectivePlacement !== worker.effectivePlacement || last.branch !== worker.branch ||
-        this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) return
+        this.pendingGateFor(bot.name, worker.id, gates) ||
+        this.decisions(bot, worker, gates).length) return
     // #133: a failure of a completed/canceled item (linked directly
     // or through the retry chain) and a failure on an irreconcilable
     // dedicated tree are history, not resume candidates. Records
     // and history cards are untouched either way.
-    if (this.dedicatedTreeIrreconcilable(bot, worker)) return
+    if (this.dedicatedTreeIrreconcilable(bot, worker, tasks)) return
     if (this.failureClosedByLinkedItem(bot, last, prepared)) return
     return last
   }
 
   private toWorkerSummary(
     worker: WorkerInstance, owner?: BotDefinition | null,
-    prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null }
+    prepared?: { index: FailureLineageIndex; facts: FailureItemFact[] | null },
+    // #154: the listing path's shared one-read snapshot (this worker's
+    // tasks, the bot-wide retry targets, the bot's gates, and the bound
+    // project resolved at most once). Omitted by single-worker callers,
+    // which keep the per-worker reads above.
+    snapshot?: {
+      tasks: DispatchRecord[]
+      retries: Set<string>
+      gates: readonly DecisionGate[]
+      bound?: { settled: boolean; value: ProjectRef | null }
+    }
   ): WorkerSummary {
-    const retries = new Set<string>()
-    const tasks = this.taskRecordsOf(worker.botName, worker.id, retries)
-    const resumableTaskId = owner ? this.resumableFailure(owner, worker, { tasks, retries }, prepared)?.id : undefined
+    const retries = snapshot?.retries ?? new Set<string>()
+    const tasks = snapshot?.tasks ?? this.taskRecordsOf(worker.botName, worker.id, retries)
+    const resumableTaskId = owner
+      ? this.resumableFailure(owner, worker, { tasks, retries }, prepared, snapshot?.gates)?.id
+      : undefined
     const last = tasks[tasks.length - 1]
     const run = last?.status === 'running' ? this.liveRuns.get(this.key(worker.botName, last.id)) : undefined
     let approvalMode: WorkerSummary['approvalMode'] = run?.agent === 'codex' ? {
@@ -6145,7 +6228,7 @@ export class WorkerManager {
     }
     return {
       ...worker,
-      reuse: this.reuseInfo(worker, owner, last),
+      reuse: this.reuseInfo(worker, owner, last, snapshot?.gates, tasks, snapshot?.bound),
       resumableTaskId,
       approvalMode,
       ...(last ? { lastTask: toSummary(last) } : {})
@@ -6166,7 +6249,10 @@ export class WorkerManager {
   private reuseInfo(
     worker: WorkerInstance,
     owner: BotDefinition | null | undefined,
-    last?: DispatchRecord
+    last?: DispatchRecord,
+    gates?: readonly DecisionGate[],
+    tasks?: readonly DispatchRecord[],
+    boundCache?: { settled: boolean; value: ProjectRef | null }
   ): WorkerReuseInfo {
     const startNew = 'manta orchestration worker-start --spec "<brief>"'
     const planned: WorkerReuseInfo['sessionContext'] = worker.sessionId
@@ -6203,7 +6289,7 @@ export class WorkerManager {
           : undefined
       }
     }
-    const gate = this.pendingGateFor(worker.botName, worker.id)
+    const gate = this.pendingGateFor(worker.botName, worker.id, gates)
     if (gate) {
       return {
         state: 'gate-blocked',
@@ -6214,7 +6300,13 @@ export class WorkerManager {
       }
     }
     if (owner && worker.projectPath) {
-      const bound = resolveBoundProject(owner)
+      // #154: the listing resolves the bound project once for the whole
+      // pass; single-worker callers (no cache) resolve it here as before.
+      if (boundCache && !boundCache.settled) {
+        boundCache.value = resolveBoundProject(owner)
+        boundCache.settled = true
+      }
+      const bound = boundCache?.settled ? boundCache.value : resolveBoundProject(owner)
       if (!bound) {
         return {
           state: 'unavailable',
@@ -6248,7 +6340,7 @@ export class WorkerManager {
     // record is not reusable — say so here (send refuses the same
     // way before creating any task) instead of offering a reuse
     // that can only fail in Git scope verification.
-    if (owner && this.dedicatedTreeIrreconcilable(owner, worker)) {
+    if (owner && this.dedicatedTreeIrreconcilable(owner, worker, tasks)) {
       return {
         state: 'unavailable',
         reusable: false,
@@ -6276,15 +6368,25 @@ export class WorkerManager {
    * records are: the worker reads idle/closed, never running forever.
    */
   listWorkers(botName: string): WorkerSummary[] {
-    this.settleStaleTasks(botName)
+    // #154: settle first (its read is collected), then group that one
+    // read by worker instead of rescanning every dispatch record per
+    // worker. A drained queued brief begins a new task synchronously,
+    // so only then does the grouping re-read — the summaries below see
+    // exactly the records the per-worker scans used to see.
+    const collected: DispatchRecord[] = []
+    const drained = this.settleStaleTasks(botName, collected)
     const owner = getBot(botName)
-    const instances = listInstanceRecords(botName)
+    const { workers: instances, corruptIds } = listInstanceScan(botName)
+    const snapshot = this.dispatchSnapshot(botName, drained ? undefined : collected)
+    const gates = instances.length ? listGateRecords(botName) : []
+    const boundCache: { settled: boolean; value: ProjectRef | null } = { settled: false, value: null }
     // #133: the closed-item lineage facts are computed once for
     // the whole listing (only when a closed/idle worker could be
     // a resume candidate) instead of rescanning every dispatch
-    // record and the item ledger per failed worker.
+    // record and the item ledger per failed worker. #154: the
+    // prepared index now reuses the listing's own snapshot read.
     const prepared = owner && instances.some((w) => w.status === 'closed' || w.status === 'idle')
-      ? this.failureLineagePrepared(owner)
+      ? this.failureLineagePrepared(owner, snapshot.all)
       : undefined
     const summaries: WorkerSummary[] = []
     for (const worker of instances) {
@@ -6293,19 +6395,17 @@ export class WorkerManager {
         worker.status = worker.oneShot ? 'closed' : 'idle'
         writeInstance(worker)
       }
-      summaries.push(this.toWorkerSummary(worker, owner, prepared))
+      summaries.push(this.toWorkerSummary(worker, owner, prepared, {
+        tasks: snapshot.byWorker.get(worker.id) ?? [],
+        retries: snapshot.retryOfTargets,
+        gates,
+        bound: boundCache
+      }))
     }
     // Corrupt instance files surface as closed markers, like corrupt
     // dispatch records do in listDispatches — never silently dropped.
-    const dir = workersDir(botName)
-    if (existsSync(dir)) {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-        const id = entry.name.slice(0, -'.json'.length)
-        if (workerInstanceState(botName, id).state === 'corrupt') {
-          summaries.push(corruptWorkerSummary(botName, id))
-        }
-      }
+    for (const id of corruptIds) {
+      summaries.push(corruptWorkerSummary(botName, id))
     }
     return summaries
   }
@@ -6324,19 +6424,36 @@ export class WorkerManager {
 
   /** Read one worker back with its whole task history (worker-read). */
   readWorker(botName: string, workerId: string): WorkerReadResult {
-    this.settleStaleTasks(botName)
+    // #154: share the settle pass's one read with both the history
+    // below and the summary (which used to rescan separately), unless
+    // a drained brief began a task in between — then re-read once.
+    const collected: DispatchRecord[] = []
+    const drained = this.settleStaleTasks(botName, collected)
     const worker = readInstance(botName, workerId)
     if (!worker) throw new Error(`Unknown worker: ${workerId}`)
     if (worker.status === 'running' && !this.liveTaskOf(botName, worker)) {
       worker.status = worker.oneShot ? 'closed' : 'idle'
       writeInstance(worker)
     }
-    const tasks = this.taskRecordsOf(botName, workerId).map(toSummary)
+    const retries = new Set<string>()
+    let taskRecords: DispatchRecord[]
+    if (drained) {
+      taskRecords = this.taskRecordsOf(botName, workerId, retries)
+    } else {
+      const snapshot = this.dispatchSnapshot(botName, collected)
+      taskRecords = snapshot.byWorker.get(workerId) ?? []
+      for (const target of snapshot.retryOfTargets) retries.add(target)
+    }
+    const tasks = taskRecords.map(toSummary)
     // The summary carries the same reuse judgement worker-list
     // shows (#116), so worker-read cannot disagree with the list
     // about whether a follow-up send would be refused.
     return {
-      worker: this.toWorkerSummary(worker, getBot(botName)),
+      worker: this.toWorkerSummary(worker, getBot(botName), undefined, {
+        tasks: taskRecords,
+        retries,
+        gates: listGateRecords(botName)
+      }),
       tasks
     }
   }
@@ -6397,23 +6514,35 @@ export class WorkerManager {
    * not running: an app restart interrupted them, so they fail once,
    * in place, instead of showing a worker running forever.
    */
-  private settleStaleTasks(botName: string): void {
+  /**
+   * Settle stale runs (above). When `collect` is given it receives every
+   * record this pass read — the settled ones included, mutated in place
+   * by their settle — so a listing can group that same single read
+   * instead of rescanning (#154). Returns true when a queued brief was
+   * drained: draining synchronously begins a new task (new record
+   * file), so collected records are then stale and the caller must
+   * re-read rather than group them.
+   */
+  private settleStaleTasks(botName: string, collect?: DispatchRecord[]): boolean {
     const dir = dispatchesDir(botName)
-    if (!existsSync(dir)) return
+    if (!existsSync(dir)) return false
     const bot = getBot(botName)
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
       if (!record) continue
+      collect?.push(record)
       if (record.status !== 'running') continue
       if (this.liveRuns.has(this.key(botName, record.id))) continue
       this.settleStaleTask(botName, record, { wakeBot: true, bot })
     }
     // A stale settle can free a worker whose owner briefs were
     // queued behind the lost run (batch AF): start the head brief.
+    let drained = false
     if (bot) {
       for (const worker of listInstanceRecords(botName)) {
         if (worker.queuedBriefs?.length) {
+          drained = true
           try {
             this.drainQueuedBriefs(bot, worker.id)
           } catch {
@@ -6422,6 +6551,7 @@ export class WorkerManager {
         }
       }
     }
+    return drained
   }
 
   /**
