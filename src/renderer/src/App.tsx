@@ -343,7 +343,7 @@ import {
   type AutomationListFilterState
 } from '@shared/automations-view'
 import { Button } from '@renderer/components/ui/button'
-import { useScreenScroll } from './use-screen-scroll'
+import { pinScreenScrollToBottom, useScreenScroll } from './use-screen-scroll'
 import { isEditableTarget } from '@renderer/lib/keyboard/editable-target'
 import { textFieldClaimsCtrlChord } from '@renderer/lib/keyboard/text-input-shortcut-policy'
 import {
@@ -15824,6 +15824,13 @@ function workerTaskSender(task: DispatchSummary): 'owner' | 'bot' | 'worker' {
  */
 function WorkerView(props: {
   scrollKey: string
+  /**
+   * Bumped by every (re)selection of this worker (openWorker). A
+   * switch remounts this view and attach follows the tail via the
+   * pinned screen position; re-selecting the worker already open
+   * does not remount, so the bump is what jumps it to the tail.
+   */
+  revealNonce: number
   bot: BotSummary
   /** The worker summary from the bot's list (null until it lands). */
   worker: WorkerSummary | null
@@ -15857,7 +15864,13 @@ function WorkerView(props: {
   const { liveComposition, compositionHandlers } = useComposerComposition(setComposing, setDraft)
   const backdropInnerRef = useRef<HTMLDivElement | null>(null)
   const behavior = useContext(ChatBehaviorContext)
-  const { attach } = useScreenScroll(`worker:${props.scrollKey}`, true)
+  const { attach, scrollToBottom } = useScreenScroll(`worker:${props.scrollKey}`, true)
+  const seenRevealNonceRef = useRef(props.revealNonce)
+  useLayoutEffect(() => {
+    if (seenRevealNonceRef.current === props.revealNonce) return
+    seenRevealNonceRef.current = props.revealNonce
+    scrollToBottom()
+  }, [props.revealNonce, scrollToBottom])
   const read = props.read
   const worker = read?.worker ?? props.worker
   const discarded = worker?.status === 'discarded'
@@ -20486,6 +20499,13 @@ export default function App(): React.JSX.Element {
   const [workerReadErrors, setWorkerReadErrors] = useState<Record<string, boolean>>({})
   /** The worker conversation open in the main column, per bot (batch AF). */
   const [activeWorkerId, setActiveWorkerId] = useState<Record<string, string | null>>({})
+  /**
+   * Per-worker selection counters (keyed `bot\nworkerId`): bumped by
+   * every openWorker so re-selecting the already-open worker still
+   * reveals its tail (#88 reopened; Orca resets following on a
+   * transcript-key swap, and a same-key re-select needs the bump).
+   */
+  const [workerRevealNonce, setWorkerRevealNonce] = useState<Record<string, number>>({})
   /** Which worker reads have been requested (live events refresh only those). */
   const workerReadLoadedRef = useRef<Set<string>>(new Set())
   /** Bot item boards per bot, for the panel's item board. */
@@ -22590,6 +22610,14 @@ export default function App(): React.JSX.Element {
         return prev[key] ? { ...prev, [key]: false } : prev
       })
       const key = `${botName}\n${workerId}`
+      // Selecting (or re-selecting) a worker from the sidebar lands
+      // at its latest message (#88 reopened): pin the saved screen
+      // position for the remount a switch causes, and bump the
+      // reveal nonce for the already-open case that never remounts.
+      // The pin is read once at attach; a later manual scroll up
+      // detaches again, so new arrivals never pull the reader back.
+      pinScreenScrollToBottom(`worker:${key}`)
+      setWorkerRevealNonce((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }))
       if (workerReadLoadedRef.current.has(key)) return
       workerReadLoadedRef.current.add(key)
       void window.manta
@@ -30595,6 +30623,7 @@ export default function App(): React.JSX.Element {
             <WorkerView
               key={currentWorkerKey}
               scrollKey={currentWorkerKey}
+              revealNonce={workerRevealNonce[currentWorkerKey] ?? 0}
               bot={current}
               draft={draftFor(botDraftKey(current.name, { kind: 'worker', id: currentWorkerId }))}
               onDraftChange={(value) =>

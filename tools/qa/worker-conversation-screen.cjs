@@ -46,6 +46,15 @@ function mocks() {
     }))
     handlers.onWorkerEvent({botName:bot.name,dispatch:structuredClone(dispatch)})
   }
+  window.growWorker = () => {
+    const dispatch = tasks.find(t=>t.workerId==='w2')
+    const from = window.historyForWorker.length
+    for (let i=from;i<from+10;i++) window.historyForWorker.push({
+      ...dispatch,id:'history-'+i,status:'done',task:'確認項目 '+(i+1),
+      resultText:'ワーカー会話の表示を確認しました。'
+    })
+    handlers.onWorkerEvent({botName:bot.name,dispatch:structuredClone(dispatch)})
+  }
   window.delegate = parent => {
     const dispatch = task('w'+(tasks.length+1),'追加の依頼',parent)
     tasks.push(dispatch)
@@ -259,6 +268,41 @@ async function exercise(browser,width) {
     await panel.locator('[data-bot-panel-gear]').waitFor()
     await tab('#52').click()
     await composer(page,width,shot)
+    // #88 reopened: sidebar (re)selection reveals the tail. A manual
+    // scroll-up detaches (Orca's following end), so arriving history
+    // grows below without pulling the reader back; re-selecting the
+    // open worker and switching away and back both land at the tail,
+    // and late growth keeps a following reader pinned there.
+    const transcript = page.locator('[data-worker-transcript]')
+    const aboveTail = () => page.waitForFunction(() => {
+      const el = document.querySelector('[data-worker-transcript]')
+      return el && el.scrollHeight > el.clientHeight + 100 &&
+        el.scrollHeight - el.clientHeight - el.scrollTop > 100
+    })
+    const atTail = () => page.waitForFunction(() => {
+      const el = document.querySelector('[data-worker-transcript]')
+      return el && el.scrollHeight > el.clientHeight &&
+        el.scrollHeight - el.clientHeight - el.scrollTop < 2
+    })
+    const sidebarWorker = (label) => page.getByRole('button', { name: label }).first()
+    await transcript.evaluate((el) => { el.scrollTop = 0 })
+    await aboveTail()
+    await page.evaluate(() => window.growWorker())
+    await view.getByText('確認項目 34', { exact: true }).waitFor()
+    await page.waitForTimeout(200)
+    assert.equal(await transcript.evaluate((el) => el.scrollTop), 0,
+      'arriving history pulled a manually scrolled-up reader to the tail')
+    await sidebarWorker(/会話のレイアウトを調整/).click()
+    await atTail()
+    await page.evaluate(() => window.growWorker())
+    await view.getByText('確認項目 44', { exact: true }).waitFor()
+    await atTail()
+    await transcript.evaluate((el) => { el.scrollTop = 0 })
+    await aboveTail()
+    await sidebarWorker(/承認の流れを確認/).click()
+    await view.getByText(/設定画面から確認/).waitFor()
+    await sidebarWorker(/会話のレイアウトを調整/).click()
+    await atTail()
     assert.deepEqual(errors,[])
     console.log('PASS',width,'empty',emptyWidth,'child rows, live event, details, toggles, tabs, Home')
   } catch (error) {
