@@ -398,10 +398,21 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
 // current dedicated-branch head (a worker's own earlier commit on
 // the branch is a fine parent). Returns undefined exactly when the
 // local-commit ticket would: no verified scope, or the owner's
-// grant absent/mismatched/disabled.
+// grant absent/mismatched/disabled. The preview's task-start
+// baseline (initial.head) governs only which uncommitted files are
+// this task's to select — pre-existing changes stay excluded in
+// every task — never whether the branch already carries commits
+// worth a pull request (#131).
 export interface WorkerChangePreview {
   head: string
+  /** This task's start head. Named `base` for the local-commit
+   * receipt shape; it is NOT the pull-request target base. */
   base: string
+  /** The head moved since this task started — task-relative only.
+   * Commits a previous task left on the branch make this false in a
+   * resumed task, so PR creation must never gate on it (#131): the
+   * pull-request flow judges the substantive diff from the common
+   * ancestor of the target base and the branch head instead. */
   ahead: boolean
   files: string[]
   blocked: { reason: string; files: string[] }[]
@@ -423,6 +434,10 @@ export async function offerWorkerChanges(s: Scope): Promise<WorkerChangesTicket 
     ctx.policyUnchanged()
     const { dir, head } = await verifyWorkerScope(s)
     const sel = await ctx.select(files, dir)
+    // Task-relative movement only (see WorkerChangePreview.ahead):
+    // in a resumed task initial.head already is the previous task's
+    // committed head, so this stays false however far the branch
+    // sits ahead of the target base's common ancestor.
     const count = Number((await git(s.root, ['rev-list', '--count', ctx.initial.head + '..' + head])).trim())
     return { dir, head, sel, ahead: Number.isSafeInteger(count) && count > 0 }
   }
