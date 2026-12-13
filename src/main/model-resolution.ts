@@ -21,9 +21,14 @@
  *   starts). The static catalog stays empty either way — no list is
  *   ever invented for this provider.
  *
- * Results are cached per provider+account for a minute: the creation
- * dialog, the settings page and the composer all ask, and a probe
- * spawns a real CLI process. Any probe failure falls back to the
+ * Results are cached per provider+account, fetched on demand only
+ * (the creation dialog, the settings page and the composer ask;
+ * `peekResolvedModels` never probes): a probe spawns a real CLI
+ * process, so a live Codex / OpenCode Go list — the two providers
+ * whose listings change rarely — is reused for 15 minutes, while
+ * every other result (Claude / Antigravity lists and any probe
+ * failure) stays on the minute cache so a transient failure or a
+ * fresh login recovers quickly. Any probe failure falls back to the
  * static catalog with `source: 'catalog'` — the fallback note logic
  * in the pickers only trusts `live` lists, because a catalog that
  * merely lags the provider must never declare a stored model dead.
@@ -54,6 +59,8 @@ export interface ResolvedModels {
 }
 
 const CACHE_TTL_MS = 60_000
+/** Live Codex / OpenCode Go lists are reused for 15 minutes (#106). */
+export const MODEL_CACHE_LONG_TTL_MS = 15 * 60_000
 const PROBE_TIMEOUT_MS = 15_000
 const MODEL_PAGE_LIMIT = 100
 const MAX_MODEL_PAGES = 20
@@ -63,6 +70,22 @@ const inflight = new Map<string, Promise<ResolvedModels>>()
 
 function cacheKey(provider: AgentKind, account: string): string {
   return `${provider}:${account}`
+}
+
+/** How long a cached resolution stays reusable, by provider and source. */
+export function modelCacheTtlMs(provider: AgentKind, source: ModelListSource): number {
+  return (provider === 'codex' || provider === 'opencode-go') && source === 'live'
+    ? MODEL_CACHE_LONG_TTL_MS
+    : CACHE_TTL_MS
+}
+
+/** Whether a cached resolution is still inside its provider's TTL. */
+export function isModelCacheFresh(
+  provider: AgentKind,
+  entry: Pick<ResolvedModels, 'source' | 'probedAt'>,
+  now: number = Date.now()
+): boolean {
+  return now - entry.probedAt < modelCacheTtlMs(provider, entry.source)
 }
 
 function isRecordValue(value: unknown): value is Record<string, unknown> {
@@ -271,8 +294,10 @@ async function probe(provider: AgentKind, account: string): Promise<ResolvedMode
 
 /**
  * The account's models, live where the provider offers a list.
- * Cached for a minute per provider+account; concurrent callers share
- * one probe. `force` re-probes (the pickers' refresh paths).
+ * Fetched on demand and cached per provider+account (15 minutes
+ * for a live Codex / OpenCode Go list, a minute otherwise — see
+ * `modelCacheTtlMs`); concurrent callers share one probe. `force`
+ * re-probes (the pickers' refresh paths).
  */
 export function resolveAccountModels(
   provider: AgentKind,
@@ -281,7 +306,7 @@ export function resolveAccountModels(
 ): Promise<ResolvedModels> {
   const key = cacheKey(provider, account)
   const cached = cache.get(key)
-  if (!opts?.force && cached && Date.now() - cached.probedAt < CACHE_TTL_MS) {
+  if (!opts?.force && cached && isModelCacheFresh(provider, cached)) {
     return Promise.resolve(cached)
   }
   const pending = inflight.get(key)
@@ -299,12 +324,15 @@ export function resolveAccountModels(
 }
 
 /**
- * The cached resolution, when one exists — never probes. Session
- * pre-flights read this: a send must not block on a CLI spawn, so
- * the unknown-model fallback only engages for lists already known.
+ * The cached resolution, when one exists and is still fresh —
+ * never probes. Session pre-flights read this: a send must not
+ * block on a CLI spawn, so the unknown-model fallback only engages
+ * for lists already known (and inside their TTL; the turn-start
+ * unknown-model retry stays as the second line of defence).
  */
 export function peekResolvedModels(provider: AgentKind, account: string): ResolvedModels | null {
-  return cache.get(cacheKey(provider, account)) ?? null
+  const cached = cache.get(cacheKey(provider, account)) ?? null
+  return cached && isModelCacheFresh(provider, cached) ? cached : null
 }
 
 /** Drop a cached resolution (an account's login state changed). */
