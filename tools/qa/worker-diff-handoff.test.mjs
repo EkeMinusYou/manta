@@ -93,7 +93,7 @@ function plumbingCommit(f, entries, hostAuthor = true) {
   run(['read-tree', f.base])
   for (const { mode, path, content } of entries) {
     const oid = run(['hash-object', '-w', '--stdin'], content)
-    run(['update-index', '--cacheinfo', `${mode},${oid},${path}`])
+    run(['update-index', '--add', '--cacheinfo', `${mode},${oid},${path}`])
   }
   const tree = run(['write-tree'])
   const sha = run(['commit-tree', tree, '-p', f.base], 'handmade\n')
