@@ -445,6 +445,13 @@ export class OrchestrationServer {
           sentBy: optionalStringParam(params, 'parentWorkerId') ? 'worker' : 'bot'
         })
       }
+      case 'worker.diffHandoff': {
+        const bot = this.botFor(params)
+        return this.workers.startDiffHandoff(bot, stringParam(params, 'toWorkerId'),
+          stringParam(params, 'fromWorkerId'), stringParam(params, 'sha'), {
+            coordinator: optionalStringParam(params, 'coordinator')
+          })
+      }
       case 'worker.list': {
         const bot = this.botFor(params)
         return { workers: this.workers.listWorkers(bot.name) }
