@@ -252,6 +252,21 @@ test('app wiring: runs fold at 2+, start closed, and stay toggleable in both tra
   assert.match(appSource, /aria-expanded=\{props\.open\}/)
   assert.match(appSource, /'実行中 \{count\} 件'/)
   assert.match(appSource, /'失敗 \{count\} 件'/)
+  // #134: the failed count is neutral like the rest of the header
+  // (Orca's NativeChatToolRunCallCounts); the small corner badge on
+  // the wrench is the header's only failure colour.
+  assert.match(
+    appSource,
+    /<span className="shrink-0 text-chat-foreground-faint">\s*\n\s*\{translate\('失敗 \{count\} 件'/
+  )
+  assert.doesNotMatch(
+    appSource,
+    /<span className="shrink-0 text-destructive">\s*\n\s*\{translate\('失敗 \{count\} 件'/
+  )
+  assert.match(
+    appSource,
+    /\{failed && !running && \(\s*\n\s*<span className="absolute -right-1 -bottom-1 flex size-2 items-center justify-center rounded-full bg-destructive">/
+  )
   // The side-chat transcript folds through the span helper, keyed by
   // its own conversation at the call site.
   assert.match(appSource, /toolRunSpans\(/)
