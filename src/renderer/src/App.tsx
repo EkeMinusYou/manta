@@ -1214,7 +1214,7 @@ function WorkerDockGlyphMark(props: {
 }): React.JSX.Element {
   if (props.glyph === 'running') {
     return (
-      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
     )
   }
   return (
@@ -1374,7 +1374,7 @@ function WorkerDock(props: {
                     onClick={() => props.onOpenElsewhere(group.key)}
                     className="worker-dock-elsewhere-row flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left enabled:hover:bg-foreground/5 disabled:cursor-default focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
                   >
-                    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="truncate text-xs text-foreground">
                         {group.title}
@@ -4904,12 +4904,20 @@ function ToolRow(props: { item: ToolItem; onToggle: () => void }): React.JSX.Ele
         onClick={props.onToggle}
         disabled={!expandable}
         aria-expanded={expandable ? item.open : undefined}
+        aria-label={
+          item.state === 'running'
+            ? `${translate('実行中')} · ${item.tool} ${toolPreview(item)}`
+            : undefined
+        }
       >
         <span className="relative flex size-4 shrink-0 items-center justify-center">
           <Icon
             className={cn(
               'size-3.5 text-chat-foreground-faint transition-colors group-hover/tool-line:text-chat-foreground',
-              item.state === 'running' && 'animate-pulse motion-reduce:animate-none'
+              // #138: the pulse is only the motion cue — a running
+              // icon also takes the strong colour, so the state
+              // survives reduced-motion settings with no animation.
+              item.state === 'running' && 'animate-pulse text-chat-foreground motion-reduce:animate-none'
             )}
             strokeWidth={1.75}
           />
@@ -5038,25 +5046,29 @@ function TurnStatusLine(props: {
     icon = <Hand className="size-3.5 shrink-0 text-chat-warning" />
     label = translate('承認・回答を待っています')
   } else if (props.activity?.kind === 'thinking') {
-    icon = <Brain className="size-3.5 shrink-0 animate-pulse text-chat-foreground-faint" />
+    icon = <Brain className="size-3.5 shrink-0 animate-pulse text-chat-foreground-faint motion-reduce:animate-none" />
     label = translate('考え中…')
   } else if (props.activity?.kind === 'retrying') {
     icon = (
-      <RefreshCw className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+      <RefreshCw className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint motion-reduce:animate-none" />
     )
     label = props.activity.text ? translate('再試行中： {text}', { text: props.activity.text }) : translate('再試行中…')
   } else {
     icon = (
-      <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint" />
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-chat-foreground-faint motion-reduce:animate-none" />
     )
     label = translate('作業中…')
   }
   return (
-    // #138: the one live spinner of the home turn, pulled up to the
-    // row it follows (Orca's tail activity line joins the same way)
-    // instead of sitting a full transcript gap below it.
+    // #138: the tail line carries only what the turn is doing now —
+    // the clock under the opener carries how long it has taken, so
+    // the two never repeat each other. Waiting/thinking/retrying
+    // stay named here word for word. Motion stops under
+    // reduced-motion settings; the words above remain the cue.
+    // Spacing to the row above is the transcript's gap (#139),
+    // not a negative margin here.
     <div
-      className="turn-status -mt-2 flex items-center gap-1.5 text-[13px] text-chat-foreground-faint"
+      className="turn-status flex items-center gap-1.5 text-[13px] text-chat-foreground-faint"
       aria-live="polite"
       aria-atomic="true"
     >
@@ -28256,14 +28268,13 @@ export default function App(): React.JSX.Element {
   const liveGroup = turnGrouping.groupByRow.get(transcriptItems.length - 1)
   const clockIndex = liveGroup && !liveGroup.record ? liveGroup.openerIndex : -1
   const turnClock = currentBusy && currentTurnStartedAt && (
-    // #138: Orca's turn bar words the live clock the same way its
-    // settled bar words the duration ("Working for …" / "Worked
-    // for …") — a bare "38s" under the opener said whose time was
-    // passing only by placement. The joined margin keeps the next
-    // row (the turn's first work) a small gap below, as Orca's bar
-    // joins the row under it.
-    <div data-turn-clock="" className="-mb-2 flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
-      {translate('作業中 {value}', {
+    // #138: the clock says only how long the turn has taken
+    // ("38s 経過", mirroring the settled bar's "{value} で完了");
+    // what it is doing now — working, thinking, retrying, or
+    // waiting on the owner — belongs to the tail status line, so
+    // the two lines never repeat "作業中" at once.
+    <div data-turn-clock="" className="flex min-h-6 items-center gap-1.5 text-sm text-chat-foreground-faint tabular-nums">
+      {translate('{value} 経過', {
         value: formatTurnDuration((tickNow - currentTurnStartedAt) / 1000)
       })}
     </div>

@@ -87,7 +87,7 @@ async function run() {
     const preview=await tools.last().locator('button').innerText()
     assert.match(preview,/manta orchestration worker-read.*…/)
     assert.doesNotMatch(await page.locator('body').innerText(),/homebrew/)
-    await page.waitForFunction(()=>document.querySelector('[data-turn-clock]')?.textContent !== '作業中 0s')
+    await page.waitForFunction(()=>document.querySelector('[data-turn-clock]')?.textContent !== '0s 経過')
     await shot('01-narrow')
     for(const locator of [card,tools.last(),status]){
       assert(await locator.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth))
