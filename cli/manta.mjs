@@ -286,24 +286,105 @@ function printStartReceipt(result) {
   if (itemNumber !== undefined) {
     process.stdout.write(`Linked to item #${itemNumber}.\n`)
   }
+  if (task.retryOf) {
+    // --retry-of (#116): say how it differs from send, because the
+    // two are easy to conflate — retry-of is a NEW worker in the
+    // same workspace with a fresh provider session; send reuses
+    // the same worker and tries to resume its stored session.
+    process.stdout.write(
+      `Retry (--retry-of ${task.retryOf}): new worker ${worker.id} in the source workspace with a FRESH provider session. ` +
+        'Unlike send, this does not keep the original worker id or resume its stored session.\n'
+    )
+  }
   process.stdout.write('Nothing is merged automatically.\n')
   printWorkerWait(worker.origin)
 }
 
+/** The planned provider context of a just-sent task (#116): intent only, never proof of acceptance. */
+function plannedContextText(task) {
+  if (task.localIntegration || task.diffHandoff) {
+    return 'Host operation: no agent runs and no provider session is opened.'
+  }
+  if (task.resumeSessionId) {
+    return (
+      'Provider context: resuming the stored session is PLANNED. This receipt does not prove the provider accepted it — ' +
+      'the actual outcome (resumed / fresh in a different session) is recorded on the task; check with worker-read if it matters.'
+    )
+  }
+  return 'Provider context: fresh — no stored session to resume; this task starts a new conversation in the same workspace.'
+}
+
+/**
+ * The actual provider context recorded on a task (#116).
+ *
+ * `fresh-after-expired` is a legacy record value kept for
+ * compatibility with existing records: a changed session id proves
+ * only that a DIFFERENT session ran — the record does not say why
+ * (expiry is one possibility among several), so the display must
+ * not assert a cause. Likewise, a planned resume with no recorded
+ * outcome reads differently while running (not yet opened) versus
+ * after settling (ended without recording one).
+ */
+function actualContextText(task) {
+  switch (task.sessionContext) {
+    case 'resumed':
+      return 'Provider context: resumed the stored session (the provider accepted the planned handle).'
+    case 'fresh':
+      return 'Provider context: fresh — no stored session was resumed; this task ran a new conversation in the same workspace.'
+    case 'fresh-after-expired':
+      return (
+        'Provider context: FRESH in a different session — the planned session was not continued. ' +
+        'Same workspace, but a new conversation; the earlier provider context was not carried over. ' +
+        '(The record shows a different session ran; it does not say why.)'
+      )
+    default:
+      if (!task.resumeSessionId || task.localIntegration || task.diffHandoff) return null
+      return task.status === 'running'
+        ? 'Provider context: resume planned; outcome not yet recorded (the run has not opened its session yet).'
+        : 'Provider context: resume was planned, but this task settled without recording an outcome — ' +
+          'treat the provider context as unconfirmed (no session outcome was recorded before the run ended).'
+  }
+}
+
 function printSendReceipt(workerId, task) {
   process.stdout.write(
-    `Sent to worker ${workerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n`
+    `Sent to worker ${workerId} (same worker id and workspace): task ${task.id} is ${task.status} in ${task.workdir}.\n`
   )
   if (task.itemNumber !== undefined) {
     process.stdout.write(`Linked to item #${task.itemNumber}.\n`)
   }
+  process.stdout.write(`${plannedContextText(task)}\n`)
   printWorkerWait(task.origin)
+}
+
+/**
+ * The reuse judgement for one listed worker (#116), from the
+ * host's `reuse` field. The fallback covers a host that predates
+ * the field: discarded/cleaned still read correctly from the
+ * record fields themselves, and anything else is reported without
+ * a session claim.
+ */
+function reuseSummaryText(worker) {
+  const reuse = worker.reuse
+  if (!reuse) {
+    if (worker.status === 'discarded') return 'not reusable (discarded)'
+    if (worker.worktreeCleanedAt) return 'not reusable (worktree auto-cleaned)'
+    return worker.status === 'running' ? 'busy' : 'reusable (same worker/workspace)'
+  }
+  if (!reuse.reusable) return `not reusable (${reuse.state})${reuse.reason ? ` — ${reuse.reason}` : ''}`
+  const plan =
+    reuse.sessionContext === 'resume-planned'
+      ? 'provider-session resume planned (not yet confirmed by the provider)'
+      : reuse.sessionContext === 'fresh'
+        ? 'fresh provider context in the same workspace'
+        : 'same worker/workspace'
+  return `reusable — same worker/workspace; ${plan}`
 }
 
 function printList(result) {
   const workers = result.workers ?? []
   if (workers.length === 0) {
-    process.stdout.write('No workers yet. Start one with worker-start.\n')
+    process.stdout.write('No reusable workers yet. Start one with worker-start.\n')
     return
   }
   for (const worker of workers) {
@@ -312,8 +393,11 @@ function printList(result) {
       ? `last task ${last.id} ${last.status}: ${head(last.result ?? last.errorMessage ?? last.task)}`
       : 'no tasks yet'
     process.stdout.write(
-      `${worker.id}  ${worker.status}  "${worker.workerName}" (${worker.agent}/${worker.account})  tasks: ${worker.taskCount}  ${lastText}\n`
+      `${worker.id}  ${worker.status}  "${worker.workerName}" (${worker.agent}/${worker.account})  tasks: ${worker.taskCount}  ${lastText}  reuse: ${reuseSummaryText(worker)}\n`
     )
+    if (worker.reuse?.next) {
+      process.stdout.write(`  next: ${worker.reuse.next}\n`)
+    }
   }
 }
 
@@ -337,12 +421,18 @@ function printRead(result, wantedTaskId) {
   process.stdout.write(
     `Works in ${worker.workdir}${worker.branch ? ` (branch ${worker.branch})` : ''}. Tasks so far: ${tasks.length}.\n`
   )
+  if (worker.reuse) {
+    process.stdout.write(`Reuse: ${reuseSummaryText(worker)}\n`)
+    if (worker.reuse.next) process.stdout.write(`next: ${worker.reuse.next}\n`)
+  }
   const shown = wantedTaskId ? tasks.filter((task) => task.id === wantedTaskId) : tasks.slice(-1)
   if (wantedTaskId && shown.length === 0) {
     fail(`Worker ${worker.id} has no task ${wantedTaskId}.`)
   }
   for (const task of shown) {
     process.stdout.write(`\n--- task ${task.id} (${task.status}) ---\n`)
+    const contextText = actualContextText(task)
+    if (contextText) process.stdout.write(`${contextText}\n`)
     process.stdout.write(`Brief: ${task.task}\n`)
     if (task.status === 'failed') {
       process.stdout.write(`Error: ${task.errorMessage ?? 'unknown error'}\n`)
