@@ -226,12 +226,26 @@ export interface OrchestrationSettings {
    * like Orca's opt-in.
    */
   workerAutoReleaseEnabled: boolean
+  /**
+   * Automatic worktree cleanup (issue #118; Orca's §17
+   * `botWorkspaces`/`orchestrationWorkers` rules): while on, the
+   * launch and periodic sweeps remove worker worktrees whose changes
+   * are proven reflected in local main, whose failed/cancelled task
+   * has been clean and commit-free for 24h, or whose git registration
+   * is broken with the checkout gone — always behind the protections
+   * in worktree-cleanup.ts, and always keeping the branch. While off,
+   * no sweep removes anything (the settings panel still lists the
+   * would-be verdicts). Default on: the launch sweep this gates has
+   * been the always-on behaviour since batch L.
+   */
+  worktreeCleanupEnabled: boolean
 }
 
 export const DEFAULT_ORCHESTRATION: OrchestrationSettings = {
   maxWorkerDepth: workerLimitBounds.maxWorkerDepth.fallback,
   coordinatorApproveWorkerPrompts: false,
-  workerAutoReleaseEnabled: false
+  workerAutoReleaseEnabled: false,
+  worktreeCleanupEnabled: true
 }
 
 /** Orchestration settings read field by field, clamped to sane bounds. */
@@ -245,7 +259,8 @@ export function normalizeOrchestrationSettings(raw: unknown): OrchestrationSetti
       DEFAULT_ORCHESTRATION.maxWorkerDepth
     )),
     coordinatorApproveWorkerPrompts: record['coordinatorApproveWorkerPrompts'] === true,
-    workerAutoReleaseEnabled: record['workerAutoReleaseEnabled'] === true
+    workerAutoReleaseEnabled: record['workerAutoReleaseEnabled'] === true,
+    worktreeCleanupEnabled: record['worktreeCleanupEnabled'] !== false
   }
 }
 

@@ -307,6 +307,7 @@ import {
 import { resolveAccountModels } from './model-resolution'
 import { listSkills } from './skills'
 import { OrchestrationServer } from './orchestration-server'
+import { WorktreeCleanupScheduler } from './worktree-cleanup'
 import {
   WorkerManager,
   workerWakeText,
@@ -338,6 +339,10 @@ import type { ItemAskAnswerEntry } from '../shared/item-ask'
 // the listener only broadcasts. The scheduler is still created after
 // the session manager it fires through.
 let scheduler: Scheduler | null = null
+// Issue #118: the worktree-cleanup scheduler (launch sweep + hourly
+// tick + the owner's manual run, all joined through one in-flight
+// run). Created in the boot pass below, after resumeInterruptedWork.
+let worktreeCleanup: WorktreeCleanupScheduler | null = null
 let updates: UpdateService | null = null
 // Batch BU: the item usage-limit waits, built once the item store
 // and the worker manager exist (below); the scheduler's tick and the
@@ -2733,16 +2738,25 @@ void app.whenReady().then(() => {
   ipcMain.handle('schedules:listAllRuns', (): BotScheduleRunListing[] =>
     listAllScheduleRuns(listBots().map((bot) => bot.name))
   )
-  // Worker cleanup (batch R): the manual run of the same sweep the
-  // launch performs (plus auto-release), and the activity it and
-  // the automatic sweeps leave in the records.
+  // Worker cleanup (batch R; periodic since issue #118): the manual
+  // run joins the same sweep the launch and the hourly tick run
+  // (plus auto-release), and the activity it and the automatic
+  // sweeps leave in the records. The report is the read-only twin:
+  // the same verdicts and sizes the settings panel lists.
   ipcMain.handle('workers:cleanupNow', async () => {
     const bots = listBots()
-    await workers.sweepFinishedWorktrees(bots)
-    await workers.autoReleaseIdleWorkers(bots)
+    if (worktreeCleanup) {
+      await worktreeCleanup.runNow()
+    } else {
+      await workers.sweepFinishedWorktrees(bots)
+      await workers.autoReleaseIdleWorkers(bots)
+    }
     return workers.cleanupActivity(bots)
   })
   ipcMain.handle('workers:cleanupActivity', () => workers.cleanupActivity(listBots()))
+  ipcMain.handle('workers:cleanupReport', () =>
+    workers.worktreeCleanupReport(listBots())
+  )
   // The main conversation's last-activity stamp, for the prompt-
   // cache countdown in the chat header (batch R).
   ipcMain.handle('session:activity', (_event, botName: string) => ({
@@ -3168,9 +3182,17 @@ void app.whenReady().then(() => {
   // listing settles stale records the ordinary way — and finished
   // one-shot worktrees get their auto-clean decision.
   workers.resumeInterruptedWork(listBots())
-  void workers
-    .sweepFinishedWorktrees(listBots())
-    .then(() => workers.autoReleaseIdleWorkers(listBots()))
+  // Issue #118: the launch sweep is the scheduler's first run; the
+  // hourly tick then re-judges with the identical rules (Orca's
+  // hourly cleanup cadence), and every entry point joins the one
+  // in-flight sweep instead of racing a second one.
+  worktreeCleanup = new WorktreeCleanupScheduler(async () => {
+    const bots = listBots()
+    await workers.sweepFinishedWorktrees(bots)
+    await workers.autoReleaseIdleWorkers(bots)
+  })
+  worktreeCleanup.start(60 * 60 * 1000)
+  void worktreeCleanup.runNow()
 
   // Item usage-limit waits (batch BU): the first pass is
   // unconditional — a wait saved before the app closed may outlive
@@ -3226,6 +3248,7 @@ void app.whenReady().then(() => {
 app.on('before-quit', () => {
   updates?.stop()
   scheduler?.stop()
+  worktreeCleanup?.stop()
   sessions.disposeAll()
   logins.disposeAll()
   workers.disposeAll()

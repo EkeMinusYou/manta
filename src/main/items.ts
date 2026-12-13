@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { botDir, botItemsStaleDays, getBotById, type BotDefinition } from './bots'
 import { repairJsonlTail } from './journal'
@@ -766,13 +766,15 @@ interface ItemsScan {
 /** Corruption verdicts, cached per store file (this process is the only writer). */
 const integrityVerdicts = new Map<string, boolean>()
 
-function scanItems(path: string): ItemsScan {
+function scanItems(path: string, strict = false): ItemsScan {
   const scan: ItemsScan = { events: [], corruptCount: 0 }
-  if (!existsSync(path)) return scan
+  if (!strict && !existsSync(path)) return scan
   let raw: string
   try {
+    if (strict && !lstatSync(path).isFile()) return { events: [], corruptCount: 1 }
     raw = readFileSync(path, 'utf8')
-  } catch {
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return scan
   }
   const lines = raw.split('\n')
@@ -783,10 +785,15 @@ function scanItems(path: string): ItemsScan {
     try {
       parsed = JSON.parse(line)
     } catch {
-      if (index !== tornTailIndex) scan.corruptCount += 1
+      if (strict || index !== tornTailIndex) scan.corruptCount += 1
       return
     }
     const event = toStoredEvent(parsed)
+    if (strict && event?.kind === 'status' &&
+        !(BOT_ITEM_STATUSES as readonly unknown[]).includes(event.data['to'])) {
+      scan.corruptCount += 1
+      return
+    }
     if (event) scan.events.push(event)
     else scan.corruptCount += 1
   })
@@ -1001,10 +1008,16 @@ export function readBotItems(bot: BotDefinition): BotItem[] {
   return readStore(bot).items
 }
 
-function readStore(bot: BotDefinition): StoreRead {
+/** Destructive cleanup needs one consistent scan, including any torn tail. */
+export function readCleanupItems(bot: BotDefinition): BotItem[] | null {
+  const store = readStore(bot, true)
+  return store.corruptCount ? null : store.items
+}
+
+function readStore(bot: BotDefinition, strict = false): StoreRead {
   const path = itemsPath(bot.name)
-  const scan = scanItems(path)
-  integrityVerdicts.set(path, scan.corruptCount > 0)
+  const scan = scanItems(path, strict)
+  if (!strict) integrityVerdicts.set(path, scan.corruptCount > 0)
   const eventsByItem = new Map<string, StoredItemEvent[]>()
   let maxEventId = 0
   let maxNumber = 0
@@ -1021,6 +1034,7 @@ function readStore(bot: BotDefinition): StoreRead {
   const items: BotItem[] = []
   for (const [uid, events] of eventsByItem) {
     const item = foldItem(bot, uid, events)
+    if (strict && !item) scan.corruptCount += 1
     if (item && !item.movedToBotId) items.push(item)
   }
   items.sort((a, b) => a.number - b.number)
