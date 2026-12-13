@@ -123,15 +123,66 @@ const dependencyPatterns = [
   '(fast-uri|sprintf-js/dist|unzipper)/[.]gitattributes',
   '(sanitize-filename|truncate-utf8-bytes|utf8-byte-length)/[.]gitmodules',
   '(node-gyp/node_modules/)?undici/lib/llhttp/[.]gitkeep',
+  'balanced-match/[.]github(/FUNDING[.]yml)?',
   github + '/[.]github(/(workflows(/(build|ci|lock-threads|node[.]js|package-manager-ci|publish|release)[.]yml)?|CR_logotype-full-color[.]png|FUNDING[.]yml|SECURITY[.]md|THREAT_MODEL[.]md|dependabot[.]yml|logo[.]svg))?'
 ]
-export const dependencyPath = new RegExp('^node_modules/(' + dependencyPatterns.join('|') + ')$')
+// pnpm installs the same package files under
+// node_modules/.pnpm/<id>/node_modules/<pkg>/... (with the top-level
+// package name as a symlink into the store), so every shipped-path
+// exception must accept that optional prefix as well as the flat
+// npm layout. The id segment is one path component
+// (`name@version`, scoped names joined with `+`).
+const pnpmPrefix = '([.]pnpm/[^/]+/node_modules/)?'
+export const dependencyPath = new RegExp('^node_modules/' + pnpmPrefix + '(' + dependencyPatterns.join('|') + ')$')
+
+// The package name encoded in a pnpm store id segment
+// (`<name>@<version>[_<peer>@<version>...]`; scoped names join
+// scope and package with `+`). Only the name matters here.
+export function pnpmStorePackage(id: string): string {
+  const at = id.indexOf('@', id.startsWith('@') ? 1 : 0)
+  const named = at > 0 ? id.slice(0, at) : id
+  return named.replace('+', '/')
+}
+
+// True when `relative` is a store-id directory whose package path
+// is a shipped-dependency path. The id directory itself matches
+// no shipped pattern (the pattern needs the package segment after
+// it), yet traversals must pass through it to reach the shipped
+// files below: an id whose encoded package is NOT shipped gets
+// no exemption, so this never widens protection to arbitrary
+// store subtrees.
+export function storeLeadsToShipped(relative: string): boolean {
+  const match = /^node_modules\/\.pnpm\/([^/]+)$/.exec(relative)
+  return !!match && dependencyPath.test(`${relative}/node_modules/${pnpmStorePackage(match[1])}`)
+}
+
+// Legitimate pnpm store parents of the shipped paths above: the
+// id directory itself (and its node_modules child, plus the scope
+// directory for scoped packages) matches no shipped pattern, yet
+// sits on every path to the shipped files below it — and the
+// name denies match any path segment, so traversal was refused
+// before the leaf exceptions could apply. These fragments name
+// only the store ids whose encoded package is one of the shipped
+// token/password packages (the first patterns above), anchored at
+// both ends: arbitrary ids and arbitrary subtrees under a shipped
+// id gain no exemption.
+const storeParents = [
+  // The store ID also matches the name deny on each peer link.
+  // Permit just the installed peer names and scope, never descendants.
+  '[.]pnpm/micromark-util-subtokenize@[^/]+/node_modules/(devlop|micromark-util-(types|chunked|symbol))',
+  `[.]pnpm/@radix-ui[+]react-${field}@[^/]+/node_modules/(@types|(@types/)?react(-dom)?|@radix-ui/(primitive|number|react-(context|direction|use-layout-effect|collection|roving-focus|use-controllable-state|use-effect-event|id|primitive|compose-refs|use-is-hydrated)))`,
+  `[.]pnpm/(js-tokens|comma-separated-tokens|space-separated-tokens|micromark-util-subtokenize)@[^/]+(/node_modules)?`,
+  `[.]pnpm/@radix-ui[+]react-${field}@[^/]+(/node_modules(/@radix-ui)?)?`
+]
 
 // These are predicates on the deny rule, not late allows. Link, content,
 // external-write and host-record guards remain unconditional.
-const exceptions = dependencyPatterns.map(pattern =>
-  `(require-not (regex (string-append "^" (regex-quote (param "ROOT")) "/node_modules/${pattern}$")))`
-).join('\n    ')
+const exceptions = [
+  ...dependencyPatterns.map(pattern =>
+    `(require-not (regex (string-append "^" (regex-quote (param "ROOT")) "/node_modules/${pnpmPrefix}${pattern}$")))`),
+  ...storeParents.map(parent =>
+    `(require-not (regex (string-append "^" (regex-quote (param "ROOT")) "/node_modules/${parent}$")))`)
+].join('\n    ')
 
 export function seatbeltProfile(options: SeatbeltProfileOptions = {}): string {
   return String.raw`(version 1)
@@ -166,7 +217,7 @@ ${options.readGuards ?? ''}${options.cacheWrite ? '(allow file-read* file-write*
 ; The TypeScript adapter stays read-only and subject to the content guards.
 ; npm may unpack the bundled cert store but cannot read keychain data.
 (deny file-write* (literal (string-append (param "ROOT") "/src/main/keychain.ts")))
-(deny file-read-data file-map-executable (literal (string-append (param "ROOT") "/node_modules/app-builder-lib/certs/root_certs.keychain")))
+(deny file-read-data file-map-executable (regex (string-append "^" (regex-quote (param "ROOT")) "/node_modules/([.]pnpm/[^/]+/node_modules/)?app-builder-lib/certs/root_certs[.]keychain$")))
 (deny file-link)
 ${options.allowNetwork ? '(allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))\n(allow file-read-metadata (literal "/var"))' : '(deny network*)'}
 ${options.allowSymlinkCreate ? '' : '(deny file-write-create (vnode-type SYMLINK))\n'}
@@ -184,14 +235,19 @@ function hasKey(file: string, root: string, code: boolean): boolean {
     if (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(file) !== file) throw new Error()
     const bytes = readFileSync(fd)
     if (bytes.includes(0)) return code
-    // A base64 SHA-512 digest in the npm lock can contain an incidental
+    // A base64 SHA-512 digest in a lockfile can contain an incidental
     // case-insensitive "ASIA" match. Keep scanning every other field.
     const raw = bytes.toString()
     // Never suppress a canonical AWS identifier, even in a digest.
     if (/(?:AKIA|ASIA)[A-Z0-9]{16}/.test(raw)) return true
+    // pnpm-lock.yaml carries the same digests inline
+    // (`integrity: sha512-...`), so strip them there too; only the
+    // root lockfiles get this treatment, exactly as before.
     const text = file === join(root, 'package-lock.json')
       ? raw.replace(/^ *"integrity": "sha512-[A-Za-z0-9+/]{86}==",?$/gm, '')
-      : raw
+      : file === join(root, 'pnpm-lock.yaml')
+        ? raw.replace(/sha512-[A-Za-z0-9+/]{86}==/g, '')
+        : raw
     return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{16,}/i.test(text)
   } finally {
     closeSync(fd)
@@ -207,7 +263,13 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, ro
         (!stat.isFile() || stat.nlink !== 1))) throw new Error('Unsafe workspace')
     // The profile covers canonical spellings, including paths created later.
     const relative = root ? file.slice(root.length + 1) : ''
-    const shipped = dependencyPath.test(relative)
+    // A shipped package's store-id directory (and only that) also
+    // counts as shipped for traversal: its decoded package name
+    // matches a shipped pattern below it, so the name-based
+    // protected handling further down must not stop the walk (or
+    // deny the whole subtree in Setup guards) before the shipped
+    // files are reached.
+    const shipped = dependencyPath.test(relative) || storeLeadsToShipped(relative)
     const code = shipped || relative === 'src/main/keychain.ts'
     if (!shipped && /^(?:\.(?:env|git|ssh|aws|gnupg|config|docker|npmrc|netrc|pypirc|opencode|manta-opencode|claude|codex|kube|azure)|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json$)|secret|credential|password|token|api[-_]?key|\.(?:pem|key|pfx|p12)$/i.test(entry.name)) {
       // Preserve protected mixed-case aliases even on case-sensitive volumes.
@@ -217,7 +279,7 @@ function checkTree(path: string, device: number, protectedFiles: Set<string>, ro
     if (stat.isDirectory()) {
       checkTree(file, device, protectedFiles, root, scan && entry.name !== 'node_modules')
     } else if ((scan || shipped) && stat.isFile() &&
-               relative !== 'node_modules/app-builder-lib/certs/root_certs.keychain') {
+               !/^node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?app-builder-lib\/certs\/root_certs\.keychain$/.test(relative)) {
       if (stat.size > 1024 * 1024 ? code : hasKey(file, root, code && !relative.endsWith('.png'))) {
         protectedFiles.add(file)
       }

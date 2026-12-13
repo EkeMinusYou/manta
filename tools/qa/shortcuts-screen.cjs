@@ -1,4 +1,4 @@
-// Settings > Keyboard shortcuts screen check. Run after npm run build.
+// Settings > Keyboard shortcuts screen check. Run after pnpm run build.
 // Only the dedicated Playwright Chromium headless shell is allowed.
 // Regression for the black screen when opening the shortcuts page:
 // the page must render its catalog, survive a trip to another

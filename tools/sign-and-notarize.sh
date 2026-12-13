@@ -13,7 +13,7 @@
 #   NOT a plain SSH shell: the login keychain is locked over SSH and
 #   codesign fails with errSecInternalComponent.
 # - The app bundle was packaged unsigned-for-this-purpose first:
-#     npx electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false
+#     pnpm exec electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false
 # - Notarization key at ~/.config/manta-signing/AuthKey_<id>.p8 (600).
 set -u
 cd "$(dirname "$0")/.."

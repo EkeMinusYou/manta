@@ -1,4 +1,4 @@
-// Run after npm run build. Only the dedicated Playwright Chromium headless shell is allowed.
+// Run after pnpm run build. Only the dedicated Playwright Chromium headless shell is allowed.
 const fs = require('node:fs')
 const { join, resolve } = require('node:path')
 const { tmpdir } = require('node:os')

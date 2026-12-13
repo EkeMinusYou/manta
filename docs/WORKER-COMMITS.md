@@ -126,7 +126,7 @@ manta orchestration send --to worker:<ID> --body "/integrate-local main <完全�
 ## GUI なしの検証
 
 ```sh
-npm run build
+pnpm run build
 node --test tools/qa/home-integration.test.mjs
 node --test tools/qa/worker-commit.mjs
 node --test tools/qa/worker-git-commit.test.mjs

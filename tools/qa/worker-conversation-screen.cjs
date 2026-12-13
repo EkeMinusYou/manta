@@ -1,4 +1,4 @@
-// Run after npm run build. Local renderer and mock IPC only.
+// Run after pnpm run build. Local renderer and mock IPC only.
 const assert = require('node:assert/strict')
 const { mkdirSync } = require('node:fs')
 const { resolve, join } = require('node:path')

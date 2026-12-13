@@ -1,4 +1,4 @@
-// npm run build && node tools/qa/attachment-screen.cjs
+// pnpm run build && node tools/qa/attachment-screen.cjs
 const fs = require('node:fs')
 const assert = require('node:assert/strict')
 const { join, resolve } = require('node:path')

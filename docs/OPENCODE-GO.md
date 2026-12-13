@@ -67,4 +67,4 @@ Bot 作成・設定、ホーム会話、新規・既存ワーカーの選択肢�
 
 ## 開発用の検証
 
-`npm run build` → `node --test tools/qa/opencode-go.test.cjs` → `node tools/qa/opencode-screen.cjs`。前者のテストは一時 HOME の模擬 CLI、後者は専用 Chromium Headless Shell と模擬 IPC を使う。後者の画像は `out/opencode-go.png` と `out/opencode-login.png`。
+`pnpm run build` → `node --test tools/qa/opencode-go.test.cjs` → `node tools/qa/opencode-screen.cjs`。前者のテストは一時 HOME の模擬 CLI、後者は専用 Chromium Headless Shell と模擬 IPC を使う。後者の画像は `out/opencode-go.png` と `out/opencode-login.png`。

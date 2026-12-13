@@ -8,7 +8,7 @@ Manta 自体の開発を Manta の Bot で進めるための引き継ぎメモ�
 
 - Manta: Orca の Bot 機能だけを切り出した単体アプリ。Bot の頭脳は割り当てたエージェント CLI（Claude Code / Codex / Antigravity）がサブスクのアカウントで担い、Bot 自身は設定・記憶・窓口の束。
 - リポジトリ: EkeMinusYou/manta（Public）。Mac 上の実体は `~/src/github.com/EkeMinusYou/manta`。
-- スタック: Electron + React + TypeScript + electron-vite（Orca に合わせる）。Node 26 / npm 11（Mac は `zsh -ic` 経由でないと PATH に無い）。
+- スタック: Electron + React + TypeScript + electron-vite（Orca に合わせる）。Node 26 / pnpm 12（`packageManager` で固定。Mac は `zsh -ic` 経由でないと PATH に無い）。
 - 現在のバージョン: 0.1.0（自動更新の配信は GitHub Releases。N→N+1 の実往復は未確認で、バージョン繰り上げ 0.1.1 は所有者の判断待ち）。
 
 ## 進行中の作業（2026-12-12 08:40 時点）
@@ -24,10 +24,10 @@ Manta 自体の開発を Manta の Bot で進めるための引き継ぎメモ�
 ## 開発の回し方（これまでの型）
 
 1. 作業は「バッチ」単位。1 バッチ = 1 つの関心事で、着手前に本家 Orca の実装・実挙動を確認してから Manta 側を直す（推測で進めない）。
-2. 変更したら `npm run build`（strict tsc + electron-vite）が緑であること。ドライバ（後述）で振る舞いをピン留めし、画面はキャプチャで確認する。
+2. 変更したら `pnpm run build`（strict tsc + electron-vite）が緑であること。ドライバ（後述）で振る舞いをピン留めし、画面はキャプチャで確認する。
 3. コミットは適切な単位で分け、main へ直接 push してよい（所有者合意済み）。
 4. 出荷（パッケージング）は所有者の Mac で行う。通常は公証なしの高速方式：
-   - ビルド済みの統合ツリーで `node_modules/.bin/electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false --publish never`、続いて所有者のログイン済み・キーチェーン解錠済みの環境で `zsh tools/sign-local.sh`（Developer ID 署名）。節目・配布用は `tools/sign-and-notarize.sh`（署名＋公証）。
+   - ビルド済みの統合ツリーで `pnpm exec electron-builder --mac dir -c.mac.identity=- -c.mac.notarize=false --publish never`、続いて所有者のログイン済み・キーチェーン解錠済みの環境で `zsh tools/sign-local.sh`（Developer ID 署名）。節目・配布用は `tools/sign-and-notarize.sh`（署名＋公証）。
    - 交換前に新旧のアプリで `codesign --verify --deep --strict` と `codesign -dvv` を確認し、識別子・TeamIdentifier・署名の信頼性を確認する。新しい app.asar の main と、別途同梱される Contents/Resources/cli/manta.mjs が同じビルドの内容かを確認する。検証できない場合は交換しない。
    - 実行中ワーカー・保留中の承認がなくなってから Manta を完全終了する。必要なデータを退避し、旧版を削除せず別名で保持する。新版は一時名でコピーし、再検証した後に /Applications/Manta.app へ切り替える。交換後も署名と同梱 CLI を確認し、失敗時は旧版を戻す。再起動は所有者が行う。
 5. アプリの GUI を検証のために勝手に起動しない（所有者が自分で起動する）。UI の自動テストも所有者の Mac では回さない。
@@ -83,6 +83,6 @@ Mac 側で完結させるなら、ドライバとリグのリポジトリへの�
 
 ## 環境メモ
 
-- Mac: Node v26.14.0、npm 11.21.3、Electron 45.5.0、TypeScript 7.0.2。Claude Code 2.1.335（~/.local/bin/claude）、Codex 0.174.0（/opt/homebrew/bin/codex）、agy 1.5.25（/opt/homebrew/bin/agy）。
+- Mac: Node v26.14.0、pnpm 12.29.0（Homebrew / aqua の corepack shim あり）、Electron 45.5.0、TypeScript 7.0.2。Claude Code 2.1.335（~/.local/bin/claude）、Codex 0.174.0（/opt/homebrew/bin/codex）、agy 1.5.25（/opt/homebrew/bin/agy）。
 - 署名: Developer ID Application 証明書が所有者のキーチェーンにある。公証用の App Store Connect API キーは Mac の ~/.config/manta-signing/ にある（値は記録しない）。
 - 実 Bot の例: test / test2 / test3 / test4 / yoroshiku / gxagents（Claude）、3D Model Developer（Antigravity）など。実アカウントの Codex モデルは gpt-6.2 系。

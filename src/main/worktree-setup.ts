@@ -221,6 +221,9 @@ const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) =>
       guards.join('\n')
     const policyFile = join(scratch, 'setup.sb')
     writeFileSync(policyFile, profile, { mode: 0o600, flag: 'wx' })
+    // Homebrew resolves the pinned pnpm without the owner's shims.
+    // pnpm 12.29 install still needs a per-UID lock outside the
+    // project cache even with TMPDIR set. Keep Setup confined (§123).
     const args = [
       '-i',
       'PATH=/opt/homebrew/bin:/usr/bin:/bin',

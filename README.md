@@ -28,7 +28,14 @@ implemented.
 ## Development
 
 ```sh
-npm install
-npm run dev     # launch in development
-npm run build   # typecheck + build
+pnpm --version   # use 12.29.0 as pinned in package.json
+pnpm install --frozen-lockfile
+pnpm run dev     # launch in development
+pnpm run build   # typecheck + build
 ```
+
+Run the install from a terminal. Worktrees using the same pnpm store
+reuse downloads and can share file data through APFS clones. Package
+links stay inside each worktree. Manta's sandboxed Setup currently
+blocks pnpm 12.29.0's per-user store lock even with a custom TMPDIR.
+See [the verification notes](docs/BENCHMARK.md#123-pnpm-12290-120).

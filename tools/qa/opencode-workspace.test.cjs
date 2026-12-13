@@ -11,7 +11,7 @@ const electronStub = join(fs.mkdtempSync(join(tmpdir(),'manta-go-electron-')),'e
 fs.writeFileSync(electronStub,'module.exports = { app: { getLocale: () => "ja-JP" } }')
 const load = require('jiti').createJiti(__filename,{fsCache:false,alias:{electron:electronStub}})
 const {goWorkspace, resolveDedicatedBrowser} = load('../../src/main/opencode-workspace.ts')
-const {seatbeltProfile} = load('../../src/main/seatbelt-profile.ts')
+const {seatbeltProfile, dependencyPath, workspacePathGuards} = load('../../src/main/seatbelt-profile.ts')
 const {toolLauncher} = load('../../src/main/workspace-tools.ts')
 
 function fixture(t) {
@@ -555,6 +555,242 @@ test('post-launch replacements, symlinks and protected names stay outside the sh
   }
 })
 
+test('shipped dependency exceptions cover the pnpm virtual-store layout',()=>{
+  // pnpm places the same shipped files under
+  // node_modules/.pnpm/<id>/node_modules/<pkg>/...; the exact-path
+  // exceptions (and only those) must follow them there.
+  const id='@radix-ui+react-password-toggle-field@1.1.0_@types+react@19.3.1'
+  for(const path of [
+    'node_modules/@radix-ui/react-password-toggle-field/dist/index.js',
+    `node_modules/.pnpm/${id}/node_modules/@radix-ui/react-password-toggle-field/dist/index.js`,
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/index.js',
+    'node_modules/.pnpm/app-builder-lib@26.15.3/node_modules/app-builder-lib/certs/root_certs.keychain'
+  ])assert.ok(dependencyPath.test(path),path)
+  for(const path of [
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@1.1.0/node_modules/@radix-ui/react-password-toggle-field/dist/password.json',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@1.1.0/node_modules/@radix-ui/react-password-toggle-field/src/other.ts',
+    'other/node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/index.js'
+  ])assert.equal(dependencyPath.test(path),false,path)
+  for(const profile of [seatbeltProfile(),seatbeltProfile({staging:true})])
+    assert.ok(profile.includes('/node_modules/([.]pnpm/[^/]+/node_modules/)?'))
+})
+
+test('generated profile exempts only legitimate pnpm store parents',()=>{
+  // Executed against the SBPL text seatbeltProfile() actually
+  // emits (no files or links created): every require-not regex
+  // fragment is extracted from the generated profile and matched
+  // against canonical paths under a stand-in ROOT. The deny rule
+  // matches any path segment, so the store-id directory, its
+  // node_modules child, and the scope directory must be exempted
+  // for shipped packages — and for nothing else.
+  const exemptPaths=[
+    'node_modules/.pnpm/js-tokens@4.0.0',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/index.js',
+    'node_modules/.pnpm/micromark-util-subtokenize@2.1.0',
+    'node_modules/.pnpm/micromark-util-subtokenize@2.1.0/node_modules',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1/node_modules',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1/node_modules/@radix-ui',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1/node_modules/@radix-ui/react-password-toggle-field/dist/index.js'
+  ]
+  const deniedPaths=[
+    'node_modules/.pnpm/my-token-pkg@1.0.0',
+    'node_modules/.pnpm/my-token-pkg@1.0.0/node_modules',
+    'node_modules/.pnpm/my-token-pkg@1.0.0/node_modules/my-token-pkg/index.js',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/other-pkg',
+    'node_modules/.pnpm/js-tokens@4.0.0/evil.js',
+    'node_modules/.pnpm/js-tokens@4.0.0/node_modules/js-tokens/secret-token.txt',
+    'node_modules/.pnpm/js-tokens-evil@1.0.0',
+    'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1/node_modules/@evil',
+    'other/.pnpm/js-tokens@4.0.0'
+  ]
+  for(const profile of [seatbeltProfile(),seatbeltProfile({staging:true})]){
+    const fragments=[...profile.matchAll(/"\/node_modules\/([^"]+)\$"/g)].map(m=>m[1])
+    assert.ok(fragments.length>10,'exception fragments extracted: '+fragments.length)
+    const matchers=fragments.map(f=>new RegExp('^/wt/node_modules/'+f+'$'))
+    const exempt=p=>matchers.some(re=>re.test('/wt/'+p))
+    for(const p of exemptPaths)assert.ok(exempt(p),p)
+    for(const p of deniedPaths)assert.equal(exempt(p),false,p)
+  }
+})
+
+test('shipped pnpm store parents are traversable end to end (real dependency names)',t=>{
+  const {dir,root}=fixture(t)
+  // Real layouts from pnpm-lock.yaml: the store-id directory
+  // matches no shipped pattern itself (and its encoded name trips
+  // the token/password name rules), yet the shipped files below
+  // it must stay reachable through every parent — in the trusted
+  // worker's hidden() walk (read + stage) and in the Setup
+  // content scan (workspacePathGuards) alike. Plain directories
+  // only: no links are created, so this runs without Seatbelt.
+  const shipped=[
+    ['js-tokens@4.0.0','js-tokens/index.js'],
+    ['micromark-util-subtokenize@2.1.0','micromark-util-subtokenize/index.js'],
+    ['@radix-ui+react-password-toggle-field@0.2.1','@radix-ui/react-password-toggle-field/dist/index.js']
+  ]
+  const unshipped=['my-token-pkg@1.0.0','my-token-pkg/index.js']
+  const leafOf=([id,pkg])=>join('node_modules','.pnpm',id,'node_modules',pkg)
+  try{
+    for(const entry of [...shipped,unshipped]){
+      const leaf=leafOf(entry)
+      fs.mkdirSync(join(root,leaf,'..'),{recursive:true})
+      fs.writeFileSync(join(root,leaf),'fixture-code\n')
+    }
+  }catch(e){
+    if(e.code==='EPERM'||e.code==='EACCES')return t.skip('fixture mkdir denied by the parent sandbox')
+    throw e
+  }
+  const statOf=p=>{const s=fs.lstatSync(p);return{path:p,dev:s.dev,ino:s.ino}}
+  const temp=join(dir,'scratch'); fs.mkdirSync(temp)
+  const policy={roots:[statOf(root)],base:join(dir,'index'),temp,reader:[],records:[]}
+  const launcherText=toolLauncher(policy)
+  const workerSource=JSON.parse(launcherText.slice(
+    launcherText.indexOf('\nconst worker=')+1+13,
+    launcherText.indexOf('\nconst shellProfile=')))
+  const runWorker=input=>{
+    const r=spawnSync('/opt/homebrew/bin/node',['-e',workerSource],
+      {input:JSON.stringify({policy,job:temp,...input}),encoding:'utf8',timeout:30000})
+    assert.equal(r.status,0,r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  // Every parent is traversable: the worker reads each shipped
+  // leaf straight through its store-id directory.
+  for(const entry of shipped)
+    assert.match(runWorker({action:'read',a:{path:join(root,leafOf(entry))}}).text,/fixture-code/,entry[0])
+  // ...and staging keeps them, parents included.
+  const viewDir=join(temp,'tree'), manifestFile=join(temp,'manifest')
+  runWorker({action:'stage',a:{},homeDir:root,viewDir,manifestFile})
+  for(const entry of shipped)
+    assert.equal(fs.readFileSync(join(viewDir,leafOf(entry)),'utf8'),'fixture-code\n',entry[0])
+  // An unshipped token-named package gets no store-id exemption:
+  // its leaf stays protected in the worker and out of the copy.
+  assert.ok(runWorker({action:'read',a:{path:join(root,leafOf(unshipped))}}).error)
+  assert.equal(fs.existsSync(join(viewDir,leafOf(unshipped))),false)
+  // The Setup scan agrees on the shipped side: no deny guards on
+  // the shipped store parents or leaves. The unshipped lowercase
+  // token package gets no literal guard either — checkTree only
+  // adds literal denies for mixed-case aliases and api-key names,
+  // and the SBPL name deny itself covers this path (pinned by the
+  // generated-profile regression test below).
+  const guards=workspacePathGuards([root]).guards.join('\n')
+  for(const [id] of shipped){
+    const idPath=join(root,'node_modules','.pnpm',id)
+    assert.ok(!guards.includes(idPath),id)
+  }
+  assert.ok(!guards.includes(join(root,'node_modules','.pnpm',unshipped[0])))
+})
+
+test('Seatbelt allows scoped pnpm peer links but denies unrelated paths',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
+  const {dir,root}=fixture(t)
+  const modules=join(root,'node_modules/.pnpm/@radix-ui+react-password-toggle-field@0.2.1/node_modules')
+  const script=`
+    set -e
+    mkdir -p "$1/@radix-ui"
+    ln -s ../../react@19/node_modules/react "$1/react"
+    ln -s ../../../primitive@1/node_modules/@radix-ui/primitive "$1/@radix-ui/primitive"
+    if touch "$1/other"; then exit 1; fi
+    if touch "$1/@radix-ui/secret"; then exit 1; fi
+    exit 0
+  `
+  const result=spawnSync('/usr/bin/sandbox-exec',[
+    '-D','ROOT='+root,'-D','BASE='+dir,'-D','TEMP='+dir,
+    '-p',seatbeltProfile({allowSymlinkCreate:true}),'/bin/sh','-c',script,'sh',modules
+  ],{encoding:'utf8'})
+  assert.equal(result.status,0,result.stderr)
+  assert.ok(fs.lstatSync(join(modules,'react')).isSymbolicLink())
+})
+
+test('pnpm virtual-store layout verifies direct, resolves in the shell, and stages into the checked copy',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
+  const {dir,root}=fixture(t)
+  // A minimal project-local pnpm layout: real package files under
+  // node_modules/.pnpm/<id>/node_modules/<pkg>/, package links at
+  // the top level and between packages, and a .bin entry.
+  const store=join(root,'node_modules','.pnpm')
+  const demoJoin=join(store,'demopkg@1.0.0','node_modules','demopkg')
+  const depJoin=join(store,'dep@2.0.0','node_modules','dep')
+  fs.mkdirSync(demoJoin,{recursive:true}); fs.mkdirSync(depJoin,{recursive:true})
+  fs.mkdirSync(join(root,'node_modules','.bin'),{recursive:true})
+  fs.writeFileSync(join(depJoin,'index.js'),"module.exports='dep-value'\n")
+  fs.writeFileSync(join(demoJoin,'index.js'),"module.exports=require('dep')\n")
+  fs.writeFileSync(join(root,'main.js'),"console.log(require('./node_modules/demopkg/index.js'))\n")
+  try{
+    fs.symlinkSync(join('..','..','dep@2.0.0','node_modules','dep'),join(store,'demopkg@1.0.0','node_modules','dep'))
+    fs.symlinkSync(join('.pnpm','demopkg@1.0.0','node_modules','demopkg'),join(root,'node_modules','demopkg'))
+    fs.symlinkSync(join('.pnpm','dep@2.0.0','node_modules','dep'),join(root,'node_modules','dep'))
+    fs.symlinkSync(join('..','demopkg','index.js'),join(root,'node_modules','.bin','demopkg'))
+  }catch(e){
+    if(e.code==='EPERM'||e.code==='EACCES')return t.skip('symlink creation denied by the parent sandbox')
+    throw e
+  }
+  // The trusted verify walk accepts pnpm package links as layout:
+  // the tree verifies direct, while a top-level link retargeted
+  // inside the root but outside .pnpm flips it to the checked copy.
+  const statOf=p=>{const s=fs.lstatSync(p);return{path:p,dev:s.dev,ino:s.ino}}
+  const temp=join(dir,'scratch'); fs.mkdirSync(temp)
+  const policy={roots:[statOf(root)],base:join(dir,'index'),temp,reader:[],records:[]}
+  const launcherText=toolLauncher(policy)
+  const workerSource=JSON.parse(launcherText.slice(
+    launcherText.indexOf('\nconst worker=')+1+13,
+    launcherText.indexOf('\nconst shellProfile=')))
+  const runWorker=input=>{
+    const r=spawnSync('/opt/homebrew/bin/node',['-e',workerSource],
+      {input:JSON.stringify({policy,job:temp,...input}),encoding:'utf8',timeout:30000})
+    assert.equal(r.status,0,r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  const verifyFile=join(temp,'verify-manifest')
+  assert.equal(runWorker({action:'verify',a:{},homeDir:root,verifyFile}).text,'direct')
+  // Staging reconstructs the links whose targets were copied, so
+  // the checked copy resolves packages exactly like the real tree.
+  const viewDir=join(temp,'tree'), manifestFile=join(temp,'manifest')
+  runWorker({action:'stage',a:{},homeDir:root,viewDir,manifestFile})
+  assert.ok(fs.lstatSync(join(viewDir,'node_modules','demopkg')).isSymbolicLink())
+  const resolved=spawnSync('/opt/homebrew/bin/node',['main.js'],{cwd:viewDir,encoding:'utf8',timeout:30000})
+  assert.equal(resolved.status,0,resolved.stderr)
+  assert.match(resolved.stdout,/dep-value/)
+  // The .bin entry points through the reconstructed package link
+  // (../demopkg/index.js) and resolves in the copy exactly like
+  // the real tree: node follows the chain into the store copy and
+  // resolves the inter-package link there.
+  assert.ok(fs.lstatSync(join(viewDir,'node_modules','.bin','demopkg')).isSymbolicLink())
+  const viaBin=spawnSync('/opt/homebrew/bin/node',['-e',"console.log(require('./node_modules/.bin/demopkg'))"],{cwd:viewDir,encoding:'utf8',timeout:30000})
+  assert.equal(viaBin.status,0,viaBin.stderr)
+  assert.match(viaBin.stdout,/dep-value/)
+  // A package link escaping the virtual store is no longer layout.
+  fs.unlinkSync(join(root,'node_modules','demopkg'))
+  fs.symlinkSync(join('..','main.js'),join(root,'node_modules','demopkg'))
+  assert.equal(runWorker({action:'verify',a:{},homeDir:root,verifyFile}).text,'copy')
+  fs.unlinkSync(join(root,'node_modules','demopkg'))
+  fs.symlinkSync(join('.pnpm','demopkg@1.0.0','node_modules','demopkg'),join(root,'node_modules','demopkg'))
+  // Staging reconstructs install links only (the same shape the
+  // verify walk accepts): an arbitrary relative link to a staged
+  // file, an absolute link, and a package-shaped link leaving
+  // the virtual store all stay out of the checked copy, while
+  // the genuine package and .bin links still stage.
+  fs.symlinkSync('main.js',join(root,'alias-note'))
+  fs.symlinkSync(join('..','main.js'),join(root,'node_modules','evilpkg'))
+  fs.symlinkSync(join(root,'main.js'),join(root,'abslink'))
+  const view2=join(temp,'tree2'), manifest2=join(temp,'manifest2')
+  runWorker({action:'stage',a:{},homeDir:root,viewDir:view2,manifestFile:manifest2})
+  for(const name of ['alias-note','abslink'])assert.equal(fs.existsSync(join(view2,name)),false,name)
+  assert.equal(fs.existsSync(join(view2,'node_modules','evilpkg')),false)
+  assert.ok(fs.lstatSync(join(view2,'node_modules','demopkg')).isSymbolicLink())
+  assert.ok(fs.lstatSync(join(view2,'node_modules','.bin','demopkg')).isSymbolicLink())
+  // Shell execution reads through the links (the negative links
+  // above put the tree in the checked copy) and Node resolves
+  // the inter-package link inside the virtual store.
+  const w=goWorkspace(root,join(dir,'account'),undefined,new Map())
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const [cat,run]=invoke(w,[['shell',{command:'cat node_modules/demopkg/index.js'}],['shell',{command:'node main.js'}]])
+  assert.match(cat.content[0].text,/require\('dep'\)/)
+  assert.ok(!run.isError,run.content[0].text)
+  assert.match(run.content[0].text,/dep-value/)
+})
+
 test('normal Workspace shell profile has no headless browser grants',t=>{
   const {dir} = fixture(t)
   // Dedicated browser verification is the fixed headless_check tool
@@ -751,7 +987,7 @@ test('dedicated headless_check renders the fixed page on a host with a verified 
   if (r.isError) {
     // Only a missing dedicated shell may skip; any other failure
     // (navigation, rendering, protocol) fails the test.
-    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: npm run qa:install-headless-shell')
+    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: pnpm run qa:install-headless-shell')
     throw new Error(r.content[0].text)
   }
   const data = JSON.parse(r.content[0].text)
@@ -830,7 +1066,7 @@ test('dedicated headless_usage_check renders the actual usage bar on a host with
   // Stage this checkout's build into the fixture root, exactly as a
   // built worker tree would contain it.
   const repoRenderer = join(__dirname,'..','..','out','renderer')
-  if (!fs.existsSync(join(repoRenderer,'index.html'))) throw new Error('built renderer not found at '+repoRenderer+': run npm run build first')
+  if (!fs.existsSync(join(repoRenderer,'index.html'))) throw new Error('built renderer not found at '+repoRenderer+': run pnpm run build first')
   fs.mkdirSync(join(root,'out'),{recursive:true})
   fs.cpSync(repoRenderer, join(root,'out','renderer'), {recursive:true})
   const w = goWorkspace(root,join(dir,'account'),undefined,new Map())
@@ -840,7 +1076,7 @@ test('dedicated headless_usage_check renders the actual usage bar on a host with
   if (r.isError) {
     // Only a missing dedicated shell may skip; any other failure
     // (navigation, rendering, protocol) fails the test.
-    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: npm run qa:install-headless-shell')
+    if (/dedicated headless shell unavailable/.test(r.content[0].text)) return t.skip('dedicated headless shell not installed on this host: pnpm run qa:install-headless-shell')
     throw new Error(r.content[0].text)
   }
   const data = JSON.parse(r.content[0].text)
