@@ -603,6 +603,31 @@ function genericSelectAll(p){
 async function genericSelectAllOf(cdp,sessionId,selector){
   return cdpEvaluate(cdp,sessionId,'('+genericSelectAll.toString()+')('+JSON.stringify({selector:selector})+')')
 }
+// Fill eligibility/focus state, same parameterized probe shape.
+// Eligibility is decided before any click so a fill can never
+// toggle a checkbox, activate a button or open a select as a
+// side effect, and disabled/readonly fields fail even when the
+// requested text happens to equal the current value.
+function genericFillState(p){
+  try{
+    var el=document.querySelector(p.selector)
+    if(!el)return{found:false}
+    var r=el.getBoundingClientRect();var cs=getComputedStyle(el)
+    var visible=r.width>0&&r.height>0&&cs.display!=='none'&&cs.visibility!=='hidden'
+    var focused=document.activeElement===el
+    if(el.isContentEditable)return{found:true,kind:'contenteditable',eligible:true,visible:visible,focused:focused,disabled:false,readOnly:false}
+    if('value' in el){
+      var tag=el.tagName,type=String(el.type||'').toLowerCase()
+      var textTypes={text:1,search:1,url:1,tel:1,email:1,password:1,number:1}
+      var eligible=tag==='TEXTAREA'||(tag==='INPUT'&&!!textTypes[type])
+      return{found:true,kind:eligible?'field':'other',eligible:eligible,visible:visible,focused:focused,disabled:!!el.disabled,readOnly:!!el.readOnly,start:el.selectionStart,end:el.selectionEnd,len:String(el.value||'').length}
+    }
+    return{found:true,kind:'none',eligible:false,visible:visible,focused:focused,disabled:!!el.disabled,readOnly:false}
+  }catch(e){return{found:false}}
+}
+async function genericFillStateOf(cdp,sessionId,selector){
+  return cdpEvaluate(cdp,sessionId,'('+genericFillState.toString()+')('+JSON.stringify({selector:selector})+')')
+}
 async function genericCenter(cdp,sessionId,selector,timeoutMs){
   var deadline=Date.now()+(timeoutMs||5000),last=null
   for(;;){
@@ -640,7 +665,7 @@ async function genericClickAt(cdp,sessionId,x,y){
   await genericMouse(cdp,sessionId,{type:'mousePressed',x:x,y:y,button:'left',clickCount:1})
   await genericMouse(cdp,sessionId,{type:'mouseReleased',x:x,y:y,button:'left',clickCount:1})
 }
-async function genericDragBetween(cdp,sessionId,from,to,targetSelector,timeoutMs){
+async function genericDragBetween(cdp,sessionId,from,to,targetSelector){
   await genericMouse(cdp,sessionId,{type:'mouseMoved',x:from.x,y:from.y})
   await genericMouse(cdp,sessionId,{type:'mousePressed',x:from.x,y:from.y,button:'left',clickCount:1})
   for(var i=1;i<=5;i++){
@@ -660,18 +685,21 @@ async function genericDragBetween(cdp,sessionId,from,to,targetSelector,timeoutMs
   // handlers. Ceil keeps the release within 1px of centre and on
   // the >= side. Repeated held moves at the settle point also let
   // the final dragover dispatch at that centre before release.
-  var end={x:to.x,y:to.y}
+  var end={x:to.x,y:to.y};var rt=null
   if(targetSelector){
-    try{
-      var rt=await genericProbe(cdp,sessionId,{kind:'rectRaw',selector:targetSelector})
-      if(rt&&rt.found&&rt.visible&&rt.width>0&&rt.height>0){
-        end={x:Math.ceil(rt.x+rt.width/2),y:Math.ceil(rt.y+rt.height/2)}
-        if(rt.width>=2)end.x=Math.min(end.x,Math.floor(rt.x+rt.width)-1)
-        if(rt.height>=2)end.y=Math.min(end.y,Math.floor(rt.y+rt.height)-1)
-      }
-    }catch{}
-  }else{
-    end={x:Math.ceil(end.x),y:Math.ceil(end.y)}
+    // rectRaw is getBoundingClientRect without scrollIntoView:
+    // viewport coordinates, the same space CDP mouse events
+    // use, re-captured after the drag moves so any scroll or
+    // layout drift during the drag is not baked into the drop.
+    try{rt=await genericProbe(cdp,sessionId,{kind:'rectRaw',selector:targetSelector})}catch{rt=null}
+    if(rt&&rt.found&&rt.visible&&rt.width>0&&rt.height>0)end={x:rt.x+rt.width/2,y:rt.y+rt.height/2}
+  }
+  // Ceil even when the re-capture failed (end is then the pair
+  // centre captured before the press).
+  end={x:Math.ceil(end.x),y:Math.ceil(end.y)}
+  if(rt&&rt.found){
+    if(rt.width>=2)end.x=Math.min(end.x,Math.floor(rt.x+rt.width)-1)
+    if(rt.height>=2)end.y=Math.min(end.y,Math.floor(rt.y+rt.height)-1)
   }
   for(var k=0;k<2;k++){
     await genericMouse(cdp,sessionId,{type:'mouseMoved',x:end.x,y:end.y,button:'left',buttons:1})
@@ -796,48 +824,58 @@ async function genericExecStep(cdp,sessionId,s,spec,ctx){
   if(s.action==='wait'){await delay(s.ms);return{ms:s.ms}}
   if(s.action==='click'){var c=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs);await genericClickAt(cdp,sessionId,c.x,c.y);return{x:Math.round(c.x),y:Math.round(c.y)}}
   if(s.action==='fill'){
+    // Eligibility before any click (see genericFillState), then
+    // real-pointer focus, select-all via the page selection
+    // APIs, one trusted Backspace + insertText replacement, and
+    // a final value probe. Cmd/Ctrl+A over CDP does not select
+    // in the dedicated shell (verified), and clearing line by
+    // line from a centre click misses lines below the caret,
+    // wrapped rows and stalls on empty lines (also verified),
+    // while sending keys whenever selection fails would edit
+    // whichever field happens to hold focus. So: selection
+    // probe exceptions and focus loss fail closed with no keys
+    // sent; fields without a selection API (type=number etc.,
+    // always single-line) get one guarded End/Shift+Home/
+    // Backspace pass; and not-cleared targets fail instead of
+    // appending. Disabled/readonly fail at preflight even when
+    // the requested text equals the current value.
+    var fpre=null
+    try{fpre=await genericFillStateOf(cdp,sessionId,s.selector)}catch{fpre=null}
+    if(!fpre||!fpre.found||!fpre.visible)throw Error('fill failed: target not found: '+s.selector)
+    if(!fpre.eligible||fpre.disabled||fpre.readOnly)throw Error('fill failed: target is not editable: '+s.selector)
     var fc=await genericCenter(cdp,sessionId,s.selector,s.timeoutMs)
     await genericClickAt(cdp,sessionId,fc.x,fc.y)
-    // Select the whole content first, then replace it with one
-    // trusted Backspace + insertText (real input events, so
-    // controlled components update). Cmd/Ctrl+A over CDP does
-    // not select in the dedicated shell (verified), and clearing
-    // line by line from a centre click misses lines below the
-    // caret, wrapped rows and stalls on empty lines (also
-    // verified), so selection uses the page selection APIs via
-    // the parameterized probe channel. Fields without a
-    // selection API (type=number etc.) fall back to the line
-    // loop. The result is probed afterwards either way and a
-    // mismatch fails the step instead of reporting a false
-    // success (readonly/disabled fields land here unchanged).
     var fsel=null
     try{fsel=await genericSelectAllOf(cdp,sessionId,s.selector)}catch{fsel=null}
-    var fkind=fsel&&fsel.found?fsel.kind:null
-    if(fkind==='none')throw Error('fill target is not editable: '+s.selector)
+    if(!fsel||!fsel.found)throw Error('fill failed: selection probe failed: '+s.selector)
+    var fkind=fsel.kind
+    if(fkind==='none')throw Error('fill failed: target is not editable: '+s.selector)
     var fcovered=(fkind==='field'&&fsel.start===0&&fsel.end===fsel.len)||fkind==='contenteditable'
     if(fcovered){
+      var fg1=null
+      try{fg1=await genericFillStateOf(cdp,sessionId,s.selector)}catch{fg1=null}
+      if(!fg1||!fg1.focused||(fkind==='field'&&!(fg1.start===0&&fg1.end===fg1.len)))throw Error('fill failed: target lost focus or selection')
       await genericPressKey(cdp,sessionId,'Backspace',[])
     }else{
-      var fcur=null
-      try{var fv=await genericProbe(cdp,sessionId,{kind:'value',selector:s.selector});if(fv&&fv.found)fcur=String(fv.value||'')}catch{fcur=null}
-      var fstall=0
-      for(var fit=0;fit<2000&&fcur;fit++){
-        var fbefore=fcur
-        await genericPressKey(cdp,sessionId,'End',[])
-        await genericPressKey(cdp,sessionId,'Home',['shift'])
-        await genericPressKey(cdp,sessionId,'Backspace',[])
-        try{var fv2=await genericProbe(cdp,sessionId,{kind:'value',selector:s.selector});fcur=fv2&&fv2.found?String(fv2.value||''):null}catch{fcur=null}
-        if(!fcur)break
-        if(fcur===fbefore){
-          if(++fstall>5)break
-          await genericPressKey(cdp,sessionId,'ArrowDown',[])
-          continue
-        }
-        fstall=0
-        await genericPressKey(cdp,sessionId,'Backspace',[])
-        try{var fv3=await genericProbe(cdp,sessionId,{kind:'value',selector:s.selector});if(fv3&&fv3.found)fcur=String(fv3.value||'')}catch{fcur=null}
-      }
+      var fg0=null
+      try{fg0=await genericFillStateOf(cdp,sessionId,s.selector)}catch{fg0=null}
+      if(!fg0||!fg0.focused)throw Error('fill failed: target is not focused')
+      await genericPressKey(cdp,sessionId,'End',[])
+      await genericPressKey(cdp,sessionId,'Home',['shift'])
+      await genericPressKey(cdp,sessionId,'Backspace',[])
     }
+    var fcleared=null
+    if(fkind==='contenteditable'){
+      var fct=await genericProbe(cdp,sessionId,{kind:'text',selector:s.selector})
+      fcleared=!!(fct&&fct.found&&String(fct.text||'').trim()==='')
+    }else{
+      var fcv=await genericProbe(cdp,sessionId,{kind:'value',selector:s.selector})
+      fcleared=!!(fcv&&fcv.found&&String(fcv.value||'')==='')
+    }
+    if(!fcleared)throw Error('fill failed: could not clear target')
+    var fg2=null
+    try{fg2=await genericFillStateOf(cdp,sessionId,s.selector)}catch{fg2=null}
+    if(!fg2||!fg2.focused)throw Error('fill failed: target lost focus')
     if(s.text!=='')await cdp.send('Input.insertText',{text:s.text},sessionId)
     var factual=null
     if(fkind==='contenteditable'){
@@ -872,7 +910,7 @@ async function genericExecStep(cdp,sessionId,s,spec,ctx){
   }
   if(s.action==='drag'){
     var pair=await genericPairCenters(cdp,sessionId,s.from,s.to,s.timeoutMs)
-    await genericDragBetween(cdp,sessionId,pair.from,pair.to,s.to,s.timeoutMs)
+    await genericDragBetween(cdp,sessionId,pair.from,pair.to,s.to)
     return{from:s.from,to:s.to}
   }
   if(s.action==='dragBy'){

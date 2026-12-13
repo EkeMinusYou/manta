@@ -44,6 +44,7 @@ function respond(msg,result){send({id:msg.id,result:result===undefined?{}:result
 function pause(sessionId,url){send({method:'Fetch.requestPaused',sessionId:sessionId,params:{requestId:'r'+(reqN++),request:{url:url}}})}
 function probeAnswer(p){
   const entry=((cfg.probe||{})[p.selector])||{}
+  if(p.kind==='rectRaw'){state.rawN=(state.rawN||0)+1;if(cfg.settleRectFail&&state.rawN>2)return{found:false}}
   if(p.kind==='rect'||p.kind==='rectRaw')return entry.rect||{found:false}
   if(p.kind==='state')return entry.state||{found:false,visible:false,text:null}
   if(p.kind==='text'){
@@ -101,8 +102,15 @@ input.on('data',chunk=>{
     }
     else if(msg.method==='Runtime.evaluate'){
       if(cfg.hangExpression&&ex.includes(cfg.hangExpression))continue
+      if(cfg.selectExplode&&ex.includes('genericSelectAll')){send({id:msg.id,error:{message:'probe boom'}});continue}
       let value=null
       if(ex==='document.readyState')value='complete'
+      else if(ex.includes('genericFillState')){
+        const m=/\)\((\{[\s\S]*\})\)$/.exec(ex)
+        const p=m?JSON.parse(m[1]):{}
+        if(p.selector==='#q')value={found:true,kind:'field',eligible:true,visible:true,focused:state.qFocus,disabled:!!cfg.disabledQ,readOnly:!!cfg.readonlyQ,start:state.qSelectAll?0:state.qValue.length,end:state.qValue.length,len:state.qValue.length}
+        else value={found:false}
+      }
       else if(ex.includes('genericSelectAll')){
         const m=/\)\((\{[\s\S]*\})\)$/.exec(ex)
         const p=m?JSON.parse(m[1]):{}
@@ -387,6 +395,7 @@ test('headless_run executes the generic sample spec: fill replaces seeded value,
   // gated real-shell tests verify the browser effects.
   assert.ok(inputs.some(r => r.params && r.params.type === 'keyDown'), 'fill sends key events')
   assert.ok(cdp.some(r => r.cdp === 'Runtime.evaluate' && String(r.params.expression || '').includes('genericSelectAll')), 'fill selects all content first')
+  assert.ok(cdp.some(r => r.cdp === 'Runtime.evaluate' && String(r.params.expression || '').includes('genericFillState')), 'fill checks eligibility/focus state around the edit')
   assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home'), 'fill selection path needs no line-clearing keys')
   assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'a' && r.params.modifiers === 4), 'fill does not rely on Cmd+A')
   assert.ok(!cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.type === 'char'), 'press/fill never send a separate char event (CDP would double the keypress pathway)')
@@ -442,8 +451,9 @@ test('fill falls back to line clearing when the selection API is unsupported (st
   const payload = JSON.parse(result.content[0].text)
   assert.equal(payload.ok, true)
   const cdp = s.records().filter(r => r.cdp)
-  assert.ok(cdp.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home' && r.params.type === 'keyDown' && (r.params.modifiers & 8)),
-    'fallback clears with Shift+Home')
+  const homeDowns = cdp.filter(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Home' && r.params.type === 'keyDown')
+  assert.equal(homeDowns.length, 1, 'fallback is a single Shift+Home pass (no line loop for single-line fields)')
+  assert.ok((homeDowns[0].params.modifiers & 8), 'fallback clears with Shift+Home')
 })
 
 test('fill fails the step instead of reporting success when the value cannot change (stub readonly)', t => {
@@ -461,6 +471,134 @@ test('fill fails the step instead of reporting success when the value cannot cha
   assert.equal(payload.failure.action, 'fill')
   assert.match(payload.failure.error, /fill failed/)
   assert.equal(payload.steps[0].status, 'failed')
+  const keys = s.records().filter(r => r.cdp)
+  assert.ok(!keys.some(r => r.cdp === 'Input.dispatchMouseEvent'), 'readonly preflight sends no click')
+  assert.ok(!keys.some(r => r.cdp === 'Input.dispatchKeyEvent'), 'readonly preflight sends no keys')
+  assert.ok(!keys.some(r => r.cdp === 'Input.insertText'), 'readonly preflight sends no text')
+})
+
+test('fill rejects a disabled target before any click or key (stub)', t => {
+  const s = setup(t, { disabledQ: true })
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'fill', selector: '#q', text: 'changed' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.equal(result.isError, true)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.failure.action, 'fill')
+  assert.match(payload.failure.error, /not editable/)
+  const keys = s.records().filter(r => r.cdp)
+  assert.ok(!keys.some(r => r.cdp === 'Input.dispatchMouseEvent'), 'disabled preflight sends no click (a click could land on another field or toggle a control)')
+  assert.ok(!keys.some(r => r.cdp === 'Input.dispatchKeyEvent'), 'disabled preflight sends no keys to the previously focused field')
+  assert.ok(!keys.some(r => r.cdp === 'Input.insertText'), 'disabled preflight sends no text')
+})
+
+test('fill fails closed when the selection probe errors, sending no keys (stub)', t => {
+  const s = setup(t, { selectExplode: true })
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'fill', selector: '#q', text: 'changed' },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.equal(result.isError, true)
+  const payload = JSON.parse(result.content[0].text)
+  assert.equal(payload.failure.action, 'fill')
+  assert.match(payload.failure.error, /selection probe failed/)
+  const keys = s.records().filter(r => r.cdp)
+  assert.ok(!keys.some(r => r.cdp === 'Input.dispatchKeyEvent' && r.params.key === 'Backspace'), 'probe failure sends no Backspace')
+  assert.ok(!keys.some(r => r.cdp === 'Input.insertText'), 'probe failure sends no text (no append into the focused field)')
+})
+
+test('fill probe functions classify targets and select without touching other fields (executed probes)', t => {
+  const s = setup(t)
+  const launcherText = fs.readFileSync(s.launcherPath, 'utf8')
+  const extract = name => {
+    const start = launcherText.indexOf('function ' + name + '(p){')
+    assert.ok(start >= 0, name + ' present in launcher')
+    const end = launcherText.indexOf('\n}\n', start)
+    assert.ok(end > start, name + ' extractable')
+    return launcherText.slice(start, end + 2)
+  }
+  const fillState = new Function(extract('genericFillState') + ';return genericFillState')()
+  const selectAll = new Function(extract('genericSelectAll') + ';return genericSelectAll')()
+  const saved = { document: globalThis.document, window: globalThis.window, getComputedStyle: globalThis.getComputedStyle }
+  const rect = () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, bottom: 20, left: 0, right: 100 })
+  const field = props => Object.assign({
+    isContentEditable: false, tagName: 'INPUT', type: 'text', value: 'abc',
+    selectionStart: 0, selectionEnd: 3, disabled: false, readOnly: false,
+    getBoundingClientRect: rect,
+    focus() { this._focused = true },
+    setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b }
+  }, props)
+  try {
+    globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' })
+    globalThis.window = {
+      getSelection: () => ({ removeAllRanges() {}, addRange(r) { this.range = r } })
+    }
+    globalThis.document = {
+      activeElement: null,
+      createRange: () => ({ selectNodeContents(el) { this.el = el } })
+    }
+    const run = el => {
+      globalThis.document.querySelector = () => el
+      globalThis.document.activeElement = el && el._focused ? el : null
+      return fillState({ selector: '#t' })
+    }
+    assert.deepEqual((({ found, kind, eligible, disabled, readOnly }) => ({ found, kind, eligible, disabled, readOnly }))(run(field())),
+      { found: true, kind: 'field', eligible: true, disabled: false, readOnly: false })
+    assert.equal(run(field({ disabled: true })).disabled, true)
+    assert.equal(run(field({ readOnly: true })).readOnly, true)
+    assert.equal(run(field({ type: 'checkbox' })).eligible, false)
+    assert.equal(run(field({ tagName: 'BUTTON', type: 'submit', value: '' })).eligible, false)
+    assert.equal(run(field({ type: 'number', selectionStart: null, selectionEnd: null })).eligible, true, 'number stays eligible for the fallback pass')
+    assert.equal(run(field({ tagName: 'TEXTAREA', type: undefined })).kind, 'field')
+    assert.equal(run({ isContentEditable: true, tagName: 'DIV', getBoundingClientRect: rect, focus() {} }).kind, 'contenteditable')
+    assert.equal(run(null).found, false)
+    // Selection executes on the target only; another field object
+    // that a stray keypress could have edited stays untouched.
+    const other = field({ value: 'other-value' })
+    const target = field({ value: 'abcdef', selectionStart: 6, selectionEnd: 6 })
+    globalThis.document.querySelector = () => target
+    const sel = selectAll({ selector: '#t' })
+    assert.deepEqual([sel.kind, sel.start, sel.end, sel.len], ['field', 0, 6, 6])
+    assert.equal(target._focused, true)
+    assert.equal(other.value, 'other-value')
+    assert.equal(other._focused, undefined)
+    const numSel = selectAll({ selector: '#t' })
+    globalThis.document.querySelector = () => field({ type: 'number', selectionStart: null, selectionEnd: null })
+    assert.equal(selectAll({ selector: '#t' }).kind, 'unsupported')
+    assert.equal(numSel.kind, 'field')
+  } finally {
+    globalThis.document = saved.document
+    globalThis.window = saved.window
+    globalThis.getComputedStyle = saved.getComputedStyle
+  }
+})
+
+test('drag settle keeps the ceiled centre when the settle rectRaw probe fails (stub)', t => {
+  const probe = { ...baseProbe() }
+  probe['#hitem-c'] = { rect: { found: true, x: 15.875, y: 471.875, width: 300, height: 38, top: 471.875, bottom: 509.875, left: 15.875, right: 315.875, visible: true } }
+  const s = setup(t, { probe, settleRectFail: true })
+  const result = s.runTool({
+    page: sampleRel,
+    steps: JSON.stringify([
+      { action: 'drag', from: '#hitem-a', to: '#hitem-c' },
+      { action: 'assert', kind: 'order', selector: '#hlist li', texts: ['B', 'C', 'A'] },
+      { action: 'screenshot' }
+    ])
+  })
+  assert.ok(!result.isError, result.content[0].text)
+  const inputs = s.records().filter(r => r.cdp === 'Input.dispatchMouseEvent')
+  const releases = inputs.filter(r => r.params.type === 'mouseReleased')
+  assert.ok(releases.some(r => r.params.x === 166 && r.params.y === 491), 'release is at the ceiled pair centre (166,491), not the fractional (165.875,490.875)')
+  assert.ok(!releases.some(r => r.params.x === 165.875 || r.params.y === 490.875), 'no release at the unceiled fractional centre')
+  const settleMoves = inputs.filter(r => r.params.type === 'mouseMoved' && r.params.button === 'left' && r.params.x === 166 && r.params.y === 491)
+  assert.ok(settleMoves.length >= 2, 'settle moves happen at the ceiled centre before release')
 })
 
 test('press sends keydown with text and never a separate char event (stub CDP sequence)', t => {
@@ -736,6 +874,9 @@ test('headless_run fill replaces values and drags land on centres with the real 
       'second-line</textarea><br>',
       '<input id="long" value="' + 'x'.repeat(260) + '"><br>',
       '<input id="ro" readonly value="keep-ro"><br>',
+      '<input id="dis" disabled value="keep-dis"><br>',
+      '<input id="cb" type="checkbox"><br>',
+      '<button id="btn" type="button">btn</button><br>',
       '<input id="num" type="number" value="42"><br>',
       '<textarea id="el" rows="3">',
       '', '', 'abc', '',
@@ -846,7 +987,42 @@ test('headless_run fill replaces values and drags land on centres with the real 
     const payload2 = JSON.parse(result2.content[0].text)
     assert.equal(payload2.ok, false)
     assert.equal(payload2.failure.action, 'fill')
-    assert.match(payload2.failure.error, /fill failed/)
+    assert.match(payload2.failure.error, /not editable/)
+    // Disabled (even with text equal to its current value),
+    // non-text controls and missing targets must fail at
+    // preflight, before any click/key can reach another field
+    // or toggle/activate the target.
+    for (const [sel, text, why] of [
+      ['#dis', 'keep-dis', /not editable/],
+      ['#cb', 'on', /not editable/],
+      ['#btn', 'btn', /not editable/],
+      ['#nope', 'x', /target not found/]
+    ]) {
+      const input3 = JSON.stringify({
+        id: 0, method: 'tools/call',
+        params: {
+          name: 'headless_run',
+          arguments: {
+            page: 'fill-drag.html',
+            steps: JSON.stringify([
+              { action: 'fill', selector: sel, text },
+              { action: 'screenshot' }
+            ]),
+            viewport: '1280x800',
+            theme: 'light',
+            timeoutMs: '30000'
+          }
+        }
+      }) + '\n'
+      const r3 = spawnSync(exe, args, { cwd: w.cwd, env: {}, input: input3, encoding: 'utf8', timeout: 90000 })
+      assert.equal(r3.status, 0, r3.stderr)
+      const result3 = JSON.parse(r3.stdout.trim().split('\n')[0]).result
+      assert.equal(result3.isError, true, sel + ': ' + result3.content[0].text)
+      const payload3 = JSON.parse(result3.content[0].text)
+      assert.equal(payload3.ok, false)
+      assert.equal(payload3.failure.action, 'fill')
+      assert.match(payload3.failure.error, why)
+    }
   })
 
 // Regression for press double-dispatch (#112 follow-up): the old
