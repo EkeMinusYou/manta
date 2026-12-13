@@ -39,6 +39,8 @@ const USAGE = `Usage:
   manta orchestration worker-discard --worker <id>
   manta orchestration worker-release --worker <id>
   manta orchestration worker-keep-open --worker <id>
+  manta orchestration diff-handoff --from <source-worker-id> --to <target-worker-id> --sha <full-SHA>
+    Hands one verified host commit from a worker of this bot to another worker in the same bound project. Home (verified) or the owner only.
   manta orchestration gate-create --worker <id> --question <text> [--options <a,b,c>]
   manta orchestration gate-resolve --gate <id> --resolution <text>
   manta orchestration gate-list
@@ -606,6 +608,7 @@ async function main() {
     'worker-discard',
     'worker-release',
     'worker-keep-open',
+    'diff-handoff',
     'gate-create',
     'gate-resolve',
     'gate-list',
@@ -693,6 +696,24 @@ async function main() {
         interrupt: flags.has('interrupt')
       })
       print(result, (task) => printSendReceipt(workerId, task))
+      break
+    }
+    case 'diff-handoff': {
+      const toWorkerId = requiredFlag(flags, 'to', USAGE)
+      const result = await rpc('worker.diffHandoff', {
+        botId,
+        fromWorkerId: requiredFlag(flags, 'from', USAGE),
+        toWorkerId,
+        sha: requiredFlag(flags, 'sha', USAGE),
+        coordinator: process.env.MANTA_COORDINATOR || undefined
+      })
+      print(result, (task) => {
+        process.stdout.write(
+          `Diff handoff to worker ${toWorkerId}: task ${task.id} is ${task.status} in ${task.workdir}.\n` +
+          'The host transplants the verified diff onto the target branch; no agent runs yet.\n'
+        )
+        printWorkerWait(task.origin)
+      })
       break
     }
     case 'worker-list': {

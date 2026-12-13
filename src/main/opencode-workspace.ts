@@ -5,7 +5,7 @@ import { basename, join, parse, relative, isAbsolute } from 'node:path'
 import { goEnv } from './opencode-go'
 import { GO_WORKSPACE_TOOLS } from './opencode-permission'
 import { toolLauncher } from './workspace-tools'
-import { externalReadGuards, externalWriteDenies, seatbeltProfile } from './seatbelt-profile'
+import { externalAccessGuards, externalWriteDeniesFor, seatbeltProfile } from './seatbelt-profile'
 
 // Only the trusted reader has external grants. Shell commands run in
 // a sibling Seatbelt profile (workspace-tools.ts): directly in the
@@ -146,9 +146,10 @@ export function resolveDedicatedBrowser(rootReal: string, account: string | null
 }
 
 export function goWorkspace(root: string, account: string | null, instructions?: string,
-  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = []) {
+  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = [],
+  externalWritableDirs: readonly string[] = []) {
   try {
-    return prepareWorkspace(root, account, instructions, baseline, externalReadDirs)
+    return prepareWorkspace(root, account, instructions, baseline, externalReadDirs, externalWritableDirs)
   } catch {
     // Even if temporary storage failed, never inherit project credentials.
     return { cwd: root, env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permissions: [{ action: '*', resource: '*', effect: 'deny' }] }) },
@@ -157,7 +158,8 @@ export function goWorkspace(root: string, account: string | null, instructions?:
 }
 
 function prepareWorkspace(root: string, account: string | null, instructions?: string,
-  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = []) {
+  baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = [],
+  externalWritableDirs: readonly string[] = []) {
   const dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'manta-go-'))
   const close = () => {
     try { rmSync(dir, { force: true, recursive: true }) } catch { /* A busy scratch directory must not crash main. */ }
@@ -198,15 +200,19 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
           (account && contains(account)) || (env.OPENCODE_DB && contains(env.OPENCODE_DB)) ||
           root !== rootReal || dir.startsWith(root + '/') ||
           /[\0\n\r]/.test(root)) throw new Error()
-      // Owner-configured external read-only directories: canonicalized,
-      // confined away from host stores and pinned before the CLI starts.
+      // Owner-configured external directories (read-only legacy and
+      // writable registrations): canonicalized, confined away from
+      // host stores and pinned before the CLI starts.
       let homeReal = homedir()
       try { homeReal = realpathSync.native(homedir()) } catch { /* keep the lexical home */ }
       const manhomeGiven = process.env.MANTA_HOME ?? join(homedir(), '.manta')
       let manhomeReal = manhomeGiven
       try { manhomeReal = realpathSync.native(manhomeGiven) } catch { /* keep the lexical path */ }
-      const extRoots: string[] = []
-      for (const ext of externalReadDirs) {
+      // Read-only (legacy, #70) and writable (explicitly registered,
+      // #99) external roots are validated identically; their grants
+      // differ only in the profiles and launcher policy below.
+      const extEntries: { path: string; writable: boolean }[] = []
+      const admitExternal = (ext: string, writable: boolean) => {
         reason = 'external directory: invalid path'
         if (/[\0\n\r]/.test(ext)) throw new Error()
         reason = 'external directory: missing or unreadable root'
@@ -221,13 +227,29 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
           real === manhomeReal || real.startsWith(manhomeReal + '/') || manhomeReal.startsWith(real + '/')) {
           throw new Error()
         }
-        if (!extRoots.includes(real)) extRoots.push(real)
+        if (!extEntries.some(entry => entry.path === real && entry.writable === writable)) {
+          extEntries.push({ path: real, writable })
+        }
       }
-      const roots = [root, ...extRoots].map((path, i) => {
+      for (const ext of externalReadDirs) admitExternal(ext, false)
+      for (const ext of externalWritableDirs) admitExternal(ext, true)
+      // A folder registered under both grants, or nested across
+      // grants, has no single safe permission: fail closed. Nesting
+      // inside one grant was accepted before #99 and stays accepted.
+      reason = 'external directory: overlapping roots'
+      for (const [i, a] of extEntries.entries()) {
+        for (const b of extEntries.slice(i + 1)) {
+          if (a.writable === b.writable) continue
+          if (a.path === b.path || a.path.startsWith(b.path + '/') ||
+              b.path.startsWith(a.path + '/')) throw new Error()
+        }
+      }
+      const roots = [root, ...extEntries.map(entry => entry.path)].map((path, i) => {
         reason = i ? 'external directory: root unavailable' : 'workspace: root unavailable'
         const stat = lstatSync(path)
         if (!stat.isDirectory() || realpathSync.native(path) !== path) throw new Error()
-        return { path, dev: stat.dev, ino: stat.ino }
+        const writable = i > 0 && extEntries[i - 1].writable
+        return { path, dev: stat.dev, ino: stat.ino, ...(writable ? { writable: true } : {}) }
       })
       const records = instructions === undefined ? [] : botRecords
       reason = 'Git index snapshot'
@@ -238,9 +260,16 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
         writeFileSync(file, bytes, { flag: 'wx' })
       }
       const extParameters: string[] = []
-      extRoots.forEach((ext, index) => extParameters.push('-D', 'EXT' + index + '=' + ext))
-      const profile = seatbeltProfile({ staging: true, readGuards: externalReadGuards(extRoots.length) }) +
-        [...externalWriteDenies(extRoots.length),
+      extEntries.forEach((entry, index) => extParameters.push('-D', 'EXT' + index + '=' + entry.path))
+      const profile = seatbeltProfile({
+        staging: true,
+        readGuards: externalAccessGuards(
+          extEntries.map((entry, index) => ({ param: 'EXT' + index, writable: entry.writable }))
+        )
+      }) +
+        [...externalWriteDeniesFor(
+          extEntries.flatMap((entry, index) => entry.writable ? [] : ['EXT' + index])
+        ),
           ...records.map(name => `(deny file-read* file-write* file-map-executable (subpath (string-append (param "ROOT") "/${name}")))`),
           '(allow file-write-create (require-all (subpath (param "TEMP")) (vnode-type SYMLINK)))'
         ].join('\n')

@@ -980,6 +980,7 @@ function botWorkersSection(bot: BotDefinition): string {
     '- If the owner requests a local commit, include it and all restrictions in the brief before the worker edits files. The host can commit eligible changes from that task, or the worker may commit its dedicated branch itself when the brief asks for that — one path per task, never both. A host-commit request is pending until the Manta local commit receipt. You may also run Git or GitHub operations in your bound project yourself when your owner asks for them, under your current permission mode; never force-push, and never use a gate as approval for host integration. Leave owner-only prompts to the owner without repeating the question.',
     '- `manta orchestration worker-stop --worker <id>` — stop a worker\u2019s current task and close it.',
     '- When the owner requests local integration of a direct Home worker’s latest host commit into local main, delegate once with `manta orchestration send --to worker:<id> --body "/integrate-local main <full SHA>"`, using the exact SHA from the Manta local commit receipt. The host itself verifies from its own records that the owner explicitly requested integrating that exact task (any wording of that request) and proceeds without asking again only when the request and the chain both hold; a question, a negation or an unrelated message never authorizes it. When it does not (no such request, an ambiguous or changed target, or an expired chain), the host asks the owner once through the normal approval card naming the exact target — that card is the whole judgement; never retry it or ask a second time. Delegate each commit separately with its own exact SHA; one approval never covers another target. The owner can also send `/integrate-local main <full SHA>` directly in the worker’s conversation. Helpers and other chats never delegate integration. Do not open a decision gate for it, and claim success only on the Manta local fast-forward receipt.',
+    '- To hand a verified host commit from one of this bot’s workers to another worker in the same bound project, use `manta orchestration diff-handoff --from <source-worker-id> --to <target-worker-id> --sha <full SHA>` with the exact SHA from the source worker’s Manta local commit receipt. The host re-verifies its own receipt record and the commit objects, refuses a different bot or project, a moved source branch, a target whose HEAD is not the receipt base, unsaved target changes, secrets or tampered paths, and transplants the diff as one new commit on the target’s dedicated branch without opening the source worktree. The owner can also send `/diff-handoff <source-worker-id> <full SHA>` directly in the target worker’s conversation. Helpers never delegate it. Claim success only on the `Manta diff handoff` receipt in the target task’s result.',
     '- `manta orchestration worker-discard --worker <id>` — tear a worker down: its worktree and branch are removed. Keep it while its work is needed.',
     '',
     'A worker keeps its identity across briefs: prefer following up with the worker that already holds the context over starting a new one. At most a few workers run at once; if capacity is full, defer the remaining work until a completion arrives.'
@@ -6394,11 +6395,16 @@ class AcpSession implements BotSession {
     this.stderrTail = ''
     const dir = this.go ? goAccountHome(this.bot.account) : null
     if (this.go) this.permissionDirty = false
+    const bound = this.go && this.goMode() === 'workspace'
+      ? resolveBoundProject(this.bot) : null
     const roots = this.go && this.goMode() === 'workspace'
-      ? resolveBoundProject(this.bot)?.externalReadDirs ?? [] : null
-    this.workspaceRoots = JSON.stringify(roots)
+      ? bound?.externalReadDirs ?? [] : null
+    this.workspaceRoots = JSON.stringify(
+      roots === null ? null : [roots, bound?.externalDirs ?? []]
+    )
     const workspace = this.workspace = roots
-      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot), undefined, roots) : null
+      ? goWorkspace(botDir(this.bot.name), dir, botInstructions(this.bot), undefined, roots,
+          bound?.externalDirs ?? []) : null
     if (workspace && !workspace.available) {
       workspace.close()
       this.workspace = null
@@ -6747,7 +6753,10 @@ class AcpSession implements BotSession {
   send(text: string, attachments?: SessionAttachment[]): void {
     // The MCP process holds its roots for life. Reopen before the next
     // prompt if the owner revoked or changed a project read grant.
-    if (this.workspace && this.workspaceRoots !== JSON.stringify(resolveBoundProject(this.bot)?.externalReadDirs ?? [])) {
+    const boundNow = this.go && this.goMode() === 'workspace'
+      ? resolveBoundProject(this.bot) : null
+    if (this.workspace && this.workspaceRoots !== JSON.stringify(
+      [boundNow?.externalReadDirs ?? [], boundNow?.externalDirs ?? []])) {
       this.permissionDirty = true
     }
     // A change to or from full access is a launch-flag change: the

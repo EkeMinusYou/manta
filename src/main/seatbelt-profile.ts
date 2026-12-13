@@ -43,6 +43,54 @@ export function externalWriteDenies(count: number): string[] {
   return guards
 }
 
+function seatbeltParam(param: string): string {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(param)) {
+    throw new Error(`Invalid Seatbelt parameter name: ${param}`)
+  }
+  return param
+}
+
+/**
+ * Read/write guards for owner-registered WRITABLE external
+ * directories (issue #99): inserted at the same before-the-secret-
+ * denies position as the read guards, so the profile's secret-path
+ * denies still win over these allows. Read-only external
+ * directories never get a writable guard (and never reach the
+ * shell profile at all).
+ */
+export function externalWritableGuards(params: readonly string[]): string {
+  let guards = ''
+  for (const param of params) {
+    seatbeltParam(param)
+    guards += `(allow file-read-metadata (path-ancestors (param "${param}")))\n`
+    guards += `(allow file-read* file-write* (subpath (param "${param}")))\n`
+  }
+  return guards
+}
+
+/** Mixed reader guards: read for every external root, write only where writable. */
+export function externalAccessGuards(
+  entries: readonly { param: string; writable: boolean }[]
+): string {
+  let guards = ''
+  for (const entry of entries) {
+    seatbeltParam(entry.param)
+    guards += `(allow file-read-metadata (path-ancestors (param "${entry.param}")))\n`
+    guards += `(allow file-read* (subpath (param "${entry.param}")))\n`
+    if (entry.writable) {
+      guards += `(allow file-write* (subpath (param "${entry.param}")))\n`
+    }
+  }
+  return guards
+}
+
+/** Write denies for the read-only subset of a mixed external list. */
+export function externalWriteDeniesFor(params: readonly string[]): string[] {
+  return params.map(
+    (param) => `(deny file-write* (subpath (param "${seatbeltParam(param)}")))`
+  )
+}
+
 // Only these shipped paths collide with the name filters. Anchor both ends
 // relative to ROOT, never a cache, an external read root or an arbitrary
 // node_modules subtree. A directory match grants nothing to its children.

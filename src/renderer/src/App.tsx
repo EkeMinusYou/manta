@@ -17894,34 +17894,130 @@ function SetupCandidate({ name, onUse }: {
 }
 
 /**
- * One project's access editor (issue #70): the owner-configured
- * worktree setup command and the external read-only directories a
- * Workspace access run may reference. Both save to the host registry
- * (projects:update); adding or removing a directory saves at once,
- * and both default to empty (no setup, no external directories).
+ * The repository script's trust surface (#97, modelled on Orca's
+ * OrcaYamlTrustDialog): the host reads orca.yaml and reports the
+ * exact content with its approval state for this project. Nothing
+ * runs until the owner approves this content; a changed script
+ * reads as changed and needs a fresh approval. Approving re-reads
+ * on the host, so the recorded hash is always of bytes main saw.
+ */
+function RepoSetupTrust(props: {
+  name: string
+  ownerSetup: boolean
+  onChanged?: () => Promise<void>
+}): React.JSX.Element | null {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof window.manta.repoSetup>>>()
+  const [busy, setBusy] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const load = useCallback(() => {
+    if (!window.manta.repoSetup) return Promise.resolve()
+    return window.manta.repoSetup(props.name).then(
+      (value) => { setResult(value) },
+      () => { setResult({ status: 'none' }) }
+    )
+  }, [props.name])
+  useEffect(() => { void load() }, [load])
+  // The editor stays mounted while its details row is collapsed, so a
+  // reopen is the cue to re-check whether the script changed (#97).
+  useEffect(() => {
+    const details = rootRef.current?.closest('details')
+    if (!details) return
+    const onToggle = () => { if (details.open) void load() }
+    details.addEventListener('toggle', onToggle)
+    return () => details.removeEventListener('toggle', onToggle)
+  }, [load, result])
+  if (!result || result.status === 'none') return null
+  if (result.status !== 'found') {
+    return (
+      <p role="status" className="leading-relaxed">
+        {translate('orca.yaml のセットアップを確認できませんでした。実行されません。')}
+      </p>
+    )
+  }
+  const act = (kind: 'approve' | 'revoke') => {
+    setBusy(true)
+    void (kind === 'approve'
+      ? window.manta.approveRepoSetup(props.name, result.contentHash)
+      : window.manta.revokeRepoSetup(props.name)
+    ).then(async (value) => {
+      setResult(value)
+      await props.onChanged?.()
+    }, () => {}).finally(() => setBusy(false))
+  }
+  return (
+    <div ref={rootRef} role="status" className="grid gap-1.5" data-repo-setup={props.name}>
+      <span>{translate('リポジトリのセットアップ（orca.yaml）')}</span>
+      <p className="leading-relaxed">
+        {props.ownerSetup
+          ? translate('所有者のセットアップが設定されているため、リポジトリのスクリプトは実行しません。')
+          : result.approval === 'approved'
+            ? translate('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。')
+            : result.approval === 'changed'
+              ? translate('前回承認した内容から変更されています。実行されません。新しい内容を確認して承認し直してください。')
+              : translate('承認されていません。実行されません。内容を確認して承認してください。')}
+      </p>
+      <pre className="max-h-48 overflow-auto rounded-md border border-border/70 bg-muted/35 px-3 py-2 font-mono text-[13px] whitespace-pre-wrap break-all text-foreground">{result.command}</pre>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <code className="flex-auto basis-56 break-all">sha256 {result.contentHash}</code>
+        {result.approval === 'approved' ? (
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => act('revoke')}>
+            {translate('承認を取り消す')}
+          </Button>
+        ) : (
+          <Button size="xs" variant="secondary" disabled={busy} onClick={() => act('approve')}>
+            {translate('この内容で承認')}
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * One project's access editor (issues #70/#99): the owner-configured
+ * worktree setup command, the writable external directories a
+ * Workspace access run may read and write like its own tree, the
+ * legacy read-only registrations (never silently promoted), and any
+ * stored entries that no longer take effect, with their reasons.
+ * All save to the host registry (projects:update); adding or
+ * removing a directory saves at once, drafts stay put when a save
+ * is refused, and everything defaults to empty.
  */
 function ProjectAccessEditor(props: {
   project: ProjectRef
   onSave: (patch: {
     setupCommand?: string
     externalReadDirs?: string[]
+    externalDirs?: string[]
   }) => Promise<void>
+  onRepoTrustChanged?: () => Promise<void>
 }): React.JSX.Element {
   const { project } = props
   const [setupDraft, setSetupDraft] = useState(project.setupCommand ?? '')
   const [extDraft, setExtDraft] = useState('')
+  const [extWritableDraft, setExtWritableDraft] = useState('')
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     setSetupDraft(project.setupCommand ?? '')
   }, [project.ref, project.setupCommand])
   const dirs = project.externalReadDirs ?? []
+  const writableDirs = project.externalDirs ?? []
+  const issues = project.externalDirIssues ?? []
   const setupDirty = setupDraft.trim() !== (project.setupCommand ?? '')
-  const save = (patch: {
+  const save = async (patch: {
     setupCommand?: string
     externalReadDirs?: string[]
-  }) => {
+    externalDirs?: string[]
+  }): Promise<boolean> => {
     setBusy(true)
-    void props.onSave(patch).finally(() => setBusy(false))
+    try {
+      await props.onSave(patch)
+      return true
+    } catch {
+      return false
+    } finally {
+      setBusy(false)
+    }
   }
   return (
     <div data-project-access={project.ref} data-inset-row="" className="@container/project-access space-y-3 px-3 py-3 text-xs text-muted-foreground">
@@ -17952,10 +18048,73 @@ function ProjectAccessEditor(props: {
           {translate('セットアップを保存')}
         </Button>
       </div>
-      <div className="grid gap-1.5">
+      {project.kind === 'git' && (
+        <RepoSetupTrust
+          name={project.ref}
+          ownerSetup={!!project.setupCommand}
+          onChanged={props.onRepoTrustChanged}
+        />
+      )}
+      <div data-external-writable="" className="grid gap-1.5">
+        <span>{translate('外部ディレクトリ（読み書き可能）')}</span>
+        <p className="leading-relaxed">
+          {translate('Workspace access のときだけ、元のワークスペースと同じ権限で読み書きできます。機密ファイル・リンク・.git・通信の制限もワークスペースと同じです。そのため git pull はできません。Ask では個別に確認します。')}
+        </p>
+        {writableDirs.map((dir) => (
+          <div key={dir} className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 break-all font-mono text-[13px] text-foreground">{dir}</span>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                void save({ externalDirs: writableDirs.filter((candidate) => candidate !== dir) })
+              }
+            >
+              {translate('削除')}
+            </Button>
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            className="min-w-0 flex-1 font-mono text-[13px] text-foreground"
+            value={extWritableDraft}
+            disabled={busy}
+            placeholder="/Users/you/src/other-project"
+            aria-label={translate('外部ディレクトリ（読み書き可能）')}
+            onChange={(event) => setExtWritableDraft(event.target.value)}
+          />
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              void window.manta.pickFolder().then((path) => {
+                if (path) setExtWritableDraft(path)
+              })
+            }}
+          >
+            {translate('フォルダーを選ぶ')}
+          </Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={busy || !extWritableDraft.trim()}
+            onClick={() => {
+              void save({ externalDirs: [...writableDirs, extWritableDraft.trim()] })
+                .then((ok) => {
+                  if (ok) setExtWritableDraft('')
+                })
+            }}
+          >
+            {translate('追加')}
+          </Button>
+        </div>
+      </div>
+      <div data-external-readonly="" className="grid gap-1.5">
         <span>{translate('外部読取専用ディレクトリ')}</span>
         <p className="leading-relaxed">
-          {translate('Workspace access のときだけ読取専用で参照できます。書き込みはできません。Ask では個別に確認します。')}
+          {translate('従来の登録は読み書き可能には自動で昇格しません。Workspace access のときだけ読取専用で参照できます。読み書き可能にする場合は上の「外部ディレクトリ（読み書き可能）」に追加してください。')}
         </p>
         {dirs.map((dir) => (
           <div key={dir} className="flex items-center gap-2">
@@ -17965,7 +18124,7 @@ function ProjectAccessEditor(props: {
               variant="ghost"
               disabled={busy}
               onClick={() =>
-                save({ externalReadDirs: dirs.filter((candidate) => candidate !== dir) })
+                void save({ externalReadDirs: dirs.filter((candidate) => candidate !== dir) })
               }
             >
               {translate('削除')}
@@ -17998,14 +18157,44 @@ function ProjectAccessEditor(props: {
             variant="secondary"
             disabled={busy || !extDraft.trim()}
             onClick={() => {
-              save({ externalReadDirs: [...dirs, extDraft.trim()] })
-              setExtDraft('')
+              void save({ externalReadDirs: [...dirs, extDraft.trim()] })
+                .then((ok) => {
+                  if (ok) setExtDraft('')
+                })
             }}
           >
             {translate('追加')}
           </Button>
         </div>
       </div>
+      {issues.length > 0 && (
+        <div data-external-issues="" className="grid gap-1.5">
+          <span>{translate('無効な外部ディレクトリ')}</span>
+          <p className="leading-relaxed">
+            {translate('次の登録は無効で、Workspace access では使われません。')}
+          </p>
+          {issues.map((issue, index) => (
+            <div
+              key={issue.list + ':' + issue.path + ':' + index}
+              className="flex items-center gap-2"
+            >
+              <span className="min-w-0 flex-1 break-all font-mono text-[13px] text-foreground">
+                {issue.path}
+                {' — '}
+                {translate('理由: {reason}', { reason: issue.reason })}
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => void save({ externalReadDirs: dirs, externalDirs: writableDirs })}
+              >
+                {translate('削除')}
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -24167,8 +24356,15 @@ export default function App(): React.JSX.Element {
       ? { worktreeBaseRef: project.worktreeBaseRef }
       : {}),
     ...(project.setupCommand ? { setupCommand: project.setupCommand } : {}),
+    ...(project.repoSetupTrust
+      ? { approvedRepoSetupHash: project.repoSetupTrust.contentHash }
+      : {}),
     ...(project.externalReadDirs
       ? { externalReadDirs: project.externalReadDirs }
+      : {}),
+    ...(project.externalDirs ? { externalDirs: project.externalDirs } : {}),
+    ...(project.externalDirIssues
+      ? { externalDirIssues: project.externalDirIssues }
       : {})
   })
 
@@ -24225,10 +24421,14 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  /** Save one registry project's setup command / external read dirs (#70). */
+  /** Save one registry project's setup command / external dirs (#70, #99). */
   const handleSaveProjectAccess = async (
     ref: string,
-    patch: { setupCommand?: string; externalReadDirs?: string[] }
+    patch: {
+      setupCommand?: string
+      externalReadDirs?: string[]
+      externalDirs?: string[]
+    }
   ): Promise<void> => {
     setSettingsError(null)
     try {
@@ -24236,6 +24436,7 @@ export default function App(): React.JSX.Element {
       await refresh()
     } catch (err) {
       settingsFail(err)
+      throw err
     }
   }
 
@@ -24865,7 +25066,11 @@ export default function App(): React.JSX.Element {
    * input was one; anything else starting with '/' is an agent
    * command and passes through as a normal message.
    */
-  const runHostCommand = async (name: string, args: string): Promise<boolean> => {
+  const runHostCommand = async (
+    name: string,
+    args: string,
+    attachments?: SessionAttachment[]
+  ): Promise<boolean> => {
     if (!current) return false
     const botName = current.name
     switch (name) {
@@ -24902,20 +25107,54 @@ export default function App(): React.JSX.Element {
         // tree — its own journal and session beside the home chat.
         // The view switches to it; any text after the command is
         // its first message in the empty conversation.
+        // #106: files staged in the home composer travel with the
+        // command — with the first message when there is text, or
+        // staged in the side composer when there is none — instead
+        // of being left behind in the home draft when the view
+        // switches.
         const firstText = args.trim()
+        const handoff = attachments ?? []
+        const stageSide = (chatId: string, staged: SessionAttachment[]): void => {
+          if (staged.length === 0) return
+          const key = `${botName}\n${chatId}`
+          setSideAttachments((prev) => ({
+            ...prev,
+            [key]: [...(prev[key] ?? []), ...staged]
+          }))
+        }
         void (async () => {
           const chatId = await handleCreateChat(botName, !firstText)
           if (!chatId) {
+            // The home staging is untouched, so nothing is lost.
             appendLocalSystem(botName, translate('サイド会話を開けませんでした。'))
             return
+          }
+          // The hand-off owns the staged files from here on; clear
+          // only the handed-over rows so anything staged in the
+          // home composer meanwhile stays put.
+          if (handoff.length > 0) {
+            const paths = new Set(handoff.map((entry) => entry.path))
+            setPendingAttachments((prev) => ({
+              ...prev,
+              [botName]: (prev[botName] ?? []).filter((entry) => !paths.has(entry.path))
+            }))
           }
           openChat(botName, chatId)
           if (firstText) {
             try {
-              await window.manta.sendChatMessage(botName, chatId, firstText)
+              await window.manta.sendChatMessage(
+                botName, chatId, firstText,
+                handoff.length > 0 ? handoff : undefined
+              )
             } catch {
-              // The chat is open; the owner can retry from its composer.
+              // The chat is open; keep the question and its files
+              // in its composer so the owner can send them again
+              // instead of losing the staged images.
+              setDraftFor(botDraftKey(botName, { kind: 'chat', id: chatId }), firstText)
+              stageSide(chatId, handoff)
             }
+          } else {
+            stageSide(chatId, handoff)
           }
         })()
         return true
@@ -24941,8 +25180,10 @@ export default function App(): React.JSX.Element {
     const queue = !(alternate && nativeFollowUp)
     const botName = current.name
     const atts = currentAttachments
-    // Host slash commands run locally; the draft and any picked
-    // files are consumed by the command, not sent as a message.
+    // Host slash commands run locally; the draft is consumed by the
+    // command, not sent as a message. Staged files stay with the
+    // home draft for the other commands, while /side and /btw hand
+    // theirs to the side chat (#106).
     const slashMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(draft.trim())
     const commandName = slashMatch?.[1]
     if (
@@ -24951,7 +25192,10 @@ export default function App(): React.JSX.Element {
     ) {
       setDraft('')
       recallRef.current = null
-      await runHostCommand(commandName ?? '', slashMatch[2] ?? '')
+      await runHostCommand(
+        commandName ?? '', slashMatch[2] ?? '',
+        commandName === 'side' || commandName === 'btw' ? atts : undefined
+      )
       return
     }
     // A reply target quotes itself into the sent text (batch AM,
@@ -28985,6 +29229,7 @@ export default function App(): React.JSX.Element {
                               onSave={(patch) =>
                                 handleSaveProjectAccess(project.name, patch)
                               }
+                              onRepoTrustChanged={() => refresh()}
                             />
                           </>
                         )

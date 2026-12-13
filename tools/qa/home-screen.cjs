@@ -12,6 +12,13 @@ const load = require('jiti').createJiti(__filename, {fsCache:false})
 const {SessionManager} = load('../../src/main/sessions.ts')
 const {loadHomeHistory, appendJournal} = load('../../src/main/journal.ts')
 const projects=load('../../src/main/projects.ts')
+// Preload the per-row setup modules once, before the browser starts:
+// the backend handlers below used to jiti-load them on each call, so
+// the first candidate/trust lookups paid the transpile cost inside
+// the page's timed waits (the alpha candidate wait timed out at 6s
+// once the trust surface added its own lookup next to the candidate).
+const {suggestProjectSetup}=load('../../src/main/setup-suggestion.ts')
+const repoSetupHost=load('../../src/main/repo-setup.ts')
 const {updateBotBoundProject}=load('../../src/main/bots.ts')
 const name = 'Studio'
 const bot = {id:'b1',name,folder:name,agent:'codex',account:'demo',loginStatus:{loggedIn:true},identity:null,
@@ -65,6 +72,9 @@ function mocks({bot,tasks,items,width,photo,accounts,itemScenario}){
   const api={
     pickFolder:async()=>window.folderChoice??null,
     suggestProjectSetup:ref=>window.backend('suggest',[ref]),
+    repoSetup:ref=>window.backend('repoSetup',[ref]),
+    approveRepoSetup:(ref,hash)=>window.backend('approveRepoSetup',[ref,hash]),
+    revokeRepoSetup:ref=>window.backend('revokeRepoSetup',[ref]),
     createProject:input=>window.backend('create',[input]),
     deleteProject:ref=>window.backend('delete',[ref]),
     listProjects:()=>window.backend('projects',[]),
@@ -204,7 +214,10 @@ async function run(){
        assert.ok(projects.isValidProjectName(args[0]))
        return projects.deleteProject(args[0])
      }
-     if(action==='suggest')return load('../../src/main/setup-suggestion.ts').suggestProjectSetup(args[0])
+     if(action==='suggest')return suggestProjectSetup(args[0])
+     if(action==='repoSetup')return repoSetupHost.repoSetupForProject(args[0])
+     if(action==='approveRepoSetup')return repoSetupHost.approveProjectRepoSetup(args[0],args[1])
+     if(action==='revokeRepoSetup')return repoSetupHost.revokeProjectRepoSetup(args[0])
      if(action==='projects')return projects.listProjects().map(project=>({
        ...project,referencingBots:projects.referencingBots(project.name)
      }))
@@ -249,7 +262,7 @@ async function run(){
  }
  try{
    if(process.argv.includes('--setup-only')){
-     const refs=['alpha','beta','conflict','empty',...Array.from({length:100},(_,i)=>'sample-'+i)]
+     const refs=['alpha','beta','conflict','empty','reposetup',...Array.from({length:100},(_,i)=>'sample-'+i)]
      for(const ref of refs){
        const path=join(fake,ref==='alpha'?'Custom-Workspace':ref)
        const displayName=ref==='alpha'?'Orchid Studio':ref==='beta'?'Beta '+'long project '.repeat(8):ref
@@ -259,6 +272,7 @@ async function run(){
        if(ref!=='empty')fs.writeFileSync(join(path,'package.json'),'{}')
        if(ref!=='empty')fs.writeFileSync(join(path,ref==='alpha'?'yarn.lock':'pnpm-lock.yaml'),'')
        if(ref==='conflict')fs.writeFileSync(join(path,'bun.lock'),'')
+       if(ref==='reposetup')fs.writeFileSync(join(path,'orca.yaml'),'scripts:\n  setup: |\n    npm ci\n    echo repo-setup-ok\n')
      }
      await open(1100,800)
      const button=(root,name)=>root.getByRole('button',{name,exact:true})
@@ -341,6 +355,34 @@ async function run(){
      await page.waitForSelector('[data-project-access="beta"] textarea:enabled')
      assert.equal(projects.getProject('beta').setupCommand,'pnpm install --offline')
      assert.equal(await draft('alpha').inputValue(),'manual')
+     assert.deepEqual(errors,[])
+     // #97: the repository script shows its exact content and approval
+     // state; approving stores the host-computed hash, and a changed
+     // script reads as changed until it is approved again.
+     const repoSha=text=>require('node:crypto').createHash('sha256').update(text).digest('hex')
+     await search.fill('reposetup')
+     await toggle('reposetup').press('Enter')
+     await row('reposetup').getByText(/echo repo-setup-ok/).waitFor()
+     await row('reposetup').getByText('承認されていません。実行されません。内容を確認して承認してください。').waitFor()
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('npm ci\necho repo-setup-ok'))
+     await shot('repo-setup-trust')
+     fs.writeFileSync(join(fake,'reposetup','orca.yaml'),'scripts:\n  setup: pnpm install\n')
+     await toggle('reposetup').click()
+     await toggle('reposetup').click()
+     await row('reposetup').getByText('前回承認した内容から変更されています。実行されません。新しい内容を確認して承認し直してください。').waitFor()
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('pnpm install'))
+     await button(row('reposetup'),'承認を取り消す').click()
+     await row('reposetup').getByText('承認されていません。実行されません。内容を確認して承認してください。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust,undefined)
+     await button(row('reposetup'),'この内容で承認').click()
+     await row('reposetup').getByText('承認済みです。内容が変わった場合は実行されず、再確認が必要になります。').waitFor()
+     assert.equal(projects.getProject('reposetup').repoSetupTrust.contentHash,repoSha('pnpm install'))
+     await search.fill('')
+     assert.equal(await visible.count(),refs.length)
      assert.deepEqual(errors,[])
      const added=join(fake,'addition')
      fs.mkdirSync(added)
@@ -534,12 +576,25 @@ async function approvalAndSettings({open,shot,getPage}){
  const projectFile=join(projects.projectDir(project.name),'project.json')
  const shared={...project,kind:'git',icon:'star',color:'#123456',env:{LANGUAGE:'ja'},
    secrets:[{name:'DEMO',keychainService:'demo'}],worktreeBaseRef:'main'}
+ // Issue #99 fixtures: one effective registration per external list
+ // plus one invalid read-only entry the editor must surface (with
+ // its reason) instead of silently dropping. `shared` is the RAW
+ // stored record written to disk (diagnostics are computed at read
+ // time, never persisted); `sharedDisplay` is the normalized shape
+ // getProject returns for it. Unrelated saves must keep the raw
+ // unresolved entry (asserted below), never normalize it away.
+ const seedRead=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-seed-read-'))
+ const seedWrite=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-seed-write-'))
+ shared.externalReadDirs=['relative/path',seedRead]
+ shared.externalDirs=[seedWrite]
  fs.writeFileSync(projectFile,JSON.stringify(shared))
+ const sharedDisplay={...shared,externalReadDirs:[seedRead],
+   externalDirIssues:[{path:'relative/path',list:'readOnly',reason:'path must be absolute'}]}
  const botFile=join(fake,'bots',name,'bot.json')
  bot.boundProjectRef=project.name
  bot.boundProjectSecretGrants=['DEMO']
  fs.writeFileSync(botFile,JSON.stringify({...bot,boundProject:project.name}))
- bot.boundProject=projects.projectRefOf(shared)
+ bot.boundProject=projects.projectRefOf(sharedDisplay)
  await open(350,680)
  const p=getPage()
  const button=(root,name)=>root.getByRole('button',{name,exact:true})
@@ -640,7 +695,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await button(projectPanel,'保存').click()
  await projectPanel.getByRole('button',{name:/編集/}).waitFor()
  shared.env.LANGUAGE='en'
- assert.deepEqual(projects.getProject(project.name),shared)
+ assert.deepEqual(projects.getProject(project.name),sharedDisplay)
  await p.setViewportSize({width:1280,height:420})
  await panel.locator('[data-settings-page=agent]').first().click()
  const panelTop=await p.evaluate(()=>document.querySelector('[data-settings-screen=agent]')?.scrollTop)
@@ -807,7 +862,7 @@ async function approvalAndSettings({open,shot,getPage}){
  await button(projectPage,'保存').click()
  await wait()
  assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{worktreeBaseRef:'release'}])
- assert.deepEqual(projects.getProject(project.name),{...shared,worktreeBaseRef:'release'})
+ assert.deepEqual(projects.getProject(project.name),{...sharedDisplay,worktreeBaseRef:'release'})
  await scroll(shell,304)
  await button(nav,'プロジェクト').click()
  await wait()
@@ -817,8 +872,8 @@ async function approvalAndSettings({open,shot,getPage}){
  const hostRow=shell.locator('div[data-inset-row]').filter({has:field(p)}).first()
  await hostRow.getByLabel('プロジェクトの色').fill('#22cc88')
  assert.ok(await button(hostRow,'表示を保存').isEnabled())
- // Issue #70: the setup command and external read-only directories
- // save through projects:update like every other project field.
+ // Issue #70/#99: the setup command and both external directory
+ // lists save through projects:update like every other field.
  const extDir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-ext-'))
  const accessRow=shell.locator('[data-project-access="'+project.name+'"]')
  const draft=accessRow.getByLabel('ワークツリーのセットアップ')
@@ -837,19 +892,56 @@ async function approvalAndSettings({open,shot,getPage}){
  await wait()
  assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{setupCommand:'npm ci'}])
  assert.equal(projects.getProject(project.name).setupCommand,'npm ci')
+ // Unrelated saves (env, base ref, setup) keep the unresolved raw
+ // entry and never persist computed diagnostics.
+ assert.ok(fs.readFileSync(projectFile,'utf8').includes('relative/path'))
+ assert.equal(JSON.parse(fs.readFileSync(projectFile,'utf8')).externalDirIssues,undefined)
+ assert.deepEqual(projects.getProject(project.name).externalDirIssues,
+   [{path:'relative/path',list:'readOnly',reason:'path must be absolute'}])
  await draft.fill('')
  assert.equal(await useCandidate.count(),0)
  await draft.fill('npm ci')
+ // Issue #99: the invalid stored entry is shown with its reason
+ // and removable; writable registrations add/remove like the
+ // workspace tree, and the legacy read-only seed is untouched by
+ // either operation (no silent promotion).
+ const issuesRow=shell.locator('[data-external-issues]')
+ await issuesRow.getByText('relative/path',{exact:false}).waitFor()
+ assert.match(await issuesRow.innerText(),/path must be absolute/)
+ await button(issuesRow,'削除').click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead],externalDirs:[seedWrite]}])
+ assert.equal(projects.getProject(project.name).externalDirIssues,undefined)
+ assert.ok(!fs.readFileSync(projectFile,'utf8').includes('relative/path'))
+ const writableGroup=shell.locator('[data-external-writable]')
+ const readonlyGroup=shell.locator('[data-external-readonly]')
+ await writableGroup.locator('div').filter({hasText:seedWrite}).getByRole('button',{name:'削除'}).click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[]}])
+ assert.equal(projects.getProject(project.name).externalDirs,undefined)
+ const writableDir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'manta-screen-extw-'))
+ await writableGroup.getByLabel('外部ディレクトリ（読み書き可能）').fill(writableDir)
+ await button(writableGroup,'追加').click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[writableDir]}])
+ assert.deepEqual(projects.getProject(project.name).externalDirs,[writableDir])
+ await writableGroup.locator('div').filter({hasText:writableDir}).getByRole('button',{name:'削除'}).click()
+ await wait()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalDirs:[]}])
+ assert.equal(projects.getProject(project.name).externalDirs,undefined)
+ fs.rmSync(writableDir,{recursive:true,force:true})
  await accessRow.getByLabel('外部読取専用ディレクトリ').fill(extDir)
- await button(accessRow,'追加').click()
+ await button(readonlyGroup,'追加').click()
  await wait()
- assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[extDir]}])
- assert.deepEqual(projects.getProject(project.name).externalReadDirs,[extDir])
- await button(accessRow,'削除').click()
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead,extDir]}])
+ assert.deepEqual(projects.getProject(project.name).externalReadDirs,[seedRead,extDir])
+ await readonlyGroup.locator('div').filter({hasText:extDir}).getByRole('button',{name:'削除'}).click()
  await wait()
- assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[]}])
- assert.equal(projects.getProject(project.name).externalReadDirs,undefined)
+ assert.deepEqual(await p.evaluate(()=>window.calls.filter(c=>c[0]==='updateProject').at(-1).slice(1)),[project.name,{externalReadDirs:[seedRead]}])
+ assert.deepEqual(projects.getProject(project.name).externalReadDirs,[seedRead])
  fs.rmSync(extDir,{recursive:true,force:true})
+ fs.rmSync(seedRead,{recursive:true,force:true})
+ fs.rmSync(seedWrite,{recursive:true,force:true})
  await goBot()
  await wait()
  assert.equal(await top(shell),304)

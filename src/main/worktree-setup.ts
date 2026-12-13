@@ -22,11 +22,16 @@ import { seatbeltProfile, workspacePathGuards } from './seatbelt-profile'
  *
  * Orca 1.4.214 runs a repository's own `orca.yaml` scripts.setup (and
  * local Hooks) when it cuts a worktree, with optional sequencing. Manta
- * deliberately does NOT adopt the repository-originated command: an
- * untrusted checkout must never gain host execution by being cloned.
- * The command here comes only from the owner's project-settings edit
- * (`setupCommand` in projects.ts, default empty), runs only against
- * the fresh worktree it was configured for, once per successful command and worktree identity.
+ * adopts the repository-originated command only behind its trust gate
+ * (issue #97, repo-setup.ts): the worktree file's trimmed content is
+ * SHA-256 hashed and runs host-side only when the hash matches the
+ * approval the owner recorded against the project, re-confirmed on
+ * any change. An untrusted checkout never gains host execution by
+ * being cloned. The owner's own command (`setupCommand` in
+ * projects.ts, default empty) still wins when set, so an owner
+ * configured `npm ci` runs exactly as before. Either way the command
+ * runs only against the fresh worktree it was resolved for, once per
+ * successful command and worktree identity.
  *
  * Isolation: the command runs under Seatbelt with writes confined to
  * the worktree, a scratch temp, and a persistent per-project cache
@@ -61,12 +66,61 @@ export interface SetupMarker {
   status: 'running' | 'done' | 'failed'
   at: string
   code?: number | null
+  /** Where the command came from: the owner's setting or an approved repository script (#97). */
+  source?: SetupSource
 }
+
+export type SetupSource = 'owner' | 'repo'
 
 export type SetupOutcome =
   | { status: 'skipped' }
-  | { status: 'already-done' }
-  | { status: 'ran' }
+  | { status: 'already-done'; source: SetupSource }
+  | { status: 'ran'; source: SetupSource }
+
+/**
+ * A setup run that did not complete (#97 result display): the exit
+ * or timeout reason plus a sanitized output tail, so the task
+ * card and the journal can say WHY it failed. The tail rides the
+ * error only — the marker on disk never stores output.
+ */
+export class WorktreeSetupError extends Error {
+  readonly code: number | null
+  readonly timedOut: boolean
+  readonly source: SetupSource
+  readonly outputTail: string
+  constructor(args: {
+    code: number | null
+    timedOut: boolean
+    source: SetupSource
+    outputTail: string
+  }) {
+    const why = args.timedOut ? 'timed out' : `exit ${args.code ?? 'signal'}`
+    super(
+      `Worktree setup failed (${why})` +
+      (args.outputTail ? `:\n${args.outputTail}` : '')
+    )
+    this.name = 'WorktreeSetupError'
+    this.code = args.code
+    this.timedOut = args.timedOut
+    this.source = args.source
+    this.outputTail = args.outputTail
+  }
+}
+
+const ERROR_TAIL_CAP = 1600
+
+/** The failure tail worth showing: no ANSI/control bytes, no token-shaped runs, capped. */
+export function setupOutputTail(text: string): string {
+  const stripped = text
+    // eslint-disable-next-line no-control-regex -- ANSI CSI sequences are ESC-led.
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{8,}/g, '[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
+    .replace(/(Bearer|token|secret|password)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+  const trimmed = stripped.trim()
+  return trimmed.length > ERROR_TAIL_CAP ? trimmed.slice(-ERROR_TAIL_CAP) : trimmed
+}
 
 const DEFAULT_TIMEOUT_MS = 10 * 60_000
 const OUTPUT_TAIL_CAP = 64_000
@@ -223,10 +277,11 @@ const defaultRunner: SetupRunner = ({ command, workdir, cacheHome, scratch }) =>
  * worktree retries, because a failed/running marker never satisfies.
  */
 export async function ensureWorktreeSetup(
-  project: { ref: string; setupCommand?: string },
+  project: { ref: string; setupCommand?: string; source?: SetupSource },
   workdir: string,
   deps: { verifiedDir: string; run?: SetupRunner }
 ): Promise<SetupOutcome> {
+  const source: SetupSource = project.source ?? 'owner'
   const command = project.setupCommand?.trim()
   if (!command) return { status: 'skipped' }
   if (!/^[a-z0-9][a-z0-9-]*$/.test(project.ref)) {
@@ -248,7 +303,7 @@ export async function ensureWorktreeSetup(
     throw new Error('Worktree setup: not a linked worktree.')
   }
   if (setupSatisfied(readSetupMarker(gitDir), command)) {
-    return { status: 'already-done' }
+    return { status: 'already-done', source }
   }
   const projectDir = join(mantaHomeDir(), 'projects', project.ref)
   const cacheHome = join(projectDir, 'setup-cache')
@@ -263,7 +318,7 @@ export async function ensureWorktreeSetup(
   const scratch = mkdtempSync(join(realpathSync.native(tmpdir()), 'manta-setup-'))
   const hash = setupCommandHash(command)
   try {
-    writeSetupMarker(gitDir, { commandHash: hash, status: 'running', at: new Date().toISOString() })
+    writeSetupMarker(gitDir, { commandHash: hash, status: 'running', source, at: new Date().toISOString() })
     const run = deps.run ?? defaultRunner
     const result = await run({
       command,
@@ -272,26 +327,28 @@ export async function ensureWorktreeSetup(
       scratch
     })
     if (result.timedOut || result.code !== 0) {
-      const why = result.timedOut
-        ? 'timed out'
-        : `exit ${result.code ?? 'signal'}`
       writeSetupMarker(gitDir, {
         commandHash: hash,
         status: 'failed',
+        source,
         at: new Date().toISOString(),
         code: result.code
       })
-      throw new Error(
-        `Worktree setup failed (${why})`
-      )
+      throw new WorktreeSetupError({
+        code: result.code,
+        timedOut: result.timedOut === true,
+        source,
+        outputTail: setupOutputTail(result.output)
+      })
     }
     writeSetupMarker(gitDir, {
       commandHash: hash,
       status: 'done',
+      source,
       at: new Date().toISOString(),
       code: 0
     })
-    return { status: 'ran' }
+    return { status: 'ran', source }
   } finally {
     try { rmSync(scratch, { recursive: true, force: true }) } catch { /* scratch cleanup is best-effort */ }
   }

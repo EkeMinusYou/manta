@@ -145,6 +145,151 @@ test('external read-only directories validate fail-closed', t=>{
   if(w.available)assert.ok(invoke(unsafe,[['read',{path:join(ext,'alias.md')}]])[0].isError)
 })
 
+test('external roots under both grants, or nested across grants, fail closed at launch', t=>{
+  const {dir,root}=fixture(t)
+  const baseline=goWorkspace(root,join(dir,'account'),undefined,new Map())
+  t.after(baseline.close)
+  // Only a host that can start a workspace proves the launch-time
+  // rejection reason; elsewhere the same fail-closed shape holds
+  // for environment reasons and the host run covers the detail.
+  if(!baseline.available)return
+  const ext=join(dir,'ext'); fs.mkdirSync(ext)
+  const sub=join(ext,'sub'); fs.mkdirSync(sub)
+  for(const [ro,w] of [[[ext],[ext]],[[ext],[sub]],[[sub],[ext]]]){
+    const rejected=goWorkspace(root,join(dir,'account'),undefined,new Map(),ro,w)
+    t.after(rejected.close)
+    assert.equal(rejected.available,false,JSON.stringify([ro,w]))
+    assert.match(rejected.reason,/external/)
+    assert.equal(JSON.parse(rejected.env.OPENCODE_CONFIG_CONTENT).mcp,undefined)
+  }
+})
+
+test('writable external worker operations: write/edit/stage/publish per tree, read-only refusal', t=>{
+  const {dir,root}=fixture(t)
+  const extw=join(dir,'extw'), extro=join(dir,'extro')
+  fs.mkdirSync(extw); fs.mkdirSync(extro)
+  fs.writeFileSync(join(extw,'doc.md'),'external writable doc\n')
+  fs.writeFileSync(join(extro,'doc.md'),'external readonly doc\n')
+  fs.writeFileSync(join(root,'note.txt'),'workspace note\n')
+  const statOf=p=>{const s=fs.lstatSync(p);return{path:p,dev:s.dev,ino:s.ino}}
+  const temp=join(dir,'scratch'); fs.mkdirSync(temp)
+  const policy={roots:[statOf(root),statOf(extro),{...statOf(extw),writable:true}],
+    base:join(dir,'index'),temp,reader:[],records:[]}
+  const launcherText=toolLauncher(policy)
+  const workerSource=JSON.parse(launcherText.slice(
+    launcherText.indexOf('\nconst worker=')+1+13,
+    launcherText.indexOf('\nconst shellProfile=')))
+  const runWorker=input=>{
+    const r=spawnSync('/opt/homebrew/bin/node',['-e',workerSource],
+      {input:JSON.stringify({policy,job:temp,...input}),encoding:'utf8',timeout:30000})
+    assert.equal(r.status,0,r.stderr)
+    return JSON.parse(r.stdout)
+  }
+  // Dedicated tools against the writable tree behave like the root.
+  assert.match(runWorker({action:'read',a:{path:join(extw,'doc.md')}}).text,/external writable doc/)
+  assert.equal(runWorker({action:'write',a:{path:join(extw,'new.md'),content:'written externally\n'}}).text,'Written')
+  assert.equal(fs.readFileSync(join(extw,'new.md'),'utf8'),'written externally\n')
+  assert.equal(runWorker({action:'edit',a:{path:join(extw,'doc.md'),oldString:'writable',newString:'edited'}}).text,'Edited')
+  assert.match(fs.readFileSync(join(extw,'doc.md'),'utf8'),/external edited doc/)
+  // The read-only tree reads but refuses writes, exactly as before.
+  assert.match(runWorker({action:'read',a:{path:join(extro,'doc.md')}}).text,/external readonly doc/)
+  assert.match(runWorker({action:'write',a:{path:join(extro,'evil.md'),content:'bad'}}).error,/Read-only external directory/)
+  assert.equal(fs.existsSync(join(extro,'evil.md')),false)
+  // Per-tree verify/stage/publish: the writable tree verifies clean,
+  // stages into its own checked copy, and publishes edits/deletions
+  // back, leaving the read-only tree untouched and unstaged.
+  const viewDir=join(temp,'extw0'), manifestFile=join(temp,'manifest-extw0'), verifyFile=join(temp,'verify-manifest-extw0')
+  assert.equal(runWorker({action:'verify',a:{},homeDir:extw,verifyFile}).text,'direct')
+  assert.equal(runWorker({action:'verify',a:{},homeDir:root,verifyFile:join(temp,'verify-manifest')}).text,'direct')
+  runWorker({action:'stage',a:{},homeDir:extw,viewDir,manifestFile})
+  assert.equal(fs.readFileSync(join(viewDir,'doc.md'),'utf8'),'external edited doc\n')
+  fs.writeFileSync(join(viewDir,'doc.md'),'copy edited\n')
+  fs.unlinkSync(join(viewDir,'new.md'))
+  runWorker({action:'publish',a:{},homeDir:extw,viewDir,manifestFile})
+  assert.equal(fs.readFileSync(join(extw,'doc.md'),'utf8'),'copy edited\n')
+  assert.equal(fs.existsSync(join(extw,'new.md')),false)
+  assert.equal(fs.readFileSync(join(extro,'doc.md'),'utf8'),'external readonly doc\n')
+  // A symlink escape in the writable tree flips its next verify to
+  // the checked copy (host-only sub-check where links are denied).
+  try{
+    fs.symlinkSync(join(dir,'outside'),join(extw,'link'))
+    assert.equal(runWorker({action:'verify',a:{},homeDir:extw,verifyFile}).text,'copy')
+  }catch(e){
+    if(e.code!=='EPERM'&&e.code!=='EACCES')throw e
+  }
+})
+
+test('writable external directories share workspace read/edit/shell permissions; git pull stays blocked everywhere',
+ {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
+  const {dir,root}=fixture(t)
+  const extw=join(dir,'extw'), extro=join(dir,'extro')
+  fs.mkdirSync(extw); fs.mkdirSync(extro)
+  fs.writeFileSync(join(extw,'doc.md'),'external writable doc\n')
+  fs.writeFileSync(join(extro,'doc.md'),'external readonly doc\n')
+  fs.writeFileSync(join(root,'.git'),'gitdir: fixture\n')
+  fs.writeFileSync(join(extw,'.git'),'gitdir: fixture\n')
+  fs.writeFileSync(join(root,'note.txt'),'workspace note\n')
+  const w=goWorkspace(root,join(dir,'account'),undefined,new Map(),[extro],[extw])
+  t.after(w.close)
+  assert.equal(w.available,true,w.reason)
+  const out=invoke(w,[
+    ['read',{path:join(extw,'doc.md')}],
+    ['write',{path:join(extw,'new.md'),content:'written externally\n'}],
+    ['edit',{path:join(extw,'doc.md'),oldString:'writable',newString:'edited'}],
+    ['write',{path:join(extro,'evil.md'),content:'bad'}],
+    ['shell',{command:'cat "'+join(extw,'doc.md')+'"'}],
+    ['shell',{command:'echo shell-made > "'+join(extw,'shell.md')+'"'}],
+    ['read',{path:join(extw,'.git')}],
+    ['read',{path:join(root,'.git')}],
+    ['shell',{command:'git pull'}],
+    ['shell',{command:'node -e "require(\'net\').connect(1,\'127.0.0.1\')"'}]
+  ])
+  assert.match(out[0].content[0].text,/external writable doc/)
+  assert.ok(!out[1].isError,out[1].content[0].text)
+  assert.equal(fs.readFileSync(join(extw,'new.md'),'utf8'),'written externally\n')
+  assert.ok(!out[2].isError,out[2].content[0].text)
+  assert.match(fs.readFileSync(join(extw,'doc.md'),'utf8'),/external edited doc/)
+  assert.equal(out[3].isError,true,'read-only external folder refuses writes')
+  assert.equal(fs.existsSync(join(extro,'evil.md')),false)
+  assert.match(out[4].content[0].text,/external edited doc/,'shell reads the writable external folder directly')
+  assert.ok(!out[5].isError,out[5].content[0].text)
+  assert.equal(fs.readFileSync(join(extw,'shell.md'),'utf8'),'shell-made\n')
+  assert.equal(out[6].isError,true,'.git is protected in the external folder too')
+  assert.equal(out[7].isError,true,'.git is protected in the workspace too')
+  assert.equal(out[8].isError,true,'git pull is blocked by the same .git/network restrictions as the workspace')
+  assert.equal(out[9].isError,true,'network is denied')
+  // A symlink makes the writable tree unverifiable for direct shell
+  // execution: shell then runs against its checked copy and the
+  // result is published back, while the dedicated tools keep
+  // working on the real tree with per-file checks.
+  const outside=join(dir,'outside.txt'); fs.writeFileSync(outside,'outside\n')
+  try{ fs.symlinkSync(outside,join(extw,'link')) }catch(e){
+    if(e.code==='EPERM'||e.code==='EACCES')return t.skip('symlink creation denied by the parent sandbox')
+    throw e
+  }
+  const w2=goWorkspace(root,join(dir,'account'),undefined,new Map(),[extro],[extw])
+  t.after(w2.close)
+  assert.equal(w2.available,true,w2.reason)
+  const launcherPath=JSON.parse(w2.env.OPENCODE_CONFIG_CONTENT).mcp.workspace.command.at(-1)
+  const policy=JSON.parse(fs.readFileSync(launcherPath,'utf8').match(/^const policy=(.*)\nconst worker=/s)[1])
+  const copyExt=join(policy.temp,'extw0')
+  const out2=invoke(w2,[
+    ['read',{path:join(extw,'link')}],
+    ['read',{path:join(extw,'doc.md')}],
+    ['shell',{command:'cat "'+join(copyExt,'doc.md')+'"'}],
+    ['shell',{command:'echo copy-made > "'+join(copyExt,'copy.md')+'"'}],
+    ['shell',{command:'cat note.txt'}],
+    ['shell',{command:'git pull'}]
+  ])
+  assert.equal(out2[0].isError,true,'symlink escape refused by the read tool')
+  assert.match(out2[1].content[0].text,/external edited doc/)
+  assert.match(out2[2].content[0].text,/external edited doc/,'shell reads the checked copy of the external folder')
+  assert.ok(!out2[3].isError,out2[3].content[0].text)
+  assert.equal(fs.readFileSync(join(extw,'copy.md'),'utf8'),'copy-made\n','copy writes publish back to the real folder')
+  assert.match(out2[4].content[0].text,/workspace note/)
+  assert.equal(out2[5].isError,true,'git pull stays blocked in copy mode too')
+})
+
 test('Seatbelt protects host state and the read-only Git comparison', {skip:process.env.MANTA_TEST_SEATBELT!=='1'}, t=>{
   const {dir,root} = fixture(t)
   const name = 'src/main/permission-modes.ts'
@@ -504,9 +649,9 @@ input.on('data',chunk=>{
   // walk; anything else uses the checked copy (stage/publish), and
   // no grant is widened either way.
   assert.ok(launcherText.includes('const directProfile = shellProfile +'))
-  assert.ok(launcherText.includes("shellMode=verdict==='direct'?'direct':'copy'"))
-  assert.match(launcherText,/checked\('stage',policy\.temp\)/)
-  assert.match(launcherText,/checked\('publish',policy\.temp\)/)
+  assert.ok(launcherText.includes("shellModes.set(h,verdict==='direct'?'direct':'copy')"))
+  assert.match(launcherText,/checked\('stage',policy\.temp,/)
+  assert.match(launcherText,/checked\('publish',policy\.temp,/)
   const launcherPath = join(dir,'tools.cjs')
   fs.writeFileSync(launcherPath,launcherText)
   const runTool = (args,pol=policy,toolName='headless_check')=>{

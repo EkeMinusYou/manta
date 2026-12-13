@@ -19,7 +19,7 @@ async function git(cwd: string, args: string[], input?: Buffer, index?: string):
   return (await gitBytes(cwd, args, input, index)).toString('utf8')
 }
 
-async function gitBytes(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
+export async function gitBytes(cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> {
   const pending = execute('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'submodule.recurse=false',
@@ -95,7 +95,7 @@ export async function verifyWorkerTree(root: string, workdir: string, branch?: s
   }
 }
 
-interface Scope {
+export interface Scope {
   home: string
   botId: string
   folder: string
@@ -109,14 +109,14 @@ interface Scope {
   secrets?: string[]
 }
 
-function validPath(path: unknown): path is string {
+export function validPath(path: unknown): path is string {
   return typeof path === 'string' && path.length <= 512 &&
     path.split('/').every(part => /^[a-zA-Z0-9_@][a-zA-Z0-9_@. +()-]*$/.test(part) && !/[. ]$/.test(part))
 }
 
 // Read one bounded, single-link file. Check the opened inode against the
 // canonical path before using any bytes, including the owner's grant.
-function readRegular(path: string): Buffer {
+export function readRegular(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)
@@ -132,7 +132,7 @@ function readRegular(path: string): Buffer {
 
 // Only absence selects the default. An unreadable, invalid, mismatched or
 // disabled policy never falls back to an unrestricted task.
-function grant(s: Scope): string[] | null {
+export function grant(s: Scope): string[] | null {
   const path = join(s.home, 'worker-commits.json')
   const stat = lstatSync(path, { throwIfNoEntry: false })
   if (!stat) return null
@@ -203,7 +203,7 @@ async function changes(s: Scope, dir: string) {
   return { dirty, candidates }
 }
 
-function protectedPath(path: string): boolean {
+export function protectedPath(path: string): boolean {
   return /(?:^|[/._ -])(?:secrets?|credentials?|passwords?|passwd|tokens?|api[-_]?keys?|private[-_]?keys?|auth|oauth|service[-_]?accounts?|google-services|GoogleService-Info|keytab|id_(?:rsa|dsa|ecdsa|ed25519)|kubeconfig|keychain|env)(?:[/._ -]|$)/i.test(path) ||
     /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|cer|mobileprovision|sqlite3?|db|kubeconfig|tfstate|tfvars)$/i.test(path)
 }
@@ -432,7 +432,7 @@ async function commit(s: Scope, dir: string, head: string, message: string, file
   }
 }
 
-function checkIdle(dir: string): void {
+export function checkIdle(dir: string): void {
   check(!['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START']
     .some(name => existsSync(join(dir, name))), 'operation in progress')
 }

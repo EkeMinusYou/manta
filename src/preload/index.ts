@@ -643,6 +643,9 @@ export interface MantaApi {
   listProjects: () => Promise<ProjectSummary[]>
   createProject: (input: CreateProjectInput) => Promise<ProjectSummary>
   suggestProjectSetup: (name: string) => Promise<import('../main/setup-suggestion').SetupSuggestion>
+  repoSetup: (name: string) => Promise<import('../main/repo-setup').RepoSetupSummary>
+  approveRepoSetup: (name: string, contentHash: string) => Promise<import('../main/repo-setup').RepoSetupSummary>
+  revokeRepoSetup: (name: string) => Promise<import('../main/repo-setup').RepoSetupSummary>
   updateProject: (name: string, patch: UpdateProjectPatch) => Promise<ProjectSummary>
   deleteProject: (name: string) => Promise<ProjectSummary[]>
   scanProjectFolder: (
@@ -1220,6 +1223,9 @@ const api: MantaApi = {
   createProject: (input) =>
     ipcRenderer.invoke('projects:create', input) as Promise<ProjectSummary>,
   suggestProjectSetup: (name) => ipcRenderer.invoke('projects:suggestSetup', name),
+  repoSetup: (name) => ipcRenderer.invoke('projects:repoSetup', name),
+  approveRepoSetup: (name, contentHash) => ipcRenderer.invoke('projects:approveRepoSetup', name, contentHash),
+  revokeRepoSetup: (name) => ipcRenderer.invoke('projects:revokeRepoSetup', name),
   updateProject: (name, patch) =>
     ipcRenderer.invoke('projects:update', name, patch) as Promise<ProjectSummary>,
   deleteProject: (name) =>
