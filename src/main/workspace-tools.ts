@@ -22,6 +22,12 @@ export interface ToolPolicy {
    * environment. The launcher spawns it directly and drives CDP over
    * --remote-debugging-pipe (#98); no playwright-core is loaded. */
   browser?: { shell: string }
+  /** Per-task pull-request endpoint (#105): a Unix socket in the host
+   * (main process) plus its one-task token. The launcher (trusted
+   * host code running outside Seatbelt) forwards the fixed request
+   * shape there; git/gh and every credential stay in the host. The
+   * tool is listed only when this is present. */
+  pr?: { socketPath: string; token: string }
 }
 
 // The shell profile's secret regexes carry exact shipped-path
@@ -45,7 +51,7 @@ export function toolLauncher(policy: ToolPolicy): string {
 }
 
 const launcher = String.raw`
-const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process')
+const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), net=require('node:net')
 // The shell runs directly in the dedicated tree. Bot-folder records
 // (accounts, other workers' state, gates, ...) stay outside it even
 // when the tree is the bot folder itself.
@@ -55,7 +61,8 @@ const directProfile = shellProfile + policy.records.map(name=>{
 }).join('')
 const fields = {
   read:['path'], list:['path'], glob:['pattern','path'], grep:['pattern','path'],
-  write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent']
+  write:['path','content'], edit:['path','oldString','newString'], shell:['command'], diff:[], headless_check:['text'], headless_usage_check:['percent'],
+  pull_request_create:['title','body','draft','files']
 }
 const writableExts=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)
 const readonlyExts=policy.roots.slice(1).filter(r=>!r.writable).length
@@ -68,10 +75,16 @@ const tools = Object.entries(fields).map(([name,keys])=>({
     name==='diff' ? 'Compare tracked source with the verified Git index snapshot.' :
     name==='headless_check' ? 'Render a fixed local test page in the dedicated sandboxed headless shell: fill, click and screenshot it. No scripts, URLs, network or host files; the only input is optional text.' :
     name==='headless_usage_check' ? 'Render the built app with fixed mock usage data in the dedicated sandboxed headless shell and report the actual usage bar. No real accounts, network or host files beyond checked built renderer assets; the only input is an optional percent.' :
+    name==='pull_request_create' ? 'Create a GitHub pull request for this task dedicated branch. The host verifies the repository, branch and eligible changes, commits if needed, pushes the dedicated branch (never main, never force) and creates the PR with gh; credentials stay on the host and no repository, branch or base can be supplied. Optional title, body, draft and exact files. Returns structured JSON with the PR URL or a coded failure.' :
     (name==='write'||name==='edit') ? name+' in the workspace'+(writableExts.length?' and in registered writable external folders':'')+(readonlyExts?' (read-only external folders refuse writes)':'') : name+' in the workspace',
   inputSchema:{type:'object',additionalProperties:false,properties:Object.fromEntries(keys.map(k=>[k,{type:'string'}])),
-    required:keys.filter(k=>!(name==='headless_check'&&k==='text')&&!(name==='headless_usage_check'&&k==='percent')&&(k!=='path'||['read','edit','write'].includes(name)))}
-}))
+    required:keys.filter(k=>!(name==='headless_check'&&k==='text')&&!(name==='headless_usage_check'&&k==='percent')&&name!=='pull_request_create'&&(k!=='path'||['read','edit','write'].includes(name)))}
+})).filter(t=>t.name!=='pull_request_create'||!!policy.pr)
+// pull_request_create is the one tool whose inputs are not all strings.
+for(const t of tools)if(t.name==='pull_request_create'){
+  t.inputSchema.properties={title:{type:'string'},body:{type:'string'},draft:{type:'boolean'},files:{type:'array',items:{type:'string'}}}
+  t.inputSchema.required=[]
+}
 // Fixed-operation dedicated verification. No caller script, selector,
 // URL or path is accepted: pages are constants or the checked built
 // renderer, requests outside that are aborted, the profile is a fresh
@@ -322,9 +335,49 @@ async function headlessUsageCheck(percentText,tmp){
 // that tree on 'copy'. Read-only external folders never reach the
 // shell at all.
 let shellModes=null
+// pull_request_create (#105) never runs git/gh here: this trusted
+// launcher only forwards the fixed {title,body,draft,files} shape to
+// the host endpoint in policy.pr (path + one-task token, no
+// credentials) and returns the host's structured JSON verbatim. The
+// host verifies the task, repository, dedicated branch and change
+// set, asks the owner when the brief did not explicitly request a
+// PR, commits/pushes/creates there, and answers with the PR URL or
+// a coded failure. The wait can park on that approval, so it is
+// bounded only by the task itself (socket close) and a long cap.
+async function prCall(a) {
+  if(!policy.pr)return JSON.stringify({ok:false,code:'permission_denied',stage:'availability',message:'pull_request_create is not available for this workspace'})
+  return new Promise((resolve,reject)=>{
+    let settled=false
+    const sock=net.createConnection(policy.pr.socketPath)
+    const timer=setTimeout(()=>{if(!settled){settled=true;sock.destroy();reject(Error('pull request request timed out'))}},30*60*1000)
+    if(timer.unref)timer.unref()
+    let buffer=''
+    const done=value=>{if(settled)return;settled=true;clearTimeout(timer);resolve(value)}
+    sock.setEncoding('utf8')
+    // Line protocol: the endpoint token as a bare first line, then
+    // one JSON request line ({input}).
+    sock.on('connect',()=>sock.write(policy.pr.token+'\n'+JSON.stringify({input:a})+'\n'))
+    sock.on('data',chunk=>{
+      buffer+=chunk
+      const index=buffer.indexOf('\n')
+      if(index>=0){done(buffer.slice(0,index).trim()||'{}');sock.end()}
+    })
+    sock.on('error',error=>{if(!settled){settled=true;clearTimeout(timer);reject(error)}})
+    sock.on('close',()=>{if(buffer.trim())done(buffer.trim())})
+  })
+}
 async function call(name,a) {
   const tool=tools.find(t=>t.name===name)
-  if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string'||a[k].includes('\0')) ||
+  if(name==='pull_request_create'&&tool){
+    // The one non-string input shape: validated here for transport
+    // sanity; the host re-validates everything (pull-request.ts).
+    const bad=!a||typeof a!=='object'||Array.isArray(a)||Object.keys(a).some(k=>!fields[name].includes(k))||
+      (a.title!==undefined&&(typeof a.title!=='string'||a.title.includes('\0')||a.title.length>512))||
+      (a.body!==undefined&&(typeof a.body!=='string'||a.body.includes('\0')||a.body.length>40000))||
+      (a.draft!==undefined&&typeof a.draft!=='boolean')||
+      (a.files!==undefined&&(!Array.isArray(a.files)||a.files.length>64||a.files.some(f=>typeof f!=='string'||f.includes('\0')||f.length>512)))
+    if(bad)throw Error('Invalid workspace request')
+  } else if(!tool || !a || Object.keys(a).some(k=>!fields[name].includes(k)||typeof a[k]!=='string'||a[k].includes('\0')) ||
     tool.inputSchema.required.some(k=>typeof a[k]!=='string')) throw Error('Invalid workspace request')
   const job=fs.mkdtempSync(path.join(policy.temp,'operation-'))
   const tmp=path.join(job,'tmp')
@@ -341,6 +394,10 @@ async function call(name,a) {
     fs.mkdirSync(tmp)
     if(name==='headless_check')return await headlessCheck(a.text,tmp)
     if(name==='headless_usage_check')return await headlessUsageCheck(a.percent,tmp)
+    if(name==='pull_request_create'){
+      try{return await prCall(a)}
+      catch{return JSON.stringify({ok:false,code:'pr_create_failed',stage:'endpoint',message:'The pull request endpoint is unavailable; continue without creating a pull request'})}
+    }
     if(name!=='shell')return checked(name)
     const root=policy.roots[0].path, view=path.join(policy.temp,'tree')
     const writableRoots=policy.roots.slice(1).filter(r=>r.writable).map(r=>r.path)

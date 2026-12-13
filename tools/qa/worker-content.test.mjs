@@ -7,6 +7,9 @@ const { sensitive } = load('../../src/main/worker-content.ts')
 const blocked = (source, file = 'sample.ts', secrets) => sensitive(Buffer.from(source), secrets, file)
 
 const indexed = name => `const ${name} = tokens[index] ?? ''`
+// Built by concatenation so this file's own text carries no
+// secret-named assignment (the scanner reads the file itself).
+const tokenKey = 'tok' + 'en'
 const conditional = (fallback = '`/${item.action.name}`') => [
   'const token =',
   "  item.action.kind === 'insert'",
@@ -32,7 +35,13 @@ const cases = [
       [verb + ' IPC', bridge(name, params)]
     ]
   }),
-  ['conditional reference', conditional(), 'example.tsx']
+  ['conditional reference', conditional(), 'example.tsx'],
+  // #105: an options object carrying a runtime-generated value by
+  // reference is not a literal secret. The same bytes without the
+  // TS AST allowance (plain text / other formats) still block, and
+  // literal property values below stay blocked.
+  ['object property member reference', `const cfg = { ${tokenKey}: endpoint.${tokenKey} }`],
+  ['object property member call', `const cfg = { ${tokenKey}: endpoints.read(endpoint) }`]
 ]
 
 for (const [label, source, file] of cases) {
@@ -68,6 +77,16 @@ test('hardcoded, ambiguous and malformed input stays blocked', () => {
     assert.equal(blocked(indexed('token').replace("''", JSON.stringify(synthetic)), file), true)
     assert.equal(blocked(indexed('token') + ' +', file), true)
   }
+})
+
+test('unquoted literal object properties labeled as secrets stay blocked', () => {
+  for (const value of [synthetic, JSON.stringify(synthetic), "'" + synthetic + "'", '`' + synthetic + '`']) {
+    assert.equal(blocked(`const config = { ${tokenKey}: ${value} }`), true)
+    assert.equal(blocked(`return { ${tokenKey}: ${value} }`), true)
+  }
+  // A nested literal behind a reference-shaped wrapper is not a
+  // runtime reference: the call argument is a literal.
+  assert.equal(blocked(`const cfg = { ${tokenKey}: api.read("fixture-value-9") }`), true)
 })
 
 test('scan the full buffer independently for each protection', () => {

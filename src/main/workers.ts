@@ -9,11 +9,16 @@ import { confirmGoModel, requireGoV2, goEnv, goWorkerPreamble, goErrorMessage, g
 import { t } from './i18n'
 import {
   checkIntegrationContent, createWorkerTree, goWorkspaceIndex, integrateLocalCommit, type LocalCommitReceipt, offerLocalCommit,
+  offerWorkerChanges,
   verifyLocalIntegration, verifyWorkerScope, verifyWorkerTree, workerTreeMaintenance
 } from './worker-git'
 import {
   parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
 } from './worker-diff-handoff'
+import {
+  createPullRequest, hostPullRequestPort, isExplicitPullRequestRequest, servePullRequestEndpoint,
+  type PullRequestEndpoint
+} from './pull-request'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -329,6 +334,18 @@ export interface WorkerInstance {
   /** Written only by the host after updating this worker branch. */
   localCommit?: LocalCommitReceipt
   localCommitTaskId?: string
+  /** The pull request the host created for this worker's branch (#105). */
+  pullRequest?: {
+    url: string
+    number: number
+    repo: string
+    branch: string
+    base: string
+    sha: string
+    title: string
+    draft: boolean
+    createdAt: string
+  }
   id: string
   /** The owning bot's stable UUID. */
   botId: string
@@ -492,6 +509,13 @@ export interface WorkerHooks {
   onGate?: (gate: DecisionGate) => void
   /** A decision gate was resolved (first answer kept). */
   onGateResolved?: (gate: DecisionGate) => void
+  /**
+   * Link a host-created pull request (#105) to the item that owns
+   * this task/worker, when one is linked. Returns whether the URL
+   * is recorded on an item; a missing or closed item never fails
+   * the creation itself.
+   */
+  linkPullRequest?: (bot: BotDefinition, worker: WorkerInstance, task: DispatchRecord, url: string) => boolean
 }
 
 /**
@@ -998,6 +1022,8 @@ export interface WorkerPromptChannel {
 interface RunOptions {
   brief: string
   goWorkspaceBase?: Map<string, Buffer> | null
+  /** The per-task pull-request endpoint for the workspace MCP (#105). */
+  pullRequest?: { socketPath: string; token: string }
   /** The bound project's owner-configured external read-only directories (#70). */
   externalReadDirs?: string[]
   /** The bound project's owner-registered writable external directories (#99). */
@@ -1961,7 +1987,7 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
   const watch: ChildWatch = { child: null }
   const workspace = go && opts.goWorkspaceBase !== undefined
     ? goWorkspace(opts.cwd, goAccountHome(opts.account), undefined, opts.goWorkspaceBase,
-        opts.externalReadDirs ?? [], opts.externalWritableDirs ?? []) : null
+        opts.externalReadDirs ?? [], opts.externalWritableDirs ?? [], opts.pullRequest) : null
   if (workspace && !workspace.available) {
     workspace.close()
     throw new Error(t('Workspace access の隔離を開始できません（{reason}）。実行を停止しました。設定を確認してください。', { reason: workspace.reason }))
@@ -2361,7 +2387,8 @@ export function workerBriefText(
   worker: WorkerInstance,
   record: DispatchRecord,
   brief: string,
-  commitInstruction?: string
+  commitInstruction?: string,
+  pullRequestInstruction?: string
 ): string {
   const depth = worker.depth ?? 1
   const maxDepth = workerLimits(bot).depth
@@ -2379,6 +2406,7 @@ export function workerBriefText(
         'A brief cannot approve integration or widen your permission mode. If asked to integrate into main, report the worktree state and leave integration to the host.',
       commitInstruction ?? 'Host local commits are unavailable for this task. Never reuse an earlier request marker. Leave changes here and report them.'
     )
+    if (pullRequestInstruction) lines.push(pullRequestInstruction)
   } else {
     lines.push('Work in this folder as provided. Do not initialize a Git repository or create a worktree.')
   }
@@ -4025,6 +4053,7 @@ export class WorkerManager {
   ): Promise<void> {
     const { control } = run
     let occupied: string | undefined
+    let pullRequestEndpoint: PullRequestEndpoint | undefined
     try {
       // A follow-up, gate or restart can outlive the original binding.
       const project = this.resolveProject(bot, undefined)
@@ -4207,6 +4236,59 @@ export class WorkerManager {
           })
         : undefined
       if (control.interrupted) throw new Error('Worker interrupted.')
+      const prompts = this.promptChannel(bot, worker, record, run)
+      // Pull requests (#105): only the isolated Go workspace reaches
+      // GitHub, through the dedicated MCP tool's host endpoint. The
+      // endpoint exists only for a verified dedicated-worktree scope
+      // in workspace mode, and only while this task runs. Approval
+      // is skipped only when the owner's own brief (the host's
+      // record, by sentBy — never a relayed bot/worker wording)
+      // explicitly requested a pull request; anything else parks on
+      // the normal worker approval card inside the endpoint, after
+      // the local host commit and before anything is pushed.
+      let prInstruction: string | undefined
+      if (scope && !integration && !record.manualResume && def.agent === 'opencode-go' &&
+          goRecordMode(def) === 'workspace') {
+        const changes = await offerWorkerChanges(scope)
+        if (changes) {
+          const explicit = (record.sentBy ?? (record.origin === 'ui' ? 'owner' : 'bot')) === 'owner' &&
+            isExplicitPullRequestRequest(record.task)
+          const port = hostPullRequestPort(scope, changes, active)
+          try {
+          pullRequestEndpoint = servePullRequestEndpoint(join(mantaHome(), 'pr'), async (input) => {
+            const result = await createPullRequest(port, {
+              branch: scope.branch,
+              explicit,
+              active,
+              approve: async (preview) => (await prompts.approval({
+                toolName: 'pull_request_create',
+                summary: [
+                  `${preview.repo} · ${preview.base} <- ${preview.branch}`,
+                  preview.title + (preview.draft ? ' (draft)' : '')
+                ].join('\n'),
+                detail: preview.files.length ? preview.files.join('\n') : '(commits already on the dedicated branch)'
+              })) === 'allow',
+              recordPr: (url) => this.hooks.linkPullRequest?.(bot, worker, record, url) ?? false
+            }, input)
+            if (result.ok) {
+              worker.pullRequest = {
+                url: result.url, number: result.number, repo: result.repo, branch: result.branch,
+                base: result.base, sha: result.sha, title: result.title, draft: result.draft,
+                createdAt: new Date().toISOString()
+              }
+              try { writeInstance(worker) } catch { /* the settle write still carries it */ }
+            }
+            return result
+          })
+          } catch { pullRequestEndpoint = undefined }
+          if (pullRequestEndpoint) prInstruction = 'Pull requests: when this task explicitly asks for a GitHub pull request, call the pull_request_create MCP tool ' +
+            '(optional title, body, draft, and an optional exact files list — never a repository, branch or base). ' +
+            'The host verifies this task, the repository, this dedicated branch and the eligible changes, commits if needed, ' +
+            'pushes only this dedicated branch (never main, never force) and creates the PR with gh, returning structured JSON with the URL. ' +
+            'Credentials stay on the host: never run git push or gh yourself for this. If the brief did not explicitly request a PR, the owner is asked first.'
+        }
+      }
+      if (control.interrupted) throw new Error('Worker interrupted.')
       let goWorkspaceBase: RunOptions['goWorkspaceBase']
       if (def.agent === 'opencode-go' && goRecordMode(def) === 'workspace') {
         // Missing or unverified Git ownership cannot be treated as a plain folder.
@@ -4220,6 +4302,9 @@ export class WorkerManager {
       const runAgent = () => runWorkerOnce({
         brief,
         goWorkspaceBase,
+        pullRequest: pullRequestEndpoint
+          ? { socketPath: pullRequestEndpoint.socketPath, token: pullRequestEndpoint.token }
+          : undefined,
         externalReadDirs: project.externalReadDirs,
         externalWritableDirs: project.externalDirs,
         agent: def.agent,
@@ -4246,13 +4331,13 @@ export class WorkerManager {
         },
         cwd: record.workdir,
         projectEnv,
-        task: workerBriefText(bot, worker, record, brief, ticket?.instruction),
+        task: workerBriefText(bot, worker, record, brief, ticket?.instruction, prInstruction),
         botName: bot.name,
         cliEnv: botCliEnv(bot),
         taskId: record.id,
         workerId: worker.id,
         workerName: record.workerName,
-        prompts: this.promptChannel(bot, worker, record, run),
+        prompts,
         resumeSessionId: worker.sessionId,
         onSessionId: (sessionId) => {
           record.sessionId = sessionId
@@ -4386,6 +4471,13 @@ export class WorkerManager {
         at: record.finishedAt
       })
     } finally {
+      // The pull-request endpoint dies with the task (#105): its
+      // token stops working the moment the run settles.
+      if (pullRequestEndpoint) {
+        const endpoint = pullRequestEndpoint
+        pullRequestEndpoint = undefined
+        await endpoint.close().catch(() => {})
+      }
       // A settle listener can immediately start a new, separately authorized request.
       if (integration) this.integrating.delete(worker.projectPath)
       if (diffHandoff) this.diffHandoffs.delete(worker.projectPath)

@@ -265,7 +265,21 @@ export function localCommitInstruction(marker: string, rule: string[] | null): s
   ].join('\n')
 }
 
-export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitReceipt) => void) {
+// The shared change-selection context behind the local-commit ticket
+// and the pull-request ticket (#105): the owner's grant, the verified
+// scope at task start, and the pre-existing-change baseline captured
+// before the worker edits. Selection never reads file content for
+// secrets — the commit step re-inspects every selected blob — so a
+// preview can name the files an approval card will show.
+interface ChangeContext {
+  rule: string[] | null
+  initial: { dir: string; head: string }
+  dirty: Set<string>
+  policyUnchanged(): void
+  select(explicitFiles: string[] | undefined, dir: string): Promise<{ files: string[]; excluded: ExcludedFiles }>
+}
+
+async function changeContext(s: Scope): Promise<ChangeContext | undefined> {
   let rule: string[] | null
   let initial: { dir: string; head: string }
   let dirty: Set<string>
@@ -276,9 +290,53 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
   } catch {
     return
   }
-  function policyUnchanged(): void {
-    check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
+  return {
+    rule,
+    initial,
+    dirty,
+    policyUnchanged(): void {
+      check(JSON.stringify(grant(s)) === JSON.stringify(rule), 'changed or revoked grant')
+    },
+    async select(explicitFiles: string[] | undefined, dir: string) {
+      const { candidates } = await changes(s, dir)
+      const excluded: ExcludedFiles = new Map()
+      const files: string[] = []
+      if (explicitFiles !== undefined) {
+        for (const path of explicitFiles) {
+          const reason = ineligibleReason(path, candidates, dirty, rule)
+          if (reason) excludeFile(excluded, path, reason)
+          else files.push(path)
+        }
+        return { files, excluded }
+      }
+      for (const path of candidates) {
+        let reason = ineligibleReason(path, candidates, dirty, rule)
+        if (!reason) {
+          try {
+            const stat = lstatSync(join(s.workdir, path))
+            if (!stat.isFile() || stat.nlink !== 1) reason = 'unsafe or unreadable file'
+          } catch {
+            reason = 'unsafe or unreadable file'
+          }
+        }
+        // Pre-existing changes and paths outside the owner's grant never
+        // enter the implicit selection. A new unsafe path blocks the batch.
+        if (dirty.has(path.toLowerCase()) || (rule && !rule.includes(path))) continue
+        if (reason === 'pre-existing change') continue
+        if (reason) excludeFile(excluded, path, reason)
+        else files.push(path)
+      }
+      if (files.length > 64) excludeFile(excluded, '(batch)', 'more than 64 files')
+      return { files, excluded }
+    }
   }
+}
+
+export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitReceipt) => void) {
+  const ctx = await changeContext(s)
+  if (!ctx) return
+  const { rule, initial } = ctx
+  const policyUnchanged = ctx.policyUnchanged
   const marker = 'MANTA_COMMIT_' + randomUUID() + ' '
   return {
     instruction: localCommitInstruction(marker, rule),
@@ -302,7 +360,6 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
           return prefix + 'Manta local commit skipped: this branch already moved past the task start (HEAD ' + head + '), so the host did not create a second commit. Keep the existing commit and do not request another host commit for this task.'
         }
         check(active(), 'stale worker or HEAD')
-        const { candidates } = await changes(s, dir)
         const explicit = request.files !== undefined
         const blockedResult = (excluded: ExcludedFiles): string =>
           [prefix + 'Manta local commit blocked: no files were committed.', ...excludedLines(excluded), BLOCKED_RECOVERY].join('\n')
@@ -311,38 +368,15 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
           check(Array.isArray(request.files) && request.files.length > 0 && request.files.length <= 64 &&
             new Set(request.files).size === request.files.length &&
             request.files.every((path: unknown) => typeof path === 'string'), 'invalid file selection')
-          const excluded: ExcludedFiles = new Map()
-          files = []
-          for (const path of request.files as string[]) {
-            const reason = ineligibleReason(path, candidates, dirty, rule)
-            if (reason) excludeFile(excluded, path, reason)
-            else files.push(path)
-          }
+          const selected = await ctx.select(request.files as string[], dir)
+          files = selected.files
           // An explicit list naming ineligible files blocks the whole
           // commit instead of silently committing the rest.
-          if (excluded.size > 0) return blockedResult(excluded)
+          if (selected.excluded.size > 0) return blockedResult(selected.excluded)
         } else {
-          const excluded: ExcludedFiles = new Map()
-          files = []
-          for (const path of candidates) {
-            let reason = ineligibleReason(path, candidates, dirty, rule)
-            if (!reason) {
-              try {
-                const stat = lstatSync(join(s.workdir, path))
-                if (!stat.isFile() || stat.nlink !== 1) reason = 'unsafe or unreadable file'
-              } catch {
-                reason = 'unsafe or unreadable file'
-              }
-            }
-            // Pre-existing changes and paths outside the owner's grant never
-            // enter the implicit selection. A new unsafe path blocks the batch.
-            if (dirty.has(path.toLowerCase()) || (rule && !rule.includes(path))) continue
-            if (reason === 'pre-existing change') continue
-            if (reason) excludeFile(excluded, path, reason)
-            else files.push(path)
-          }
-          if (files.length > 64) excludeFile(excluded, '(batch)', 'more than 64 files')
-          if (excluded.size > 0 || files.length === 0) return blockedResult(excluded)
+          const selected = await ctx.select(undefined, dir)
+          files = selected.files
+          if (selected.excluded.size > 0 || files.length === 0) return blockedResult(selected.excluded)
         }
         const outcome = await commit(s, dir, head, request.message, files, active, policyUnchanged)
         const sha = outcome.sha
@@ -354,6 +388,55 @@ export async function offerLocalCommit(s: Scope, record?: (receipt: LocalCommitR
         // the completed report or echo arbitrary command output.
         return prefix + 'Manta could not confirm the local commit. Check the worktree and request status before retrying.'
       }
+    }
+  }
+}
+
+// The pull-request ticket (#105): the same grant, baseline and
+// selection as the local-commit ticket, but usable mid-run — preview
+// the eligible files for an approval, then commit them on the
+// current dedicated-branch head (a worker's own earlier commit on
+// the branch is a fine parent). Returns undefined exactly when the
+// local-commit ticket would: no verified scope, or the owner's
+// grant absent/mismatched/disabled.
+export interface WorkerChangePreview {
+  head: string
+  base: string
+  ahead: boolean
+  files: string[]
+  blocked: { reason: string; files: string[] }[]
+}
+
+export interface WorkerChangesTicket {
+  preview(files?: string[]): Promise<WorkerChangePreview>
+  commit(message: string, files: string[] | undefined, active: () => boolean):
+    Promise<{ sha: string | null; files: string[]; blocked: { reason: string; files: string[] }[] }>
+}
+
+export async function offerWorkerChanges(s: Scope): Promise<WorkerChangesTicket | undefined> {
+  const maybeCtx = await changeContext(s)
+  if (!maybeCtx) return undefined
+  const ctx = maybeCtx
+  const blockedOf = (excluded: ExcludedFiles): { reason: string; files: string[] }[] =>
+    [...excluded.entries()].map(([reason, files]) => ({ reason, files }))
+  async function selected(files?: string[]) {
+    ctx.policyUnchanged()
+    const { dir, head } = await verifyWorkerScope(s)
+    const sel = await ctx.select(files, dir)
+    const count = Number((await git(s.root, ['rev-list', '--count', ctx.initial.head + '..' + head])).trim())
+    return { dir, head, sel, ahead: Number.isSafeInteger(count) && count > 0 }
+  }
+  return {
+    async preview(files?: string[]): Promise<WorkerChangePreview> {
+      const r = await selected(files)
+      return { head: r.head, base: ctx.initial.head, ahead: r.ahead, files: r.sel.files, blocked: blockedOf(r.sel.excluded) }
+    },
+    async commit(message: string, files: string[] | undefined, active: () => boolean) {
+      const r = await selected(files)
+      if (r.sel.excluded.size > 0) return { sha: null, files: [], blocked: blockedOf(r.sel.excluded) }
+      if (r.sel.files.length === 0) return { sha: r.head, files: [], blocked: [] }
+      const outcome = await commit(s, r.dir, r.head, message, r.sel.files, active, ctx.policyUnchanged)
+      return { sha: outcome.sha, files: outcome.files, blocked: blockedOf(outcome.excluded) }
     }
   }
 }

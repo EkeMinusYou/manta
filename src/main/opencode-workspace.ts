@@ -147,9 +147,10 @@ export function resolveDedicatedBrowser(rootReal: string, account: string | null
 
 export function goWorkspace(root: string, account: string | null, instructions?: string,
   baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = [],
-  externalWritableDirs: readonly string[] = []) {
+  externalWritableDirs: readonly string[] = [],
+  pr?: { socketPath: string; token: string }) {
   try {
-    return prepareWorkspace(root, account, instructions, baseline, externalReadDirs, externalWritableDirs)
+    return prepareWorkspace(root, account, instructions, baseline, externalReadDirs, externalWritableDirs, pr)
   } catch {
     // Even if temporary storage failed, never inherit project credentials.
     return { cwd: root, env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permissions: [{ action: '*', resource: '*', effect: 'deny' }] }) },
@@ -159,7 +160,8 @@ export function goWorkspace(root: string, account: string | null, instructions?:
 
 function prepareWorkspace(root: string, account: string | null, instructions?: string,
   baseline?: Map<string, Buffer> | null, externalReadDirs: readonly string[] = [],
-  externalWritableDirs: readonly string[] = []) {
+  externalWritableDirs: readonly string[] = [],
+  pr?: { socketPath: string; token: string }) {
   const dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'manta-go-'))
   const close = () => {
     try { rmSync(dir, { force: true, recursive: true }) } catch { /* A busy scratch directory must not crash main. */ }
@@ -281,7 +283,14 @@ function prepareWorkspace(root: string, account: string | null, instructions?: s
       reason = 'workspace: isolated tool launcher'
       const launcher = join(dir, 'tools.cjs')
       const browser = resolveDedicatedBrowser(rootReal, account, manhomeReal)
-      writeFileSync(launcher, toolLauncher({ roots, base, temp, reader, records, ...(browser ? { browser } : {}) }), { mode: 0o600, flag: 'wx' })
+      // #105: the pull-request endpoint (host socket path + one-task
+      // token, no credentials) reaches only the trusted launcher,
+      // which forwards the fixed request shape to the host. It is
+      // present only when the host verified this task's dedicated
+      // worktree scope; a failed preparation drops it with the rest.
+      const prPolicy = pr && typeof pr.socketPath === 'string' && typeof pr.token === 'string' &&
+        pr.socketPath && pr.token && !/[\0\n\r]/.test(pr.socketPath + pr.token) ? pr : undefined
+      writeFileSync(launcher, toolLauncher({ roots, base, temp, reader, records, ...(browser ? { browser } : {}), ...(prPolicy ? { pr: prPolicy } : {}) }), { mode: 0o600, flag: 'wx' })
       const command = ['/usr/bin/env', '-i', 'PATH=/opt/homebrew/bin:/usr/bin:/bin',
         'HOME=' + temp, 'TMPDIR=' + temp, 'OPENSSL_CONF=/dev/null', 'npm_config_offline=true',
         '/opt/homebrew/bin/node', launcher]

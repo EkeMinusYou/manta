@@ -607,7 +607,7 @@ test('Go workspace answer requires an exact registered workspace tool name', () 
     require('jiti').createJiti(__filename,{fsCache:false})('../../src/main/opencode-permission.ts')
   // The shared list is the one opencode-workspace.ts grants.
   assert.deepEqual([...GO_WORKSPACE_TOOLS],
-    ['read','list','grep','glob','write','edit','shell','diff','headless_check','headless_usage_check'])
+    ['read','list','grep','glob','write','edit','shell','diff','headless_check','headless_usage_check','pull_request_create'])
   const once={kind:'allow_once',optionId:'once'}
   const reject={kind:'reject_once',optionId:'reject'}
   const decide=(tool,options=[once,reject],sessionId='one')=>

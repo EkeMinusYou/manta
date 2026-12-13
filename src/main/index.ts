@@ -320,6 +320,7 @@ import {
   ItemManager,
   botItemAskOf,
   botItemAskText,
+  botItemPrRefOfUrl,
   ownerItemActor,
   type BotItemAsk,
   type BotItemAssignee,
@@ -669,6 +670,25 @@ const workers = new WorkerManager(
     },
     onGateResolved: (gate: DecisionGate) => {
       broadcast('gate:event', { botName: gate.botName, gate })
+    },
+    // A host-created pull request (#105): record its URL on the item
+    // that links this task or worker, once. No linked item (or a
+    // closed/full one) simply leaves the URL to the structured
+    // result and the worker record.
+    linkPullRequest: (bot, worker, task, url) => {
+      const current = listBots().find((entry) => entry.id === bot.id) ?? bot
+      const item = items.listItems(current).find((candidate) =>
+        candidate.links.some((link) => link.kind === 'dispatch' &&
+          (link.ref === task.id || link.ref === worker.id)))
+      if (!item) return false
+      const ref = botItemPrRefOfUrl(url)
+      if (ref && item.links.some((link) => link.kind === 'pr' && link.ref === ref)) return true
+      try {
+        items.linkItem(current, ownerItemActor(), item.uid, url)
+        return true
+      } catch {
+        return false
+      }
     }
   }
 )
