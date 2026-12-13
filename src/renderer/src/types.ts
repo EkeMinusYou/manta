@@ -115,6 +115,7 @@ export type {
   PromptCacheSettings,
   ProxySettings,
   WorkerCleanupActivity,
+  WorktreeCleanupReport,
   LanguageSetting,
   Locale
 } from '../../preload'

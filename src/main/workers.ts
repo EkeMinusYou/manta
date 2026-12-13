@@ -19,6 +19,21 @@ import {
   createPullRequest, hostPullRequestPort, isExplicitPullRequestRequest, servePullRequestEndpoint,
   type PullRequestEndpoint
 } from './pull-request'
+import {
+  assessWorktreeCleanup,
+  CleanupExclusion,
+  cleanupRecheckAllows,
+  directorySizeBytes,
+  evaluateWorktreeCleanup,
+  removeAssessedWorktree,
+  resolveCleanupItemsEvidence,
+  type CleanupAssessment,
+  type CleanupEvidence,
+  type CleanupItemsEvidence,
+  type CleanupProtections,
+  type CleanupReasonCode
+} from './worktree-cleanup'
+import { readCleanupItems } from './items'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -557,6 +572,36 @@ export interface WorkerCleanupActivity {
   at: string
   /** Why the worktree remains, for a 'kept' row (the record's own words). */
   reason?: string
+}
+
+/**
+ * One row of the worktree-cleanup report (issue #118): what the same
+ * judgement the sweeps act on would do with this worker's tree right
+ * now — remove it (with the rule that matched) or keep it (with the
+ * protection/gap that held it) — plus the tree's on-disk size. Sizes
+ * are measured without following symlinks (worktree-cleanup.ts).
+ */
+export interface WorktreeCleanupRow {
+  botName: string
+  workerName: string
+  workerId: string
+  workdir: string
+  branch?: string
+  repoRoot?: string
+  sizeBytes: number
+  exists: boolean
+  action: 'delete' | 'keep'
+  reason: CleanupReasonCode
+  taskStatus?: string
+  finishedAt?: string
+  /** Linked bot items behind a clause-7 verdict (completed/open counts). */
+  linkedItems?: number
+}
+
+export interface WorktreeCleanupReport {
+  totalBytes: number
+  candidateBytes: number
+  rows: WorktreeCleanupRow[]
 }
 
 type DispatchListener = (botName: string, dispatch: DispatchSummary) => void
@@ -2803,6 +2848,15 @@ export class WorkerManager {
   private children = new Map<string, ChildProcess>()
   /** Worker prompts parked with the owner, keyed by request id. */
   private pendingPrompts = new Map<string, PendingWorkerPrompt>()
+  // The in-flight cleanup sweep (issue #118): launch, the periodic
+  // tick and the owner's manual run all join this one promise, so no
+  // two sweeps ever judge or remove trees at the same time.
+  private sweepInFlight: Promise<void> | null = null
+  // Per-worker removal exclusion (issue #118 review): while a sweep
+  // holds a worker's tree for checked deletion, no send/resume/
+  // gate-held start may begin a task on that worker (beginTask and
+  // sendOwnerMessage check it; a gate-held start stays pending).
+  private cleanupExclusion = new CleanupExclusion()
 
   constructor(
     private listener: DispatchListener,
@@ -3078,7 +3132,17 @@ export class WorkerManager {
     }
     // Check the held start before recording an answer. A full bot must
     // leave the gate pending so the owner can retry without losing work.
-    const held = gate.pendingTask && !worker.stopped && worker.status !== 'discarded'
+    // The same holds while a cleanup sweep owns the worker's tree:
+    // refuse BEFORE saving the resolution, so the gate stays pending
+    // (unanswered) and the retry after release starts the held task
+    // exactly once — resolving first would strand the pending task.
+    const heldStartable = gate.pendingTask && !worker.stopped &&
+      worker.status !== 'discarded'
+    if (heldStartable &&
+        this.cleanupExclusion.isHeld(this.key(bot.name, worker.id))) {
+      throw new Error(t('作業ツリーの片付け中のため、ワーカーを開始できません。少し待ってからもう一度お試しください。'))
+    }
+    const held = heldStartable
       ? { bot, worker, def: this.resolveWorkerDef(bot, worker) }
       : null
     if (held) this.assertCapacity(held.bot, held.worker.depth)
@@ -3962,6 +4026,9 @@ export class WorkerManager {
         `Worker ${workerId} was discarded (its worktree is gone); it cannot take new messages.`
       )
     }
+    if (this.cleanupExclusion.isHeld(this.key(bot.name, workerId))) {
+      throw new Error(t('作業ツリーの片付け中のため、ワーカーを開始できません。少し待ってからもう一度お試しください。'))
+    }
     const spec = this.validateTask(text)
     if (spec.startsWith('/integrate-local')) {
       return { queued: false, task: this.startIntegration(bot, worker, workerId, spec) }
@@ -4134,6 +4201,9 @@ export class WorkerManager {
       sentBy?: TaskSender
     } = {}
   ): DispatchSummary {
+    if (this.cleanupExclusion.isHeld(this.key(bot.name, worker.id))) {
+      throw new Error(t('作業ツリーの片付け中のため、ワーカーを開始できません。少し待ってからもう一度お試しください。'))
+    }
     this.assertCapacity(bot, worker.depth)
     // Issue #96: a Go definition resolves through the one record
     // rule at dispatch, so a mode downgraded by a manual-resume or
@@ -4830,107 +4900,406 @@ export class WorkerManager {
     }
   }
 
-  /** Whether a prompt of this task is still parked with the owner. */
-  private hasPendingPromptForTask(botName: string, taskId: string): boolean {
-    for (const pending of this.pendingPrompts.values()) {
-      if (pending.prompt.botName === botName && pending.prompt.taskId === taskId) {
-        return true
-      }
+  /**
+   * The protection facts for one worker's tree (issue #118 clause
+   * ④ — the highest-priority judgement, read fresh from disk and
+   * the live maps every time so the removal recheck sees resumes,
+   * queued briefs and parked prompts that landed during assessment).
+   */
+  private cleanupProtectionsFor(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    tasks: DispatchRecord[],
+    retries: Set<string>
+  ): CleanupProtections {
+    const running =
+      worker.status === 'running' ||
+      this.liveTaskOf(bot.name, worker) !== null ||
+      tasks.some((task) => task.status === 'running')
+    // Active recovery (unconfirmed restart / durable claim) holds
+    // every route; a merely resumable past failure is separate —
+    // clause 7's completed ledger lifts it (see itemsEvidenceFor).
+    const recovery =
+      tasks.some((task) => task.needsConfirmation) ||
+      tasks.some((task) => task.restartClaimedAt && !task.continuedByTaskId)
+    const resumableFailure =
+      this.resumableFailure(bot, worker, { tasks, retries }) !== undefined
+    const approvalWaiting =
+      this.pendingGateFor(bot.name, worker.id) !== null ||
+      this.unconsumedGateFor(bot.name, worker.id) !== null ||
+      this.decisions(bot, worker).length > 0 ||
+      [...this.pendingPrompts.values()].some(
+        (pending) => pending.prompt.workerId === worker.id
+      )
+    const waiting =
+      (worker.queuedBriefs?.length ?? 0) > 0 ||
+      (this.waitingBriefs.get(bot.id)?.has(worker.id) ?? false) ||
+      this.pendingGateFor(bot.name, worker.id)?.pendingTask !== undefined
+    const shared =
+      this.occupiedTrees.has(worker.workdir) ||
+      listInstanceRecords(bot.name).some(
+        (other) =>
+          other.id !== worker.id &&
+          other.workdir === worker.workdir &&
+          other.status !== 'discarded'
+      )
+    return {
+      running,
+      recovery,
+      resumableFailure,
+      approvalWaiting,
+      waiting,
+      // Explicit hold only; mere idle-retained is separate (clause 7).
+      keepOpen: worker.keepOpen === true,
+      retained: worker.status === 'idle',
+      paused: bot.paused === true,
+      shared
     }
-    return false
   }
 
   /**
-   * Auto-clean one finished dispatch's worktree (batch L, docs
-   * 1.4.288 — Orca's workspace-cleanup-bot-orchestration.ts cleans a
-   * bot-created worktree once every dispatch on it has settled and
-   * been released, with holds for retained workers and unread
-   * reports). Manta's translation, fail-closed like Orca's: the
-   * judgement runs at LAUNCH (sweepFinishedWorktrees), never at
-   * settle — a worker that closed at its settle can still be
-   * reopened onto the same workspace (keep-open, follow-ups,
-   * retry-of), which is Orca's "retained" hold in Manta's shape.
-   * The tree goes only when the worker is closed, no prompt of the
-   * task is parked, and the tree is clean — uncommitted work is
-   * never removed. The BRANCH is always kept: auto-clean removes
-   * the tree, never the work (branch deletion stays with the
-   * owner's explicit discard). What happened is written on the
-   * records: `worktreeCleaned`, or `worktreeKeptReason` saying why
-   * the tree remains.
+   * The worker's linked bot items (案件) from the bot's full ledger,
+   * completed items included (issue #118 clause 7): resolved
+   * through dispatch links to this worker and each of its
+   * dispatches. A corrupt store reads `unknown`; a missing store
+   * reads `none` (no linked items — the exception never applies,
+   * ordinary routes are unaffected).
+   */
+  private itemsEvidenceFor(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    tasks: DispatchRecord[]
+  ): CleanupItemsEvidence {
+    try {
+      const items = readCleanupItems(bot)
+      if (!items) return { state: 'unknown' }
+      return resolveCleanupItemsEvidence(
+        items.map((item) => ({
+          status: item.status,
+          hasQuestion: item.question !== null,
+          links: item.links
+        })),
+        worker.id,
+        tasks.map((task) => task.id)
+      )
+    } catch {
+      return { state: 'unknown' }
+    }
+  }
+
+  /** Judge one worker's tree with the shared module (never removes). */
+  private async assessWorkerCleanup(
+    bot: BotDefinition,
+    worker: WorkerInstance,
+    tasks: DispatchRecord[],
+    retries: Set<string>
+  ): Promise<CleanupAssessment> {
+    const last = tasks.at(-1)
+    const task = {
+      status: last?.status,
+      finishedAt: last?.finishedAt,
+      updatedAt: worker.updatedAt,
+      createdAt: worker.createdAt
+    }
+    const items = this.itemsEvidenceFor(bot, worker, tasks)
+    if (!worker.repoRoot || worker.botId !== bot.id ||
+        worker.branch !== `manta/${bot.folder}/${worker.id}`) {
+      const evidence: CleanupEvidence = {
+        enabled: getOrchestrationSettings().worktreeCleanupEnabled,
+        protections: this.cleanupProtectionsFor(bot, worker, tasks, retries),
+        managed: false,
+        notRemovable: false,
+        locked: null,
+        exists: false,
+        brokenRegistration: false,
+        landed: null,
+        hasChanges: null,
+        hasOwnCommits: null,
+        working: {
+          clean: null, staged: false, unstaged: false, untracked: false,
+          ignored: false, unmerged: false, ambiguous: false
+        },
+        task,
+        items,
+        now: Date.now()
+      }
+      return { verdict: evaluateWorktreeCleanup(evidence), evidence, snapshot: null }
+    }
+    return assessWorktreeCleanup({
+      root: worker.repoRoot,
+      workdir: worker.workdir,
+      branch: worker.branch,
+      workerId: worker.id,
+      managedRoots: [
+        join(mantaHome(), 'worktrees', bot.id),
+        join(botDir(bot.name), 'worktrees')
+      ],
+      protections: this.cleanupProtectionsFor(bot, worker, tasks, retries),
+      task,
+      items,
+      enabled: getOrchestrationSettings().worktreeCleanupEnabled
+    })
+  }
+
+  /** The recorded keep-reason text for one verdict code (written once per change). */
+  private keptReasonText(reason: CleanupReasonCode): string {
+    switch (reason) {
+      case 'running':
+        return t('作業中のワーカーがあるため、作業ツリーを残しました。')
+      case 'recovery':
+        return t('復旧の対象となっているため、作業ツリーを残しました。')
+      case 'approval-waiting':
+        return t('承認や質問の回答待ちがあるため、作業ツリーを残しました。')
+      case 'waiting':
+        return t('所有者からの送信待ちのメッセージがあるため、作業ツリーを残しました。')
+      case 'keep-open':
+        return t('開いたままにするよう指定されているワーカーの作業ツリーを残しました。')
+      case 'items-open':
+        return t('紐付く案件がまだ完了していないため、作業ツリーを残しました。')
+      case 'items-unknown':
+        return t('案件台帳の状態を確認できなかったため残しました。')
+      case 'paused':
+        return t('Bot が一時停止中のため、作業ツリーを残しました。')
+      case 'shared':
+        return t('共有中の作業ツリーを残しました。')
+      case 'locked':
+        return t('ロックされている作業ツリーを残しました。')
+      case 'not-managed':
+        return t('Manta が管理する作業ツリーと確認できないため残しました。')
+      case 'not-removable':
+        return t('メインの作業場所は削除しません。')
+      case 'rules-off':
+        return t('自動片付けがオフのため、作業ツリーを残しました。')
+      case 'dirty':
+        return t('未コミットの変更が残っているため、作業ツリーを残しました。')
+      case 'ignored-files':
+        return t('無視されているファイルがあるため、作業ツリーを残しました。')
+      case 'ambiguous':
+        return t('統合の確認が曖昧なため、作業ツリーを残しました。')
+      case 'not-landed':
+        return t('ローカル main への統合を確認できないため、作業ツリーを残しました。')
+      case 'unchanged':
+        return t('変更のない作業ツリーを残しました。')
+      case 'waiting-24h':
+        return t('失敗またはキャンセルされたタスクの作業ツリーは、終了から24時間が過ぎるまで残します。')
+      case 'recently-active':
+        return t('最近まで使われていた作業ツリーを残しました。')
+      case 'git-unknown':
+        return t('作業ツリーの状態を確認できなかったため残しました。')
+      case 'delete-failed':
+        return t('作業ツリーを削除できなかったため残しました。')
+      default:
+        return t('作業ツリーを残しました。')
+    }
+  }
+
+  /**
+   * Auto-clean one finished dispatch's worktree (batch L shape,
+   * judgement replaced by issue #118): the decision runs through
+   * worktree-cleanup.ts — protections first, then the merged proof
+   * (every change reflected in local main, squash included), the
+   * 24-hour failed/cancelled rule, or a proven-broken registration —
+   * never at settle, always at a sweep (launch, periodic, manual),
+   * and the removal re-verifies protections and git identity at the
+   * last moment. The BRANCH is always kept. What happened is written
+   * on the records: `worktreeCleaned`, or `worktreeKeptReason` saying
+   * why the tree remains (written only when the reason changes, so
+   * periodic sweeps never re-notify the same hold).
    */
   private async maybeAutoCleanWorktree(
     bot: BotDefinition,
     worker: WorkerInstance,
     record: DispatchRecord
   ): Promise<void> {
-    if (worker.status !== 'closed') return
+    // Closed workers take every route; idle (retained) workers only
+    // reach removal through clause 7's completed ledger — the
+    // evaluator's retained hold keeps the ordinary routes off them.
+    if (worker.status !== 'closed' && worker.status !== 'idle') return
     if (worker.effectivePlacement !== 'worktree' || !worker.repoRoot) return
     if (worker.worktreeCleanedAt || record.discarded) return
+    if (!getOrchestrationSettings().worktreeCleanupEnabled) return
     const keep = (reason: string): void => {
-      if (record.worktreeKeptReason !== reason) {
-        record.worktreeKeptReason = reason
-        writeRecord(record)
-        this.emit(record)
+      const current = readRecord(bot.name, record.id)
+      if (current && !current.discarded && !current.worktreeCleaned &&
+          current.worktreeKeptReason !== reason) {
+        current.worktreeKeptReason = reason
+        writeRecord(current)
+        this.emit(current)
       }
     }
-    if (this.pendingGateFor(bot.name, worker.id) || this.decisions(bot, worker).length) return
-    if (worker.queuedBriefs?.length) {
-      keep(t('所有者からの送信待ちのメッセージがあるため、作業ツリーを残しました。'))
+    const retries = new Set<string>()
+    const tasks = this.taskRecordsOf(bot.name, worker.id, retries)
+    const assessment = await this.assessWorkerCleanup(bot, worker, tasks, retries)
+    if (assessment.verdict.action !== 'delete') {
+      keep(this.keptReasonText(assessment.verdict.reason))
       return
     }
-    if (this.hasPendingPromptForTask(bot.name, record.id)) {
-      keep(t('承認や質問の回答待ちがあるため、作業ツリーを残しました。'))
+    const recheck = async (): Promise<boolean> => {
+      const fresh = readInstance(bot.name, worker.id)
+      if (
+        !fresh || fresh.id !== worker.id || fresh.botId !== bot.id ||
+        fresh.taskCount !== worker.taskCount || fresh.updatedAt !== worker.updatedAt ||
+        fresh.workdir !== worker.workdir || fresh.branch !== worker.branch ||
+        fresh.repoRoot !== worker.repoRoot ||
+        (fresh.status !== 'closed' && fresh.status !== 'idle') ||
+        fresh.effectivePlacement !== 'worktree' || fresh.worktreeCleanedAt
+      ) {
+        return false
+      }
+      const freshRetries = new Set<string>()
+      const freshTasks = this.taskRecordsOf(bot.name, worker.id, freshRetries)
+      if (freshTasks.at(-1)?.id !== record.id || freshTasks.at(-1)?.status !== record.status) return false
+      // Fresh bot + fresh settings: a pause or a settings toggle-off
+      // landed since assessment must refuse here (the predicate also
+      // re-demands a completed ledger for an items-completed verdict,
+      // so completed→none/canceled since assessment cannot ride the
+      // stale verdict into a forced removal).
+      const freshBot = getBotById(bot.id)
+      if (!freshBot) return false
+      const p = this.cleanupProtectionsFor(freshBot, fresh, freshTasks, freshRetries)
+      const items = this.itemsEvidenceFor(freshBot, fresh, freshTasks)
+      return cleanupRecheckAllows({
+        reason: assessment.verdict.reason,
+        enabled: getOrchestrationSettings().worktreeCleanupEnabled,
+        protections: p,
+        items
+      })
+    }
+    // Exclusion: from here until the removal settles (and the
+    // cleaned mark lands), no send/resume/gate start may begin a
+    // task on this worker — beginTask/sendOwnerMessage refuse
+    // while held, and a gate-held start stays pending.
+    const exclusionKey = this.key(bot.name, worker.id)
+    if (!this.cleanupExclusion.tryAcquire(exclusionKey)) {
+      keep(this.keptReasonText('delete-failed'))
       return
     }
-    let status: string
     try {
-      status = await workerTreeMaintenance(worker.workdir, ['status', '--porcelain'])
-    } catch {
-      keep(t('作業ツリーの状態を確認できなかったため残しました。'))
-      return
+      const removed = await removeAssessedWorktree({ assessment, recheck }).catch(() => false)
+      if (!removed) {
+        // Retryable: the record is NOT marked cleaned, so the next sweep
+        // judges the same tree again (issue #118 clause ⑥).
+        keep(this.keptReasonText('delete-failed'))
+        return
+      }
+      const freshWorker = readInstance(bot.name, worker.id)
+      if (!freshWorker || freshWorker.botId !== bot.id) return
+      freshWorker.worktreeCleanedAt = new Date().toISOString()
+      writeInstance(freshWorker)
+      const current = readRecord(bot.name, record.id)
+      if (!current) return
+      current.worktreeCleaned = true
+      delete current.worktreeKeptReason
+      writeRecord(current)
+      this.emit(current)
+    } finally {
+      this.cleanupExclusion.release(exclusionKey)
     }
-    if (status.trim().length > 0) {
-      keep(t('未コミットの変更が残っているため、作業ツリーを残しました。'))
-      return
-    }
-    try {
-      await workerTreeMaintenance(worker.repoRoot, ['worktree', 'remove', worker.workdir])
-    } catch {
-      keep(t('作業ツリーを削除できなかったため残しました。'))
-      return
-    }
-    worker.worktreeCleanedAt = new Date().toISOString()
-    writeInstance(worker)
-    record.worktreeCleaned = true
-    delete record.worktreeKeptReason
-    writeRecord(record)
-    this.emit(record)
   }
 
   /**
-   * The boot sweep for auto-clean (batch L): workers that closed
-   * before this batch existed — or whose settle-time clean was
-   * interrupted by the quit itself — get the same decision at
-   * launch, judged on their latest task's record.
+   * The cleanup sweep (batch L; periodic + manual since issue #118):
+   * closed workers' trees get the same worktree-cleanup judgement at
+   * launch, on the hourly tick and on the owner's manual run. All
+   * three entry points join one in-flight sweep — a launch sweep
+   * still running when the first tick fires is not duplicated.
    */
   async sweepFinishedWorktrees(bots: BotDefinition[]): Promise<void> {
+    if (this.sweepInFlight) return this.sweepInFlight
+    this.sweepInFlight = Promise.resolve().then(async (): Promise<void> => {
+      try {
+        if (!getOrchestrationSettings().worktreeCleanupEnabled) return
+        for (const bot of bots) {
+          for (const worker of listInstanceRecords(bot.name)) {
+            if (worker.status !== 'closed' && worker.status !== 'idle') continue
+            if (worker.effectivePlacement !== 'worktree' || worker.worktreeCleanedAt) {
+              continue
+            }
+            const retries = new Set<string>()
+            const tasks = this.taskRecordsOf(bot.name, worker.id, retries)
+            const last = tasks.at(-1)
+            if (!last || last.status === 'running') continue
+            // Clause 7 gates from the sweep side too: a retained
+            // (idle) worker is judged only when every linked case
+            // completed, and a resumable failure keeps its hold
+            // unless the completed ledger lifts it.
+            const items = this.itemsEvidenceFor(bot, worker, tasks)
+            if (worker.status === 'idle' && items.state !== 'completed') continue
+            // A failed one-shot can still own the session and partial work.
+            if (items.state !== 'completed' &&
+                this.resumableFailure(bot, worker, { tasks, retries })) continue
+            try {
+              await this.maybeAutoCleanWorktree(bot, worker, last)
+            } catch {
+              // One worker's clean never blocks the others.
+            }
+          }
+        }
+      } finally {
+        this.sweepInFlight = null
+      }
+    })
+    return this.sweepInFlight
+  }
+
+  /**
+   * The settings panel's report (issue #118 clause ⑥): every managed
+   * worker tree's would-be verdict under the same judgement the
+   * sweeps act on, with its size. Read-only — assessing never
+   * removes, and sizes never follow symlinks out of the tree.
+   */
+  async worktreeCleanupReport(bots: BotDefinition[]): Promise<WorktreeCleanupReport> {
+    const rows: WorktreeCleanupRow[] = []
     for (const bot of bots) {
       for (const worker of listInstanceRecords(bot.name)) {
-        if (worker.status !== 'closed') continue
-        if (worker.effectivePlacement !== 'worktree' || worker.worktreeCleanedAt) {
-          continue
-        }
+        if (worker.effectivePlacement !== 'worktree') continue
+        if (worker.worktreeCleanedAt || worker.status === 'discarded') continue
         const retries = new Set<string>()
         const tasks = this.taskRecordsOf(bot.name, worker.id, retries)
         const last = tasks.at(-1)
-        // A failed one-shot can still own the session and partial work.
-        if (!last || last.status === 'running' || this.resumableFailure(bot, worker, { tasks, retries })) continue
+        let assessment: CleanupAssessment
         try {
-          await this.maybeAutoCleanWorktree(bot, worker, last)
+          assessment = await this.assessWorkerCleanup(bot, worker, tasks, retries)
         } catch {
-          // One worker's clean never blocks the others.
+          continue
         }
+        // Size is measured independently of the verdict path: a
+        // protected tree (whose assessment may skip git entirely)
+        // still reports its real usage.
+        const sizeBytes = await directorySizeBytes(worker.workdir).catch(() => 0)
+        rows.push({
+          botName: bot.name,
+          workerName: worker.workerName,
+          workerId: worker.id,
+          workdir: worker.workdir,
+          branch: worker.branch,
+          repoRoot: worker.repoRoot,
+          sizeBytes,
+          exists: assessment.evidence.exists,
+          action: assessment.verdict.action,
+          reason: assessment.verdict.reason,
+          taskStatus: last?.status,
+          finishedAt: last?.finishedAt,
+          linkedItems:
+            assessment.evidence.items.state === 'completed' ||
+            assessment.evidence.items.state === 'open' ||
+            assessment.evidence.items.state === 'canceled'
+              ? assessment.evidence.items.count
+              : undefined
+        })
       }
+    }
+    rows.sort((a, b) =>
+      a.action === b.action
+        ? a.botName.localeCompare(b.botName) || a.workerName.localeCompare(b.workerName)
+        : a.action === 'delete' ? -1 : 1
+    )
+    return {
+      totalBytes: rows.reduce((sum, row) => sum + row.sizeBytes, 0),
+      candidateBytes: rows
+        .filter((row) => row.action === 'delete')
+        .reduce((sum, row) => sum + row.sizeBytes, 0),
+      rows
     }
   }
 

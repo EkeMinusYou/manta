@@ -529,6 +529,7 @@ import type {
   PromptCacheSettings,
   ProxySettings,
   WorkerCleanupActivity,
+  WorktreeCleanupReport,
   LanguageSetting
 } from './types'
 import { RegisteredProjects } from '@renderer/components/RegisteredProjects'
@@ -17614,25 +17615,88 @@ function OrchestrationPage(props: {
             aria-label={translate('空いたワーカーを自動で解放')}
           />
         </SettingsRow>
+        <SettingsRow
+          label={translate('ワークツリーを自動で片付ける')}
+          description={translate('ローカル main に統合済みと確認できた作業ツリー、失敗・キャンセルから24時間が過ぎて変更のない作業ツリー、実体の消えた Git 登録だけを、起動時と定期的に片付けます。紐付く案件がすべて完了した作業ツリーは、未統合の差分が残っていても削除されます（ブランチは残ります）。統合が確認できないもの・実行中・承認待ち・復旧対象は残します。')}
+        >
+          <Switch
+            checked={settings.worktreeCleanupEnabled}
+            onCheckedChange={(checked) =>
+              props.onChange({ ...settings, worktreeCleanupEnabled: checked })
+            }
+            aria-label={translate('ワークツリーを自動で片付ける')}
+          />
+        </SettingsRow>
         <WorkerCleanupPanel />
       </SettingsGroup>
     </SettingsSection>
   )
 }
 
+/** On-disk size for the cleanup panel (binary units, one decimal). */
+function formatCleanupBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes
+  let unit = 'B'
+  for (const next of units) {
+    if (value < 1024) break
+    value /= 1024
+    unit = next
+  }
+  return `${value.toFixed(1).replace(/\.0$/, '')} ${unit}`
+}
+
+/** The short verdict label for one cleanup reason code (issue #118). */
+function cleanupReasonLabel(reason: WorktreeCleanupReport['rows'][number]['reason']): string {
+  switch (reason) {
+    case 'merged': return translate('ローカル main に統合済み')
+    case 'items-completed': return translate('紐付く案件がすべて完了（未統合の差分も削除されます）')
+    case 'items-open': return translate('紐付く案件が未完了')
+    case 'items-unknown': return translate('案件の状態を確認できません')
+    case 'expired-failed': return translate('失敗・キャンセルから24時間経過し変更なし')
+    case 'broken-registration': return translate('実体の消えた Git 登録')
+    case 'not-landed': return translate('ローカル main への統合が未確認')
+    case 'dirty': return translate('未コミットの変更あり')
+    case 'ignored-files': return translate('無視ファイルあり')
+    case 'ambiguous': return translate('確認が曖昧')
+    case 'git-unknown': return translate('作業ツリーの状態を確認できません')
+    case 'unchanged': return translate('変更なし')
+    case 'waiting-24h': return translate('24時間の経過待ち')
+    case 'recently-active': return translate('最近まで使用中')
+    case 'running': return translate('実行中')
+    case 'waiting': return translate('送信・予約待ちあり')
+    case 'approval-waiting': return translate('承認・回答待ち')
+    case 'recovery': return translate('復旧対象')
+    case 'keep-open': return translate('開いたまま')
+    case 'paused': return translate('Bot 一時停止中')
+    case 'shared': return translate('共有中')
+    case 'locked': return translate('ロック中')
+    case 'not-managed': return translate('Manta 管理外')
+    case 'not-removable': return translate('メインの作業場所')
+    case 'rules-off': return translate('自動片付けオフ')
+    case 'delete-failed': return translate('削除に失敗し再試行できます')
+  }
+}
+
 /**
- * The worker cleanup surface (batch R; Orca's §17 rows): run the
- * sweep now, and read what the sweeps (automatic and manual) have
- * done — worktrees cleaned, worktrees kept with their reason,
- * workers released. The activity is derived from the worker records
- * in main; this panel only reads and triggers.
+ * The worker cleanup surface (batch R; Orca's §17 rows; report since
+ * issue #118): run the sweep now, read the worktree usage and the
+ * per-tree verdicts the same judgement produces (削除候補 with its
+ * rule, 保持 with its protection/gap reason), and read what the
+ * sweeps have done. Everything is derived in main; this panel only
+ * reads and triggers.
  */
 function WorkerCleanupPanel(): React.JSX.Element {
   const [activity, setActivity] = useState<WorkerCleanupActivity[] | null>(null)
+  const [report, setReport] = useState<WorktreeCleanupReport | null>(null)
   const [running, setRunning] = useState(false)
   const load = useCallback(async (): Promise<void> => {
     const rows = await window.manta.listCleanupActivity()
     setActivity(rows)
+    if (typeof window.manta.getWorktreeCleanupReport === 'function') {
+      setReport(await window.manta.getWorktreeCleanupReport())
+    }
   }, [])
   useEffect(() => {
     void load().catch(() => undefined)
@@ -17642,6 +17706,9 @@ function WorkerCleanupPanel(): React.JSX.Element {
     try {
       const rows = await window.manta.cleanupWorkersNow()
       setActivity(rows)
+      if (typeof window.manta.getWorktreeCleanupReport === 'function') {
+        setReport(await window.manta.getWorktreeCleanupReport())
+      }
     } finally {
       setRunning(false)
     }
@@ -17652,6 +17719,7 @@ function WorkerCleanupPanel(): React.JSX.Element {
       : row.outcome === 'released'
         ? translate('ワーカーを解放')
         : translate('ワークツリーを保持{value}', { value: row.reason ? `（${row.reason}）` : '' })
+  const reportRows = report?.rows ?? []
   return (
     <div className="flex flex-col gap-1.5 px-3 py-1">
       <div className="flex items-center gap-1.5">
@@ -17661,6 +17729,39 @@ function WorkerCleanupPanel(): React.JSX.Element {
         <span className="text-xs text-muted-foreground">
           {translate('終わったワーカーのワークツリーを片付けます（未コミットの変更があるものは残ります）。')}</span>
       </div>
+      {report !== null && (
+        <p className="text-xs text-muted-foreground">
+          {translate('ワークツリーの使用容量：{size}（削除候補：{candidates}）', {
+            size: formatCleanupBytes(report.totalBytes),
+            candidates: formatCleanupBytes(report.candidateBytes)
+          })}
+        </p>
+      )}
+      {report !== null && reportRows.length === 0 && (
+        <p className="text-xs text-muted-foreground">{translate('作業ツリーはまだありません。')}</p>
+      )}
+      {reportRows.slice(0, 30).map((row) => (
+        <div
+          key={`${row.botName}/${row.workerId}`}
+          className="flex items-baseline gap-2 text-[13px]"
+          title={row.workdir}
+        >
+          <span className="shrink-0 text-muted-foreground">
+            {formatCleanupBytes(row.sizeBytes)}
+          </span>
+          <span className="min-w-0 truncate">
+            {row.botName} / {row.workerName}{translate('：')}
+            {row.action === 'delete'
+              ? translate('削除候補（{reason}）', { reason: cleanupReasonLabel(row.reason) })
+              : translate('保持（{reason}）', { reason: cleanupReasonLabel(row.reason) })}
+          </span>
+        </div>
+      ))}
+      {reportRows.length > 30 && (
+        <p className="text-xs text-muted-foreground">
+          {translate('ほか {count} 件', { count: String(reportRows.length - 30) })}
+        </p>
+      )}
       {activity !== null && activity.length === 0 && (
         <p className="text-xs text-muted-foreground">{translate('片付けの記録はまだありません。')}</p>
       )}

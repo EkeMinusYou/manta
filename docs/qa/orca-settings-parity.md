@@ -11,7 +11,7 @@ Classifications:
 - **missing-trivial** — Bot-relevant, absent, tiny (toggle/default/label class).
 
 Counts (produced by counting the classification column of this file after writing it; 566 rows total):
-**reflected 135 · missing-bot-relevant 5 · differs-by-design 426 · missing-trivial 0.** (Updated by batch R, 2026-12-07: every missing row it implemented is now reflected, every row it reclassified carries its one-line reason in its note cell, and the only rows still missing are the five owner-decision rows — look-around ×4 and automatic updates.)
+**reflected 136 · missing-bot-relevant 5 · differs-by-design 425 · missing-trivial 0.** (#118: `merged.enabled` (§17) moved differs-by-design → reflected for worker worktrees.) (Updated by batch R, 2026-12-07: every missing row it implemented is now reflected, every row it reclassified carries its one-line reason in its note cell, and the only rows still missing are the five owner-decision rows — look-around ×4 and automatic updates.)
 (Batch Y, 2026-12-07: one row recounted — `claudeOAuthUsageEnabled` (§7) moved reflected → differs-by-design per the X-L2 recommendation: the polling toggle is absent by design because Manta never polls; reflected 136 → 135, differs-by-design 425 → 426.)
 The same counts headline `~/workspace/manta/settings-parity-result.md`.
 (Batch X, 2026-12-07: no classification changed; 52 status cells were refreshed — batch R had flipped classes without rewriting the pre-R status texts, so stale "Absent / no …" texts sat under reflected rows — and premise notes were added where Orca's v1.4.215+ delta moved the ground: account display names extended to Antigravity, Claude reset-grant reading, first-message chat titles, and the removal of `experimentalTerminalAttention`.)
@@ -511,14 +511,14 @@ All items in Orca §14 belong to the dictation surface, which Manta does not hav
 
 | Orca item | Orca location | Manta status | Class |
 |---|---|---|---|
-| Clean up bot workspaces (`botWorkspaces.enabled`) | §17 Workspace cleanup | Finished-worktree auto-clean implemented (batch L, 1.4.288 port) — always-on behaviour, judged at launch sweep | reflected |
-| Clean up merged workspaces (`merged.enabled`) | §17 | ADE workspaces | differs-by-design |
+| Clean up bot workspaces (`botWorkspaces.enabled`) | §17 Workspace cleanup | Finished-worktree auto-clean implemented (batch L, 1.4.288 port); judgement replaced by issue #118 — launch + hourly periodic sweep through `worktree-cleanup.ts`, gated by the `ワークツリーを自動で片付ける` toggle (default on) | reflected |
+| Clean up merged workspaces (`merged.enabled`) | §17 | Worker worktrees whose every change is proven reflected in local main (squash included, by tree/diff match) are auto-cleaned (#118); ADE workspaces themselves remain differs-by-design | reflected |
 | Clean up unchanged workspaces (`unchanged.enabled` + `afterDays`) | §17 | ADE workspaces | differs-by-design |
 | Clean up inactive workspaces (`inactive.enabled` + `afterDays` + `action`) | §17 | ADE workspaces | differs-by-design |
 | Clean up automation runs (`automationRuns.enabled`) | §17 | No workspace artifacts for runs (runs are journal threads) | differs-by-design |
-| Clean up orchestration workers (`orchestrationWorkers.enabled`) | §17 | The launch sweep covers finished worker worktrees (closed + clean + no parked prompt; branch kept) | reflected |
-| Keep when (`keepWhen`) protection | §17 Protection | Reflected as sweep criteria (uncommitted changes or parked prompts keep the worktree; reason recorded on the record) | reflected |
-| Manual cleanup run & activity list | §17 Manual/Activity | Sweep is automatic at launch with per-record `worktreeCleaned`/`worktreeKeptReason` shown on dispatch cards; no manual run button or activity page. Expected home: host ワーカー連携 | reflected |
+| Clean up orchestration workers (`orchestrationWorkers.enabled`) | §17 | The sweeps cover finished worker worktrees (protections first; branch kept; #118) | reflected |
+| Keep when (`keepWhen`) protection | §17 Protection | Parked prompts, active recovery, locks and explicit holds protect every worker tree. Ordinary cleanup requires proof of integration for changes and keeps ignored files. The owner's #118 exception discards unlanded and ignored files when all linked items are done. The branch stays and the verdict is recorded | reflected |
+| Manual cleanup run & activity list | §17 Manual/Activity | Host ワーカー連携 → 片付け: manual run button, total usage + per-tree candidate/kept list with reasons (#118 report), and the sweep activity list; dispatch cards still show `worktreeCleaned`/`worktreeKeptReason` | reflected |
 
 ## §18 Per-project / repository settings
 
