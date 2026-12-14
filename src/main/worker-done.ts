@@ -48,6 +48,14 @@
  * body preserved on the record, so Home reads what actually
  * happened instead of a bare success. This module never retries,
  * re-prompts, or completes a case by itself.
+ *
+ * Summary length is not a validity condition (#166: the former
+ * 200-character bound rejected an otherwise valid report in #160
+ * for a 205-character summary alone). A longer summary is
+ * preserved as sent — judgement and storage never cut it; any
+ * shortening is display-only, at the list boundary. Orca's
+ * `worker_done` likewise judges outcome and body, never a
+ * subject/body length.
  */
 
 export type WorkerDoneOutcome = 'succeeded' | 'failed' | 'question'
@@ -204,11 +212,10 @@ export function judgeWorkerReport(
     (record['outcome'] === 'succeeded' || record['outcome'] === 'failed' || record['outcome'] === 'question') &&
     typeof record['summary'] === 'string' &&
     (record['summary'] as string).trim() !== '' &&
-    (record['summary'] as string).length <= 200 &&
     !hasAsciiControl(record['summary'] as string)
   if (!valid) {
     return incomplete('incomplete-invalid-marker',
-      'The worker sent an invalid explicit completion report (outcome must be succeeded, failed, or question, with a short summary), so the task is recorded as incomplete instead of done. Its report text is preserved for Home to judge.')
+      'The worker sent an invalid explicit completion report (outcome must be succeeded, failed, or question, with a non-empty summary), so the task is recorded as incomplete instead of done. Its report text is preserved for Home to judge.')
   }
   const outcome = record!['outcome'] as WorkerDoneOutcome
   const summary = stripControlTokens((record!['summary'] as string).trim())

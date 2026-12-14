@@ -156,6 +156,57 @@ test('a completion line before the genuine host-commit line closes the report an
   assert.equal(judged.hostCommitLine, commit('s'))
 })
 
+test('#160: a 205-character summary alone never fails an otherwise valid report', () => {
+  const summary = '要約-' + 'あ'.repeat(200) + '末尾'
+  assert.equal(summary.length, 205)
+  const judged = judgeWorkerReport('本文です。\n' + done('succeeded', summary), MARKER, noAnnouncement)
+  assert.equal(judged.kind, 'succeeded')
+  assert.equal(judged.summary, summary)
+  assert.equal(judged.body, '本文です。')
+  // The former bound itself is untouched when a summary lands on it.
+  const atBound = 'x'.repeat(200)
+  const atJudged = judgeWorkerReport('42\n' + done('succeeded', atBound), MARKER, noAnnouncement)
+  assert.equal(atJudged.kind, 'succeeded')
+  assert.equal(atJudged.summary, atBound)
+})
+
+test('a longer Unicode summary is preserved whole — never cut — on every outcome', () => {
+  const family = '👨‍👩‍👧‍👦'
+  const summary = (family + '日本語の要約です。').repeat(60) + '末尾の印'
+  assert.ok(summary.length > 1000)
+  const succeeded = judgeWorkerReport('変更しました。\n' + done('succeeded', summary) + '\n' + commit('s'), MARKER, noAnnouncement, COMMIT)
+  assert.equal(succeeded.kind, 'succeeded')
+  assert.equal(succeeded.summary, summary)
+  assert.ok(succeeded.summary.endsWith('末尾の印'))
+  assert.equal(succeeded.body, '変更しました。')
+  assert.equal(succeeded.hostCommitLine, commit('s'))
+
+  const failed = judgeWorkerReport('できませんでした。\n' + done('failed', summary), MARKER, noAnnouncement)
+  assert.equal(failed.kind, 'failed')
+  assert.equal(failed.reason, `The worker reported that it could not finish: ${summary}`)
+  const question = judgeWorkerReport('どちらで進めますか？\n' + done('question', summary) + '\n' + commit('q'), MARKER, noAnnouncement, COMMIT)
+  assert.equal(question.kind, 'question')
+  assert.equal(question.reason, `The worker ended with a question for the bot or owner: ${summary}`)
+  assertNoMarkers(failed.reason + '\n' + question.reason)
+})
+
+test('length never rescues an otherwise invalid summary, body, or marker shape', () => {
+  const long = 'x'.repeat(300)
+  const invalid = (text, marker = MARKER, commitMarker) =>
+    judgeWorkerReport(text, marker, noAnnouncement, commitMarker).kind
+  // Whitespace-only and control characters are judged on the original value.
+  assert.equal(invalid('問題なし。\n' + done('succeeded', ' '.repeat(300))), 'incomplete-invalid-marker')
+  assert.equal(invalid('問題なし。\n' + done('succeeded', long + '\u0007')), 'incomplete-invalid-marker')
+  assert.equal(invalid('問題なし。\n' + done('succeeded', long + '\t')), 'incomplete-invalid-marker')
+  // Wrong types, extra keys, and bad outcomes stay invalid at any length.
+  assert.equal(invalid('問題なし。\n' + MARKER + JSON.stringify({ outcome: 'succeeded', summary: [long] })), 'incomplete-invalid-marker')
+  assert.equal(invalid('問題なし。\n' + MARKER + JSON.stringify({ outcome: 'succeeded', summary: long, sha: 'y' })), 'incomplete-invalid-marker')
+  assert.equal(invalid('問題なし。\n' + done('ok', long)), 'incomplete-invalid-marker')
+  // Duplicated markers and an empty body are not cured by a long summary either.
+  assert.equal(invalid('問題なし。\n' + done('succeeded', long) + '\n' + done('succeeded', long), MARKER, COMMIT), 'incomplete-invalid-marker')
+  assert.equal(invalid(done('succeeded', long), MARKER, COMMIT), 'incomplete-empty')
+})
+
 test('the report excerpt keeps the tail Home needs to judge an incomplete task', () => {
   const long = 'x'.repeat(3000)
   const excerpt = workerDoneReportExcerpt(long)
@@ -398,6 +449,8 @@ test('worker briefs ask every provider for the explicit completion line', async 
     assert.match(text, /Completion report: ending your turn is not by itself completion/, agent)
     assert.ok(text.includes(marker + '{"outcome":"succeeded","summary":"<short summary>"}'), agent)
     assert.match(text, /A short report is fine/, agent)
+    // #166: the brief carries no numeric summary length limit.
+    assert.doesNotMatch(text, /200\s*(characters|chars|文字)/i, agent)
   }
 })
 
