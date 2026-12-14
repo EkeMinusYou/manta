@@ -1,4 +1,5 @@
 import type { WorkerSummary } from '../types'
+import { preserveFullResult } from './worker-progress'
 
 /**
  * Per-bot fetch generations for the worker list (workersByBot), after
@@ -86,6 +87,16 @@ export function mergeWorkerRow(
     previous.updatedAt > incoming.updatedAt
   ) {
     return previous
+  }
+  // #156: the winning row still carries only a summary of its last
+  // task's result. When the held row's last task is that same
+  // result in full, keep the body (state/reuse/approval updates
+  // from the incoming row still land).
+  const heldTask = previous.lastTask
+  const incomingTask = incoming.lastTask
+  if (heldTask && incomingTask && heldTask.id === incomingTask.id) {
+    const preserved = preserveFullResult(heldTask, incomingTask)
+    if (preserved !== incomingTask) return { ...incoming, lastTask: preserved }
   }
   return incoming
 }

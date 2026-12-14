@@ -385,6 +385,14 @@ export interface DispatchSummary extends DispatchRecord {
   /** The display text was cut at the display cap; the full text is in resultFile. */
   resultTruncated: boolean
   /**
+   * #156: this copy crossed the screen's list IPC boundary, which
+   * summarized the result body to a short head. Distinct from
+   * `resultTruncated` (the display cap above): the full text is
+   * one single-dispatch read away (`workers:progress`), and the
+   * manager's own record never carries this flag.
+   */
+  resultSummarized?: boolean
+  /**
    * Ephemeral send-receipt fact (#148), never written to the record:
    * the resumable failed task this normal send did NOT link as its
    * predecessor (no explicit --continue-of and no certain same-item

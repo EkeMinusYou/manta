@@ -1,4 +1,5 @@
 import { type WorkerLimit } from '../shared/worker-limits'
+import { summarizeDispatchesForList, summarizeWorkersForList } from '../shared/worker-result-summary'
 import {
   app,
   BrowserWindow,
@@ -2094,7 +2095,11 @@ void app.whenReady().then(() => {
   )
   ipcMain.handle('workers:list', (_event, botName: string): DispatchSummary[] => {
     findBot(botName)
-    return workers.listDispatches(botName)
+    // #156: the list payload carries only a grapheme-safe summary of
+    // each result body; the full text stays in main (and on disk)
+    // and is fetched on demand (workers:read, workers:progress).
+    // The records themselves are never rewritten by this copy.
+    return summarizeDispatchesForList(workers.listDispatches(botName))
   })
   // The worker conversation (batch AF): the persistent workers
   // behind the dispatches, one worker read back with its task
@@ -2102,7 +2107,10 @@ void app.whenReady().then(() => {
   // the bot-facing CLI drives, through the owner's door.
   ipcMain.handle('workers:listWorkers', (_event, botName: string): WorkerSummary[] => {
     findBot(botName)
-    return workers.listWorkers(botName)
+    // #156: same list boundary — only lastTask's result bodies are
+    // summarized; counts, reuse, approval mode and the brief the
+    // panel search matches on pass through untouched.
+    return summarizeWorkersForList(workers.listWorkers(botName))
   })
   ipcMain.handle(
     'workers:read',

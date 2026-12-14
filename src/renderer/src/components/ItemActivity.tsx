@@ -4,7 +4,8 @@ import { botItemCommentImages, type BotItemCommentImage } from '@shared/item-com
 import { cn } from '@renderer/lib/class-names'
 import { getLocale, t, useLocale } from '@renderer/lib/i18n'
 import type { itemActivity } from '@renderer/lib/item-activity'
-import type { BotItemDetail, BotSummary } from '../types'
+import { useDispatchResultDetail } from '@renderer/lib/use-dispatch-result-detail'
+import type { BotItemDetail, BotSummary, DispatchSummary } from '../types'
 import { BotAvatar } from './bot-avatar'
 import { ImageViewer } from './AttachmentChips'
 import { Dialog, DialogTrigger } from './ui/dialog'
@@ -26,7 +27,23 @@ export function itemTime(at: number): string {
   )
 }
 
-export function ItemText({ text, done }: { text: string; done?: boolean }) {
+export function ItemText({
+  text,
+  done,
+  expandAffordance = false,
+  onExpand
+}: {
+  text: string
+  done?: boolean
+  /**
+   * #156: always offer the expand affordance (the caller holds a
+   * list summary whose full text sits behind one fetch), even when
+   * the summary itself is short enough to fit the fold.
+   */
+  expandAffordance?: boolean
+  /** Fired when the reader expands (the detail-fetch trigger). */
+  onExpand?: () => void
+}) {
   const body = useRef<HTMLDivElement>(null)
   const [long, setLong] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -61,11 +78,14 @@ export function ItemText({ text, done }: { text: string; done?: boolean }) {
         )}
         {done && <CircleCheck aria-hidden className="ml-1 inline size-3 text-status-success" />}
       </div>
-      {long && (
+      {(long || expandAffordance) && (
         <button
           className="flex items-center gap-1 underline underline-offset-2"
           aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+          onClick={() => {
+            if (!expanded) onExpand?.()
+            setExpanded(!expanded)
+          }}
         >
           {expanded ? t('折りたたむ') : t('さらに表示')}
           <ChevronRight className={cn('size-3', expanded && 'rotate-90')} />
@@ -171,6 +191,45 @@ function Images({ source, images }: { source: Source; images: BotItemCommentImag
   )
 }
 
+/**
+ * One finished dispatch's timeline text (#156 round 3). The list
+ * payload carries only a summary of the result, so expanding this
+ * row — not a prior trip through the chat card — fetches this
+ * dispatch's detail (shared hook; keyed to bot+dispatch, one read,
+ * retryable) and swaps it in. Failed dispatches keep their
+ * headline reason inline and never fetch; the started row of the
+ * same dispatch renders separately in the parent and never reads
+ * the result, so there is no double fetch. Links in the text keep
+ * ItemText's rendering; the detail is the single-read display
+ * text (the same cap the worker views show).
+ */
+function FinishedTaskText({ task }: { task: DispatchSummary }) {
+  const [wantDetail, setWantDetail] = useState(false)
+  const { detail, failed, needsDetail, retry } = useDispatchResultDetail(task, wantDetail)
+  const result =
+    detail?.resultText || task.resultText || task.result || task.errorMessage || ''
+  const label =
+    task.status === 'failed' ? t('ワーカーが失敗しました') : t('ワーカーが完了しました')
+  const text = label + ' · ' + task.task + (result ? '\n' + result : '')
+  return (
+    <div>
+      <ItemText
+        text={text}
+        expandAffordance={needsDetail}
+        onExpand={() => setWantDetail(true)}
+      />
+      {wantDetail && failed && (
+        <button
+          className="mt-1 flex items-center gap-1 text-xs underline underline-offset-2"
+          onClick={retry}
+        >
+          {t('結果の詳細を読み込む')}
+        </button>
+      )}
+    </div>
+  )
+}
+
 export const ItemActivity = memo(function ItemActivity({
   rows,
   bot,
@@ -268,7 +327,9 @@ export const ItemActivity = memo(function ItemActivity({
                   {itemTime(row.at)}
                 </time>
               </div>
-              {!start && (!quiet || !event) && text && <ItemText text={text} />}
+              {!start && (!quiet || !event) && text && (
+                row.kind === 'finished' ? <FinishedTaskText task={row.task} /> : <ItemText text={text} />
+              )}
               {images.length > 0 && <Images source={{ botName: bot.name, uid }} images={images} />}
             </div>
           </article>

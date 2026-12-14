@@ -1,4 +1,42 @@
 import type { DispatchSummary } from '../types'
+import { summarizeResultText } from '../../../shared/worker-result-summary'
+
+/**
+ * #156: a list payload's summarized copy of a result must never
+ * overwrite the full body already fetched for that same result
+ * (a live event, a detail read, an opened worker conversation).
+ * "Same result" is proved, not assumed: the incoming summary must
+ * be exactly the head-summary of the held full text. When it
+ * matches, the incoming row wins for everything else — status,
+ * follow-up lineage, discarded/worktree facts — and only the
+ * result fields (`resultText`, `result`, `resultTruncated`) are
+ * restored from the held copy, with the summary flag cleared. A
+ * summarized copy whose head does not match the held text is a
+ * different body and wins whole, as before.
+ */
+export function preserveFullResult(
+  previous: DispatchSummary,
+  incoming: DispatchSummary
+): DispatchSummary {
+  if (previous.id !== incoming.id) return incoming
+  if (!incoming.resultSummarized || previous.resultSummarized) return incoming
+  const heldText = previous.resultText
+  if (!heldText || summarizeResultText(heldText) !== incoming.resultText) return incoming
+  const merged: DispatchSummary = {
+    ...incoming,
+    resultText: heldText,
+    resultFile: incoming.resultFile ?? previous.resultFile,
+    resultTruncated: previous.resultTruncated
+  }
+  delete merged.resultSummarized
+  if (
+    typeof previous.result === 'string' &&
+    summarizeResultText(previous.result) === incoming.result
+  ) {
+    merged.result = previous.result
+  }
+  return merged
+}
 
 // Dispatch IDs are single-use. A late list response (or start event)
 // must never move a finished task back to running.
@@ -10,7 +48,7 @@ export function mergeDispatches(
   for (const task of incoming) {
     const old = byId.get(task.id)
     if (old && old.status !== 'running' && task.status === 'running') continue
-    byId.set(task.id, task)
+    byId.set(task.id, old ? preserveFullResult(old, task) : task)
   }
   return [...byId.values()]
 }
