@@ -209,7 +209,17 @@ import {
   overlayPanelWidth,
   wouldOpenIntoNarrow
 } from '@renderer/lib/narrow-layout'
-import { createStreamTextCoalescer } from '@renderer/lib/stream-text-coalescer'
+import {
+  createStreamTextCoalescer,
+  documentInputPending
+} from '@renderer/lib/stream-text-coalescer'
+import {
+  createKeyedReadCoalescer,
+  dispatchSummariesEqual,
+  workerReadResultsEqual,
+  workerSummaryListsEqual,
+  type KeyedReadCoalescer
+} from '@renderer/lib/worker-refresh-coalescer'
 import { appendDelivery, journalToChatItems, workerEventPlan } from '@renderer/lib/home-delivery'
 import {
   foldTranscriptToolRuns,
@@ -910,14 +920,25 @@ export default function App(): React.JSX.Element {
   const [workersByBot, setWorkersByBot] = useState<Record<string, WorkerSummary[]>>({})
   /**
    * Worker-list generations (lib/worker-list, after Orca's
-   * worker-dock-feed generation): every listWorkers read for a bot
-   * takes the bot's next generation when it starts, and its response
-   * is applied only while still latest. A slow read sampled before a
-   * completion or deletion but delivered after the fresher read it
-   * triggered is discarded whole, so a settled worker never rolls
-   * back to running. Applied rows still merge per row (newer
-   * updatedAt / same-task settlement wins), which also protects a
-   * row written directly (stopWorker) while a read is in flight.
+   * worker-dock-feed generation): every refreshWorkersByBot call
+   * for a bot takes the bot's next generation, and a read's
+   * response is applied only while its generation is still
+   * latest. A slow read sampled before a completion or deletion
+   * but delivered after the fresher read it triggered is
+   * discarded whole, so a settled worker never rolls back to
+   * running. Applied rows still merge per row (newer updatedAt /
+   * same-task settlement wins), which also protects a row written
+   * directly (stopWorker) while a read is in flight.
+   *
+   * #155: the reads themselves run through the coalescer
+   * (lib/worker-refresh-coalescer, Orca's session-workers feed
+   * shape): one list read per bot in flight, notifications and
+   * progress checks landing mid-read collapse into one trailing
+   * re-read, and an unchanged result keeps the previous list
+   * reference. This stays the single list-fetch site and the
+   * async contract callers await: the returned promise resolves
+   * (never rejects) once the key is idle — after the trailing
+   * re-read, not on the pre-trailing snapshot.
    */
   const workersGenerationsRef = useRef<WorkerListGenerations | null>(null)
   if (!workersGenerationsRef.current) {
@@ -926,20 +947,28 @@ export default function App(): React.JSX.Element {
   const applyWorkersList = useCallback((botName: string, list: WorkerSummary[]): void => {
     setWorkersByBot((prev) => {
       const merged = mergeWorkers(prev[botName] ?? [], list)
-      return merged === prev[botName] ? prev : { ...prev, [botName]: merged }
+      if (merged === prev[botName]) return prev
+      // Fresh IPC rows are new references even when nothing
+      // changed; one structural check against the latest state
+      // keeps the previous reference in that case.
+      if (prev[botName] && workerSummaryListsEqual(prev[botName], merged)) return prev
+      return { ...prev, [botName]: merged }
     })
   }, [])
+  const [workerListRefresh] = useState<KeyedReadCoalescer<string>>(() =>
+    createKeyedReadCoalescer<string, WorkerSummary[]>({
+      load: (botName) => window.manta.listWorkers(botName),
+      apply: (botName, list) => applyWorkersList(botName, list),
+      inputPending: documentInputPending
+    })
+  )
   const refreshWorkersByBot = useCallback(async (botName: string): Promise<void> => {
     const generations = workersGenerationsRef.current!
     const generation = generations.begin(botName)
-    try {
-      const list = await window.manta.listWorkers(botName)
-      if (!generations.isCurrent(botName, generation)) return
-      applyWorkersList(botName, list)
-    } catch {
-      // A convenience display; the records are in main.
-    }
-  }, [applyWorkersList])
+    await workerListRefresh.refresh(botName, {
+      isCurrent: () => generations.isCurrent(botName, generation)
+    })
+  }, [workerListRefresh])
   const applyWorkerRow = useCallback((botName: string, row: WorkerSummary): void => {
     setWorkersByBot((prev) => {
       const list = prev[botName] ?? []
@@ -967,6 +996,80 @@ export default function App(): React.JSX.Element {
   const [workerRevealNonce, setWorkerRevealNonce] = useState<Record<string, number>>({})
   /** Which worker reads have been requested (live events refresh only those). */
   const workerReadLoadedRef = useRef<Set<string>>(new Set())
+  /** Worker reads that have applied at least once (the error gate below). */
+  const workerReadDataKeysRef = useRef<Set<string>>(new Set())
+  /**
+   * One apply path for every worker-detail read (#155 final):
+   * the initial openWorker read, the post-send refresh, and the
+   * coalescer's event follow-ups all land here, merging against
+   * the latest state — structurally unchanged reads keep the
+   * previous reference, and a slow read landing after a fresher
+   * update cannot roll the worker row or its tasks back
+   * (mergeWorkerRow / mergeDispatches, the list's defenses). A
+   * success also clears any earlier read error for the key and
+   * marks the worker loaded-with-data.
+   */
+  const applyWorkerRead = useCallback((key: string, read: WorkerReadResult): void => {
+    workerReadLoadedRef.current.add(key)
+    workerReadDataKeysRef.current.add(key)
+    setWorkerReadErrors((prev) => {
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    setWorkerReads((prev) => {
+      const current = prev[key]
+      if (!current) return { ...prev, [key]: read }
+      if (workerReadResultsEqual(current, read)) return prev
+      const worker = mergeWorkerRow(current.worker, read.worker)
+      const tasks = mergeDispatches(current.tasks, read.tasks)
+      if (worker === current.worker && dispatchSummariesEqual(current.tasks, tasks)) {
+        return prev
+      }
+      return { ...prev, [key]: { worker, tasks } }
+    })
+  }, [])
+  /**
+   * Worker-detail refresh (#155): every detail read — first open,
+   * post-send, live events — runs through this one queue keyed
+   * per worker, applying through applyWorkerRead above. A failed
+   * read surfaces the unavailable state only while nothing has
+   * ever loaded for the worker; with data cached the last good
+   * read stays, and the failed first read drops its loaded mark
+   * so re-selecting the worker retries instead of staying gated.
+   */
+  const [workerReadRefresh] = useState<KeyedReadCoalescer<string>>(() =>
+    createKeyedReadCoalescer<string, WorkerReadResult>({
+      load: (key) => {
+        const sep = key.lastIndexOf('\n')
+        return window.manta.readWorker(key.slice(0, sep), key.slice(sep + 1))
+      },
+      apply: (key, read) => applyWorkerRead(key, read),
+      onError: (key) => {
+        if (workerReadDataKeysRef.current.has(key)) return
+        workerReadLoadedRef.current.delete(key)
+        setWorkerReadErrors((prev) =>
+          prev[key] ? prev : { ...prev, [key]: true }
+        )
+      },
+      inputPending: documentInputPending
+    })
+  )
+  useEffect(() => {
+    // React.StrictMode (main.tsx) runs setup→cleanup→setup in
+    // dev: suspend bars settles from before the cleanup without
+    // permanently closing the coalescers held in state, and
+    // resume re-enables them for the re-setup. A real unmount
+    // runs only the cleanup, barring outstanding settles before
+    // the instances are dropped.
+    workerListRefresh.resume()
+    workerReadRefresh.resume()
+    return () => {
+      workerListRefresh.suspend()
+      workerReadRefresh.suspend()
+    }
+  }, [workerListRefresh, workerReadRefresh])
   /** Bot item boards per bot, for the panel's item board. */
   const [items, setItems] = useState<Record<string, BotItemsSurface>>({})
   const [requestedItem, setRequestedItem] = useState<{ bot: string; uid: string } | null>(null)
@@ -1904,14 +2007,28 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const off = window.manta.onWorkerEvent(({ botName, dispatch }) => {
-      setLastActivity((prev) => ({ ...prev, [botName]: Date.now() }))
+      // A notification burst collapses in the coalescers below to
+      // one read per bot (per opened worker for details) plus one
+      // queued re-read (#155); the event's own state changes still
+      // land here in full, every time — only the reads coalesce.
+      const stamp = Date.now()
+      setLastActivity((prev) =>
+        prev[botName] === stamp ? prev : { ...prev, [botName]: stamp }
+      )
       if (botName !== selectedRef.current) {
-        setUnread((prev) => ({ ...prev, [botName]: true }))
+        setUnread((prev) =>
+          prev[botName] ? prev : { ...prev, [botName]: true }
+        )
       }
-      setDispatches((prev) => ({
-        ...prev,
-        [botName]: mergeDispatches(prev[botName] ?? [], [dispatch])
-      }))
+      setDispatches((prev) => {
+        const merged = mergeDispatches(prev[botName] ?? [], [dispatch])
+        // An unchanged merge keeps the previous list reference, so
+        // the progress-poll effect is not restarted by a duplicate
+        // notification.
+        return dispatchSummariesEqual(prev[botName], merged)
+          ? prev
+          : { ...prev, [botName]: merged }
+      })
       // The card joins the chat at the end (a dispatch is always "now"
       // live); restored conversations place it from the journal.
       setMessages((prev) => {
@@ -1926,16 +2043,14 @@ export default function App(): React.JSX.Element {
       })
       // The worker surfaces follow the same event (batch AF): the
       // instance list (dock strip, tabs) and any open worker read.
+      // Both go through their coalescers (#155), so a burst is one
+      // read in flight plus at most one queued re-read, and the
+      // last state always lands.
       void refreshWorkersByBot(botName)
       if (dispatch.workerId) {
         const key = `${botName}\n${dispatch.workerId}`
         if (workerReadLoadedRef.current.has(key)) {
-          void window.manta
-            .readWorker(botName, dispatch.workerId)
-            .then((read) =>
-              setWorkerReads((prev) => ({ ...prev, [key]: read }))
-            )
-            .catch(() => {})
+          workerReadRefresh.request(key)
         }
       }
     })
@@ -3171,12 +3286,13 @@ export default function App(): React.JSX.Element {
       setWorkerRevealNonce((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }))
       if (workerReadLoadedRef.current.has(key)) return
       workerReadLoadedRef.current.add(key)
-      void window.manta
-        .readWorker(botName, workerId)
-        .then((read) => setWorkerReads((prev) => ({ ...prev, [key]: read })))
-        .catch(() => {
-          setWorkerReadErrors((prev) => ({ ...prev, [key]: true }))
-        })
+      // Through the detail queue, like every other detail read:
+      // a slow first read can no longer cross an event update
+      // (single flight + one trailing re-read), its failure
+      // surfaces via the queue's onError (and drops the loaded
+      // mark so re-selecting retries), and a bot deletion
+      // invalidates it like any queued read.
+      void workerReadRefresh.refresh(key)
     },
     []
   )
@@ -4641,6 +4757,45 @@ export default function App(): React.JSX.Element {
       setDeleteConfirm(false)
       historyLoadedRef.current.delete(botName)
       historyAppliedRef.current.delete(botName)
+      // A coalesced list/detail read still in flight for the
+      // deleted bot must never land afterwards (#155): bump its
+      // generation and invalidate its keys. A later same-name bot
+      // requests fresh generations and applies normally.
+      workersGenerationsRef.current?.begin(botName)
+      workerListRefresh.invalidate(botName)
+      workerReadRefresh.invalidateWhere((key) => key.startsWith(`${botName}\n`))
+      // Forget which of its workers were ever opened and drop
+      // their cached reads/errors: a same-name recreation must
+      // take the first-read path again instead of skipping it on
+      // a loaded key or showing a deleted bot's cached result.
+      for (const key of [...workerReadLoadedRef.current]) {
+        if (key.startsWith(`${botName}\n`)) workerReadLoadedRef.current.delete(key)
+      }
+      for (const key of [...workerReadDataKeysRef.current]) {
+        if (key.startsWith(`${botName}\n`)) workerReadDataKeysRef.current.delete(key)
+      }
+      setWorkerReads((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const key of Object.keys(next)) {
+          if (key.startsWith(`${botName}\n`)) {
+            delete next[key]
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+      setWorkerReadErrors((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const key of Object.keys(next)) {
+          if (key.startsWith(`${botName}\n`)) {
+            delete next[key]
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
       setMessages((prev) => {
         const next = { ...prev }
         delete next[botName]
@@ -11145,12 +11300,7 @@ export default function App(): React.JSX.Element {
                   // list here; a started task refreshes again via
                   // its own events.
                   const key = currentWorkerKey
-                  void window.manta
-                    .readWorker(current.name, currentWorkerId)
-                    .then((read) =>
-                      setWorkerReads((prev) => ({ ...prev, [key]: read }))
-                    )
-                    .catch(() => {})
+                  workerReadRefresh.request(key)
                   void refreshWorkersByBot(current.name)
                   return result.queued ? 'queued' : 'sent'
                 } catch (err) {
