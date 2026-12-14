@@ -1,6 +1,7 @@
 import { canMigrateGoTools } from './opencode-workspace'
 import { goRecordMode } from './opencode-permission'
 import {
+  GO_REVIEW_CONSENT_VERSION,
   isMalformedGoAiReviewInput,
   normalizeGoAiReview,
   sameGoAiReview,
@@ -1537,7 +1538,17 @@ export function goAiReviewForWorkerSave(args: {
       `Invalid AI review setting for worker ${args.workerName}: choose a reviewer account and model, or turn AI review off`
     )
   }
-  const normalized = normalizeGoAiReview(args.input)
+  // A consented submission is stored under the CURRENT consent
+  // scope (issue #167 follow-up): the settings save is where the
+  // owner consents, so the version is stamped here rather than
+  // trusted from the submission. A stored config from an earlier
+  // scope has no version, reads as off on the read path, and lands
+  // here only through a fresh consent under the new explanation.
+  const candidate: GoAiReviewInput =
+    args.input.consented === true
+      ? { ...args.input, consentVersion: GO_REVIEW_CONSENT_VERSION }
+      : args.input
+  const normalized = normalizeGoAiReview(candidate)
   const reviewerChanged =
     !!args.previous && !!normalized && !sameGoAiReview(normalized, args.previous)
   if (normalized && !(reviewerChanged && args.input.consented !== true)) {

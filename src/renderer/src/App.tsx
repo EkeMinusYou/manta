@@ -3972,8 +3972,13 @@ export default function App(): React.JSX.Element {
     : null
   const invalidWorkerReviewModel =
     workerReviewModelId !== null && !validModelId(workerReviewModelId)
-  /** The consent identity: provider + account + model. Any change needs fresh consent. */
-  const workerReviewIdentity = `${workerReviewProvider}\n${effectiveWorkerReviewAccount}\n${workerReviewModelId ?? ''}`
+  /**
+   * The consent identity: provider + account + model + consent
+   * scope version (v2 — the expanded context sending scope; keep
+   * in step with GO_REVIEW_CONSENT_VERSION in main/opencode-review).
+   * Any change needs fresh consent under the current explanation.
+   */
+  const workerReviewIdentity = `${workerReviewProvider}\n${effectiveWorkerReviewAccount}\n${workerReviewModelId ?? ''}\nv2`
   const workerReviewConsentValid =
     workerReviewConsentKey !== null && workerReviewConsentKey === workerReviewIdentity
   /** The reviewer section exists only for an OpenCode Go worker in Ask mode. */
@@ -5415,7 +5420,7 @@ export default function App(): React.JSX.Element {
     )
     setWorkerReviewConsentKey(
       worker.aiReview
-        ? `${worker.aiReview.provider}\n${worker.aiReview.account}\n${worker.aiReview.model ?? ''}`
+        ? `${worker.aiReview.provider}\n${worker.aiReview.account}\n${worker.aiReview.model ?? ''}\nv2`
         : null
     )
     setWorkerFormError(null)
@@ -5487,7 +5492,10 @@ export default function App(): React.JSX.Element {
               provider: workerReviewProvider,
               account: effectiveWorkerReviewAccount,
               model: workerReviewModelId,
-              consented: true
+              consented: true,
+              // The consent scope this checkbox covers (v2);
+              // main re-stamps the current version on save.
+              consentVersion: 2
             }
           }
         : {}),
@@ -8279,7 +8287,7 @@ export default function App(): React.JSX.Element {
                     })}
                   </p>
                   <p className="text-xs leading-relaxed">
-                    {translate('審査先には、タスクの目的の要約、対象のパスやコマンドなど、審査に必要な最小限の情報だけが送られます。審査を行うたびに審査先アカウントの利用量を消費します（上限や料金はそのアカウントの契約によります）。')}
+                    {translate('審査先には、操作の対象（パス・コマンドなど）に加え、ホストの記録から作る文脈（最大600字までの抜粋）だけが送られます。文脈には、所有者本人の依頼かBotの要約かを示す出所ラベル付きでタスクの依頼文、案件の完了条件と説明、許可された作業先の範囲、同じタスクで直近に行われた操作（種類・対象・結果）が含まれます。別案件・別タスクの内容、ファイルの中身や出力本文、秘密らしい情報は送られません。文脈が欠けている・途中で切れている・出所が曖昧な場合は審査せず手動確認になります。審査を行うたびに審査先アカウントの利用量を消費します（上限や料金はそのアカウントの契約によります）。この拡大した送信範囲についての同意が必要です。以前の説明への同意では有効化されません。')}
                   </p>
                   <p className="text-xs leading-relaxed">
                     {translate('機密情報らしい内容、高リスクな操作、判断が難しい場合は審査先に送らず、従来どおりあなたが確認します。許可はその操作1回限りで、恒久的な許可にはなりません。いつでも切ることで無効化できます。')}

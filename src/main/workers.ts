@@ -4,10 +4,16 @@ import { judgeWorkerReport, workerDoneReportExcerpt } from './worker-done'
 import { goWorkspace } from './opencode-workspace'
 import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
 import {
+  buildGoReviewPayload,
+  goReviewContextField,
   goReviewManualNote,
   resolveGoAiReview,
+  resolveTrustedGoUserDecision,
   reviewGoPermission,
-  type GoAiReview
+  sameGoAiReview,
+  type GoAiReview,
+  type GoReviewContext,
+  type GoReviewRecentOperation
 } from './opencode-review'
 import { ensureWorktreeSetup } from './worktree-setup'
 import { resolveWorktreeSetupPlan, WorktreeSetupTrustError } from './repo-setup'
@@ -52,7 +58,7 @@ import {
   type CleanupProtections,
   type CleanupReasonCode
 } from './worktree-cleanup'
-import { isOpenBotItemStatus, readCleanupItems } from './items'
+import { isOpenBotItemStatus, readCleanupItems, type BotItem } from './items'
 import { sliceAtCodeUnitLimit, sliceTailAtCodeUnitLimit } from './text-slice'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -609,6 +615,83 @@ function dispatchItemNumber(
     return { number: null, ambiguous: matches.size > 1 }
   } catch {
     return { number: null, ambiguous: false }
+  }
+}
+
+/**
+ * The AI-review context for one dispatch (issue #167 follow-up),
+ * assembled only from THIS record, THIS worker, and the item this
+ * dispatch is linked to — never from the latest conversation, a
+ * neighbouring task, or another item. The brief's source is the
+ * record's own sender stamp (`sentBy`, derived from `origin` on
+ * pre-stamp records): an owner-sent brief is the owner's words, a
+ * bot/worker-sent one is a summary or claim and is labelled as
+ * such. The linked item's title, completion conditions, and
+ * description carry the item maker's provenance. Anything the host
+ * cannot establish faithfully — a sender/origin mismatch, an
+ * ambiguously linked item, a corrupt items ledger, an item whose
+ * maker's provenance is unknown — returns `{ incomplete: true }`,
+ * which the judge turns into a manual decision without sending.
+ * `args.items` is the test seam for the ledger read; production
+ * reads the bot's own ledger on every call.
+ */
+export function buildGoReviewContext(args: {
+  bot: BotDefinition
+  record: DispatchRecord
+  worker: WorkerInstance
+  items?: BotItem[] | null
+}): GoReviewContext {
+  const incomplete = (): GoReviewContext => ({ incomplete: true })
+  try {
+    const sentBy: TaskSender | undefined =
+      args.record.sentBy ??
+      (args.record.origin === 'ui'
+        ? 'owner'
+        : args.record.origin === 'bot'
+          ? 'bot'
+          : undefined)
+    if (!sentBy) return incomplete()
+    // A record whose sender stamp and front door disagree cannot be
+    // attributed faithfully: never guess whose words these are.
+    if (
+      args.record.origin &&
+      ((sentBy === 'owner' && args.record.origin !== 'ui') ||
+        (sentBy !== 'owner' && args.record.origin !== 'bot'))
+    ) {
+      return incomplete()
+    }
+    const items = args.items !== undefined ? args.items : readCleanupItems(args.bot)
+    if (items === null) return incomplete()
+    const { number, ambiguous } = dispatchItemNumber(args.bot, args.record, args.worker)
+    if (ambiguous) return incomplete()
+    let item: BotItem | undefined
+    if (number !== null) {
+      item = items.find((candidate) => candidate.number === number)
+      if (!item) return incomplete()
+    }
+    const context: GoReviewContext = {}
+    const briefField = goReviewContextField(sentBy, args.record.task)
+    if (sentBy === 'owner') context.ownerRequest = briefField
+    else context.brief = briefField
+    if (item) {
+      const source =
+        item.madeBy?.kind === 'owner'
+          ? 'item-owner'
+          : item.madeBy?.kind === 'bot'
+            ? 'item-bot'
+            : undefined
+      if (!source) return incomplete()
+      context.itemTitle = goReviewContextField(source, item.title, 200)
+      context.completion = goReviewContextField(source, item.doneMeans ?? '')
+      context.itemDescription = goReviewContextField(source, item.description ?? '')
+    }
+    context.scope = {
+      project: args.record.projectName || basename(args.record.projectPath),
+      placement: args.record.placement
+    }
+    return context
+  } catch {
+    return incomplete()
   }
 }
 
@@ -1412,6 +1495,15 @@ interface RunOptions {
    * Falls back to the launch-time `goReview` snapshot when absent.
    */
   resolveGoReview?: () => GoAiReview | undefined
+  /**
+   * Builds this task's AI-review context from host records on every
+   * approval request (issue #167 follow-up): the manager supplies
+   * buildGoReviewContext over the live bot/record/worker, so the
+   * item link and provenance are re-read per request and can never
+   * be carried over from a previous task or conversation. The
+   * runner merges in this run's own recent-operation history.
+   */
+  resolveGoReviewContext?: () => GoReviewContext | undefined
   /** The per-task pull-request endpoint for the workspace MCP (#105). */
   pullRequest?: { socketPath: string; token: string }
   /** The bound project's owner-configured external read-only directories (#70). */
@@ -2370,6 +2462,12 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
 // (tools/qa/opencode-review.test.cjs drives it against a fake ACP CLI).
 export async function runAcpOnce(opts: RunOptions): Promise<string> {
   const go = opts.agent === 'opencode-go'
+  // This run's own AI-review history (issue #167 follow-up): the
+  // host's record of earlier reviewed operations in THIS task only
+  // (tool, sent subject, outcome). Fresh per invocation, so a
+  // reused worker or resumed session can never carry a previous
+  // task's operations into the next review.
+  const reviewHistory: GoReviewRecentOperation[] = []
   const binary = resolveAgentBinary(opts.agent)
   if (!binary) {
     throw new WorkerFailure(go ? goMissingMessage() : 'Antigravity CLI (agy) was not found on this machine.', {
@@ -2541,6 +2639,7 @@ export async function runAcpOnce(opts: RunOptions): Promise<string> {
           // reviewer re-decide them. Anything but a clear allow/deny
           // parks below with the owner, carrying the sanitized note.
           let reviewNote: string | undefined
+          let reviewHistoryEntry: GoReviewRecentOperation | undefined
           const activeReview =
             go && opts.permissionMode === 'ask'
               ? (opts.resolveGoReview ? opts.resolveGoReview() : opts.goReview)
@@ -2553,20 +2652,59 @@ export async function runAcpOnce(opts: RunOptions): Promise<string> {
             if (reviewAllowId) {
               const reviewAbort = new AbortController()
               opts.control.onTeardown(() => reviewAbort.abort())
+              // Host-record context for this request (issue #167
+              // follow-up), rebuilt per request; this run's own
+              // recent-operation history is merged here and nowhere
+              // else. A resolver that fails or returns nothing is an
+              // incomplete context: manual, and nothing is sent.
+              let reviewContext: GoReviewContext | undefined
+              if (opts.resolveGoReviewContext) {
+                try {
+                  const base = opts.resolveGoReviewContext()
+                  reviewContext = base
+                    ? { ...base, recentOperations: [...reviewHistory] }
+                    : { incomplete: true, recentOperations: [...reviewHistory] }
+                } catch {
+                  reviewContext = { incomplete: true }
+                }
+              }
+              const reviewInfo = {
+                toolName: vocab.ruleToolName,
+                displayName: vocab.displayName,
+                subject: ruleSubject(vocab.ruleToolName, vocab.input),
+                ...(typeof vocab.input['cwd'] === 'string'
+                  ? { cwd: vocab.input['cwd'] as string }
+                  : {}),
+                workdir: opts.cwd,
+                taskSummary: opts.brief.slice(0, 400),
+                ...(warning ? { warning } : {}),
+                ...(reviewContext ? { context: reviewContext } : {})
+              }
+              // The history subject is only what the payload gate
+              // would send (relativized); a gated operation records
+              // its type and outcome without a subject.
+              const sentGate = buildGoReviewPayload(reviewInfo)
+              const historySubject =
+                sentGate.ok && typeof sentGate.payload['subject'] === 'string'
+                  ? sentGate.payload['subject']
+                  : undefined
+              const noteReviewHistory = (
+                outcome: GoReviewRecentOperation['outcome']
+              ): void => {
+                reviewHistoryEntry = {
+                  tool: reviewInfo.toolName,
+                  ...(historySubject ? { subject: historySubject } : {}),
+                  outcome
+                }
+                reviewHistory.push(reviewHistoryEntry)
+                if (reviewHistory.length > 5) {
+                  reviewHistory.splice(0, reviewHistory.length - 5)
+                }
+              }
               const outcome = await reviewGoPermission({
                 review: activeReview,
                 goAccount: opts.account,
-                info: {
-                  toolName: vocab.ruleToolName,
-                  displayName: vocab.displayName,
-                  subject: ruleSubject(vocab.ruleToolName, vocab.input),
-                  ...(typeof vocab.input['cwd'] === 'string'
-                    ? { cwd: vocab.input['cwd'] as string }
-                    : {}),
-                  workdir: opts.cwd,
-                  taskSummary: opts.brief.slice(0, 400),
-                  ...(warning ? { warning } : {})
-                },
+                info: reviewInfo,
                 neutralDir: mantaHome(),
                 signal: reviewAbort.signal
               })
@@ -2575,15 +2713,73 @@ export async function runAcpOnce(opts: RunOptions): Promise<string> {
               if (opts.control.interrupted) {
                 return { outcome: { outcome: 'cancelled' } }
               }
-              if (promptActive && outcome.kind === 'allow') {
-                return pick({ optionId: reviewAllowId })
+              // Revalidate immediately before applying anything: the
+              // reviewer must still be exactly the one that was
+              // consulted (a disable, reviewer change, definition
+              // removal, mode change, or failed re-read voids the
+              // verdict), and the trusted user permissions are
+              // re-read so a mid-review edit to deny/ask also voids
+              // an automated allowance. Stale verdicts park with the
+              // owner below instead of being applied.
+              let staleReview = false
+              let reread: GoAiReview | undefined
+              try {
+                reread = opts.resolveGoReview ? opts.resolveGoReview() : opts.goReview
+              } catch {
+                staleReview = true
               }
-              if (promptActive && outcome.kind === 'deny') {
-                return reject
-                  ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
-                  : { outcome: { outcome: 'cancelled' } }
+              if (!staleReview && !sameGoAiReview(reread, activeReview)) {
+                staleReview = true
               }
-              reviewNote = goReviewManualNote(outcome)
+              if (!staleReview && promptActive && outcome.kind !== 'manual') {
+                const trustedNow = resolveTrustedGoUserDecision({
+                  goAccount: opts.account,
+                  info: reviewInfo
+                })
+                if (trustedNow === 'deny') {
+                  noteReviewHistory('deny')
+                  return reject
+                    ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
+                    : { outcome: { outcome: 'cancelled' } }
+                }
+                if (trustedNow === 'ask') {
+                  reviewNote = goReviewManualNote({ kind: 'manual', code: 'user-ask' })
+                } else if (trustedNow === 'uncertain') {
+                  reviewNote = goReviewManualNote({ kind: 'manual', code: 'user-config-uncertain' })
+                } else if (trustedNow === 'allow') {
+                  const allowGate = buildGoReviewPayload(reviewInfo)
+                  if (!allowGate.ok) {
+                    reviewNote = goReviewManualNote({ kind: 'manual', code: allowGate.code })
+                  } else {
+                    noteReviewHistory('allow')
+                    return pick({ optionId: reviewAllowId })
+                  }
+                } else if (
+                  trustedNow === 'none' &&
+                  (outcome.code === 'user-allow' || outcome.code === 'user-deny')
+                ) {
+                  // The trusted rule that decided this verdict was
+                  // revoked mid-review: neither its allow nor its
+                  // deny may be applied now.
+                  reviewNote = goReviewManualNote({ kind: 'manual', code: 'stale-review' })
+                } else if (outcome.kind === 'allow') {
+                  noteReviewHistory('allow')
+                  return pick({ optionId: reviewAllowId })
+                } else {
+                  noteReviewHistory('deny')
+                  return reject
+                    ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
+                    : { outcome: { outcome: 'cancelled' } }
+                }
+              }
+              if (!reviewNote) {
+                reviewNote = staleReview
+                  ? goReviewManualNote({ kind: 'manual', code: 'stale-review' })
+                  : goReviewManualNote(outcome)
+              }
+              // Parked with the owner: record the operation now and
+              // correct its outcome from the owner's answer below.
+              if (!reviewHistoryEntry) noteReviewHistory('manual')
             }
           }
           let persistRule: PermissionRule | undefined
@@ -2602,6 +2798,10 @@ export async function runAcpOnce(opts: RunOptions): Promise<string> {
             ...(persistRule ? { alwaysAllowLabel: ruleLabel(persistRule) } : {}),
             ...(reviewNote ? { reviewNote } : {})
           })
+          if (reviewHistoryEntry) {
+            reviewHistoryEntry.outcome =
+              decision === 'allow' || decision === 'allow_always' ? 'allow' : 'deny'
+          }
           if (decision === 'allow_always' && persistRule) {
             addPermissionRules(opts.botName, [persistRule])
             return pick(allowAlways ?? allowOnce)
@@ -5158,6 +5358,15 @@ export class WorkerManager {
           return goRecordMode(currentDef) === 'ask'
             ? resolveGoAiReview(currentDef)
             : undefined
+        },
+        // Per-request review context (issue #167 follow-up): rebuilt
+        // from the stored bot record for THIS dispatch each time, so
+        // an item relink or a record change applies at once and no
+        // other task's context can leak in.
+        resolveGoReviewContext: () => {
+          const current = getBot(bot.name)
+          if (!current || current.id !== bot.id) return { incomplete: true }
+          return buildGoReviewContext({ bot: current, record, worker })
         },
         pullRequest: pullRequestEndpoint
           ? { socketPath: pullRequestEndpoint.socketPath, token: pullRequestEndpoint.token }
