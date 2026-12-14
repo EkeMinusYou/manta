@@ -5493,8 +5493,8 @@ export default function App(): React.JSX.Element {
               account: effectiveWorkerReviewAccount,
               model: workerReviewModelId,
               consented: true,
-              // The consent scope this checkbox covers (v2);
-              // main re-stamps the current version on save.
+              // The exact consent scope this checkbox covers (v2);
+              // main validates it and never upgrades older consent.
               consentVersion: 2
             }
           }
