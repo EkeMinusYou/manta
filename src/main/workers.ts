@@ -3,6 +3,12 @@ import { testPublicKey } from './integration-tests'
 import { judgeWorkerReport, workerDoneReportExcerpt } from './worker-done'
 import { goWorkspace } from './opencode-workspace'
 import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
+import {
+  goReviewManualNote,
+  resolveGoAiReview,
+  reviewGoPermission,
+  type GoAiReview
+} from './opencode-review'
 import { ensureWorktreeSetup } from './worktree-setup'
 import { resolveWorktreeSetupPlan, WorktreeSetupTrustError } from './repo-setup'
 import { workerLimitBounds } from '../shared/worker-limits'
@@ -1332,6 +1338,12 @@ export interface WorkerApprovalPrompt {
   ownerOnly?: boolean
   /** Present when an allow-always answer can store a bot rule. */
   alwaysAllowLabel?: string
+  /**
+   * The sanitized AI-review note (issue #167): present when the
+   * worker's configured reviewer could not decide and the request
+   * reached the owner instead. Carries no request content.
+   */
+  reviewNote?: string
 }
 
 /** A worker's question, routed to the owner the same way. */
@@ -1358,6 +1370,7 @@ export interface WorkerPromptChannel {
     summary: string
     detail: string
     alwaysAllowLabel?: string
+    reviewNote?: string
   }) => Promise<ApprovalDecision | 'dismissed'>
   question: (questions: QuestionPrompt[]) => Promise<QuestionAnswers | null>
 }
@@ -1365,6 +1378,14 @@ export interface WorkerPromptChannel {
 interface RunOptions {
   brief: string
   goWorkspaceBase?: Map<string, Buffer> | null
+  /**
+   * The worker definition's AI reviewer (issue #167), resolved by
+   * the manager at launch: present only for an OpenCode Go worker
+   * in Ask mode with a valid consented config. The ACP runner
+   * consults it before parking an ordinary approval; every other
+   * runner and mode ignores it.
+   */
+  goReview?: GoAiReview
   /** The per-task pull-request endpoint for the workspace MCP (#105). */
   pullRequest?: { socketPath: string; token: string }
   /** The bound project's owner-configured external read-only directories (#70). */
@@ -2478,6 +2499,60 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
             vocab.input
           )
           if (!go && matched && (allowOnce ?? allowAlways)) return pick(allowOnce ?? allowAlways)
+          // Optional AI review (issue #167): only an enabled OpenCode
+          // Go worker in Ask mode, only an ordinary tool request
+          // goToolOnce can answer (questions and ambiguous option
+          // sets never reach the reviewer), and only while this
+          // prompt is still the live one. The permission rules above
+          // keep their precedence (for Go they never auto-allow, as
+          // before); OpenCode's own deny/allow decisions already
+          // happened inside the CLI, so a request reaching this host
+          // is by construction one the CLI chose to ask about, and
+          // the reviewer can only select the offered allow-once or
+          // reject option for this exact request — never a standing
+          // grant. Anything but a clear allow/deny parks below with
+          // the owner, carrying the sanitized review note.
+          let reviewNote: string | undefined
+          if (
+            go && opts.permissionMode === 'ask' && opts.goReview &&
+            promptActive && !opts.control.interrupted
+          ) {
+            const reviewAllowId = goToolOnce(sessionId, request, toolCall, options)
+            if (reviewAllowId) {
+              const reviewAbort = new AbortController()
+              opts.control.onTeardown(() => reviewAbort.abort())
+              const outcome = await reviewGoPermission({
+                review: opts.goReview,
+                info: {
+                  toolName: vocab.ruleToolName,
+                  displayName: vocab.displayName,
+                  subject: ruleSubject(vocab.ruleToolName, vocab.input),
+                  ...(typeof vocab.input['cwd'] === 'string'
+                    ? { cwd: vocab.input['cwd'] as string }
+                    : {}),
+                  workdir: opts.cwd,
+                  taskSummary: opts.brief.slice(0, 400),
+                  ...(warning ? { warning } : {})
+                },
+                neutralDir: mantaHome(),
+                signal: reviewAbort.signal
+              })
+              // A verdict that arrives after the run was stopped is
+              // stale: never apply it, never park a fresh prompt.
+              if (opts.control.interrupted) {
+                return { outcome: { outcome: 'cancelled' } }
+              }
+              if (promptActive && outcome.kind === 'allow') {
+                return pick({ optionId: reviewAllowId })
+              }
+              if (promptActive && outcome.kind === 'deny') {
+                return reject
+                  ? { outcome: { outcome: 'selected', optionId: reject.optionId } }
+                  : { outcome: { outcome: 'cancelled' } }
+              }
+              reviewNote = goReviewManualNote(outcome)
+            }
+          }
           let persistRule: PermissionRule | undefined
           if (allowAlways) {
             const subject = ruleSubject(vocab.ruleToolName, vocab.input)
@@ -2491,7 +2566,8 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
             detail: [warning ? `⚠ ${warning}` : null, acpToolDetail(toolCall)]
               .filter(Boolean)
               .join('\n\n'),
-            ...(persistRule ? { alwaysAllowLabel: ruleLabel(persistRule) } : {})
+            ...(persistRule ? { alwaysAllowLabel: ruleLabel(persistRule) } : {}),
+            ...(reviewNote ? { reviewNote } : {})
           })
           if (decision === 'allow_always' && persistRule) {
             addPermissionRules(opts.botName, [persistRule])
@@ -3088,7 +3164,8 @@ export class WorkerManager {
             detail: request.detail,
             ...(request.alwaysAllowLabel
               ? { alwaysAllowLabel: request.alwaysAllowLabel }
-              : {})
+              : {}),
+            ...(request.reviewNote ? { reviewNote: request.reviewNote } : {})
           }
           this.pendingPrompts.set(prompt.requestId, {
             prompt,
@@ -5035,6 +5112,11 @@ export class WorkerManager {
       const runAgent = () => runWorkerOnce({
         brief,
         goWorkspaceBase,
+        // The definition's AI reviewer (issue #167), re-resolved at
+        // launch: only an OpenCode Go worker in Ask mode carries one.
+        goReview: def.agent === 'opencode-go' && goRecordMode(def) === 'ask'
+          ? resolveGoAiReview(def)
+          : undefined,
         pullRequest: pullRequestEndpoint
           ? { socketPath: pullRequestEndpoint.socketPath, token: pullRequestEndpoint.token }
           : undefined,

@@ -472,6 +472,11 @@ export function ApprovalCard(props: {
                 {translate('常に許可の範囲：')}<code>{approval.alwaysAllowLabel}</code>
               </p>
             )}
+            {approval.reviewNote && (
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {approval.reviewNote}
+              </p>
+            )}
             {onFeedback && (
               <div className="space-y-1.5">
                 <Input
