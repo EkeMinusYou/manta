@@ -18,6 +18,13 @@ import {
   type FailureItemFact, type FailureLineageIndex
 } from '../shared/failure-item-lineage'
 import {
+  noteDispatchRecordWritten,
+  peekWorkerHistoryIndex,
+  scheduleWorkerHistoryIndexRefresh,
+  WorkerHistoryIndex,
+  type WorkerHistoryIndexScope
+} from './worker-history-index'
+import {
   parseDiffHandoffSpec, transplantVerifiedDiff, type DiffHandoffRequest
 } from './worker-diff-handoff'
 import {
@@ -871,6 +878,19 @@ export function dispatchesDir(botName: string): string {
   return join(botDir(botName), 'dispatches')
 }
 
+/** The bot's worker-history index scope (#157): the index file lives
+ * in the bot folder beside `dispatches/`, and ownership is the
+ * bot's stable id when the bot is known (null mirrors the
+ * name-only matching listDispatches applies to legacy records). */
+function workerHistoryScope(botName: string): WorkerHistoryIndexScope {
+  return {
+    botName,
+    botId: getBot(botName)?.id ?? null,
+    dispatchesDir: dispatchesDir(botName),
+    indexPath: WorkerHistoryIndex.indexPathForBotDir(botDir(botName))
+  }
+}
+
 function dispatchPath(botName: string, id: string): string {
   return join(dispatchesDir(botName), `${id}.json`)
 }
@@ -961,6 +981,9 @@ function writeRecordExclusive(record: DispatchRecord): void {
     }
     throw error
   }
+  // #157: keep the derived SQLite index in step with the record just
+  // created. Best-effort only — the record file above is authoritative.
+  noteDispatchRecordWritten(workerHistoryScope(botName), record)
 }
 
 function newWorkerId(): string {
@@ -979,6 +1002,9 @@ function writeRecord(record: DispatchRecord): void {
   const botName = currentBotName(record)
   mkdirSync(dispatchesDir(botName), { recursive: true })
   writeJsonFileAtomic(dispatchPath(botName, record.id), record)
+  // #157: reflect the settled state in the derived index (also
+  // best-effort; the next refresh reconciles from disk regardless).
+  noteDispatchRecordWritten(workerHistoryScope(botName), record)
 }
 
 function isDispatchRecord(value: unknown): value is DispatchRecord {
@@ -6257,6 +6283,14 @@ export class WorkerManager {
 
   /** All task records that ran on one worker, oldest first. */
   private taskRecordsOf(botName: string, workerId: string, retries?: Set<string>): DispatchRecord[] {
+    const indexed = this.taskRecordsFromIndex(botName, workerId, retries)
+    if (indexed) return indexed
+    // Not servable (never built, building, failed, busy, or the
+    // folder changed since the build): the JSON scan below stays
+    // authoritative, and a background refresh is queued so a later
+    // call can serve from the index. (listDispatches also schedules;
+    // this keeps worker-read-only paths covered.)
+    scheduleWorkerHistoryIndexRefresh(workerHistoryScope(botName))
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
@@ -6265,6 +6299,82 @@ export class WorkerManager {
       const record = readRecord(botName, entry.name.slice(0, -'.json'.length))
       if (record?.retryOf) retries?.add(record.retryOf)
       if (record && record.workerId === workerId) records.push(record)
+    }
+    records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    return records
+  }
+
+  /**
+   * The index-backed task history (#157): the index supplies the
+   * candidate ids for this worker (and every retryOf value, which
+   * the scan collects from ALL records as a side effect), then each
+   * record is hydrated through the same readRecord the scan uses —
+   * corrupt files fail hydration exactly as they are skipped by the
+   * scan, and result summaries stay the caller's toSummary. Returns
+   * null whenever the index cannot prove equivalence with the scan:
+   * no sealed generation, a write awaiting its flush, any indexed
+   * file's size/mtime no longer matching a fresh stat (in-place
+   * overwrites included — directory mtime cannot see those), or
+   * the build skipped foreign records (the scan does not bot-filter
+   * its retry collection, so its result could differ). Residual: a
+   * rewrite preserving both size and mtime evades the stat check;
+   * the record files carry the same assumption.
+   */
+  private taskRecordsFromIndex(
+    botName: string,
+    workerId: string,
+    retries?: Set<string>
+  ): DispatchRecord[] | null {
+    const index = peekWorkerHistoryIndex(workerHistoryScope(botName))
+    if (!index || !index.serveReady()) return null
+    // The index is stricter than the JSON reader (filename/id match,
+    // parseable createdAt): records the JSON scan accepts but the
+    // index tracks as corrupt would silently vanish here, retryOf
+    // included. Any corrupt row at all therefore sends decision
+    // reads back to the JSON scan — checked BEFORE the stat
+    // verification below, so a known-corrupt index costs no
+    // full-folder stat pass on its way to falling back.
+    // (verifySnapshotSync counts corrupt files as matching, which is
+    // why this gate lives here and not in the snapshot check.)
+    const corruptIds = index.corruptIds()
+    if (!corruptIds || corruptIds.length > 0) return null
+    // Equivalence proof (#157 review): every file in the folder must
+    // still match its indexed size+mtime, with no foreign records
+    // skipped at build time. Directory mtime is NOT sufficient — it
+    // does not move when an existing file is overwritten in place,
+    // and taskRecordsOf feeds send/resume/dedup decisions, not just
+    // display. Any doubt falls back to the JSON scan in the caller.
+    if (!index.verifySnapshotSync()) return null
+    const rows = index.listMetadata({ workerId })
+    if (!rows) return null
+    // Collect retryOf values locally first: the caller's set is only
+    // touched once every hydration below has been verified, so a
+    // fallback can never leave index values mixed into it.
+    let retryOfValues: string[] | null = null
+    if (retries) {
+      retryOfValues = index.retryOfValues()
+      if (!retryOfValues) return null
+    }
+    const records: DispatchRecord[] = []
+    for (const row of rows) {
+      const record = readRecord(botName, row.id)
+      // Index rows name candidates only. A re-read that disagrees
+      // with its row (missing, wrong worker, changed identity or
+      // timestamps) is a mismatch: abandon the index path entirely
+      // rather than guess which copy decides.
+      if (
+        !record ||
+        record.id !== row.id ||
+        record.workerId !== workerId ||
+        record.createdAt !== row.createdAt ||
+        record.status !== row.status
+      ) {
+        return null
+      }
+      records.push(record)
+    }
+    if (retries && retryOfValues) {
+      for (const value of retryOfValues) retries.add(value)
     }
     records.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     return records
@@ -6806,6 +6916,11 @@ export class WorkerManager {
    * not show a worker running forever.
    */
   listDispatches(botName: string): DispatchSummary[] {
+    // #157: keep the derived worker-history index maintained in the
+    // background (debounced + throttled inside the module). The
+    // listing below still serves from the JSON records unchanged;
+    // switching reads to the index follows the async bulk-read work.
+    scheduleWorkerHistoryIndexRefresh(workerHistoryScope(botName))
     const dir = dispatchesDir(botName)
     if (!existsSync(dir)) return []
     const records: DispatchRecord[] = []
