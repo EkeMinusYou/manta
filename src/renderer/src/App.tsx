@@ -276,6 +276,7 @@ import type {
   TurnActivity,
   WorkerDefinitionInput,
   WorkerPlacement,
+  GoReviewProvider,
   WorkerPrompt,
   WorkerReadResult,
   WorkerSummary,
@@ -1125,6 +1126,20 @@ export default function App(): React.JSX.Element {
   const [workerModel, setWorkerModel] = useState<WorkerModelChoice | null>(null)
   const [workerPermission, setWorkerPermission] = useState<PermissionMode>('ask')
   const [workerPlacement, setWorkerPlacement] = useState<WorkerPlacement>('new-top-level')
+  /**
+   * The optional AI reviewer for an OpenCode Go Ask worker (issue
+   * #167): provider/account/model plus the consent identity the
+   * owner checked the risk box for. Consent is valid only for the
+   * exact reviewer it was given to — changing provider, account,
+   * or model invalidates it and saving stays blocked until the
+   * owner consents again. Off by default; a fresh add always
+   * starts off and unconsented.
+   */
+  const [workerReviewOn, setWorkerReviewOn] = useState(false)
+  const [workerReviewProvider, setWorkerReviewProvider] = useState<GoReviewProvider>('codex')
+  const [workerReviewAccount, setWorkerReviewAccount] = useState('')
+  const [workerReviewModel, setWorkerReviewModel] = useState<WorkerModelChoice | null>(null)
+  const [workerReviewConsentKey, setWorkerReviewConsentKey] = useState<string | null>(null)
   /** The shared worker form's mode: null adds a definition, a name edits that one. */
   const [editingWorkerName, setEditingWorkerName] = useState<string | null>(null)
   const [editingWorkerWasDefault, setEditingWorkerWasDefault] = useState(false)
@@ -1159,6 +1174,12 @@ export default function App(): React.JSX.Element {
     setWorkerModel(null)
     setWorkerPermission('ask')
     setWorkerFormError(null)
+    // A new draft never inherits a prior draft's reviewer or consent.
+    setWorkerReviewOn(false)
+    setWorkerReviewProvider('codex')
+    setWorkerReviewAccount('')
+    setWorkerReviewModel(null)
+    setWorkerReviewConsentKey(null)
   }
   /**
    * Composer drafts, per CONVERSATION (batch F scoped them per bot;
@@ -3937,6 +3958,35 @@ export default function App(): React.JSX.Element {
     ? ('custom' in workerModel ? workerModel.custom.trim() : workerModel.id)
     : null
   const invalidWorkerModel = workerModelId !== null && !validModelId(workerModelId)
+  /** The AI reviewer's accounts and effective choice (issue #167), the worker account picker's shape. */
+  const workerReviewAccounts = accounts.filter(
+    (account) => account.provider === workerReviewProvider
+  )
+  const effectiveWorkerReviewAccount = workerReviewAccounts.some(
+    (account) => account.name === workerReviewAccount
+  )
+    ? workerReviewAccount
+    : (workerReviewAccounts[0]?.name ?? '')
+  const workerReviewModelId = workerReviewModel
+    ? ('custom' in workerReviewModel ? workerReviewModel.custom.trim() : workerReviewModel.id)
+    : null
+  const invalidWorkerReviewModel =
+    workerReviewModelId !== null && !validModelId(workerReviewModelId)
+  /**
+   * The consent identity: provider + account + model + consent
+   * scope version (v2 — the expanded context sending scope; keep
+   * in step with GO_REVIEW_CONSENT_VERSION in main/opencode-review).
+   * Any change needs fresh consent under the current explanation.
+   */
+  const workerReviewIdentity = `${workerReviewProvider}\n${effectiveWorkerReviewAccount}\n${workerReviewModelId ?? ''}\nv2`
+  const workerReviewConsentValid =
+    workerReviewConsentKey !== null && workerReviewConsentKey === workerReviewIdentity
+  /** The reviewer section exists only for an OpenCode Go worker in Ask mode. */
+  const showWorkerReview = workerAgent === 'opencode-go' && workerPermission === 'ask'
+  const workerReviewReady =
+    !showWorkerReview ||
+    !workerReviewOn ||
+    (workerReviewConsentValid && !!effectiveWorkerReviewAccount && !invalidWorkerReviewModel)
 
   // Opening a first-run bot's chat sends its creation kickoff. The main
   // process guards every repeat (paused, busy, already answered, both
@@ -5358,6 +5408,21 @@ export default function App(): React.JSX.Element {
     )
     setWorkerPermission(worker.permissionMode)
     setWorkerPlacement(worker.placement)
+    // The stored AI reviewer (issue #167): the switch and reviewer
+    // come back as saved, and the earlier consent counts only for
+    // exactly that reviewer — touching any reviewer field below
+    // changes the identity and demands fresh consent.
+    setWorkerReviewOn(!!worker.aiReview)
+    setWorkerReviewProvider(worker.aiReview?.provider ?? 'codex')
+    setWorkerReviewAccount(worker.aiReview?.account ?? '')
+    setWorkerReviewModel(
+      worker.aiReview?.model ? { id: worker.aiReview.model, label: worker.aiReview.model } : null
+    )
+    setWorkerReviewConsentKey(
+      worker.aiReview
+        ? `${worker.aiReview.provider}\n${worker.aiReview.account}\n${worker.aiReview.model ?? ''}\nv2`
+        : null
+    )
     setWorkerFormError(null)
     requestAnimationFrame(() => {
       const root = workerFormRef.current
@@ -5405,6 +5470,10 @@ export default function App(): React.JSX.Element {
       setWorkerFormError(translate('ワーカーに使うアカウントがありません。先にアカウントを作成してください。'))
       return
     }
+    if (showWorkerReview && workerReviewOn && !workerReviewReady) {
+      setWorkerFormError(translate('有効化するには、リスクの説明を確認して同意にチェックを入れてください。'))
+      return
+    }
     const entry: WorkerDefinitionInput = {
       name,
       agent: workerAgent,
@@ -5413,6 +5482,23 @@ export default function App(): React.JSX.Element {
       ...(workerAgent === 'opencode-go'
         ? goWorkerPermission(workerPermission)
         : { permissionMode: workerPermission }),
+      // The AI reviewer rides along only when switched on with
+      // consent for exactly this reviewer (issue #167); main
+      // re-validates the same rule before storing anything.
+      ...(showWorkerReview && workerReviewOn && workerReviewConsentValid &&
+      effectiveWorkerReviewAccount && !invalidWorkerReviewModel
+        ? {
+            aiReview: {
+              provider: workerReviewProvider,
+              account: effectiveWorkerReviewAccount,
+              model: workerReviewModelId,
+              consented: true,
+              // The consent scope this checkbox covers (v2);
+              // main re-stamps the current version on save.
+              consentVersion: 2
+            }
+          }
+        : {}),
       placement: workerPlacement
     }
     const nextWorkers = editingWorkerName
@@ -6592,7 +6678,8 @@ export default function App(): React.JSX.Element {
           detail: prompt.detail,
           ...(prompt.alwaysAllowLabel
             ? { alwaysAllowLabel: prompt.alwaysAllowLabel }
-            : {})
+            : {}),
+          ...(prompt.reviewNote ? { reviewNote: prompt.reviewNote } : {})
         }
       })
     }
@@ -6831,7 +6918,8 @@ export default function App(): React.JSX.Element {
             detail: prompt.detail,
             ...(prompt.alwaysAllowLabel
               ? { alwaysAllowLabel: prompt.alwaysAllowLabel }
-              : {})
+              : {}),
+            ...(prompt.reviewNote ? { reviewNote: prompt.reviewNote } : {})
           },
           botName: member.name
         })
@@ -7899,7 +7987,7 @@ export default function App(): React.JSX.Element {
           </p>
         )}
         {current.workers.map((worker, workerIndex) => {
-          const detail = `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}`
+          const detail = `${agentLabel(worker.agent)} · ${accountLabel(worker.agent, worker.account)} · ${PERMISSION_MODE_LABELS[worker.permissionMode]} · ${placementLabel(worker.placement)}${worker.model ? ` · ${workerModelLabel(worker)}` : ''}${worker.aiReview ? ` · ${translate('AI審査（{provider}）', { provider: agentLabel(worker.aiReview.provider) })}` : ''}`
           const busy = workerSaving || workerReordering
           const dragIndex = dragWorkerName
             ? current.workers.findIndex((entry) => entry.name === dragWorkerName)
@@ -8093,6 +8181,8 @@ export default function App(): React.JSX.Element {
                   setWorkerAccount('')
                   setWorkerModel(null)
                   setWorkerPermission('ask')
+                  setWorkerReviewOn(false)
+                  setWorkerReviewConsentKey(null)
                 }}
                 options={AGENT_KINDS.map((kind) => ({
                   value: kind,
@@ -8167,6 +8257,125 @@ export default function App(): React.JSX.Element {
           ) : (
             <p className="text-xs leading-relaxed">{permissionModeDescriptions()[workerPermission]}</p>
           )}
+          {showWorkerReview && (
+            <div
+              data-worker-review=""
+              className="space-y-2 rounded-lg border border-border px-3 py-2.5"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-medium">{translate('AI審査（任意）')}</span>
+                <Switch
+                  checked={workerReviewOn}
+                  onCheckedChange={(value) => {
+                    setWorkerReviewOn(value)
+                    if (!value) setWorkerReviewConsentKey(null)
+                  }}
+                  aria-label={translate('AI審査を有効にする')}
+                />
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {translate('Ask の承認リクエストを、選んだ審査用アカウントのモデルが審査します。既定はオフで、「許可」と判断された操作だけが確認なしで実行されます。')}
+              </p>
+              {workerReviewOn && (
+                <>
+                  <p className="text-xs leading-relaxed">
+                    {translate('AI審査を有効にすると、Ask の承認リクエストのうち通常の操作（読み取り、編集、コマンドなど）は審査先「{provider}」のアカウント「{account}」で審査されます。「許可」と判断された操作は、あなたに確認せずその1回だけ実行されます。判断を誤れば、意図しない実行やデータの損失につながるおそれがあります。', {
+                      provider: agentLabel(workerReviewProvider),
+                      account: effectiveWorkerReviewAccount
+                        ? accountLabel(workerReviewProvider, effectiveWorkerReviewAccount)
+                        : '—'
+                    })}
+                  </p>
+                  <p className="text-xs leading-relaxed">
+                    {translate('審査先には、操作の対象（パス・コマンドなど）に加え、ホストの記録から作る文脈（最大600字までの抜粋）だけが送られます。文脈には、所有者本人の依頼かBotの要約かを示す出所ラベル付きでタスクの依頼文、案件の完了条件と説明、許可された作業先の範囲、同じタスクで直近に行われた操作（種類・対象・結果）が含まれます。別案件・別タスクの内容、ファイルの中身や出力本文、秘密らしい情報は送られません。文脈が欠けている・途中で切れている・出所が曖昧な場合は審査せず手動確認になります。審査を行うたびに審査先アカウントの利用量を消費します（上限や料金はそのアカウントの契約によります）。この拡大した送信範囲についての同意が必要です。以前の説明への同意では有効化されません。')}
+                  </p>
+                  <p className="text-xs leading-relaxed">
+                    {translate('機密情報らしい内容、高リスクな操作、判断が難しい場合は審査先に送らず、従来どおりあなたが確認します。許可はその操作1回限りで、恒久的な許可にはなりません。いつでも切ることで無効化できます。')}
+                  </p>
+                  <div className="grid grid-cols-1 gap-3 @min-[29rem]:grid-cols-2 @min-[42rem]:grid-cols-3">
+                    <label data-worker-review-provider="" className="flex min-w-0 flex-col gap-1">
+                      <span className="text-xs text-muted-foreground">{translate('審査先')}</span>
+                      <FormSelect
+                        className={workerSelectClass}
+                        value={workerReviewProvider}
+                        onValueChange={(value) => {
+                          setWorkerReviewProvider(value as GoReviewProvider)
+                          setWorkerReviewAccount('')
+                          setWorkerReviewModel(null)
+                        }}
+                        options={[
+                          { value: 'codex', label: agentLabel('codex') },
+                          { value: 'claude-code', label: agentLabel('claude-code') }
+                        ]}
+                      />
+                    </label>
+                    <label data-worker-review-account="" className="flex min-w-0 flex-col gap-1">
+                      <span className="text-xs text-muted-foreground">{translate('審査用アカウント')}</span>
+                      <FormSelect
+                        className={workerSelectClass}
+                        value={effectiveWorkerReviewAccount}
+                        onValueChange={(value) => {
+                          setWorkerReviewAccount(value)
+                          setWorkerReviewModel(null)
+                        }}
+                        disabled={workerReviewAccounts.length === 0}
+                        placeholder={
+                          workerReviewAccounts.length === 0
+                            ? translate('アカウントなし')
+                            : translate('アカウント')
+                        }
+                        options={workerReviewAccounts.map((account) => ({
+                          value: account.name,
+                          label: accountLabel(workerReviewProvider, account.name)
+                        }))}
+                      />
+                    </label>
+                    <WorkerModelField
+                      key={`review-${workerReviewProvider}-${effectiveWorkerReviewAccount}`}
+                      agent={workerReviewProvider}
+                      account={effectiveWorkerReviewAccount}
+                      choice={workerReviewModel}
+                      onChange={setWorkerReviewModel}
+                      className={workerSelectClass}
+                    />
+                  </div>
+                  {workerReviewAccounts.length === 0 && (
+                    <p role="alert" className="text-xs leading-relaxed text-destructive">
+                      {translate('審査用アカウントがありません。先に「設定」の「アカウント」で作成してください。')}
+                    </p>
+                  )}
+                  <label className="flex items-center gap-2 text-[13px]">
+                    <input
+                      type="checkbox"
+                      className="size-4 accent-primary"
+                      checked={workerReviewConsentValid}
+                      onChange={(event) =>
+                        setWorkerReviewConsentKey(
+                          event.target.checked ? workerReviewIdentity : null
+                        )
+                      }
+                    />
+                    {translate('上記の説明を理解し、このワーカーでAI審査を有効化します。')}
+                  </label>
+                  {workerReviewConsentKey !== null && !workerReviewConsentValid && (
+                    <p role="alert" className="text-xs leading-relaxed text-destructive">
+                      {translate('審査先が変更されたため、再同意が必要です。')}
+                    </p>
+                  )}
+                  {!workerReviewConsentValid && !workerReviewConsentKey && (
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {translate('有効化するには、リスクの説明を確認して同意にチェックを入れてください。')}
+                    </p>
+                  )}
+                  <p role="status" className="text-xs leading-relaxed text-muted-foreground">
+                    {workerReviewReady && effectiveWorkerReviewAccount
+                      ? translate('AI審査は有効です。保存するとこのワーカーで有効化されます。')
+                      : translate('AI審査はまだ有効化されていません。')}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
           {workerFormError && (
             <p role="alert" className="text-xs leading-relaxed text-destructive">{workerFormError}</p>
           )}
@@ -8192,7 +8401,7 @@ export default function App(): React.JSX.Element {
               size="sm"
               variant="secondary"
               onClick={() => void handleSaveWorker()}
-              disabled={!workerName.trim() || !effectiveWorkerAccount || invalidWorkerModel || workerFormNameTaken || workerSaving}
+              disabled={!workerName.trim() || !effectiveWorkerAccount || invalidWorkerModel || workerFormNameTaken || workerSaving || !workerReviewReady}
             >
               {editingWorkerName ? translate('保存') : translate('ワーカーを追加')}
             </Button>

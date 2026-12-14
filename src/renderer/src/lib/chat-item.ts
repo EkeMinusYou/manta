@@ -255,6 +255,8 @@ export interface PendingApproval {
   detail: string
   /** Scope label for the 常に許可 action, when the prompt offers one. */
   alwaysAllowLabel?: string
+  /** Sanitized AI-review note when the request fell back to the owner (issue #167). */
+  reviewNote?: string
 }
 
 export interface PendingQuestion {

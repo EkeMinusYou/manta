@@ -118,6 +118,21 @@ export function goHome(dir: string | null): Record<string, string> {
   return result
 }
 
+/**
+ * The account's own OpenCode config directory: the one place the
+ * owner's trusted user permissions live (the CLI reads its global
+ * config from `<XDG_CONFIG_HOME>/opencode`). Project-local config is
+ * disabled in goHome (OPENCODE_DISABLE_PROJECT_CONFIG), so nothing
+ * under a workdir is ever read from here. For the standard store
+ * this follows the host process's XDG configuration exactly as
+ * goHome resolves it; a relative XDG_CONFIG_HOME throws there and
+ * propagates here, which callers treat as an unusable config.
+ */
+export function goUserConfigDir(dir: string | null): string {
+  const home = goHome(dir)
+  return join(home['XDG_CONFIG_HOME'] ?? join(homedir(), '.config'), 'opencode')
+}
+
 // Pin after the project's environment. Never inherit a project server, DB, auth
 // override, inline config or permission bypass.
 export function goEnv(

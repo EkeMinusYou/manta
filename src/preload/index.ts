@@ -128,6 +128,11 @@ export type { LanguageSetting, Locale } from '../shared/locales'
 import type { BotScheduleListing, BotScheduleRunListing } from '../main/schedules'
 import type { WorkerCleanupActivity, WorktreeCleanupReport } from '../main/workers'
 import type {
+  GoAiReview,
+  GoAiReviewInput,
+  GoReviewProvider
+} from '../main/opencode-review'
+import type {
   BotItemAsk,
   BotItemEvent,
   BotItemStatus,
@@ -221,6 +226,9 @@ export type {
   WorkerApprovalPrompt,
   WorkerDefinition,
   WorkerDefinitionInput,
+  GoAiReview,
+  GoAiReviewInput,
+  GoReviewProvider,
   WorkerPlacement,
   WorkerPrompt,
   WorkerQuestionPrompt,

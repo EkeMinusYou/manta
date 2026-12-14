@@ -1,5 +1,13 @@
 import { canMigrateGoTools } from './opencode-workspace'
 import { goRecordMode } from './opencode-permission'
+import {
+  GO_REVIEW_CONSENT_VERSION,
+  isMalformedGoAiReviewInput,
+  normalizeGoAiReview,
+  sameGoAiReview,
+  type GoAiReview,
+  type GoAiReviewInput
+} from './opencode-review'
 import { hasBundledBotGuide, skillRoots, syncBundledSkills } from './bundled-skills'
 import { GO_CREATE, GO_SYSTEM } from '../shared/opencode-account'
 import { validModelId } from '../shared/model-id'
@@ -133,6 +141,17 @@ export interface WorkerDefinition {
   permissionMode: PermissionMode
   goFullAccess?: boolean
   goWorkspaceAccess?: boolean
+  /**
+   * The optional AI reviewer for this worker's Ask-mode approvals
+   * (issue #167, opencode-review.ts): present only when the owner
+   * explicitly enabled it for exactly this reviewer (provider,
+   * account, model) with consent. Absent — the default for every
+   * new, unset, or malformed record — means no AI review: approvals
+   * park with the owner as they always have. Only meaningful for
+   * an OpenCode Go worker resolved to Ask; other modes never use it
+   * (and a changed-row save drops it).
+   */
+  aiReview?: GoAiReview
   placement: WorkerPlacement
 }
 
@@ -1381,6 +1400,12 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
     const account = entry['account']
     const model = entry['model']
     const placement = entry['placement']
+    // The AI reviewer (issue #167): a stored config survives only
+    // whole — valid reviewer, usable account, valid model, explicit
+    // consent — and only on an OpenCode Go definition. Anything else
+    // reads as off and is dropped, never repaired into a default.
+    const aiReview =
+      agent === 'opencode-go' ? normalizeGoAiReview(entry['aiReview']) : undefined
     workers.push({
       name,
       agent,
@@ -1388,6 +1413,7 @@ function normalizeWorkers(bot: BotDefinition, raw: unknown): WorkerDefinition[] 
       model: typeof model === 'string' && model ? model : null,
       permissionMode: agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry['permissionMode']) ?? 'ask',
       ...goWorkerGrants(entry, true),
+      ...(aiReview ? { aiReview } : {}),
       placement:
         placement === 'current' || placement === 'new-child' || placement === 'new-top-level'
           ? placement
@@ -1477,7 +1503,58 @@ export interface WorkerDefinitionInput {
   permissionMode?: PermissionMode
   goFullAccess?: boolean
   goWorkspaceAccess?: boolean
+  /**
+   * The AI reviewer submission (issue #167): present means the
+   * settings form asks to store this reviewer. It is stored only
+   * when the shape is valid AND `consented` is true for exactly
+   * this reviewer — enabling, and any reviewer change, needs that
+   * fresh consent in this submission; a consent-less submission
+   * reads as off. Absent means off.
+   */
+  aiReview?: GoAiReviewInput
   placement?: WorkerPlacement
+}
+
+/**
+ * The AI reviewer a workers save stores for one definition (issue
+ * #167): the persistence-boundary decision, exported so the
+ * save → store → reload → revoke cycle can be tested against a fake
+ * store instead of the real bot record file. Stored only as a whole,
+ * only when `allowsReview` (an OpenCode Go worker resolved to Ask),
+ * and only with this submission's explicit consent for exactly this
+ * reviewer — enabling needs it, changing the reviewer needs it
+ * again. A malformed reviewer identity throws (the settings form
+ * stays open); a merely unconsented or absent one reads as off.
+ */
+export function goAiReviewForWorkerSave(args: {
+  previous: GoAiReview | undefined
+  input: GoAiReviewInput | undefined
+  workerName: string
+  allowsReview: boolean
+}): GoAiReview | undefined {
+  if (!args.allowsReview || args.input === undefined) return undefined
+  if (isMalformedGoAiReviewInput(args.input)) {
+    throw new Error(
+      `Invalid AI review setting for worker ${args.workerName}: choose a reviewer account and model, or turn AI review off`
+    )
+  }
+  // A consented submission is stored under the CURRENT consent
+  // scope (issue #167 follow-up): the settings save is where the
+  // owner consents, so the version is stamped here rather than
+  // trusted from the submission. A stored config from an earlier
+  // scope has no version, reads as off on the read path, and lands
+  // here only through a fresh consent under the new explanation.
+  const candidate: GoAiReviewInput =
+    args.input.consented === true
+      ? { ...args.input, consentVersion: GO_REVIEW_CONSENT_VERSION }
+      : args.input
+  const normalized = normalizeGoAiReview(candidate)
+  const reviewerChanged =
+    !!args.previous && !!normalized && !sameGoAiReview(normalized, args.previous)
+  if (normalized && !(reviewerChanged && args.input.consented !== true)) {
+    return normalized
+  }
+  return undefined
 }
 
 export function setBotDefaultWorker(id: string, name: string | null): void {
@@ -1528,18 +1605,31 @@ export function updateBotWorkers(
       previous.account === entry.account && previous.model === entry.model &&
       previous.permissionMode === entry.permissionMode && previous.placement === entry.placement &&
       !('goWorktreeRead' in entry) && !('goAutoTools' in entry) &&
-      previous.goFullAccess === entry.goFullAccess && previous.goWorkspaceAccess === entry.goWorkspaceAccess
+      previous.goFullAccess === entry.goFullAccess && previous.goWorkspaceAccess === entry.goWorkspaceAccess &&
+      sameGoAiReview(
+        previous.aiReview,
+        entry.aiReview !== undefined ? normalizeGoAiReview(entry.aiReview) : undefined
+      )
     if (unchanged) {
       workers.push(previous)
       continue
     }
+    const grants = goWorkerGrants(entry)
+    // The AI reviewer (issue #167): see goAiReviewForWorkerSave.
+    const aiReview = goAiReviewForWorkerSave({
+      previous: previous?.aiReview,
+      input: entry.agent === 'opencode-go' ? entry.aiReview : undefined,
+      workerName: entry.name,
+      allowsReview: entry.agent === 'opencode-go' && grants.permissionMode === undefined
+    })
     workers.push({
       name: entry.name,
       agent: entry.agent,
       account: entry.account,
       model: validateModelId(entry.model, entry.agent),
       permissionMode: entry.agent === 'opencode-go' ? 'ask' : migrateLegacyPermissionMode(entry.permissionMode) ?? 'ask',
-      ...goWorkerGrants(entry),
+      ...grants,
+      ...(aiReview ? { aiReview } : {}),
       placement:
         entry.placement === 'current' ||
         entry.placement === 'new-child' ||
