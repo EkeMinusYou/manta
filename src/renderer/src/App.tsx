@@ -11586,6 +11586,12 @@ export default function App(): React.JSX.Element {
                           accountLabel={accountLabel(dispatch.agent, dispatch.account)}
                           onDiscard={(id) => void handleDiscardDispatch(id)}
                           onOpenWorker={(workerId) => current && openWorker(current.name, workerId)}
+                          onResultDetailLoaded={(loaded) =>
+                            setDispatches((prev) => ({
+                              ...prev,
+                              [loaded.botName]: mergeDispatches(prev[loaded.botName] ?? [], [loaded])
+                            }))
+                          }
                         />
                       ) : item.kind === 'toolrun' ? (
                       <ToolRun

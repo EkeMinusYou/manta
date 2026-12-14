@@ -44,6 +44,7 @@ import {
 import { QuestionPanel, ApprovalCard } from '@renderer/components/chat/Gates'
 import { FormSelect } from '@renderer/components/settings/SettingsPrimitives'
 import { useComposerComposition } from '@renderer/lib/use-composer-composition'
+import { useDispatchResultDetail } from '@renderer/lib/use-dispatch-result-detail'
 
 export function placementLabel(placement: WorkerPlacement): string {
   switch (placement) {
@@ -80,9 +81,20 @@ export function WorkerCard(props: {
   onDiscard: (dispatchId: string) => void
   /** Open the worker's own conversation (batch AF; Orca's card → chat tab). */
   onOpenWorker?: (workerId: string) => void
+  /** #156: a full detail fetched for this card, to merge back into the owner's dispatch state. */
+  onResultDetailLoaded?: (detail: DispatchSummary) => void
 }): React.JSX.Element {
   const { dispatch } = props
   const [expanded, setExpanded] = useState(false)
+  // #156: expanding the card is when the full body is needed; the
+  // shared hook fetches this one dispatch's detail then (keyed to
+  // bot+dispatch, retryable after a failure).
+  const {
+    detail: detailForDispatch,
+    failed: detailFailed,
+    needsDetail,
+    retry: retryDetail
+  } = useDispatchResultDetail(dispatch, expanded, props.onResultDetailLoaded)
   const statusLabel =
     dispatch.status === 'running'
       ? translate('実行中')
@@ -175,19 +187,33 @@ export function WorkerCard(props: {
               {report}
             </div>
           ))}
-          {dispatch.status === 'done' && dispatch.resultText && (
+          {dispatch.status === 'done' && (detailForDispatch?.resultText ?? dispatch.resultText) && (
             <div className="mt-2 text-chat-foreground">
-              <MarkdownMessage text={dispatch.resultText} />
-              {dispatch.resultTruncated && dispatch.resultFile && (
+              <MarkdownMessage text={detailForDispatch?.resultText ?? dispatch.resultText} />
+              {(detailForDispatch?.resultTruncated ?? dispatch.resultTruncated) &&
+                (detailForDispatch?.resultFile ?? dispatch.resultFile) && (
                 <div className="mt-1 text-xs text-chat-foreground-faint">
-                  {translate('結果が長いため省略されました。全文：')}{dispatch.resultFile}
+                  {translate('結果が長いため省略されました。全文：')}
+                  {detailForDispatch?.resultFile ?? dispatch.resultFile}
                 </div>
               )}
             </div>
           )}
-          {dispatch.status === 'done' && !dispatch.resultText && (
+          {dispatch.status === 'done' && !detailForDispatch?.resultText && !dispatch.resultText && (
             <div className="mt-1 text-xs text-chat-foreground-faint">
               {translate('（出力はありませんでした）')}</div>
+          )}
+          {expanded && needsDetail && detailFailed && (
+            <div className="mt-1">
+              <Button
+                size="xs"
+                variant="ghost"
+                title={translate('結果の詳細を読み直します')}
+                onClick={retryDetail}
+              >
+                {translate('結果の詳細を読み込む')}
+              </Button>
+            </div>
           )}
           {dispatch.status === 'failed' && (
             <div className="mt-1 text-destructive">
