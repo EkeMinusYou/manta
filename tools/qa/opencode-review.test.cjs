@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const { join } = require('node:path')
 const { tmpdir } = require('node:os')
 
-function setupHome() {
+function setupHome({ noReviewerCli = false } = {}) {
   const home = fs.mkdtempSync(join(tmpdir(), 'manta-review-'))
   process.env.MANTA_HOME = process.env.HOME = home
   // The standard Go account's config dir resolves from these in
@@ -19,7 +19,25 @@ function setupHome() {
   delete process.env.XDG_CACHE_HOME
   const electron = join(home, 'electron.cjs')
   fs.writeFileSync(electron, 'module.exports = { app: { getLocale: () => "ja" } }')
-  const load = require('jiti').createJiti(__filename, { fsCache: false, alias: { electron } })
+  const alias = { electron }
+  if (noReviewerCli) {
+    // Do not let the production resolver's Homebrew fallbacks find
+    // and launch the owner's real CLI in the missing-binary case.
+    const agents = join(home, 'agents-no-cli.cjs')
+    fs.writeFileSync(agents, `module.exports = {
+      resolveAgentBinary: () => null,
+      agentBaseEnv: () => ({}),
+      spawnPath: () => ${JSON.stringify(join(home, 'empty-bin'))}
+    }`)
+    alias['./agents'] = agents
+  }
+  const load = require('jiti').createJiti(__filename, {
+    fsCache: false,
+    // Earlier fixtures load the real agents module into the native
+    // cache; this isolated resolver must not reuse that module graph.
+    moduleCache: !noReviewerCli,
+    alias
+  })
   return { home, load }
 }
 
@@ -133,11 +151,12 @@ test('AI review config: only a whole consented config counts, everything else is
   assert.equal(resolveGoAiReview({ agent: 'opencode-go' }), undefined)
 })
 
-test('worker persistence: consent gates enable and reviewer changes; disable and modes drop it', t => {
+test('worker persistence: current consent gates enable, stale consent never upgrades, and revoke drops it', t => {
   const { home, load } = setupHome()
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const { createAccount } = load('../../src/main/accounts.ts')
   const { getBot, updateBotWorkers } = load('../../src/main/bots.ts')
+  const { resolveGoAiReview } = load('../../src/main/opencode-review.ts')
   const { GO_SYSTEM } = load('../../src/shared/opencode-account.ts')
   createAccount({ provider: 'codex', name: 'rev-codex' })
   createAccount({ provider: 'claude-code', name: 'rev-claude' })
@@ -156,38 +175,92 @@ test('worker persistence: consent gates enable and reviewer changes; disable and
     permissionMode: 'ask', workers: [], model: null, effort: null, tools: []
   }))
 
-  // Enable with fresh consent: stored whole.
+  // Unset, versionless, old and malformed consent all resolve off.
+  // Resubmitting the stale value together with a placement edit must
+  // not stamp v2 onto it and enable automatic review (#167).
+  const { consentVersion: _version, ...versionless } = review
+  for (const aiReview of [
+    versionless,
+    { ...review, consentVersion: 1 },
+    { ...review, consentVersion: '2' },
+    { ...review, consented: 'true' }
+  ]) {
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'))
+    stored.workers = [{ ...goAsk, aiReview }]
+    fs.writeFileSync(file, JSON.stringify(stored))
+    const loaded = getBot(name).workers[0]
+    assert.equal(loaded.aiReview, undefined)
+    assert.equal(resolveGoAiReview(loaded), undefined)
+    updateBotWorkers(name, [{ ...goAsk, placement: 'new-child', aiReview }])
+    const moved = getBot(name).workers[0]
+    assert.equal(moved.placement, 'new-child')
+    assert.equal(moved.aiReview, undefined, JSON.stringify(aiReview))
+    assert.equal(resolveGoAiReview(moved), undefined, JSON.stringify(aiReview))
+  }
+  updateBotWorkers(name, [goAsk])
+  assert.equal(resolveGoAiReview(getBot(name).workers[0]), undefined)
+
+  // Enable with fresh, explicitly current consent: stored whole.
   updateBotWorkers(name, [{ ...goAsk, aiReview: review }])
   assert.deepEqual(getBot(name).workers[0].aiReview, review)
-  // Resubmitting the stored row (reorder/other edits) preserves it.
+  assert.deepEqual(resolveGoAiReview(getBot(name).workers[0]), review)
+  // Resubmitting the stored row (reorder/other edits) preserves it,
+  // including when an unrelated placement field changes.
   updateBotWorkers(name, getBot(name).workers)
   assert.deepEqual(getBot(name).workers[0].aiReview, review)
+  updateBotWorkers(name, [{ ...getBot(name).workers[0], placement: 'new-child' }])
+  assert.deepEqual(getBot(name).workers[0].aiReview, review)
+  assert.deepEqual(resolveGoAiReview(getBot(name).workers[0]), review)
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).workers[0].aiReview, review)
 
-  // Reviewer change without fresh consent: off, never silently carried over.
+  // Codex → Claude needs fresh consent for the new reviewer and the
+  // current sending scope. Try each invalid change from a valid v2
+  // Codex row so none can be mistaken for an initial enable.
   const changed = { provider: 'claude-code', account: 'rev-claude', model: 'haiku' }
-  updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, consented: false } }])
-  assert.equal(getBot(name).workers[0].aiReview, undefined)
-  updateBotWorkers(name, [{ ...goAsk, aiReview: changed }])
-  assert.equal(getBot(name).workers[0].aiReview, undefined)
-  // …and with consent it stores the new reviewer.
-  updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, consented: true } }])
+  for (const attempted of [
+    { ...changed, consented: false, consentVersion: 2 },
+    changed,
+    { ...changed, consented: true, consentVersion: 1 }
+  ]) {
+    updateBotWorkers(name, [{ ...goAsk, aiReview: attempted }])
+    assert.equal(getBot(name).workers[0].aiReview, undefined)
+    assert.equal(resolveGoAiReview(getBot(name).workers[0]), undefined)
+    updateBotWorkers(name, [{ ...goAsk, aiReview: review }])
+    assert.deepEqual(getBot(name).workers[0].aiReview, review)
+  }
+  // …and explicit, valid v2 re-consent stores the new reviewer.
+  updateBotWorkers(name, [{
+    ...goAsk,
+    aiReview: { ...changed, consented: true, consentVersion: 2 }
+  }])
   assert.deepEqual(getBot(name).workers[0].aiReview, { ...changed, consented: true, consentVersion: 2 })
+  assert.deepEqual(
+    resolveGoAiReview(getBot(name).workers[0]),
+    { ...changed, consented: true, consentVersion: 2 }
+  )
 
   // Malformed reviewer identities refuse the save loudly.
   assert.throws(
-    () => updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, account: 'missing', consented: true } }]),
+    () => updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, account: 'missing', consented: true, consentVersion: 2 } }]),
     /AI review/
   )
   assert.throws(
-    () => updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, model: 'bad model', consented: true } }]),
+    () => updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, model: 'bad model', consented: true, consentVersion: 2 } }]),
     /AI review/
   )
 
   // Revoke: submitting without the reviewer turns it off.
-  updateBotWorkers(name, [{ ...goAsk, aiReview: { ...changed, consented: true } }])
+  updateBotWorkers(name, [{
+    ...goAsk,
+    aiReview: { ...changed, consented: true, consentVersion: 2 }
+  }])
+  assert.deepEqual(resolveGoAiReview(getBot(name).workers[0]), {
+    ...changed, consented: true, consentVersion: 2
+  })
   updateBotWorkers(name, [goAsk])
   assert.equal(getBot(name).workers[0].aiReview, undefined)
+  assert.equal(resolveGoAiReview(getBot(name).workers[0]), undefined)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).workers[0].aiReview, undefined)
 
   // Workspace mode never stores a reviewer.
   updateBotWorkers(name, [{
@@ -221,7 +294,9 @@ test('worker read path: invalid stored reviewers read as off, valid ones survive
     { ...base, name: 'ok', aiReview: valid },
     { ...base, name: 'bad-provider', aiReview: { ...valid, provider: 'agy' } },
     { ...base, name: 'no-consent', aiReview: { ...valid, consented: 1 } },
+    { ...base, name: 'unversioned-consent', aiReview: { ...valid, consentVersion: undefined } },
     { ...base, name: 'old-consent', aiReview: { ...valid, consentVersion: 1 } },
+    { ...base, name: 'bad-consent-version', aiReview: { ...valid, consentVersion: '2' } },
     { ...base, name: 'bad-model', aiReview: { ...valid, model: 'has space' } },
     { ...base, name: 'gone-account', aiReview: { ...valid, account: 'deleted' } },
     { ...base, name: 'unset' }
@@ -236,7 +311,7 @@ test('worker read path: invalid stored reviewers read as off, valid ones survive
   const workers = getBot(name).workers
   const byName = Object.fromEntries(workers.map(w => [w.name, w]))
   assert.deepEqual(byName['ok'].aiReview, valid)
-  for (const bad of ['bad-provider', 'no-consent', 'old-consent', 'bad-model', 'gone-account', 'unset']) {
+  for (const bad of ['bad-provider', 'no-consent', 'unversioned-consent', 'old-consent', 'bad-consent-version', 'bad-model', 'gone-account', 'unset']) {
     assert.equal(byName[bad].aiReview, undefined, bad)
   }
 })
@@ -392,14 +467,30 @@ test('judge failures: timeout, abort, adapter errors and a missing CLI all fall 
     { kind: 'manual', code: 'reviewer-unavailable' }
   )
   setGoReviewAdaptersForTest(null)
+})
 
-  // No CLI on PATH: manual without spawning anything.
-  process.env.PATH = bin === oldPath ? '/nonexistent' : join(home, 'empty-bin')
-  fs.mkdirSync(join(home, 'empty-bin'), { recursive: true })
-  assert.deepEqual(
-    await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home }),
-    { kind: 'manual', code: 'reviewer-unavailable' }
-  )
+test('missing reviewer CLI: isolated resolution stays manual without invoking a reviewer', async t => {
+  const { home, load } = setupHome({ noReviewerCli: true })
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const { reviewGoPermission, setGoReviewAdaptersForTest } = load('../../src/main/opencode-review.ts')
+  const { createAccount } = load('../../src/main/accounts.ts')
+  createAccount({ provider: 'codex', name: 'rev-codex' })
+  let calls = 0
+  setGoReviewAdaptersForTest({
+    codex: async () => { calls++; return '{"verdict":"allow"}' }
+  })
+  t.after(() => setGoReviewAdaptersForTest(null))
+  const out = await reviewGoPermission({
+    review: { provider: 'codex', account: 'rev-codex', model: null, consented: true },
+    goAccount: '__opencode_system__',
+    info: {
+      toolName: 'Read', displayName: 'read', subject: 'src/a.ts',
+      workdir: '/wt', taskSummary: 'inspect'
+    },
+    neutralDir: home
+  })
+  assert.deepEqual(out, { kind: 'manual', code: 'reviewer-unavailable' })
+  assert.equal(calls, 0)
 })
 
 test('Claude adapter: no tools, no settings sources, deny-all guard, verdict text returned', async t => {
@@ -901,7 +992,19 @@ test('persistence boundary: save -> reload -> change -> revoke without touching 
   const codexReview = { provider: 'codex', account: 'rev-codex', model: 'gpt-5.6-luna', consented: true, consentVersion: 2 }
   const claudeReview = { provider: 'claude-code', account: 'rev-claude', model: null, consented: true, consentVersion: 2 }
 
-  // Enable requires consent; the stored form reloads unchanged.
+  // Enable requires current consent; legacy/versionless input is
+  // never re-stamped with v2. The stored form reloads unchanged.
+  assert.equal(save(undefined), undefined)
+  const { consentVersion: _version, ...versionless } = codexReview
+  for (const stale of [
+    versionless,
+    { ...codexReview, consentVersion: 1 },
+    { ...codexReview, consentVersion: '2' },
+    { ...codexReview, consented: 'true' }
+  ]) {
+    assert.equal(save(stale), undefined, JSON.stringify(stale))
+    assert.equal(resolveGoAiReview({ agent: 'opencode-go', aiReview: store.aiReview }), undefined)
+  }
   assert.equal(save({ ...codexReview, consented: false }), undefined)
   assert.deepEqual(save(codexReview), codexReview)
   assert.deepEqual(resolveGoAiReview({ agent: 'opencode-go', aiReview: store.aiReview }), codexReview)

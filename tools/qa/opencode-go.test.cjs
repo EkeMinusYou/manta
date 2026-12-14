@@ -93,7 +93,7 @@ function fakeCli() {
               send({method:'session/update',params:{sessionId:'sid',update:{sessionUpdate,status,toolCallId:'read1'}}})
             }
             if (scenario === 'probe-tool-result') { text('問題なし。'); doneReport() }
-          } else if (scenario.startsWith('literal')) doneReport()
+          } else if (scenario.startsWith('probe-literal')) doneReport()
         }
         return finish('end_turn')
       }
@@ -360,7 +360,7 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     const task=await settled.promise
     assert.equal(task.status,status,scenario)
     if (['start','fence','multi'].includes(scenario)) {
-      assert.match(task.errorMessage,/only announces starting/)
+      assert.match(task.errorMessage,/The worker ended after only announcing that it was starting, without an explicit completion report, so the task is recorded as incomplete instead of done\. Its report text is preserved for Home to judge\./)
       assert.match(task.resultText,/確認/) // the start-only text is preserved for Home
       assert.doesNotMatch(task.resultText,/MANTA_/)
     }
