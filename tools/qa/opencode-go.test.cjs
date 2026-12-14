@@ -93,7 +93,7 @@ function fakeCli() {
               send({method:'session/update',params:{sessionId:'sid',update:{sessionUpdate,status,toolCallId:'read1'}}})
             }
             if (scenario === 'probe-tool-result') { text('問題なし。'); doneReport() }
-          } else if (scenario.startsWith('literal')) doneReport()
+          } else if (scenario.startsWith('probe-literal')) doneReport()
         }
         return finish('end_turn')
       }
