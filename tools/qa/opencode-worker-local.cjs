@@ -87,7 +87,22 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
       }
       assert.equal(request.model,model)
       assert.ok(queue.length,'unexpected inference')
-      await respond(res,queue.shift(),++calls)
+      const step = queue.shift()
+      // The fake model follows the worker brief like a real agent:
+      // close a worker turn's final reply with the explicit
+      // completion-report line the brief asked for (extracted from
+      // the request input). Bot turns carry no such marker.
+      const doneMarker = (JSON.stringify(request.input).match(/MANTA_DONE_[0-9a-f-]+ /) || [''])[0]
+      const doneLine = doneMarker + JSON.stringify({outcome:'succeeded',summary:'fixture done'})
+      if (doneMarker && typeof step === 'string') {
+        await respond(res, step + '\n' + doneLine, ++calls)
+      } else if (doneMarker && Array.isArray(step?.chunks)) {
+        const chunks = [...step.chunks]
+        chunks[chunks.length - 1] += '\n' + doneLine
+        await respond(res, {...step, chunks}, ++calls)
+      } else {
+        await respond(res, step, ++calls)
+      }
     } catch (error) {
       failServer(error)
       if (!res.headersSent) res.writeHead(500,{'Content-Type':'text/plain'})
@@ -210,7 +225,10 @@ test('Go worker through OpenCode v2 and a local model', {timeout:90000}, async t
     assert.deepEqual(stops,[stop])
     assert.equal(queue.length,0)
     assert.equal(record.status,status)
-    assert.equal(record.result,expected)
+    // Failed turns pass no expected result; an incomplete-report
+    // failure (#147) preserves the worker's text on the record for
+    // Home instead, so only done turns pin the exact result here.
+    if (expected !== undefined) assert.equal(record.result,expected)
   }
   for (const [before,after] of [['red','blue'],['blue','green']]) {
     await turn('Migrated definition: '+after,[

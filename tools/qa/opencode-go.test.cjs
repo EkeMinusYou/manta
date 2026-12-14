@@ -35,6 +35,10 @@ function fakeCli() {
     sessionUpdate:'agent_message_chunk',content:{type:'text',text:value}
   }}})
   let pending
+  let doneMarker = ''
+  const doneReport = () => {
+    if (doneMarker) text('\n' + doneMarker + JSON.stringify({outcome:'succeeded',summary:'fixture done'}))
+  }
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
     const {id, method, params, result} = JSON.parse(line)
     log(method || result.outcome.optionId || result.outcome.outcome)
@@ -54,6 +58,7 @@ function fakeCli() {
     if (method === 'session/cancel') return send({id:pending,result:{stopReason:'cancelled'}})
     if (method === 'session/prompt') {
       pending = id
+      doneMarker = (params.prompt[0].text.match(/MANTA_DONE_[0-9a-f-]+ /) || [''])[0]
       const scenario = params.prompt[0].text.split('\n').at(-1)
       if (scenario === 'workspace-reads') {
         if (!workspace) process.exit(3)
@@ -68,11 +73,12 @@ function fakeCli() {
         if (rows.length!==4 || rows.some((r,i)=>r.isError ||
             !r.content[0].text.includes(i===0||i===3?'check-data':'doc.md'))) process.exit(5)
         text('four reads verified')
+        doneReport()
         return send({id,result:{stopReason:'end_turn'}})
       }
       if (scenario.startsWith('probe-')) {
         const finish = stopReason => send({id,result:{stopReason}})
-        if (scenario === 'probe-short') text('42')
+        if (scenario === 'probe-short') { text('42'); doneReport() }
         else if (scenario === 'probe-limit') { text('partial'); return finish('max_tokens') }
         else if (scenario === 'probe-fence') text('Orca旧差分の引継ぎと実コンポーネント検証を開始します — 現行pnpmツリーの該当ファイルと既存QA基盤を確認中。```')
         else if (scenario === 'probe-multi') {
@@ -86,8 +92,8 @@ function fakeCli() {
             for (const [sessionUpdate,status] of [['tool_call','pending'],['tool_call_update','completed']]) {
               send({method:'session/update',params:{sessionId:'sid',update:{sessionUpdate,status,toolCallId:'read1'}}})
             }
-            if (scenario === 'probe-tool-result') text('問題なし。')
-          }
+            if (scenario === 'probe-tool-result') { text('問題なし。'); doneReport() }
+          } else if (scenario.startsWith('literal')) doneReport()
         }
         return finish('end_turn')
       }
@@ -120,6 +126,7 @@ function fakeCli() {
           options:['allow_once','allow_always','reject_once'].map(kind=>({kind,name:kind,optionId:kind}))}})
     }
     text('reply')
+    doneReport()
     send({id:pending,result:{stopReason:'end_turn'}})
   })
 }
@@ -352,7 +359,11 @@ test('Go bot, permission, resume, cancel, model refusal and worker, managed=' + 
     await auto.sendToWorker(bots.getBot(bot.name),runner.id,'probe-'+scenario)
     const task=await settled.promise
     assert.equal(task.status,status,scenario)
-    if (['start','fence','multi'].includes(scenario)) assert.match(task.errorMessage,/作業結果/)
+    if (['start','fence','multi'].includes(scenario)) {
+      assert.match(task.errorMessage,/only announces starting/)
+      assert.match(task.resultText,/確認/) // the start-only text is preserved for Home
+      assert.doesNotMatch(task.resultText,/MANTA_/)
+    }
     if (scenario==='short') assert.equal(task.result,'42')
     if (scenario==='tool-result') assert.match(task.result,/問題なし。$/)
   }

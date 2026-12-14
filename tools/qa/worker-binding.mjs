@@ -123,8 +123,11 @@ async function committedWorker(t) {
       const prompt = params.input[0].text
       if (!prompt.includes('without another question or decision gate')) process.exit(4)
       const marker = prompt.match(/MANTA_COMMIT_[0-9a-f-]+ /)[0]
+      const doneMarker = prompt.match(/MANTA_DONE_[0-9a-f-]+ /)[0]
       require('node:fs').writeFileSync('result.txt', 'local')
-      const text = marker + JSON.stringify({ message: 'fixture' })
+      const text = 'Committed result.txt locally.\n' +
+        doneMarker + JSON.stringify({ outcome: 'succeeded', summary: 'fixture' }) + '\n' +
+        marker + JSON.stringify({ message: 'fixture' })
       send({ id, result: { turn: { id: 'turn' } } })
       send({ method: 'item/completed', params: { item: { id: 'item', type: 'agentMessage', text } } })
       send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
@@ -133,7 +136,7 @@ async function committedWorker(t) {
   await server.dispatch({ method: 'worker.start', params: { botId: bot.id, spec: 'Commit result.txt locally' } })
   const result = await f.settled
   assert.equal(result.status, 'done', result.errorMessage)
-  assert.equal(result.resultText, 'Manta local commit ' + git(result.workdir, 'rev-parse', 'HEAD') + '\nresult.txt')
+  assert.equal(result.resultText, 'Committed result.txt locally.\nManta local commit ' + git(result.workdir, 'rev-parse', 'HEAD') + '\nresult.txt')
   assert.equal(git(result.workdir, 'show', 'HEAD:result.txt'), 'local')
   assert.equal(git(repo, 'rev-parse', 'HEAD'), initial)
   assert.equal(existsSync(join(repo, 'result.txt')), false)
@@ -351,7 +354,14 @@ test('Codex home Auto follows the live caller on start and resume without granti
     const fs = require('node:fs')
     const worker = !!process.env.MANTA_WORKER_ID
     const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
-    const done = () => send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+    let doneMarker = ''
+    const done = () => {
+      if (worker && doneMarker) {
+        send({ method: 'item/completed', params: { item: { id: 'item', type: 'agentMessage',
+          text: 'fixture\\n' + doneMarker + JSON.stringify({ outcome: 'succeeded', summary: 'fixture' }) } } })
+      }
+      send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+    }
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
       const { id, method, params, result } = JSON.parse(line)
       if (id == null) return
@@ -368,6 +378,7 @@ test('Codex home Auto follows the live caller on start and resume without granti
         return send({ id, result: { approvalsReviewer, thread: { id: 'fixture' } } })
       }
       if (method !== 'turn/start') return send({ id, result: {} })
+      if (worker) doneMarker = (params.input[0].text.match(/MANTA_DONE_[0-9a-f-]+ /) || [''])[0]
       send({ id, result: { turn: { id: 'turn' } } })
       if (!worker) return fs.writeFileSync(${JSON.stringify(contextPath)}, process.env.MANTA_COORDINATOR)
       if (params.input[0].text.endsWith('ask owner')) {
@@ -726,7 +737,14 @@ for (const mode of ['accept', 'reject', 'late', 'unknown', 'wrong-id', 'stop', '
       const fs = require('node:fs')
       const mode = '${mode}'
       const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
-      const done = () => send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+      let doneMarker = ''
+      const done = () => {
+        if (doneMarker) {
+          send({ method: 'item/completed', params: { item: { id: 'item', type: 'agentMessage',
+            text: 'fixture\\n' + doneMarker + JSON.stringify({ outcome: 'succeeded', summary: 'fixture' }) } } })
+        }
+        send({ method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } })
+      }
       require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
         const { id, method, params } = JSON.parse(line)
         if (id == null) return
@@ -735,6 +753,7 @@ for (const mode of ['accept', 'reject', 'late', 'unknown', 'wrong-id', 'stop', '
         const first = !fs.existsSync('inputs')
         fs.appendFileSync('inputs', JSON.stringify({ method, params }) + '\\n')
         if (method === 'turn/start') {
+          doneMarker = (params.input[0].text.match(/MANTA_DONE_[0-9a-f-]+ /) || [''])[0]
           if (!first && mode === 'start-failure' && params.input[0].text.includes('specific-answer')) {
             return send({ id, error: { code: -32602, message: 'rejected' } })
           }
