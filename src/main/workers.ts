@@ -1256,6 +1256,20 @@ async function gitRepoRoot(project: ProjectRef): Promise<string | null> {
 }
 
 function killTree(child: ChildProcess): void {
+  // Best-effort hard stop, never a throw: an already-exited child or
+  // a refused signal must not mask the run's own outcome (the same
+  // shape as opencode-review.ts). Closing the pipes is the second
+  // stop — agent processes exit on stdin EOF.
+  try {
+    child.stdin?.destroy()
+  } catch {
+    // The kill below is the hard stop either way.
+  }
+  try {
+    child.stdout?.destroy()
+  } catch {
+    // Same either way.
+  }
   if (child.pid) {
     try {
       process.kill(-child.pid, 'SIGKILL')
@@ -1264,7 +1278,11 @@ function killTree(child: ChildProcess): void {
       // fall through to a direct kill
     }
   }
-  child.kill('SIGKILL')
+  try {
+    child.kill('SIGKILL')
+  } catch {
+    // Already gone or unsignalable: nothing more to do.
+  }
 }
 
 /** A worker run's failure: a headline plus its classification. */
@@ -1386,6 +1404,14 @@ interface RunOptions {
    * runner and mode ignores it.
    */
   goReview?: GoAiReview
+  /**
+   * Re-resolves the AI reviewer from the stored definition on every
+   * approval request (issue #167 follow-up): a mid-run disable or
+   * reviewer change in settings takes effect on the next request,
+   * and a verdict for a since-changed reviewer is never applied.
+   * Falls back to the launch-time `goReview` snapshot when absent.
+   */
+  resolveGoReview?: () => GoAiReview | undefined
   /** The per-task pull-request endpoint for the workspace MCP (#105). */
   pullRequest?: { socketPath: string; token: string }
   /** The bound project's owner-configured external read-only directories (#70). */
@@ -2340,7 +2366,9 @@ async function runCodexOnce(opts: RunOptions): Promise<string> {
   }
 }
 
-async function runAcpOnce(opts: RunOptions): Promise<string> {
+// Exported for the approval-branch regression driver
+// (tools/qa/opencode-review.test.cjs drives it against a fake ACP CLI).
+export async function runAcpOnce(opts: RunOptions): Promise<string> {
   const go = opts.agent === 'opencode-go'
   const binary = resolveAgentBinary(opts.agent)
   if (!binary) {
@@ -2503,18 +2531,22 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
           // Go worker in Ask mode, only an ordinary tool request
           // goToolOnce can answer (questions and ambiguous option
           // sets never reach the reviewer), and only while this
-          // prompt is still the live one. The permission rules above
-          // keep their precedence (for Go they never auto-allow, as
-          // before); OpenCode's own deny/allow decisions already
-          // happened inside the CLI, so a request reaching this host
-          // is by construction one the CLI chose to ask about, and
-          // the reviewer can only select the offered allow-once or
-          // reject option for this exact request — never a standing
-          // grant. Anything but a clear allow/deny parks below with
-          // the owner, carrying the sanitized review note.
+          // prompt is still the live one. The reviewer is re-resolved
+          // from the stored definition for every request, and the
+          // judge applies the account's trusted user permissions
+          // (explicit deny / ask / allow) before any reviewer call —
+          // the CLI's appended `* ask` means user rules reach this
+          // host only as questions, so the host restores their intent
+          // for review-enabled workers instead of letting the
+          // reviewer re-decide them. Anything but a clear allow/deny
+          // parks below with the owner, carrying the sanitized note.
           let reviewNote: string | undefined
+          const activeReview =
+            go && opts.permissionMode === 'ask'
+              ? (opts.resolveGoReview ? opts.resolveGoReview() : opts.goReview)
+              : undefined
           if (
-            go && opts.permissionMode === 'ask' && opts.goReview &&
+            go && opts.permissionMode === 'ask' && activeReview &&
             promptActive && !opts.control.interrupted
           ) {
             const reviewAllowId = goToolOnce(sessionId, request, toolCall, options)
@@ -2522,7 +2554,8 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
               const reviewAbort = new AbortController()
               opts.control.onTeardown(() => reviewAbort.abort())
               const outcome = await reviewGoPermission({
-                review: opts.goReview,
+                review: activeReview,
+                goAccount: opts.account,
                 info: {
                   toolName: vocab.ruleToolName,
                   displayName: vocab.displayName,
@@ -5112,11 +5145,20 @@ export class WorkerManager {
       const runAgent = () => runWorkerOnce({
         brief,
         goWorkspaceBase,
-        // The definition's AI reviewer (issue #167), re-resolved at
-        // launch: only an OpenCode Go worker in Ask mode carries one.
+        // The definition's AI reviewer (issue #167): the launch
+        // snapshot, plus a per-request re-read of the stored
+        // definition so a mid-run disable/change applies at once.
         goReview: def.agent === 'opencode-go' && goRecordMode(def) === 'ask'
           ? resolveGoAiReview(def)
           : undefined,
+        resolveGoReview: () => {
+          const current = getBot(bot.name)
+          const currentDef = current?.workers.find(w => w.name === record.workerName)
+          if (!currentDef || currentDef.agent !== 'opencode-go') return undefined
+          return goRecordMode(currentDef) === 'ask'
+            ? resolveGoAiReview(currentDef)
+            : undefined
+        },
         pullRequest: pullRequestEndpoint
           ? { socketPath: pullRequestEndpoint.socketPath, token: pullRequestEndpoint.token }
           : undefined,

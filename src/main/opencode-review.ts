@@ -1,12 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
 import { t } from './i18n'
 import { AcpPeer } from './acp'
-import { accountEnv, canUseAccount } from './accounts'
+import { accountEnv, canUseAccount, goAccountHome } from './accounts'
 import { agentBaseEnv, resolveAgentBinary, spawnPath } from './agents'
 import { loadClaudeAgentSdk } from './claude-sdk'
+import { goUserConfigDir } from './opencode-go'
 import { validModelId } from '../shared/model-id'
+import { stripBom } from '../shared/text-truncate'
 import { sliceAtCodeUnitLimit } from './text-slice'
 
 /**
@@ -83,11 +87,17 @@ export type GoReviewManualCode =
   | 'aborted'
   | 'invalid-response'
   | 'reviewer-manual'
+  | 'user-ask'
+  | 'user-config-uncertain'
 
 export interface GoReviewOutcome {
   kind: 'allow' | 'deny' | 'manual'
-  /** Why a manual outcome happened (present exactly when kind is 'manual'). */
-  code?: GoReviewManualCode
+  /**
+   * Why this outcome happened: the manual reason for kind 'manual',
+   * or 'user-allow' / 'user-deny' when a trusted user permission
+   * rule decided the request before any reviewer was consulted.
+   */
+  code?: GoReviewManualCode | 'user-allow' | 'user-deny'
   /** A sanitized, length-capped reviewer reason; never carries copied input values. */
   reason?: string
 }
@@ -300,6 +310,174 @@ export function buildGoReviewPayload(info: GoReviewRequestInfo): PayloadGate {
 }
 
 // ---------------------------------------------------------------------------
+// Trusted user permissions (issue #167 follow-up).
+//
+// The Go CLI appends Manta's own `* ask` permission after the user's
+// config, so a user rule that never reaches the host as a decision
+// would otherwise be re-decided by the reviewer. For a worker whose
+// owner explicitly enabled AI review, the host therefore reads the
+// account's own trusted config (and only that config — project and
+// worker-editable settings are never consulted) and applies the
+// owner's last matching rule before any reviewer call:
+//
+// - deny  → rejected here; never sent to a reviewer, never overridden.
+// - allow → allowed here (after the host's secret/high-risk gates).
+// - ask   → the owner asked for a human decision: manual, no reviewer.
+// - none  → unspecified: the AI review path below decides or defers.
+// - uncertain (unparseable, malformed, ambiguous provenance) → manual.
+//
+// The evaluator is deliberately narrower than OpenCode's own: exact
+// actions and `*`-only glob resources. Anything it cannot prove it
+// understands makes the affected request manual instead of guessed.
+// Configuration content is never sent to a reviewer or shown in a note.
+// ---------------------------------------------------------------------------
+
+export interface GoUserPermissionRule {
+  action: string
+  resource: string
+  effect: 'allow' | 'deny' | 'ask'
+}
+
+export type GoTrustedUserConfig =
+  | { state: 'absent' }
+  | { state: 'ok'; rules: GoUserPermissionRule[] }
+  | { state: 'uncertain' }
+
+const GO_USER_CONFIG_FILES = ['opencode.json', 'config.json'] as const
+const GO_USER_CONFIG_MAX_BYTES = 256 * 1024
+
+function readTrustedConfigFile(path: string): GoTrustedUserConfig {
+  let stat
+  try {
+    stat = lstatSync(path)
+  } catch {
+    return { state: 'uncertain' }
+  }
+  // A symlink or non-file at the trusted path is not trusted provenance.
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > GO_USER_CONFIG_MAX_BYTES) {
+    return { state: 'uncertain' }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stripBom(readFileSync(path, 'utf8')))
+  } catch {
+    return { state: 'uncertain' }
+  }
+  if (!isRecord(parsed)) return { state: 'uncertain' }
+  // The pre-v2 singular `permission` object is a different schema this
+  // evaluator does not claim to understand.
+  if ('permission' in parsed) return { state: 'uncertain' }
+  const rawRules = parsed['permissions']
+  if (rawRules === undefined) return { state: 'ok', rules: [] }
+  if (!Array.isArray(rawRules)) return { state: 'uncertain' }
+  const rules: GoUserPermissionRule[] = []
+  for (const entry of rawRules) {
+    if (!isRecord(entry)) return { state: 'uncertain' }
+    // An unknown key could change the rule's meaning: uncertain, not guessed.
+    if (Object.keys(entry).some((key) => key !== 'action' && key !== 'resource' && key !== 'effect')) {
+      return { state: 'uncertain' }
+    }
+    const action = entry['action']
+    const resource = entry['resource']
+    const effect = entry['effect']
+    if (typeof action !== 'string' || !action || typeof resource !== 'string' || !resource) {
+      return { state: 'uncertain' }
+    }
+    if (effect !== 'allow' && effect !== 'deny' && effect !== 'ask') {
+      return { state: 'uncertain' }
+    }
+    rules.push({ action, resource, effect })
+  }
+  return { state: 'ok', rules }
+}
+
+/**
+ * Load the trusted user permissions for one Go account from its own
+ * config directory. `configDir` is resolved by the caller from the
+ * account home (goUserConfigDir) — never from a project or worker
+ * directory. More than one candidate file, or a `.jsonc` sibling
+ * (whose comments this JSON reader cannot faithfully interpret),
+ * reads as uncertain rather than guessed.
+ */
+export function loadTrustedGoUserPermissions(configDir: string): GoTrustedUserConfig {
+  if (existsSync(join(configDir, 'opencode.jsonc'))) return { state: 'uncertain' }
+  const present = GO_USER_CONFIG_FILES.filter((name) => existsSync(join(configDir, name)))
+  if (present.length === 0) return { state: 'absent' }
+  if (present.length > 1) return { state: 'uncertain' }
+  return readTrustedConfigFile(join(configDir, present[0]!))
+}
+
+/** The account's trusted config directory for a Go worker account name. */
+export function trustedGoUserConfigDir(goAccount: string): string {
+  return goUserConfigDir(goAccountHome(goAccount))
+}
+
+const GO_TOOL_ACTIONS: Record<string, readonly string[]> = {
+  Bash: ['bash', 'shell', 'command'],
+  Read: ['read'],
+  Write: ['write'],
+  Edit: ['edit', 'write'],
+  NotebookEdit: ['notebookedit', 'notebook_edit', 'edit'],
+  Glob: ['glob'],
+  Grep: ['grep'],
+  WebFetch: ['webfetch', 'web_fetch'],
+  WebSearch: ['websearch', 'web_search']
+}
+
+function globMatches(pattern: string, value: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+  return new RegExp(`^${escaped}$`).test(value)
+}
+
+export type GoUserDecision = 'allow' | 'deny' | 'ask' | 'none' | 'uncertain'
+
+/**
+ * The owner's last matching rule for this request, in array order
+ * (the order OpenCode applies within one permissions array). Action
+ * patterns beyond an exact name or a bare `*`, and resources with
+ * glob features beyond `*`, are not guessed: a rule the evaluator
+ * cannot prove non-matching makes the whole decision uncertain.
+ */
+export function evaluateGoUserPermissions(
+  rules: readonly GoUserPermissionRule[],
+  info: GoReviewRequestInfo
+): GoUserDecision {
+  if (rules.length === 0) return 'none'
+  const subject = info.subject?.trim() ?? ''
+  if (!subject) return 'uncertain'
+  let sentSubject = subject
+  if (PATH_TOOLS.has(info.toolName) && info.workdir) {
+    const prefix = info.workdir.endsWith('/') ? info.workdir : info.workdir + '/'
+    if (subject.startsWith(prefix)) sentSubject = subject.slice(prefix.length)
+  }
+  const resourceCandidates = [...new Set([subject, sentSubject])]
+  const actions = new Set<string>([
+    info.toolName,
+    info.toolName.toLowerCase(),
+    info.displayName,
+    info.displayName.toLowerCase(),
+    ...(GO_TOOL_ACTIONS[info.toolName] ?? [])
+  ])
+  let decision: GoUserDecision = 'none'
+  for (const rule of rules) {
+    const ruleAction = rule.action.toLowerCase()
+    if (rule.action !== '*' && rule.action.includes('*')) return 'uncertain'
+    const actionMatches =
+      rule.action === '*' ||
+      actions.has(rule.action) ||
+      actions.has(ruleAction)
+    if (!actionMatches) continue
+    if (/[?[]/.test(rule.resource) || rule.resource.includes('**')) return 'uncertain'
+    const resourceMatches =
+      rule.resource === '*' ||
+      resourceCandidates.some((candidate) => globMatches(rule.resource, candidate))
+    if (!resourceMatches) continue
+    decision = rule.effect
+  }
+  return decision
+}
+
+// ---------------------------------------------------------------------------
 // The reviewer prompt and the strict verdict reader.
 // ---------------------------------------------------------------------------
 
@@ -370,7 +548,7 @@ export function goReviewManualNote(outcome: GoReviewOutcome): string {
   return t('AI審査では判断できず、手動確認が必要です（{reason}）。', { reason })
 }
 
-function goReviewManualReasonKey(code: GoReviewManualCode | undefined): string {
+function goReviewManualReasonKey(code: GoReviewOutcome['code']): string {
   switch (code) {
     case 'high-risk':
       return '高リスクな操作のため自動審査しませんでした'
@@ -391,6 +569,10 @@ function goReviewManualReasonKey(code: GoReviewManualCode | undefined): string {
       return '審査先を呼び出せませんでした'
     case 'reviewer-manual':
       return '審査先が手動確認を選びました'
+    case 'user-ask':
+      return 'ユーザー設定で手動確認が指定されています'
+    case 'user-config-uncertain':
+      return 'ユーザー設定を解釈できませんでした'
     default:
       return '審査先の回答を解釈できませんでした'
   }
@@ -515,7 +697,13 @@ async function reviewWithClaude(input: GoReviewAdapterInput): Promise<string> {
       const content = isRecord(record['message']) ? record['message']['content'] : undefined
       if (Array.isArray(content)) {
         for (const block of content) {
-          if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
+          if (!isRecord(block)) continue
+          // With tools:[] a tool_use block must never appear; if one
+          // does, the reviewer had tool access and its verdict is void.
+          if (block['type'] === 'tool_use') {
+            throw new Error('Claude reviewer attempted to use a tool.')
+          }
+          if (block['type'] === 'text' && typeof block['text'] === 'string') {
             parts.push(block['text'])
           }
         }
@@ -539,20 +727,36 @@ async function reviewWithClaude(input: GoReviewAdapterInput): Promise<string> {
 
 /**
  * The Codex reviewer: one app-server thread on the reviewer account
- * under a read-only, never-ask policy — the reviewer cannot run or
- * escalate anything even if it tried — in the neutral directory.
- * Approval and question requests from the reviewer itself are
- * declined/emptied, never parked with the owner.
+ * under a read-only, never-ask policy in an empty scratch home.
+ * Read-only alone does not prove the model cannot run shell commands
+ * or read files, so the host also voids the verdict if any tool item
+ * or host-bound request appears. Approval and question requests from
+ * the reviewer itself are declined/emptied, never parked with the owner.
  */
 async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
   const binary = resolveAgentBinary('codex')
   if (!binary) throw new Error('Codex (codex) was not found on this machine.')
   if (input.signal.aborted) throw abortedError()
+  // A read-only sandbox alone does not prove the reviewer cannot run
+  // shell commands or read files, so the process gets an empty scratch
+  // home (its own HOME and XDG dirs, nothing to read) and the host
+  // voids the verdict if any tool item appears (tracked below).
+  const scratch = mkdtempSync(join(tmpdir(), 'manta-go-review-'))
+  const scratchDirs = {
+    HOME: scratch,
+    XDG_DATA_HOME: join(scratch, 'data'),
+    XDG_CONFIG_HOME: join(scratch, 'config'),
+    XDG_STATE_HOME: join(scratch, 'state'),
+    XDG_CACHE_HOME: join(scratch, 'cache')
+  }
+  for (const dir of Object.values(scratchDirs)) mkdirSync(dir, { recursive: true })
+  let polluted = false
   const child = spawn(binary, ['app-server'], {
-    cwd: input.cwd,
+    cwd: scratch,
     env: {
       ...agentBaseEnv('codex'),
       ...accountEnv('codex', input.account),
+      ...scratchDirs,
       PATH: spawnPath()
     },
     detached: true
@@ -595,6 +799,9 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
   const timer = setTimeout(stop, input.timeoutMs)
   peer = new AcpPeer(child, {
     onRequest: async (method, params) => {
+      // Any host-bound request from the reviewer thread (approval,
+      // question, elicitation) means it tried to act beyond answering.
+      polluted = true
       const p = isRecord(params) ? params : {}
       switch (method) {
         case 'item/commandExecution/requestApproval':
@@ -625,6 +832,17 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
     onNotification: (method, params) => {
       const p = isRecord(params) ? params : {}
       if (typeof p['threadId'] === 'string' && threadId && p['threadId'] !== threadId) return
+      // Any item event other than the agent's own message/reasoning
+      // text means a tool ran (command, file change, MCP call, web
+      // search, …): the verdict is void, whatever it says.
+      if (
+        method.startsWith('item/') &&
+        method !== 'item/agentMessage/delta' &&
+        method !== 'item/completed' &&
+        !method.startsWith('item/reasoning/')
+      ) {
+        polluted = true
+      }
       switch (method) {
         case 'thread/started': {
           const thread = p['thread']
@@ -645,6 +863,9 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
         }
         case 'item/completed': {
           const item = p['item']
+          if (isRecord(item) && item['type'] !== 'agentMessage' && item['type'] !== 'reasoning') {
+            polluted = true
+          }
           if (isRecord(item) && item['type'] === 'agentMessage' && typeof item['id'] === 'string') {
             const text = typeof item['text'] === 'string' ? item['text'] : ''
             if (text) noteItemText(item['id'], text, false)
@@ -696,7 +917,7 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
     const startedThread = await peer.call(
       'thread/start',
       {
-        cwd: input.cwd,
+        cwd: scratch,
         approvalPolicy: 'never',
         sandbox: 'read-only',
         threadSource: 'user',
@@ -704,6 +925,18 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
       },
       { timeoutMs: 30_000 }
     )
+    // If the server echoes the applied policy, it must be the policy
+    // that was requested; a contradicted policy voids the review.
+    if (isRecord(startedThread)) {
+      const appliedSandbox = startedThread['sandbox']
+      const appliedPolicy = startedThread['approvalPolicy']
+      if (
+        (typeof appliedSandbox === 'string' && appliedSandbox !== 'read-only') ||
+        (typeof appliedPolicy === 'string' && appliedPolicy !== 'never')
+      ) {
+        throw new Error('Codex reviewer did not apply the requested sandbox policy.')
+      }
+    }
     const threadRecord = isRecord(startedThread) ? startedThread['thread'] : undefined
     const named =
       isRecord(threadRecord) && typeof threadRecord['id'] === 'string'
@@ -728,11 +961,19 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
     if (outcome.status !== 'completed') {
       throw new Error(outcome.message ?? `Codex reviewer turn ${outcome.status}.`)
     }
+    if (polluted) {
+      throw new Error('Codex reviewer attempted tool use; verdict discarded.')
+    }
     return itemOrder.map((itemId) => itemText.get(itemId) ?? '').filter(Boolean).join('\n\n')
   } finally {
     clearTimeout(timer)
     input.signal.removeEventListener('abort', onAbort)
     stop()
+    try {
+      rmSync(scratch, { recursive: true, force: true })
+    } catch {
+      // A leftover scratch dir is inert; the verdict is already decided.
+    }
   }
 }
 
@@ -751,13 +992,45 @@ async function reviewWithCodex(input: GoReviewAdapterInput): Promise<string> {
 export async function reviewGoPermission(args: {
   review: GoAiReview
   info: GoReviewRequestInfo
+  /** The Go worker's own account: its trusted user config decides before the reviewer. */
+  goAccount: string
   /** Neutral directory for the reviewer process (the host's home). */
   neutralDir: string
+  /** Test seam: the trusted config directory (defaults to the account's own). */
+  userConfigDir?: string
   timeoutMs?: number
   signal?: AbortSignal
 }): Promise<GoReviewOutcome> {
   const { review, info } = args
   if (args.signal?.aborted) return { kind: 'manual', code: 'aborted' }
+  // The owner's trusted user rules decide first — re-read on every
+  // request, so an edit, revocation, or account change applies to
+  // the very next approval. A deny is answered here and the request
+  // is never transmitted; an explicit ask stays a human decision.
+  let trusted: GoTrustedUserConfig
+  try {
+    trusted = loadTrustedGoUserPermissions(
+      args.userConfigDir ?? trustedGoUserConfigDir(args.goAccount)
+    )
+  } catch {
+    return { kind: 'manual', code: 'user-config-uncertain' }
+  }
+  if (trusted.state === 'uncertain') {
+    return { kind: 'manual', code: 'user-config-uncertain' }
+  }
+  if (trusted.state === 'ok') {
+    const decision = evaluateGoUserPermissions(trusted.rules, info)
+    if (decision === 'deny') return { kind: 'deny', code: 'user-deny' }
+    if (decision === 'ask') return { kind: 'manual', code: 'user-ask' }
+    if (decision === 'uncertain') return { kind: 'manual', code: 'user-config-uncertain' }
+    if (decision === 'allow') {
+      // Even an explicit user allow does not send secret-shaped or
+      // high-risk operations anywhere: those stay human decisions.
+      const allowGate = buildGoReviewPayload(info)
+      if (!allowGate.ok) return { kind: 'manual', code: allowGate.code }
+      return { kind: 'allow', code: 'user-allow' }
+    }
+  }
   if (!canUseAccount(review.provider, review.account)) {
     return { kind: 'manual', code: 'reviewer-unavailable' }
   }

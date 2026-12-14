@@ -1514,6 +1514,38 @@ export interface WorkerDefinitionInput {
   placement?: WorkerPlacement
 }
 
+/**
+ * The AI reviewer a workers save stores for one definition (issue
+ * #167): the persistence-boundary decision, exported so the
+ * save → store → reload → revoke cycle can be tested against a fake
+ * store instead of the real bot record file. Stored only as a whole,
+ * only when `allowsReview` (an OpenCode Go worker resolved to Ask),
+ * and only with this submission's explicit consent for exactly this
+ * reviewer — enabling needs it, changing the reviewer needs it
+ * again. A malformed reviewer identity throws (the settings form
+ * stays open); a merely unconsented or absent one reads as off.
+ */
+export function goAiReviewForWorkerSave(args: {
+  previous: GoAiReview | undefined
+  input: GoAiReviewInput | undefined
+  workerName: string
+  allowsReview: boolean
+}): GoAiReview | undefined {
+  if (!args.allowsReview || args.input === undefined) return undefined
+  if (isMalformedGoAiReviewInput(args.input)) {
+    throw new Error(
+      `Invalid AI review setting for worker ${args.workerName}: choose a reviewer account and model, or turn AI review off`
+    )
+  }
+  const normalized = normalizeGoAiReview(args.input)
+  const reviewerChanged =
+    !!args.previous && !!normalized && !sameGoAiReview(normalized, args.previous)
+  if (normalized && !(reviewerChanged && args.input.consented !== true)) {
+    return normalized
+  }
+  return undefined
+}
+
 export function setBotDefaultWorker(id: string, name: string | null): void {
   const bot = getBotById(id)
   if (!bot) throw new Error(`Unknown bot: ${id}`)
@@ -1572,29 +1604,13 @@ export function updateBotWorkers(
       continue
     }
     const grants = goWorkerGrants(entry)
-    // The AI reviewer (issue #167): stored only as a whole, only for
-    // an OpenCode Go worker resolved to Ask, and only with this
-    // submission's explicit consent for exactly this reviewer —
-    // enabling needs it, and changing the reviewer needs it again.
-    // A malformed reviewer identity refuses the save (the form
-    // stays open); a merely unconsented one reads as off.
-    let aiReview: GoAiReview | undefined
-    if (entry.agent === 'opencode-go' && entry.aiReview !== undefined) {
-      if (isMalformedGoAiReviewInput(entry.aiReview)) {
-        throw new Error(
-          `Invalid AI review setting for worker ${entry.name}: choose a reviewer account and model, or turn AI review off`
-        )
-      }
-      const normalized = normalizeGoAiReview(entry.aiReview)
-      const reviewerChanged =
-        !!previous?.aiReview && !!normalized && !sameGoAiReview(normalized, previous.aiReview)
-      if (normalized && !(reviewerChanged && entry.aiReview.consented !== true)) {
-        aiReview = normalized
-      }
-    }
-    if (entry.agent === 'opencode-go' && grants.permissionMode !== undefined) {
-      aiReview = undefined
-    }
+    // The AI reviewer (issue #167): see goAiReviewForWorkerSave.
+    const aiReview = goAiReviewForWorkerSave({
+      previous: previous?.aiReview,
+      input: entry.agent === 'opencode-go' ? entry.aiReview : undefined,
+      workerName: entry.name,
+      allowsReview: entry.agent === 'opencode-go' && grants.permissionMode === undefined
+    })
     workers.push({
       name: entry.name,
       agent: entry.agent,

@@ -9,6 +9,14 @@ const { tmpdir } = require('node:os')
 function setupHome() {
   const home = fs.mkdtempSync(join(tmpdir(), 'manta-review-'))
   process.env.MANTA_HOME = process.env.HOME = home
+  // The standard Go account's config dir resolves from these in
+  // goHome(null): pin them to the temp home so trusted-config reads
+  // never touch the real user configuration.
+  process.env.XDG_CONFIG_HOME = join(home, 'xdg')
+  delete process.env.OPENCODE_DB
+  delete process.env.XDG_DATA_HOME
+  delete process.env.XDG_STATE_HOME
+  delete process.env.XDG_CACHE_HOME
   const electron = join(home, 'electron.cjs')
   fs.writeFileSync(electron, 'module.exports = { app: { getLocale: () => "ja" } }')
   const load = require('jiti').createJiti(__filename, { fsCache: false, alias: { electron } })
@@ -251,12 +259,12 @@ test('payload gates: secret, protected, high-risk, unknown and oversized never r
   t.after(() => { process.env.PATH = oldPath })
   return (async () => {
     for (const [over] of gated) {
-      const out = await reviewGoPermission({ review, info: info(over), neutralDir: home })
+      const out = await reviewGoPermission({ review, goAccount: '__opencode_system__', info: info(over), neutralDir: home })
       assert.equal(out.kind, 'manual', JSON.stringify(over))
     }
     assert.equal(calls, 0)
     // A normal request reaches the reviewer exactly once.
-    const allowed = await reviewGoPermission({ review, info: info(), neutralDir: home })
+    const allowed = await reviewGoPermission({ review, goAccount: '__opencode_system__', info: info(), neutralDir: home })
     assert.equal(allowed.kind, 'allow')
     assert.equal(calls, 1)
   })()
@@ -323,7 +331,7 @@ test('judge failures: timeout, abort, adapter errors and a missing CLI all fall 
   const aborted = new AbortController()
   aborted.abort()
   assert.deepEqual(
-    await reviewGoPermission({ review, info, neutralDir: home, signal: aborted.signal }),
+    await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, signal: aborted.signal }),
     { kind: 'manual', code: 'aborted' }
   )
   assert.equal(calls, 0)
@@ -331,14 +339,14 @@ test('judge failures: timeout, abort, adapter errors and a missing CLI all fall 
   // Hanging reviewer: bounded by the timeout, decided manual.
   setGoReviewAdaptersForTest({ codex: () => new Promise(() => {}) })
   const started = Date.now()
-  const timed = await reviewGoPermission({ review, info, neutralDir: home, timeoutMs: 60 })
+  const timed = await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, timeoutMs: 60 })
   assert.deepEqual(timed, { kind: 'manual', code: 'timeout' })
   assert.ok(Date.now() - started < 5000)
 
   // Throwing reviewer: manual, not an exception.
   setGoReviewAdaptersForTest({ codex: async () => { throw new Error('boom') } })
   assert.deepEqual(
-    await reviewGoPermission({ review, info, neutralDir: home }),
+    await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home }),
     { kind: 'manual', code: 'reviewer-unavailable' }
   )
   setGoReviewAdaptersForTest(null)
@@ -347,7 +355,7 @@ test('judge failures: timeout, abort, adapter errors and a missing CLI all fall 
   process.env.PATH = bin === oldPath ? '/nonexistent' : join(home, 'empty-bin')
   fs.mkdirSync(join(home, 'empty-bin'), { recursive: true })
   assert.deepEqual(
-    await reviewGoPermission({ review, info, neutralDir: home }),
+    await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home }),
     { kind: 'manual', code: 'reviewer-unavailable' }
   )
 })
@@ -384,6 +392,7 @@ test('Claude adapter: no tools, no settings sources, deny-all guard, verdict tex
   }))
   t.after(() => setClaudeAgentSdkLoader(null))
   const out = await reviewGoPermission({
+    goAccount: '__opencode_system__',
     review: { provider: 'claude-code', account: 'rev-claude', model: 'haiku', consented: true },
     info: {
       toolName: 'Bash', displayName: 'bash', subject: 'npm test',
@@ -424,33 +433,34 @@ test('Codex adapter: read-only never-ask thread in a neutral dir; garbage and ha
   process.env.FAKE_CODEX_LOG = log
   try {
     process.env.FAKE_CODEX_SCENARIO = 'allow'
-    const allowed = await reviewGoPermission({ review, info, neutralDir: home, timeoutMs: 8000 })
+    const allowed = await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, timeoutMs: 8000 })
     assert.equal(allowed.kind, 'allow')
     const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const start = rows.find(r => r.method === 'thread/start')
     assert.equal(start.params.sandbox, 'read-only')
     assert.equal(start.params.approvalPolicy, 'never')
     assert.equal(start.params.model, 'gpt-5.6-luna')
-    assert.equal(start.params.cwd, home)
+    assert.match(start.params.cwd, /manta-go-review-/)
+    assert.notEqual(start.params.cwd, home)
     const turn = rows.find(r => r.method === 'turn/start')
     assert.match(turn.params.input[0].text, /untrusted/)
     assert.match(turn.params.input[0].text, /src\/a\.ts/)
 
     process.env.FAKE_CODEX_SCENARIO = 'garbage'
     assert.deepEqual(
-      await reviewGoPermission({ review, info, neutralDir: home, timeoutMs: 8000 }),
+      await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, timeoutMs: 8000 }),
       { kind: 'manual', code: 'invalid-response' }
     )
 
     process.env.FAKE_CODEX_SCENARIO = 'deny'
     assert.equal(
-      (await reviewGoPermission({ review, info, neutralDir: home, timeoutMs: 8000 })).kind,
+      (await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, timeoutMs: 8000 })).kind,
       'deny'
     )
 
     process.env.FAKE_CODEX_SCENARIO = 'hang'
     const started = Date.now()
-    const hung = await reviewGoPermission({ review, info, neutralDir: home, timeoutMs: 250 })
+    const hung = await reviewGoPermission({ review, goAccount: '__opencode_system__', info, neutralDir: home, timeoutMs: 250 })
     assert.equal(hung.kind, 'manual')
     assert.equal(hung.code, 'timeout')
     assert.ok(Date.now() - started < 8000)
@@ -458,4 +468,328 @@ test('Codex adapter: read-only never-ask thread in a neutral dir; garbage and ha
     delete process.env.FAKE_CODEX_LOG
     delete process.env.FAKE_CODEX_SCENARIO
   }
+})
+
+test('trusted user permissions: deny/allow/ask win in order; invalid or ambiguous configs stay manual', async t => {
+  const { home, load } = setupHome()
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const { reviewGoPermission, setGoReviewAdaptersForTest, loadTrustedGoUserPermissions, evaluateGoUserPermissions } =
+    load('../../src/main/opencode-review.ts')
+  const { createAccount } = load('../../src/main/accounts.ts')
+  createAccount({ provider: 'codex', name: 'rev-codex' })
+  const bin = join(home, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(join(bin, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const oldPath = process.env.PATH
+  process.env.PATH = `${bin}:${oldPath}`
+  t.after(() => { process.env.PATH = oldPath; setGoReviewAdaptersForTest(null) })
+
+  let calls = 0
+  setGoReviewAdaptersForTest({ codex: async () => { calls++; return '{"verdict":"allow","reason":"ok"}' } })
+  const review = { provider: 'codex', account: 'rev-codex', model: null, consented: true }
+  const info = (over) => ({
+    toolName: 'Read', displayName: 'read', subject: '/wt/package.json',
+    workdir: '/wt', taskSummary: 'inspect the manifest', ...over
+  })
+  const judge = (dir, over) => reviewGoPermission({
+    review, goAccount: '__opencode_system__', info: info(over),
+    neutralDir: home, userConfigDir: dir
+  })
+  const writeConfig = (name, body) => {
+    const dir = join(home, 'cfg-' + name.replaceAll(/[^a-z0-9]/gi, '-'))
+    fs.mkdirSync(dir, { recursive: true })
+    if (body !== null) fs.writeFileSync(join(dir, 'opencode.json'), body)
+    return dir
+  }
+  const rules = (list) => JSON.stringify({ permissions: list })
+
+  // Explicit deny: rejected here, never sent to the reviewer.
+  let dir = writeConfig('deny', rules([{ action: 'read', resource: 'package.json', effect: 'deny' }]))
+  assert.deepEqual(await judge(dir), { kind: 'deny', code: 'user-deny' })
+  assert.equal(calls, 0)
+
+  // Last match wins, in both directions.
+  dir = writeConfig('deny-then-allow', rules([
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: 'package.json', effect: 'allow' }
+  ]))
+  assert.deepEqual(await judge(dir), { kind: 'allow', code: 'user-allow' })
+  dir = writeConfig('allow-then-deny', rules([
+    { action: '*', resource: '*', effect: 'allow' },
+    { action: 'read', resource: 'package.json', effect: 'deny' }
+  ]))
+  assert.deepEqual(await judge(dir), { kind: 'deny', code: 'user-deny' })
+  assert.equal(calls, 0)
+
+  // An explicit ask rule keeps the human decision; no reviewer call.
+  dir = writeConfig('ask', rules([{ action: 'read', resource: '*', effect: 'ask' }]))
+  const asked = await judge(dir)
+  assert.equal(asked.kind, 'manual')
+  assert.equal(asked.code, 'user-ask')
+  assert.equal(calls, 0)
+
+  // Unspecified (no matching rule, or no file): the reviewer decides.
+  dir = writeConfig('other', rules([{ action: 'write', resource: '*.md', effect: 'deny' }]))
+  assert.equal((await judge(dir)).kind, 'allow')
+  assert.equal(calls, 1)
+  dir = writeConfig('absent', null)
+  assert.equal((await judge(dir)).kind, 'allow')
+  assert.equal(calls, 2)
+
+  // An explicit allow still does not bless a high-risk command.
+  dir = writeConfig('allow-all', rules([{ action: '*', resource: '*', effect: 'allow' }]))
+  const risky = await judge(dir, { toolName: 'Bash', displayName: 'bash', subject: 'rm -rf /' })
+  assert.equal(risky.kind, 'manual')
+  assert.equal(risky.code, 'high-risk')
+  assert.equal(calls, 2)
+
+  // Unparseable and malformed configs are uncertain: manual, no call.
+  for (const [name, body] of [
+    ['broken', '{oops'],
+    ['bad-effect', rules([{ action: 'read', resource: '*', effect: 'maybe' }])],
+    ['extra-key', rules([{ action: 'read', resource: '*', effect: 'deny', when: 'never' }])],
+    ['v1-schema', JSON.stringify({ permission: { read: 'deny' } })],
+    ['not-array', JSON.stringify({ permissions: { read: 'deny' } })]
+  ]) {
+    dir = writeConfig(name, body)
+    const out = await judge(dir)
+    assert.equal(out.kind, 'manual', name)
+    assert.equal(out.code, 'user-config-uncertain', name)
+  }
+  assert.equal(calls, 2)
+
+  // Ambiguous provenance: both candidate files, or a .jsonc sibling.
+  dir = writeConfig('both', rules([]))
+  fs.writeFileSync(join(dir, 'config.json'), rules([]))
+  assert.equal(loadTrustedGoUserPermissions(dir).state, 'uncertain')
+  dir = writeConfig('jsonc', rules([]))
+  fs.writeFileSync(join(dir, 'opencode.jsonc'), '{}')
+  assert.equal(loadTrustedGoUserPermissions(dir).state, 'uncertain')
+  // A non-file at the config path is not trusted provenance.
+  dir = writeConfig('link', null)
+  fs.mkdirSync(join(dir, 'opencode.json'))
+  assert.equal(loadTrustedGoUserPermissions(dir).state, 'uncertain')
+  // A symlinked config file is not trusted provenance either (where
+  // the platform permits creating one to prove it).
+  const linkDir = writeConfig('link2', null)
+  const targetDir = writeConfig('link-target', rules([{ action: 'read', resource: '*', effect: 'deny' }]))
+  try {
+    fs.symlinkSync(join(targetDir, 'opencode.json'), join(linkDir, 'opencode.json'))
+    assert.equal(loadTrustedGoUserPermissions(linkDir).state, 'uncertain')
+  } catch (err) {
+    assert.equal(err.code, 'EPERM')
+  }
+
+  // Project-side fake rules are never consulted: only the trusted
+  // directory matters, so a workdir config cannot allow anything.
+  const wt = join(home, 'wt')
+  fs.mkdirSync(wt, { recursive: true })
+  fs.writeFileSync(join(wt, 'opencode.json'),
+    rules([{ action: '*', resource: '*', effect: 'allow' }]))
+  dir = writeConfig('deny-only', rules([{ action: 'read', resource: 'package.json', effect: 'deny' }]))
+  const proj = await judge(dir, { workdir: wt, subject: join(wt, 'package.json') })
+  assert.equal(proj.kind, 'deny')
+  assert.equal(calls, 2)
+
+  // Evaluator units: glob resources and action patterns stay narrow.
+  const ev = (list, over) => evaluateGoUserPermissions(list, info(over))
+  assert.equal(ev([{ action: 'read', resource: '*/package.json', effect: 'deny' }],
+    { subject: '/wt/package.json' }), 'deny')
+  assert.equal(ev([{ action: 'read*', resource: '*', effect: 'deny' }]), 'uncertain')
+  assert.equal(ev([{ action: 'read', resource: '**/*.json', effect: 'deny' }]), 'uncertain')
+  assert.equal(ev([{ action: 'bash', resource: 'npm test', effect: 'allow' }],
+    { toolName: 'Bash', displayName: 'bash', subject: 'npm test' }), 'allow')
+})
+
+test('persistence boundary: save -> reload -> change -> revoke without touching bot.json', t => {
+  const { home, load } = setupHome()
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const { createAccount } = load('../../src/main/accounts.ts')
+  createAccount({ provider: 'codex', name: 'rev-codex' })
+  createAccount({ provider: 'claude-code', name: 'rev-claude' })
+  const { goAiReviewForWorkerSave } = load('../../src/main/bots.ts')
+  const { normalizeGoAiReview, resolveGoAiReview } = load('../../src/main/opencode-review.ts')
+
+  // A fake store holding exactly what updateBotWorkers would persist;
+  // reloads go through the same normalizer the read path uses.
+  const store = { aiReview: undefined }
+  const save = (input, allowsReview = true, workerName = 'helper') => {
+    store.aiReview = goAiReviewForWorkerSave({ previous: store.aiReview, input, workerName, allowsReview })
+    return normalizeGoAiReview(store.aiReview)
+  }
+  const codexReview = { provider: 'codex', account: 'rev-codex', model: 'gpt-5.6-luna', consented: true }
+  const claudeReview = { provider: 'claude-code', account: 'rev-claude', model: null, consented: true }
+
+  // Enable requires consent; the stored form reloads unchanged.
+  assert.equal(save({ ...codexReview, consented: false }), undefined)
+  assert.deepEqual(save(codexReview), codexReview)
+  assert.deepEqual(resolveGoAiReview({ agent: 'opencode-go', aiReview: store.aiReview }), codexReview)
+
+  // A reviewer change without fresh consent revokes instead of carrying over.
+  assert.equal(save({ ...claudeReview, consented: false }), undefined)
+  assert.deepEqual(save(claudeReview), claudeReview)
+
+  // Malformed identities refuse the save; non-Ask modes store nothing.
+  assert.throws(
+    () => save({ provider: 'codex', account: 'missing', model: null, consented: true }),
+    /AI review/
+  )
+  assert.equal(save(codexReview, false), undefined)
+
+  // Revoke: submitting without a reviewer clears the stored config.
+  save(claudeReview)
+  assert.deepEqual(store.aiReview, claudeReview)
+  assert.equal(save(undefined), undefined)
+  assert.equal(resolveGoAiReview({ agent: 'opencode-go', aiReview: store.aiReview }), undefined)
+})
+
+const FAKE_GO_STUB = `#!/usr/bin/env node
+const readline = require('node:readline')
+const fs = require('node:fs')
+const log = process.env.FAKE_GO_LOG
+const send = o => console.log(JSON.stringify(o))
+const text = v => send({ method: 'session/update', params: { sessionId: 'sid', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: v } } } })
+let promptId = null
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  if (msg.method === undefined && msg.id === 99) {
+    if (log) fs.appendFileSync(log, JSON.stringify({ reply: msg.result }) + '\\n')
+    text('done')
+    if (promptId !== null) send({ id: promptId, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (msg.id === undefined || msg.id === null) return
+  const { id, method, params } = msg
+  if (method === 'initialize') return send({ id, result: { agentInfo: { name: 'OpenCode', version: '2.5.1' } } })
+  if (method === 'session/new') return send({ id, result: { sessionId: 'sid' } })
+  if (method === 'session/set_config_option') return send({ id, result: { configOptions: [{ id: 'model', currentValue: params.value }] } })
+  if (method === 'session/prompt') {
+    promptId = id
+    send({
+      id: 99, method: 'session/request_permission',
+      params: {
+        sessionId: 'sid',
+        toolCall: { toolCallId: 'tc1', name: 'read', title: 'read file', kind: 'read', rawInput: { file_path: 'package.json' } },
+        options: [
+          { optionId: 'allow1', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'rej1', name: 'Reject', kind: 'reject_once' }
+        ]
+      }
+    })
+    return
+  }
+  send({ id, result: {} })
+})
+`
+
+test('approval branch: the real ACP runner applies trusted rules and reviewer verdicts', { timeout: 60000 }, async t => {
+  const { home, load } = setupHome()
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const { createAccount } = load('../../src/main/accounts.ts')
+  const { GO_SYSTEM } = load('../../src/shared/opencode-account.ts')
+  createAccount({ provider: 'codex', name: 'rev-codex' })
+  const { runAcpOnce, RunControl } = load('../../src/main/workers.ts')
+  const { setGoReviewAdaptersForTest } = load('../../src/main/opencode-review.ts')
+
+  const bin = join(home, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(join(bin, 'opencode'), FAKE_GO_STUB, { mode: 0o755 })
+  fs.writeFileSync(join(bin, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const oldPath = process.env.PATH
+  process.env.PATH = `${bin}:${oldPath}`
+  const configDir = join(home, 'xdg', 'opencode')
+  fs.mkdirSync(configDir, { recursive: true })
+  const workdir = join(home, 'wt')
+  fs.mkdirSync(workdir, { recursive: true })
+  fs.writeFileSync(join(workdir, 'package.json'), '{}\n')
+  t.after(() => { process.env.PATH = oldPath; setGoReviewAdaptersForTest(null); delete process.env.FAKE_GO_LOG })
+
+  const review = { provider: 'codex', account: 'rev-codex', model: null, consented: true }
+  let adapterCalls = 0
+  const run = async ({ configBody, verdict, withReview = true, resolveGoReview } = {}) => {
+    const cfg = join(configDir, 'opencode.json')
+    if (configBody === null) fs.rmSync(cfg, { force: true })
+    else if (configBody !== undefined) fs.writeFileSync(cfg, configBody)
+    setGoReviewAdaptersForTest({
+      codex: async () => { adapterCalls++; return verdict ?? '{"verdict":"allow","reason":"ok"}' }
+    })
+    const log = join(home, `go-${Math.random().toString(16).slice(2)}.log`)
+    process.env.FAKE_GO_LOG = log
+    const prompts = []
+    const text = await runAcpOnce({
+      brief: 'inspect the manifest',
+      agent: 'opencode-go',
+      account: GO_SYSTEM,
+      model: null,
+      permissionMode: 'ask',
+      cwd: workdir,
+      task: 'read package.json',
+      botName: 'Demo',
+      cliEnv: {},
+      taskId: 't1', workerId: 'w1', workerName: 'helper',
+      prompts: {
+        approval: async (req) => { prompts.push(req); return 'deny' },
+        question: async () => null
+      },
+      ...(withReview ? { goReview: review } : {}),
+      ...(resolveGoReview ? { resolveGoReview } : {}),
+      control: new RunControl()
+    })
+    const replies = fs.existsSync(log)
+      ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l).reply)
+      : []
+    return { text, prompts, replies }
+  }
+  const rules = (list) => JSON.stringify({ permissions: list })
+
+  // Trusted deny: rejected at the host, reviewer never called, no prompt.
+  adapterCalls = 0
+  let out = await run({ configBody: rules([{ action: 'read', resource: 'package.json', effect: 'deny' }]) })
+  assert.equal(out.text, 'done')
+  assert.equal(out.replies[0].outcome.optionId, 'rej1')
+  assert.equal(adapterCalls, 0)
+  assert.equal(out.prompts.length, 0)
+
+  // Trusted allow: allowed at the host, reviewer never called.
+  out = await run({ configBody: rules([{ action: 'read', resource: 'package.json', effect: 'allow' }]) })
+  assert.equal(out.replies[0].outcome.optionId, 'allow1')
+  assert.equal(adapterCalls, 0)
+  assert.equal(out.prompts.length, 0)
+
+  // Unspecified: the reviewer allows this one request.
+  out = await run({ configBody: null })
+  assert.equal(out.replies[0].outcome.optionId, 'allow1')
+  assert.equal(adapterCalls, 1)
+  assert.equal(out.prompts.length, 0)
+
+  // Reviewer manual: the human prompt carries the sanitized note.
+  out = await run({ configBody: null, verdict: '{"verdict":"manual","reason":"unsure"}' })
+  assert.equal(out.prompts.length, 1)
+  assert.match(out.prompts[0].reviewNote, /手動確認/)
+  assert.equal(out.replies[0].outcome.optionId, 'rej1')
+
+  // Uncertain trusted config: human prompt, reviewer never called.
+  adapterCalls = 0
+  out = await run({ configBody: '{broken' })
+  assert.equal(adapterCalls, 0)
+  assert.equal(out.prompts.length, 1)
+  assert.match(out.prompts[0].reviewNote, /ユーザー設定を解釈できませんでした/)
+  assert.equal(out.replies[0].outcome.optionId, 'rej1')
+
+  // No reviewer configured: human prompt without a review note.
+  adapterCalls = 0
+  out = await run({ configBody: null, withReview: false })
+  assert.equal(adapterCalls, 0)
+  assert.equal(out.prompts.length, 1)
+  assert.equal(out.prompts[0].reviewNote, undefined)
+  assert.equal(out.replies[0].outcome.optionId, 'rej1')
+
+  // A mid-run disable (resolver now returns undefined) wins over the
+  // launch-time snapshot: the reviewer is not consulted.
+  adapterCalls = 0
+  out = await run({ configBody: null, resolveGoReview: () => undefined })
+  assert.equal(adapterCalls, 0)
+  assert.equal(out.prompts.length, 1)
+  assert.equal(out.replies[0].outcome.optionId, 'rej1')
 })
