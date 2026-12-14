@@ -150,12 +150,13 @@ async function mockCodex(t) {
   writeFileSync(binary, `#!${process.execPath}
     const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}))
     require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
-      const {id,method} = JSON.parse(line)
+      const {id,method,params} = JSON.parse(line)
       if(id == null) return
       if(method === 'thread/start') return send({id,result:{thread:{id:'mock'}}})
       if(method !== 'turn/start') return send({id,result:{}})
+      const doneMarker = (params.input[0].text.match(/MANTA_DONE_[0-9a-f-]+ /) || [''])[0]
       send({id,result:{turn:{id:'turn'}}})
-      send({method:'item/completed',params:{item:{id:'item',type:'agentMessage',text:'fixture'}}})
+      send({method:'item/completed',params:{item:{id:'item',type:'agentMessage',text:'fixture\n' + doneMarker + JSON.stringify({outcome:'succeeded',summary:'fixture'})}})
       send({method:'turn/completed',params:{turn:{id:'turn',status:'completed'}}})
     })
   `, { mode: 0o755 })

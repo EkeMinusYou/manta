@@ -1,5 +1,6 @@
 import { canConsumeLineageApproval, integrationSpecSha, shouldMintLineageApproval } from './integration-authorization'
 import { testPublicKey } from './integration-tests'
+import { judgeWorkerReport, workerDoneReportExcerpt } from './worker-done'
 import { goWorkspace } from './opencode-workspace'
 import { goRecordMode, goToolOnce, goWorkspaceToolOnce } from './opencode-permission'
 import { ensureWorktreeSetup } from './worktree-setup'
@@ -2542,6 +2543,12 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
           if (!sessionId || params['sessionId'] !== sessionId) return
           // Commentary before a tool invocation isn't the final report.
           if (update['sessionUpdate'] === 'tool_call') reportStart = text.length
+        } else if (update['sessionUpdate'] === 'tool_call') {
+          // Same final-report slicing for agy: only the text after
+          // the last tool invocation is judged as the report, so
+          // pre-tool commentary cannot make a marker-only or
+          // start-only ending look substantive (#147 follow-up).
+          reportStart = text.length
         }
         // A live session update (message chunk, tool call/progress)
         // is worker activity; the load replay above never reaches here.
@@ -2693,21 +2700,24 @@ async function runAcpOnce(opts: RunOptions): Promise<string> {
       isRecord(prompted) && typeof prompted['stopReason'] === 'string'
         ? prompted['stopReason']
         : null
-    if (go) {
-      if (stopReason !== 'end_turn') throw new WorkerFailure(goErrorMessage(), { kind: 'unknown' })
-      const report = text.slice(reportStart).trim()
-      if (!report || goWorkerPreamble(report, opts.brief)) {
-        throw new WorkerFailure(t('OpenCode Go が作業結果を報告せずに終了しました。作業状況を確認してから再開してください。'), { kind: 'unknown' })
-      }
+    if (go && stopReason !== 'end_turn') {
+      throw new WorkerFailure(goErrorMessage(), { kind: 'unknown' })
     }
     if (stopReason === 'refusal') {
       throw new WorkerFailure('Antigravity refused the task.', { kind: 'unknown' })
     }
-    if (!go && isAgyFailureNotice(text)) {
-      const classified = classifyAgyNotice(text)
+    // The final report is the text after the last tool invocation
+    // (#147 follow-up): an empty or start-announcement-only ending
+    // is returned as-is and the provider-common settle judgement
+    // records it incomplete with its reason and text preserved,
+    // instead of this runner throwing it away here. Provider
+    // errors and stops above keep their existing classifications.
+    const report = text.slice(reportStart)
+    if (!go && isAgyFailureNotice(report)) {
+      const classified = classifyAgyNotice(report)
       throw new WorkerFailure(classified.message, classified.failure)
     }
-    return text
+    return report
   } catch (err) {
     if (err instanceof WorkerFailure) throw err
     if (opts.control.interrupted) {
@@ -2752,7 +2762,14 @@ export function workerBriefText(
   record: DispatchRecord,
   brief: string,
   commitInstruction?: string,
-  pullRequestInstruction?: string
+  pullRequestInstruction?: string,
+  /**
+   * This task's explicit completion-report marker (#147), minted by
+   * the host per task. Callers that will judge the run supply it so
+   * the judgement reads the same marker the brief asked for; absent
+   * (direct brief reads in tests), one is minted for the text.
+   */
+  doneMarker?: string
 ): string {
   const depth = worker.depth ?? 1
   const maxDepth = workerLimits(bot).depth
@@ -2781,10 +2798,20 @@ export function workerBriefText(
         'Delegate only independent work. Helper reports go to the bot in Home. Report outstanding helper IDs and end your turn instead of polling when only helpers remain.'
     )
   }
+  const completionMarker = doneMarker ?? 'MANTA_DONE_' + randomUUID() + ' '
   lines.push(
     'For helper or decision details use `manta skills get manta-orchestration --reference follow-up` if available. The current brief and host limits still apply.',
     'Do not end this turn with only an announcement that you are starting or about to check something. Keep working in this same turn until the task is done, blocked on a specific decision or approval, stopped by a concrete failure, or waiting only on helpers you have reported; a progress announcement is not a final answer. Report that result, blocker, or failure as your final answer, then finish the turn.',
     'Your final answer goes to Manta automatically. Finish the turn after reporting. Do not poll for a receipt or another brief.',
+    'Completion report: ending your turn is not by itself completion. End your final answer with this task\'s explicit completion-report line, exactly as shown: ' +
+      completionMarker + '{"outcome":"succeeded","summary":"<short summary>"}' +
+      (commitInstruction
+        ? ' Put that line last, immediately before the MANTA_COMMIT host-commit line below when you request one (that line stays last). '
+        : ' Put that line last. ') +
+      'Use outcome "succeeded" only when the task work is finished — finished work is succeeded even when the results are bad (for example tests found bugs), with the problems listed in your report above the line. ' +
+      'Use "failed" when you could not finish the task, and say what remains above the line. ' +
+      'Use "question" when you end only to ask a question the bot or owner must answer, including ending because a gate or decision is outstanding; waiting only on helpers you have reported is a finished report for this task. ' +
+      'Without that line, with an empty report, or with a report that only announces starting work, Manta records the task as incomplete instead of done and preserves your text for Home to judge. A short report is fine: a one-word result plus the line above is a complete report.',
     `Use a gate only for a missing decision by the bot or owner. Never repeat an answered question or duplicate an approval. To park a decision, run ` +
       `\`manta orchestration gate-create --worker ${worker.id} --question "<the decision>"\` — ` +
       'the answer will reach this task directly or in a continuation. If blocked, report the gate and end this turn without polling.',
@@ -4999,6 +5026,12 @@ export class WorkerManager {
       const confirm = () => {
         for (const gate of decisions) this.receipt(gate, record.id, true)
       }
+      // This task's explicit completion-report marker (#147): minted
+      // here so the brief below asks for the exact line the settle
+      // judgement after the run will look for. Host-only tasks
+      // (integration, diff handoff) never run an agent and never
+      // read it.
+      const doneMarker = 'MANTA_DONE_' + randomUUID() + ' '
       const runAgent = () => runWorkerOnce({
         brief,
         goWorkspaceBase,
@@ -5031,7 +5064,7 @@ export class WorkerManager {
         },
         cwd: record.workdir,
         projectEnv,
-        task: workerBriefText(bot, worker, record, brief, ticket?.instruction, prInstruction),
+        task: workerBriefText(bot, worker, record, brief, ticket?.instruction, prInstruction, doneMarker),
         botName: bot.name,
         cliEnv: botCliEnv(bot),
         taskId: record.id,
@@ -5067,6 +5100,7 @@ export class WorkerManager {
         control.coordinator = ''
       })
       let text: string
+      let agentRun = false
       if (integration && scope) {
         const { receipt, expires } = integration
         const projectSecrets = JSON.stringify(project.secrets)
@@ -5128,6 +5162,7 @@ export class WorkerManager {
           ' ' + handed.sourceSha + ' (base ' + handed.base + ')\n' + handed.files.join('\n')
       } else {
         text = await runAgent()
+        agentRun = true
       }
       if (control.interrupted) {
         // The run returned text after its interrupt landed (a graceful
@@ -5138,6 +5173,49 @@ export class WorkerManager {
         )
       }
       if (def.agent !== 'codex') confirm()
+      if (agentRun) {
+        // The explicit completion report (#147), judged provider-
+        // commonly before anything settles done: a turn ending is
+        // not completion. Only a valid marker line declaring
+        // `succeeded` over a substantive report body settles done;
+        // `failed`/`question` markers and every missing, malformed,
+        // empty, or start-announcement-only report settle as a
+        // named incomplete failure below, with the worker's text
+        // preserved on the record for Home. The marker line is
+        // stripped before the host-commit ticket reads its own
+        // closing line, so an incomplete report never commits.
+        // Interruptions were handled above and stay interruptions.
+        const commitMarker = ticket
+          ? (ticket.instruction.match(/MANTA_COMMIT_[0-9a-f-]+ /) || [''])[0] || undefined
+          : undefined
+        const judged = judgeWorkerReport(text, doneMarker,
+          body => goWorkerPreamble(body, brief), commitMarker)
+        if (judged.kind !== 'succeeded') {
+          if (judged.body) {
+            if (judged.body.length <= RESULT_INLINE_CAP) {
+              record.result = judged.body
+            } else {
+              const file = resultPath(bot.name, record.id)
+              writeFileSync(file, judged.body + '\n')
+              record.resultFile = file
+            }
+          }
+          const excerpt = workerDoneReportExcerpt(judged.body)
+          throw new WorkerFailure(
+            excerpt && !judged.reason?.includes(excerpt)
+              ? judged.reason + '\n' + excerpt
+              : judged.reason ?? 'The worker ended without an explicit completion report.',
+            { kind: 'unknown' }
+          )
+        }
+        // Only a succeeded judgement reaches here: hand the ticket
+        // the report body with its genuine host-commit line last,
+        // in the instructed order (the judgement already removed
+        // every control line from the body itself).
+        text = judged.hostCommitLine
+          ? judged.body + '\n' + judged.hostCommitLine
+          : judged.body
+      }
       const result = ticket ? (await ticket.finish(text, active)).trim() : text.trim()
       record.status = 'done'
       // Stamp the actual provider-context outcome (#116) before the
