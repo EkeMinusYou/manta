@@ -90,7 +90,7 @@ final class CodexTurn {
         }
         let wire = self.wire
         let objectText = (try? wireString(params)) ?? ""
-        let detail = String(objectText.prefix(6_000))
+        let detail = objectText
         switch method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
             let offered = params["availableDecisions"] as? [String] ?? ["accept", "acceptForSession", "decline", "cancel"]

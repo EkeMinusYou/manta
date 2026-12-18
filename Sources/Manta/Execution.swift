@@ -3,7 +3,7 @@ import Foundation
 extension Store {
   func send() {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, let bot, !busy else { return }
+    guard !text.isEmpty, let bot, !busy || !selectedProjects.isEmpty else { return }
     if sourceMessageID != nil { restoreRecent() }
     let destinations = projects.filter { selectedProjects.contains($0.path) }
     if destinations.isEmpty {
@@ -83,8 +83,11 @@ extension Store {
       let turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session)
       if let i = index(job) {
         library.jobs[i].status = "準備中"
+        library.jobs[i].startedAt = Date()
+        library.jobs[i].finishedAt = nil
       } else {
         library.jobs.insert(job, at: 0)
+        library.jobs[0].startedAt = Date()
       }
       log(job.id, next ?? job.prompt)
       turns[job.id] = turn
@@ -155,11 +158,13 @@ extension Store {
     switch event {
     case .session(let id):
       turns[key]?.session = id
+      turns[key]?.activity = "応答を待っています…"
       if let i = library.jobs.firstIndex(where: { $0.id == key }) { library.jobs[i].session = id }
     case .tool(let action):
       turns[key]?.activity = action
       if turn.jobID != nil { log(key, action) }
     case .text(let text):
+      if turn.output.isEmpty && turn.jobID != nil { log(key, "") }
       turns[key]?.output += text
       if let i = library.jobs.firstIndex(where: { $0.id == key }) {
         library.jobs[i].log = String((library.jobs[i].log + text).suffix(60000))
@@ -209,8 +214,9 @@ extension Store {
     if let i = library.jobs.firstIndex(where: { $0.id == turn.jobID }) {
       let status = turn.cancelled ? "中断" : (failure == nil ? "完了" : "失敗")
       library.jobs[i].status = status
+      library.jobs[i].finishedAt = Date()
       if let failure { log(key, failure) }
-      let result = failure ?? turn.output
+      let result = turn.cancelled ? "作業を中断しました。" : (failure ?? turn.output)
       if let scheduled = turn.scheduled {
         report(scheduled, result: library.jobs[i].project.name + " · " + status + "\n" + result.prefix(3000))
       }

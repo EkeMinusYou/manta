@@ -61,6 +61,8 @@ struct Job: Identifiable, Codable {
   var choice: Choice
   var prompt: String
   var status = "準備中"
+  var startedAt: Date?
+  var finishedAt: Date?
   var log = ""
   var queued: [String] = []
   var path: String?

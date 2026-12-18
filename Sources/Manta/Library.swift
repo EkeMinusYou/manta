@@ -44,6 +44,10 @@ struct Library: Codable {
       }
       for i in library.jobs.indices where library.jobs[i].active {
         library.jobs[i].status = "中断"
+        if !library.jobs[i].queued.isEmpty {
+          library.jobs[i].log += "\n保留していた追加指示は未実行です。"
+          library.jobs[i].queued = []
+        }
         library.jobs[i].log += "\nアプリ終了により中断しました。"
       }
       return library

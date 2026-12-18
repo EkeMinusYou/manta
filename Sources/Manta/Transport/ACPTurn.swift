@@ -152,7 +152,7 @@ final class ACPTurn {
         let title = str(tool["title"])
         let detail = tool["rawInput"].flatMap { try? wireString(dict($0)) } ?? ""
         let approval = WireApproval()
-        emit(.approval(title + "\n" + String(detail.prefix(6_000)), options.map { str($0["name"]) }, { index in
+        emit(.approval(title + "\n" + detail, options.map { str($0["name"]) }, { index in
             approval.reply {
                 var outcome = ["outcome": "cancelled"]
                 if let index, options.indices.contains(index) {

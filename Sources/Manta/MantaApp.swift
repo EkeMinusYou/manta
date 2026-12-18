@@ -9,7 +9,7 @@ struct MantaApp: App {
   var body: some Scene {
     Window("Manta", id: "manta") {
       ContentView()
-        .frame(minWidth: 960, minHeight: 630)
+        .frame(minWidth: 860, minHeight: 600)
         .sheet(isPresented: $store.settingsOpen) { SettingsView().modifier(ErrorAlert()) }
         .sheet(isPresented: $store.newBotOpen) { NewBotView().modifier(ErrorAlert()) }
         .modifier(ErrorAlert())
@@ -21,7 +21,7 @@ struct MantaApp: App {
     .defaultSize(width: 1280, height: 820)
     .commands {
       CommandGroup(replacing: .appSettings) {
-        Button("設定…") { store.settingsOpen = true }.keyboardShortcut(",")
+        Button("設定…") { store.openSettings() }.keyboardShortcut(",")
       }
     }
   }

@@ -1,0 +1,121 @@
+import SwiftUI
+
+struct MessageBody: View {
+  let text: String
+
+  enum Block: Equatable {
+    case text(String)
+    case heading(String)
+    case code(String, String)
+  }
+
+  static func blocks(_ text: String) -> [Block] {
+    var result: [Block] = []
+    var lines: [String] = []
+    var fence: String?
+    var language = ""
+    func flush() {
+      let value = lines.joined(separator: "\n")
+      lines.removeAll(keepingCapacity: true)
+      if fence != nil {
+        result.append(.code(language, value))
+      } else if !value.isEmpty {
+        result.append(.text(value))
+      }
+    }
+    for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if let marker = fence {
+        if trimmed.hasPrefix(marker)
+          && trimmed.dropFirst(marker.count).allSatisfy({ $0 == marker.first })
+        {
+          flush()
+          fence = nil
+        } else {
+          lines.append(line)
+        }
+      } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        flush()
+        let marker = String(trimmed.prefix { $0 == trimmed.first })
+        language = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+        fence = marker
+      } else if trimmed.isEmpty {
+        flush()
+      } else if let space = line.firstIndex(of: " "), (1...6).contains(line[..<space].count),
+        line[..<space].allSatisfy({ $0 == "#" })
+      {
+        flush()
+        result.append(.heading(String(line[line.index(after: space)...])))
+      } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+        lines.append("•  " + line.dropFirst(2))
+      } else {
+        lines.append(line)
+      }
+    }
+    flush()
+    return result
+  }
+
+  private func inline(_ text: String) -> Text {
+    let string = try? AttributedString(
+      markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    return Text(string ?? AttributedString(text))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 11) {
+      ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
+        switch block {
+        case .heading(let value):
+          inline(value).font(.system(size: 16, weight: .semibold))
+        case .text(let value):
+          inline(value).fixedSize(horizontal: false, vertical: true)
+        case .code(let language, let value):
+          VStack(spacing: 0) {
+            HStack {
+              Text(language.isEmpty ? "コード" : language).font(.caption).foregroundStyle(
+                Color.mantaMuted)
+              Spacer()
+              CopyButton(value: value)
+            }.padding(.horizontal, 10).padding(.vertical, 5)
+            Hairline()
+            ScrollView(.horizontal) {
+              Text(verbatim: value).font(.system(size: 13, design: .monospaced)).fixedSize()
+                .padding(12)
+            }
+          }.background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
+        }
+      }
+    }
+    .lineSpacing(5)
+    .textSelection(.enabled)
+    .environment(
+      \.openURL,
+      OpenURLAction { url in
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+      })
+  }
+}
+
+struct CopyButton: View {
+  let value: String
+  @State private var copied = false
+  var body: some View {
+    Button {
+      NSPasteboard.general.clearContents()
+      copied = NSPasteboard.general.setString(value, forType: .string)
+    } label: {
+      Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        .font(.system(size: 12)).frame(width: 22, height: 22).contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .foregroundStyle(copied ? Color.mantaAccent : Color.mantaMuted)
+    .accessibilityLabel(copied ? "コピーしました" : "コピー")
+    .help(copied ? "コピーしました" : "コピー")
+    .task(id: copied) {
+      guard copied else { return }
+      try? await Task.sleep(for: .seconds(1.6))
+      copied = false
+    }
+  }
+}

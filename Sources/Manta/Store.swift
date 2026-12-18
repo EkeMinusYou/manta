@@ -9,9 +9,10 @@ final class Store: ObservableObject {
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
-      drafts[oldValue] = draft
-      draft = drafts[selected] ?? ""
-      selectedProjects = []
+      drafts[oldValue] = (draft, selectedProjects)
+      (draft, selectedProjects) = drafts[selected] ?? ("", [])
+      selectedProjects.formIntersection(projects.map(\.id))
+      unread.remove(selected)
       messages = []
       soul = ""
       memory = ""
@@ -27,11 +28,16 @@ final class Store: ObservableObject {
   @Published var memory = ""
   @Published var error: String?
   @Published var settingsOpen = false
+  @Published var settingsPage = SettingsPage.bot
+  @Published var focusedApprovalID: UUID?
   @Published var newBotOpen = false
+  @Published var hasEarlier = false
+  @Published var latest = [String: String]()
+  @Published var unread = Set<String>()
   @Published var sourceMessageID: String?
   @Published var turns = [String: Turn]()
   var scheduledResults = [String: [String]]()
-  private var drafts = [String: String]()
+  private var drafts = [String: (String, Set<String>)]()
   private var histories = [String: History]()
   private var readable = true
   var bots: [Bot] { library.bots }
@@ -40,6 +46,9 @@ final class Store: ObservableObject {
   var bot: Bot? { bots.first { $0.id == selected } }
   var jobs: [Job] { library.jobs.filter { $0.botID == selected } }
   var approvals: [Approval] { pending.filter { $0.botID == selected } }
+  var focusedApproval: Approval? {
+    approvals.first { $0.id == focusedApprovalID } ?? approvals.first
+  }
   var pendingByBot: [String: Int] {
     Dictionary(grouping: pending, by: { $0.botID }).mapValues { $0.count }
   }
@@ -87,21 +96,34 @@ final class Store: ObservableObject {
     return h
   }
 
-  func addBot(_ name: String) {
+  func openSettings(_ page: SettingsPage = .bot) {
+    settingsPage = page
+    settingsOpen = true
+  }
+
+  func addBot(_ name: String, accountID: String = "") {
     attempt {
       let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !clean.isEmpty else { throw MantaError("名前を入力してください。") }
       let id = UUID().uuidString.lowercased()
-      let bot = Bot(id: id, name: clean)
+      var bot = Bot(id: id, name: clean)
+      if !accountID.isEmpty {
+        guard accounts.contains(where: { $0.id == accountID }) else {
+          throw MantaError("登録済みのアカウントを選んでください。")
+        }
+        bot.allowed = [accountID]
+        bot.main = Choice(accountID: accountID)
+      }
       try FileManager.default.createDirectory(
         at: folder(id), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       try "あなたは\(clean)です。ユーザーの依頼に日本語で応えます。".write(
         to: folder(id).appendingPathComponent("SOUL.md"), atomically: true, encoding: .utf8)
-      library.bots.append(bot)
-      save()
+      var updated = library
+      updated.bots.append(bot)
+      try updated.save(home)
+      library = updated
       selected = id
       newBotOpen = false
-      settingsOpen = true
     }
   }
 
@@ -116,10 +138,14 @@ final class Store: ObservableObject {
       return
     }
     let old = bots[index]
+    guard !updated.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      error = "Bot の名前を入力してください。"
+      return
+    }
     if old.worker != updated.worker || old.main != updated.main || old.allowed != updated.allowed {
       for item in pending where item.botID == old.id && item.proposal != nil { answer(item, nil) }
     }
-    if old.main != updated.main || old.allowed != updated.allowed {
+    if old.name != updated.name || old.main != updated.main || old.allowed != updated.allowed {
       cancel(old.id)
       library.sessions.removeValue(forKey: old.id)
     }
@@ -134,7 +160,7 @@ final class Store: ObservableObject {
   func addAccount(_ account: Account) {
     attempt {
       let dir = home.appendingPathComponent("accounts/\(account.id)")
-      guard Library.valid(account.name), !FileManager.default.fileExists(atPath: dir.path),
+      guard Library.valid(account.name), account.name.first != "-", account.name.first != "_", !FileManager.default.fileExists(atPath: dir.path),
         !accounts.contains(where: { $0.id.lowercased() == account.id.lowercased() })
       else {
         throw MantaError("未使用の英数字・ハイフン・アンダースコアでアカウント名を指定してください。")
@@ -171,26 +197,40 @@ final class Store: ObservableObject {
   }
 
   func loadMore() {
-    attempt { messages = try history(selected).recent(limit: messages.count + 80) }
+    loadRecent(limit: messages.count + 80)
   }
   func restoreRecent() {
     sourceMessageID = nil
-    if bot != nil { attempt { messages = try history(selected).recent(limit: 80) } }
+    hasEarlier = false
+    if bot != nil { loadRecent(limit: 80) }
+  }
+  private func loadRecent(limit: Int) {
+    attempt {
+      let entries = try history(selected).recent(limit: limit + 1)
+      hasEarlier = entries.count > limit
+      messages = Array(entries.suffix(limit))
+      latest[selected] = entries.last.map { String($0.text.prefix(120)) }
+    }
   }
   func search(_ query: String) -> [Message] {
     do { return try history(selected).search(query) } catch { return [] }
   }
   func reveal(_ messageID: String) {
     attempt {
-      messages = try history(selected).through(messageID)
+      let around = try history(selected).through(messageID)
+      guard !around.isEmpty else { throw MantaError("元の発言が見つかりません。") }
+      messages = around
       sourceMessageID = messageID
     }
   }
   func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws {
     let message = Message(role: role, text: text, sourceID: source)
     try history(id).append(message)
+    latest[id] = String(text.prefix(120))
     if selected == id {
       if sourceMessageID == nil { messages.append(message) }
+    } else {
+      unread.insert(id)
     }
   }
   func refreshNotes() {

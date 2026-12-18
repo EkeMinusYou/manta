@@ -1,105 +1,144 @@
 import SwiftUI
 
+enum DetailTab: String, CaseIterable, Identifiable {
+  case work = "作業"
+  case memory = "記憶"
+  case automation = "自動化"
+  var id: Self { self }
+  var icon: String {
+    switch self {
+    case .work: "square.stack.3d.up"
+    case .memory: "book"
+    case .automation: "calendar.badge.clock"
+    }
+  }
+}
+
 @MainActor
 struct ContentView: View {
   @EnvironmentObject private var store: Store
   @State private var sidebarVisible = true
-  @State private var detailVisible = true
-  @State private var detail = DetailTab.work
+  @State var detail: DetailTab?
   @State private var searching = false
+  @State private var hideAutomaticWork = false
+
+  private var running: Int { store.jobs.filter(\.active).count }
 
   var body: some View {
-    HStack(spacing: 0) {
-      if sidebarVisible {
-        sidebar
-          .frame(width: 230)
-        Divider()
-      }
-      VStack(spacing: 0) {
-        header
-        Divider()
-        if let bot = store.bot {
-          ConversationTimeline(
-            bot: bot,
-            showWork: {
-              detail = .work
-              detailVisible = true
-            })
-          ConversationComposer(bot: bot)
-        } else {
-          ContentUnavailableView {
-            Label("Bot がありません", systemImage: "face.smiling")
-          } description: {
-            Text("最初の Bot を作成して会話を始めましょう。")
-          } actions: {
-            Button("Bot を作成") { store.newBotOpen = true }
-              .buttonStyle(.borderedProminent)
+    GeometryReader { geometry in
+      let compact = geometry.size.width < 1050
+      let showSidebar = sidebarVisible && !(compact && detail != nil)
+      HStack(spacing: 0) {
+        if showSidebar {
+          sidebar.frame(width: compact ? 208 : 232)
+          Hairline(vertical: true)
+        }
+        VStack(spacing: 0) {
+          header(showSidebar: showSidebar, compact: compact)
+          Hairline()
+          if let bot = store.bot {
+            if bot.main.accountID.isEmpty && store.messages.isEmpty {
+              setup(bot)
+            } else {
+              ConversationTimeline(bot: bot, showWork: { detail = .work })
+                .id(bot.id)
+              if let approval = store.focusedApproval {
+                ApprovalPanel(item: approval)
+                  .id(approval.id)
+                  .frame(maxHeight: geometry.size.height * 0.38)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              if bot.main.accountID.isEmpty {
+                Button("会話用のアカウントを設定") { store.openSettings() }
+                  .buttonStyle(ActionStyle(primary: true)).padding(.bottom, 20)
+              } else {
+                ConversationComposer(bot: bot)
+              }
+            }
+          } else {
+            setup(nil)
           }
-          .frame(maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity)
+        .background(Color.mantaSurface)
+        if let detail, let bot = store.bot {
+          Hairline(vertical: true)
+          detailPanel(detail, bot)
+            .frame(width: compact ? 304 : 336)
         }
       }
-      .frame(minWidth: 450, maxWidth: .infinity)
-      .background(Color(nsColor: .textBackgroundColor))
-      if detailVisible, let bot = store.bot {
-        Divider()
-        detailPanel(bot)
-          .frame(width: 326)
-      }
     }
-    .frame(minWidth: 1010, minHeight: 560)
     .tint(.mantaAccent)
-    .sheet(isPresented: $searching) {
-      TimelineSearch()
-    }
+    .sheet(isPresented: $searching) { TimelineSearch() }
+    .onAppear { if running > 0 && detail == nil { detail = .work } }
     .onChange(of: store.selected) {
-      detail = .work
+      hideAutomaticWork = false
+      detail = running > 0 ? .work : nil
+    }
+    .onChange(of: running) { before, now in
+      if now == 0 { hideAutomaticWork = false }
+      if before == 0 && now > 0 && detail == nil && !hideAutomaticWork { detail = .work }
     }
   }
 
+  private func setup(_ bot: Bot?) -> some View {
+    VStack(spacing: 16) {
+      BotAvatar(size: 66)
+      Text(bot == nil ? "最初の Bot を作成" : "会話用のアカウントを選択")
+        .font(.system(size: 23, weight: .bold))
+      Text(bot == nil ? "話題が変わっても、これまでの会話と記憶を引き継ぎます。" : "この Bot が使えるアカウントを設定すると、会話や作業を始められます。")
+        .multilineTextAlignment(.center).foregroundStyle(Color.mantaMuted)
+        .frame(maxWidth: 360)
+      Button(bot == nil ? "Bot を作成" : "アカウントを設定") {
+        if bot == nil { store.newBotOpen = true } else { store.openSettings() }
+      }.buttonStyle(ActionStyle(primary: true))
+    }
+    .padding(24)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
   private var sidebar: some View {
-    VStack(alignment: .leading, spacing: 16) {
+    VStack(spacing: 14) {
       HStack {
-        Text("Manta").font(.title.bold())
         Spacer()
         Button {
-          sidebarVisible.toggle()
+          sidebarVisible = false
         } label: {
           Image(systemName: "sidebar.left")
         }
-        .buttonStyle(.borderless)
-        .help("サイドバーを隠す")
-        .accessibilityLabel("サイドバーを隠す")
-      }
-      .padding(.horizontal, 9)
-
+        .buttonStyle(PanelButton()).help("サイドバーを隠す").accessibilityLabel("サイドバーを隠す")
+      }.frame(height: 32)
+      Text("Manta").font(.system(size: 23, weight: .bold))
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 9)
       Button {
         searching = true
       } label: {
-        HStack {
-          Label("履歴を検索", systemImage: "magnifyingglass")
+        HStack(spacing: 8) {
+          Image(systemName: "magnifyingglass")
+          Text("履歴を検索")
           Spacer()
-          Text("⌘F").foregroundStyle(.secondary)
+          Text("⌘ F").font(.caption)
         }
-        .padding(8)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 11).frame(height: 35)
+        .foregroundStyle(Color.mantaMuted)
+        .background(Color.mantaMuted.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+        .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .keyboardShortcut("f", modifiers: .command)
       .disabled(store.bot == nil)
-
       HStack {
-        Text("Bot").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        Text("Bot 一覧").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.mantaMuted)
         Spacer()
         Button {
           store.newBotOpen = true
         } label: {
           Image(systemName: "plus")
         }
-        .buttonStyle(.borderless)
-        .help("Bot を追加")
-        .accessibilityLabel("Bot を追加")
+        .keyboardShortcut("n", modifiers: .command)
+        .buttonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
       }
-      .padding(.horizontal, 9)
-
+      .padding(.leading, 9).padding(.bottom, -10)
       ScrollView {
         LazyVStack(spacing: 4) {
           ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
@@ -108,189 +147,156 @@ struct ContentView: View {
         }
       }
       Spacer(minLength: 0)
-      Divider()
+      Hairline()
       Button {
-        store.settingsOpen = true
+        store.openSettings()
       } label: {
         HStack {
           Label("設定", systemImage: "gearshape")
           Spacer()
-          Image(systemName: "chevron.right")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+          Text("⌘ ,").font(.caption).foregroundStyle(Color.mantaMuted)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-      }
-      .buttonStyle(.plain)
+        .padding(9).contentShape(Rectangle())
+      }.buttonStyle(.plain)
     }
     .padding(12)
-    .padding(.top, 24)
     .background(Color.mantaSidebar)
   }
 
   private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
     let selected = bot.id == store.selected
     let count = store.pendingByBot[bot.id, default: 0]
+    let jobs = store.library.jobs.filter { $0.botID == bot.id && $0.active }.count
+    let status: String = {
+      if count > 0 { return "確認待ち \(count) 件" }
+      if store.turns[bot.id] != nil { return "応答中…" }
+      if jobs > 0 { return "\(jobs) 件の作業を実行中" }
+      if bot.main.accountID.isEmpty { return "アカウントを設定" }
+      return store.latest[bot.id]?.replacingOccurrences(of: "\n", with: " ") ?? "会話を開く"
+    }()
     return Button {
       store.selected = bot.id
     } label: {
-      HStack(spacing: 10) {
-        BotAvatar(size: 35, colorIndex: colorIndex)
-        VStack(alignment: .leading, spacing: 3) {
-          Text(bot.name).font(.callout.weight(.semibold)).lineLimit(1)
-          Text(accountName(for: bot))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+      HStack(spacing: 11) {
+        BotAvatar(size: 38, colorIndex: colorIndex)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(bot.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+          Text(status).font(.system(size: 12))
+            .foregroundStyle(count > 0 ? Color.mantaWarning : Color.mantaMuted).lineLimit(1)
         }
         Spacer(minLength: 0)
-        if count > 0 {
-          Text(count, format: .number)
-            .font(.caption.bold())
-            .padding(5)
-            .foregroundStyle(.orange)
-            .background(.orange.opacity(0.12), in: Circle())
-            .accessibilityLabel("承認待ち \(count) 件")
+        if count > 0 || store.unread.contains(bot.id) || jobs > 0 {
+          Circle().fill(count > 0 ? Color.mantaWarning : .mantaAccent).frame(width: 7, height: 7)
         }
       }
-      .padding(9)
-      .background {
-        if selected {
-          RoundedRectangle(cornerRadius: 10).fill(Color.mantaAccent.opacity(0.15))
-        }
-      }
+      .padding(10)
+      .background(selected ? Color.mantaSelected : .clear, in: RoundedRectangle(cornerRadius: 11))
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .accessibilityAddTraits(selected ? .isSelected : [])
+    .contextMenu {
+      Button("Bot の設定…") {
+        store.selected = bot.id
+        store.openSettings()
+      }
+      Button("履歴を検索…") {
+        store.selected = bot.id
+        searching = true
+      }
+    }
   }
 
-  private var header: some View {
-    HStack(spacing: 12) {
-      if !sidebarVisible {
+  private func header(showSidebar: Bool, compact: Bool) -> some View {
+    HStack(spacing: 7) {
+      if !showSidebar {
         Button {
+          if compact { detail = nil }
           sidebarVisible = true
         } label: {
           Image(systemName: "sidebar.left")
         }
-        .buttonStyle(.borderless)
-        .help("サイドバーを表示")
-        .accessibilityLabel("サイドバーを表示")
+        .buttonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
       }
       if let bot = store.bot {
-        BotAvatar(size: 34, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
-        VStack(alignment: .leading, spacing: 3) {
-          Text(bot.name).font(.headline)
-          Text(accountName(for: bot))
-            .font(.caption).foregroundStyle(.secondary)
+        Button {
+          store.openSettings()
+        } label: {
+          HStack(spacing: 10) {
+            if showSidebar || !compact {
+              BotAvatar(size: 36, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+              HStack(spacing: 5) {
+                Text(bot.name).font(.system(size: 16, weight: .semibold))
+                Image(systemName: "chevron.down").font(.caption).foregroundStyle(Color.mantaMuted)
+              }
+              Text(store.accounts.first { $0.id == bot.main.accountID }?.label ?? "アカウント未設定")
+                .font(.system(size: 12)).foregroundStyle(Color.mantaMuted)
+            }.lineLimit(1)
+          }.contentShape(Rectangle())
         }
-      } else {
-        Text("Manta").font(.headline)
+        .buttonStyle(.plain).help("Bot の設定")
       }
-      Spacer()
-      Button {
-        searching = true
-      } label: {
-        Image(systemName: "magnifyingglass")
+      Spacer(minLength: 4)
+      if !showSidebar {
+        Button {
+          searching = true
+        } label: {
+          Image(systemName: "magnifyingglass")
+        }
+        .keyboardShortcut("f", modifiers: .command).disabled(store.bot == nil)
+        .buttonStyle(PanelButton()).help("履歴を検索").accessibilityLabel("履歴を検索")
       }
-      .buttonStyle(.borderless)
-      .keyboardShortcut("f", modifiers: .command)
-      .help("この Bot の履歴を検索")
-      .accessibilityLabel("この Bot の履歴を検索")
-      Button {
-        detailVisible.toggle()
-      } label: {
-        Image(systemName: "sidebar.right")
-          .foregroundStyle(detailVisible ? Color.mantaAccent : .secondary)
-      }
-      .buttonStyle(.borderless)
-      .help(detailVisible ? "詳細を隠す" : "詳細を表示")
-      .accessibilityLabel(detailVisible ? "詳細を隠す" : "詳細を表示")
-    }
-    .disabled(store.bot == nil && sidebarVisible)
-    .padding(.leading, sidebarVisible ? 23 : 77)
-    .padding(.trailing, 23)
-    .frame(height: 63)
-  }
-
-  private func detailPanel(_ bot: Bot) -> some View {
-    VStack(spacing: 0) {
-      Picker("詳細", selection: $detail) {
+      if store.bot != nil {
         ForEach(DetailTab.allCases) { tab in
-          Text(tab.rawValue).tag(tab)
+          Button {
+            toggle(tab)
+          } label: {
+            HStack(spacing: 5) {
+              if !compact || showSidebar { Image(systemName: tab.icon) }
+              Text(tab.rawValue)
+              if tab == .work && running > 0 { Text("\(running)").monospacedDigit() }
+            }.padding(.horizontal, 4).fixedSize()
+          }.buttonStyle(PanelButton(selected: detail == tab))
+            .accessibilityAddTraits(detail == tab ? .isSelected : [])
         }
       }
-      .labelsHidden()
-      .pickerStyle(.segmented)
-      .padding(.horizontal, 16)
-      .frame(height: 63)
-      Divider()
-      Group {
-        switch detail {
-        case .work:
-          WorkerPanel()
-        case .memory:
-          MemoryPanel(bot: bot)
-        case .automation:
-          AutomationPanel(scheduler: store.scheduler, botID: bot.id)
-        }
-      }
-      .id(bot.id)
-      .frame(maxHeight: .infinity, alignment: .top)
     }
-    .background(Color.mantaInspector)
+    .padding(.leading, showSidebar ? 22 : 78).padding(.trailing, 14)
+    .frame(height: 64)
   }
 
-  private func accountName(for bot: Bot) -> String {
-    store.accounts.first { $0.id == bot.main.accountID }?.label ?? "アカウント未設定"
+  private func toggle(_ tab: DetailTab) {
+    if detail == tab {
+      hideAutomaticWork = running > 0
+      detail = nil
+    } else {
+      detail = tab
+    }
   }
 
-  private enum DetailTab: String, CaseIterable, Identifiable {
-    case work = "作業"
-    case memory = "記憶"
-    case automation = "自動化"
-    var id: Self { self }
+  private func detailPanel(_ tab: DetailTab, _ bot: Bot) -> some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text(tab.rawValue).font(.system(size: 18, weight: .semibold))
+        Spacer()
+        Button {
+          toggle(tab)
+        } label: {
+          Image(systemName: "xmark")
+        }
+        .buttonStyle(PanelButton()).help("パネルを閉じる").accessibilityLabel("パネルを閉じる")
+      }
+      .padding(.leading, 20).padding(.trailing, 12).frame(height: 64)
+      Hairline()
+      Group {
+        switch tab {
+        case .work: WorkerPanel()
+        case .memory: MemoryPanel(bot: bot)
+        case .automation: AutomationPanel(scheduler: store.scheduler, botID: bot.id)
+        }
+      }.id(bot.id).frame(maxHeight: .infinity, alignment: .top)
+    }.background(Color.mantaInspector)
   }
-}
-
-struct BotAvatar: View {
-  var size: CGFloat
-  var colorIndex: Int = 0
-
-  private var color: Color {
-    [Color.mantaAccent, .orange, .indigo, .blue][max(0, colorIndex) % 4]
-  }
-
-  var body: some View {
-    Image(systemName: "face.smiling.fill")
-      .font(.system(size: size * 0.51, weight: .semibold))
-      .foregroundStyle(color)
-      .frame(width: size, height: size)
-      .background(color.opacity(0.18), in: RoundedRectangle(cornerRadius: size * 0.29))
-      .accessibilityHidden(true)
-  }
-}
-
-extension Color {
-  static let mantaAccent = Color(
-    nsColor: NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        ? NSColor(srgbRed: 0.34, green: 0.80, blue: 0.73, alpha: 1)
-        : NSColor(srgbRed: 0.03, green: 0.46, blue: 0.42, alpha: 1)
-    })
-
-  static let mantaSidebar = Color(
-    nsColor: NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        ? NSColor.windowBackgroundColor
-        : NSColor(srgbRed: 0.93, green: 0.95, blue: 0.95, alpha: 1)
-    })
-
-  static let mantaInspector = Color(
-    nsColor: NSColor(name: nil) { appearance in
-      appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        ? NSColor.controlBackgroundColor
-        : NSColor(srgbRed: 0.96, green: 0.97, blue: 0.97, alpha: 1)
-    })
 }

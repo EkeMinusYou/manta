@@ -104,7 +104,7 @@ struct ClaudeTurn {
             return
         }
 
-        let detail = String(((try? wireString(input)) ?? "").prefix(6_000))
+        let detail = (try? wireString(input)) ?? ""
         let approval = WireApproval()
         emit(.approval("\(name)\n\(detail)", ["今回のみ許可", "拒否"], { index in
             approval.reply {
