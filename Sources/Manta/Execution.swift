@@ -74,7 +74,7 @@ extension Store {
 
   func dispatch(_ job: Job, next: String? = nil, scheduled: String? = nil) {
     guard turns[job.id] == nil, projects.contains(job.project) else {
-      if let scheduled { scheduler.finish(scheduled, result: "作業先を確認してください。") }
+      if let scheduled { report(scheduled, result: "作業先を確認してください。") }
       error = "作業先を確認してください。"
       return
     }
@@ -116,7 +116,7 @@ extension Store {
         } catch { finish(job.id, failure: error.localizedDescription) }
       }
     } catch {
-      if let scheduled { scheduler.finish(scheduled, result: error.localizedDescription) }
+      if let scheduled { report(scheduled, result: error.localizedDescription) }
       self.error = error.localizedDescription
     }
   }
@@ -176,23 +176,34 @@ extension Store {
 
   func answer(_ approval: Approval, _ index: Int?) {
     guard let i = pending.firstIndex(where: { $0.id == approval.id }) else { return }
-    pending.remove(at: i)
-    if let j = library.jobs.firstIndex(where: { $0.id == approval.jobID }), library.jobs[j].active {
+    let item = pending.remove(at: i)
+    if let job = item.proposal {
+      if index == 0 {
+        dispatch(job, scheduled: item.scheduled)
+      } else {
+        let result = job.project.name + (index == nil ? " · 依頼を取り消しました。" : " · 依頼を拒否しました。")
+        attempt { try record(job.botID, "system", result) }
+        if let runID = item.scheduled { report(runID, result: result) }
+      }
+      return
+    }
+    if let j = library.jobs.firstIndex(where: { $0.id == item.jobID }), library.jobs[j].active,
+      !pending.contains(where: { $0.jobID == item.jobID }) {
       library.jobs[j].status = "実行中"
     }
-    approval.reply(index)
+    item.reply?(index)
   }
   func stop() { cancel(selected) }
   func stopJob(_ id: String) { cancel(id) }
   func cancel(_ key: String) {
     turns[key]?.cancelled = true
     turns[key]?.run.cancel()
-    for item in pending where (item.jobID ?? item.botID) == key { answer(item, nil) }
+    for item in pending where item.turnKey == key { answer(item, nil) }
   }
 
   func finish(_ key: String, failure: String?) {
     guard let turn = turns.removeValue(forKey: key) else { return }
-    for item in pending where (item.jobID ?? item.botID) == key { answer(item, nil) }
+    for item in pending where item.turnKey == key { answer(item, nil) }
     let id = turn.botID
     defer { save() }
     if let i = library.jobs.firstIndex(where: { $0.id == turn.jobID }) {
@@ -201,7 +212,7 @@ extension Store {
       if let failure { log(key, failure) }
       let result = failure ?? turn.output
       if let scheduled = turn.scheduled {
-        scheduler.finish(scheduled, result: status + "\n" + result.prefix(3000))
+        report(scheduled, result: library.jobs[i].project.name + " · " + status + "\n" + result.prefix(3000))
       }
       let project = library.jobs[i].project
       attempt { try record(id, "system", "\(project.name) · \(status)\n\(result.prefix(3000))") }
@@ -253,20 +264,29 @@ extension Store {
           {
             source = candidate
           }
-          if let path = cmd.project, let task = cmd.task { propose(id, path, task, cmd) }
+          if let path = cmd.project, let task = cmd.task { propose(id, path, task, cmd, scheduled: turn.scheduled) }
         }
         if selected == id { refreshNotes() }
-        result = answer.isEmpty ? "処理が終了しました。詳細は作業状況をご確認ください。" : answer
+        let proposed = pending.contains { $0.botID == id && $0.proposal != nil }
+        result = answer.isEmpty ? (proposed ? "作業の依頼先を確認してください。" : "処理が終了しました。") : answer
         try record(id, "assistant", result, source: source)
       }
     } catch {
       result = error.localizedDescription
       self.error = result
     }
-    if let run = turn.scheduled { scheduler.finish(run, result: result) }
+    if let run = turn.scheduled { report(run, result: result) }
   }
 
-  private func propose(_ id: String, _ path: String, _ task: String, _ cmd: Directive) {
+  private func report(_ run: String, result: String) {
+    scheduledResults[run, default: []].append(result)
+    guard !pending.contains(where: { $0.scheduled == run }),
+      !turns.values.contains(where: { $0.scheduled == run }) else { return }
+    let results = scheduledResults.removeValue(forKey: run) ?? []
+    scheduler.finish(run, result: results.joined(separator: "\n\n"))
+  }
+
+  private func propose(_ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?) {
     guard let bot = bots.first(where: { $0.id == id }),
       let project = projects.first(where: { $0.path == path })
     else { return }
@@ -284,9 +304,6 @@ extension Store {
       Approval(
         botID: id, jobID: nil,
         detail: "\(path)\n\(choice.accountID) · \(choice.model) · \(choice.mode)\n\(task)",
-        options: ["ワーカーを開始", "拒否"]
-      ) { [weak self] option in
-        if option == 0 { self?.dispatch(job) }
-      })
+        options: ["ワーカーを開始", "拒否"], proposal: job, scheduled: scheduled))
   }
 }

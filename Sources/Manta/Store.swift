@@ -30,6 +30,7 @@ final class Store: ObservableObject {
   @Published var newBotOpen = false
   @Published var sourceMessageID: String?
   @Published var turns = [String: Turn]()
+  var scheduledResults = [String: [String]]()
   private var drafts = [String: String]()
   private var histories = [String: History]()
   private var readable = true
@@ -115,6 +116,9 @@ final class Store: ObservableObject {
       return
     }
     let old = bots[index]
+    if old.worker != updated.worker || old.main != updated.main || old.allowed != updated.allowed {
+      for item in pending where item.botID == old.id && item.proposal != nil { answer(item, nil) }
+    }
     if old.main != updated.main || old.allowed != updated.allowed {
       cancel(old.id)
       library.sessions.removeValue(forKey: old.id)
@@ -161,6 +165,7 @@ final class Store: ObservableObject {
       return
     }
     selectedProjects.remove(project.id)
+    for item in pending where item.proposal?.project == project { answer(item, nil) }
     library.projects.removeAll { $0 == project }
     save()
   }

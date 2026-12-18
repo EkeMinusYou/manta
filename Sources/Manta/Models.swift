@@ -73,5 +73,9 @@ struct Approval: Identifiable {
   var jobID: String?
   var detail: String
   var options: [String]
-  var reply: (Int?) -> Void
+  var proposal: Job?
+  var scheduled: String?
+  var reply: ((Int?) -> Void)?
+
+  var turnKey: String? { proposal == nil ? jobID ?? botID : nil }
 }
