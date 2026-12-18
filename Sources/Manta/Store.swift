@@ -167,10 +167,24 @@ final class Store: ObservableObject {
       else {
         throw MantaError("未使用の英数字・ハイフン・アンダースコアでアカウント名を指定してください。")
       }
+      let parent = dir.deletingLastPathComponent()
+      guard parent.resolvingSymlinksInPath().path ==
+        home.resolvingSymlinksInPath().appendingPathComponent("accounts/\(account.provider.rawValue)").path
+      else { throw MantaError("専用アカウントの保存先を確認してください。") }
       try FileManager.default.createDirectory(
-        at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      library.accounts.append(account)
-      save()
+        at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.createDirectory(
+        at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      var updated = library
+      updated.accounts.append(account)
+      do {
+        try updated.save(home)
+        library = updated
+      } catch {
+        // Only remove the empty directory created by this attempt.
+        _ = rmdir(dir.path)
+        throw error
+      }
     }
   }
 

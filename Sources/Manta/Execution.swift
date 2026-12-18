@@ -38,8 +38,11 @@ extension Store {
       try converse(turn, context: "")
       return true
     } catch {
-      if let scheduled { scheduler.finish(scheduled, result: error.localizedDescription) }
-      self.error = error.localizedDescription
+      if let scheduled {
+        notStarted(id, scheduled: scheduled, reason: error.localizedDescription)
+      } else {
+        self.error = error.localizedDescription
+      }
       return false
     }
   }
@@ -74,8 +77,7 @@ extension Store {
 
   func dispatch(_ job: Job, next: String? = nil, scheduled: String? = nil) {
     guard turns[job.id] == nil, projects.contains(job.project) else {
-      if let scheduled { report(scheduled, result: "作業先を確認してください。") }
-      error = "作業先を確認してください。"
+      notStarted(job.botID, scheduled: scheduled, reason: job.project.name + " の作業先を確認してください。")
       return
     }
     do {
@@ -119,9 +121,15 @@ extension Store {
         } catch { finish(job.id, failure: error.localizedDescription) }
       }
     } catch {
-      if let scheduled { report(scheduled, result: error.localizedDescription) }
-      self.error = error.localizedDescription
+      notStarted(job.botID, scheduled: scheduled, reason: error.localizedDescription)
     }
+  }
+
+  private func notStarted(_ id: String, scheduled: String?, reason: String) {
+    let message = "未実行 · " + reason
+    attempt { try record(id, "system", message) }
+    if let scheduled { report(scheduled, result: message) }
+    else { error = message }
   }
 
   private func launch(_ turn: Turn, choice: Choice, cwd: URL, prompt: String) throws {
@@ -258,6 +266,8 @@ extension Store {
           return
         }
         var source: String?
+        var rejected = [String]()
+        var proposed = false
         for cmd in directives {
           if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
@@ -271,12 +281,23 @@ extension Store {
           {
             source = candidate
           }
-          if let path = cmd.project, let task = cmd.task { propose(id, path, task, cmd, scheduled: turn.scheduled) }
+          if let path = cmd.project, let task = cmd.task {
+            do {
+              try propose(id, path, task, cmd, scheduled: turn.scheduled)
+              proposed = true
+            } catch { rejected.append("未実行 · " + error.localizedDescription) }
+          }
         }
         if selected == id { refreshNotes() }
-        let proposed = pending.contains { $0.botID == id && $0.proposal != nil }
-        result = answer.isEmpty ? (proposed ? "作業の依頼先を確認してください。" : "処理が終了しました。") : answer
-        try record(id, "assistant", result, source: source)
+        result = answer
+        if result.isEmpty && proposed { result = "作業の依頼先を確認してください。" }
+        if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
+        if !result.isEmpty { try record(id, "assistant", result, source: source) }
+        if !rejected.isEmpty {
+          let message = rejected.joined(separator: "\n")
+          try record(id, "system", message)
+          result = [message, result].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
       }
     } catch {
       result = error.localizedDescription
@@ -293,10 +314,10 @@ extension Store {
     scheduler.finish(run, result: results.joined(separator: "\n\n"))
   }
 
-  private func propose(_ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?) {
+  private func propose(_ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?) throws {
     guard let bot = bots.first(where: { $0.id == id }),
       let project = projects.first(where: { $0.path == path })
-    else { return }
+    else { throw MantaError("作業先が登録されていません。\(path)") }
     var choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
     if let account = cmd.account, account != choice.accountID {
       choice = Choice(accountID: account)
@@ -304,8 +325,7 @@ extension Store {
     if let model = cmd.model { choice.model = model }
     let job = Job(botID: id, project: project, choice: choice, prompt: task)
     guard (try? library.account(choice, for: id, home: home)) != nil else {
-      error = "提案されたアカウントは使用できません。"
-      return
+      throw MantaError("\(project.name) で指定されたアカウントを利用できません。")
     }
     pending.append(
       Approval(
