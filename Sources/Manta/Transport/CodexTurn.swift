@@ -89,13 +89,21 @@ final class CodexTurn {
             return
         }
         let wire = self.wire
-        let objectText = (try? wireString(params)) ?? ""
-        let detail = objectText
+        let detail = (try? wireString(params)) ?? ""
         switch method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-            let offered = params["availableDecisions"] as? [String] ?? ["accept", "acceptForSession", "decline", "cancel"]
+            let offered: [String]
+            if let raw = params["availableDecisions"], !(raw is NSNull) {
+                offered = (raw as? [Any] ?? []).compactMap { $0 as? String }
+            } else {
+                offered = ["accept", "acceptForSession", "decline", "cancel"]
+            }
             let labels = ["accept": "今回のみ許可", "acceptForSession": "このセッションで許可", "decline": "拒否", "cancel": "中止"]
             let decisions = offered.filter { labels[$0] != nil }
+            guard !decisions.isEmpty else {
+                wire.reject(id, jsonRPC: false)
+                return
+            }
             let approval = WireApproval()
             emit(.approval(detail, decisions.map { labels[$0]! }, { index in
                 approval.reply {

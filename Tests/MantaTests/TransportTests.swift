@@ -30,6 +30,9 @@ final class TransportTests: XCTestCase {
         printf '%s\n' '{"id":2,"result":{"thread":{"id":"saved"}}}'
         IFS= read -r turn
         printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
+        printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":7,"params":{"threadId":"saved","availableDecisions":"decline"}}'
+        IFS= read -r unsupported
+        case "$unsupported" in *'"error"'*'"id":7'*) ;; *) exit 4 ;; esac
         printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":9,"params":{"threadId":"saved","command":"printf OK","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicyAmendment":["printf"]}},"decline"]}}'
         IFS= read -r answer
         case "$answer" in *'"decision":"accept"'*) ;; *) exit 3 ;; esac
