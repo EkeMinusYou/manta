@@ -16,6 +16,7 @@ final class Store: ObservableObject {
       messages = []
       soul = ""
       memory = ""
+      memorySections = []
       restoreRecent()
       refreshNotes()
     }
@@ -26,6 +27,7 @@ final class Store: ObservableObject {
   @Published var selectedProjects = Set<String>()
   @Published var soul = ""
   @Published var memory = ""
+  @Published var memorySections = [MemorySection]()
   @Published var error: String?
   @Published var settingsOpen = false
   @Published var settingsPage = SettingsPage.bot
@@ -223,7 +225,8 @@ final class Store: ObservableObject {
       sourceMessageID = messageID
     }
   }
-  func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws {
+  @discardableResult
+  func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws -> String {
     let message = Message(role: role, text: text, sourceID: source)
     try history(id).append(message)
     latest[id] = String(text.prefix(120))
@@ -232,6 +235,7 @@ final class Store: ObservableObject {
     } else {
       unread.insert(id)
     }
+    return message.id
   }
   func refreshNotes() {
     guard bot != nil else { return }
@@ -239,14 +243,15 @@ final class Store: ObservableObject {
       let h = try history(selected)
       soul = try h.soul()
       memory = try h.memory()
+      memorySections = try h.memorySections(memory)
     }
   }
-  func saveNotes(soul: String, memory: String, baseline: String? = nil) {
+  func saveNote(_ value: String, isSoul: Bool, baseline: String) {
     attempt {
+      guard !busy else { throw MantaError("応答が終わってから保存してください。") }
       let h = try history(selected)
-      if self.memory != memory { try h.saveMemory(memory, expecting: baseline ?? self.memory) }
-      if self.soul != soul { try h.saveSoul(soul) }
-      cancel(selected)
+      if isSoul { try h.saveSoul(value, expecting: baseline) }
+      else { try h.saveMemory(value, expecting: baseline) }
       library.sessions.removeValue(forKey: selected)
       save()
       refreshNotes()

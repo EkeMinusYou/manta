@@ -11,6 +11,7 @@ struct Turn {
   var searches = 0
   var session: String?
   var request: String = ""
+  var requestID: String?
   var cancelled = false
   var prefix: String { "MANTA[\(nonce)]" }
 }
@@ -41,8 +42,8 @@ extension Turn {
   }
 
   func prompt(bot: Bot, history: History, projects: [Project], context: String) throws -> String {
-    let prior = try history.recent(limit: 16).dropLast().filter {
-      session == nil || $0.role == "system"
+    let prior = try history.recent(limit: 16).filter {
+      $0.id != requestID && (session == nil || $0.role == "system")
     }.map {
       "[\($0.id)] \($0.role): \($0.text.prefix(1400))"
     }.joined(separator: "\n")

@@ -34,6 +34,9 @@ final class History {
                 CREATE TABLE IF NOT EXISTS legacy_import (
                     path TEXT PRIMARY KEY, stamp TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS memory_source (
+                    digest TEXT PRIMARY KEY, message_id TEXT NOT NULL
+                );
                 """)
             try importLegacy()
         } catch {
@@ -49,6 +52,26 @@ final class History {
 
     func append(_ message: Message) throws {
         try insert(message)
+    }
+
+    func setMemorySource(_ source: String?, for digest: String) throws {
+        _ = try query("DELETE FROM memory_source WHERE digest = ?", [.text(digest)]) { _ in }
+        guard let source else { return }
+        _ = try query("""
+            INSERT INTO memory_source(digest, message_id)
+            SELECT ?, id FROM message WHERE id = ? AND role = 'user'
+            """, [.text(digest), .text(source)]) { _ in }
+    }
+
+    func memorySources() throws -> [String: MemorySource] {
+        let rows = try query("""
+            SELECT digest, id, date FROM memory_source JOIN message ON message_id = id
+            """, []) { row in
+            (Self.string(row, 0) ?? "", MemorySource(
+                id: Self.string(row, 1) ?? "",
+                date: Date(timeIntervalSince1970: sqlite3_column_double(row, 2))))
+        }
+        return Dictionary(uniqueKeysWithValues: rows)
     }
 
     func recent(limit: Int) throws -> [Message] {

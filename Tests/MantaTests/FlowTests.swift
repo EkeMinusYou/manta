@@ -59,6 +59,7 @@ struct FlowTests {
     let restored = Store(home: root, executable: { _ in cli })
     #expect(restored.search("金曜").first?.role == "user")
     #expect(restored.memory.contains("金曜"))
+    #expect(restored.memorySections.first?.source?.id == restored.messages.first?.id)
     #expect(restored.library.sessions[bot.id] == "test")
     for name in ["one", "two"] {
       let dir = root.appendingPathComponent(name)

@@ -87,3 +87,29 @@ func staleMemoryEditorCannotOverwriteNewEntries() throws {
         #expect(try history.memory() == "- 新しい記憶\n")
     }
 }
+
+@Test
+func memorySourcesFollowUpdatesAcrossRestartsButNeverManualRewrites() throws {
+    try withFolder { folder in
+        let first = Message(role: "user", text: "週次報告を月曜にお願い")
+        let second = Message(role: "user", text: "集計が木曜なので、金曜にして")
+        let history = try History(folder: folder)
+        try history.append(first)
+        try history.append(second)
+        try history.remember("報告は月曜", source: first.id)
+        try history.remember("報告は月曜", source: second.id)
+        #expect(try history.memorySections(history.memory()).first?.source?.id == first.id)
+        try history.updateMemory(replacing: "報告は月曜", with: "報告は金曜", source: second.id)
+        let reopened = try History(folder: folder)
+        let source = try #require(reopened.memorySections(reopened.memory()).first?.source)
+        #expect(try reopened.through(source.id).last == second)
+        try reopened.saveMemory("- 報告は土曜")
+        #expect(try reopened.memorySections(reopened.memory()).first?.source == nil)
+        try reopened.saveMemory("- 報告は金曜")
+        #expect(try reopened.memorySections(reopened.memory()).first?.source == nil)
+        #expect(try reopened.search("木曜").first == second)
+        try reopened.saveSoul("変更後")
+        #expect(throws: HistoryError.self) { try reopened.saveSoul("古い編集", expecting: "") }
+        #expect(try reopened.soul() == "変更後")
+    }
+}

@@ -1,13 +1,46 @@
 import CryptoKit
 import Foundation
 
+struct MemorySource: Equatable {
+    let id: String
+    let date: Date
+}
+
+struct MemorySection: Identifiable {
+    let id: Int
+    let text: String
+    let source: MemorySource?
+}
+
 extension History {
     private static let memoryLock = NSLock()
 
     func soul() throws -> String { try readText("SOUL.md") }
     func memory() throws -> String { try readText("MEMORY.md") }
 
-    func saveSoul(_ value: String) throws { try writeText(value, to: "SOUL.md") }
+    func saveSoul(_ value: String, expecting baseline: String? = nil) throws {
+        if let baseline, try soul() != baseline { throw HistoryError.memoryChanged }
+        try writeText(value, to: "SOUL.md")
+    }
+
+    func memorySections(_ value: String) throws -> [MemorySection] {
+        let sources = try memorySources()
+        let lines = Self.lines(value)
+        var sections = [MemorySection]()
+        var start = 0
+        func add(_ end: Int, source: MemorySource? = nil) {
+            let text = lines[start..<end].joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !text.isEmpty { sections.append(MemorySection(id: start, text: text, source: source)) }
+            start = end
+        }
+        for index in Self.entries(value).values.flatMap({ $0 }).sorted() {
+            guard let entry = Self.fact(lines[index]), let source = sources[entry.digest] else { continue }
+            add(index)
+            add(index + 1, source: source)
+        }
+        add(lines.count)
+        return sections
+    }
 
     func saveMemory(_ value: String) throws {
         try saveMemory(value, expecting: nil)
@@ -24,7 +57,7 @@ extension History {
         }
     }
 
-    func remember(_ value: String) throws {
+    func remember(_ value: String, source: String? = nil) throws {
         try Self.memoryLock.withLock {
             let previous = try memory()
             let tombstones = try readTombstones()
@@ -38,11 +71,14 @@ extension History {
             guard !additions.isEmpty else { return }
             let prefix = previous.isEmpty || previous.hasSuffix("\n") ? previous : previous + "\n"
             try writeText(prefix + additions.joined(separator: "\n") + "\n", to: "MEMORY.md")
+            for entry in additions.compactMap(Self.fact) {
+                try setMemorySource(source, for: entry.digest)
+            }
         }
     }
 
     @discardableResult
-    func updateMemory(replacing previous: String, with replacement: String) throws -> Bool {
+    func updateMemory(replacing previous: String, with replacement: String, source: String? = nil) throws -> Bool {
         try Self.memoryLock.withLock {
             guard let prior = Self.fact(previous), let proposed = Self.fact(replacement),
                   !replacement.contains("\n"), !replacement.contains("\r"),
@@ -62,6 +98,7 @@ extension History {
             }
             try recordRemoval([prior.key])
             try writeText(lines.joined(separator: "\n"), to: "MEMORY.md")
+            if !replacementExists { try setMemorySource(source, for: proposed.digest) }
             return true
         }
     }
@@ -91,6 +128,7 @@ extension History {
         guard !removed.isEmpty else { return }
         var persisted = try readTombstones()
         persisted.formUnion(removed.map(Self.digest))
+        for key in removed { try setMemorySource(nil, for: Self.digest(key)) }
         let data = try JSONEncoder().encode(persisted.sorted())
         try writeText(String(decoding: data, as: UTF8.self), to: Self.tombstoneName)
     }

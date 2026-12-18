@@ -31,7 +31,7 @@ extension Store {
     }
     do {
       _ = try library.account(bot.main, for: id, home: home)
-      try record(
+      turn.requestID = try record(
         id, scheduled == nil ? "user" : "system", scheduled == nil ? text : "予約実行 · " + text)
       turn.session = library.sessions[id]
       turn.request = text
@@ -246,6 +246,7 @@ extension Store {
           var next = Turn(botID: id, jobID: nil, scheduled: turn.scheduled)
           next.session = turn.session
           next.request = turn.request
+          next.requestID = turn.requestID
           next.searches = turn.searches + 1
           let context = hits.map {
             "[\($0.id)] \($0.date.formatted()) \($0.role): \($0.text.prefix(900))"
@@ -260,9 +261,9 @@ extension Store {
         for cmd in directives {
           if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
-              try h.updateMemory(replacing: old, with: value)
+              try h.updateMemory(replacing: old, with: value, source: turn.requestID)
             } else {
-              try h.remember(value)
+              try h.remember(value, source: turn.requestID)
             }
           }
           if let candidate = cmd.source,
