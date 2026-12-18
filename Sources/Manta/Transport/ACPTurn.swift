@@ -1,0 +1,165 @@
+import Foundation
+
+enum GoModel {
+    static func resolve(_ requested: String) throws -> String {
+        let model = requested.isEmpty ? "opencode-go/kimi-k3" : requested
+        guard model.range(of: #"^opencode-go/[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil else {
+            throw AgentFailure(message: "OpenCode Go では opencode-go/ のモデルを指定してください。")
+        }
+        return model
+    }
+}
+
+final class ACPTurn {
+    private let wire: AgentWire
+    private let emit: (AgentEvent) -> Void
+    private let provider: Provider
+    private var sessionID = ""
+    private var receivingTurn = false
+
+    init(wire: AgentWire, emit: @escaping (AgentEvent) -> Void, provider: Provider) {
+        self.wire = wire
+        self.emit = emit
+        self.provider = provider
+    }
+
+    func run(cwd: URL, choice: Choice, session: String?, prompt: String) throws {
+        let response = try wire.rpc("initialize", [
+            "protocolVersion": 1,
+            "clientCapabilities": [:],
+            "clientInfo": ["name": "manta", "title": "Manta", "version": "0.1.0"]
+        ], jsonRPC: true, receive: receive)
+
+        let capabilities = dict(response["agentCapabilities"])
+        if provider == .go {
+            let info = dict(response["agentInfo"])
+            let version = str(info["version"])
+            guard str(info["name"]) == "OpenCode", version.hasPrefix("2.") || version.hasPrefix("v2.") else {
+                throw AgentFailure(message: "OpenCode Go には OpenCode CLI v2 が必要です。")
+            }
+        }
+        var params: WireObject = ["cwd": cwd.path, "mcpServers": []]
+        let opened: WireObject
+        if let session {
+            params["sessionId"] = session
+            let sessionCapabilities = dict(capabilities["sessionCapabilities"])
+            let method = sessionCapabilities["resume"] != nil ? "session/resume" : "session/load"
+            opened = try wire.rpc(method, params, jsonRPC: true, receive: receive)
+            sessionID = session
+        } else {
+            opened = try wire.rpc("session/new", params, jsonRPC: true, receive: receive)
+            sessionID = str(opened["sessionId"])
+        }
+        guard !sessionID.isEmpty else { throw AgentFailure(message: "エージェントがセッション ID を返しませんでした。") }
+        emit(.session(sessionID))
+
+        if provider == .go {
+            let model = try GoModel.resolve(choice.model)
+            let applied = try setConfig("model", to: model)
+            guard options(applied).contains(where: { str($0["id"]) == "model" && str($0["currentValue"]) == model }) else {
+                throw AgentFailure(message: "指定した OpenCode Go モデルを確認できませんでした。")
+            }
+        } else {
+            if !choice.model.isEmpty {
+                if let option = options(opened).first(where: { str($0["category"]) == "model" || str($0["id"]) == "model" }) {
+                    _ = try setConfig(str(option["id"]), to: choice.model)
+                } else {
+                    _ = try wire.rpc("session/set_model", ["sessionId": sessionID, "modelId": choice.model], jsonRPC: true, receive: receive)
+                }
+            }
+            if !choice.mode.isEmpty { try setAgyMode(choice.mode, opened: opened) }
+        }
+
+        receivingTurn = true
+        wire.cancelWith(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
+        let result = try wire.rpc("session/prompt", [
+            "sessionId": sessionID, "prompt": [["type": "text", "text": prompt]]
+        ], jsonRPC: true, timeout: nil, receive: receive)
+        if str(result["stopReason"]) == "cancelled" { throw CancellationError() }
+    }
+
+    private func options(_ result: WireObject) -> [WireObject] {
+        result["configOptions"] as? [WireObject] ?? []
+    }
+
+    private func setConfig(_ id: String, to value: String) throws -> WireObject {
+        try wire.rpc("session/set_config_option", ["sessionId": sessionID, "configId": id, "value": value],
+                     jsonRPC: true, receive: receive)
+    }
+
+    private func setAgyMode(_ mode: String, opened: WireObject) throws {
+        let aliases = [
+            "ask": ["default", "ask"], "accept-edits": ["accept-edits", "auto_edit"],
+            "auto": ["auto"], "plan": ["plan"]
+        ][mode] ?? []
+        if let config = options(opened).first(where: {
+            str($0["category"]) == "mode" || ["mode", "permissionMode"].contains(str($0["id"]))
+        }) {
+            let possible = (config["options"] as? [WireObject] ?? []).map { str($0["value"]) }
+            if let value = aliases.first(where: possible.contains) {
+                _ = try setConfig(str(config["id"]), to: value)
+                return
+            }
+        }
+        let modes = dict(opened["modes"])["availableModes"] as? [WireObject] ?? []
+        if let value = aliases.first(where: { alias in modes.contains { str($0["id"]) == alias } }) {
+            _ = try wire.rpc("session/set_mode", ["sessionId": sessionID, "modeId": value], jsonRPC: true, receive: receive)
+            return
+        }
+        throw AgentFailure(message: "Antigravity が指定された実行モードを提供していません。")
+    }
+
+    private func receive(_ message: WireObject) {
+        let method = str(message["method"])
+        let params = dict(message["params"])
+        if let id = message["id"], !method.isEmpty {
+            if method == "session/request_permission" && str(params["sessionId"]) == sessionID && receivingTurn {
+                askPermission(id: id, params: params)
+            } else {
+                wire.reject(id, jsonRPC: true)
+            }
+            return
+        }
+        guard method == "session/update", receivingTurn, str(params["sessionId"]) == sessionID else { return }
+        let update = dict(params["update"])
+        switch str(update["sessionUpdate"]) {
+        case "agent_message_chunk":
+            let content = dict(update["content"])
+            if str(content["type"]) == "text" { emit(.text(str(content["text"]))) }
+        case "tool_call":
+            emit(.tool("開始  " + str(update["title"])))
+        case "tool_call_update":
+            let status = str(update["status"])
+            if status == "failed" || status == "completed" {
+                let detail = str(update["title"])
+                emit(.tool("\(status)  " + (detail.isEmpty ? str(update["toolCallId"]) : detail)))
+            }
+        default:
+            break
+        }
+    }
+
+    private func askPermission(id: Any, params: WireObject) {
+        let options = (params["options"] as? [WireObject] ?? []).filter {
+            !str($0["name"]).isEmpty && !str($0["optionId"]).isEmpty
+        }
+        let wire = self.wire
+        guard !options.isEmpty else {
+            wire.answer(id, ["outcome": ["outcome": "cancelled"]], jsonRPC: true)
+            return
+        }
+        let tool = dict(params["toolCall"])
+        let title = str(tool["title"])
+        let detail = tool["rawInput"].flatMap { try? wireString(dict($0)) } ?? ""
+        let approval = WireApproval()
+        emit(.approval(title + "\n" + String(detail.prefix(6_000)), options.map { str($0["name"]) }, { index in
+            approval.reply {
+                var outcome = ["outcome": "cancelled"]
+                if let index, options.indices.contains(index) {
+                    outcome = ["outcome": "selected", "optionId": str(options[index]["optionId"])]
+                }
+                wire.answer(id, ["outcome": outcome], jsonRPC: true)
+            }
+        }))
+    }
+}

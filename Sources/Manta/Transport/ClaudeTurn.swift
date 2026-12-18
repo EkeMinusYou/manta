@@ -1,0 +1,132 @@
+import Foundation
+
+struct ClaudeTurn {
+    let wire: AgentWire
+    let emit: (AgentEvent) -> Void
+
+    func run(prompt: String) throws {
+        let initID = UUID().uuidString
+        try wire.write(["type": "control_request", "request_id": initID, "request": ["subtype": "initialize"]])
+        let deadline = Date().addingTimeInterval(30)
+        while true {
+            let message = try wire.read(until: deadline)
+            let response = dict(message["response"])
+            guard response["request_id"] as? String == initID else {
+                handleRequest(message)
+                continue
+            }
+            guard str(response["subtype"]) == "success" else {
+                throw AgentFailure(message: str(response["error"]))
+            }
+            break
+        }
+
+        wire.cancelWith(["type": "control_request", "request_id": UUID().uuidString,
+                         "request": ["subtype": "interrupt"]])
+        try wire.write(["type": "user", "message": ["role": "user", "content": prompt]])
+        var streamed = false
+        var sessionID: String?
+        while true {
+            let message = try wire.read()
+            let type = str(message["type"])
+            if let id = message["session_id"] as? String, id != sessionID {
+                sessionID = id
+                emit(.session(id))
+            }
+            switch type {
+            case "stream_event":
+                let event = dict(message["event"])
+                if str(event["type"]) == "message_start" { streamed = false }
+                let delta = dict(event["delta"])
+                if str(delta["type"]) == "text_delta", let text = delta["text"] as? String {
+                    streamed = true
+                    emit(.text(text))
+                }
+            case "assistant":
+                let assistant = dict(message["message"])
+                for block in assistant["content"] as? [WireObject] ?? [] {
+                    switch str(block["type"]) {
+                    case "text" where !streamed:
+                        emit(.text(str(block["text"])))
+                    case "tool_use":
+                        let input = dict(block["input"])
+                        let detail = ["command", "file_path"].compactMap { input[$0] as? String }.first ?? ""
+                        emit(.tool(str(block["name"]) + "  " + detail))
+                    default:
+                        break
+                    }
+                }
+                streamed = false
+            case "result":
+                if message["is_error"] as? Bool == true || str(message["subtype"]).hasPrefix("error") {
+                    let detail = (message["errors"] as? [String])?.joined(separator: "\n") ?? str(message["result"])
+                    throw AgentFailure(message: detail.isEmpty ? "Claude Code の実行が失敗しました。" : detail)
+                }
+                return
+            default:
+                handleRequest(message)
+            }
+        }
+    }
+
+    private func handleRequest(_ message: WireObject) {
+        guard str(message["type"]) == "control_request",
+              let id = message["request_id"] as? String else { return }
+        let request = dict(message["request"])
+        let name = str(request["tool_name"])
+        let input = dict(request["input"])
+        let toolUseID = str(request["tool_use_id"])
+        guard str(request["subtype"]) == "can_use_tool" else {
+            try? wire.write([
+                "type": "control_response",
+                "response": ["subtype": "error", "request_id": id, "error": "Unsupported Claude Code request"]
+            ])
+            return
+        }
+
+        func answer(_ payload: WireObject) {
+            var payload = payload
+            payload["toolUseID"] = toolUseID
+            try? wire.write([
+                "type": "control_response",
+                "response": ["subtype": "success", "request_id": id, "response": payload]
+            ])
+        }
+
+        if name == "AskUserQuestion" {
+            let questions = input["questions"] as? [WireObject] ?? []
+            ask(questions) { answers in
+                guard let answers else { answer(["behavior": "deny", "message": "No answer selected"]); return }
+                var updated = input
+                updated["answers"] = answers
+                answer(["behavior": "allow", "updatedInput": updated])
+            }
+            return
+        }
+
+        let detail = String(((try? wireString(input)) ?? "").prefix(6_000))
+        let approval = WireApproval()
+        emit(.approval("\(name)\n\(detail)", ["今回のみ許可", "拒否"], { index in
+            approval.reply {
+                if index == 0 { answer(["behavior": "allow", "updatedInput": input]) }
+                else { answer(["behavior": "deny", "message": "The user declined the request."]) }
+            }
+        }))
+    }
+
+    private func ask(_ questions: [WireObject], answers: [String: String] = [:],
+                     done: @escaping ([String: String]?) -> Void) {
+        guard let question = questions.first else { done(answers); return }
+        let title = str(question["question"])
+        let labels = (question["options"] as? [WireObject] ?? []).map { str($0["label"]) }
+        let approval = WireApproval()
+        emit(.approval(title, labels + ["スキップ"], { index in
+            approval.reply {
+                guard let index, labels.indices.contains(index) else { done(nil); return }
+                var collected = answers
+                collected[title] = labels[index]
+                ask(Array(questions.dropFirst()), answers: collected, done: done)
+            }
+        }))
+    }
+}
