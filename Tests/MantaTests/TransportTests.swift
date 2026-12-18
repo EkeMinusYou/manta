@@ -30,7 +30,7 @@ final class TransportTests: XCTestCase {
         printf '%s\n' '{"id":2,"result":{"thread":{"id":"saved"}}}'
         IFS= read -r turn
         printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
-        printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":9,"params":{"threadId":"saved","command":"printf OK","availableDecisions":["accept","decline"]}}'
+        printf '%s\n' '{"method":"item/commandExecution/requestApproval","id":9,"params":{"threadId":"saved","command":"printf OK","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicyAmendment":["printf"]}},"decline"]}}'
         IFS= read -r answer
         case "$answer" in *'"decision":"accept"'*) ;; *) exit 3 ;; esac
         printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"saved","itemId":"text","delta":"金曜日"}}'
