@@ -1,12 +1,15 @@
-node_modules/
-out/
-dist/
 .DS_Store
 *.log
-*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.manta/
+.manta-v2/
+
+# Local files from the previous release
 Manta起動.command
-src/**/*.js
-src/main/**/*.d.ts
-src/shared/**/*.d.ts
-src/preload/**/*.d.ts
-/index.js
+node_modules/
+.pnpm-store/
+out/
+dist/
+*.tsbuildinfo
