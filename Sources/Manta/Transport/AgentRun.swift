@@ -81,7 +81,7 @@ final class AgentRun: @unchecked Sendable {
         }
     }
 
-    func run(account: Account, home: URL, cwd: URL, choice: Choice, session: String?, prompt: String,
+    func run(account: Account, home: URL, cwd: URL, choice: Choice, session: String?, prompt: String, executable: URL? = nil,
              event: @escaping (AgentEvent) -> Void) throws {
         guard account.name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil,
               choice.accountID == account.id else {
@@ -101,7 +101,7 @@ final class AgentRun: @unchecked Sendable {
                                                 attributes: [.posixPermissions: 0o700])
         var environment = Self.environment(account, home: home)
         let command = account.provider.command
-        guard let executable = Workspace.executable(account.provider) else {
+        guard let executable = executable ?? Workspace.executable(account.provider) else {
             throw AgentFailure(message: "\(command) が見つかりません。CLI をインストールしてください。")
         }
 

@@ -42,6 +42,7 @@ struct Automation: Identifiable, Codable {
     var botID: String
     var name = ""
     var prompt = ""
+    var project: Project?
     var recurrence = Recurrence.once
     var startsAt = Date().addingTimeInterval(3600)
     var timeZone = TimeZone.current.identifier
