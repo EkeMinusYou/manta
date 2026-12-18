@@ -4,12 +4,3 @@
 .env.*
 !.env.example
 .manta/
-.manta-v2/
-
-# Local files from the previous release
-Manta起動.command
-node_modules/
-.pnpm-store/
-out/
-dist/
-*.tsbuildinfo
