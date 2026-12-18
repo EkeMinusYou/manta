@@ -42,10 +42,13 @@ struct ConversationTimeline: View {
         ForEach(Array(store.messages.enumerated()), id: \.element.id) { index, message in
           VStack(spacing: 13) {
             if shouldShowDate(index, message) {
-              Text(
-                Calendar.current.isDateInToday(message.date)
-                  ? "今日" : message.date.formatted(.dateTime.year().month().day().weekday())
-              )
+              Group {
+                if Calendar.current.isDateInToday(message.date) {
+                  Text("今日")
+                } else {
+                  Text(message.date, format: .dateTime.year().month().day().weekday())
+                }
+              }
               .font(.caption)
               .foregroundStyle(.secondary)
               .accessibilityAddTraits(.isHeader)
@@ -125,7 +128,9 @@ struct ConversationTimeline: View {
             Text(job.project.name).fontWeight(.semibold).lineLimit(1)
             Text(job.prompt).foregroundStyle(Color.mantaMuted).lineLimit(1)
             Spacer(minLength: 0)
-            Text(job.status).foregroundStyle(Color.mantaAccent).fixedSize()
+            Text(job.status)
+              .foregroundStyle(job.status == "承認待ち" ? Color.mantaWarning : .mantaAccent)
+              .fixedSize()
             Image(systemName: "chevron.right").font(.caption)
           }.padding(12).contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -157,13 +162,7 @@ struct ConversationTimeline: View {
       case "assistant":
         assistantRow(message.text, time: message.date)
       default:
-        Label(message.text, systemImage: "info.circle")
-          .font(.callout)
-          .foregroundStyle(.secondary)
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(10)
-          .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
+        notice(message)
       }
       if let sourceID = message.sourceID {
         Button {
@@ -186,6 +185,32 @@ struct ConversationTimeline: View {
           .fill(Color.mantaAccent.opacity(0.10))
       }
     }
+  }
+
+  private func notice(_ message: Message) -> some View {
+    let parts = message.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+    let title = String(parts.first ?? "")
+    let failed = title.hasPrefix("未実行") || title.hasSuffix(" · 失敗")
+    let complete = title.hasSuffix(" · 完了")
+    return VStack(alignment: .leading, spacing: 9) {
+      HStack(spacing: 8) {
+        Image(
+          systemName: failed
+            ? "exclamationmark.triangle" : complete ? "checkmark.circle" : "info.circle"
+        )
+        .foregroundStyle(failed ? Color.mantaWarning : .mantaAccent)
+        Text(title).font(.system(size: 14, weight: .semibold)).textSelection(.enabled)
+        Spacer(minLength: 0)
+        timestamp(message.date)
+        CopyButton(value: message.text)
+      }
+      if parts.count == 2 {
+        MessageBody(text: String(parts[1])).font(.system(size: 14))
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(13)
+    .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
   }
 
   private func assistantRow(_ text: String, time: Date?) -> some View {

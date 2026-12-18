@@ -117,3 +117,30 @@ struct ScheduleTests {
         try #require(ISO8601DateFormatter().date(from: value))
     }
 }
+
+extension ScheduleTests {
+    @Test(arguments: [Recurrence.daily, .weekly])
+    func dueTimesAreClaimedOnceEvenAcrossRestarts(recurrence: Recurrence) throws {
+        try withHome { home in
+            let first = try date("2026-12-21T00:00:00Z")
+            let interval: TimeInterval = recurrence == .daily ? 86400 : 604800
+            let initial = Scheduler(home: home)
+            let entry = Automation(botID: bot.id, name: "Report", prompt: "報告", recurrence: recurrence,
+                                   startsAt: first, timeZone: "Asia/Tokyo")
+            #expect(initial.save(entry))
+            for occurrence in 0...2 {
+                let scheduler = Scheduler(home: home)
+                let scheduledAt = first.addingTimeInterval(Double(occurrence) * interval)
+                for offset in [-1.0, 0, 10] {
+                    scheduler.tick(bots: [bot], now: scheduledAt.addingTimeInterval(offset), run: { _, id, _ in
+                        #expect(offset == 0)
+                        scheduler.finish(id, result: "報告済み")
+                    }, upkeep: { _ in Issue.record("Unexpected upkeep") })
+                }
+                #expect(scheduler.runs.count == occurrence + 1)
+                #expect(scheduler.runs.last?.scheduledAt == scheduledAt)
+                #expect(scheduler.automations.first?.nextRunAt == scheduledAt.addingTimeInterval(interval))
+            }
+        }
+    }
+}

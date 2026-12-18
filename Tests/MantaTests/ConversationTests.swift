@@ -68,7 +68,8 @@ struct ConversationTests {
     let store = Store(home: root)
     store.addBot("ミナ")
     var firstGranted = false
-    let first = Approval(botID: store.selected, detail: "API", options: ["許可"], reply: { firstGranted = $0 == 0 })
+    let first = Approval(
+      botID: store.selected, detail: "API", options: ["許可"], reply: { firstGranted = $0 == 0 })
     let other = Approval(botID: store.selected, detail: "Web", options: ["許可"], reply: { _ in })
     store.pending = [first, other]
     store.focusedApprovalID = other.id

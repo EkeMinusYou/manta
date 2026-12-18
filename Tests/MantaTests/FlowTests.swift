@@ -103,3 +103,63 @@ struct FlowTests {
     #expect(restored.error != nil)
   }
 }
+
+extension FlowTests {
+  @Test func simultaneousAccountsRemainSeparatedOnAuthenticationFailure() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let cli = root.appendingPathComponent("fixture")
+    try #"""
+    #!/bin/sh
+    set -eu
+    read -r init
+    echo '{"id":1,"result":{}}'
+    read -r ready
+    read -r session
+    echo '{"id":2,"result":{"thread":{"id":"test"}}}'
+    read -r prompt
+    echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+    printf '%s\n' "$CODEX_HOME" >> "$PWD/observed"
+    case "$CODEX_HOME" in
+      */personal)
+        echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"status":"failed","error":{"message":"authentication failed"}}}}'
+        ;;
+      */work)
+        echo '{"method":"item/agentMessage/delta","params":{"threadId":"test","itemId":"a","delta":"work result"}}'
+        echo '{"method":"turn/completed","params":{"threadId":"test","turn":{"status":"completed"}}}'
+        ;;
+      *) exit 2 ;;
+    esac
+    """#.write(to: cli, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let store = Store(home: root, executable: { _ in cli })
+    let personal = Account(provider: .codex, name: "personal")
+    let work = Account(provider: .codex, name: "work")
+    store.addAccount(personal)
+    store.addAccount(work)
+    store.addBot("ミナ", accountID: personal.id)
+    var bot = try #require(store.bot)
+    bot.allowed.append(work.id)
+    bot.worker = Choice(accountID: work.id)
+    store.saveBot(bot)
+    let project = root.appendingPathComponent("project")
+    try fm.createDirectory(at: project, withIntermediateDirectories: false)
+    store.addProject(project)
+    store.draft = "個人用"
+    store.send()
+    store.selectedProjects = Set(store.projects.map(\.id))
+    store.draft = "業務用"
+    store.send()
+    try await wait { store.turns.isEmpty }
+    let botLog = store.folder(bot.id).appendingPathComponent("observed")
+    let jobLog = project.appendingPathComponent("observed")
+    #expect(try String(contentsOf: botLog, encoding: .utf8) == AgentRun.accountDirectory(personal, home: root).path + "\n")
+    #expect(try String(contentsOf: jobLog, encoding: .utf8) == AgentRun.accountDirectory(work, home: root).path + "\n")
+    #expect(store.library.sessions[bot.id] == nil)
+    #expect(store.jobs.first?.status == "完了")
+    #expect(store.search("authentication failed").count == 1)
+    #expect(store.search("work result").count == 1)
+  }
+}

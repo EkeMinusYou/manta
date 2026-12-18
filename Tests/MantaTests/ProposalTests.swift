@@ -74,19 +74,23 @@ extension ProposalTests {
     let project = try #require(store.projects.first)
     let schedule = Automation(botID: bot.id, name: "進捗", prompt: "進捗を集めて", startsAt: .distantPast)
     #expect(store.scheduler.save(schedule))
-    store.scheduler.tick(bots: [bot], run: { id, scheduled, _ in
-      var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
-      turn.output = turn.prefix + #"{"project":"/gone","task":"確認"}"# + "\n"
-        + turn.prefix + #"{"project":"\#(project.path)","account":"codex/other","task":"確認"}"#
-      store.turns[id] = turn
-      store.finish(id, failure: nil)
-    }, upkeep: { _ in })
+    store.scheduler.tick(
+      bots: [bot],
+      run: { id, scheduled, _ in
+        var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
+        turn.output =
+          turn.prefix + #"{"project":"/gone","task":"確認"}"# + "\n"
+          + turn.prefix + #"{"project":"\#(project.path)","account":"codex/other","task":"確認"}"#
+        store.turns[id] = turn
+        store.finish(id, failure: nil)
+      }, upkeep: { _ in })
     #expect(store.approvals.isEmpty && store.jobs.isEmpty)
     let report = try #require(store.scheduler.runs.first?.result)
     #expect(report.contains("作業先") && report.contains("アカウント"))
     #expect(store.messages.last?.text.contains("未実行") == true)
     store.removeProject(project)
-    let direct = Automation(botID: bot.id, name: "直接", prompt: "確認", project: project, startsAt: .distantPast)
+    let direct = Automation(
+      botID: bot.id, name: "直接", prompt: "確認", project: project, startsAt: .distantPast)
     #expect(store.scheduler.save(direct))
     store.tick()
     #expect(store.messages.last?.text.contains("未実行") == true)

@@ -17,7 +17,9 @@ struct MemoryPanel: View {
         title(.soul)
         if store.soul.isEmpty {
           Text("Bot の役割や振る舞いを設定できます。").foregroundStyle(Color.mantaMuted)
-        } else { MessageBody(text: store.soul) }
+        } else {
+          MessageBody(text: store.soul)
+        }
         Hairline()
         title(.memory)
         if store.memorySections.isEmpty {
@@ -28,7 +30,9 @@ struct MemoryPanel: View {
           VStack(alignment: .leading, spacing: 7) {
             MessageBody(text: section.text)
             if let source = section.source {
-              Button { store.reveal(source.id) } label: {
+              Button {
+                store.reveal(source.id)
+              } label: {
                 HStack(spacing: 5) {
                   Text(source.date, format: .dateTime.month().day())
                   Text("の会話を開く")
@@ -45,21 +49,29 @@ struct MemoryPanel: View {
             Spacer()
             Button("今すぐ整理") { store.tidy() }.buttonStyle(.borderless)
           }
-          Picker("重複の整理", selection: Binding(get: { bot.upkeepDays }, set: { days in
-            var updated = bot
-            updated.upkeepDays = days
-            store.saveBot(updated)
-          })) {
+          Picker(
+            "重複の整理",
+            selection: Binding(
+              get: { bot.upkeepDays },
+              set: { days in
+                var updated = bot
+                updated.upkeepDays = days
+                store.saveBot(updated)
+              })
+          ) {
             Text("無効").tag(0)
             Text("毎日").tag(1)
             Text("毎週").tag(7)
-            if ![0, 1, 7].contains(bot.upkeepDays) { Text("\(bot.upkeepDays) 日ごと").tag(bot.upkeepDays) }
+            if ![0, 1, 7].contains(bot.upkeepDays) {
+              Text("\(bot.upkeepDays) 日ごと").tag(bot.upkeepDays)
+            }
           }.pickerStyle(.segmented).labelsHidden()
           if bot.upkeepDays > 0 {
             Text("午前3時以降、起動中に重複した記憶をまとめます。").font(.callout).foregroundStyle(Color.mantaMuted)
           }
           if !store.upkeepResult.isEmpty {
-            Text(store.upkeepResult).font(.callout).foregroundStyle(Color.mantaMuted).textSelection(.enabled)
+            Text(store.upkeepResult).font(.callout).foregroundStyle(Color.mantaMuted).textSelection(
+              .enabled)
           }
         }
       }.font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading).padding(19)
@@ -74,7 +86,10 @@ struct MemoryPanel: View {
       Text(note.rawValue).font(.system(size: 15, weight: .semibold))
       Text(note.file).font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.mantaMuted)
       Spacer()
-      Button { store.refreshNotes(); editing = note } label: {
+      Button {
+        store.refreshNotes()
+        editing = note
+      } label: {
         Label("編集", systemImage: "pencil")
       }.buttonStyle(.borderless).accessibilityLabel(note.rawValue + "を編集")
     }
@@ -105,7 +120,10 @@ struct MemoryPanel: View {
           .accessibilityLabel(note.file)
         if baseline != latest {
           Text("編集中に更新されました。").foregroundStyle(Color.mantaWarning)
-          Button("編集を破棄して最新版を読み込む") { baseline = latest; text = latest }
+          Button("編集を破棄して最新版を読み込む") {
+            baseline = latest
+            text = latest
+          }
         } else if store.busy {
           Text("応答が終わると保存できます。").foregroundStyle(Color.mantaMuted)
         }

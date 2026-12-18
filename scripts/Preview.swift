@@ -33,7 +33,11 @@ enum Preview {
     try render(ContentView(), store, "ready", 1100, 720)
     let history = try store.history(bot.id)
     try history.saveSoul("開発の相棒。判断の理由を伝え、作業が終わったら結果を報告する。")
-    try history.remember("週次報告は金曜日にまとめる。変更点と次の予定を先に書く。\nコードレビューは日本語で、コミットメッセージは英語で書く。")
+    let decision = Message(
+      date: Date().addingTimeInterval(-86400), role: "user", text: "集計が木曜なので週次報告は金曜に。")
+    try history.append(decision)
+    try history.remember("週次報告は金曜日にまとめる。変更点と次の予定を先に書く。", source: decision.id)
+    try history.remember("コードレビューは日本語で、コミットメッセージは英語で書く。")
     store.refreshNotes()
     try store.record(bot.id, "user", "ログイン画面のエラー表示、Web と API の両方を直しておいて。前に決めた文言でお願い。")
     try store.record(
@@ -41,6 +45,7 @@ enum Preview {
       source: store.messages.first?.id)
     let web = Job(
       botID: bot.id, project: projects[0], choice: choice, prompt: "Web のエラー表示を修正", status: "実行中",
+      startedAt: Date().addingTimeInterval(-378),
       log: "LoginForm.tsx を編集\n開始  npm test", path: "/Projects/manta-web")
     let api = Job(
       botID: bot.id, project: projects[1], choice: choice, prompt: "API のエラー応答を統一", status: "完了",
@@ -49,6 +54,11 @@ enum Preview {
     try store.record(bot.id, "assistant", "API のテストは **すべて通りました**。\nいま Web 側で、入力し直したときの表示を確認しています。")
     try render(ContentView(), store, "conversation", 1280, 820)
     try render(ContentView(), store, "compact", 860, 600, dark: true)
+    store.draft = "修正後の画面と API の返り値も確認して、差分をまとめてください。"
+    store.selectedProjects = Set(projects.map(\.path))
+    try render(ContentView(), store, "dispatch", 1060, 690)
+    store.draft = ""
+    store.selectedProjects = []
     try render(MemoryPanel(bot: bot), store, "memory", 332, 680)
     store.pending = [
       Approval(
@@ -57,12 +67,28 @@ enum Preview {
     ]
     store.library.jobs[0].status = "承認待ち"
     try render(ContentView(), store, "approval", 1280, 820)
+    try render(ContentView(), store, "approval-compact", 860, 600, dark: true)
     _ = store.scheduler.save(
       Automation(
         botID: bot.id, name: "週次報告", prompt: "今週の変更点と来週の予定をまとめて", project: projects[0],
         recurrence: .weekly))
     try render(
       AutomationPanel(scheduler: store.scheduler, botID: bot.id), store, "schedules", 332, 680)
+    try render(
+      AutomationEditor(value: store.scheduler.automations[0], scheduler: store.scheduler),
+      store, "edit-schedule", 535, 510)
+    store.pending = []
+    store.library.jobs[0].status = "実行中"
+    store.reveal(decision.id)
+    try render(ContentView(detail: .memory), store, "source", 1280, 820)
+    store.restoreRecent()
+    try store.record(
+      bot.id, "assistant",
+      "## 実行結果\n\n- **12 件**のテストが成功\n- 変更したファイルは `LoginForm.tsx` です。\n\n```sh\nnpm test -- LoginForm\n```"
+    )
+    try render(ContentView(), store, "code", 1100, 740)
+    try store.record(bot.id, "system", "manta-api · 完了\n**テスト 12 件が成功**。認証エラーの文言を統一しました。")
+    try render(ContentView(), store, "report", 1080, 700)
   }
 
   static func render<V: View>(

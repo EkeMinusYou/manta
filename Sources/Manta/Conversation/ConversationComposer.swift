@@ -52,8 +52,8 @@ struct ConversationComposer: View {
       .textFieldStyle(.plain).font(.system(size: 15))
       .lineLimit(2...5).focused($focused)
       .accessibilityLabel(destinations.isEmpty ? "\(bot.name)にメッセージ" : "ワーカーへの依頼")
-      .onAppear { focused = true }
-      .onChange(of: bot.id) { focused = true }
+      .onAppear { focused = store.draft.isEmpty }
+      .onChange(of: bot.id) { focused = store.draft.isEmpty }
       HStack(spacing: 10) {
         Button {
           choosing = true
@@ -75,17 +75,16 @@ struct ConversationComposer: View {
           .buttonStyle(.borderless).foregroundStyle(Color.mantaWarning)
         }
         if !store.busy || !destinations.isEmpty {
+          Text(destinations.isEmpty ? "⌘ ↵  送信" : "⌘ ↵  依頼")
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaMuted)
+            .accessibilityHidden(true)
           Button {
             store.send()
             focused = true
           } label: {
-            HStack(spacing: 10) {
-              Text(destinations.isEmpty ? "⌘ ↵  送信" : "⌘ ↵  依頼")
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaMuted)
-              Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white).frame(width: 35, height: 35)
-                .background(Color.mantaSolid.opacity(maySend ? 1 : 0.55), in: Circle())
-            }.contentShape(Rectangle())
+            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+              .foregroundStyle(.white).frame(width: 35, height: 35)
+              .background(Color.mantaSolid.opacity(maySend ? 1 : 0.7), in: Circle())
           }
           .buttonStyle(.plain).keyboardShortcut(.return, modifiers: .command)
           .disabled(!maySend)

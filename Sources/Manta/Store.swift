@@ -162,14 +162,18 @@ final class Store: ObservableObject {
   func addAccount(_ account: Account) {
     attempt {
       let dir = home.appendingPathComponent("accounts/\(account.id)")
-      guard Library.valid(account.name), account.name.first != "-", account.name.first != "_", !FileManager.default.fileExists(atPath: dir.path),
+      guard Library.valid(account.name), account.name.first != "-", account.name.first != "_",
+        !FileManager.default.fileExists(atPath: dir.path),
         !accounts.contains(where: { $0.id.lowercased() == account.id.lowercased() })
       else {
         throw MantaError("未使用の英数字・ハイフン・アンダースコアでアカウント名を指定してください。")
       }
       let parent = dir.deletingLastPathComponent()
-      guard parent.resolvingSymlinksInPath().path ==
-        home.resolvingSymlinksInPath().appendingPathComponent("accounts/\(account.provider.rawValue)").path
+      guard
+        parent.resolvingSymlinksInPath().path
+          == home.resolvingSymlinksInPath().appendingPathComponent(
+            "accounts/\(account.provider.rawValue)"
+          ).path
       else { throw MantaError("専用アカウントの保存先を確認してください。") }
       try FileManager.default.createDirectory(
         at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -240,7 +244,8 @@ final class Store: ObservableObject {
     }
   }
   @discardableResult
-  func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws -> String {
+  func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws -> String
+  {
     let message = Message(role: role, text: text, sourceID: source)
     try history(id).append(message)
     latest[id] = String(text.prefix(120))
@@ -264,8 +269,11 @@ final class Store: ObservableObject {
     attempt {
       guard !busy else { throw MantaError("応答が終わってから保存してください。") }
       let h = try history(selected)
-      if isSoul { try h.saveSoul(value, expecting: baseline) }
-      else { try h.saveMemory(value, expecting: baseline) }
+      if isSoul {
+        try h.saveSoul(value, expecting: baseline)
+      } else {
+        try h.saveMemory(value, expecting: baseline)
+      }
       library.sessions.removeValue(forKey: selected)
       save()
       refreshNotes()

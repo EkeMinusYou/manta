@@ -128,8 +128,7 @@ extension Store {
   private func notStarted(_ id: String, scheduled: String?, reason: String) {
     let message = "未実行 · " + reason
     attempt { try record(id, "system", message) }
-    if let scheduled { report(scheduled, result: message) }
-    else { error = message }
+    if let scheduled { report(scheduled, result: message) } else { error = message }
   }
 
   private func launch(_ turn: Turn, choice: Choice, cwd: URL, prompt: String) throws {
@@ -201,7 +200,8 @@ extension Store {
       return
     }
     if let j = library.jobs.firstIndex(where: { $0.id == item.jobID }), library.jobs[j].active,
-      !pending.contains(where: { $0.jobID == item.jobID }) {
+      !pending.contains(where: { $0.jobID == item.jobID })
+    {
       library.jobs[j].status = "実行中"
     }
     item.reply?(index)
@@ -226,7 +226,9 @@ extension Store {
       if let failure { log(key, failure) }
       let result = turn.cancelled ? "作業を中断しました。" : (failure ?? turn.output)
       if let scheduled = turn.scheduled {
-        report(scheduled, result: library.jobs[i].project.name + " · " + status + "\n" + result.prefix(3000))
+        report(
+          scheduled,
+          result: library.jobs[i].project.name + " · " + status + "\n" + result.prefix(3000))
       }
       let project = library.jobs[i].project
       attempt { try record(id, "system", "\(project.name) · \(status)\n\(result.prefix(3000))") }
@@ -309,12 +311,15 @@ extension Store {
   private func report(_ run: String, result: String) {
     scheduledResults[run, default: []].append(result)
     guard !pending.contains(where: { $0.scheduled == run }),
-      !turns.values.contains(where: { $0.scheduled == run }) else { return }
+      !turns.values.contains(where: { $0.scheduled == run })
+    else { return }
     let results = scheduledResults.removeValue(forKey: run) ?? []
     scheduler.finish(run, result: results.joined(separator: "\n\n"))
   }
 
-  private func propose(_ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?) throws {
+  private func propose(
+    _ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?
+  ) throws {
     guard let bot = bots.first(where: { $0.id == id }),
       let project = projects.first(where: { $0.path == path })
     else { throw MantaError("作業先が登録されていません。\(path)") }
