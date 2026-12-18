@@ -1,0 +1,89 @@
+import Foundation
+import Testing
+@testable import Manta
+
+private func withFolder(_ body: (URL) throws -> Void) throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try body(folder)
+}
+
+@Test
+func historyPreservesJapaneseAndSourceLinksAcrossRestarts() throws {
+    try withFolder { parent in
+        let folder = parent.appendingPathComponent("work")
+        let original = Message(id: "source", date: .init(timeIntervalSince1970: 1), role: "user", text: "報告を金曜日に変更")
+        let answer = Message(id: "answer", date: .init(timeIntervalSince1970: 2), role: "assistant", text: "金曜に変更しました", sourceID: original.id)
+        try History(folder: folder).append(original)
+        try History(folder: folder).append(answer)
+        let reopened = try History(folder: folder)
+        #expect(try reopened.recent(limit: 1) == [answer])
+        #expect(try reopened.search("金曜") == [answer, original])
+        #expect(try reopened.through(answer.sourceID!) == [original, answer])
+        #expect(try History(folder: parent.appendingPathComponent("other")).search("金曜").isEmpty)
+    }
+}
+
+@Test
+func legacyHistoryImportsChronologicallyAndLeavesOriginalsIntact() throws {
+    try withFolder { folder in
+        let main = folder.appendingPathComponent("conversation.jsonl")
+        let archive = folder.appendingPathComponent("conversation-archive-1.jsonl")
+        let threads = folder.appendingPathComponent("threads")
+        try FileManager.default.createDirectory(at: threads, withIntermediateDirectories: false)
+        let homeLine = #"{"at":"2026-12-19T01:00:00.001Z","role":"user","text":"ホーム"}"#
+        let sideLine = #"{"at":"2026-12-18T01:00:00Z","role":"assistant","text":"サイド"}"#
+        let toolLine = #"{"at":"2026-12-18T01:00:00Z","role":"tool","text":"tool output"}"#
+        try homeLine.write(to: main, atomically: true, encoding: .utf8)
+        try homeLine.write(to: archive, atomically: true, encoding: .utf8)
+        try [sideLine, toolLine, "{"].joined(separator: "\n").write(
+            to: threads.appendingPathComponent("chat-1.jsonl"), atomically: true, encoding: .utf8
+        )
+        let first = try History(folder: folder).recent(limit: 10)
+        #expect(first.map(\.text) == ["サイド", "ホーム"])
+        #expect(try History(folder: folder).recent(limit: 10) == first)
+
+        let newLine = #"{"at":"2026-12-20T01:00:00Z","role":"assistant","text":"新しい返信"}"#
+        let expanded = [homeLine, newLine].joined(separator: "\n")
+        try expanded.write(to: main, atomically: true, encoding: .utf8)
+        #expect(try History(folder: folder).recent(limit: 10).map(\.text) == ["サイド", "ホーム", "新しい返信"])
+        #expect(try String(contentsOf: main, encoding: .utf8) == expanded)
+    }
+}
+
+@Test
+func memoryDedupAndUpdatesPreserveOwnerDecisions() throws {
+    try withFolder { folder in
+        let history = try History(folder: folder)
+        let original = "# メモ\n\n- 2026-12-17: 報告日は月曜 · from: chat\n- 報告日は月曜。\n"
+        try history.saveSoul("相談相手")
+        try history.append(Message(role: "user", text: "月曜を金曜に変える。"))
+        try history.saveMemory(original)
+        #expect(try history.tidy().contains("1 件"))
+        #expect(try history.memory().contains("2026-12-17"))
+        try history.saveMemory("- 報告日は金曜\n")
+        let reopened = try History(folder: folder)
+        try reopened.remember("- 報告日は月曜。\n- 進行状況も報告する。")
+        #expect(try reopened.memory() == "- 報告日は金曜\n- 進行状況も報告する。\n")
+        #expect(try reopened.updateMemory(replacing: "報告日は月曜", with: "報告日は火曜") == false)
+        #expect(try reopened.updateMemory(replacing: "報告日は金曜", with: "報告日は土曜"))
+        try reopened.remember("報告日は金曜")
+        #expect(try reopened.memory() == "- 報告日は土曜\n- 進行状況も報告する。\n")
+        #expect(try reopened.soul() == "相談相手")
+        #expect(try reopened.search("金曜").count == 1)
+    }
+}
+
+@Test
+func staleMemoryEditorCannotOverwriteNewEntries() throws {
+    try withFolder { folder in
+        let history = try History(folder: folder)
+        let baseline = try history.memory()
+        try history.remember("新しい記憶")
+        #expect(throws: HistoryError.self) {
+            try history.saveMemory("編集内容", expecting: baseline)
+        }
+        #expect(try history.memory() == "- 新しい記憶\n")
+    }
+}

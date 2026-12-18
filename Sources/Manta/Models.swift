@@ -1,0 +1,77 @@
+import Foundation
+
+enum Provider: String, Codable, CaseIterable, Identifiable {
+  case codex
+  case claude = "claude-code"
+  case agy = "antigravity"
+  case go = "opencode-go"
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .codex: "Codex"
+    case .claude: "Claude Code"
+    case .agy: "Antigravity"
+    case .go: "OpenCode Go"
+    }
+  }
+  var command: String {
+    switch self {
+    case .codex: "codex"
+    case .claude: "claude"
+    case .agy: "agy"
+    case .go: "opencode"
+    }
+  }
+}
+struct Account: Codable, Identifiable, Hashable {
+  var provider: Provider
+  var name: String
+  var id: String { provider.rawValue + "/" + name }
+  var label: String { provider.title + " · " + name }
+}
+struct Choice: Codable, Hashable {
+  var accountID = ""
+  var model = ""
+  var mode = ""
+}
+struct Bot: Identifiable, Codable, Equatable {
+  var id: String
+  var name: String
+  var allowed: [String] = []
+  var main = Choice()
+  var worker = Choice()
+  var upkeepDays = 1
+}
+struct Project: Codable, Identifiable, Hashable {
+  var path: String
+  var id: String { path }
+  var name: String { URL(fileURLWithPath: path).lastPathComponent }
+}
+struct Message: Codable, Identifiable, Hashable {
+  var id = UUID().uuidString
+  var date = Date()
+  var role: String
+  var text: String
+  var sourceID: String? = nil
+}
+struct Job: Identifiable, Codable {
+  var id = UUID().uuidString
+  var botID: String
+  var project: Project
+  var choice: Choice
+  var prompt: String
+  var status = "準備中"
+  var log = ""
+  var queued: [String] = []
+  var path: String?
+  var session: String?
+  var active: Bool { ["準備中", "実行中", "承認待ち"].contains(status) }
+}
+struct Approval: Identifiable {
+  var id = UUID()
+  var botID: String
+  var jobID: String?
+  var detail: String
+  var options: [String]
+  var reply: (Int?) -> Void
+}
