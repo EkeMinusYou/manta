@@ -107,10 +107,14 @@ struct CopyButton: View {
   @Environment(\.display) private var display
   let value: String
   @State private var copied = false
+  @discardableResult
+  static func copy(_ text: String) -> Bool {
+    NSPasteboard.general.clearContents()
+    return NSPasteboard.general.setString(text, forType: .string)
+  }
   var body: some View {
     Button {
-      NSPasteboard.general.clearContents()
-      copied = NSPasteboard.general.setString(value, forType: .string)
+      copied = Self.copy(value)
     } label: {
       Image(systemName: copied ? "checkmark" : "doc.on.doc")
         .font(.system(size: 12)).frame(width: 22, height: 22).contentShape(Rectangle())

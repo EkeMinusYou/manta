@@ -85,27 +85,50 @@ enum Preview {
     try render(ContentView(), store, "ready", 1100, 720)
     let history = try store.history(bot.id)
     try history.saveSoul("開発の相棒。判断の理由を伝え、作業が終わったら結果を報告する。")
+    let wording = Message(
+      date: Date().addingTimeInterval(-172800), role: "user", text: "認証エラーにメールとパスワードのどちらが違うか書かないで。")
+    try history.append(wording)
+    try history.remember("認証エラーでは、メールアドレスとパスワードのどちらが違うかを伏せる。", source: wording.id)
     let decision = Message(
       date: Date().addingTimeInterval(-86400), role: "user", text: "集計が木曜なので週次報告は金曜に。")
     try history.append(decision)
     try history.remember("週次報告は金曜日にまとめる。変更点と次の予定を先に書く。", source: decision.id)
     try history.remember("コードレビューは日本語で、コミットメッセージは英語で書く。")
     store.refreshNotes()
-    try store.record(bot.id, "user", "ログイン画面のエラー表示、Web と API の両方を直しておいて。前に決めた文言でお願い。")
-    try store.record(
-      bot.id, "assistant", "前回決めた「メールアドレスまたはパスワードが違います」に統一します。Web と API を並行して進めますね。",
-      source: store.messages.first?.id)
+    let today = Calendar.current.startOfDay(for: Date())
+    let request = Message(
+      date: today.addingTimeInterval(10 * 3600 + 24 * 60), role: "user",
+      text: "ログイン画面のエラー表示、Web と API の両方を直しておいて。前に決めた文言でお願い。")
+    let reply = Message(
+      date: request.date.addingTimeInterval(60), role: "assistant",
+      text: "前回決めた「メールアドレスまたはパスワードが違います」に統一します。Web と API を並行して進めますね。",
+      sourceID: wording.id)
+    let report = Message(
+      date: reply.date.addingTimeInterval(360), role: "assistant",
+      text: "API のテストは **すべて通りました**。\nいま Web 側で、入力し直したときの表示を確認しています。")
+    for message in [request, reply, report] { try history.append(message) }
+    store.messages = [request, reply, report]
     let web = Job(
       botID: bot.id, project: projects[0], choice: choice, prompt: "Web のエラー表示を修正", status: "実行中",
       startedAt: Date().addingTimeInterval(-378),
-      log: "LoginForm.tsx を編集\n開始  npm test", path: "/Projects/manta-web")
+      log: "LoginForm.tsx を編集\n開始  npm test", path: "/Projects/manta-web", originMessageID: reply.id
+    )
     let api = Job(
       botID: bot.id, project: projects[1], choice: choice, prompt: "API のエラー応答を統一", status: "完了",
-      log: "検証済み", session: "sample")
+      log: "検証済み", session: "sample", originMessageID: reply.id)
     store.library.jobs = [web, api]
-    try store.record(bot.id, "assistant", "API のテストは **すべて通りました**。\nいま Web 側で、入力し直したときの表示を確認しています。")
+    var turn = Turn(botID: bot.id, jobID: web.id, scheduled: nil)
+    turn.recordToolActivity("completed  ログイン画面を確認")
+    turn.recordToolActivity("completed  LoginForm.tsx を編集")
+    turn.recordToolActivity("開始  表示テストを実行中")
+    store.turns[web.id] = turn
     try render(ContentView(), store, "conversation", 1280, 820)
     try render(ContentView(), store, "compact", 860, 600, dark: true)
+    try render(
+      ContentView(detail: .work, focusedJobID: web.id), store, "work-log", 1280, 920, dark: true)
+    try render(
+      WorkerInstruction(job: web, instruction: "登録画面も同じ文言に揃えてください。"),
+      store, "follow-up", 465, 375)
     store.draft = "修正後の画面と API の返り値も確認して、差分をまとめてください。"
     store.selectedProjects = Set(projects.map(\.path))
     try render(ContentView(), store, "dispatch", 1060, 690)
@@ -114,12 +137,27 @@ enum Preview {
     try render(MemoryPanel(bot: bot), store, "memory", 332, 680)
     store.pending = [
       Approval(
-        botID: bot.id, jobID: web.id, detail: "npm test -- LoginForm", options: ["今回のみ許可", "拒否"],
+        botID: bot.id, jobID: web.id, detail: #"{"command":"npm test -- LoginForm"}"#,
+        options: ["今回のみ許可", "拒否"],
         reply: { _ in })
     ]
     store.library.jobs[0].status = "承認待ち"
     try render(ContentView(), store, "approval", 1280, 820)
     try render(ContentView(), store, "approval-compact", 860, 600, dark: true)
+    try render(
+      VStack(spacing: 0) {
+        ApprovalPanel(item: store.pending[0]).fixedSize(horizontal: false, vertical: true)
+        ConversationComposer(bot: bot)
+      }.background(Color.mantaSurface),
+      store, "approval-prompt", 700, 356)
+    store.pending[0].options = ["今回のみ許可", "このセッションで許可", "拒否", "中止"]
+    store.pending[0].detail = #"{"command":"npm test -- LoginForm","reason":"ログイン時のエラー表示を調べます。"}"#
+    store.pending.append(
+      Approval(botID: bot.id, detail: "API のテストを開始", options: ["ワーカーを開始", "拒否"], proposal: api))
+    try render(ContentView(), store, "approval-many", 860, 600)
+    try render(ContentView(focusedJobID: web.id), store, "approval-many-wide", 1280, 820)
+    store.focusedApprovalID = store.pending.last?.id
+    try render(ContentView(), store, "proposal", 860, 600, dark: true)
     _ = store.scheduler.save(
       Automation(
         botID: bot.id, name: "週次報告", prompt: "今週の変更点と来週の予定をまとめて", project: projects[0],

@@ -20,6 +20,7 @@ struct ContentView: View {
   @EnvironmentObject private var store: Store
   @State private var sidebarVisible = true
   @State var detail: DetailTab?
+  @State var focusedJobID: String?
   @State private var searching = false
   @State private var hideAutomaticWork = false
 
@@ -41,8 +42,11 @@ struct ContentView: View {
             if bot.main.accountID.isEmpty && store.messages.isEmpty {
               setup(bot)
             } else {
-              ConversationTimeline(bot: bot, showWork: { detail = .work })
-                .id(bot.id)
+              ConversationTimeline(bot: bot) { jobID in
+                focusedJobID = jobID
+                detail = .work
+              }
+              .id(bot.id)
               if let approval = store.focusedApproval {
                 ApprovalPanel(item: approval)
                   .id(approval.id)
@@ -72,6 +76,7 @@ struct ContentView: View {
     .sheet(isPresented: $searching) { TimelineSearch() }
     .onAppear { if running > 0 && detail == nil { detail = .work } }
     .onChange(of: store.selected) {
+      focusedJobID = nil
       hideAutomaticWork = false
       detail = running > 0 ? .work : nil
     }
@@ -300,7 +305,7 @@ struct ContentView: View {
       Hairline()
       Group {
         switch tab {
-        case .work: WorkerPanel()
+        case .work: WorkerPanel(focusedJobID: $focusedJobID)
         case .memory: MemoryPanel(bot: bot)
         case .automation: AutomationPanel(scheduler: store.scheduler, botID: bot.id)
         }

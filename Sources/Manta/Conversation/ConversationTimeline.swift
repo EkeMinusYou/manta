@@ -7,11 +7,15 @@ struct ConversationTimeline: View {
   @State private var position = ScrollPosition(idType: String.self)
   @State private var pinnedToBottom = true
   let bot: Bot
-  let showWork: () -> Void
-
-  private var activeJobs: [Job] { store.jobs.filter(\.active) }
+  let showWork: (String) -> Void
 
   var body: some View {
+    let messages = store.messages
+    let messageIDs = Set(messages.map(\.id))
+    let jobs = Dictionary(grouping: store.jobs) { job -> String? in
+      guard let id = job.originMessageID, messageIDs.contains(id) else { return nil }
+      return id
+    }
     if store.sourceMessageID != nil {
       HStack {
         Label("過去の会話", systemImage: "clock.arrow.circlepath")
@@ -19,7 +23,7 @@ struct ConversationTimeline: View {
         Button("最新の会話に戻る") {
           store.restoreRecent()
           position.scrollTo(edge: .bottom)
-        }.buttonStyle(.borderless)
+        }.buttonStyle(.manta(.link))
       }.padding(13).background(display.accent.tint)
     }
     ScrollView {
@@ -29,7 +33,7 @@ struct ConversationTimeline: View {
             let top = store.messages.first?.id
             store.loadMore()
             if let top { position.scrollTo(id: top, anchor: .top) }
-          }.buttonStyle(.borderless)
+          }.buttonStyle(.manta(.link))
         }
         if store.messages.isEmpty && store.streaming.isEmpty {
           VStack(spacing: 15) {
@@ -40,29 +44,37 @@ struct ConversationTimeline: View {
               .frame(maxWidth: 340).lineSpacing(4)
           }.padding(.vertical, 36)
         }
-        ForEach(Array(store.messages.enumerated()), id: \.element.id) { index, message in
-          VStack(spacing: 13) {
-            if shouldShowDate(index, message) {
-              Group {
+        ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+          let previous = index > 0 ? messages[index - 1].date : nil
+          let newDay =
+            previous.map { !Calendar.current.isDate($0, inSameDayAs: message.date) } ?? true
+          let pause = previous.map { message.date.timeIntervalSince($0) >= 300 } ?? false
+          VStack(spacing: 22) {
+            if newDay || pause {
+              HStack(spacing: 6) {
                 if Calendar.current.isDateInToday(message.date) {
-                  Text("今日")
-                } else {
+                  if newDay { Text("今日") }
+                } else if newDay {
                   Text(message.date, format: .dateTime.year().month().day().weekday())
                 }
+                timestamp(message.date)
               }
-              .font(.caption)
-              .foregroundStyle(.secondary)
+              .font(display.ui(12))
+              .foregroundStyle(Color.mantaMuted)
               .accessibilityAddTraits(.isHeader)
             }
-            row(message)
+            row(message, showsTime: !newDay && !pause)
+            if let linked = jobs[message.id] { workLinks(linked) }
           }
           .id(message.id)
         }
         if store.sourceMessageID == nil && !store.streaming.isEmpty {
           assistantRow(store.streaming, time: nil)
         }
-        if store.sourceMessageID == nil && !activeJobs.isEmpty {
-          activeWorkLink
+        if store.sourceMessageID == nil, let unlinked = jobs[nil]?.filter(\.active),
+          !unlinked.isEmpty
+        {
+          workLinks(unlinked)
         }
         if store.sourceMessageID == nil, store.busy, !store.activity.isEmpty {
           HStack(spacing: 9) {
@@ -120,31 +132,34 @@ struct ConversationTimeline: View {
     }
   }
 
-  private var activeWorkLink: some View {
+  private func workLinks(_ jobs: [Job]) -> some View {
     VStack(spacing: 0) {
-      ForEach(activeJobs) { job in
-        Button(action: showWork) {
-          HStack(spacing: 10) {
-            Image(systemName: job.status == "承認待ち" ? "checkmark.shield" : "circle.dotted")
-            Text(job.project.name).fontWeight(.semibold).lineLimit(1)
-            Text(job.prompt).foregroundStyle(Color.mantaMuted).lineLimit(1)
+      ForEach(jobs) { job in
+        let color = job.statusColor(display.accent)
+        Button {
+          showWork(job.id)
+        } label: {
+          HStack(spacing: 12) {
+            Image(systemName: job.icon).foregroundStyle(color).frame(width: 17)
+            Text(job.prompt).font(display.ui(14, .medium)).lineLimit(1)
+            Text(job.project.name).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+              .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
             Spacer(minLength: 0)
-            Text(job.status)
-              .foregroundStyle(job.status == "承認待ち" ? Color.mantaWarning : display.accent.ink)
-              .fixedSize()
-            Image(systemName: "chevron.right").font(.caption)
-          }.padding(12).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-        if job.id != activeJobs.last?.id { Hairline() }
+            Text(job.status).foregroundStyle(color).font(display.ui(12, .semibold)).fixedSize()
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.mantaMuted)
+          }.frame(minHeight: 46).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(job.project.path + "\n" + job.prompt)
+        if job.id != jobs.last?.id { Hairline() }
       }
     }
+    .padding(.horizontal, 17)
     .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 12))
-    .padding(.leading, 44)
+    .padding(.leading, 49).padding(.trailing, 23)
   }
 
   @ViewBuilder
-  private func row(_ message: Message) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+  private func row(_ message: Message, showsTime: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
       switch message.role {
       case "user":
         VStack(alignment: .trailing, spacing: 4) {
@@ -158,15 +173,12 @@ struct ConversationTimeline: View {
             .frame(
               maxWidth: display.width == .standard ? 466 : display.width == .wide ? 655 : .infinity,
               alignment: .trailing)
-          HStack(spacing: 6) {
-            CopyButton(value: message.text)
-            timestamp(message.date)
-          }
+          if showsTime { timestamp(message.date) }
         }
         .padding(.leading, 55)
         .frame(maxWidth: .infinity, alignment: .trailing)
       case "assistant":
-        assistantRow(message.text, time: message.date)
+        assistantRow(message.text, time: showsTime ? message.date : nil, streaming: false)
       default:
         notice(message)
       }
@@ -175,15 +187,26 @@ struct ConversationTimeline: View {
           store.reveal(sourceID)
           position.scrollTo(id: sourceID, anchor: .center)
         } label: {
-          Label("元の会話を開く", systemImage: "arrow.up.right")
+          HStack(spacing: 7) {
+            Image(systemName: "clock.arrow.circlepath")
+            if let date = store.messages.first(where: { $0.id == sourceID })?.date
+              ?? store.memorySections.first(where: { $0.source?.id == sourceID })?.source?.date
+            {
+              Text(date, format: .dateTime.month().day()) + Text("の会話を開く")
+            } else {
+              Text("元の会話を開く")
+            }
+            Image(systemName: "arrow.up.right")
+          }
         }
-        .font(.callout.weight(.medium))
-        .buttonStyle(.borderless)
-        .foregroundStyle(display.accent.ink)
-        .padding(.leading, 44)
+        .buttonStyle(.manta(.link))
+        .padding(.leading, 40)
       }
     }
-    .font(.system(size: 15))
+    .contextMenu {
+      Button("発言をコピー") { CopyButton.copy(message.text) }
+    }
+    .accessibilityAction(named: "発言をコピー") { CopyButton.copy(message.text) }
     .padding(4)
     .background {
       if store.sourceMessageID == message.id {
@@ -205,7 +228,7 @@ struct ConversationTimeline: View {
             ? "exclamationmark.triangle" : complete ? "checkmark.circle" : "info.circle"
         )
         .foregroundStyle(failed ? Color.mantaWarning : display.accent.ink)
-        Text(title).font(.system(size: 14, weight: .semibold)).textSelection(.enabled)
+        Text(title).font(display.ui(14, .semibold)).textSelection(.enabled)
         Spacer(minLength: 0)
         timestamp(message.date)
         CopyButton(value: message.text)
@@ -219,18 +242,16 @@ struct ConversationTimeline: View {
     .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
   }
 
-  private func assistantRow(_ text: String, time: Date?) -> some View {
-    HStack(alignment: .top, spacing: 12) {
+  private func assistantRow(_ text: String, time: Date?, streaming: Bool = true) -> some View {
+    HStack(alignment: .top, spacing: 13) {
       BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 9) {
           Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
-          if let time {
-            timestamp(time)
-            CopyButton(value: text)
-          }
+          if let time { timestamp(time) }
+          if !streaming { CopyButton(value: text) }
         }
-        if time != nil {
+        if !streaming {
           MessageBody(text: text, chat: true)
         } else {
           Text(text).font(display.chatFont).lineSpacing(display.lineSpacing).foregroundStyle(
@@ -240,18 +261,13 @@ struct ConversationTimeline: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    }.padding(.trailing, 18)
   }
 
   private func timestamp(_ date: Date) -> some View {
     Text(date, format: .dateTime.hour().minute())
-      .font(.caption)
-      .foregroundStyle(.secondary)
-  }
-
-  private func shouldShowDate(_ index: Int, _ message: Message) -> Bool {
-    index == 0
-      || !Calendar.current.isDate(store.messages[index - 1].date, inSameDayAs: message.date)
+      .font(display.ui(12))
+      .foregroundStyle(Color.mantaMuted)
   }
 
 }

@@ -1,17 +1,17 @@
 import SwiftUI
 
 struct ApprovalPanel: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   let item: Approval
   @State private var details = false
 
   private var job: Job? { item.proposal ?? store.jobs.first { $0.id == item.jobID } }
 
-  private var summary: String {
-    if let proposal = item.proposal { return proposal.prompt }
+  private var command: String? {
     guard let data = try? JSONSerialization.jsonObject(with: Data(item.detail.utf8)) as? WireObject,
       let command = data["command"] as? String
-    else { return item.detail }
+    else { return nil }
     return [command, data["reason"] as? String].compactMap { $0 }.joined(separator: "\n")
   }
 
@@ -23,10 +23,16 @@ struct ApprovalPanel: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 9) {
+    let commandText = command
+    let summary = item.proposal?.prompt ?? commandText ?? item.detail
+    let title =
+      item.proposal != nil ? "ワーカーに依頼しますか？" : (commandText == nil ? "実行内容を確認" : "コマンドの実行を確認")
+    VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Label(item.proposal == nil ? "確認が必要です" : "ワーカーに依頼しますか？", systemImage: "checkmark.shield")
-          .font(.headline).foregroundStyle(Color.mantaWarning)
+        HStack(spacing: 10) {
+          Image(systemName: "checkmark.shield").foregroundStyle(Color.mantaWarning)
+          Text(title).font(display.ui(16, .bold))
+        }
         Spacer()
         if store.approvals.count > 1 {
           Menu("確認待ち \(store.approvals.count) 件") {
@@ -39,42 +45,54 @@ struct ApprovalPanel: View {
                 store.focusedApprovalID = entry.id
               }
             }
-          }.fixedSize()
+          }.menuStyle(.borderlessButton).fixedSize()
         }
       }
-      Text(context).foregroundStyle(Color.mantaMuted).font(.callout).lineLimit(1).help(context)
+      Text(context).foregroundStyle(Color.mantaMuted).font(display.ui(13, .medium))
+        .lineLimit(1).truncationMode(.middle).help(context)
       ScrollView {
-        Text(summary).font(.system(size: 13, design: item.proposal == nil ? .monospaced : .default))
-          .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+        Text(verbatim: summary).font(item.proposal == nil ? display.monospace : display.ui(14))
+          .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 14).padding(.vertical, 12)
       }
-      .frame(minHeight: 38, idealHeight: 56, maxHeight: 100)
+      .frame(
+        minHeight: 44, idealHeight: summary.contains("\n") || summary.count > 45 ? 78 : 46,
+        maxHeight: 100
+      )
       .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 7))
       HStack {
-        Button("詳細") { details = true }.buttonStyle(.borderless)
+        Button("詳細") { details = true }.buttonStyle(.manta(.link))
           .popover(isPresented: $details) {
             ScrollView {
-              Text(item.detail).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+              Text(verbatim: item.detail).font(display.monospace).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-            }.frame(width: 480, height: 300)
+            }.frame(width: 480, height: 300).background(Color.mantaSurface)
           }
         Spacer(minLength: 4)
         ViewThatFits(in: .horizontal) {
-          HStack { choices }.fixedSize()
+          HStack(spacing: 10) { choices }.fixedSize()
           Menu("回答を選ぶ") { choices }.fixedSize()
         }
-      }
+      }.padding(.top, 4)
     }
-    .padding(14)
-    .background(Color.mantaWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
-    .padding(.horizontal, 22).padding(.bottom, 10).frame(maxWidth: 820)
+    .padding(18)
+    .background(Color.mantaCaution, in: RoundedRectangle(cornerRadius: 14))
+    .padding(.horizontal, 28).padding(.bottom, 22).frame(maxWidth: display.columnWidth)
   }
 
   @ViewBuilder private var choices: some View {
-    ForEach(Array(item.options.enumerated()), id: \.offset) { index, option in
-      Button(option) { store.answer(item, index) }
+    let primary = item.options.firstIndex(of: item.proposal == nil ? "今回のみ許可" : "ワーカーを開始")
+    ForEach(item.options.indices, id: \.self) { index in
+      if index != primary {
+        Button(item.options[index]) { store.answer(item, index) }.buttonStyle(.manta(.plain))
+      }
     }
     if !item.options.contains(where: { ["拒否", "中止", "閉じる", "スキップ"].contains($0) }) {
-      Button("キャンセル") { store.answer(item, nil) }
+      Button("キャンセル") { store.answer(item, nil) }.buttonStyle(.manta(.plain))
+    }
+    if let primary {
+      Button(item.options[primary]) { store.answer(item, primary) }
+        .buttonStyle(.manta(.primary, width: 124))
     }
   }
 }
