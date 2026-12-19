@@ -111,7 +111,9 @@ struct ConversationComposer: View {
       RoundedRectangle(cornerRadius: 17)
         .strokeBorder(focused ? display.accent.ink.opacity(0.65) : Color.mantaMuted.opacity(0.40))
     }
-    .padding(.horizontal, 32).padding(.bottom, 24).frame(maxWidth: display.columnWidth)
+    .padding(.horizontal, store.focusedApproval == nil ? 32 : 28)
+    .padding(.bottom, store.focusedApproval == nil ? 24 : 18)
+    .frame(maxWidth: display.columnWidth)
     .fileImporter(
       isPresented: $importing, allowedContentTypes: [.folder], allowsMultipleSelection: true
     ) { result in

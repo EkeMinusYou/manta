@@ -66,7 +66,6 @@ struct ContentView: View {
               if let approval = store.focusedApproval {
                 ApprovalPanel(item: approval)
                   .id(approval.id)
-                  .frame(maxHeight: geometry.size.height * 0.38)
                   .fixedSize(horizontal: false, vertical: true)
               }
               if bot.main.accountID.isEmpty {
@@ -145,7 +144,10 @@ struct ContentView: View {
         }
         .font(display.ui(13)).padding(.horizontal, 11).frame(height: 36)
         .foregroundStyle(Color.mantaMuted)
-        .background(Color.mantaMuted.opacity(0.065), in: RoundedRectangle(cornerRadius: 9))
+        .background(
+          display.sidebar == .standard ? Color.mantaSearch : Color.mantaMuted.opacity(0.07),
+          in: RoundedRectangle(cornerRadius: 9)
+        )
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -218,7 +220,7 @@ struct ContentView: View {
       }
       .padding(.leading, 11).padding(.trailing, 13).padding(.vertical, 12)
       .background(
-        selected ? display.accent.ink.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 11)
+        selected ? display.sidebarSelection : .clear, in: RoundedRectangle(cornerRadius: 11)
       )
       .contentShape(Rectangle())
     }
@@ -286,7 +288,8 @@ struct ContentView: View {
               if !compact || showSidebar { Image(systemName: tab.icon) }
               Text(tab.rawValue)
               if tab == .work && running > 0 { Text("\(running)").monospacedDigit() }
-            }.padding(.horizontal, compact ? 3 : 8).fixedSize()
+            }.padding(.horizontal, compact ? 3 : 8)
+              .frame(minWidth: compact ? nil : 74).fixedSize()
           }.buttonStyle(PanelButton(selected: detail == tab))
             .accessibilityAddTraits(detail == tab ? .isSelected : [])
         }

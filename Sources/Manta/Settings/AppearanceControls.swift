@@ -21,7 +21,7 @@ struct Segments<Value: Hashable>: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
       }
-    }.padding(3).background(Color.mantaSidebar, in: RoundedRectangle(cornerRadius: 9))
+    }.padding(3).background(Color.mantaSegments, in: RoundedRectangle(cornerRadius: 9))
       .accessibilityElement(children: .contain).accessibilityLabel(label)
   }
 }

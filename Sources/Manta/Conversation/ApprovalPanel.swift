@@ -50,16 +50,17 @@ struct ApprovalPanel: View {
       }
       Text(context).foregroundStyle(Color.mantaMuted).font(display.ui(13, .medium))
         .lineLimit(1).truncationMode(.middle).help(context)
-      ScrollView {
-        Text(verbatim: summary).font(item.proposal == nil ? display.monospace : display.ui(14))
-          .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 14).padding(.vertical, 12)
+      let body = Text(verbatim: summary)
+        .font(item.proposal == nil ? display.monospace : display.ui(14))
+        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 12)
+      ViewThatFits(in: .vertical) {
+        body.fixedSize(horizontal: false, vertical: true)
+        ScrollView { body }.frame(height: 100)
       }
-      .frame(
-        minHeight: 44, idealHeight: summary.contains("\n") || summary.count > 45 ? 78 : 46,
-        maxHeight: 100
-      )
-      .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 7))
+      .frame(minHeight: 44, maxHeight: 100)
+      .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 8))
+      .padding(.top, 8)
       HStack {
         Button("詳細") { details = true }.buttonStyle(.manta(.link))
           .popover(isPresented: $details) {
@@ -71,13 +72,22 @@ struct ApprovalPanel: View {
         Spacer(minLength: 4)
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 10) { choices }.fixedSize()
-          Menu("回答を選ぶ") { choices }.fixedSize()
+          HStack(spacing: 4) { choices }.controlSize(.small).fixedSize()
+          Menu {
+            choices
+          } label: {
+            HStack {
+              Text("回答を選ぶ")
+              Image(systemName: "chevron.down").font(.caption)
+            }
+          }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.manta(.outline)).fixedSize()
         }
-      }.padding(.top, 4)
+      }.padding(.top, 6)
     }
-    .padding(18)
+    .padding(.horizontal, 18).padding(.vertical, 18.5)
     .background(Color.mantaCaution, in: RoundedRectangle(cornerRadius: 14))
-    .padding(.horizontal, 28).padding(.bottom, 22).frame(maxWidth: display.columnWidth)
+    .padding(.horizontal, 28).padding(.top, 18).padding(.bottom, 22).frame(
+      maxWidth: display.columnWidth)
   }
 
   @ViewBuilder private var choices: some View {

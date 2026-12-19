@@ -131,7 +131,10 @@ enum Preview {
     let api = Job(
       botID: bot.id, project: projects[1], choice: choice, prompt: "API のエラー応答を統一", status: "完了",
       log: "検証済み", session: "sample", originMessageID: reply.id)
-    store.library.jobs = [web, api]
+    let older = Job(
+      botID: bot.id, project: projects[0], choice: choice, prompt: "リリースノートの確認", status: "完了",
+      finishedAt: today.addingTimeInterval(-86400), log: "変更点を確認しました。")
+    store.library.jobs = [web, api, older]
     var turn = Turn(botID: bot.id, jobID: web.id, scheduled: nil)
     turn.recordToolActivity("completed  ログイン画面を確認")
     turn.recordToolActivity("completed  LoginForm.tsx を編集")
@@ -183,6 +186,16 @@ enum Preview {
       Approval(botID: bot.id, detail: "API のテストを開始", options: ["ワーカーを開始", "拒否"], proposal: api))
     try render(ContentView(), store, "approval-many", 860, 600)
     try render(ContentView(focusedJobID: web.id), store, "approval-many-wide", 1280, 820)
+    store.setAppearance(colors)
+    store.selectedProjects = Set(projects.map(\.id))
+    store.draft = String(repeating: "エラー時の表示と API の内容も確認してください。", count: 4)
+    try render(ContentView(), store, "approval-large", 860, 600)
+    store.pending[0].options.append("次から同じ操作を許可する")
+    store.pending[0].detail = String(repeating: "修正を確認してください。\n", count: 18)
+    try render(ContentView(), store, "approval-long", 860, 600)
+    store.setAppearance(DisplayPreferences())
+    store.selectedProjects = []
+    store.draft = ""
     store.focusedApprovalID = store.pending.last?.id
     try render(ContentView(), store, "proposal", 860, 600, dark: true)
     store.pending = []

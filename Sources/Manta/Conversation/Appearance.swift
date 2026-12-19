@@ -7,6 +7,8 @@ extension EnvironmentValues {
 extension Color {
   static let mantaInk = pair(0x1B2D32, 0xE1EDED)
   static let mantaSidebar = pair(0xEFF4F4, 0x1F2527)
+  static let mantaSearch = pair(0xE3EBEB, 0x282F31)
+  static let mantaSegments = pair(0xECF2F2, 0x1F2527)
   static let mantaSettings = pair(0xF2F7F7, 0x20272A)
   static let mantaInspector = pair(0xF6F9F9, 0x22282A)
   static let mantaSurface = pair(0xFFFFFF, 0x191D1F)
@@ -14,7 +16,7 @@ extension Color {
   static let mantaLine = pair(0xD8E3E4, 0x414B4F)
   static let mantaMuted = pair(0x536B71, 0xADBDC3)
   static let mantaWarning = pair(0x925008, 0xFFBC66)
-  static let mantaCaution = pair(0xFFF7E9, 0x403323)
+  static let mantaCaution = pair(0xFFF7E8, 0x403323)
 
   static func pair(_ day: Int, _ night: Int) -> Color {
     Color(
@@ -72,6 +74,10 @@ extension DisplayPreferences.Accent {
     case .slate: .pair(0xE6EEF2, 0x293B45)
     }
   }
+
+  var bubble: Color {
+    self == .teal ? .pair(0xE1F3F0, 0x203D3A) : tint
+  }
 }
 
 extension DisplayPreferences {
@@ -117,6 +123,10 @@ extension DisplayPreferences {
     case .spacious: 44
     }
   }
+  var sidebarSelection: Color {
+    sidebar == .standard && accent == .teal
+      ? .pair(0xD0E9E5, 0x293939) : accent.ink.opacity(0.12)
+  }
   var columnWidth: CGFloat {
     switch width {
     case .standard: 790
@@ -146,6 +156,7 @@ struct MantaButtonStyle: ButtonStyle {
   enum Role { case primary, secondary, outline, plain, link }
   @Environment(\.display) private var display
   @Environment(\.isEnabled) private var enabled
+  @Environment(\.controlSize) private var size
   @State private var hover = false
   let role: Role
   var minWidth: CGFloat = 0
@@ -171,7 +182,7 @@ struct MantaButtonStyle: ButtonStyle {
     return configuration.label
       .font(display.ui(role == .link ? 13 : 14, role == .plain ? .medium : .semibold))
       .foregroundStyle(foreground)
-      .padding(.horizontal, role == .link ? 5 : 14)
+      .padding(.horizontal, role == .link ? 5 : (size == .small ? 6 : 14))
       .frame(minWidth: minWidth, minHeight: role == .link ? 26 : 34)
       .background(fill, in: shape)
       .overlay {

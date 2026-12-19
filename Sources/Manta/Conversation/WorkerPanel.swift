@@ -146,7 +146,7 @@ private struct WorkerCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       Button(action: toggle) {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 15) {
           HStack {
             Label(job.status, systemImage: job.icon).font(display.ui(12, .bold))
               .foregroundStyle(job.statusColor(display.accent))
@@ -165,7 +165,7 @@ private struct WorkerCard: View {
             .lineLimit(expanded ? nil : 2).multilineTextAlignment(.leading).lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
           if job.active || expanded {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 11) {
               Label(job.project.name, systemImage: "folder").lineLimit(1).help(job.project.path)
               Text(account).lineLimit(1).truncationMode(.middle).help(account)
             }.font(display.ui(13)).foregroundStyle(Color.mantaMuted)
@@ -176,14 +176,16 @@ private struct WorkerCard: View {
               )
               .help(job.project.path + "\n" + account)
           }
-        }.frame(maxWidth: .infinity, minHeight: 90, alignment: .leading).contentShape(Rectangle())
+        }.frame(maxWidth: .infinity, minHeight: 94, alignment: .leading).contentShape(Rectangle())
       }.buttonStyle(.plain).help(expanded ? "詳細を閉じる" : "作業ログと詳細を表示")
       if let approval {
         Button("確認内容を表示") { store.focusedApprovalID = approval.id }
           .buttonStyle(.manta(.link))
       } else if job.active || job.status == "失敗" {
-        Hairline()
-        progress
+        VStack(alignment: .leading, spacing: 8) {
+          Hairline()
+          progress
+        }.padding(.top, 4)
       }
       if !job.queued.isEmpty {
         Label("追加指示 \(job.queued.count) 件を待機中", systemImage: "clock")
@@ -199,7 +201,7 @@ private struct WorkerCard: View {
             Button("中断", role: .destructive) { store.stopJob(job.id) }
               .buttonStyle(.manta(.outline, width: 80))
           }
-        }.padding(.top, job.active ? 10 : 0)
+        }.padding(.top, job.active ? 16 : 0)
       }
     }
     .padding(16).frame(maxWidth: .infinity, alignment: .leading)

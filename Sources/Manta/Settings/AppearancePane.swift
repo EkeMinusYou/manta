@@ -158,9 +158,9 @@ struct AppearancePane: View {
               }
             }
           }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-            .background(display.accent.ink.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .background(display.sidebarSelection, in: RoundedRectangle(cornerRadius: 8))
         }
-        .padding(7).frame(width: CGFloat(display.sidebarWidth) * 0.94, height: 92)
+        .padding(7).frame(width: CGFloat(display.sidebarWidth) * 0.95, height: 92)
         .background(SidebarBackground())
         VStack(alignment: .leading, spacing: 9) {
           RoundedRectangle(cornerRadius: 8).fill(display.accent.tint).frame(width: 124, height: 19)
@@ -172,7 +172,7 @@ struct AppearancePane: View {
       }
       .clipShape(RoundedRectangle(cornerRadius: 9))
       .padding(.vertical, 13).padding(.horizontal, 16)
-      .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
+      .background(Color.mantaSettings, in: RoundedRectangle(cornerRadius: 10))
       .accessibilityHidden(true)
       .padding(.bottom, 13)
       HStack {

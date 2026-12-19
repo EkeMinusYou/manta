@@ -146,9 +146,9 @@ struct ConversationTimeline: View {
             Spacer(minLength: 0)
             Text(job.status).foregroundStyle(color).font(display.ui(12, .semibold)).fixedSize()
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.mantaMuted)
-          }.frame(minHeight: 46).contentShape(Rectangle())
+          }.frame(minHeight: 47).contentShape(Rectangle())
         }.buttonStyle(.plain).help(job.project.path + "\n" + job.prompt)
-        if job.id != jobs.last?.id { Hairline() }
+        if job.id != jobs.last?.id { Hairline().padding(.leading, 29) }
       }
     }
     .padding(.horizontal, 17)
@@ -158,7 +158,7 @@ struct ConversationTimeline: View {
 
   @ViewBuilder
   private func row(_ message: Message, showsTime: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 20) {
       switch message.role {
       case "user":
         VStack(alignment: .trailing, spacing: 4) {
@@ -167,8 +167,8 @@ struct ConversationTimeline: View {
             .foregroundStyle(display.textColor)
             .lineSpacing(display.lineSpacing)
             .textSelection(.enabled)
-            .padding(.horizontal, 18).padding(.vertical, 16)
-            .background(display.accent.tint, in: RoundedRectangle(cornerRadius: 17))
+            .padding(.horizontal, 18).padding(.vertical, 17)
+            .background(display.accent.bubble, in: RoundedRectangle(cornerRadius: 17))
             .frame(
               maxWidth: display.width == .standard ? 466 : display.width == .wide ? 655 : .infinity,
               alignment: .trailing)
