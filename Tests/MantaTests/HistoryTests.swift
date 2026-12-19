@@ -91,8 +91,8 @@ func staleMemoryEditorCannotOverwriteNewEntries() throws {
 @Test
 func memorySourcesFollowUpdatesAcrossRestartsButNeverManualRewrites() throws {
     try withFolder { folder in
-        let first = Message(role: "user", text: "週次報告を月曜にお願い")
-        let second = Message(role: "user", text: "集計が木曜なので、金曜にして")
+        let first = Message(date: Date(timeIntervalSince1970: 1), role: "user", text: "週次報告を月曜にお願い")
+        let second = Message(date: Date(timeIntervalSince1970: 2), role: "user", text: "集計が木曜なので、金曜にして")
         let history = try History(folder: folder)
         try history.append(first)
         try history.append(second)
