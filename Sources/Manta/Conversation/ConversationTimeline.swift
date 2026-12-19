@@ -20,10 +20,7 @@ struct ConversationTimeline: View {
       HStack {
         Label("過去の会話", systemImage: "clock.arrow.circlepath")
         Spacer()
-        Button("最新の会話に戻る") {
-          store.restoreRecent()
-          position.scrollTo(edge: .bottom)
-        }.buttonStyle(.manta(.link))
+        Button("最新の会話に戻る") { store.restoreRecent() }.buttonStyle(.manta(.link))
       }.padding(13).background(display.accent.tint)
     }
     ScrollView {
@@ -94,7 +91,7 @@ struct ConversationTimeline: View {
       .frame(maxWidth: .infinity)
     }
     .scrollPosition($position)
-    .defaultScrollAnchor(.bottom, for: .initialOffset)
+    .defaultScrollAnchor(store.sourceMessageID == nil ? .bottom : .top, for: .initialOffset)
     .onScrollGeometryChange(for: Bool.self) { geometry in
       geometry.visibleRect.maxY + 120 >= geometry.contentSize.height
     } action: { _, nearBottom in
@@ -111,9 +108,11 @@ struct ConversationTimeline: View {
         position.scrollTo(edge: .bottom)
       }
     }
-    .onChange(of: store.sourceMessageID) { _, id in
+    .onChange(of: store.sourceMessageID, initial: true) { previous, id in
       if let id {
         position.scrollTo(id: id, anchor: .center)
+      } else if previous != nil {
+        position.scrollTo(edge: .bottom)
       }
     }
     .onChange(of: store.streaming) {
@@ -212,6 +211,7 @@ struct ConversationTimeline: View {
       if store.sourceMessageID == message.id {
         RoundedRectangle(cornerRadius: 10)
           .fill(display.accent.ink.opacity(0.10))
+          .strokeBorder(display.accent.ink.opacity(0.6))
       }
     }
   }

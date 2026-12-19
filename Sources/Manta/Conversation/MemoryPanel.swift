@@ -1,144 +1,214 @@
 import SwiftUI
 
 struct MemoryPanel: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   let bot: Bot
-  @State private var editing: Note?
-  private enum Note: String, Identifiable {
-    case soul = "人格"
-    case memory = "長期記憶"
-    var id: Self { self }
-    var file: String { self == .soul ? "SOUL.md" : "MEMORY.md" }
+  @State private var editing: NoteEditor.Target?
+  @State private var removing: Removal?
+  @State private var showUpkeep = false
+  @State private var showResult = false
+  @State private var hasMore = false
+
+  private struct Removal {
+    let section: MemorySection
+    let baseline: String
   }
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        title(.soul)
-        if store.soul.isEmpty {
-          Text("Bot の役割や振る舞いを設定できます。").foregroundStyle(Color.mantaMuted)
-        } else {
-          MessageBody(text: store.soul)
-        }
-        Hairline()
-        title(.memory)
-        if store.memorySections.isEmpty {
-          Text("会話を通して覚えた好みや決定がここに残ります。")
-            .foregroundStyle(Color.mantaMuted).lineSpacing(4)
-        }
-        ForEach(store.memorySections) { section in
-          VStack(alignment: .leading, spacing: 7) {
-            MessageBody(text: section.text)
-            if let source = section.source {
-              Button {
-                store.reveal(source.id)
-              } label: {
-                HStack(spacing: 5) {
-                  Text(source.date, format: .dateTime.month().day())
-                  Text("の会話を開く")
-                  Image(systemName: "arrow.up.right")
-                }.font(.system(size: 12, weight: .medium))
-              }.buttonStyle(.borderless)
-            }
-          }
-        }
-        Hairline()
-        VStack(alignment: .leading, spacing: 12) {
+    VStack(spacing: 0) {
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          InspectorHeading(title: "人格と記憶", action: "記憶を追加") { edit(.append) }
+            .padding(.horizontal, -4).padding(.bottom, 16)
           HStack {
-            Label("記憶の整理", systemImage: "sparkles").font(.headline)
+            Text("人格  SOUL.md")
             Spacer()
-            Button("今すぐ整理") { store.tidy() }.buttonStyle(.borderless)
-          }
-          Picker(
-            "重複の整理",
-            selection: Binding(
-              get: { bot.upkeepDays },
-              set: { days in
-                var updated = bot
-                updated.upkeepDays = days
-                store.saveBot(updated)
-              })
-          ) {
-            Text("無効").tag(0)
-            Text("毎日").tag(1)
-            Text("毎週").tag(7)
-            if ![0, 1, 7].contains(bot.upkeepDays) {
-              Text("\(bot.upkeepDays) 日ごと").tag(bot.upkeepDays)
+            Button {
+              edit(.soul)
+            } label: {
+              Image(systemName: "pencil")
             }
-          }.pickerStyle(.segmented).labelsHidden()
-          if bot.upkeepDays > 0 {
-            Text("午前3時以降、起動中に重複した記憶をまとめます。").font(.callout).foregroundStyle(Color.mantaMuted)
+            .buttonStyle(PanelButton()).accessibilityLabel("人格を編集").help("人格を編集")
+            .padding(.trailing, -6)
+          }.padding(.bottom, 5)
+            .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+          if store.soul.isEmpty {
+            Text("Bot の役割や振る舞いを設定できます。")
+              .lineSpacing(5).foregroundStyle(Color.mantaMuted)
+          } else {
+            MessageBody(text: store.soul)
           }
-          if !store.upkeepResult.isEmpty {
-            Text(store.upkeepResult).font(.callout).foregroundStyle(Color.mantaMuted).textSelection(
-              .enabled)
+          Hairline().padding(.top, 26).padding(.bottom, 24)
+          HStack {
+            Text("長期記憶  MEMORY.md").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+            Spacer()
+            Button("全文を編集") { edit(.memory) }.buttonStyle(.manta(.link))
+              .accessibilityLabel("長期記憶の全文を編集")
+          }.padding(.bottom, 18)
+          if store.memorySections.isEmpty {
+            Text("会話を通して覚えた好みや決定がここに残ります。")
+              .lineSpacing(5).foregroundStyle(Color.mantaMuted)
+            Button("記憶を追加…") { edit(.append) }.buttonStyle(.manta(.secondary)).padding(.top, 16)
           }
-        }
-      }.font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading).padding(19)
+          ForEach(store.memorySections) { section in
+            row(section)
+            Hairline().padding(.top, 13).padding(.bottom, 23)
+          }
+        }.padding(.horizontal, 21).padding(.top, 20)
+      }
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        geometry.visibleRect.maxY + 1 < geometry.contentSize.height
+      } action: { _, more in
+        hasMore = more
+      }
+      upkeep.overlay(alignment: .top) { if hasMore { Hairline() } }
     }
-    .sheet(item: $editing) { note in
-      Editor(note: note, initial: note == .soul ? store.soul : store.memory)
+    .sheet(item: $editing) { target in
+      NoteEditor(target: target, initial: target.isSoul ? store.soul : store.memory)
+    }
+    .alert(
+      "この記憶を削除しますか？",
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+      presenting: removing
+    ) { selected in
+      Button("キャンセル", role: .cancel) {}
+      Button("削除", role: .destructive) {
+        do {
+          let updated = try MemoryChange.remove(selected.section).applied(to: selected.baseline)
+          store.saveNote(updated, isSoul: false, baseline: selected.baseline)
+        } catch { store.error = error.localizedDescription }
+        if store.error != nil { store.refreshNotes() }
+      }
+    } message: { selected in
+      Text((selected.section.itemText ?? "") + "\n\n元の会話は履歴に残ります。")
     }
   }
 
-  private func title(_ note: Note) -> some View {
-    HStack(spacing: 8) {
-      Text(note.rawValue).font(.system(size: 15, weight: .semibold))
-      Text(note.file).font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.mantaMuted)
-      Spacer()
+  private func row(_ section: MemorySection) -> some View {
+    VStack(alignment: .leading, spacing: 11) {
+      MessageBody(text: section.itemText ?? section.text).padding(.trailing, 16)
+      HStack {
+        if let source = section.source {
+          Button {
+            store.reveal(source.id)
+          } label: {
+            HStack(spacing: 4) {
+              Text(source.date, format: .dateTime.month().day()) + Text("の会話")
+              Image(systemName: "arrow.up.right")
+            }.font(display.ui(12, .medium))
+          }.buttonStyle(.manta(.link)).padding(.leading, -5)
+        }
+        Spacer()
+        Menu {
+          if section.itemText != nil {
+            Button("この記憶を編集…") { edit(.item(section)) }
+          }
+          Button("コピー") { CopyButton.copy(section.itemText ?? section.text) }
+          Button("長期記憶の全文を編集…") { edit(.memory) }
+          if section.itemText != nil {
+            Divider()
+            Button("この記憶を削除…", role: .destructive) {
+              removing = Removal(section: section, baseline: store.memory)
+            }.disabled(store.busy)
+          }
+        } label: {
+          Image(systemName: "ellipsis").foregroundStyle(Color.mantaMuted)
+            .frame(width: 30, height: 26).contentShape(Rectangle())
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+          .accessibilityLabel("記憶の操作").help("記憶の操作")
+      }
+    }
+  }
+
+  private func edit(_ target: NoteEditor.Target) {
+    let before = store.memory
+    store.refreshNotes()
+    if case .item = target, before != store.memory {
+      store.error = "記憶を読み直しました。編集する項目をもう一度選んでください。"
+    } else if store.error == nil {
+      editing = target
+    }
+  }
+
+  private var cadence: String {
+    switch bot.upkeepDays {
+    case 0: "無効"
+    case 1: "毎日  3:00"
+    case 7: "毎週  3:00"
+    default: "\(bot.upkeepDays) 日ごと  3:00"
+    }
+  }
+
+  private var upkeep: some View {
+    VStack(alignment: .leading, spacing: 9) {
       Button {
-        store.refreshNotes()
-        editing = note
+        showUpkeep = true
       } label: {
-        Label("編集", systemImage: "pencil")
-      }.buttonStyle(.borderless).accessibilityLabel(note.rawValue + "を編集")
+        HStack(alignment: .top, spacing: 10) {
+          Image(systemName: "sparkles").foregroundStyle(display.accent.ink).frame(width: 17)
+          VStack(alignment: .leading, spacing: 8) {
+            Text("記憶の定期整理").font(display.ui(14, .bold))
+            Text(cadence).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+          }
+          Spacer()
+          Image(systemName: "slider.horizontal.3").foregroundStyle(Color.mantaMuted)
+            .frame(width: 30, height: 24)
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).help("整理の頻度を設定").accessibilityHint("整理の頻度を設定")
+        .popover(isPresented: $showUpkeep) { UpkeepOptions(bot: bot) }
+      if store.upkeepResult.isEmpty {
+        Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.link)).padding(.leading, 22)
+      } else {
+        Button("前回の整理結果を見る") { showResult = true }
+          .buttonStyle(.manta(.link)).padding(.leading, 22)
+          .popover(isPresented: $showResult) {
+            Text(store.upkeepResult).font(display.ui(14)).lineSpacing(5)
+              .textSelection(.enabled).padding(20).frame(width: 305)
+          }
+      }
+    }.padding(.horizontal, 21).padding(.top, 18).padding(.bottom, 36)
+  }
+}
+
+struct UpkeepOptions: View {
+  @Environment(\.display) private var display
+  @EnvironmentObject private var store: Store
+  let bot: Bot
+
+  private var choices: [(Int, String)] {
+    var items = [(0, "無効"), (1, "毎日"), (7, "毎週")]
+    if !items.contains(where: { $0.0 == bot.upkeepDays }) {
+      items.append((bot.upkeepDays, "\(bot.upkeepDays) 日ごと"))
     }
+    return items
   }
 
-  private struct Editor: View {
-    @EnvironmentObject private var store: Store
-    @Environment(\.dismiss) private var dismiss
-    let note: Note
-    @State private var baseline: String
-    @State private var text: String
-    private var latest: String { note == .soul ? store.soul : store.memory }
-
-    init(note: Note, initial: String) {
-      self.note = note
-      _baseline = State(initialValue: initial)
-      _text = State(initialValue: initial)
-    }
-
-    var body: some View {
-      VStack(alignment: .leading, spacing: 15) {
-        Text(note.rawValue + "を編集").font(.title2.bold())
-        Text(note == .soul ? "役割や話し方を Markdown で記述します。" : "記憶は1項目ずつ箇条書きにします。削除しても元の会話は履歴に残ります。")
-          .foregroundStyle(Color.mantaMuted)
-        TextEditor(text: $text).font(.system(size: 14, design: .monospaced)).lineSpacing(5)
-          .padding(9).background(Color.mantaSurface, in: RoundedRectangle(cornerRadius: 9))
-          .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Color.mantaLine) }
-          .accessibilityLabel(note.file)
-        if baseline != latest {
-          Text("編集中に更新されました。").foregroundStyle(Color.mantaWarning)
-          Button("編集を破棄して最新版を読み込む") {
-            baseline = latest
-            text = latest
-          }
-        } else if store.busy {
-          Text("応答が終わると保存できます。").foregroundStyle(Color.mantaMuted)
-        }
-        HStack {
-          Text(note.file).font(.callout.monospaced()).foregroundStyle(Color.mantaMuted)
-          Spacer()
-          Button("キャンセル", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-          Button("保存") {
-            store.saveNote(text, isSoul: note == .soul, baseline: baseline)
-            if store.error == nil { dismiss() } else { store.refreshNotes() }
-          }.buttonStyle(.manta(.primary)).keyboardShortcut("s")
-            .disabled(text == baseline || store.busy || baseline != latest)
-        }
-      }.padding(22).frame(width: 580, height: 470)
-        .interactiveDismissDisabled(text != baseline)
-    }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 15) {
+      Text("記憶の定期整理").font(display.ui(16, .bold))
+      Segments(
+        label: "整理の頻度",
+        selection: Binding(
+          get: { bot.upkeepDays },
+          set: { days in
+            guard var updated = store.bots.first(where: { $0.id == bot.id }) else { return }
+            updated.upkeepDays = days
+            store.saveBot(updated)
+          }), items: choices)
+      Text(
+        bot.upkeepDays > 0
+          ? "午前3時以降、Manta の起動中に重複した記憶をまとめます。"
+          : "定期整理は停止中です。予約した仕事は引き続き実行します。"
+      )
+      .font(display.ui(13)).lineSpacing(4).foregroundStyle(Color.mantaMuted)
+      .fixedSize(horizontal: false, vertical: true)
+      if !store.upkeepResult.isEmpty {
+        Hairline()
+        Text(store.upkeepResult).font(display.ui(13)).lineSpacing(4).textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.secondary))
+    }.padding(20).frame(width: 320).background(Color.mantaSurface)
   }
 }

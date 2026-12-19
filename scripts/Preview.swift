@@ -83,19 +83,26 @@ enum Preview {
     store.settingsPage = .bot
     store.latest = ["mina": "週次レポートを作成しました", "sora": "資料を保存しました", "haru": "おはようございます"]
     try render(ContentView(), store, "ready", 1100, 720)
+    try render(ContentView(detail: .memory), store, "memory-empty", 860, 600)
     let history = try store.history(bot.id)
-    try history.saveSoul("開発の相棒。判断の理由を伝え、作業が終わったら結果を報告する。")
+    try history.saveSoul("開発の相棒。判断の理由を伝え、\n作業が終わったら結果を報告する。")
+    let today = Calendar.current.startOfDay(for: Date())
+    let review = Message(
+      date: today.addingTimeInterval(-13 * 86400 + 36000), role: "user",
+      text: "レビューコメントは日本語で、コミットメッセージは英語で書いて。")
+    try history.append(review)
     let wording = Message(
-      date: Date().addingTimeInterval(-172800), role: "user", text: "認証エラーにメールとパスワードのどちらが違うか書かないで。")
+      date: today.addingTimeInterval(-2 * 86400 + 37440), role: "user",
+      text: "認証エラーにメールとパスワードのどちらが違うか書かないで。")
     try history.append(wording)
     try history.remember("認証エラーでは、メールアドレスとパスワードのどちらが違うかを伏せる。", source: wording.id)
     let decision = Message(
-      date: Date().addingTimeInterval(-86400), role: "user", text: "集計が木曜なので週次報告は金曜に。")
+      date: today.addingTimeInterval(-7 * 86400 + 36000), role: "user", text: "集計が木曜なので週次報告は金曜に。")
     try history.append(decision)
     try history.remember("週次報告は金曜日にまとめる。変更点と次の予定を先に書く。", source: decision.id)
-    try history.remember("コードレビューは日本語で、コミットメッセージは英語で書く。")
+    try history.remember("レビューコメントは日本語で、コミットメッセージは英語で書く。", source: review.id)
+    store.library.upkeep[bot.id] = "今日 3:00　重複した記憶を 2 件まとめました。"
     store.refreshNotes()
-    let today = Calendar.current.startOfDay(for: Date())
     let request = Message(
       date: today.addingTimeInterval(10 * 3600 + 24 * 60), role: "user",
       text: "ログイン画面のエラー表示、Web と API の両方を直しておいて。前に決めた文言でお願い。")
@@ -134,7 +141,18 @@ enum Preview {
     try render(ContentView(), store, "dispatch", 1060, 690)
     store.draft = ""
     store.selectedProjects = []
-    try render(MemoryPanel(bot: bot), store, "memory", 332, 680)
+    try render(ContentView(detail: .memory), store, "memory", 1280, 820)
+    try render(ContentView(detail: .memory), store, "memory-compact", 860, 600, dark: true)
+    try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 285)
+    try render(
+      NoteEditor(target: .soul, initial: store.soul), store, "edit-soul", 580, 470, dark: true)
+    try render(NoteEditor(target: .memory, initial: store.memory), store, "edit-memory", 580, 470)
+    try render(NoteEditor(target: .memory, initial: "- 変更前の記憶"), store, "memory-stale", 580, 470)
+    try render(
+      NoteEditor(target: .item(store.memorySections[1]), initial: store.memory),
+      store, "edit-note", 520, 286)
+    try render(
+      NoteEditor(target: .append, initial: store.memory), store, "add-note", 520, 286, dark: true)
     store.pending = [
       Approval(
         botID: bot.id, jobID: web.id, detail: #"{"command":"npm test -- LoginForm"}"#,
@@ -163,6 +181,8 @@ enum Preview {
     try schedules(store, bot: bot, projects: projects)
     store.reveal(decision.id)
     try render(ContentView(detail: .memory), store, "source", 1280, 820)
+    store.reveal(request.id)
+    try render(ContentView(detail: .memory), store, "source-compact", 860, 600, dark: true)
     store.restoreRecent()
     try store.record(
       bot.id, "assistant",
@@ -173,6 +193,10 @@ enum Preview {
     try render(ContentView(), store, "report", 1080, 700)
     store.setAppearance(colors)
     try render(ContentView(), store, "large-compact", 860, 600)
+    try render(ContentView(detail: .memory), store, "memory-large", 860, 600)
+    try render(
+      NoteEditor(target: .item(store.memorySections[1]), initial: store.memory),
+      store, "edit-note-large", 520, 286)
     try render(ContentView(detail: .automation), store, "schedules-large", 860, 600)
     try render(
       AutomationEditor(value: store.scheduler.automations[1], scheduler: store.scheduler),

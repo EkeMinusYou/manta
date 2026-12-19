@@ -91,9 +91,9 @@ struct MessageBody: View {
         }
       }
     }
-    .font(chat ? display.chatFont : display.ui(14))
+    .font(chat ? display.chatFont : display.ui(15, .medium))
     .foregroundStyle(chat ? display.textColor : .mantaInk)
-    .lineSpacing(chat ? display.lineSpacing : 6)
+    .lineSpacing(chat ? display.lineSpacing : 7)
     .textSelection(.enabled)
     .environment(
       \.openURL,
