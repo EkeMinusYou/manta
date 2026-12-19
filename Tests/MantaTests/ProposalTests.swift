@@ -30,6 +30,10 @@ struct ProposalTests {
         store.finish(id, failure: nil)
       }, upkeep: { _ in })
     #expect(store.approvals.count == 2)
+    let proposalMessage = try #require(store.messages.last)
+    #expect(proposalMessage.role == "assistant")
+    #expect(proposalMessage.text == "作業の依頼先を確認してください。")
+    #expect(store.approvals.allSatisfy { $0.proposal?.originMessageID == proposalMessage.id })
     #expect(store.scheduler.runs.first?.finishedAt == nil)
     var other = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     other.output = "別件です。"
@@ -37,12 +41,43 @@ struct ProposalTests {
     store.finish(bot.id, failure: nil)
     #expect(store.approvals.count == 2)
     let first = try #require(store.approvals.first)
+    #expect(first.proposal?.originMessageID == proposalMessage.id)
+    #expect(first.proposal?.originMessageID != store.messages.last?.id)
     store.answer(first, 1)
     #expect(store.scheduler.runs.first?.finishedAt == nil)
     store.answer(try #require(store.approvals.first), 1)
     #expect(store.scheduler.runs.first?.finishedAt != nil)
     #expect(store.scheduler.runs.first?.result?.contains("拒否") == true)
     #expect(store.jobs.isEmpty)
+  }
+
+  @Test func acceptingAfterAnotherConversationKeepsTheOriginalProposalMessage() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let store = Store(home: root, executable: { _ in nil })
+    let account = Account(provider: .codex, name: "work")
+    store.addAccount(account)
+    store.addBot("ミナ", accountID: account.id)
+    let bot = try #require(store.bot)
+    let folder = root.appendingPathComponent("web")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    store.addProject(folder)
+    let project = try #require(store.projects.first)
+    var turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    turn.output = "Web を確認します。\n" + turn.prefix + #"{"project":"\#(project.path)","task":"進捗を確認"}"#
+    store.turns[bot.id] = turn
+    store.finish(bot.id, failure: nil)
+    let proposalMessage = try #require(store.messages.first { $0.text == "Web を確認します。" })
+    let approval = try #require(store.approvals.first)
+    let later = try store.record(bot.id, "user", "別件を相談")
+    store.answer(approval, 0)
+
+    try await FlowTests().wait { store.turns.isEmpty }
+    let job = try #require(store.jobs.first)
+    #expect(job.originMessageID == proposalMessage.id)
+    #expect(job.originMessageID != later)
+    #expect(Store(home: root).jobs.first?.originMessageID == proposalMessage.id)
   }
 
   @Test func workerReportsReachAnExistingBotSession() throws {

@@ -8,12 +8,43 @@ struct Turn {
   let nonce = UUID().uuidString
   var output = ""
   var activity = "接続中…"
+  var steps: [ToolStep] = []
   var searches = 0
   var session: String?
   var request: String = ""
   var requestID: String?
   var cancelled = false
   var prefix: String { "MANTA[\(nonce)]" }
+}
+
+struct ToolStep: Equatable {
+  enum State: Equatable {
+    case started, completed, failed, activity
+  }
+
+  let title: String
+  let state: State
+}
+
+extension ToolStep {
+  init(action: String) {
+    guard let divider = action.range(of: "  ") else {
+      self.init(title: action, state: .activity)
+      return
+    }
+    let title = action[divider.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+    let state: State = switch action[..<divider.lowerBound] {
+    case "開始": .started
+    case "completed": .completed
+    case "failed": .failed
+    default: .activity
+    }
+    if title.isEmpty || state == .activity {
+      self.init(title: action, state: .activity)
+    } else {
+      self.init(title: title, state: state)
+    }
+  }
 }
 
 struct Directive: Codable {
@@ -28,6 +59,20 @@ struct Directive: Codable {
 }
 
 extension Turn {
+  mutating func recordToolActivity(_ action: String) {
+    activity = action
+    guard jobID != nil else { return }
+    let step = ToolStep(action: action)
+    if step.state == .completed || step.state == .failed,
+      let index = steps.lastIndex(where: { $0.title == step.title && $0.state == .started })
+    {
+      steps[index] = step
+    } else {
+      steps.append(step)
+      if steps.count > 3 { steps.removeFirst() }
+    }
+  }
+
   func parse() -> (String, [Directive]) {
     var commands = [Directive]()
     let text = output.components(separatedBy: "\n").filter { line in

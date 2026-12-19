@@ -341,9 +341,10 @@ final class Store: ObservableObject {
         {
           let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
           do {
-            try self.record(id, "system", "予約実行 · " + project.name + "\n" + prompt)
+            let origin = try self.record(id, "system", "予約実行 · " + project.name + "\n" + prompt)
             self.dispatch(
-              Job(botID: id, project: project, choice: choice, prompt: prompt), scheduled: runID)
+              Job(botID: id, project: project, choice: choice, prompt: prompt, originMessageID: origin),
+              scheduled: runID)
           } catch { self.scheduler.finish(runID, result: error.localizedDescription) }
         } else {
           self.submit(id, prompt, scheduled: runID)

@@ -67,6 +67,7 @@ struct Job: Identifiable, Codable {
   var queued: [String] = []
   var path: String?
   var session: String?
+  var originMessageID: String?
   var active: Bool { ["準備中", "実行中", "承認待ち"].contains(status) }
 }
 struct Approval: Identifiable {

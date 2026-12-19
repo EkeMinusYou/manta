@@ -70,6 +70,8 @@ struct FlowTests {
     restored.draft = "テスト"
     restored.send()
     try await wait { restored.approvals.count == 2 }
+    let request = try #require(restored.messages.first { $0.role == "user" && $0.text == "テスト" })
+    #expect(restored.jobs.allSatisfy { $0.originMessageID == request.id })
     let one = restored.jobs[0].id
     let two = restored.jobs[1].id
     restored.followUp(two, "再確認")
@@ -83,12 +85,21 @@ struct FlowTests {
     try await wait { restored.turns.isEmpty }
     #expect(restored.jobs.first { $0.id == one }?.status == "中断")
     #expect(restored.jobs.first { $0.id == two }?.status == "完了")
+    #expect(restored.jobs.first { $0.id == two }?.originMessageID == request.id)
+    let reopened = Store(home: root, executable: { _ in nil })
+    #expect(reopened.jobs.compactMap(\.originMessageID) == [request.id, request.id])
     var scheduled = Automation(botID: bot.id, name: "一回", prompt: "予約した作業")
     scheduled.project = restored.projects.first
     scheduled.startsAt = Date().addingTimeInterval(-100)
     #expect(restored.scheduler.save(scheduled))
     restored.tick()
     try await wait { restored.approvals.count == 1 }
+    let trigger = try #require(restored.messages.first {
+      $0.role == "system" && $0.text.hasPrefix("予約実行") && $0.text.contains(scheduled.prompt)
+    })
+    let scheduledJob = try #require(restored.jobs.first { $0.prompt == scheduled.prompt })
+    #expect(scheduledJob.originMessageID == trigger.id)
+    #expect(scheduledJob.originMessageID != request.id)
     #expect(restored.scheduler.runs.first?.finishedAt == nil)
     restored.answer(try #require(restored.approvals.first), 0)
     try await wait { restored.scheduler.runs.first?.finishedAt != nil }

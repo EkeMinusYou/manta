@@ -13,11 +13,12 @@ extension Store {
     attempt {
       let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
       _ = try library.account(choice, for: bot.id, home: home)
-      try record(bot.id, "user", text)
+      let origin = try record(bot.id, "user", text)
       draft = ""
       selectedProjects = []
       for project in destinations {
-        dispatch(Job(botID: bot.id, project: project, choice: choice, prompt: text))
+        dispatch(Job(
+          botID: bot.id, project: project, choice: choice, prompt: text, originMessageID: origin))
       }
     }
   }
@@ -168,7 +169,7 @@ extension Store {
       turns[key]?.activity = "応答を待っています…"
       if let i = library.jobs.firstIndex(where: { $0.id == key }) { library.jobs[i].session = id }
     case .tool(let action):
-      turns[key]?.activity = action
+      turns[key]?.recordToolActivity(action)
       if turn.jobID != nil { log(key, action) }
     case .text(let text):
       if turn.output.isEmpty && turn.jobID != nil { log(key, "") }
@@ -269,7 +270,7 @@ extension Store {
         }
         var source: String?
         var rejected = [String]()
-        var proposed = false
+        var proposals = [Approval]()
         for cmd in directives {
           if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
@@ -285,16 +286,21 @@ extension Store {
           }
           if let path = cmd.project, let task = cmd.task {
             do {
-              try propose(id, path, task, cmd, scheduled: turn.scheduled)
-              proposed = true
+              proposals.append(try prepareProposal(id, path, task, cmd, scheduled: turn.scheduled))
             } catch { rejected.append("未実行 · " + error.localizedDescription) }
           }
         }
         if selected == id { refreshNotes() }
         result = answer
-        if result.isEmpty && proposed { result = "作業の依頼先を確認してください。" }
+        if result.isEmpty && !proposals.isEmpty { result = "作業の依頼先を確認してください。" }
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
-        if !result.isEmpty { try record(id, "assistant", result, source: source) }
+        if !result.isEmpty {
+          let origin = try record(id, "assistant", result, source: source)
+          for var item in proposals {
+            item.proposal?.originMessageID = origin
+            pending.append(item)
+          }
+        }
         if !rejected.isEmpty {
           let message = rejected.joined(separator: "\n")
           try record(id, "system", message)
@@ -317,9 +323,9 @@ extension Store {
     scheduler.finish(run, result: results.joined(separator: "\n\n"))
   }
 
-  private func propose(
+  private func prepareProposal(
     _ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?
-  ) throws {
+  ) throws -> Approval {
     guard let bot = bots.first(where: { $0.id == id }),
       let project = projects.first(where: { $0.path == path })
     else { throw MantaError("作業先が登録されていません。\(path)") }
@@ -332,10 +338,9 @@ extension Store {
     guard (try? library.account(choice, for: id, home: home)) != nil else {
       throw MantaError("\(project.name) で指定されたアカウントを利用できません。")
     }
-    pending.append(
-      Approval(
-        botID: id, jobID: nil,
-        detail: "\(path)\n\(choice.accountID) · \(choice.model) · \(choice.mode)\n\(task)",
-        options: ["ワーカーを開始", "拒否"], proposal: job, scheduled: scheduled))
+    return Approval(
+      botID: id, jobID: nil,
+      detail: "\(path)\n\(choice.accountID) · \(choice.model) · \(choice.mode)\n\(task)",
+      options: ["ワーカーを開始", "拒否"], proposal: job, scheduled: scheduled)
   }
 }
