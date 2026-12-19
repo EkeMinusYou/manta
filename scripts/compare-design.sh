@@ -1,0 +1,107 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for tool in lazypencil magick; do
+  command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
+done
+
+previews=.build/previews
+out=$previews/comparison
+mkdir -p "$out"
+./scripts/preview.sh
+cat > "$out/index.html" <<'HTML'
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manta · LazyPencil と SwiftUI の比較</title>
+<style>
+body {margin:0 auto;max-width:1700px;font:14px/1.55 -apple-system,sans-serif;background:#f2f7f7;color:#1b2d32}
+main {padding:2vw}
+h1 {font-size:24px;margin:0}
+h2 {font-size:18px;margin:0 0 14px}
+section {border-top:1px solid #cadadb;padding:24px 0}
+p,figcaption,small {color:#536b71;font-weight:500}
+nav {display:flex;gap:6px 18px;flex-wrap:wrap;margin:16px 0 24px}
+a,summary {color:#08796f;text-underline-offset:3px;cursor:pointer}
+figure {margin:0;min-width:0}
+figcaption {margin-bottom:8px}
+.pair {display:grid;grid-template-columns:1fr 1fr;gap:20px}
+details {margin:16px 0 0}
+img {display:block;max-width:100%;height:auto}
+figure img {border-radius:10px;box-shadow:0 0 0 1px #d8e3e4}
+.mix {position:relative;margin-top:12px;max-width:100%;background:white}
+.mix img+img {position:absolute;inset:0;opacity:var(--opacity,.5)}
+input {width:min(70vw,360px);vertical-align:middle;margin:16px;accent-color:#08796f}
+@media (max-width:720px) {.pair{grid-template-columns:1fr}main{padding:18px}}
+</style>
+<main>
+<h1>Manta · 画面の比較</h1>
+<p>左が LazyPencil、右が SwiftUI の静止画です。画像を開くと原寸で確認できます。重ねて見るときはスライダーを動かしてください。</p>
+<p>会話と設定は架空のデータです。macOS の書体やアイコン、日時、入力中の枠、ボタンの有効状態などに差があります。記憶と自動化はウィンドウ右端のパネルを切り出しています。</p>
+<nav>
+HTML
+printf 'screen\tsize\tchanged_pixels\ttotal_pixels\n' > "$out/metrics.tsv"
+: > "$out/sections.html"
+while IFS='|' read -r name node title; do
+  reference="$out/$name-design.png"
+  native="$out/$name-swift.png"
+  lazypencil render design.pen --node "$node" -o "$reference" >/dev/null
+  if [[ $name == memory || $name == schedules ]]; then
+    magick "$previews/$name.png" -gravity east -crop 340x820+0+0 +repage "$native"
+  else
+    cp "$previews/$name.png" "$native"
+  fi
+
+  geometry=$(magick identify -format '%wx%h' "$reference")
+  for file in "$reference" "$native"; do
+    [[ $(magick identify -format '%wx%h' "$file") == "$geometry" ]] ||
+      { echo "$file dimensions differ from $geometry" >&2; exit 1; }
+    [[ $(magick "$file" -format '%k' info:) -gt 1 ]] ||
+      { echo "Empty image $file" >&2; exit 1; }
+  done
+  changed=$(magick "$reference" "$native" -background white -alpha remove -alpha off \
+    -compose difference -composite -separate -evaluate-sequence max -threshold 0 \
+    -write "$out/$name-diff.png" -precision 12 -format '%[fx:round(mean*w*h)]' info:)
+  width=$(magick identify -format '%w' "$reference")
+  height=$(magick identify -format '%h' "$reference")
+  printf '%s\t%s\t%s\t%s\n' "$name" "$geometry" "$changed" "$((width*height))" >> "$out/metrics.tsv"
+  printf '<a href="#%s">%s</a>\n' "$name" "$title" >> "$out/index.html"
+  cat >> "$out/sections.html" <<HTML
+<section id="$name">
+<h2>${title}　<small>$geometry</small></h2>
+<div class="pair">
+<figure><figcaption>LazyPencil</figcaption><a href="$name-design.png"><img src="$name-design.png" alt="$title の設計"></a></figure>
+<figure><figcaption>SwiftUI</figcaption><a href="$name-swift.png"><img src="$name-swift.png" alt="$title の実装"></a></figure>
+</div>
+<details><summary>重ねて見る</summary>
+<label>LazyPencil<input type="range" min="0" max="100" value="50" aria-label="$title の実装の不透明度"
+  oninput="this.closest('details').querySelector('.mix').style.setProperty('--opacity',this.value/100)">SwiftUI</label>
+<a href="$name-diff.png">差分を見る（白が異なる画素）</a>
+<div class="mix" style="width:${width}px">
+<img src="$name-design.png" alt=""><img src="$name-swift.png" alt="$title の比較">
+</div></details></section>
+HTML
+done <<'FRAMES'
+conversation|n06e22714dbad45e888c8b3a1c3342ff7|会話と並行作業
+settings|n2971ba6caf2d49238493b8e15164c2a5|Bot の設定
+accounts|n3c64c34c0215406f9ed8938e568b5283|アカウント
+projects|n21e538f18dd34ec48236c4ff77a94a15|プロジェクト
+appearance|ne1039b7ef46d45928c9bdc6e96f18bd9|外観・テーマ
+appearance-chat|n2f56320d2de94ed29641756186584908|外観・会話
+appearance-sidebar|ne53b437193da4c228613a647cc081a45|外観・サイドバー
+new-bot-filled|n243b90e2043c45a49b37acad3046f602|新しい Bot
+memory|neda9bb3ab0814ac3a39bc909229d2195|人格と記憶
+edit-note|n0456f7246ca44959a8789a163edc6e14|記憶を編集
+schedules|nd1f706a45d874531b022811510fbe0c8|自動化
+edit-schedule|n08b0fd2dbec149c983a9945c4adc957a|予約を編集
+approval-prompt|n371b746695fe4d1fb02050d438025b8f|承認と入力欄
+search|n9df0429529fe4c788b52e10405dc0a22|履歴を検索
+picker|n1259fd5747ee4ee8af49e8a8119b1df8|作業先を選ぶ
+FRAMES
+{
+  echo '</nav>'
+  cat "$out/sections.html"
+  echo '</main></html>'
+} >> "$out/index.html"
+echo "$PWD/$out/index.html"
