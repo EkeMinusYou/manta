@@ -158,17 +158,9 @@ enum Preview {
     try render(ContentView(focusedJobID: web.id), store, "approval-many-wide", 1280, 820)
     store.focusedApprovalID = store.pending.last?.id
     try render(ContentView(), store, "proposal", 860, 600, dark: true)
-    _ = store.scheduler.save(
-      Automation(
-        botID: bot.id, name: "週次報告", prompt: "今週の変更点と来週の予定をまとめて", project: projects[0],
-        recurrence: .weekly))
-    try render(
-      AutomationPanel(scheduler: store.scheduler, botID: bot.id), store, "schedules", 332, 680)
-    try render(
-      AutomationEditor(value: store.scheduler.automations[0], scheduler: store.scheduler),
-      store, "edit-schedule", 535, 510)
     store.pending = []
     store.library.jobs[0].status = "実行中"
+    try schedules(store, bot: bot, projects: projects)
     store.reveal(decision.id)
     try render(ContentView(detail: .memory), store, "source", 1280, 820)
     store.restoreRecent()
@@ -181,6 +173,10 @@ enum Preview {
     try render(ContentView(), store, "report", 1080, 700)
     store.setAppearance(colors)
     try render(ContentView(), store, "large-compact", 860, 600)
+    try render(ContentView(detail: .automation), store, "schedules-large", 860, 600)
+    try render(
+      AutomationEditor(value: store.scheduler.automations[1], scheduler: store.scheduler),
+      store, "edit-schedule-large", 560, 530)
     colors.appFont = "Hiragino Sans"
     colors.font = "Hiragino Mincho ProN"
     colors.codeFont = "Menlo"
@@ -200,6 +196,56 @@ enum Preview {
     store.setAppearance(colors)
     store.library.jobs = []
     try render(ContentView(), store, "full-width", 1560, 930)
+  }
+
+  static func schedules(_ store: Store, bot: Bot, projects: [Project]) throws {
+    let scheduler = store.scheduler
+    let today = Calendar.current.startOfDay(for: Date())
+    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
+    let friday = Calendar.current.nextDate(
+      after: tomorrow, matching: DateComponents(hour: 17, weekday: 6), matchingPolicy: .nextTime)!
+    let yesterday = today.addingTimeInterval(-3600)
+    let release = Automation(
+      botID: bot.id, name: "リリースを確認", prompt: "リリース後のログイン画面を確認して。",
+      project: projects[0], startsAt: tomorrow.addingTimeInterval(15 * 3600))
+    try render(ContentView(detail: .automation), store, "schedules-empty", 860, 600)
+    try render(
+      AutomationEditor(value: Automation(botID: bot.id), scheduler: scheduler), store,
+      "new-schedule", 560, 530)
+    let older = Automation(
+      botID: bot.id, name: "リリース前のチェック", prompt: "差分を確認して。", startsAt: yesterday)
+    scheduler.save(older)
+    scheduler.tick(
+      bots: [bot], now: yesterday,
+      run: { _, id, _ in
+        scheduler.finish(id, result: "変更点を確認しました。全テストが成功しています。")
+      }, upkeep: { _ in })
+    try render(ContentView(detail: .automation), store, "schedules-finished", 1280, 820)
+    scheduler.remove(older.id)
+    scheduler.save(release)
+    scheduler.save(
+      Automation(
+        botID: bot.id, name: "週次レポートを作成", prompt: "今週の変更点と来週の予定をまとめて。",
+        recurrence: .weekly, startsAt: friday))
+    scheduler.save(
+      Automation(
+        botID: bot.id, name: "未対応の PR を確認", prompt: "未対応の PR をまとめて。", project: projects[1],
+        recurrence: .weekdays, startsAt: tomorrow.addingTimeInterval(9 * 3600), enabled: false))
+    try render(ContentView(detail: .automation), store, "schedules", 1280, 820)
+    try render(ContentView(detail: .automation), store, "schedules-compact", 860, 600, dark: true)
+    try render(
+      AutomationPanel(scheduler: scheduler, botID: bot.id, showingHistory: true).background(
+        Color.mantaInspector), store, "schedule-history", 340, 820)
+    try render(
+      AutomationEditor(value: scheduler.automations[0], scheduler: scheduler), store,
+      "edit-schedule", 560, 530)
+    var removed = release
+    removed.project = Project(path: "/Projects/archived-web")
+    try render(
+      AutomationEditor(value: removed, scheduler: scheduler), store, "schedule-invalid", 560, 530,
+      dark: true)
+    try render(
+      AutomationEditor(value: older, scheduler: scheduler), store, "schedule-past", 560, 530)
   }
 
   static func render<V: View>(

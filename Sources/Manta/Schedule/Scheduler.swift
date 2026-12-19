@@ -49,7 +49,7 @@ struct Automation: Identifiable, Codable {
     var enabled = true
     var nextRunAt: Date?
 
-    private var calendar: Calendar {
+    var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: timeZone) ?? .current
         return calendar

@@ -6,6 +6,23 @@ import Testing
 struct ScheduleTests {
     private let bot = Bot(id: "schedule-test", name: "Schedule", upkeepDays: 0)
 
+    @Test func scheduleSummaryUsesTheReservationTimeZoneAndActualNextRun() throws {
+        let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+        let now = try date("2026-12-17T12:00:00Z")
+        let friday = try date("2026-12-17T15:15:00Z")
+        var entry = Automation(botID: bot.id, startsAt: friday, timeZone: tokyo.identifier, nextRunAt: friday)
+        #expect(entry.scheduleText(now: now, local: tokyo) == "明日 0:15  ·  1回のみ")
+        entry.recurrence = .weekly
+        #expect(entry.scheduleText(now: now, local: tokyo) == "毎週金曜 0:15")
+        #expect(entry.scheduleText(now: now, local: .gmt).contains("Asia/Tokyo"))
+        entry.nextRunAt = try date("2027-01-07T15:15:00Z")
+        #expect(entry.scheduleText(now: now, local: tokyo).contains("2027/1/8"))
+        entry.recurrence = .weekdays
+        entry.nextRunAt = friday
+        #expect(entry.scheduleText(now: now, local: tokyo) == "平日 0:15")
+        #expect(entry.scheduleText(now: friday.addingTimeInterval(100), local: tokyo).contains("今日"))
+    }
+
     @Test func oneTimeReservationSurvivesRestartWithoutRepeating() throws {
         try withHome { home in
             let scheduler = Scheduler(home: home)

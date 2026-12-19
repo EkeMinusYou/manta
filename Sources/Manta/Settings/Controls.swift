@@ -116,14 +116,17 @@ struct SelectionBox: ToggleStyle {
 struct MantaSwitch: ToggleStyle {
   @Environment(\.display) private var display
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  var showsLabel = true
 
   func makeBody(configuration: Configuration) -> some View {
     Button {
       configuration.isOn.toggle()
     } label: {
       HStack {
-        configuration.label
-        Spacer(minLength: 6)
+        if showsLabel {
+          configuration.label
+          Spacer(minLength: 6)
+        }
         Capsule().fill(configuration.isOn ? display.accent.solid : Color.mantaMuted.opacity(0.40))
           .frame(width: 36, height: 21)
           .overlay(alignment: configuration.isOn ? .trailing : .leading) {

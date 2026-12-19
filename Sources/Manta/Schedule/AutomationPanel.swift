@@ -1,12 +1,39 @@
 import SwiftUI
 
+extension Automation {
+  func scheduleText(now: Date = Date(), local: TimeZone = .current) -> String {
+    let date = nextRunAt ?? startsAt
+    let calendar = self.calendar
+    func part(_ component: Calendar.Component) -> Int { calendar.component(component, from: date) }
+    let time = String(format: "%d:%02d", part(.hour), part(.minute))
+    let zone = local == calendar.timeZone ? "" : "  " + timeZone
+    let day: String = {
+      if calendar.isDate(date, inSameDayAs: now) { return "今日" }
+      if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+        calendar.isDate(date, inSameDayAs: tomorrow)
+      {
+        return "明日"
+      }
+      let year = part(.year) == calendar.component(.year, from: now) ? "" : "\(part(.year))/"
+      return year + "\(part(.month))/\(part(.day))"
+    }()
+    if recurrence == .once { return "\(day) \(time)  ·  \(recurrence.title)" + zone }
+    let weekday = ["日", "月", "火", "水", "木", "金", "土"][part(.weekday) - 1]
+    let interval = recurrence == .weekly ? "毎週\(weekday)曜" : recurrence.title
+    let scheduled = next(after: now)
+    let prefix = scheduled == date ? "" : "\(day)  ·  "
+    return prefix + interval + " " + time + zone
+  }
+}
+
 struct AutomationPanel: View {
   @Environment(\.display) private var display
   @ObservedObject var scheduler: Scheduler
   let botID: String
   @State private var editing: Automation?
-  @State private var showingHistory = false
+  @State var showingHistory = false
   @State private var expanded: String?
+  @State private var hovered: String?
 
   private var entries: [Automation] {
     scheduler.automations.filter { $0.botID == botID }.sorted {
@@ -14,229 +41,135 @@ struct AutomationPanel: View {
       return ($0.nextRunAt ?? .distantFuture) < ($1.nextRunAt ?? .distantFuture)
     }
   }
-  private var runs: [AutomationRun] {
-    scheduler.runs.reversed().filter { $0.botID == botID }
-  }
 
   var body: some View {
+    let runs = scheduler.runs.reversed().filter { $0.botID == botID }
+    let sorted = entries
+    let upcoming = sorted.filter { $0.nextRunAt != nil }
+    let finished = sorted.filter { $0.nextRunAt == nil }
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 16) {
-        HStack {
-          Text("予約").font(.system(size: 15, weight: .semibold))
-          Spacer()
-          Button {
-            editing = Automation(botID: botID)
-          } label: {
-            Label("予約を追加", systemImage: "plus")
-          }.buttonStyle(.borderless)
+        InspectorHeading(title: "予約", action: "予約を追加") {
+          editing = Automation(botID: botID)
         }
         if let error = scheduler.error {
-          Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+          Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
         }
-        if entries.isEmpty {
-          Text("明日のリリース確認や、毎週の進捗報告を予約できます。")
-            .lineSpacing(4).foregroundStyle(Color.mantaMuted)
+        if upcoming.isEmpty {
+          Text("次の予約はありません。明日のリリース確認や、毎週の進捗報告を予約できます。")
+            .lineSpacing(5).foregroundStyle(Color.mantaMuted).padding(.horizontal, 4)
+          Button("予約を追加…") { editing = Automation(botID: botID) }
+            .buttonStyle(.manta(.secondary))
+        } else {
+          heading("次の実行")
+          ForEach(upcoming) { entry in
+            card(entry, last: runs.first { $0.automationID == entry.id })
+          }
         }
-        ForEach(entries) { entry in card(entry) }
-        Text("Manta の起動中に実行します。終了中に逃した予定は次の起動時に1回実行します。")
-          .font(.callout).foregroundStyle(Color.mantaMuted).lineSpacing(3)
         if !runs.isEmpty {
-          Hairline()
           Button {
             showingHistory.toggle()
           } label: {
-            HStack {
-              Label("実行履歴", systemImage: "clock.arrow.circlepath")
-              Spacer()
-              Text("\(runs.count) 件")
-              Image(systemName: showingHistory ? "chevron.up" : "chevron.down").font(.caption)
-            }.contentShape(Rectangle())
-          }.buttonStyle(.borderless)
+            Label(showingHistory ? "実行履歴を閉じる" : "実行履歴を開く", systemImage: "clock.arrow.circlepath")
+          }.buttonStyle(.manta(.link)).padding(.top, 16)
           if showingHistory {
             ForEach(runs) { run in
-              VStack(alignment: .leading, spacing: 7) {
-                Button {
-                  expanded = expanded == run.id ? nil : run.id
-                } label: {
-                  HStack {
-                    Text(run.name).font(.headline)
-                    Spacer()
-                    Image(systemName: expanded == run.id ? "chevron.up" : "chevron.down")
-                  }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                Text(run.startedAt, format: .dateTime.year().month().day().hour().minute())
-                  .font(.callout).foregroundStyle(Color.mantaMuted)
-                if expanded == run.id {
-                  MessageBody(text: run.result ?? "実行中")
-                } else {
-                  Text(run.result ?? "実行中").lineLimit(2).foregroundStyle(Color.mantaMuted)
-                }
-              }
+              history(run)
               Hairline()
             }
           }
         }
-      }.padding(18)
+        if !finished.isEmpty {
+          heading("1回のみの予約")
+          ForEach(finished) { entry in
+            card(entry, last: runs.first { $0.automationID == entry.id })
+          }
+        }
+      }.padding(.horizontal, 17).padding(.vertical, 20)
     }
     .sheet(item: $editing) { value in
       AutomationEditor(value: value, scheduler: scheduler)
     }
   }
 
-  private func card(_ value: Automation) -> some View {
-    let last = runs.first { $0.automationID == value.id }
-    return VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text(value.name).font(.system(size: 15, weight: .semibold)).lineLimit(2)
-        Spacer()
-        if value.nextRunAt != nil {
-          Toggle(
-            "有効",
-            isOn: Binding(
-              get: { value.enabled },
-              set: {
-                scheduler.setEnabled($0, for: value.id)
-              })
-          )
-          .labelsHidden().toggleStyle(.switch).controlSize(.small)
-          .accessibilityLabel(value.name + "の予約を有効にする")
+  private func heading(_ title: String) -> some View {
+    Text(title).font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+      .accessibilityAddTraits(.isHeader).padding(.leading, 4).padding(.top, 14)
+  }
+
+  private func card(_ value: Automation, last: AutomationRun?) -> some View {
+    let running = last != nil && last?.finishedAt == nil
+    let schedule = value.scheduleText()
+    return Button {
+      editing = value
+    } label: {
+      VStack(alignment: .leading, spacing: 15) {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+          Text(value.name).font(display.ui(16, .bold)).lineLimit(2).multilineTextAlignment(.leading)
+          Spacer(minLength: 0)
+          if running {
+            Text("実行中").foregroundStyle(display.accent.ink).fixedSize()
+          } else if value.nextRunAt == nil {
+            Text("終了").foregroundStyle(Color.mantaMuted).fixedSize()
+          } else if !value.enabled {
+            Text("一時停止中").foregroundStyle(Color.mantaMuted).fixedSize()
+          }
+        }
+        .font(display.ui(11, .medium))
+        .padding(.trailing, value.nextRunAt == nil ? 0 : 49).frame(minHeight: 24)
+        VStack(alignment: .leading, spacing: 14) {
+          Label(schedule, systemImage: "clock").monospacedDigit()
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+          Label(value.project?.name ?? "Bot の会話", systemImage: "folder")
+            .lineLimit(1).truncationMode(.middle)
+        }.font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
+        if value.nextRunAt == nil, let result = last?.result {
+          Text(result).font(display.ui(13)).lineLimit(2).multilineTextAlignment(.leading)
         }
       }
-      if let next = value.nextRunAt, value.enabled {
-        HStack(spacing: 5) {
-          Image(systemName: "clock")
-          Text("次回")
-          Text(next, format: .dateTime.month().day().weekday().hour().minute()).monospacedDigit()
-        }.font(.system(size: 13, weight: .medium)).foregroundStyle(display.accent.ink)
-      } else if value.nextRunAt != nil {
-        Label("一時停止中", systemImage: "pause.circle").foregroundStyle(Color.mantaMuted)
-      } else if last?.finishedAt != nil {
-        Label("終了", systemImage: "clock.arrow.circlepath").foregroundStyle(Color.mantaMuted)
+      .padding(15).frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
+      .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 12))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12)
+          .strokeBorder(hovered == value.id ? display.accent.ink : Color.mantaLine)
       }
-      HStack(spacing: 9) {
-        Text(value.recurrence.title)
-        Label(
-          value.project?.name ?? "Bot の会話",
-          systemImage: value.project == nil ? "bubble.left" : "folder"
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { inside in
+      if inside { hovered = value.id } else if hovered == value.id { hovered = nil }
+    }
+    .help(([value.project?.path, "予約を確認・編集"].compactMap { $0 }).joined(separator: "\n"))
+    .accessibilityHint("予約を確認・編集")
+    .overlay(alignment: .topTrailing) {
+      if value.nextRunAt != nil {
+        Toggle(
+          value.name + "の予約を有効にする",
+          isOn: Binding(get: { value.enabled }, set: { scheduler.setEnabled($0, for: value.id) })
         )
-        .lineLimit(1).truncationMode(.middle).help(value.project?.path ?? "")
-      }.font(.callout).foregroundStyle(Color.mantaMuted)
-      if let last {
-        Text(last.result ?? "実行中").font(.callout).lineLimit(2).textSelection(.enabled)
+        .toggleStyle(MantaSwitch(showsLabel: false)).padding(.trailing, 16).padding(.top, 12)
       }
+    }
+  }
+
+  private func history(_ run: AutomationRun) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
       Button {
-        editing = value
+        expanded = expanded == run.id ? nil : run.id
       } label: {
-        Label("内容を確認・編集", systemImage: "pencil")
-      }.buttonStyle(.borderless).accessibilityLabel(value.name + "の予約を編集")
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(15).background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 12))
-    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.mantaLine) }
-  }
-}
-
-struct AutomationEditor: View {
-  @Environment(\.dismiss) private var dismiss
-  @EnvironmentObject private var store: Store
-  @State var value: Automation
-  @ObservedObject var scheduler: Scheduler
-  @State private var deleting = false
-
-  private var existing: Automation? { scheduler.automations.first { $0.id == value.id } }
-  private var changedTime: Bool {
-    existing?.startsAt != value.startsAt || existing?.recurrence != value.recurrence
-  }
-  private var problem: String? {
-    if let project = value.project, !store.projects.contains(project) {
-      return "登録が解除されています。別の作業先を選んでください。"
-    }
-    if changedTime, let first = value.firstRun,
-      (Calendar.current.dateInterval(of: .minute, for: first)?.start ?? first) <= Date()
-    {
-      return "これからの開始日時を指定してください。"
-    }
-    return nil
-  }
-  private var valid: Bool {
-    !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !value.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && problem == nil
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Text(existing == nil ? "予約を追加" : "予約を編集").font(.title2.bold())
-      LabeledContent("名前") {
-        TextField("例　週次報告", text: $value.name).textFieldStyle(.roundedBorder)
-          .frame(width: 350).accessibilityLabel("予約名")
-      }
-      HStack {
-        Picker("繰り返し", selection: $value.recurrence) {
-          ForEach(Recurrence.allCases) { recurrence in Text(recurrence.title).tag(recurrence) }
-        }.fixedSize()
-        Spacer()
-        DatePicker("開始", selection: $value.startsAt)
-          .environment(\.timeZone, TimeZone(identifier: value.timeZone) ?? .current).fixedSize()
-      }
-      HStack {
-        Text(value.timeZone)
-        Spacer()
-        if value.recurrence == .weekdays, value.firstRun != value.startsAt,
-          let first = value.firstRun
-        {
-          Text("初回")
-          Text(first, format: .dateTime.month().day().weekday().hour().minute())
-        }
-      }.font(.callout).foregroundStyle(Color.mantaMuted)
-      Picker("実行先", selection: $value.project) {
-        Text("Bot の会話").tag(Project?.none)
-        ForEach(store.projects) { project in Text(project.name).tag(Optional(project)) }
-        if let project = value.project, !store.projects.contains(project) {
-          Text("登録解除済み · " + project.name).tag(Optional(project))
-        }
-      }
-      if let project = value.project {
-        Text(project.path).font(.callout).foregroundStyle(Color.mantaMuted)
-          .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-      }
-      VStack(alignment: .leading, spacing: 7) {
-        Text("依頼内容").font(.headline)
-        TextEditor(text: $value.prompt).font(.body).padding(7)
-          .frame(height: 108).background(Color.mantaSurface)
-          .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.mantaLine) }
-          .accessibilityLabel("依頼内容")
-      }
-      if let message = problem ?? scheduler.error {
-        Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
+        HStack {
+          Text(run.name).font(display.ui(14, .bold)).multilineTextAlignment(.leading)
+          Spacer()
+          Image(systemName: expanded == run.id ? "chevron.up" : "chevron.down")
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain)
+      Text(run.startedAt, format: .dateTime.year().month().day().hour().minute())
+        .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+      if expanded == run.id {
+        MessageBody(text: run.result ?? "実行中")
       } else {
-        Text(
-          value.project == nil
-            ? "Bot が会話で回答します。作業の委任には確認が必要です。" : "指定した作業先でワーカーを開始します。操作の承認が必要な場合は回答を待ちます。"
-        )
-        .foregroundStyle(Color.mantaMuted).font(.callout)
+        Text(run.result ?? "実行中").lineLimit(2).foregroundStyle(Color.mantaMuted)
       }
-      Hairline()
-      HStack {
-        if existing != nil {
-          Button("削除…", role: .destructive) { deleting = true }
-        }
-        Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-        Button(existing == nil ? "予約する" : "保存") {
-          var updated = value
-          if changedTime && existing?.nextRunAt == nil { updated.enabled = true }
-          if scheduler.save(updated) { dismiss() }
-        }.buttonStyle(.manta(.primary)).keyboardShortcut("s").disabled(!valid)
-      }
-    }.padding(24).frame(width: 535).background(Color.mantaSurface)
-      .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {
-        Button("削除", role: .destructive) {
-          scheduler.remove(value.id)
-          if scheduler.error == nil { dismiss() }
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: {
-        Text("今後の予約を削除します。実行履歴と実行中の作業は残ります。")
-      }
+    }.padding(.horizontal, 4)
   }
 }

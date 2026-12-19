@@ -14,6 +14,22 @@ enum DetailTab: String, CaseIterable, Identifiable {
   }
 }
 
+struct InspectorHeading: View {
+  @Environment(\.display) private var display
+  let title: String
+  let action: String
+  let add: () -> Void
+
+  var body: some View {
+    HStack {
+      Text(title).font(display.ui(18, .bold)).accessibilityAddTraits(.isHeader)
+      Spacer()
+      Button(action: add) { Image(systemName: "plus").font(.system(size: 15)) }
+        .buttonStyle(PanelButton()).help(action).accessibilityLabel(action)
+    }.padding(.leading, 4).padding(.trailing, -3)
+  }
+}
+
 @MainActor
 struct ContentView: View {
   @Environment(\.display) private var display

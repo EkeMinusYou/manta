@@ -1,0 +1,155 @@
+import SwiftUI
+
+struct AutomationEditor: View {
+  @Environment(\.display) private var display
+  @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var store: Store
+  @State var value: Automation
+  @ObservedObject var scheduler: Scheduler
+  @State private var deleting = false
+  @FocusState private var editingPrompt: Bool
+
+  private var existing: Automation? { scheduler.automations.first { $0.id == value.id } }
+  private var changedTime: Bool {
+    existing?.startsAt != value.startsAt || existing?.recurrence != value.recurrence
+  }
+  private var missingProject: Bool {
+    guard let project = value.project else { return false }
+    return !store.projects.contains(project)
+  }
+  private var problem: String? {
+    if missingProject { return "登録が解除されています。別の作業先を選んでください。" }
+    if changedTime, let first = value.firstRun,
+      (value.calendar.dateInterval(of: .minute, for: first)?.start ?? first) <= Date()
+    {
+      return "これからの開始日時を指定してください。"
+    }
+    return nil
+  }
+  private var valid: Bool {
+    !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !value.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && problem == nil
+  }
+  private var hint: String {
+    if let existing, existing.nextRunAt == nil, !changedTime {
+      return "この予約は終了しました。再度実行するには開始日時を変更してください。"
+    }
+    if existing?.enabled == false && existing?.nextRunAt != nil {
+      return "一時停止中です。予約を保存してから一覧で再開できます。"
+    }
+    if existing == nil {
+      return "Manta の起動中に実行します。終了中に逃した予定は次の起動時に1回実行します。"
+    }
+    return value.project == nil
+      ? "Bot が会話で回答します。作業の委任には確認が必要です。"
+      : "指定した作業先でワーカーを開始します。\n操作の承認が必要な場合は回答を待ちます。"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(existing == nil ? "予約を追加" : "予約を編集")
+        .font(display.ui(19, .bold)).frame(height: 68).padding(.horizontal, 26)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          SettingsLine(title: "名前") {
+            TextField(
+              "予約名", text: $value.name, prompt: Text("例　週次報告").foregroundStyle(Color.mantaMuted)
+            )
+            .modifier(MantaField()).accessibilityLabel("予約名")
+          }
+          SettingsLine(title: "繰り返し") {
+            ChoiceMenu(label: "繰り返し", value: value.recurrence.title, selection: $value.recurrence) {
+              ForEach(Recurrence.allCases) { recurrence in Text(recurrence.title).tag(recurrence) }
+            }
+          }
+          SettingsLine(title: "開始日時") {
+            HStack(spacing: 6) {
+              DatePicker("開始日時", selection: $value.startsAt).labelsHidden()
+                .environment(\.timeZone, value.calendar.timeZone).fixedSize()
+              Spacer(minLength: 0)
+              Text(value.timeZone).font(display.ui(12)).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(Color.mantaMuted).help(value.timeZone)
+            }.frame(minHeight: 34)
+          }
+          if let date = changedTime ? value.firstRun : existing?.nextRunAt,
+            value.recurrence != .once
+          {
+            SettingsLine(title: changedTime ? "初回" : "次回") {
+              Text(date, format: .dateTime.year().month().day().weekday().hour().minute())
+                .environment(\.timeZone, value.calendar.timeZone)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }.font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+          }
+          project
+          VStack(alignment: .leading, spacing: 8) {
+            Text("依頼内容").font(display.ui(14, .bold))
+            TextEditor(text: $value.prompt)
+              .font(display.ui(14)).lineSpacing(4).scrollContentBackground(.hidden)
+              .focused($editingPrompt)
+              .frame(height: 67).padding(.vertical, 9).fieldBorder(focused: editingPrompt)
+              .accessibilityLabel("依頼内容")
+          }
+          Group {
+            if let message = problem ?? scheduler.error {
+              Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(
+                Color.mantaWarning)
+            } else {
+              Text(hint).foregroundStyle(Color.mantaMuted)
+            }
+          }.font(display.ui(13)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+        }.padding(.horizontal, 26).padding(.bottom, 10)
+      }
+      Hairline().padding(.horizontal, 26)
+      footer
+    }.frame(width: 560, height: 530).background(Color.mantaSurface)
+      .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {
+        Button("削除", role: .destructive) {
+          scheduler.remove(value.id)
+          if scheduler.error == nil { dismiss() }
+        }
+        Button("キャンセル", role: .cancel) {}
+      } message: {
+        Text("今後の予約を削除します。実行履歴と実行中の作業は残ります。")
+      }
+  }
+
+  private var project: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      SettingsLine(title: "作業先") {
+        ChoiceMenu(label: "作業先", value: value.project?.name ?? "Bot の会話", selection: $value.project)
+        {
+          Text("Bot の会話").tag(Project?.none)
+          ForEach(store.projects) { project in
+            Text(project.name).tag(Optional(project))
+          }
+          if let project = value.project, missingProject {
+            Text("登録解除済み · " + project.name).tag(Optional(project))
+          }
+        }
+      }
+      if let project = value.project {
+        Text(project.path).font(display.ui(12))
+          .foregroundStyle(missingProject ? Color.mantaWarning : .mantaMuted)
+          .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(project.path)
+          .frame(width: 325, alignment: .leading).frame(maxWidth: .infinity, alignment: .trailing)
+      }
+    }
+  }
+
+  private var footer: some View {
+    HStack(spacing: 12) {
+      if existing != nil {
+        Button("削除…", role: .destructive) { deleting = true }
+          .buttonStyle(.plain).foregroundStyle(.red)
+      }
+      Spacer()
+      Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
+        .keyboardShortcut(.cancelAction)
+      Button(existing == nil ? "予約する" : "保存") {
+        var updated = value
+        if changedTime && existing?.nextRunAt == nil { updated.enabled = true }
+        if scheduler.save(updated) { dismiss() }
+      }.buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s").disabled(!valid)
+    }.frame(height: 75).padding(.horizontal, 26)
+  }
+}
