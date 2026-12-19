@@ -5,6 +5,22 @@ import Testing
 
 @MainActor
 struct FlowTests {
+  @Test func historySearchDistinguishesUnreadableHistoryFromNoMatches() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root)
+    store.addBot("ソラ")
+    #expect(try store.search("週次報告").isEmpty)
+    let unavailable = Bot(id: "unavailable", name: "ミナ")
+    store.library.bots.append(unavailable)
+    let database = store.folder(unavailable.id).appendingPathComponent("manta-history.sqlite3")
+    try FileManager.default.createDirectory(at: database, withIntermediateDirectories: true)
+    store.selected = unavailable.id
+    #expect(throws: HistoryError.self) { try store.search("週次報告") }
+    try FileManager.default.removeItem(at: database)
+    #expect(try store.search("週次報告").isEmpty)
+  }
+
   func wait(_ condition: () -> Bool) async throws {
     for _ in 0..<250 {
       if condition() { return }
@@ -57,7 +73,7 @@ struct FlowTests {
     #expect(store.messages.last?.text == "了解。")
     #expect(store.memory.contains("報告は金曜"))
     let restored = Store(home: root, executable: { _ in cli })
-    #expect(restored.search("金曜").first?.role == "user")
+    #expect(try restored.search("金曜").first?.role == "user")
     #expect(restored.memory.contains("金曜"))
     #expect(restored.memorySections.first?.source?.id == restored.messages.first?.id)
     #expect(restored.library.sessions[bot.id] == "test")
@@ -170,7 +186,7 @@ extension FlowTests {
     #expect(try String(contentsOf: jobLog, encoding: .utf8) == AgentRun.accountDirectory(work, home: root).path + "\n")
     #expect(store.library.sessions[bot.id] == nil)
     #expect(store.jobs.first?.status == "完了")
-    #expect(store.search("authentication failed").count == 1)
-    #expect(store.search("work result").count == 1)
+    #expect(try store.search("authentication failed").count == 1)
+    #expect(try store.search("work result").count == 1)
   }
 }

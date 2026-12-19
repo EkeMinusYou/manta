@@ -13,6 +13,13 @@ enum Preview {
     try render(ContentView(), store, "empty", 1060, 680)
     try render(NewBotView(), store, "first", 500, 460)
     try render(SettingsView(), store, "settings-empty", 760, 540)
+    try render(ProjectChooser(add: {}, done: {}), store, "picker-empty", 360, 231)
+    let offline = Store(home: home.appendingPathComponent("offline"), executable: { _ in nil })
+    offline.library.bots = [Bot(id: "offline", name: "ミナ")]
+    let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
+    try FileManager.default.createDirectory(at: badFile, withIntermediateDirectories: true)
+    offline.selected = "offline"
+    try render(TimelineSearch(query: "テスト"), offline, "search-error", 520, 440)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "accounts-empty", 760, 540)
     store.settingsPage = .projects
@@ -78,6 +85,7 @@ enum Preview {
     try render(SettingsView(), missing, "accounts-missing", 760, 604)
     missing.settingsPage = .projects
     try render(SettingsView(), missing, "projects-long", 760, 604)
+    try render(ProjectChooser(add: {}, done: {}), missing, "picker-long", 360, 315)
     try render(NewBotView(name: longName, accountID: long.id), missing, "new-bot-missing", 500, 450)
     store.setAppearance(DisplayPreferences())
     store.settingsPage = .bot
@@ -139,6 +147,7 @@ enum Preview {
     store.draft = "修正後の画面と API の返り値も確認して、差分をまとめてください。"
     store.selectedProjects = Set(projects.map(\.path))
     try render(ContentView(), store, "dispatch", 1060, 690)
+    try render(ProjectChooser(add: {}, done: {}), store, "picker", 360, 346)
     store.draft = ""
     store.selectedProjects = []
     try render(ContentView(detail: .memory), store, "memory", 1280, 820)
@@ -191,6 +200,9 @@ enum Preview {
     try render(ContentView(), store, "code", 1100, 740)
     try store.record(bot.id, "system", "manta-api · 完了\n**テスト 12 件が成功**。認証エラーの文言を統一しました。")
     try render(ContentView(), store, "report", 1080, 700)
+    try render(TimelineSearch(), store, "search-empty", 520, 440)
+    try render(TimelineSearch(query: "見つからない語"), store, "search-none", 520, 440, dark: true)
+    try render(TimelineSearch(query: "エラー"), store, "search", 520, 440)
     store.setAppearance(colors)
     try render(ContentView(), store, "large-compact", 860, 600)
     try render(ContentView(detail: .memory), store, "memory-large", 860, 600)
@@ -220,6 +232,12 @@ enum Preview {
     store.setAppearance(colors)
     store.library.jobs = []
     try render(ContentView(), store, "full-width", 1560, 930)
+    try history.append(
+      Message(
+        role: "user",
+        text: String(repeating: "見直した点と理由を書いて。\n", count: 60)
+          + "登録フォームの修正について報告し、" + String(repeating: "\n", count: 10) + "変更点と次の予定を先に書いてください。"))
+    try render(TimelineSearch(query: "変更点"), store, "search-long", 520, 440)
   }
 
   static func schedules(_ store: Store, bot: Bot, projects: [Project]) throws {
@@ -292,7 +310,7 @@ enum Preview {
     window.contentView = host
     host.frame = frame
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    RunLoop.main.run(until: Date().addingTimeInterval(name.hasPrefix("search") ? 0.32 : 0.08))
     host.layoutSubtreeIfNeeded()
     guard
       let bitmap = NSBitmapImageRep(

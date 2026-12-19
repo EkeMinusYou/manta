@@ -67,7 +67,15 @@ struct ConversationComposer: View {
             Image(systemName: "chevron.down").font(.caption)
           }
         }.buttonStyle(PanelButton(selected: !destinations.isEmpty))
-          .popover(isPresented: $choosing, arrowEdge: .bottom) { picker }
+          .popover(isPresented: $choosing, arrowEdge: .bottom) {
+            ProjectChooser {
+              choosing = false
+              importing = true
+            } done: {
+              choosing = false
+              focused = true
+            }
+          }
         Spacer(minLength: 4)
         if store.busy {
           Button {
@@ -118,15 +126,23 @@ struct ConversationComposer: View {
     }
   }
 
-  private var picker: some View {
-    VStack(alignment: .leading, spacing: 13) {
-      Text("ワーカーの作業先").font(.headline)
-      Text("選んだフォルダごとに同じ依頼を送ります。Git では新しい worktree、それ以外は元のフォルダで作業します。")
-        .font(.callout).foregroundStyle(Color.mantaMuted).fixedSize(
+}
+
+struct ProjectChooser: View {
+  @Environment(\.display) private var display
+  @EnvironmentObject private var store: Store
+  let add: () -> Void
+  let done: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("ワーカーの作業先").font(display.ui(17, .bold))
+      Text("選んだフォルダごとに同じ依頼を送ります。\nGit では新しい worktree、それ以外は元のフォルダで作業します。")
+        .font(display.ui(13)).lineSpacing(4).foregroundStyle(Color.mantaMuted).fixedSize(
           horizontal: false, vertical: true)
       if !store.projects.isEmpty {
         ScrollView {
-          VStack(alignment: .leading, spacing: 12) {
+          VStack(alignment: .leading, spacing: 0) {
             ForEach(store.projects) { project in
               Toggle(
                 isOn: Binding(
@@ -141,30 +157,27 @@ struct ConversationComposer: View {
                 )
               ) {
                 VStack(alignment: .leading, spacing: 3) {
-                  Text(project.name).font(.body.weight(.medium))
-                  Text(project.path).font(.caption).foregroundStyle(Color.mantaMuted)
+                  Text(project.name).font(display.ui(14, .semibold))
+                    .lineLimit(1).truncationMode(.middle)
+                  Text(project.path).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
                     .lineLimit(1).truncationMode(.middle).help(project.path)
-                }
-              }.toggleStyle(.checkbox).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+              }.toggleStyle(SelectionBox()).help(project.path)
             }
-          }.padding(3)
-        }.frame(height: min(CGFloat(store.projects.count) * 54, 220))
+          }.padding(.horizontal, 3)
+        }.frame(height: min(CGFloat(store.projects.count) * 52, 208))
       }
-      Button {
-        choosing = false
-        importing = true
-      } label: {
+      Button(action: add) {
         Label("フォルダを追加…", systemImage: "folder.badge.plus")
-      }.buttonStyle(.borderless)
+      }.buttonStyle(.manta(.link))
       Hairline()
       HStack {
-        Button("選択を解除") { store.selectedProjects = [] }.disabled(destinations.isEmpty)
+        Button("選択を解除") { store.selectedProjects = [] }
+          .buttonStyle(.manta(.plain)).disabled(store.selectedProjects.isEmpty)
         Spacer()
-        Button("完了") {
-          choosing = false
-          focused = true
-        }.keyboardShortcut(.defaultAction)
+        Button("完了", action: done).buttonStyle(.manta(.primary, width: 86)).keyboardShortcut(
+          .defaultAction)
       }
-    }.padding(17).frame(width: 340)
+    }.padding(20).frame(width: 360).background(Color.mantaSurface)
   }
 }

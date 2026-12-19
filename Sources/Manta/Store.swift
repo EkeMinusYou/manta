@@ -273,10 +273,11 @@ final class Store: ObservableObject {
       latest[selected] = entries.last.map { String($0.text.prefix(120)) }
     }
   }
-  func search(_ query: String) -> [Message] {
-    do { return try history(selected).search(query) } catch { return [] }
+  func search(_ query: String) throws -> [Message] {
+    try history(selected).search(query)
   }
-  func reveal(_ messageID: String) {
+  @discardableResult
+  func reveal(_ messageID: String) -> Bool {
     attempt {
       let around = try history(selected).through(messageID)
       guard !around.isEmpty else { throw MantaError("元の発言が見つかりません。") }
