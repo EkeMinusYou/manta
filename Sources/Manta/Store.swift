@@ -77,15 +77,30 @@ final class Store: ObservableObject {
   }
 
   private func selectFirst() { selected = bots.first?.id ?? "" }
-  func attempt(_ body: () throws -> Void) {
+  @discardableResult
+  func attempt(_ body: () throws -> Void) -> Bool {
     guard readable else {
       error = "設定を読み込めません。再起動してください。"
-      return
+      return false
     }
-    do { try body() } catch { self.error = error.localizedDescription }
+    do {
+      try body()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
   }
 
   func save() { attempt { try library.save(home) } }
+
+  private func saveSettings(_ updated: Library) -> Bool {
+    attempt {
+      try updated.save(home)
+      library = updated
+    }
+  }
+
   func folder(_ id: String) -> URL { home.appendingPathComponent("bots/\(id)", isDirectory: true) }
   func history(_ id: String) throws -> History {
     if let h = histories[id] { return h }
@@ -129,34 +144,40 @@ final class Store: ObservableObject {
     }
   }
 
-  func saveBot(_ updated: Bot) {
-    guard let index = bots.firstIndex(where: { $0.id == updated.id }) else { return }
+  @discardableResult
+  func saveBot(_ updated: Bot) -> Bool {
+    guard let index = bots.firstIndex(where: { $0.id == updated.id }) else {
+      error = "Bot が見つかりません。"
+      return false
+    }
     guard updated.allowed.allSatisfy(Set(accounts.map(\.id)).contains),
       [updated.main, updated.worker].allSatisfy({
         $0.accountID.isEmpty || updated.allowed.contains($0.accountID)
       })
     else {
       error = "利用を許可したアカウントを選択してください。"
-      return
+      return false
     }
-    let old = bots[index]
     guard !updated.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       error = "Bot の名前を入力してください。"
-      return
+      return false
     }
-    if old.worker != updated.worker || old.main != updated.main || old.allowed != updated.allowed {
+    let old = bots[index]
+    let conversationChanged = old.main != updated.main || old.allowed != updated.allowed
+    let restart = conversationChanged || old.name != updated.name
+    var candidate = library
+    candidate.bots[index] = updated
+    if restart { candidate.sessions.removeValue(forKey: old.id) }
+    guard saveSettings(candidate) else { return false }
+    if conversationChanged || old.worker != updated.worker {
       for item in pending where item.botID == old.id && item.proposal != nil { answer(item, nil) }
     }
-    if old.name != updated.name || old.main != updated.main || old.allowed != updated.allowed {
-      cancel(old.id)
-      library.sessions.removeValue(forKey: old.id)
-    }
+    if restart { cancel(old.id) }
     for job in library.jobs
     where job.botID == old.id && job.active && !updated.allowed.contains(job.choice.accountID) {
       stopJob(job.id)
     }
-    library.bots[index] = updated
-    save()
+    return true
   }
 
   func addAccount(_ account: Account) {
@@ -197,23 +218,27 @@ final class Store: ObservableObject {
     attempt { try Workspace.login(account: account, home: home) }
   }
 
-  func addProject(_ url: URL) {
+  @discardableResult
+  func addProject(_ url: URL) -> Bool {
     let project = Project(path: url.resolvingSymlinksInPath().standardizedFileURL.path)
-    if !projects.contains(project) {
-      library.projects.append(project)
-      save()
-    }
+    guard !projects.contains(project) else { return true }
+    var candidate = library
+    candidate.projects.append(project)
+    return saveSettings(candidate)
   }
 
-  func removeProject(_ project: Project) {
+  @discardableResult
+  func removeProject(_ project: Project) -> Bool {
     guard !library.jobs.contains(where: { $0.active && $0.project == project }) else {
       error = "このプロジェクトでワーカーが実行中です。"
-      return
+      return false
     }
+    var candidate = library
+    candidate.projects.removeAll { $0 == project }
+    guard saveSettings(candidate) else { return false }
     selectedProjects.remove(project.id)
     for item in pending where item.proposal?.project == project { answer(item, nil) }
-    library.projects.removeAll { $0 == project }
-    save()
+    return true
   }
 
   func loadMore() {

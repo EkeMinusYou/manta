@@ -14,12 +14,14 @@ struct SettingsPersistenceTests {
     store.addAccount(account)
     store.addBot("ミナ", accountID: account.id)
     let original = try #require(store.bot)
-    let project = Project(path: root.appendingPathComponent("web").path)
+    #expect(store.addProject(root.appendingPathComponent("web")))
+    let project = try #require(store.projects.first)
     let job = Job(
       botID: original.id, project: project, choice: original.main, prompt: "確認",
       status: "承認待ち")
+    let next = Job(botID: original.id, project: project, choice: original.main, prompt: "別件")
     let proposal = Approval(
-      botID: original.id, detail: "別件", options: ["ワーカーを開始", "拒否"], proposal: job)
+      botID: original.id, detail: "別件", options: ["ワーカーを開始", "拒否"], proposal: next)
     var replies = [Int?]()
     let request = Approval(
       botID: original.id, jobID: job.id, detail: "操作", options: ["今回のみ許可", "拒否"],
@@ -35,7 +37,7 @@ struct SettingsPersistenceTests {
     updated.allowed = []
     updated.main = Choice()
 
-    store.saveBot(updated)
+    #expect(!store.saveBot(updated))
     #expect(store.error != nil)
     #expect(store.bot == original)
     #expect(store.library.sessions[original.id] == "previous-session")
@@ -47,7 +49,7 @@ struct SettingsPersistenceTests {
 
     try restore()
     store.error = nil
-    store.saveBot(updated)
+    #expect(store.saveBot(updated))
     #expect(store.error == nil)
     #expect(store.bot == updated)
     #expect(store.turns[original.id]?.cancelled == true)
@@ -78,12 +80,14 @@ struct SettingsPersistenceTests {
     store.selectedProjects = [project.id]
     let restore = try blockSaving(root)
 
-    store.addProject(api)
+    #expect(store.addProject(web))
+    #expect(store.error == nil)
+    #expect(!store.addProject(api))
     #expect(store.error != nil)
     #expect(store.projects == [project])
 
     store.error = nil
-    store.removeProject(project)
+    #expect(!store.removeProject(project))
     #expect(store.error != nil)
     #expect(store.projects == [project])
     #expect(store.selectedProjects == [project.id])
@@ -92,8 +96,8 @@ struct SettingsPersistenceTests {
 
     try restore()
     store.error = nil
-    store.addProject(api)
-    store.removeProject(project)
+    #expect(store.addProject(api))
+    #expect(store.removeProject(project))
     #expect(store.error == nil)
     #expect(store.projects.map(\.name) == ["api"])
     #expect(store.selectedProjects.isEmpty)
