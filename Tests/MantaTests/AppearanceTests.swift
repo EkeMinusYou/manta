@@ -47,7 +47,8 @@ struct AppearanceTests {
   }
 
   @Test func partialAndOutOfRangeSettingsKeepValidFields() throws {
-    let json = #"{"theme":"light","accent":"future","fontSize":999,"lineHeight":0,"codeSize":-9,"sidebarWidth":999,"uiScale":"broken","showsTitle":false}"#
+    let json =
+      #"{"theme":"light","accent":"future","fontSize":999,"lineHeight":0,"codeSize":-9,"sidebarWidth":999,"uiScale":"broken","showsTitle":false}"#
     let settings = try JSONDecoder().decode(DisplayPreferences.self, from: Data(json.utf8))
     #expect(settings.theme == .light)
     #expect(settings.accent == .teal)
@@ -57,6 +58,24 @@ struct AppearanceTests {
     #expect(settings.sidebarWidth == 320)
     #expect(settings.uiScale == 100)
     #expect(!settings.showsTitle)
+  }
+
+  @Test func reducingEffectsRetainsTheChosenMaterialAndTint() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home)
+    var settings = store.appearance
+    settings.sidebar = .translucent
+    settings.material = .menu
+    settings.sidebarColor = .rose
+    settings.sidebarStrength = 30
+    settings.reduceEffects = true
+    store.setAppearance(settings)
+    let reopened = Store(home: home)
+    #expect(reopened.appearance == settings)
+    settings.reduceEffects = false
+    reopened.setAppearance(settings)
+    #expect(Store(home: home).appearance == settings)
   }
 
   @Test func failedAppearanceSaveKeepsLastValueAndAllowsRetry() throws {

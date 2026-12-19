@@ -37,7 +37,6 @@ struct ContentView: View {
   @State private var sidebarVisible = true
   @State var detail: DetailTab?
   @State var focusedJobID: String?
-  @State private var searching = false
   @State private var hideAutomaticWork = false
 
   private var running: Int { store.jobs.filter(\.active).count }
@@ -88,7 +87,6 @@ struct ContentView: View {
         }
       }
     }
-    .sheet(isPresented: $searching) { TimelineSearch() }
     .onAppear { if running > 0 && detail == nil { detail = .work } }
     .onChange(of: store.selected) {
       focusedJobID = nil
@@ -110,7 +108,7 @@ struct ContentView: View {
         .multilineTextAlignment(.center).foregroundStyle(Color.mantaMuted)
         .frame(maxWidth: 360)
       Button(bot == nil ? "Bot を作成" : "アカウントを設定") {
-        if bot == nil { store.newBotOpen = true } else { store.openSettings() }
+        if bot == nil { store.sheet = .newBot } else { store.openSettings() }
       }.buttonStyle(.manta(.primary))
     }
     .padding(24)
@@ -134,7 +132,7 @@ struct ContentView: View {
           .padding(.leading, 10).padding(.top, 10).padding(.bottom, 16)
       }
       Button {
-        searching = true
+        store.sheet = .search
       } label: {
         HStack(spacing: 10) {
           Image(systemName: "magnifyingglass")
@@ -158,7 +156,7 @@ struct ContentView: View {
         Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
         Spacer()
         Button {
-          store.newBotOpen = true
+          store.sheet = .newBot
         } label: {
           Image(systemName: "plus")
         }
@@ -233,7 +231,7 @@ struct ContentView: View {
       }
       Button("履歴を検索…") {
         store.selected = bot.id
-        searching = true
+        store.sheet = .search
       }
     }
   }
@@ -272,7 +270,7 @@ struct ContentView: View {
       Spacer(minLength: 4)
       if !showSidebar {
         Button {
-          searching = true
+          store.sheet = .search
         } label: {
           Image(systemName: "magnifyingglass")
         }

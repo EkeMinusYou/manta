@@ -11,9 +11,19 @@ struct MantaApp: App {
       ContentView()
         .frame(minWidth: 860, minHeight: 600)
         .ignoresSafeArea(.container, edges: .top)
-        .sheet(isPresented: $store.settingsOpen) { SettingsView().modifier(ErrorAlert()) }
-        .sheet(isPresented: $store.newBotOpen) { NewBotView().modifier(ErrorAlert()) }
-        .modifier(ErrorAlert())
+        .sheet(item: $store.sheet) { sheet in
+          Group {
+            switch sheet {
+            case .settings: SettingsView()
+            case .newBot: NewBotView()
+            case .search: TimelineSearch()
+            }
+          }
+          .modifier(ErrorAlert(sheet: sheet))
+          .mantaStyle(store.appearance)
+          .presentationSizing(.fitted)
+        }
+        .modifier(ErrorAlert(sheet: nil))
         .environmentObject(store)
         .mantaStyle(store.appearance)
         .onAppear { delegate.start(store) }
@@ -23,6 +33,7 @@ struct MantaApp: App {
     .commands {
       CommandGroup(replacing: .appSettings) {
         Button("設定…") { store.openSettings() }.keyboardShortcut(",")
+          .disabled(store.sheet != nil)
       }
       CommandGroup(after: .toolbar) {
         Button("画面の文字を大きくする") { scale(by: 5) }
@@ -47,10 +58,13 @@ struct MantaApp: App {
 
 private struct ErrorAlert: ViewModifier {
   @EnvironmentObject var store: Store
+  let sheet: AppSheet?
   func body(content: Content) -> some View {
     content.alert(
       "Manta",
-      isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })
+      isPresented: Binding(
+        get: { store.sheet == sheet && store.error != nil },
+        set: { if !$0 && store.sheet == sheet { store.error = nil } })
     ) {
       Button("閉じる") { store.error = nil }
     } message: {

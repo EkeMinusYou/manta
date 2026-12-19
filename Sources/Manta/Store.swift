@@ -1,5 +1,10 @@
 import SwiftUI
 
+enum AppSheet: Identifiable {
+  case settings, newBot, search
+  var id: Self { self }
+}
+
 @MainActor
 final class Store: ObservableObject {
   let home: URL
@@ -30,10 +35,9 @@ final class Store: ObservableObject {
   @Published var memory = ""
   @Published var memorySections = [MemorySection]()
   @Published var error: String?
-  @Published var settingsOpen = false
+  @Published var sheet: AppSheet?
   @Published var settingsPage = SettingsPage.bot
   @Published var focusedApprovalID: UUID?
-  @Published var newBotOpen = false
   @Published var hasEarlier = false
   @Published var latest = [String: String]()
   @Published var unread = Set<String>()
@@ -131,7 +135,7 @@ final class Store: ObservableObject {
 
   func openSettings(_ page: SettingsPage = .bot) {
     settingsPage = page
-    settingsOpen = true
+    sheet = .settings
   }
 
   func addBot(_ name: String, accountID: String = "") {
@@ -156,7 +160,7 @@ final class Store: ObservableObject {
       try updated.save(home)
       library = updated
       selected = id
-      newBotOpen = false
+      sheet = nil
     }
   }
 
@@ -344,7 +348,9 @@ final class Store: ObservableObject {
           do {
             let origin = try self.record(id, "system", "予約実行 · " + project.name + "\n" + prompt)
             self.dispatch(
-              Job(botID: id, project: project, choice: choice, prompt: prompt, originMessageID: origin),
+              Job(
+                botID: id, project: project, choice: choice, prompt: prompt, originMessageID: origin
+              ),
               scheduled: runID)
           } catch { self.scheduler.finish(runID, result: error.localizedDescription) }
         } else {

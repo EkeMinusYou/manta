@@ -20,6 +20,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
   @Environment(\.display) private var display
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var store: Store
   @Environment(\.dismiss) private var dismiss
   @State private var draft: Bot?
@@ -51,8 +52,7 @@ struct SettingsView: View {
                 Text("Bot を作成すると、会話とワーカーを設定できます。")
                   .foregroundStyle(Color.mantaMuted)
                 Button("新しい Bot を作成…") {
-                  dismiss()
-                  store.newBotOpen = true
+                  store.sheet = .newBot
                 }.buttonStyle(.manta(.primary)).padding(.top, 18)
               }
             case .accounts: AccountSettings()
@@ -62,7 +62,8 @@ struct SettingsView: View {
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.leading, 31).padding(.trailing, 33).padding(.bottom, 20)
-        }.id(page)
+        }.scrollIndicatorsFlash(onAppear: !display.reduceEffects && !reduceMotion)
+          .id(page)
         Hairline()
         footer
       }.background(Color.mantaSurface)
@@ -93,9 +94,10 @@ struct SettingsView: View {
         Button {
           store.settingsPage = entry
         } label: {
-          HStack(spacing: 12) {
+          HStack(spacing: 0) {
             Image(systemName: entry.icon).font(.system(size: 15, weight: .medium))
-              .frame(width: 17).foregroundStyle(selected ? display.accent.ink : .mantaMuted)
+              .frame(width: 17).padding(.trailing, 12)
+              .foregroundStyle(selected ? display.accent.ink : .mantaMuted)
             Text(entry.rawValue).font(display.ui(14, selected ? .semibold : .medium))
               .foregroundStyle(selected ? display.accent.ink : .mantaInk)
               .lineLimit(1).minimumScaleFactor(0.85)

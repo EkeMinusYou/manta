@@ -24,7 +24,7 @@ struct NewBotView: View {
               .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
           }
         }
-        Text("名前").font(display.ui(14, .bold)).padding(.top, 32).padding(.bottom, 11)
+        Text("名前").font(display.ui(14, .bold)).padding(.top, 34).padding(.bottom, 11)
         TextField("例　ミナ", text: $name)
           .textFieldStyle(.plain).focused($focused)
           .fieldBorder(focused: focused).accessibilityLabel("Bot の名前")
@@ -55,9 +55,9 @@ struct NewBotView: View {
               Spacer(minLength: 0)
               LoginButton(account: account, compact: true)
             }
-          }.padding(.top, 12)
+          }.frame(minHeight: 26).padding(.top, 12)
         }
-      }.padding(.horizontal, 28).padding(.top, 28).padding(.bottom, 19)
+      }.padding(.horizontal, 28).padding(.top, 28).padding(.bottom, 12)
       Hairline()
       HStack(spacing: 8) {
         Button("名前だけで作成") { store.addBot(clean) }

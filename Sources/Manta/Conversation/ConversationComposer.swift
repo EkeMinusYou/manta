@@ -180,6 +180,7 @@ struct ProjectChooser: View {
         Button("完了", action: done).buttonStyle(.manta(.primary, width: 86)).keyboardShortcut(
           .defaultAction)
       }
-    }.padding(20).frame(width: 360).background(Color.mantaSurface)
+    }.padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 17)
+      .frame(width: 360).background(Color.mantaSurface)
   }
 }

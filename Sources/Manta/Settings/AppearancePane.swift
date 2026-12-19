@@ -144,8 +144,19 @@ struct AppearancePane: View {
     }.padding(.top, 20)
   }
 
+  private var materialNotice: String? {
+    guard display.sidebar == .translucent else { return nil }
+    if display.reduceEffects {
+      return "「テーマ」で「視覚効果を減らす」がオンのため、不透明で表示します。"
+    }
+    if reduceTransparency {
+      return "macOS の「透明度を下げる」がオンのため、不透明で表示します。"
+    }
+    return nil
+  }
+
   private var sidebar: some View {
-    VStack(spacing: 13) {
+    VStack(spacing: materialNotice == nil ? 13 : 9) {
       HStack(spacing: 0) {
         VStack(alignment: .leading, spacing: 5) {
           if display.showsTitle { Text("Manta").font(display.ui(18, .bold)).padding(.leading, 6) }
@@ -196,15 +207,14 @@ struct AppearancePane: View {
           .frame(width: 120).padding(.leading, 8)
         }
       } else if display.sidebar == .translucent {
-        if display.reduceEffects || reduceTransparency {
-          Text("視覚効果または透明度を減らす設定が有効なため、不透明で表示します。")
-            .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
-        } else {
-          SettingsLine(title: "マテリアル") {
-            ChoiceMenu(label: "マテリアル", value: display.material.title, selection: value.material) {
-              ForEach(DisplayPreferences.Material.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
+        SettingsLine(title: "マテリアル") {
+          ChoiceMenu(label: "マテリアル", value: display.material.title, selection: value.material) {
+            ForEach(DisplayPreferences.Material.allCases, id: \.self) { Text($0.title).tag($0) }
           }
+        }
+        if let materialNotice {
+          Text(materialNotice).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
       HStack {

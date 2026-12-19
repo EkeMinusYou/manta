@@ -11,9 +11,9 @@ enum Preview {
     defer { try? FileManager.default.removeItem(at: home) }
     let store = Store(home: home, executable: { _ in URL(fileURLWithPath: "/example/agent") })
     try render(ContentView(), store, "empty", 1060, 680)
-    try render(NewBotView(), store, "first", 500, 460)
+    try render(NewBotView(), store, "first", 500, 419)
     try render(SettingsView(), store, "settings-empty", 760, 540)
-    try render(ProjectChooser(add: {}, done: {}), store, "picker-empty", 360, 231)
+    try render(ProjectChooser(add: {}, done: {}), store, "picker-empty", 360, 228)
     let offline = Store(home: home.appendingPathComponent("offline"), executable: { _ in nil })
     offline.library.bots = [Bot(id: "offline", name: "ミナ")]
     let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
@@ -56,6 +56,18 @@ enum Preview {
     try render(SettingsView(), store, "appearance", 760, 604)
     try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat", 760, 604)
     var colors = DisplayPreferences()
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-standard", 760, 604)
+    colors.sidebar = .translucent
+    colors.material = .menu
+    store.setAppearance(colors)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-material", 760, 604)
+    try render(ContentView(), store, "translucent", 1100, 720)
+    colors.reduceEffects = true
+    store.setAppearance(colors)
+    try render(
+      SettingsView(appearanceTab: .sidebar), store, "sidebar-reduced", 760, 604, dark: true)
+    try render(ContentView(), store, "translucent-reduced", 860, 600, dark: true)
+    colors = DisplayPreferences()
     colors.sidebar = .tinted
     store.setAppearance(colors)
     try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar", 760, 604)
@@ -68,6 +80,13 @@ enum Preview {
     try render(SettingsView(), store, "appearance-dark", 760, 604)
     try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat-dark", 760, 540)
     try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar-dark", 760, 604)
+    var narrow = colors
+    narrow.sidebarWidth = 200
+    narrow.sidebarStrength = 30
+    narrow.sidebarColor = .rose
+    store.setAppearance(narrow)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-min", 760, 604)
+    try render(ContentView(), store, "sidebar-min-window", 860, 600)
     let missing = Store(home: home.appendingPathComponent("no-cli"), executable: { _ in nil })
     let long = Account(
       provider: .claude, name: "designer-north-america-business-development-apps-operations")
@@ -241,6 +260,8 @@ enum Preview {
     colors.spacing = .compact
     store.setAppearance(colors)
     try render(ContentView(), store, "personalized", 1560, 930)
+    store.settingsPage = .appearance
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-max", 760, 604)
     colors.width = .full
     store.setAppearance(colors)
     store.library.jobs = []
