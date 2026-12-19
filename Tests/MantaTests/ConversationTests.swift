@@ -87,6 +87,22 @@ struct ConversationTests {
     #expect(firstGranted)
   }
 
+  @Test func searchSnippetsKeepTheMatchVisibleAndRespectLiteralQueries() {
+    let report = Message(role: "system", text: "完了\n**テストに成功**。認証エラーを確認。")
+    #expect(TimelineSearch.snippet(report, term: "エラー") == "完了 テストに成功。認証エラーを確認。")
+    #expect(TimelineSearch.snippet(report, term: "**").contains("**テストに成功**"))
+    let literal = Message(role: "user", text: "この **強調** は正しい？")
+    #expect(TimelineSearch.snippet(literal, term: "強調") == literal.text)
+    let link = Message(role: "assistant", text: "[変更点](https://example.org/summary)")
+    #expect(TimelineSearch.snippet(link, term: "summary").contains("example.org/summary"))
+    let long = Message(
+      role: "assistant", text: String(repeating: "別の話題\n", count: 50) + "結論\n\n\nAPI の変更点")
+    let excerpt = TimelineSearch.snippet(long, term: "api")
+    #expect(excerpt.hasPrefix("…"))
+    #expect(excerpt.hasSuffix("結論 API の変更点"))
+    #expect(!excerpt.contains("\n"))
+  }
+
   @Test func markdownLeavesCodeIntact() {
     let text = "## 結果\n- 成功\n\n```swift\nlet x = \"**test**\"\n\n// example\n```\n続き"
     #expect(

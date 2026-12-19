@@ -5,12 +5,22 @@ struct TimelineSearch: View {
   @EnvironmentObject private var store: Store
   @Environment(\.dismiss) private var dismiss
   @FocusState private var focused: Bool
-  @State var query = ""
+  @State private var query: String
   @State private var lookup: Lookup?
 
-  private struct Lookup {
+  struct Lookup {
     let term: String
-    let result: Result<[Message], Error>
+    var result: Result<[Message], Error>
+
+    @MainActor init(_ term: String, in store: Store) {
+      self.term = term
+      result = Result { try store.search(term) }
+    }
+  }
+
+  init(lookup: Lookup? = nil) {
+    _query = State(initialValue: lookup?.term ?? "")
+    _lookup = State(initialValue: lookup)
   }
 
   private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -66,6 +76,7 @@ struct TimelineSearch: View {
       .frame(width: 520, height: 440).background(Color.mantaSurface)
       .onAppear { focused = true }
       .task(id: term) {
+        guard lookup?.term != term else { return }
         lookup = nil
         guard !term.isEmpty else { return }
         try? await Task.sleep(for: .milliseconds(180))
@@ -82,9 +93,9 @@ struct TimelineSearch: View {
 
   private func search(openFirst: Bool = false) {
     guard !term.isEmpty else { return }
-    let result = Result { try store.search(term) }
-    lookup = Lookup(term: term, result: result)
-    if openFirst, case .success(let messages) = result, let first = messages.first {
+    let latest = Lookup(term, in: store)
+    lookup = latest
+    if openFirst, case .success(let messages) = latest.result, let first = messages.first {
       open(first)
     }
   }
@@ -94,7 +105,7 @@ struct TimelineSearch: View {
     if store.reveal(message.id) {
       dismiss()
     } else if let error = store.error {
-      lookup = Lookup(term: term, result: .failure(MantaError(error)))
+      lookup?.result = .failure(MantaError(error))
       store.error = nil
     }
   }
@@ -122,7 +133,7 @@ struct TimelineSearch: View {
                   Spacer()
                   Image(systemName: "arrow.up.right").foregroundStyle(display.accent.ink)
                 }
-                Text(excerpt(message.text)).font(display.ui(14)).lineLimit(3)
+                Text(excerpt(message)).font(display.ui(14)).lineLimit(3)
                   .multilineTextAlignment(.leading).lineSpacing(4)
               }.padding(.horizontal, 10).padding(.vertical, 12)
                 .frame(maxWidth: .infinity, minHeight: 78, alignment: .leading).contentShape(
@@ -135,19 +146,30 @@ struct TimelineSearch: View {
     }
   }
 
-  private func excerpt(_ text: String) -> AttributedString {
+  static func snippet(_ message: Message, term: String) -> String {
+    let text = message.text
     guard let match = text.range(of: term, options: .caseInsensitive) else {
-      return AttributedString(String(text.prefix(130)))
+      return String(text.prefix(130))
     }
     let before = text[..<match.lowerBound]
-    let prefix = before.suffix(38).split(whereSeparator: \.isNewline).joined(separator: " ")
-    var result = AttributedString((before.suffix(39).count > 38 ? "…" : "") + prefix)
-    var hit = AttributedString(text[match])
-    hit.backgroundColor = display.accent.tint
-    hit.foregroundColor = display.accent.ink
-    hit.font = display.ui(14, .bold)
-    result += hit
-    result += AttributedString(text[match.upperBound...].prefix(100))
+    let context = before.suffix(38) + text[match] + text[match.upperBound...].prefix(100)
+    let prefix = before.suffix(39).count > 38 ? "…" : ""
+    let source = prefix + context.split(whereSeparator: \.isNewline).joined(separator: " ")
+    guard message.role != "user", !source.contains("```"), !source.contains("~~~"),
+      let formatted = try? AttributedString(
+        markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    else { return source }
+    let rendered = String(formatted.characters)
+    return rendered.range(of: term, options: .caseInsensitive) == nil ? source : rendered
+  }
+
+  private func excerpt(_ message: Message) -> AttributedString {
+    var result = AttributedString(Self.snippet(message, term: term))
+    if let match = result.range(of: term, options: .caseInsensitive) {
+      result[match].backgroundColor = display.accent.tint
+      result[match].foregroundColor = display.accent.ink
+      result[match].font = display.ui(14, .bold)
+    }
     return result
   }
 }

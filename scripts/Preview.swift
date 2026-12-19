@@ -19,7 +19,7 @@ enum Preview {
     let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
     try FileManager.default.createDirectory(at: badFile, withIntermediateDirectories: true)
     offline.selected = "offline"
-    try render(TimelineSearch(query: "テスト"), offline, "search-error", 520, 440)
+    try render(TimelineSearch(lookup: .init("テスト", in: offline)), offline, "search-error", 520, 440)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "accounts-empty", 760, 540)
     store.settingsPage = .projects
@@ -233,8 +233,10 @@ enum Preview {
     try store.record(bot.id, "system", "manta-api · 完了\n**テスト 12 件が成功**。認証エラーの文言を統一しました。")
     try render(ContentView(), store, "report", 1080, 700)
     try render(TimelineSearch(), store, "search-empty", 520, 440)
-    try render(TimelineSearch(query: "見つからない語"), store, "search-none", 520, 440, dark: true)
-    try render(TimelineSearch(query: "エラー"), store, "search", 520, 440)
+    try render(
+      TimelineSearch(lookup: .init("見つからない語", in: store)), store, "search-none", 520, 440,
+      dark: true)
+    try render(TimelineSearch(lookup: .init("エラー", in: store)), store, "search", 520, 440)
     store.setAppearance(colors)
     try render(ContentView(), store, "large-compact", 860, 600)
     try render(ContentView(detail: .memory), store, "memory-large", 860, 600)
@@ -271,7 +273,7 @@ enum Preview {
         role: "user",
         text: String(repeating: "見直した点と理由を書いて。\n", count: 60)
           + "登録フォームの修正について報告し、" + String(repeating: "\n", count: 10) + "変更点と次の予定を先に書いてください。"))
-    try render(TimelineSearch(query: "変更点"), store, "search-long", 520, 440)
+    try render(TimelineSearch(lookup: .init("変更点", in: store)), store, "search-long", 520, 440)
   }
 
   static func schedules(_ store: Store, bot: Bot, projects: [Project]) throws {
@@ -342,9 +344,10 @@ enum Preview {
       named: (store.appearance.scheme == .dark || (store.appearance.scheme == nil && dark))
         ? .darkAqua : .aqua)
     window.contentView = host
+    defer { window.contentView = nil }
     host.frame = frame
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(name.hasPrefix("search") ? 0.32 : 0.08))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
     host.layoutSubtreeIfNeeded()
     guard
       let bitmap = NSBitmapImageRep(
