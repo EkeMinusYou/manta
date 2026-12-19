@@ -1,0 +1,80 @@
+import Foundation
+import Testing
+
+@testable import Manta
+
+@MainActor
+struct AppearanceTests {
+  @Test func preferencesPersistAcrossBotsAndResetWithoutChangingTheirSettings() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home)
+    store.addBot("ミナ")
+    store.addBot("ハル")
+    let library = home.appendingPathComponent("native.json")
+    let original = try Data(contentsOf: library)
+    var value = store.appearance
+    #expect(value.theme == .system)
+    #expect(value.fontSize == 16)
+    #expect(value.sidebarWidth == 240)
+    value.theme = .dark
+    value.accent = .violet
+    value.appFont = "Hiragino Sans"
+    value.uiScale = 110
+    value.font = "Hiragino Mincho ProN"
+    value.codeFont = "Menlo"
+    value.fontSize = 20
+    value.codeSize = 16
+    value.lineHeight = 190
+    value.contrast = 125
+    value.width = .wide
+    value.spacing = .compact
+    value.sidebar = .tinted
+    value.sidebarColor = .blue
+    value.sidebarStrength = 20
+    value.sidebarWidth = 280
+    value.showsTitle = false
+    value.showsStatus = false
+    value.reduceEffects = true
+    store.setAppearance(value)
+    store.selected = store.bots[0].id
+    #expect(store.appearance == value)
+    let restored = Store(home: home)
+    #expect(restored.appearance == value)
+    restored.setAppearance(DisplayPreferences())
+    #expect(Store(home: home).appearance == DisplayPreferences())
+    #expect(try Data(contentsOf: library) == original)
+  }
+
+  @Test func partialAndOutOfRangeSettingsKeepValidFields() throws {
+    let json = #"{"theme":"light","accent":"future","fontSize":999,"lineHeight":0,"codeSize":-9,"sidebarWidth":999,"uiScale":"broken","showsTitle":false}"#
+    let settings = try JSONDecoder().decode(DisplayPreferences.self, from: Data(json.utf8))
+    #expect(settings.theme == .light)
+    #expect(settings.accent == .teal)
+    #expect(settings.fontSize == 28)
+    #expect(settings.lineHeight == 120)
+    #expect(settings.codeSize == 10)
+    #expect(settings.sidebarWidth == 320)
+    #expect(settings.uiScale == 100)
+    #expect(!settings.showsTitle)
+  }
+
+  @Test func failedAppearanceSaveKeepsLastValueAndAllowsRetry() throws {
+    let fm = FileManager.default
+    let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: home) }
+    let store = Store(home: home)
+    let file = home.appendingPathComponent("appearance.json")
+    try fm.createDirectory(at: file, withIntermediateDirectories: true)
+    var value = store.appearance
+    value.theme = .dark
+    store.setAppearance(value)
+    #expect(store.error != nil)
+    #expect(store.appearance.theme == .system)
+    try fm.removeItem(at: file)
+    store.error = nil
+    store.setAppearance(value)
+    #expect(store.error == nil)
+    #expect(Store(home: home).appearance.theme == .dark)
+  }
+}

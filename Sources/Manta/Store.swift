@@ -6,6 +6,7 @@ final class Store: ObservableObject {
   let scheduler: Scheduler
   let executable: (Provider) -> URL?
   @Published var library = Library()
+  @Published private(set) var appearance = DisplayPreferences()
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
@@ -68,6 +69,11 @@ final class Store: ObservableObject {
     self.home = home
     scheduler = Scheduler(home: home)
     do {
+      appearance = try DisplayPreferences.load(home)
+    } catch {
+      self.error = "外観を読み込めません。既定の表示で起動します。\n" + error.localizedDescription
+    }
+    do {
       library = try Library.load(home)
       selectFirst()
     } catch {
@@ -93,6 +99,16 @@ final class Store: ObservableObject {
   }
 
   func save() { attempt { try library.save(home) } }
+
+  func setAppearance(_ value: DisplayPreferences) {
+    guard value != appearance else { return }
+    do {
+      try value.save(home)
+      appearance = value
+    } catch {
+      self.error = "外観を保存できなかったため、変更を戻しました。\n" + error.localizedDescription
+    }
+  }
 
   private func saveSettings(_ updated: Library) -> Bool {
     attempt {
