@@ -113,3 +113,85 @@ func memorySourcesFollowUpdatesAcrossRestartsButNeverManualRewrites() throws {
         #expect(try reopened.soul() == "変更後")
     }
 }
+
+@Test
+func memoryItemEditsPreserveMixedLineEndingsAndOtherContent() throws {
+    try withFolder { folder in
+        let history = try History(folder: folder)
+        let original = "# 記憶\r\n\r\n- 最初の項目\r\n* 次の項目\n\n説明文\n続き\r\n\r\n+ 最後の項目"
+        let sections = try history.memorySections(original)
+        #expect(sections.compactMap(\.itemText) == ["最初の項目", "次の項目", "最後の項目"])
+        let item = try #require(sections.first { $0.itemText == "次の項目" })
+        #expect(try MemoryChange.replace(item, "　金曜に変更 ").applied(to: original)
+            == "# 記憶\r\n\r\n- 最初の項目\r\n* 金曜に変更\n\n説明文\n続き\r\n\r\n+ 最後の項目")
+        let last = try #require(sections.last)
+        #expect(try MemoryChange.remove(last).applied(to: original)
+            == "# 記憶\r\n\r\n- 最初の項目\r\n* 次の項目\n\n説明文\n続き\r\n")
+        #expect(try MemoryChange.append("　午前中に集計 ").applied(to: original)
+            == original + "\r\n- 午前中に集計")
+        #expect(try MemoryChange.append("午前中に集計").applied(to: "既存のメモ\r\n")
+            == "既存のメモ\r\n- 午前中に集計\r\n")
+    }
+}
+
+@Test
+func memoryItemEditsLeaveComplexMarkdownInTheFullEditor() throws {
+    try withFolder { folder in
+        let history = try History(folder: folder)
+        let complex = "# 見出し\n\n説明文\n次の行\n\n````markdown\n```\n- コード内の項目\n````\n\n- 複数行の項目\n  補足\n\n- 字下げのない項目\n補足\n\n- 空行を挟む項目\n\n  補足"
+        let original = complex + "\n\n- 単独の項目\n"
+        let sections = try history.memorySections(original)
+        #expect(sections.map(\.text) == [complex, "- 単独の項目"])
+        #expect(sections.compactMap(\.itemText) == ["単独の項目"])
+        let item = try #require(sections.last)
+        #expect(throws: HistoryError.self) {
+            try MemoryChange.remove(item).applied(to: original.replacingOccurrences(of: "単独の項目", with: "別の記憶"))
+        }
+        #expect(throws: HistoryError.self) {
+            try MemoryChange.remove(item).applied(to: original + "  追記された補足")
+        }
+        #expect(throws: (any Error).self) {
+            try MemoryChange.append(" \r\n ").applied(to: original)
+        }
+        #expect(throws: (any Error).self) {
+            try MemoryChange.replace(item, "行1\u{2028}行2").applied(to: original)
+        }
+        #expect(throws: (any Error).self) {
+            try MemoryChange.append("新しい記憶").applied(to: "````markdown\n```\n- コード内")
+        }
+    }
+}
+
+@Test
+func memoryItemSaveRetainsOtherSourcesAndRespectsOwnerDeletions() throws {
+    try withFolder { folder in
+        let history = try History(folder: folder)
+        let first = Message(id: "first", date: Date(timeIntervalSince1970: 1), role: "user", text: "週次報告を月曜に")
+        let second = Message(id: "second", date: Date(timeIntervalSince1970: 2), role: "user", text: "差分を先に書く")
+        try history.append(first)
+        try history.append(second)
+        try history.remember(first.text, source: first.id)
+        try history.remember(second.text, source: second.id)
+        let baseline = try history.memory()
+        let code = "````markdown\n```\n" + first.text + "\n````"
+        let formatted = try history.memorySections(code + "\n\n" + first.text)
+        #expect(formatted.map(\.text) == [code, first.text])
+        #expect(formatted.first?.source == nil)
+        #expect(formatted.last?.source?.id == first.id)
+        let sections = try history.memorySections(baseline)
+        let target = try #require(sections.first { $0.itemText == first.text })
+        let revised = try MemoryChange.replace(target, "週次報告を金曜に").applied(to: baseline)
+        try history.saveMemory(revised, expecting: baseline)
+        try history.remember(first.text)
+        let reopened = try History(folder: folder)
+        let current = try reopened.memorySections(reopened.memory())
+        #expect(current.compactMap(\.itemText) == ["週次報告を金曜に", second.text])
+        #expect(current.first?.source == nil)
+        #expect(current.last?.source?.id == second.id)
+        let toRemove = try #require(current.first)
+        try reopened.saveMemory(try MemoryChange.remove(toRemove).applied(to: revised), expecting: revised)
+        try reopened.remember("週次報告を金曜に")
+        #expect(try reopened.memory() == "- 差分を先に書く\n")
+        #expect(try reopened.search("月曜") == [first])
+    }
+}
