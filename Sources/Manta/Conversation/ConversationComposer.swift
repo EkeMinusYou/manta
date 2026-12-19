@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ConversationComposer: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State private var choosing = false
   @State private var importing = false
@@ -21,7 +22,7 @@ struct ConversationComposer: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: 10) {
       if !destinations.isEmpty {
         ScrollView(.horizontal) {
           HStack {
@@ -34,7 +35,7 @@ struct ConversationComposer: View {
                   Text(project.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 200)
                   Image(systemName: "xmark").font(.caption)
                 }.padding(.vertical, 6).padding(.horizontal, 9)
-                  .background(Color.mantaTint, in: RoundedRectangle(cornerRadius: 7))
+                  .background(display.accent.tint, in: RoundedRectangle(cornerRadius: 7))
               }
               .buttonStyle(.plain).help(project.path + " を依頼先から外す")
               .accessibilityLabel(project.name + "を依頼先から外す")
@@ -42,15 +43,17 @@ struct ConversationComposer: View {
           }
         }
         Text("ワーカー \(destinations.count) 件  ·  \(workerAccount)")
-          .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaAccent)
+          .font(display.ui(12, .medium)).foregroundStyle(display.accent.ink)
           .lineLimit(1).truncationMode(.middle)
       }
+      let hint = destinations.isEmpty ? "\(bot.name)にメッセージ" : "選んだ作業先への依頼を入力"
       TextField(
-        destinations.isEmpty ? "\(bot.name)にメッセージ" : "選んだ作業先への依頼を入力", text: $store.draft,
-        axis: .vertical
+        hint, text: $store.draft,
+        prompt: Text(hint).foregroundStyle(Color.mantaMuted), axis: .vertical
       )
-      .textFieldStyle(.plain).font(.system(size: 15))
-      .lineLimit(2...5).focused($focused)
+      .textFieldStyle(.plain).font(display.chatFont).foregroundStyle(display.textColor)
+      .lineLimit(1...(store.focusedApproval == nil ? 5 : 2)).focused($focused)
+      .frame(minHeight: 28, alignment: .topLeading).padding(.horizontal, 4)
       .accessibilityLabel(destinations.isEmpty ? "\(bot.name)にメッセージ" : "ワーカーへの依頼")
       .onAppear { focused = store.draft.isEmpty }
       .onChange(of: bot.id) { focused = store.draft.isEmpty }
@@ -76,15 +79,16 @@ struct ConversationComposer: View {
         }
         if !store.busy || !destinations.isEmpty {
           Text(destinations.isEmpty ? "⌘ ↵  送信" : "⌘ ↵  依頼")
-            .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaMuted)
+            .font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
+            .lineLimit(1).padding(.trailing, 12)
             .accessibilityHidden(true)
           Button {
             store.send()
             focused = true
           } label: {
             Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
-              .foregroundStyle(.white).frame(width: 35, height: 35)
-              .background(Color.mantaSolid.opacity(maySend ? 1 : 0.7), in: Circle())
+              .foregroundStyle(.white).frame(width: 36, height: 36)
+              .background(display.accent.solid.opacity(maySend ? 1 : 0.7), in: Circle())
           }
           .buttonStyle(.plain).keyboardShortcut(.return, modifiers: .command)
           .disabled(!maySend)
@@ -93,20 +97,21 @@ struct ConversationComposer: View {
         }
       }
     }
-    .padding(15)
+    .padding(.horizontal, 16).padding(.vertical, 15)
     .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 17))
     .overlay {
       RoundedRectangle(cornerRadius: 17)
-        .strokeBorder(focused ? Color.mantaAccent.opacity(0.65) : Color.mantaMuted.opacity(0.40))
+        .strokeBorder(focused ? display.accent.ink.opacity(0.65) : Color.mantaMuted.opacity(0.40))
     }
-    .padding(.horizontal, 22).padding(.bottom, 20).frame(maxWidth: 820)
+    .padding(.horizontal, 32).padding(.bottom, 24).frame(maxWidth: display.columnWidth)
     .fileImporter(
       isPresented: $importing, allowedContentTypes: [.folder], allowsMultipleSelection: true
     ) { result in
       do {
         for url in try result.get() {
-          store.addProject(url)
-          store.selectedProjects.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+          if store.addProject(url) {
+            store.selectedProjects.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+          }
         }
         focused = true
       } catch { store.error = error.localizedDescription }

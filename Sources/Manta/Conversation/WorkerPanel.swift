@@ -15,7 +15,7 @@ struct WorkerPanel: View {
           Label("作業を依頼する", systemImage: "folder.badge.plus").font(.headline)
           Text("入力欄で作業先を選ぶと、プロジェクトごとにワーカーが作業します。")
             .foregroundStyle(Color.mantaMuted).lineSpacing(4)
-          Button("プロジェクトを管理…") { store.openSettings(.projects) }.buttonStyle(ActionStyle())
+          Button("プロジェクトを管理…") { store.openSettings(.projects) }.buttonStyle(.manta(.secondary))
         }
         if !active.isEmpty {
           HStack {
@@ -56,7 +56,7 @@ struct WorkerPanel: View {
           Button("指示を送る") {
             store.followUp(job.id, instruction)
             if store.error == nil { editing = nil }
-          }.buttonStyle(ActionStyle(primary: true))
+          }.buttonStyle(.manta(.primary))
             .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .keyboardShortcut(.return, modifiers: .command)
         }
@@ -73,6 +73,7 @@ struct WorkerPanel: View {
 }
 
 private struct WorkerCard: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   let job: Job
   let followUp: () -> Void
@@ -85,7 +86,7 @@ private struct WorkerCard: View {
     case "承認待ち": .mantaWarning
     case "失敗": .red
     case "中断": .mantaMuted
-    default: .mantaAccent
+    default: display.accent.ink
     }
   }
   private var icon: String {
@@ -166,7 +167,7 @@ private struct WorkerCard: View {
         HStack {
           Button(action: followUp) {
             Label("追加指示", systemImage: "text.bubble").frame(maxWidth: .infinity)
-          }.buttonStyle(ActionStyle()).disabled(job.session == nil && !job.active)
+          }.buttonStyle(.manta(.secondary)).disabled(job.session == nil && !job.active)
           if job.active {
             Button("中断", role: .destructive) { store.stopJob(job.id) }.controlSize(.large)
           }

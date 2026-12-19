@@ -1,131 +1,167 @@
 import SwiftUI
 
 struct NewBotView: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @Environment(\.dismiss) private var dismiss
-  @State private var name = ""
-  @State private var accountID = ""
+  @State var name = ""
+  @State var accountID = ""
   @State private var adding = false
   @FocusState private var focused: Bool
 
   private var clean: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var addingAccount: Bool { adding || store.accounts.isEmpty }
+  private var account: Account? { store.accounts.first { $0.id == accountID } }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 20) {
-      HStack(spacing: 14) {
-        BotAvatar(size: 44, colorIndex: store.bots.count)
-        VStack(alignment: .leading, spacing: 5) {
-          Text("新しい Bot").font(.title2.bold())
-          Text("一つの会話に仕事と記憶を引き継ぎます。").foregroundStyle(Color.mantaMuted)
-        }
-      }
-      VStack(alignment: .leading, spacing: 8) {
-        Text("名前").font(.headline)
-        TextField("例　ミナ", text: $name)
-          .textFieldStyle(.roundedBorder).controlSize(.large)
-          .focused($focused).accessibilityLabel("Bot の名前")
-      }
-      VStack(alignment: .leading, spacing: 12) {
-        HStack {
-          Text("会話に使うアカウント").font(.headline)
-          Spacer()
-          if !store.accounts.isEmpty {
-            Button(adding ? "登録済みから選ぶ" : "＋ 新しく登録") { adding.toggle() }.buttonStyle(.borderless)
+    VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 13) {
+          BotAvatar(size: 38, colorIndex: store.bots.count)
+          VStack(alignment: .leading, spacing: 6) {
+            Text("新しい Bot").font(display.ui(21, .bold))
+            Text("一つの会話に仕事と記憶を引き継ぎます。")
+              .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
           }
         }
+        Text("名前").font(display.ui(14, .bold)).padding(.top, 32).padding(.bottom, 11)
+        TextField("例　ミナ", text: $name)
+          .textFieldStyle(.plain).focused($focused)
+          .fieldBorder(focused: focused).accessibilityLabel("Bot の名前")
+        HStack {
+          Text("会話に使うアカウント").font(display.ui(14, .bold))
+          Spacer()
+          if !store.accounts.isEmpty {
+            Button(adding ? "登録済みから選ぶ" : "＋ 新しく登録") { adding.toggle() }
+              .buttonStyle(.manta(.link))
+          }
+        }.padding(.top, 19).padding(.bottom, 9)
         if addingAccount {
-          RegisterAccount { account in
+          RegisterAccount(compact: true) { account in
             accountID = account.id
             adding = false
           }
         } else {
-          Picker("会話に使うアカウント", selection: $accountID) {
+          ChoiceMenu(label: "会話に使うアカウント", value: account?.label ?? "選んでください", selection: $accountID)
+          {
             Text("選んでください").tag("")
             ForEach(store.accounts) { Text($0.label).tag($0.id) }
-          }.labelsHidden().controlSize(.large).frame(maxWidth: .infinity)
-          if let account = store.accounts.first(where: { $0.id == accountID }) {
-            LoginButton(account: account)
           }
-          Text("ワーカーも同じアカウントを使います。あとから変更できます。")
-            .font(.callout).foregroundStyle(Color.mantaMuted)
+          HStack(spacing: 8) {
+            Text("ワーカーも同じアカウントで開始します。あとから変更できます。")
+              .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+              .fixedSize(horizontal: false, vertical: true)
+            if let account {
+              Spacer(minLength: 0)
+              LoginButton(account: account, compact: true)
+            }
+          }.padding(.top, 12)
         }
-      }
+      }.padding(.horizontal, 28).padding(.top, 28).padding(.bottom, 19)
       Hairline()
-      HStack {
+      HStack(spacing: 8) {
         Button("名前だけで作成") { store.addBot(clean) }
-          .buttonStyle(.borderless).disabled(clean.isEmpty)
-        Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+          .buttonStyle(.manta(.link)).disabled(clean.isEmpty)
+        Spacer(minLength: 0)
+        Button("キャンセル", role: .cancel) { dismiss() }
+          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         Button("作成して開く") { store.addBot(clean, accountID: accountID) }
-          .buttonStyle(ActionStyle(primary: true)).keyboardShortcut(.defaultAction)
-          .disabled(addingAccount || accountID.isEmpty || clean.isEmpty)
-      }
+          .buttonStyle(.manta(.primary, width: 121)).keyboardShortcut(.defaultAction)
+          .disabled(addingAccount || account == nil || clean.isEmpty)
+      }.padding(.horizontal, 28).frame(height: 76)
     }
-    .padding(27).frame(width: 500).background(Color.mantaSurface)
+    .frame(width: 500).background(Color.mantaSurface)
     .onAppear { focused = true }
   }
 }
 
 struct AccountSettings: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State private var added: Account?
 
   var body: some View {
-    Text("アカウントを追加").font(.headline)
+    Text("アカウントを追加").font(display.ui(15, .bold)).frame(minHeight: 34)
+      .padding(.bottom, 16)
     RegisterAccount { account in added = account }
     if !store.accounts.isEmpty {
-      Hairline()
-      Text("登録済み").font(.headline)
-      ForEach(store.accounts) { account in
-        VStack(alignment: .leading, spacing: 8) {
-          HStack {
-            Label(account.label, systemImage: "person.crop.circle").font(.headline)
-              .lineLimit(1).truncationMode(.middle).help(account.label)
-            Spacer()
-            if account == added {
-              Text("追加済み").foregroundStyle(Color.mantaAccent)
-            }
-          }
-          LoginButton(account: account)
+      Hairline().padding(.top, 27).padding(.bottom, 18)
+      HStack {
+        Text("登録済み").font(display.ui(15, .bold))
+        Spacer()
+        if !store.bots.isEmpty {
+          Button("Bot に利用を許可する…") { store.settingsPage = .bot }
+            .buttonStyle(.manta(.link))
         }
+      }.padding(.bottom, 6)
+      let accounts = store.accounts.sorted { $0 == added && $1 != added }
+      ForEach(accounts) { account in
+        if account.id != accounts.first?.id { Hairline() }
+        accountRow(account)
       }
-      if store.bot != nil {
-        Button("Bot に利用を許可する…") { store.settingsPage = .bot }
-          .buttonStyle(ActionStyle())
-      }
+      Text(
+        store.accounts.contains { store.executable($0.provider) == nil }
+          ? "見つからない CLI は、インストールしてからログインしてください。"
+          : "初回はターミナルで認証してください。"
+      )
+      .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 11)
     }
+  }
+
+  private func accountRow(_ account: Account) -> some View {
+    let users = store.bots.filter { $0.allowed.contains(account.id) }.map(\.name)
+    let subtitle =
+      users.isEmpty
+      ? (account == added ? "追加済み · Bot の利用許可は未設定" : "利用を許可した Bot はありません")
+      : users.joined(separator: "、") + "に許可"
+    return HStack(spacing: 13) {
+      SettingsIcon(systemName: "key")
+      VStack(alignment: .leading, spacing: 5) {
+        Text(account.label).font(display.ui(14, .semibold))
+          .lineLimit(1).truncationMode(.middle).help(account.label)
+        Text(subtitle).font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+          .lineLimit(1).help(subtitle)
+      }
+      Spacer(minLength: 0)
+      LoginButton(account: account)
+    }.frame(minHeight: 75)
   }
 }
 
 private struct LoginButton: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   let account: Account
+  var compact = false
   @State private var requested = false
 
   var body: some View {
     let installed = store.executable(account.provider) != nil
-    HStack(spacing: 8) {
-      Text(
-        installed
-          ? (requested ? "ターミナルで認証を完了してください。" : "初回はターミナルで認証してください。")
-          : "「\(account.provider.command)」が見つかりません。"
-      )
-      .font(.callout)
-      .foregroundStyle(installed ? Color.mantaMuted : Color.mantaWarning)
-      Spacer()
-      Button("ログイン…") {
-        store.login(account)
-        requested = store.error == nil
-      }.disabled(!installed).accessibilityLabel(account.label + "でログイン")
-    }.onChange(of: account.id) { requested = false }
+    VStack(alignment: .trailing, spacing: 4) {
+      if installed {
+        Button("ログイン…") {
+          store.login(account)
+          requested = store.error == nil
+        }.buttonStyle(.manta(compact ? .link : .secondary, width: compact ? 0 : 106))
+          .accessibilityLabel(account.label + "でログイン")
+        if requested {
+          Text("ターミナルで認証してください。")
+            .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+        }
+      } else {
+        Label("\(account.provider.command) が見つかりません", systemImage: "exclamationmark.circle")
+          .font(display.ui(12)).foregroundStyle(Color.mantaWarning)
+      }
+    }.fixedSize().onChange(of: account.id) { requested = false }
   }
 }
 
-private struct RegisterAccount: View {
+struct RegisterAccount: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
+  var compact = false
   @State private var provider: Provider = .codex
-  @State private var name = ""
+  @State var name = ""
   let added: (Account) -> Void
 
   private var account: Account {
@@ -143,29 +179,41 @@ private struct RegisterAccount: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 11) {
-      Picker("エージェント", selection: $provider) {
-        ForEach(Provider.allCases) { Text($0.title).tag($0) }
+    VStack(alignment: .leading, spacing: 12) {
+      SettingsLine(title: "エージェント") {
+        ChoiceMenu(label: "エージェント", value: provider.title, selection: $provider) {
+          ForEach(Provider.allCases) { Text($0.title).tag($0) }
+        }
       }
-      HStack {
-        TextField("識別名（例　personal、work）", text: $name)
-          .textFieldStyle(.roundedBorder).accessibilityLabel("アカウントの識別名")
-        Button("登録") {
-          let value = account
-          store.addAccount(value)
-          if store.accounts.contains(value) && store.error == nil {
-            name = ""
-            added(value)
-          }
-        }.buttonStyle(ActionStyle()).disabled(validation != nil)
+      SettingsLine(title: "識別名") {
+        HStack(spacing: 10) {
+          TextField(
+            "識別名", text: $name,
+            prompt: Text(compact ? "例　work" : "例　personal、work").foregroundStyle(Color.mantaMuted)
+          )
+          .modifier(MantaField()).accessibilityLabel("アカウントの識別名")
+          .onSubmit(register)
+          Button("登録", action: register).buttonStyle(.manta(.secondary, width: 86))
+            .disabled(validation != nil)
+        }
       }
       if !name.isEmpty, let validation {
         Label(validation, systemImage: "exclamationmark.circle")
-          .font(.callout).foregroundStyle(Color.mantaWarning)
+          .font(display.ui(13)).foregroundStyle(Color.mantaWarning)
       } else {
         Text("ログイン情報はアカウントごとに分けて保存します。")
-          .font(.callout).foregroundStyle(Color.mantaMuted)
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
+    }
+  }
+
+  private func register() {
+    guard validation == nil else { return }
+    let value = account
+    store.addAccount(value)
+    if store.accounts.contains(value) && store.error == nil {
+      name = ""
+      added(value)
     }
   }
 }

@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct MessageBody: View {
+  @Environment(\.display) private var display
   let text: String
+  var chat = false
 
   enum Block: Equatable {
     case text(String)
@@ -67,27 +69,31 @@ struct MessageBody: View {
       ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
         switch block {
         case .heading(let value):
-          inline(value).font(.system(size: 16, weight: .semibold))
+          inline(value).font(chat ? display.chatFont.bold() : display.ui(16, .semibold))
         case .text(let value):
           inline(value).fixedSize(horizontal: false, vertical: true)
         case .code(let language, let value):
           VStack(spacing: 0) {
             HStack {
-              Text(language.isEmpty ? "コード" : language).font(.caption).foregroundStyle(
-                Color.mantaMuted)
+              Text(language.isEmpty ? "コード" : language).font(display.ui(12)).lineLimit(1)
+                .foregroundStyle(
+                  Color.mantaMuted)
               Spacer()
               CopyButton(value: value)
             }.padding(.horizontal, 10).padding(.vertical, 5)
             Hairline()
             ScrollView(.horizontal) {
-              Text(verbatim: value).font(.system(size: 13, design: .monospaced)).fixedSize()
+              Text(verbatim: value).font(display.monospace).fixedSize()
+                .lineSpacing(CGFloat(display.codeSize) * 0.28)
                 .padding(12)
             }
           }.background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
         }
       }
     }
-    .lineSpacing(5)
+    .font(chat ? display.chatFont : display.ui(14))
+    .foregroundStyle(chat ? display.textColor : .mantaInk)
+    .lineSpacing(chat ? display.lineSpacing : 6)
     .textSelection(.enabled)
     .environment(
       \.openURL,
@@ -98,6 +104,7 @@ struct MessageBody: View {
 }
 
 struct CopyButton: View {
+  @Environment(\.display) private var display
   let value: String
   @State private var copied = false
   var body: some View {
@@ -109,7 +116,7 @@ struct CopyButton: View {
         .font(.system(size: 12)).frame(width: 22, height: 22).contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .foregroundStyle(copied ? Color.mantaAccent : Color.mantaMuted)
+    .foregroundStyle(copied ? display.accent.ink : Color.mantaMuted)
     .accessibilityLabel(copied ? "コピーしました" : "コピー")
     .help(copied ? "コピーしました" : "コピー")
     .task(id: copied) {

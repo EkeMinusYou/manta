@@ -10,11 +10,12 @@ struct MantaApp: App {
     Window("Manta", id: "manta") {
       ContentView()
         .frame(minWidth: 860, minHeight: 600)
+        .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $store.settingsOpen) { SettingsView().modifier(ErrorAlert()) }
         .sheet(isPresented: $store.newBotOpen) { NewBotView().modifier(ErrorAlert()) }
         .modifier(ErrorAlert())
         .environmentObject(store)
-        .tint(Color(red: 0.03, green: 0.47, blue: 0.43))
+        .mantaStyle(store.appearance)
         .onAppear { delegate.start(store) }
     }
     .windowStyle(.hiddenTitleBar)
@@ -23,7 +24,24 @@ struct MantaApp: App {
       CommandGroup(replacing: .appSettings) {
         Button("設定…") { store.openSettings() }.keyboardShortcut(",")
       }
+      CommandGroup(after: .toolbar) {
+        Button("画面の文字を大きくする") { scale(by: 5) }
+          .keyboardShortcut("=")
+          .disabled(store.appearance.uiScale >= DisplayPreferences.uiScales.upperBound)
+        Button("画面の文字を小さくする") { scale(by: -5) }
+          .keyboardShortcut("-")
+          .disabled(store.appearance.uiScale <= DisplayPreferences.uiScales.lowerBound)
+        Button("画面の文字を標準に戻す") { scale(by: 100 - store.appearance.uiScale) }
+          .keyboardShortcut("0")
+      }
     }
+  }
+
+  private func scale(by delta: Int) {
+    var value = store.appearance
+    let range = DisplayPreferences.uiScales
+    value.uiScale = min(range.upperBound, max(range.lowerBound, value.uiScale + delta))
+    store.setAppearance(value)
   }
 }
 

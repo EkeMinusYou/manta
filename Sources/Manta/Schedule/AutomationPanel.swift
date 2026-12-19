@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct AutomationPanel: View {
+  @Environment(\.display) private var display
   @ObservedObject var scheduler: Scheduler
   let botID: String
   @State private var editing: Automation?
@@ -106,7 +107,7 @@ struct AutomationPanel: View {
           Image(systemName: "clock")
           Text("次回")
           Text(next, format: .dateTime.month().day().weekday().hour().minute()).monospacedDigit()
-        }.font(.system(size: 13, weight: .medium)).foregroundStyle(Color.mantaAccent)
+        }.font(.system(size: 13, weight: .medium)).foregroundStyle(display.accent.ink)
       } else if value.nextRunAt != nil {
         Label("一時停止中", systemImage: "pause.circle").foregroundStyle(Color.mantaMuted)
       } else if last?.finishedAt != nil {
@@ -225,7 +226,7 @@ struct AutomationEditor: View {
           var updated = value
           if changedTime && existing?.nextRunAt == nil { updated.enabled = true }
           if scheduler.save(updated) { dismiss() }
-        }.buttonStyle(ActionStyle(primary: true)).keyboardShortcut("s").disabled(!valid)
+        }.buttonStyle(.manta(.primary)).keyboardShortcut("s").disabled(!valid)
       }
     }.padding(24).frame(width: 535).background(Color.mantaSurface)
       .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {

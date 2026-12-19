@@ -134,7 +134,7 @@ struct MemoryPanel: View {
           Button("保存") {
             store.saveNote(text, isSoul: note == .soul, baseline: baseline)
             if store.error == nil { dismiss() } else { store.refreshNotes() }
-          }.buttonStyle(ActionStyle(primary: true)).keyboardShortcut("s")
+          }.buttonStyle(.manta(.primary)).keyboardShortcut("s")
             .disabled(text == baseline || store.busy || baseline != latest)
         }
       }.padding(22).frame(width: 580, height: 470)

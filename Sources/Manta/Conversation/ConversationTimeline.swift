@@ -2,6 +2,7 @@ import SwiftUI
 
 @MainActor
 struct ConversationTimeline: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State private var position = ScrollPosition(idType: String.self)
   @State private var pinnedToBottom = true
@@ -19,10 +20,10 @@ struct ConversationTimeline: View {
           store.restoreRecent()
           position.scrollTo(edge: .bottom)
         }.buttonStyle(.borderless)
-      }.padding(13).background(Color.mantaTint)
+      }.padding(13).background(display.accent.tint)
     }
     ScrollView {
-      LazyVStack(spacing: 22) {
+      LazyVStack(spacing: display.messageSpacing) {
         if store.hasEarlier && store.sourceMessageID == nil {
           Button("前の発言を表示") {
             let top = store.messages.first?.id
@@ -75,9 +76,9 @@ struct ConversationTimeline: View {
         }
       }
       .scrollTargetLayout()
-      .padding(.horizontal, 25)
+      .padding(.horizontal, 31)
       .padding(.vertical, 24)
-      .frame(maxWidth: 790)
+      .frame(maxWidth: display.columnWidth)
       .frame(maxWidth: .infinity)
     }
     .scrollPosition($position)
@@ -114,7 +115,7 @@ struct ConversationTimeline: View {
           position.scrollTo(edge: .bottom)
         } label: {
           Label("最新へ", systemImage: "arrow.down")
-        }.buttonStyle(ActionStyle()).padding(.bottom, 12)
+        }.buttonStyle(.manta(.secondary)).padding(.bottom, 12)
       }
     }
   }
@@ -129,7 +130,7 @@ struct ConversationTimeline: View {
             Text(job.prompt).foregroundStyle(Color.mantaMuted).lineLimit(1)
             Spacer(minLength: 0)
             Text(job.status)
-              .foregroundStyle(job.status == "承認待ち" ? Color.mantaWarning : .mantaAccent)
+              .foregroundStyle(job.status == "承認待ち" ? Color.mantaWarning : display.accent.ink)
               .fixedSize()
             Image(systemName: "chevron.right").font(.caption)
           }.padding(12).contentShape(Rectangle())
@@ -148,10 +149,15 @@ struct ConversationTimeline: View {
       case "user":
         VStack(alignment: .trailing, spacing: 4) {
           Text(message.text)
-            .lineSpacing(4)
+            .font(display.chatFont)
+            .foregroundStyle(display.textColor)
+            .lineSpacing(display.lineSpacing)
             .textSelection(.enabled)
-            .padding(12)
-            .background(Color.mantaTint, in: RoundedRectangle(cornerRadius: 13))
+            .padding(.horizontal, 18).padding(.vertical, 16)
+            .background(display.accent.tint, in: RoundedRectangle(cornerRadius: 17))
+            .frame(
+              maxWidth: display.width == .standard ? 466 : display.width == .wide ? 655 : .infinity,
+              alignment: .trailing)
           HStack(spacing: 6) {
             CopyButton(value: message.text)
             timestamp(message.date)
@@ -173,7 +179,7 @@ struct ConversationTimeline: View {
         }
         .font(.callout.weight(.medium))
         .buttonStyle(.borderless)
-        .foregroundStyle(Color.mantaAccent)
+        .foregroundStyle(display.accent.ink)
         .padding(.leading, 44)
       }
     }
@@ -182,7 +188,7 @@ struct ConversationTimeline: View {
     .background {
       if store.sourceMessageID == message.id {
         RoundedRectangle(cornerRadius: 10)
-          .fill(Color.mantaAccent.opacity(0.10))
+          .fill(display.accent.ink.opacity(0.10))
       }
     }
   }
@@ -198,14 +204,14 @@ struct ConversationTimeline: View {
           systemName: failed
             ? "exclamationmark.triangle" : complete ? "checkmark.circle" : "info.circle"
         )
-        .foregroundStyle(failed ? Color.mantaWarning : .mantaAccent)
+        .foregroundStyle(failed ? Color.mantaWarning : display.accent.ink)
         Text(title).font(.system(size: 14, weight: .semibold)).textSelection(.enabled)
         Spacer(minLength: 0)
         timestamp(message.date)
         CopyButton(value: message.text)
       }
       if parts.count == 2 {
-        MessageBody(text: String(parts[1])).font(.system(size: 14))
+        MessageBody(text: String(parts[1]), chat: true)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -216,18 +222,20 @@ struct ConversationTimeline: View {
   private func assistantRow(_ text: String, time: Date?) -> some View {
     HStack(alignment: .top, spacing: 12) {
       BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
-      VStack(alignment: .leading, spacing: 6) {
+      VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 9) {
-          Text(bot.name).font(.callout.weight(.semibold))
+          Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
           if let time {
             timestamp(time)
             CopyButton(value: text)
           }
         }
         if time != nil {
-          MessageBody(text: text).font(.system(size: 15))
+          MessageBody(text: text, chat: true)
         } else {
-          Text(text).font(.system(size: 15)).lineSpacing(5).textSelection(.enabled)
+          Text(text).font(display.chatFont).lineSpacing(display.lineSpacing).foregroundStyle(
+            display.textColor
+          ).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -250,6 +258,7 @@ struct ConversationTimeline: View {
 
 @MainActor
 struct TimelineSearch: View {
+  @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @Environment(\.dismiss) private var dismiss
   @FocusState private var focused: Bool
@@ -293,7 +302,7 @@ struct TimelineSearch: View {
                       .font(.caption)
                       .foregroundStyle(.secondary)
                     Spacer()
-                    Image(systemName: "arrow.up.right").foregroundStyle(Color.mantaAccent)
+                    Image(systemName: "arrow.up.right").foregroundStyle(display.accent.ink)
                   }
                   Text(excerpt(message.text))
                     .lineLimit(3)

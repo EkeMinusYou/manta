@@ -1,17 +1,20 @@
 import SwiftUI
 
+extension EnvironmentValues {
+  @Entry var display = DisplayPreferences()
+}
+
 extension Color {
-  static let mantaAccent = pair(0x08796F, 0x71DBCA)
-  static let mantaSidebar = pair(0xEEF4F4, 0x1F2527)
+  static let mantaInk = pair(0x1B2D32, 0xE1EDED)
+  static let mantaSidebar = pair(0xEFF4F4, 0x1F2527)
+  static let mantaSettings = pair(0xF2F7F7, 0x20272A)
   static let mantaInspector = pair(0xF6F9F9, 0x22282A)
   static let mantaSurface = pair(0xFFFFFF, 0x191D1F)
   static let mantaCard = pair(0xFFFFFF, 0x2A3033)
-  static let mantaLine = pair(0xDCE5E5, 0x394143)
-  static let mantaMuted = pair(0x546A71, 0xA9BBC1)
-  static let mantaSelected = pair(0xD2EBE7, 0x22443F)
-  static let mantaTint = pair(0xE2F4F0, 0x203D3A)
-  static let mantaSolid = pair(0x08796F, 0x0D736A)
-  static let mantaWarning = pair(0x9B5505, 0xFFBC66)
+  static let mantaLine = pair(0xD8E3E4, 0x414B4F)
+  static let mantaMuted = pair(0x536B71, 0xADBDC3)
+  static let mantaWarning = pair(0x925008, 0xFFBC66)
+  static let mantaCaution = pair(0xFFF7E9, 0x403323)
 
   static func pair(_ day: Int, _ night: Int) -> Color {
     Color(
@@ -25,14 +28,176 @@ extension Color {
   }
 }
 
+extension DisplayPreferences.Accent {
+  var name: String {
+    switch self {
+    case .teal: "青緑"
+    case .blue: "ブルー"
+    case .violet: "バイオレット"
+    case .rose: "ローズ"
+    case .orange: "オレンジ"
+    case .slate: "スレート"
+    }
+  }
+
+  var solid: Color {
+    switch self {
+    case .teal: .pair(0x08796F, 0x0D736A)
+    case .blue: .pair(0x2166B2, 0x2166B2)
+    case .violet: .pair(0x6853BD, 0x6853BD)
+    case .rose: .pair(0xAB4274, 0xAB4274)
+    case .orange: .pair(0xA44B2A, 0xA44B2A)
+    case .slate: .pair(0x486071, 0x486071)
+    }
+  }
+
+  var ink: Color {
+    switch self {
+    case .teal: .pair(0x08796F, 0x71DBCA)
+    case .blue: .pair(0x2166B2, 0x8EC2FF)
+    case .violet: .pair(0x6853BD, 0xC1B2FF)
+    case .rose: .pair(0xAB4274, 0xFFA2CD)
+    case .orange: .pair(0xA44B2A, 0xFFBD94)
+    case .slate: .pair(0x486071, 0xB7CBDC)
+    }
+  }
+
+  var tint: Color {
+    switch self {
+    case .teal: .pair(0xDEF3EF, 0x203D3A)
+    case .blue: .pair(0xE2EFFD, 0x20364E)
+    case .violet: .pair(0xEEE9FD, 0x373052)
+    case .rose: .pair(0xFCE6F0, 0x482C3C)
+    case .orange: .pair(0xFBEADF, 0x4A3027)
+    case .slate: .pair(0xE6EEF2, 0x293B45)
+    }
+  }
+}
+
+extension DisplayPreferences {
+  var scheme: ColorScheme? {
+    switch theme {
+    case .light: .light
+    case .dark: .dark
+    case .system: nil
+    }
+  }
+
+  func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+    let pt = size * CGFloat(uiScale) / 100
+    return appFont.isEmpty
+      ? .system(size: pt, weight: weight) : .custom(appFont, fixedSize: pt).weight(weight)
+  }
+
+  var chatFont: Font {
+    let family = font.isEmpty ? appFont : font
+    let pt = CGFloat(fontSize)
+    return family.isEmpty ? .system(size: pt) : .custom(family, fixedSize: pt)
+  }
+
+  var monospace: Font {
+    let pt = CGFloat(codeSize)
+    return codeFont.isEmpty
+      ? .system(size: pt, design: .monospaced) : .custom(codeFont, fixedSize: pt)
+  }
+
+  var textColor: Color {
+    if contrast == 100 { return .mantaInk }
+    let darken = Double(contrast - 100) / 50
+    return darken > 0
+      ? .mantaInk.mix(with: .pair(0x000000, 0xFFFFFF), by: darken)
+      : .mantaInk.mix(with: .mantaSurface, by: -darken * 0.32)
+  }
+
+  var lineSpacing: CGFloat { CGFloat(fontSize) * CGFloat(lineHeight - 120) / 100 }
+  var messageSpacing: CGFloat {
+    switch spacing {
+    case .compact: 16
+    case .standard: 32
+    case .spacious: 44
+    }
+  }
+  var columnWidth: CGFloat {
+    switch width {
+    case .standard: 790
+    case .wide: 1000
+    case .full: .infinity
+    }
+  }
+}
+
+extension View {
+  func mantaStyle(_ value: DisplayPreferences) -> some View {
+    self.environment(\.display, value)
+      .font(value.ui(14, .medium))
+      .foregroundStyle(Color.mantaInk)
+      .tint(value.accent.ink)
+      .preferredColorScheme(value.scheme)
+      .transaction { transaction in
+        if value.reduceEffects {
+          transaction.animation = nil
+          transaction.disablesAnimations = true
+        }
+      }
+  }
+}
+
+struct MantaButtonStyle: ButtonStyle {
+  enum Role { case primary, secondary, outline, plain, link }
+  @Environment(\.display) private var display
+  @Environment(\.isEnabled) private var enabled
+  @State private var hover = false
+  let role: Role
+  var minWidth: CGFloat = 0
+
+  private var foreground: Color {
+    switch role {
+    case .primary: .white
+    case .secondary, .link: display.accent.ink
+    case .outline, .plain: .mantaInk
+    }
+  }
+  private var fill: Color {
+    switch role {
+    case .primary: display.accent.solid
+    case .secondary: display.accent.tint
+    case .outline: .mantaCard
+    case .plain, .link: .clear
+    }
+  }
+
+  func makeBody(configuration: Configuration) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 8)
+    return configuration.label
+      .font(display.ui(role == .link ? 13 : 14, role == .plain ? .medium : .semibold))
+      .foregroundStyle(foreground)
+      .padding(.horizontal, role == .link ? 5 : 14)
+      .frame(minWidth: minWidth, minHeight: role == .link ? 26 : 34)
+      .background(fill, in: shape)
+      .overlay {
+        if role == .outline { shape.strokeBorder(Color.mantaLine) }
+        if hover && enabled { shape.fill(foreground.opacity(0.07)) }
+      }
+      .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.58)
+      .contentShape(Rectangle())
+      .onHover { hover = $0 }
+  }
+}
+
+extension ButtonStyle where Self == MantaButtonStyle {
+  static func manta(_ role: MantaButtonStyle.Role, width: CGFloat = 0) -> Self {
+    MantaButtonStyle(role: role, minWidth: width)
+  }
+}
+
 struct BotAvatar: View {
   var size: CGFloat
   var colorIndex: Int = 0
   private static let palette: [(Color, Color)] = [
     (.pair(0xB8EADF, 0x8ADCCD), .pair(0x095D5A, 0x06413F)),
-    (.pair(0xFFDFBF, 0xF1BB86), .pair(0x97471A, 0x723611)),
-    (.pair(0xDDD9FF, 0xBAB2F2), .pair(0x4E4697, 0x373276)),
-    (.pair(0xCCE7FA, 0xA0D2F4), .pair(0x235C86, 0x17486D)),
+    (.pair(0xFFDAB8, 0xF1BB86), .pair(0x97471A, 0x723611)),
+    (.pair(0xD6D6FC, 0xBAB2F2), .pair(0x4E4697, 0x373276)),
+    (.pair(0xC8E5FA, 0xA0D2F4), .pair(0x235C86, 0x17486D)),
   ]
   var body: some View {
     let (base, face) = Self.palette[max(0, colorIndex) % Self.palette.count]
@@ -57,35 +222,19 @@ struct BotAvatar: View {
   }
 }
 
-struct ActionStyle: ButtonStyle {
-  @Environment(\.isEnabled) private var enabled
-  var primary = false
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .font(.system(size: 13, weight: .semibold))
-      .foregroundStyle(primary ? .white : Color.mantaAccent)
-      .padding(.horizontal, 13)
-      .frame(minHeight: 33)
-      .background(
-        primary ? Color.mantaSolid : Color.mantaTint, in: RoundedRectangle(cornerRadius: 9)
-      )
-      .opacity(enabled ? (configuration.isPressed ? 0.67 : 1) : 0.5)
-      .contentShape(Rectangle())
-  }
-}
-
 struct PanelButton: ButtonStyle {
+  @Environment(\.display) private var display
   @State private var hover = false
   var selected = false
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .foregroundStyle(selected ? Color.mantaAccent : Color.mantaMuted)
-      .font(.system(size: 13, weight: selected ? .semibold : .medium))
-      .frame(minWidth: 28, minHeight: 30)
+      .foregroundStyle(selected ? display.accent.ink : Color.mantaMuted)
+      .font(display.ui(13, selected ? .bold : .medium))
+      .frame(minWidth: 28, minHeight: 36)
       .padding(.horizontal, 4)
       .background(
         selected
-          ? .mantaTint
+          ? display.accent.tint
           : (hover || configuration.isPressed ? Color.secondary.opacity(0.12) : .clear),
         in: RoundedRectangle(cornerRadius: 8)
       )
