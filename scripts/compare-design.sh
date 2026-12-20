@@ -92,6 +92,7 @@ usage-detail|n0fa48e6bd56f4f01b9380f510361d699|使用量の内訳
 usage-groups|n99cbd41d8adb4198bf2551b2d9b973e4|モデル別の内訳
 usage-large|nb469c5fb52eb4d60acecd139e31968c8|最小幅での使用量
 folded-log|nb5a781a0f2804542a442924f9242f121|長い貼り付け
+quote|ne3a372311aaa4bbbbb57b57d35d6afde|引用して返信
 settings|n2971ba6caf2d49238493b8e15164c2a5|Bot の設定
 settings-agents|n43d60486963449b6b9840e7ae55c016a|会話とワーカー
 settings-projects|n2436a27d818c410eb266669d41ca2fb2|担当するフォルダ

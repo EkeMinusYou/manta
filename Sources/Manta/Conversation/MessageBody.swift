@@ -4,6 +4,7 @@ struct MessageBody: View {
   @Environment(\.display) private var display
   let text: String
   var chat = false
+  var onQuote: ((String) -> Void)?
 
   enum Block: Equatable {
     case text(String)
@@ -69,9 +70,17 @@ struct MessageBody: View {
       ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
         switch block {
         case .heading(let value):
-          inline(value).font(chat ? display.chatFont.bold() : display.ui(16, .semibold))
+          if let onQuote {
+            QuotableText(text: value, style: .heading, onQuote: onQuote)
+          } else {
+            inline(value).font(chat ? display.chatFont.bold() : display.ui(16, .semibold))
+          }
         case .text(let value):
-          inline(value).fixedSize(horizontal: false, vertical: true)
+          if let onQuote {
+            QuotableText(text: value, style: .body, onQuote: onQuote)
+          } else {
+            inline(value).fixedSize(horizontal: false, vertical: true)
+          }
         case .code(let language, let value):
           VStack(spacing: 0) {
             HStack {
@@ -83,9 +92,13 @@ struct MessageBody: View {
             }.padding(.horizontal, 10).padding(.vertical, 5)
             Hairline()
             ScrollView(.horizontal) {
-              Text(verbatim: value).font(display.monospace).fixedSize()
-                .lineSpacing(CGFloat(display.codeSize) * 0.28)
-                .padding(12)
+              if let onQuote {
+                QuotableText(text: value, style: .code, onQuote: onQuote).padding(12)
+              } else {
+                Text(verbatim: value).font(display.monospace).fixedSize()
+                  .lineSpacing(CGFloat(display.codeSize) * 0.28)
+                  .padding(12)
+              }
             }
           }.background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
         }
@@ -119,7 +132,7 @@ struct CopyButton: View {
       Image(systemName: copied ? "checkmark" : "doc.on.doc")
         .font(.system(size: 12)).frame(width: 22, height: 22).contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(MessageActionStyle())
     .foregroundStyle(copied ? display.accent.ink : Color.mantaMuted)
     .accessibilityLabel(copied ? "コピーしました" : "コピー")
     .help(copied ? "コピーしました" : "コピー")
@@ -128,5 +141,19 @@ struct CopyButton: View {
       try? await Task.sleep(for: .seconds(1.6))
       copied = false
     }
+  }
+}
+
+struct MessageActionStyle: ButtonStyle {
+  @State private var hover = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .frame(width: 26, height: 24)
+      .contentShape(Rectangle())
+      .background(
+        Color.secondary.opacity(configuration.isPressed ? 0.21 : hover ? 0.12 : 0),
+        in: RoundedRectangle(cornerRadius: 6))
+      .onHover { hover = $0 }
   }
 }

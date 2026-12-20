@@ -12,6 +12,25 @@ struct ConversationComposer: View {
     let compact = layout.compactHeight
     let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     VStack(alignment: .leading, spacing: 12) {
+      if let reply = store.reply {
+        HStack(spacing: 11) {
+          Capsule().fill(display.accent.ink).frame(width: 3)
+          VStack(alignment: .leading, spacing: 4) {
+            Label("\(reply.author(bot: bot)) に返信", systemImage: "arrowshape.turn.up.left")
+              .font(display.ui(13, .semibold)).foregroundStyle(display.accent.ink).lineLimit(1)
+            Text(verbatim: String(reply.excerpt.prefix(320)))
+              .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(1)
+          }
+          Spacer(minLength: 0)
+          Button {
+            store.reply = nil
+            focused = true
+          } label: {
+            Image(systemName: "xmark")
+          }
+          .buttonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
+        }.fixedSize(horizontal: false, vertical: true)
+      }
       HStack(alignment: .bottom, spacing: 12) {
         TextField(
           hint, text: $store.draft,
@@ -23,6 +42,7 @@ struct ConversationComposer: View {
         .accessibilityLabel(hint)
         .onAppear { focused = store.draft.isEmpty }
         .onChange(of: bot.id) { focused = store.draft.isEmpty }
+        .onChange(of: store.reply) { if store.reply != nil { focused = true } }
         if store.busy {
           Button { store.stop() } label: {
             Label("応答を中断", systemImage: "stop.fill")

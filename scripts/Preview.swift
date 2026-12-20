@@ -159,6 +159,19 @@ enum Preview {
     for message in [request, reply, report] { try history.append(message) }
     store.messages = [request, reply, report]
     try render(ContentView(), store, "wide-dark", 1920, 1080, dark: true)
+    let excerpt = "Web と API を並行して進めますね。"
+    store.replyTo(reply, selection: excerpt)
+    store.draft = "先に API だけ確認してください。"
+    try render(
+      ConversationComposer(bot: bot).background(Color.mantaSurface), store, "quote", 700, 148)
+    try render(ContentView(), store, "quote-compact", 860, 600, dark: true)
+    store.messages.append(Message(
+      date: report.date.addingTimeInterval(60), role: "user", text: store.draft,
+      sourceID: reply.id, quote: excerpt))
+    store.reply = nil
+    store.draft = ""
+    try render(ContentView(), store, "reply", 1280, 820)
+    store.messages = [request, reply, report]
     let handoff = Message(
       date: report.date.addingTimeInterval(120), role: "user",
       text: """
@@ -222,7 +235,8 @@ enum Preview {
     try render(ContentView(), store, "long-paste", 1440, 900)
     try render(ContentView(), store, "long-paste-compact", 860, 600, dark: true)
     try render(
-      UserMessageBubble(text: log.text, isSource: false, reveal: {}).background(Color.mantaSurface),
+      UserMessageBubble(text: log.text, isSource: false, onQuote: { _ in }, reveal: {})
+        .background(Color.mantaSurface),
       store, "folded-log", 568, 303)
     store.sourceMessageID = log.id
     try render(ContentView(), store, "long-source", 1440, 900)

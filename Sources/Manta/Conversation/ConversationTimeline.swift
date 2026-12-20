@@ -168,23 +168,45 @@ struct ConversationTimeline: View {
       switch message.role {
       case "user":
         VStack(alignment: .trailing, spacing: 4) {
-          UserMessageBubble(text: message.text, isSource: store.sourceMessageID == message.id) {
+          if let id = message.sourceID, let quote = message.quote {
+            Button {
+              open(id)
+            } label: {
+              HStack(spacing: 7) {
+                Image(systemName: "arrowshape.turn.up.left")
+                Text(verbatim: String(quote.prefix(320))).lineLimit(1)
+                Image(systemName: "arrow.up.right")
+              }
+              .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
+            .padding(.bottom, 4)
+            .help("返信先を開く").accessibilityLabel("返信先を開く、\(String(quote.prefix(120)))")
+          }
+          UserMessageBubble(
+            text: message.text, isSource: store.sourceMessageID == message.id,
+            onQuote: { store.replyTo(message, selection: $0) }
+          ) {
             position.scrollTo(id: message.id, anchor: .top)
           }
           .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
-          if showsTime { timestamp(message.date) }
+          HStack(spacing: 3) {
+            if showsTime { timestamp(message.date).padding(.trailing, 5) }
+            actions(message)
+          }
         }
         .padding(.leading, 55)
         .frame(maxWidth: .infinity, alignment: .trailing)
       case "assistant":
-        assistantRow(message.text, time: showsTime ? message.date : nil, streaming: false)
+        assistantRow(message.text, time: showsTime ? message.date : nil, message: message)
       default:
         notice(message)
       }
-      if let sourceID = message.sourceID {
+      if let sourceID = message.sourceID, message.quote == nil {
         Button {
-          store.reveal(sourceID)
-          position.scrollTo(id: sourceID, anchor: .center)
+          open(sourceID)
         } label: {
           HStack(spacing: 7) {
             Image(systemName: "clock.arrow.circlepath")
@@ -202,9 +224,7 @@ struct ConversationTimeline: View {
         .padding(.leading, 40)
       }
     }
-    .contextMenu {
-      Button("発言をコピー") { CopyButton.copy(message.text) }
-    }
+    .accessibilityAction(named: "返信") { store.replyTo(message) }
     .accessibilityAction(named: "発言をコピー") { CopyButton.copy(message.text) }
     .padding(4)
     .background {
@@ -214,6 +234,27 @@ struct ConversationTimeline: View {
           .strokeBorder(display.accent.ink.opacity(0.6))
       }
     }
+  }
+
+  private func open(_ id: String) {
+    if store.sourceMessageID == id {
+      position.scrollTo(id: id, anchor: .center)
+    } else {
+      store.reveal(id)
+    }
+  }
+
+  @ViewBuilder
+  private func actions(_ message: Message) -> some View {
+    Button {
+      store.replyTo(message)
+    } label: {
+      Image(systemName: "arrowshape.turn.up.left")
+        .font(.system(size: 13)).foregroundStyle(Color.mantaMuted)
+    }
+    .buttonStyle(MessageActionStyle())
+    .help("この発言に返信").accessibilityLabel("この発言に返信")
+    CopyButton(value: message.text)
   }
 
   private func notice(_ message: Message) -> some View {
@@ -228,13 +269,13 @@ struct ConversationTimeline: View {
             ? "exclamationmark.triangle" : complete ? "checkmark.circle" : "info.circle"
         )
         .foregroundStyle(failed ? Color.mantaWarning : display.accent.ink)
-        Text(title).font(display.ui(14, .semibold)).textSelection(.enabled)
+        QuotableText(text: title, style: .title) { store.replyTo(message, selection: $0) }
         Spacer(minLength: 0)
         timestamp(message.date)
-        CopyButton(value: message.text)
+        actions(message)
       }
       if parts.count == 2 {
-        MessageBody(text: String(parts[1]), chat: true)
+        MessageBody(text: String(parts[1]), chat: true) { store.replyTo(message, selection: $0) }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -242,17 +283,17 @@ struct ConversationTimeline: View {
     .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
   }
 
-  private func assistantRow(_ text: String, time: Date?, streaming: Bool = true) -> some View {
+  private func assistantRow(_ text: String, time: Date?, message: Message? = nil) -> some View {
     HStack(alignment: .top, spacing: 13) {
       BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 9) {
           Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
           if let time { timestamp(time) }
-          if !streaming { CopyButton(value: text) }
+          if let message { actions(message) }
         }
-        if !streaming {
-          MessageBody(text: text, chat: true)
+        if let message {
+          MessageBody(text: text, chat: true) { store.replyTo(message, selection: $0) }
         } else {
           Text(text).font(display.chatFont).lineSpacing(display.lineSpacing).foregroundStyle(
             display.textColor
@@ -277,6 +318,7 @@ struct UserMessageBubble: View {
   @State private var expanded = false
   let text: String
   let isSource: Bool
+  let onQuote: (String) -> Void
   let reveal: () -> Void
 
   static func canFold(_ text: String) -> Bool {
@@ -287,13 +329,8 @@ struct UserMessageBubble: View {
   var body: some View {
     let canFold = !isSource && Self.canFold(text)
     VStack(alignment: .leading, spacing: 12) {
-      Text(text)
-        .font(display.chatFont)
-        .foregroundStyle(display.textColor)
-        .lineSpacing(display.lineSpacing)
-        .lineLimit(canFold && !expanded ? 8 : nil)
-        .fixedSize(horizontal: false, vertical: true)
-        .textSelection(.enabled)
+      QuotableText(
+        text: text, style: .plain, lineLimit: canFold && !expanded ? 8 : nil, onQuote: onQuote)
       if canFold {
         Button {
           expanded.toggle()
