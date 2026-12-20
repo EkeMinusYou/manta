@@ -11,6 +11,7 @@
 | --- | --- | --- |
 | 初回とアカウント（設計条件6） | 名前を付け、専用アカウントを登録・選択する。保存後の会話相手、権限と対象を確認する | 未選択のアカウントに許可が出る。入力が無効な理由が見えない |
 | 設定と外観 | 左の一覧から Bot を選ぶ。アカウントと作業先を行ごとに選べる。編集中に外観を変更し、未保存の内容に戻れる | 未保存の権限が反映される。別の Bot に編集が移る。設定名や保存ボタンが切れる |
+| 選択欄 | 開く前に現在値が読め、開いた後は選択中の印と移動先の枠が区別できる。検索結果が空でも入力を直せる。作業先は同名でもパスを読める | 先頭の回答が勝手に確定する。担当外の作業先を再選択できる。閉じただけで予約日時が変わる |
 | 会話と検索（1〜5） | 何百件も前の発言までスクロールする。日付から依頼を開き、前後を読み、目次の元の位置と最新の会話に戻る | 古い発言の境目で止まる。別件の結果が依頼に付く。作業報告が届くと読んでいる箇所から末尾へ飛ぶ |
 | 返信と引用 | 発言の全体と選択範囲を使い分ける。引用元から前後を読み、下書きに戻る。CLI が見つからない場合は下書きを修正して再送する | 別の Bot に引用が移る。出典を見失う。未送信の文章が会話に残る |
 | 読み幅と長文 | 左右のパネルを開閉し、吹き出し、承認欄、入力欄の幅を比べる。長文の全文表示、コピー、検索からの移動を確認する | 広い画面で細い列に改行が集中する。短い画面で承認欄に会話が隠れる。折りたたんだ箇所が検索できない |
@@ -30,7 +31,7 @@
 
 ## LazyPencil と SwiftUI を照合する
 
-`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、27画面の比較を `.build/previews/comparison/index.html` に出力する。[検討中の画面](INTERACTION.md)はこの比較には含めない。
+`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、32画面の比較を `.build/previews/comparison/index.html` に出力する。[検討中の画面](INTERACTION.md)はこの比較には含めない。
 
 - 「重ねて見る」でスライダーを動かし、見出し、区切り線、入力欄、ボタン、本文の折り返しを確認する。記憶と自動化は右端のパネル、`usage-large` は下端の使用量バーを切り出す。
 - `wide-monitor`、`wide-message`、`narrow-column`、`compact-message` で同じ長文の折り返しと入力欄の位置を見る。`long-paste` と `long-source` で折りたたみと出典表示、`approval-short` で高さ600 ptの承認待ちを確認する。
@@ -38,6 +39,7 @@
 - 寸法の不一致や単色の画像はエラーになる。「差分を見る」の白い部分が異なる画素で、件数は `metrics.tsv` に残る。日時、書体、フォーカス、無効なボタンの色も差分に含まれるので、合否は操作への影響で判断する。
 - 原案がある標準表示に加えて、`compact`、`approval-large`、`approval-long`、`settings-long`、`appearance-chat-dark`、`sidebar-min`、`sidebar-max` を見る。狭い画面や大きい文字でも判断に必要な内容を読めるか、スクロール中も設定を閉じられるかを確認する。
 - `sidebar-material` と `sidebar-reduced` は半透明の選択と視覚効果を減らしたときの表示を確認する。背面の透け方やウィンドウの操作感は静止画だけでは分からない。
+- `menu-accounts`、`menu-permissions`、`menu-projects`、`menu-memory`、`menu-calendar` で選択リストと日時入力の中身を照合する。`menu-search`、`menu-projects-missing`、`menu-memory-disabled`、`menu-replies`、`menu-calendar-invalid` で検索、担当外、実行中、承認待ち、無効な時刻を確認する。ポップオーバーの配置やキー操作は別途実機で確認する。
 - `search-long`、`search-none`、`search-error` は一時フォルダの履歴を検索してから描画する。該当語の前後、該当なし、読み込み失敗と再試行を区別する。
 - `outline`、`outline-day`、`history-middle`、`history-return` で日付、依頼、作業状況、出典、目次に戻る操作を確認する。`reply` と `quote-compact` で短い画面でも引用と送信先が見えるか比べる。
 - `width-36`、`width-72`、`width-108`、`panels-wide`、`panels-compact` で読み幅の途中の位置と左右の区切りを比べる。`dispatch` と `picker` で会話の下書きとワーカーへの依頼文が区別できるかを見る。
