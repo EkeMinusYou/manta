@@ -47,6 +47,8 @@ final class Store: ObservableObject {
   @Published var settingsBotTab = BotSettingsTab.basics
   @Published var focusedApprovalID: UUID?
   @Published var hasEarlier = false
+  @Published var hasLater = false
+  private static let historyPageSize = 80
   @Published var latest = [String: String]()
   @Published var unread = Set<String>()
   @Published var sourceMessageID: String?
@@ -354,15 +356,30 @@ final class Store: ObservableObject {
   }
 
   func loadMore() {
-    loadRecent(limit: messages.count + 80)
+    guard hasEarlier, let first = messages.first?.id else { return }
+    attempt {
+      let limit = Self.historyPageSize
+      let page = try history(selected).messages(before: first, limit: limit + 1)
+      hasEarlier = page.count > limit
+      messages.insert(contentsOf: page.suffix(limit), at: 0)
+    }
+  }
+  func loadLater() {
+    guard hasLater, let last = messages.last?.id else { return }
+    attempt {
+      let limit = Self.historyPageSize
+      let page = try history(selected).messages(after: last, limit: limit + 1)
+      hasLater = page.count > limit
+      messages.append(contentsOf: page.prefix(limit))
+    }
   }
   func restoreRecent() {
     sourceMessageID = nil
     hasEarlier = false
-    if bot != nil { loadRecent(limit: 80) }
-  }
-  private func loadRecent(limit: Int) {
+    hasLater = false
+    guard bot != nil else { return }
     attempt {
+      let limit = Self.historyPageSize
       let entries = try history(selected).recent(limit: limit + 1)
       hasEarlier = entries.count > limit
       messages = Array(entries.suffix(limit))
@@ -379,9 +396,14 @@ final class Store: ObservableObject {
   @discardableResult
   func reveal(_ messageID: String) -> Bool {
     attempt {
-      let around = try history(selected).through(messageID)
-      guard !around.isEmpty else { throw MantaError("元の発言が見つかりません。") }
-      messages = around
+      let radius = 24
+      let around = try history(selected).surrounding(messageID, radius: radius + 1)
+      guard let index = around.firstIndex(where: { $0.id == messageID }) else {
+        throw MantaError("元の発言が見つかりません。")
+      }
+      hasEarlier = index > radius
+      hasLater = around.count - index - 1 > radius
+      messages = Array(around[max(0, index - radius)...min(around.count - 1, index + radius)])
       sourceMessageID = messageID
     }
   }
@@ -394,7 +416,11 @@ final class Store: ObservableObject {
     try history(id).append(message)
     latest[id] = String(text.prefix(120))
     if selected == id {
-      if sourceMessageID == nil { messages.append(message) }
+      if sourceMessageID == nil {
+        messages.append(message)
+      } else {
+        hasLater = true
+      }
     } else {
       unread.insert(id)
     }

@@ -111,13 +111,20 @@ final class History {
         ).reversed()
     }
 
-    func search(_ term: String) throws -> [Message] {
+    func search(_ term: String, before id: String? = nil, limit: Int = 40) throws -> [Message] {
         let term = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return [] }
-        return try messages(
-            "WHERE instr(lower(text), lower(?)) > 0 ORDER BY date DESC, seq DESC LIMIT 40",
-            [.text(term)]
-        )
+        guard !term.isEmpty, limit > 0 else { return [] }
+        return try databaseLock.withLock {
+            var condition = "WHERE instr(lower(text), lower(?)) > 0"
+            var values: [Value] = [.text(term)]
+            if let id {
+                guard let position = try position(of: id) else { return [] }
+                condition += " AND (date, seq) < (?, ?)"
+                values += position
+            }
+            return try messages(condition + " ORDER BY date DESC, seq DESC LIMIT ?",
+                                values + [.integer(Int64(limit))])
+        }
     }
 
     func outline(before id: String? = nil, day: Date? = nil, limit: Int = 60) throws -> [OutlineEntry] {

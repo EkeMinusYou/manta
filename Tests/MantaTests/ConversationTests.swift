@@ -134,11 +134,52 @@ struct ConversationTests {
     #expect(store.messages.first?.id == source)
     store.reveal(source)
     try store.record(store.selected, "system", "Web の検証が完了")
-    #expect(store.messages.count == 5)
+    #expect(store.messages.count == 25)
     #expect(store.sourceMessageID == source)
+    #expect(!store.hasEarlier && store.hasLater)
+    store.loadLater()
+    #expect(store.messages.count == 82)
+    #expect(store.messages.last?.text == "Web の検証が完了")
+    #expect(store.sourceMessageID == source)
+    #expect(!store.hasLater)
     store.restoreRecent()
     #expect(store.messages.last?.text == "Web の検証が完了")
     #expect(store.sourceMessageID == nil)
+  }
+
+  @Test func pagingFromAnOldResultDoesNotDropOrDuplicateMessages() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root, executable: { _ in nil })
+    store.addBot("試験")
+    let history = try store.history(store.selected)
+    let date = Date(timeIntervalSince1970: 1_765_840_000)
+    let entries = (0..<407).map { Message(date: date, role: "user", text: "発言 \($0)") }
+    try history.transaction {
+      for entry in entries { try history.append(entry) }
+    }
+    store.restoreRecent()
+    for _ in 0..<6 { store.loadMore() }
+    #expect(store.messages == entries)
+    #expect(!store.hasEarlier && !store.hasLater)
+    #expect(store.reveal(entries[215].id))
+    #expect(store.messages == Array(entries[191...239]))
+    #expect(store.hasEarlier && store.hasLater)
+    for _ in 0..<3 {
+      store.loadMore()
+      store.loadLater()
+    }
+    #expect(!store.hasEarlier && !store.hasLater)
+    #expect(store.messages == entries)
+    #expect(store.sourceMessageID == entries[215].id)
+    try store.record(store.selected, "assistant", "最後の発言")
+    #expect(store.hasLater)
+    store.loadLater()
+    #expect(store.messages.count == 408)
+    #expect(!store.hasLater)
+    store.addBot("別の Bot")
+    #expect(store.messages.isEmpty)
+    #expect(!store.hasEarlier && !store.hasLater && store.sourceMessageID == nil)
   }
 
   @Test func answeringAnExpiredPromptCannotGrantAnotherRequest() throws {

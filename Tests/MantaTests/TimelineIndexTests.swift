@@ -38,6 +38,11 @@ struct TimelineIndexTests {
             #expect(all.map(\.response) == requests.reversed().map { "回答 \($0.text)" })
             #expect(try history.outline(before: last.last?.id).isEmpty)
             #expect(try history.outline(before: "missing").isEmpty)
+            let newest = try history.search("回答")
+            let remaining = try history.search("回答", before: newest.last?.id, limit: 110)
+            #expect(newest.count == 40)
+            #expect((newest + remaining).map(\.text) == requests.reversed().map { "回答 \($0.text)" })
+            #expect(try history.search("回答", before: "missing").isEmpty)
         }
     }
 
