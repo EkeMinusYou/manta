@@ -1,0 +1,127 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=dist/ConversationDirections
+mkdir -p "$out"
+while IFS='|' read -r view id; do
+  lazypencil render design.pen --node "$id" -o "$out/$view.png" >/dev/null
+done <<'FRAMES'
+A|n0c24d2fcba5d4552bee38b98885c9189
+B|n673ff2edac9046868836ca4fbfcfc492
+C|nfdb815f3c6a94598a1758168534dba21
+D|n9dc3b4bf268045a6964e2ba2895dc6e4
+reason|n75b782c819b9449b9f5c970e545fc7a9
+FRAMES
+cat > "$out/index.html" <<'HTML'
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manta · 仕事を再開する画面の比較</title>
+<style>
+*{box-sizing:border-box}
+body{background:#ecf3f3;color:#1b2d32;font:15px/1.6 -apple-system,sans-serif;margin:0}
+main{max-width:1300px;margin:auto;padding:20px 28px 30px}
+header,nav,.links{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between}
+h1{font-size:19px;margin:0}
+p{margin:10px 0 18px}
+a{color:#146861;text-underline-offset:4px;font-weight:600}
+nav a,.links a{display:block;text-decoration:none;padding:6px 14px;border-radius:8px}
+a:hover,.links a:hover{background:white}
+nav a[aria-current=true]{background:#106c65;color:#fff}
+figure{margin:0}
+.screen{position:relative}
+img{display:block;width:100%;border-radius:13px;box-shadow:0 7px 30px #16373114}
+.screen a{position:absolute;inset:var(--area);border-radius:6px}
+.screen a:hover,.screen a:focus-visible{outline:2px solid #08796f;background:#00998813}
+figcaption{padding-top:14px}
+.links{margin:8px 0 12px;gap:14px}
+.links a{background:#dfebeb}
+small{color:#496167}
+@media(max-width:660px){main{padding:15px}nav a,.links a{padding:5px 7px}body{font-size:14px}}
+</style>
+<main>
+<header>
+<h1>仕事に戻ったとき、何から見るか</h1>
+<nav aria-label="設計案">
+<a href="#A">A　会話</a><a href="#B">B　依頼</a><a href="#C">C　仕事のノート</a><a href="#D">D　前回からの更新</a>
+</nav>
+</header>
+<p>ログイン画面の修正とエラー調査の途中で、週次報告をいつ、なぜ金曜に変えたか確かめる。</p>
+<figure data-view="A" hidden>
+<div class="screen">
+<img src="A.png" alt="二つの発言を読み比べて、依頼した日と言い回しをたどる">
+<a href="#B" aria-label="依頼の目次" style="--area:40% 82% 54% 1%"></a>
+</div>
+<figcaption>依頼したときの言葉がそのまま残る。変更が続くと、現在も有効な内容を判断するのに時間がかかる。</figcaption>
+<div class="links"><a href="#reason">変更の理由に戻る</a><a href="#B">依頼の目次</a></div>
+</figure>
+<figure data-view="B" hidden>
+<div class="screen">
+<img src="B.png" alt="日付ごとに依頼と結果をまとめ、進行中と確認待ちを見分ける">
+<a href="#A" aria-label="やり取りを読む" style="--area:60% 50% 33% 24%"></a>
+</div>
+<figcaption>何を頼んだか覚えていれば、やり取りをすぐ開ける。何度も変更した仕事は、どの依頼が有効かを確認する必要がある。</figcaption>
+<div class="links"><a href="#A">やり取りを読む</a><a href="#C">週次報告の今の予定を見る</a></div>
+</figure>
+<figure data-view="C" hidden>
+<div class="screen">
+<img src="C.png" alt="週次報告の予定と、変更した理由と出典を一緒に読む">
+<a href="#A" aria-label="経緯を原文で読む" style="--area:52% 29% 20% 22%"></a>
+</div>
+<figcaption>仕事が決まっていれば、現在の予定と根拠を一緒に読める。予定は実際の予約とつなぎ、過去の発言には日付と出典を付ける。</figcaption>
+<div class="links"><a href="#A">経緯を原文で読む</a><a href="#D">前回からの更新を確認</a></div>
+</figure>
+<figure data-view="D">
+<div class="screen">
+<img src="D.png" alt="確認待ちのテストと週次報告の変更、進行中の調査を一画面で確認">
+<a href="#A" aria-label="会話" style="--area:1% 49% 91% 45%"></a>
+<a href="#B" aria-label="依頼" style="--area:1% 42% 91% 52%"></a>
+<a href="#C" aria-label="週次報告のノートを開く" style="--area:48% 29% 42% 21%"></a>
+<a href="#reason" aria-label="変更の理由" style="--area:48% 13% 45% 75%"></a>
+<a href="#B" aria-label="依頼を見る" style="--area:62% 13% 31% 75%"></a>
+</div>
+<figcaption>席を離れた間の変更と、判断待ちの仕事を先に読む。未解決の確認事項は開封後も残す。</figcaption>
+<div class="links"><a href="#reason">変更の理由</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
+</figure>
+<figure data-view="reason" hidden>
+<div class="screen">
+<img src="reason.png" alt="確認待ちのテストと週次報告の変更、進行中の調査を一画面で確認。変更の理由は元の発言から引用">
+<a href="#A" aria-label="会話" style="--area:1% 49% 91% 45%"></a>
+<a href="#B" aria-label="依頼" style="--area:1% 42% 91% 52%"></a>
+<a href="#C" aria-label="週次報告のノートを開く" style="--area:48% 29% 42% 21%"></a>
+<a href="#D" aria-label="理由を閉じる" style="--area:48% 13% 45% 75%"></a>
+<a href="#A" aria-label="会話で読む" style="--area:59% 13% 35% 75%"></a>
+<a href="#B" aria-label="依頼を見る" style="--area:71% 13% 22% 75%"></a>
+</div>
+<figcaption>理由だけならこの場で確認できる。経緯を確かめるときは原文へ、今の設定を確かめるときは仕事のノートへ移動する。</figcaption>
+<div class="links"><a href="#D">理由を閉じる</a><a href="#A">会話で読む</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
+</figure>
+<small>LazyPencil の比較用デモです。左右キーで案を切り替え、画像の下のリンクで移動できます。承認や送信は動作しません。</small>
+</main>
+<script>
+const views = ['A', 'B', 'C', 'D']
+function active() {
+  const name = location.hash.slice(1)
+  return views.includes(name) || name === 'reason' ? name : 'D'
+}
+function update() {
+  const name = active()
+  for (const fig of document.querySelectorAll('figure')) fig.hidden = fig.dataset.view !== name
+  for (const link of document.querySelectorAll('nav a')) {
+    link.setAttribute('aria-current', String(link.hash === '#' + (name === 'reason' ? 'D' : name)))
+  }
+}
+document.addEventListener('keydown', event => {
+  if (event.metaKey || event.altKey || event.ctrlKey || !['ArrowLeft','ArrowRight'].includes(event.key)) return
+  const start = active() === 'reason' ? 'D' : active()
+  const next = views.indexOf(start) + (event.key === 'ArrowLeft' ? -1 : 1)
+  location.hash = views[(next + views.length) % views.length]
+})
+window.addEventListener('hashchange', update)
+update()
+</script>
+</html>
+HTML
+echo "$PWD/$out/index.html"
