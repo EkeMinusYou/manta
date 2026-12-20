@@ -12,6 +12,8 @@ struct Library: Codable {
   var jobs: [Job] = []
   var upkeep: [String: String] = [:]
   var sessions: [String: String] = [:]
+  var worktreeCleanupPolicy: WorktreeCleanupPolicy?
+  var worktreeCleanupLastRun: WorktreeCleanupReport?
 
   static func valid(_ id: String) -> Bool {
     !id.isEmpty && id.utf8.count <= 64

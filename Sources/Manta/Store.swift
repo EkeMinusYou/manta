@@ -50,6 +50,10 @@ final class Store: ObservableObject {
   @Published var unread = Set<String>()
   @Published var sourceMessageID: String?
   @Published var turns = [String: Turn]()
+  @Published var worktreeCleanupRows = [WorktreeCleanupRow]()
+  @Published var worktreeCleanupActivity: WorktreeCleanupActivity?
+  var worktreeCleanupLock: WorktreeCleanupLock?
+  var nextWorktreeCleanupCheck: Date?
   var scheduledResults = [String: [String]]()
   private var drafts = [String: String]()
   private var histories = [String: History]()
@@ -89,7 +93,10 @@ final class Store: ObservableObject {
       self.error = "外観を読み込めません。既定の表示で起動します。\n" + error.localizedDescription
     }
     do {
-      library = try Library.load(home)
+      var loaded = try Library.load(home)
+      let recovered = loaded.recoverWorktreeCleanup(home: home)
+      library = loaded
+      if recovered { save() }
       selectFirst()
     } catch {
       readable = false
@@ -145,7 +152,7 @@ final class Store: ObservableObject {
     }
   }
 
-  private func saveSettings(_ updated: Library) -> Bool {
+  func saveSettings(_ updated: Library) -> Bool {
     attempt {
       try updated.save(home)
       library = updated
@@ -222,6 +229,15 @@ final class Store: ObservableObject {
     }
     var candidate = library
     let assigned = Set(updated.projectIDs)
+    if let lock = worktreeCleanupLock,
+      projects.contains(where: { assigned.contains($0.id) && lock.contains($0.path) })
+        || (updated.id == lock.job.botID
+          && (!assigned.contains(lock.job.project.id)
+            || !updated.allowed.contains(lock.job.choice.accountID)))
+    {
+      error = "worktree の整理が終わってから Bot の作業先を変更してください。"
+      return false
+    }
     for project in projects where assigned.contains(project.id) && !candidate.projects.contains(project) {
       let folder = URL(fileURLWithPath: project.path, isDirectory: true)
       guard project.path.hasPrefix("/"), Project(folder: folder) == project,
@@ -301,6 +317,10 @@ final class Store: ObservableObject {
   @discardableResult
   func addProject(_ url: URL) -> Bool {
     let project = Project(folder: url)
+    if worktreeCleanupLock?.contains(project.path) == true {
+      error = "worktree の整理が終わってからフォルダを登録してください。"
+      return false
+    }
     guard !projects.contains(project) else { return true }
     var candidate = library
     candidate.projects.append(project)
@@ -309,6 +329,10 @@ final class Store: ObservableObject {
 
   @discardableResult
   func removeProject(_ project: Project) -> Bool {
+    if worktreeCleanupLock?.job.project == project {
+      error = "worktree の整理が終わってから登録を解除してください。"
+      return false
+    }
     guard !library.jobs.contains(where: { $0.active && $0.project == project }) else {
       error = "このプロジェクトでワーカーが実行中です。"
       return false
@@ -403,6 +427,7 @@ final class Store: ObservableObject {
   }
   func tick() {
     guard readable else { return }
+    tickWorktreeCleanup()
     scheduler.tick(
       bots: bots, canRun: { self.turns[$0] == nil },
       run: { id, runID, prompt in
