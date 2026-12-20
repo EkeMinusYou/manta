@@ -65,7 +65,7 @@ struct NewBotView: View {
         Spacer(minLength: 0)
         Button("キャンセル", role: .cancel) { dismiss() }
           .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
-        Button("作成して開く") { store.addBot(clean, accountID: accountID) }
+        Button(store.showsSettings ? "作成" : "作成して開く") { store.addBot(clean, accountID: accountID) }
           .buttonStyle(.manta(.primary, width: 121)).keyboardShortcut(.defaultAction)
           .disabled(addingAccount || account == nil || clean.isEmpty)
       }.padding(.horizontal, 28).frame(height: 76)
@@ -81,13 +81,15 @@ struct AccountSettings: View {
   @State private var added: Account?
 
   var body: some View {
-    Text("アカウントを追加").font(display.ui(15, .bold)).frame(minHeight: 34)
+    Text("アカウントを追加").font(display.ui(17, .bold))
+      .accessibilityAddTraits(.isHeader).frame(minHeight: 34)
       .padding(.bottom, 16)
     RegisterAccount { account in added = account }
     if !store.accounts.isEmpty {
       Hairline().padding(.top, 27).padding(.bottom, 18)
       HStack {
-        Text("登録済み").font(display.ui(15, .bold))
+        Text("登録済み").font(display.ui(17, .bold))
+          .accessibilityAddTraits(.isHeader)
         Spacer()
         if !store.bots.isEmpty {
           Button("Bot に利用を許可する…") { store.settingsPage = .bot }

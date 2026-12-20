@@ -14,7 +14,9 @@ struct ConversationTests {
     store.addAccount(personal)
     store.addAccount(work)
     store.openSettings(.bot)
-    #expect(store.sheet == .settings)
+    #expect(store.showsSettings)
+    #expect(store.settingsPage == .bot)
+    store.showsSettings = false
     store.sheet = .newBot
     store.addBot("未登録", accountID: "codex/missing")
     #expect(store.bots.isEmpty)
@@ -35,6 +37,32 @@ struct ConversationTests {
     store.selected = second.id
     #expect(store.draft.isEmpty)
     #expect(try Library.load(home).bots == [first, second])
+  }
+
+  @Test func creatingABotInSettingsLeavesTheOpenConversationInPlace() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home, executable: { _ in nil })
+    store.openSettings()
+    store.sheet = .newBot
+    store.addBot("作業中の Bot")
+    let conversation = store.selected
+    #expect(store.bot?.name == "作業中の Bot")
+    #expect(store.settingsBotID == conversation)
+    store.draft = "送信前の会話"
+    store.openSettings(.bot, tab: .projects)
+    #expect(store.settingsBotID == conversation)
+    #expect(store.settingsBotTab == .projects)
+
+    store.sheet = .newBot
+    store.addBot("新しい Bot")
+    let created = try #require(store.bots.last)
+    #expect(created.name == "新しい Bot")
+    #expect(store.selected == conversation)
+    #expect(store.draft == "送信前の会話")
+    #expect(store.showsSettings && store.sheet == nil)
+    #expect(store.settingsBotID == created.id)
+    #expect(store.settingsPage == .bot && store.settingsBotTab == .basics)
   }
 
   @Test func historyNavigationRestoresMessagesPostedWhileReadingASource() throws {

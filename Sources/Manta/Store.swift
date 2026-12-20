@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AppSheet: Identifiable {
-  case settings, newBot, search
+  case newBot, search
   var id: Self { self }
 }
 
@@ -40,7 +40,10 @@ final class Store: ObservableObject {
   @Published var memorySections = [MemorySection]()
   @Published var error: String?
   @Published var sheet: AppSheet?
+  @Published var showsSettings = false
   @Published var settingsPage = SettingsPage.bot
+  @Published var settingsBotID = ""
+  @Published var settingsBotTab = BotSettingsTab.basics
   @Published var focusedApprovalID: UUID?
   @Published var hasEarlier = false
   @Published var latest = [String: String]()
@@ -161,9 +164,11 @@ final class Store: ObservableObject {
     return h
   }
 
-  func openSettings(_ page: SettingsPage = .bot) {
+  func openSettings(_ page: SettingsPage = .bot, tab: BotSettingsTab = .basics) {
+    if !showsSettings { settingsBotID = selected }
     settingsPage = page
-    sheet = .settings
+    settingsBotTab = tab
+    showsSettings = true
   }
 
   func addBot(_ name: String, accountID: String = "") {
@@ -187,7 +192,12 @@ final class Store: ObservableObject {
       updated.bots.append(bot)
       try updated.save(home)
       library = updated
-      selected = id
+      if !showsSettings || selected.isEmpty { selected = id }
+      if showsSettings {
+        settingsBotID = id
+        settingsPage = .bot
+        settingsBotTab = .basics
+      }
       sheet = nil
     }
   }

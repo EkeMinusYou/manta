@@ -9,32 +9,41 @@ struct MantaApp: App {
 
   var body: some Scene {
     Window("Manta", id: "manta") {
-      ContentView()
-        .frame(minWidth: 860, minHeight: 600)
-        .ignoresSafeArea(.container, edges: .top)
-        .sheet(item: $store.sheet) { sheet in
-          Group {
-            switch sheet {
-            case .settings: SettingsView()
-            case .newBot: NewBotView()
-            case .search: TimelineSearch()
-            }
+      ZStack {
+        ContentView()
+          .opacity(store.showsSettings ? 0 : 1)
+          .disabled(store.showsSettings)
+          .allowsHitTesting(!store.showsSettings)
+          .accessibilityHidden(store.showsSettings)
+        if store.showsSettings { SettingsView() }
+      }
+      .frame(minWidth: 860, minHeight: 600)
+      .ignoresSafeArea(.container, edges: .top)
+      .sheet(item: $store.sheet) { sheet in
+        Group {
+          switch sheet {
+          case .newBot: NewBotView()
+          case .search: TimelineSearch()
           }
-          .modifier(ErrorAlert(sheet: sheet))
-          .mantaStyle(store.appearance)
-          .presentationSizing(.fitted)
         }
-        .modifier(ErrorAlert(sheet: nil))
-        .environmentObject(store)
+        .modifier(ErrorAlert(sheet: sheet))
         .mantaStyle(store.appearance)
-        .onAppear { delegate.start(store) }
+        .presentationSizing(.fitted)
+      }
+      .onChange(of: store.showsSettings) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+      }
+      .modifier(ErrorAlert(sheet: nil))
+      .environmentObject(store)
+      .mantaStyle(store.appearance)
+      .onAppear { delegate.start(store) }
     }
     .windowStyle(.hiddenTitleBar)
     .defaultSize(width: 1280, height: 820)
     .commands {
       CommandGroup(replacing: .appSettings) {
         Button("設定…") { store.openSettings() }.keyboardShortcut(",")
-          .disabled(store.sheet != nil)
+          .disabled(store.sheet != nil || store.showsSettings)
       }
       CommandGroup(after: .toolbar) {
         Button("画面の文字を大きくする") { scale(by: 5) }

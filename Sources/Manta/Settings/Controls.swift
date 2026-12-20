@@ -1,8 +1,8 @@
 import SwiftUI
 
 extension View {
-  func fieldBorder(focused: Bool = false) -> some View {
-    modifier(FieldBorder(focused: focused))
+  func fieldBorder(focused: Bool = false, menu: Bool = false) -> some View {
+    modifier(FieldBorder(focused: focused, menu: menu))
   }
 }
 
@@ -11,13 +11,14 @@ private struct FieldBorder: ViewModifier {
   @Environment(\.isEnabled) private var enabled
   @State private var hover = false
   let focused: Bool
+  let menu: Bool
 
   func body(content: Content) -> some View {
     let outline = RoundedRectangle(cornerRadius: 8)
     content
       .padding(.horizontal, 12)
       .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-      .background(Color.mantaCard, in: outline)
+      .background(menu ? Color.mantaInspector : Color.mantaCard, in: outline)
       .overlay {
         outline.strokeBorder(
           focused
@@ -51,9 +52,9 @@ struct FieldLabel: View {
       Text(text).lineLimit(1).truncationMode(.middle).font(display.ui(14, .medium))
         .foregroundStyle(Color.mantaInk)
       Spacer(minLength: 0)
-      Image(systemName: "chevron.up.chevron.down")
+      Image(systemName: "chevron.down")
         .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaMuted)
-    }.fieldBorder().help(text)
+    }.fieldBorder(menu: true).help(text)
   }
 }
 
@@ -77,8 +78,13 @@ struct ChoiceMenu<Value: Hashable, Options: View>: View {
   }
 }
 
+extension EnvironmentValues {
+  @Entry var settingsFieldWidth = 325.0
+}
+
 struct SettingsLine<Content: View>: View {
   @Environment(\.display) private var display
+  @Environment(\.settingsFieldWidth) private var fieldWidth
   let title: String
   var heading = false
   @ViewBuilder var content: () -> Content
@@ -87,7 +93,7 @@ struct SettingsLine<Content: View>: View {
     HStack(spacing: 12) {
       Text(title).font(display.ui(heading ? 15 : 14, heading ? .bold : .medium))
       Spacer(minLength: 0)
-      content().frame(width: 325)
+      content().frame(width: fieldWidth)
     }
   }
 }
@@ -99,17 +105,51 @@ struct SelectionBox: ToggleStyle {
     Button {
       configuration.isOn.toggle()
     } label: {
-      HStack(spacing: 10) {
-        Image(systemName: configuration.isOn ? "checkmark.square" : "square")
-          .font(.system(size: 16, weight: .medium))
-          .foregroundStyle(configuration.isOn ? display.accent.ink : Color.mantaMuted)
+      HStack(spacing: 16) {
+        RoundedRectangle(cornerRadius: 6)
+          .fill(configuration.isOn ? display.accent.solid : Color.mantaCard)
+          .overlay {
+            if configuration.isOn {
+              Image(systemName: "checkmark").font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+            } else {
+              RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(Color.mantaMuted.opacity(0.60))
+            }
+          }
+          .frame(width: 22, height: 22)
+          .accessibilityHidden(true)
         configuration.label
-      }.frame(minHeight: 26).contentShape(Rectangle())
+      }
+      .padding(.horizontal, 17)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SelectionRowButton(selected: configuration.isOn))
     .accessibilityRepresentation {
       Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.checkbox)
     }
+  }
+}
+
+private struct SelectionRowButton: ButtonStyle {
+  @Environment(\.display) private var display
+  @Environment(\.isEnabled) private var enabled
+  @State private var hovering = false
+  let selected: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 11)
+    configuration.label
+      .background(selected ? display.accent.tint : Color.mantaInspector, in: shape)
+      .overlay {
+        if hovering && enabled {
+          shape.strokeBorder(display.accent.ink.opacity(0.45))
+        }
+      }
+      .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.58)
+      .onHover { hovering = $0 }
   }
 }
 

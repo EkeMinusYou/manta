@@ -3,79 +3,105 @@ import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
   case bot = "Bot"
+  case appearance = "外観"
   case accounts = "アカウント"
   case projects = "プロジェクト"
-  case appearance = "外観"
+  case cleanup = "作業領域の整理"
 
   var id: Self { self }
+
   var icon: String {
     switch self {
     case .bot: "cpu"
+    case .appearance: "paintpalette"
     case .accounts: "key"
     case .projects: "folder"
-    case .appearance: "paintpalette"
+    case .cleanup: "internaldrive"
     }
   }
 }
 
+enum BotSettingsTab: String, CaseIterable {
+  case basics = "基本"
+  case agents = "会話とワーカー"
+  case projects = "作業先"
+}
+
 struct SettingsView: View {
   @Environment(\.display) private var display
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var store: Store
-  @Environment(\.dismiss) private var dismiss
-  @State private var draft: Bot?
-  @State private var discard = false
-  @State private var destination: String?
-  @State private var resetting = false
   @State var appearanceTab = AppearanceTab.theme
+  @State private var draft: Bot?
+  @State private var addedProjects: [Project] = []
+  @State private var destination: Destination?
+  @State private var resetting = false
 
-  private var original: Bot? { store.bots.first { $0.id == draft?.id } }
-  private var changed: Bool { draft != original }
-  private var page: SettingsPage { store.settingsPage }
-  private var cleanName: String {
-    draft?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  private enum Destination {
+    case conversation
+    case bot(Bot.ID)
+    case newBot
   }
 
+  private var original: Bot? {
+    store.bots.first { $0.id == store.settingsBotID } ?? store.bot ?? store.bots.first
+  }
+  private var changed: Bool { draft.map { $0 != original } ?? false }
+  private var valid: Bool {
+    draft?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+  }
+  private var page: SettingsPage { store.settingsPage }
+
   var body: some View {
-    HStack(spacing: 0) {
-      navigation
-      Hairline(vertical: true)
-      VStack(spacing: 0) {
-        heading
-        ScrollView {
-          VStack(alignment: .leading, spacing: 0) {
-            switch page {
-            case .bot:
-              if let config = Binding($draft) {
-                BotSettings(configuration: config)
-              } else {
-                Text("Bot を作成すると、会話とワーカーを設定できます。")
-                  .foregroundStyle(Color.mantaMuted)
-                Button("新しい Bot を作成…") {
-                  store.sheet = .newBot
-                }.buttonStyle(.manta(.primary)).padding(.top, 18)
-              }
-            case .accounts: AccountSettings()
-            case .projects: ProjectSettings()
-            case .appearance: AppearancePane(tab: $appearanceTab)
-            }
+    GeometryReader { geometry in
+      let sidebar = geometry.size.width < 1000 ? 200.0 : 240.0
+      let margin = geometry.size.width < 1000 ? 28.0 : 40.0
+      let width = min(800, geometry.size.width - sidebar - 2 * margin - 1)
+      HStack(spacing: 0) {
+        navigation.frame(width: sidebar)
+        Hairline(vertical: true)
+        VStack(spacing: 0) {
+          heading
+            .frame(maxWidth: width)
+            .padding(.horizontal, margin)
+          ScrollView {
+            content
+              .padding(.bottom, 30)
+              .frame(maxWidth: width, alignment: .leading)
+              .padding(.horizontal, margin)
+              .frame(maxWidth: .infinity)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.leading, 31).padding(.trailing, 33).padding(.bottom, 20)
-        }.scrollIndicatorsFlash(onAppear: !display.reduceEffects && !reduceMotion)
           .id(page)
-        Hairline()
-        footer
-      }.background(Color.mantaSurface)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.settingsFieldWidth, min(428, width * 0.56))
+      }
+      .background(Color.mantaSurface)
     }
-    .frame(width: 760).frame(minHeight: 490, idealHeight: 604, maxHeight: 604)
-    .interactiveDismissDisabled(changed)
-    .onAppear { draft = store.bot ?? store.bots.first }
-    .alert("Bot の変更を破棄しますか？", isPresented: $discard) {
-      Button("編集を続ける", role: .cancel) { store.settingsPage = .bot }
-      Button("変更を破棄", role: .destructive) { select(destination) }
-    } message: {
-      Text("「\(original?.name ?? "")」の変更は保存されていません。")
+    .onAppear(perform: reload)
+    .onChange(of: store.settingsBotID) { reload() }
+    .onChange(of: store.projects) { previous, projects in
+      let registered = Set(previous + projects)
+      addedProjects.removeAll(where: registered.contains)
+      let paths = Set(projects.map(\.id) + addedProjects.map(\.id))
+      draft?.projectIDs.removeAll { !paths.contains($0) }
+    }
+    .alert(
+      "Bot の変更を保存しますか？",
+      isPresented: Binding(
+        get: { destination != nil },
+        set: { if !$0 { destination = nil } }
+      ), presenting: destination
+    ) { target in
+      Button("保存") {
+        if save() { go(to: target) }
+      }.disabled(!valid)
+      Button("変更を破棄", role: .destructive) {
+        reload()
+        go(to: target)
+      }
+      Button("キャンセル", role: .cancel) { destination = nil }
+    } message: { _ in
+      Text("「\(original?.name ?? "")」に未保存の変更があります。")
     }
     .alert("外観を既定に戻しますか？", isPresented: $resetting) {
       Button("キャンセル", role: .cancel) {}
@@ -86,261 +112,200 @@ struct SettingsView: View {
   }
 
   private var navigation: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("設定").font(display.ui(20, .bold)).frame(height: 30)
-        .padding(.leading, 10).padding(.bottom, 16)
-      ForEach(SettingsPage.allCases) { entry in
-        let selected = entry == page
-        Button {
-          store.settingsPage = entry
-        } label: {
-          HStack(spacing: 0) {
-            Image(systemName: entry.icon).font(.system(size: 15, weight: .medium))
-              .frame(width: 17).padding(.trailing, 12)
-              .foregroundStyle(selected ? display.accent.ink : .mantaMuted)
-            Text(entry.rawValue).font(display.ui(14, selected ? .semibold : .medium))
-              .foregroundStyle(selected ? display.accent.ink : .mantaInk)
-              .lineLimit(1).minimumScaleFactor(0.85)
-            Spacer(minLength: 0)
-            if entry == .bot && changed {
-              Circle().fill(display.accent.ink).frame(width: 6, height: 6)
-            }
-          }
-          .padding(.horizontal, 13).frame(height: 38)
-          .background(
-            selected ? display.accent.tint : .clear, in: RoundedRectangle(cornerRadius: 8)
-          )
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityValue(entry == .bot && changed ? "未保存" : "")
+    VStack(spacing: 0) {
+      Button {
+        navigate(.conversation)
+      } label: {
+        Label("会話に戻る", systemImage: "arrow.left")
+          .font(display.ui(14, .semibold))
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
-      Spacer()
+      .buttonStyle(SettingsNavButton())
+      .keyboardShortcut(.cancelAction)
+      .help("会話に戻る（Esc）")
+      .padding(.top, 38).padding(.bottom, 16)
+      Hairline().padding(.horizontal, 8)
+      Text("共通設定")
+        .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+        .accessibilityAddTraits(.isHeader)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 12).padding(.top, 21).padding(.bottom, 10)
+      VStack(spacing: 4) {
+        ForEach(SettingsPage.allCases.filter { $0 != .bot }) { entry in
+          Button {
+            store.settingsPage = entry
+          } label: {
+            HStack(spacing: 12) {
+              Image(systemName: entry.icon).frame(width: 18)
+              Text(entry.rawValue).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .buttonStyle(SettingsNavButton(selected: page == entry))
+          .accessibilityAddTraits(page == entry ? .isSelected : [])
+        }
+      }
+      Hairline().padding(.horizontal, 8).padding(.top, 18).padding(.bottom, 14)
+      HStack {
+        Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+          .accessibilityAddTraits(.isHeader)
+        Spacer()
+        Button {
+          navigate(.newBot)
+        } label: {
+          Image(systemName: "plus")
+        }
+        .buttonStyle(PanelButton()).accessibilityLabel("新しい Bot")
+        .help("新しい Bot（⌘N）").keyboardShortcut("n")
+      }.padding(.leading, 12).padding(.trailing, 5)
+      ScrollView {
+        LazyVStack(spacing: 4) {
+          ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
+            botRow(bot, index: index)
+          }
+        }.padding(.vertical, 3)
+      }.padding(.bottom, 12)
     }
-    .padding(.top, 20).padding(.horizontal, 10).frame(width: 169)
+    .padding(.horizontal, 12)
     .background(Color.mantaSettings)
   }
 
+  private func botRow(_ bot: Bot, index: Int) -> some View {
+    let selected = page == .bot && bot.id == original?.id
+    let unsaved = changed && bot.id == draft?.id
+    return Button {
+      navigate(.bot(bot.id))
+    } label: {
+      HStack(spacing: 12) {
+        BotAvatar(size: 28, colorIndex: index)
+        Text(bot.name).lineLimit(1).truncationMode(.middle)
+        Spacer(minLength: 0)
+        if unsaved { Circle().fill(display.accent.ink).frame(width: 6, height: 6) }
+      }
+    }
+    .buttonStyle(SettingsNavButton(selected: selected, height: 48))
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityValue(unsaved ? "未保存" : "")
+    .help(bot.name)
+  }
+
   private var heading: some View {
-    HStack {
-      Text(page == .bot ? "Bot の設定" : page.rawValue).font(display.ui(19, .bold))
-        .accessibilityAddTraits(.isHeader)
-      Spacer()
-      if page == .bot, let draft {
-        ChoiceMenu(
-          label: "編集する Bot", value: original?.name ?? draft.name,
-          selection: Binding(get: { draft.id }, set: { switchTo($0) })
-        ) {
-          ForEach(store.bots) { Text($0.name).tag($0.id) }
-        }.frame(width: 220)
-      } else if page == .appearance {
-        Button {
-          resetting = true
-        } label: {
-          Label("既定に戻す", systemImage: "arrow.counterclockwise")
-        }.buttonStyle(.manta(.link)).disabled(display == DisplayPreferences())
-      }
-    }.padding(.leading, 30).padding(.trailing, 33).frame(height: 76)
-  }
-
-  private var footer: some View {
-    HStack(spacing: 12) {
-      if changed {
-        if page == .bot {
-          Button("元に戻す") { draft = original }.buttonStyle(.manta(.link))
-          Text("未保存の変更").font(display.ui(13)).foregroundStyle(Color.mantaMuted)
-        } else {
+    HStack(spacing: 14) {
+      if page == .bot, let original {
+        BotAvatar(size: 40, colorIndex: store.bots.firstIndex(of: original) ?? 0)
+        Text(original.name)
+          .font(display.ui(23, .bold)).lineLimit(1).truncationMode(.middle)
+          .accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 0)
+        if changed {
+          Button("元に戻す", action: reload)
+            .buttonStyle(.manta(.link)).fixedSize()
+        }
+        Button("保存") { _ = save() }
+          .buttonStyle(.manta(.primary, width: 86)).fixedSize()
+          .disabled(!changed || !valid)
+          .keyboardShortcut("s")
+      } else {
+        Text(page == .bot ? "Bot の設定" : page.rawValue)
+          .font(display.ui(23, .bold)).accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 0)
+        if page == .appearance {
           Button {
-            store.settingsPage = .bot
+            resetting = true
           } label: {
-            Label("Bot の未保存の変更に戻る", systemImage: "arrow.backward")
-          }.buttonStyle(.manta(.link))
+            Label("既定に戻す", systemImage: "arrow.counterclockwise")
+          }.buttonStyle(.manta(.link)).disabled(display == DisplayPreferences())
         }
-      } else if page == .appearance {
-        Text("変更はすぐに反映されます。").font(display.ui(13)).foregroundStyle(Color.mantaMuted)
       }
-      Spacer(minLength: 4)
-      let editsBot = page == .bot && draft != nil
-      Button("閉じる") { switchTo(nil) }
-        .buttonStyle(.manta(editsBot ? .plain : .primary, width: 86)).keyboardShortcut(
-          .cancelAction)
-      if editsBot {
-        Button("保存") {
-          guard var value = draft else { return }
-          value.name = cleanName
-          if store.saveBot(value) { dismiss() }
-        }
-        .buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s")
-        .disabled(!changed || cleanName.isEmpty)
-      }
-    }.padding(.leading, 31).padding(.trailing, 33).frame(height: 70)
+    }
+    .frame(height: 40).padding(.top, 34).padding(.bottom, 30)
   }
 
-  private func switchTo(_ id: String?) {
-    if changed {
-      destination = id
-      discard = true
-    } else {
-      select(id)
-    }
-  }
-  private func select(_ id: String?) {
-    guard let id else {
-      dismiss()
-      return
-    }
-    draft = store.bots.first { $0.id == id }
-  }
-}
-
-private struct BotSettings: View {
-  @Environment(\.display) private var display
-  @EnvironmentObject private var store: Store
-  @Binding var configuration: Bot
-
-  var body: some View {
-    SettingsLine(title: "表示名") {
-      TextField("名前", text: $configuration.name).modifier(MantaField())
-        .accessibilityLabel("Bot の表示名")
-    }.padding(.top, 6)
-    if configuration.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      Label("表示名を入力してください。", systemImage: "info.circle")
-        .foregroundStyle(Color.mantaWarning).padding(.top, 8)
-    }
-    Hairline().padding(.top, 22).padding(.bottom, 17)
-    HStack {
-      Text("利用を許可するアカウント").font(display.ui(15, .bold))
-      Spacer()
-      Button("登録する…") { store.settingsPage = .accounts }.buttonStyle(.manta(.link))
-    }
-    if store.accounts.isEmpty {
-      Text("アカウントを登録して、この Bot に利用を許可してください。")
-        .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 13)
-    } else {
-      LazyVGrid(
-        columns: [
-          GridItem(.fixed(230), alignment: .leading), GridItem(.flexible(), alignment: .leading),
-        ],
-        alignment: .leading, spacing: 10
-      ) {
-        ForEach(store.accounts) { account in
-          Toggle(account.label, isOn: allowed(account.id)).toggleStyle(SelectionBox())
-            .lineLimit(1).truncationMode(.middle).help(account.label)
-        }
-      }.padding(.top, 14)
-    }
-    Hairline().padding(.top, 19).padding(.bottom, 20)
-    let permitted = store.accounts.filter { configuration.allowed.contains($0.id) }
-    Text("会話").font(display.ui(15, .bold)).frame(minHeight: 24).padding(.bottom, 16)
-    ChoiceSettings(role: .conversation, choice: $configuration.main, accounts: permitted)
-    if !permitted.isEmpty && configuration.main.accountID.isEmpty {
-      Label("会話に使うアカウントを選んでください。", systemImage: "info.circle")
-        .foregroundStyle(Color.mantaWarning).padding(.top, 8)
-    }
-    Hairline().padding(.top, 22).padding(.bottom, 16)
-    ChoiceSettings(role: .worker, choice: $configuration.worker, accounts: permitted)
-  }
-
-  private func allowed(_ id: String) -> Binding<Bool> {
-    Binding(
-      get: { configuration.allowed.contains(id) },
-      set: { enabled in
-        if enabled {
-          if !configuration.allowed.contains(id) { configuration.allowed.append(id) }
-          if configuration.main.accountID.isEmpty && configuration.allowed.count == 1 {
-            configuration.main = Choice(accountID: id)
-          }
-        } else {
-          configuration.allowed.removeAll { $0 == id }
-          if configuration.main.accountID == id { configuration.main = Choice() }
-          if configuration.worker.accountID == id { configuration.worker = Choice() }
-        }
-      })
-  }
-}
-
-private struct ChoiceSettings: View {
-  enum Role: String {
-    case conversation = "会話"
-    case worker = "ワーカー"
-  }
-  let role: Role
-  @Binding var choice: Choice
-  let accounts: [Account]
-  private var account: Account? { accounts.first { $0.id == choice.accountID } }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      let title = role.rawValue
-      let worker = role == .worker
-      let fallback = worker ? "会話と同じ" : "未設定"
-      SettingsLine(title: worker ? title : "アカウント", heading: worker) {
-        ChoiceMenu(label: title + "のアカウント", value: account?.label ?? fallback, selection: accountID)
-        {
-          Text(fallback).tag("")
-          ForEach(accounts) { Text($0.label).tag($0.id) }
-        }.disabled(accounts.isEmpty)
-      }
-      if let account {
-        SettingsLine(title: "モデル") {
-          let hint = account.provider == .go ? "opencode-go/kimi-k3" : "既定のモデル"
-          TextField(
-            "モデル", text: $choice.model, prompt: Text(hint).foregroundStyle(Color.mantaMuted)
+  private var content: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      switch page {
+      case .bot:
+        if let original {
+          Segments(
+            label: "Bot の設定", selection: $store.settingsBotTab,
+            items: BotSettingsTab.allCases.map { ($0, $0.rawValue) }
+          ).padding(.bottom, 26)
+          BotSettings(
+            configuration: Binding(get: { draft ?? original }, set: { draft = $0 }),
+            addedProjects: $addedProjects, tab: store.settingsBotTab
           )
-          .modifier(MantaField()).accessibilityLabel(title + "のモデル")
+          .id(original.id)
+        } else {
+          Text("Bot を作成すると、会話とワーカーを設定できます。")
+            .foregroundStyle(Color.mantaMuted)
+          Button("新しい Bot を作成…") { navigate(.newBot) }
+            .buttonStyle(.manta(.primary)).padding(.top, 16)
         }
-        SettingsLine(title: "権限") {
-          let standard = defaultMode(account.provider)
-          ChoiceMenu(
-            label: title + "の権限", value: choice.mode.isEmpty ? standard : label(choice.mode),
-            selection: $choice.mode
-          ) {
-            Text(standard).tag("")
-            ForEach(AgentRun.modes(account.provider), id: \.self) { mode in
-              Text(label(mode)).tag(mode)
-            }
-            if !choice.mode.isEmpty && !AgentRun.modes(account.provider).contains(choice.mode) {
-              Text(choice.mode).tag(choice.mode)
-            }
-          }
-        }
-        if ["danger-full-access", "bypassPermissions"].contains(choice.mode) {
-          Label("確認せずに作業先の外も変更できます。", systemImage: "exclamationmark.triangle")
-            .foregroundStyle(Color.mantaWarning)
-        }
+      case .appearance: AppearancePane(tab: $appearanceTab)
+      case .accounts: AccountSettings()
+      case .projects: ProjectSettings()
+      case .cleanup: Color.clear.frame(height: 0)
       }
     }
   }
 
-  private func defaultMode(_ provider: Provider) -> String {
-    switch provider {
-    case .codex: "既定（作業フォルダ内で編集）"
-    case .claude: "既定（手動で承認）"
-    case .agy, .go: "エージェントの既定"
+  private func reload() {
+    addedProjects = []
+    draft = original
+  }
+
+  @discardableResult
+  private func save() -> Bool {
+    guard var value = draft else { return false }
+    value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard store.saveBot(value, adding: addedProjects) else { return false }
+    reload()
+    return true
+  }
+
+  private func navigate(_ target: Destination) {
+    if case .bot(let id) = target, id == original?.id {
+      store.settingsPage = .bot
+    } else if changed {
+      destination = target
+    } else {
+      go(to: target)
     }
   }
-  private func label(_ mode: String) -> String {
-    switch mode {
-    case "read-only": "読み取り専用"
-    case "workspace-write": "作業フォルダ内で編集"
-    case "danger-full-access", "bypassPermissions": "フルアクセス"
-    case "manual", "ask": "手動で承認"
-    case "auto": "自動"
-    case "plan": "計画のみ"
-    case "acceptEdits", "accept-edits": "編集を自動で許可"
-    default: mode
+
+  private func go(to target: Destination) {
+    destination = nil
+    switch target {
+    case .conversation: store.showsSettings = false
+    case .bot(let id):
+      store.settingsBotID = id
+      store.settingsPage = .bot
+      store.settingsBotTab = .basics
+    case .newBot: store.sheet = .newBot
     }
   }
-  private var accountID: Binding<String> {
-    Binding(
-      get: { account?.id ?? "" },
-      set: { value in
-        if accounts.first(where: { $0.id == value })?.provider == account?.provider {
-          choice.accountID = value
-        } else {
-          choice = Choice(accountID: value)
-        }
-      })
+}
+
+private struct SettingsNavButton: ButtonStyle {
+  @Environment(\.display) private var display
+  @State private var hovering = false
+  var selected = false
+  var height: CGFloat = 40
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(display.ui(14, selected ? .semibold : .medium))
+      .foregroundStyle(selected ? display.accent.ink : Color.mantaInk)
+      .padding(.horizontal, 12)
+      .frame(minHeight: height)
+      .background(
+        selected
+          ? display.sidebarSelection
+          : (hovering || configuration.isPressed ? Color.mantaMuted.opacity(0.10) : .clear),
+        in: RoundedRectangle(cornerRadius: 9)
+      )
+      .opacity(configuration.isPressed ? 0.78 : 1)
+      .contentShape(Rectangle())
+      .onHover { hovering = $0 }
   }
 }
 
@@ -352,7 +317,8 @@ private struct ProjectSettings: View {
 
   var body: some View {
     HStack {
-      Text("ワーカーの作業先").font(display.ui(15, .bold))
+      Text("登録済みのフォルダ").font(display.ui(17, .bold))
+        .accessibilityAddTraits(.isHeader)
       Spacer()
       Button {
         importing = true
@@ -360,9 +326,9 @@ private struct ProjectSettings: View {
         Label("フォルダを追加…", systemImage: "plus")
       }
       .buttonStyle(.manta(.secondary, width: 165))
-    }.padding(.top, 3)
-    Text("Git では作業ごとに新しい worktree を作ります。\n通常のフォルダでは元のファイルを直接編集します。")
-      .lineSpacing(7).foregroundStyle(Color.mantaMuted).padding(.vertical, 22)
+    }
+    Text("担当するフォルダは左の Bot を選び、「作業先」で指定します。")
+      .lineSpacing(4).foregroundStyle(Color.mantaMuted).padding(.vertical, 22)
     Hairline()
     if store.projects.isEmpty {
       Text("作業先はまだ登録されていません。")
@@ -371,12 +337,10 @@ private struct ProjectSettings: View {
     ForEach(store.projects) { project in
       HStack(spacing: 13) {
         SettingsIcon(systemName: "folder")
-        VStack(alignment: .leading, spacing: 5) {
-          Text(project.name).font(display.ui(15, .semibold))
-            .lineLimit(1).truncationMode(.middle).help(project.name)
-          Text(project.path).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
-            .lineLimit(1).truncationMode(.middle).help(project.path).textSelection(.enabled)
-        }
+        ProjectLabel(project: project)
+          .contextMenu {
+            Button("パスをコピー") { CopyButton.copy(project.path) }
+          }
         Spacer(minLength: 0)
         Button("登録解除") { removing = project }
           .buttonStyle(.manta(.plain)).fixedSize().accessibilityLabel(project.name + "の登録を解除")
@@ -402,5 +366,20 @@ private struct ProjectSettings: View {
       } message: { project in
         Text("「\(project.name)」のファイルは残ります。この作業先への依頼や予約は実行できなくなります。")
       }
+  }
+}
+
+struct ProjectLabel: View {
+  @Environment(\.display) private var display
+  let project: Project
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(project.name).font(display.ui(15, .semibold))
+        .lineLimit(1).truncationMode(.middle)
+      Text(project.path).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+        .lineLimit(1).truncationMode(.middle)
+    }
+    .help(project.path)
   }
 }
