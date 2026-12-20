@@ -339,7 +339,7 @@ extension Store {
         if result.isEmpty && !proposals.isEmpty { result = "作業の依頼先を確認してください。" }
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
         if !result.isEmpty {
-          let origin = try record(id, "assistant", result, source: source)
+          let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID)
           for var item in proposals {
             item.proposal?.originMessageID = origin
             pending.append(item)

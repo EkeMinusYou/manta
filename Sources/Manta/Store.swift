@@ -423,10 +423,11 @@ final class Store: ObservableObject {
   }
   @discardableResult
   func record(
-    _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil
+    _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil,
+    requestID: String? = nil
   ) throws -> String
   {
-    let message = Message(role: role, text: text, sourceID: source, quote: quote)
+    let message = Message(role: role, text: text, sourceID: source, quote: quote, requestID: requestID)
     try history(id).append(message)
     latest[id] = String(text.prefix(120))
     if selected == id {

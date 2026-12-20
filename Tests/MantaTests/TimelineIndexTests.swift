@@ -135,6 +135,27 @@ struct TimelineIndexTests {
     }
 
     @Test
+    func interleavedWorkerRequestsNeverClaimAnotherRequestsAnswer() throws {
+        try withHistory { history in
+            let question = Message(role: "user", text: "週次報告はいつ？")
+            let work = Message(role: "user", text: "別件の調査をお願い")
+            let answer = Message(role: "assistant", text: "金曜日です。", requestID: question.id)
+            let trigger = Message(role: "system", text: "予約実行")
+            let scheduled = Message(role: "assistant", text: "自動化の結果", requestID: trigger.id)
+            for item in [question, work, answer, trigger, scheduled] { try history.append(item) }
+            let entries = try history.outline()
+            #expect(entries.map(\.id) == [work.id, question.id])
+            #expect(entries.first?.response == nil)
+            #expect(entries.last?.response == answer.text)
+            #expect(entries.last?.responseID == answer.id)
+            #expect(try history.search("金曜日").first?.requestID == question.id)
+            let unlinked = Message(role: "assistant", text: "無効", requestID: "missing")
+            #expect(throws: HistoryError.self) { try history.append(unlinked) }
+            #expect(try history.search("無効").isEmpty)
+        }
+    }
+
+    @Test
     func historyForADifferentBotHasItsOwnOutlineAndCursors() throws {
         try withHistory { history in
             let request = Message(id: "original", role: "user", text: "会話")

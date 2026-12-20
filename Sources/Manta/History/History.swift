@@ -6,6 +6,7 @@ struct OutlineEntry: Identifiable, Equatable, Sendable {
     let date: Date
     let request: String
     let response: String?
+    let responseID: String?
 }
 
 final class History {
@@ -53,9 +54,10 @@ final class History {
                 CREATE TABLE IF NOT EXISTS memory_source (
                     digest TEXT PRIMARY KEY, message_id TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS message_quote (
-                    message_id TEXT PRIMARY KEY, excerpt TEXT NOT NULL
+                CREATE TABLE IF NOT EXISTS message_context (
+                    message_id TEXT PRIMARY KEY, excerpt TEXT, request_id TEXT
                 );
+                CREATE INDEX IF NOT EXISTS answer_request ON message_context(request_id);
                 """)
             try importLegacy()
         } catch {
@@ -70,15 +72,20 @@ final class History {
     }
 
     func append(_ message: Message) throws {
-        guard let excerpt = message.quote else { return try insert(message) }
+        guard message.quote != nil || message.requestID != nil else { return try insert(message) }
         try transaction {
-            guard let source = message.sourceID, try position(of: source) != nil else {
-                throw HistoryError.database("返信先がこの Bot の履歴に見つかりません。")
+            if message.quote != nil {
+                guard let source = message.sourceID, try position(of: source) != nil else {
+                    throw HistoryError.database("返信先がこの Bot の履歴に見つかりません。")
+                }
+            }
+            if let request = message.requestID, try position(of: request) == nil {
+                throw HistoryError.database("依頼がこの Bot の履歴に見つかりません。")
             }
             try insert(message)
             _ = try query(
-                "INSERT INTO message_quote(message_id, excerpt) SELECT ?, ? WHERE changes() = 1",
-                [.text(message.id), .text(excerpt)]
+                "INSERT INTO message_context(message_id, excerpt, request_id) SELECT ?, ?, ? WHERE changes() = 1",
+                [.text(message.id), message.quote.map(Value.text) ?? .null, message.requestID.map(Value.text) ?? .null]
             ) { _ in }
         }
     }
@@ -144,14 +151,19 @@ final class History {
             }
             values.append(.integer(Int64(limit)))
             return try query("""
-                SELECT request.id, request.date, substr(request.text, 1, 220), (
-                    SELECT CASE WHEN next.role = 'assistant' THEN substr(next.text, 1, 220) END
-                    FROM conversation_message AS next
-                    WHERE (next.date, next.seq) > (request.date, request.seq)
-                        AND next.role IN ('user', 'assistant')
-                    ORDER BY next.date, next.seq LIMIT 1
-                )
+                SELECT request.id, request.date, substr(request.text, 1, 220),
+                       substr(answer.text, 1, 220), answer.id
                 FROM conversation_message AS request
+                LEFT JOIN conversation_message AS answer ON answer.id = coalesce(
+                    (SELECT message_id FROM message_context WHERE request_id = request.id
+                     ORDER BY rowid LIMIT 1),
+                    (SELECT CASE WHEN next.role = 'assistant' AND context.request_id IS NULL THEN next.id END
+                     FROM conversation_message AS next
+                     LEFT JOIN message_context AS context ON context.message_id = next.id
+                     WHERE (next.date, next.seq) > (request.date, request.seq)
+                         AND next.role IN ('user', 'assistant')
+                     ORDER BY next.date, next.seq LIMIT 1)
+                )
                 WHERE \(whereClause)
                 ORDER BY request.date DESC, request.seq DESC LIMIT ?
                 """, values) { row in
@@ -159,7 +171,8 @@ final class History {
                         id: Self.string(row, 0) ?? "",
                         date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
                         request: Self.string(row, 2) ?? "",
-                        response: Self.string(row, 3)
+                        response: Self.string(row, 3),
+                        responseID: Self.string(row, 4)
                     )
                 }
         }
@@ -228,15 +241,15 @@ final class History {
 
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
         try query("""
-            SELECT id, date, role, text, source, message_quote.excerpt
-            FROM conversation_message LEFT JOIN message_quote ON message_quote.message_id = id
+            SELECT id, date, role, text, source, message_context.excerpt, message_context.request_id
+            FROM conversation_message LEFT JOIN message_context ON message_context.message_id = id
             """ + " " + clause, values) { row in
             Message(
                 id: Self.string(row, 0) ?? "",
                 date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
                 role: Self.string(row, 2) ?? "",
                 text: Self.string(row, 3) ?? "",
-                sourceID: Self.string(row, 4), quote: Self.string(row, 5)
+                sourceID: Self.string(row, 4), quote: Self.string(row, 5), requestID: Self.string(row, 6)
             )
         }
     }

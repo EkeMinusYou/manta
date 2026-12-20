@@ -88,6 +88,7 @@ struct Message: Codable, Identifiable, Hashable {
   var text: String
   var sourceID: String? = nil
   var quote: String? = nil
+  var requestID: String? = nil
 }
 
 struct MessageReply: Equatable {

@@ -86,6 +86,7 @@ struct FlowTests {
     let response = try #require(try restored.search("確認できました").first)
     #expect(response.sourceID == original.id)
     #expect(response.quote == "了解")
+    #expect(restored.messages.last?.requestID == response.id)
     for name in ["one", "two"] {
       let dir = root.appendingPathComponent(name)
       try fm.createDirectory(at: dir, withIntermediateDirectories: true)
