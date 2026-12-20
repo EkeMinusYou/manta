@@ -92,6 +92,36 @@ struct ConversationTests {
     #expect(try other.recent(limit: 1).isEmpty)
   }
 
+  @Test func missingExecutableKeepsTheSelectedHistoryAndDoesNotRecordAnUnsentReply() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root, executable: { _ in nil })
+    let account = Account(provider: .codex, name: "personal")
+    store.addAccount(account)
+    store.addBot("ミナ", accountID: account.id)
+    let original = try store.record(store.selected, "assistant", "先に確認しますか？")
+    #expect(store.reveal(original))
+    store.replyTo(try #require(store.messages.first))
+    store.draft = "先にお願いします"
+    store.send()
+    store.send()
+    #expect(store.sourceMessageID == original)
+    #expect(store.reply?.id == original)
+    #expect(store.draft == "先にお願いします")
+    #expect(store.error?.contains("CLI") == true)
+    #expect(try store.search("先にお願いします").isEmpty)
+    #expect(!store.busy)
+    let destination = root.appendingPathComponent("project")
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+    let project = Project(folder: destination)
+    var bot = try #require(store.bot)
+    bot.projectIDs = [project.id]
+    #expect(store.saveBot(bot, adding: [project]))
+    #expect(!store.requestWork("新しい依頼", projectIDs: [project.id]))
+    #expect(try store.search("新しい依頼").isEmpty)
+    #expect(store.jobs.isEmpty && store.sourceMessageID == original)
+  }
+
   @Test func creatingABotInSettingsLeavesTheOpenConversationInPlace() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

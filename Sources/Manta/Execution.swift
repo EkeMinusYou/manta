@@ -4,8 +4,8 @@ extension Store {
   func send() {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty, let bot, !busy else { return }
-    if sourceMessageID != nil { restoreRecent() }
     if submit(bot.id, text, reply: reply) {
+      if sourceMessageID != nil { restoreRecent() }
       draft = ""
       reply = nil
     }
@@ -22,9 +22,12 @@ extension Store {
     }
     return attempt {
       let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
-      _ = try library.account(choice, for: bot.id, home: home)
-      if sourceMessageID != nil { restoreRecent() }
+      _ = try agent(for: bot.id, choice: choice)
+      if let lock = worktreeCleanupLock, destinations.contains(where: { lock.contains($0.path) }) {
+        throw MantaError("worktree の整理が終わってから依頼を送ってください。")
+      }
       let origin = try record(bot.id, "user", text)
+      if sourceMessageID != nil { restoreRecent() }
       for project in destinations {
         dispatch(Job(
           botID: bot.id, project: project, choice: choice, prompt: text, originMessageID: origin))
@@ -37,15 +40,11 @@ extension Store {
     _ id: String, _ text: String, scheduled: String? = nil, reply: MessageReply? = nil
   ) -> Bool {
     var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
-    guard let bot = bots.first(where: { $0.id == id }), turns[id] == nil else {
+    guard turns[id] == nil else {
       if let scheduled { scheduler.finish(scheduled, result: "Bot を開始できませんでした。") }
       return false
     }
     do {
-      _ = try library.account(bot.main, for: id, home: home)
-      turn.requestID = try record(
-        id, scheduled == nil ? "user" : "system", scheduled == nil ? text : "予約実行 · " + text,
-        source: reply?.id, quote: reply?.excerpt)
       turn.reply = reply
       turn.session = library.sessions[id]
       turn.request = text
@@ -61,13 +60,21 @@ extension Store {
     }
   }
 
-  private func converse(_ turn: Turn, context: String) throws {
+  private func converse(_ initial: Turn, context: String) throws {
+    var turn = initial
     guard let bot = bots.first(where: { $0.id == turn.botID }) else {
       throw MantaError("Bot が見つかりません。")
     }
+    let target = try agent(for: bot.id, choice: bot.main)
     let prompt = try turn.prompt(
       bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context)
-    try launch(turn, choice: bot.main, cwd: folder(bot.id), prompt: prompt)
+    if turn.requestID == nil {
+      let scheduled = turn.scheduled != nil
+      turn.requestID = try record(
+        bot.id, scheduled ? "system" : "user", scheduled ? "予約実行 · " + turn.request : turn.request,
+        source: turn.reply?.id, quote: turn.reply?.excerpt)
+    }
+    launch(turn, target: target, cwd: folder(bot.id), prompt: prompt)
   }
 
   func followUp(_ id: String, _ text: String) {
@@ -150,7 +157,8 @@ extension Store {
             Task:
             \(next ?? job.prompt)
             """
-          try launch(turn, choice: job.choice, cwd: cwd, prompt: prompt)
+          let target = try agent(for: job.botID, choice: job.choice)
+          launch(turn, target: target, cwd: cwd, prompt: prompt)
         } catch { finish(job.id, failure: error.localizedDescription) }
       }
     } catch {
@@ -168,11 +176,21 @@ extension Store {
     if let scheduled { report(scheduled, result: message) } else { error = message }
   }
 
-  private func launch(_ turn: Turn, choice: Choice, cwd: URL, prompt: String) throws {
-    let account = try library.account(choice, for: turn.botID, home: home)
+  private struct AgentTarget {
+    let account: Account
+    let choice: Choice
+    let binary: URL
+  }
+
+  private func agent(for botID: String, choice: Choice) throws -> AgentTarget {
+    let account = try library.account(choice, for: botID, home: home)
     guard let binary = executable(account.provider) else {
       throw MantaError("CLI が見つかりません。" + account.provider.command)
     }
+    return AgentTarget(account: account, choice: choice, binary: binary)
+  }
+
+  private func launch(_ turn: Turn, target: AgentTarget, cwd: URL, prompt: String) {
     let key = turn.jobID ?? turn.botID
     turns[key] = turn
     let root = home
@@ -180,11 +198,11 @@ extension Store {
       var failure: String?
       do {
         try turn.run.run(
-          account: account, home: root, cwd: cwd, choice: choice, session: turn.session,
-          prompt: prompt, executable: binary
+          account: target.account, home: root, cwd: cwd, choice: target.choice, session: turn.session,
+          prompt: prompt, executable: target.binary
         ) { event in
           DispatchQueue.main.async {
-            self.receive(event, key: key, nonce: turn.nonce, account: account)
+            self.receive(event, key: key, nonce: turn.nonce, account: target.account)
           }
         }
       } catch { failure = error.localizedDescription }
