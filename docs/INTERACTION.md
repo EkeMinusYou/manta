@@ -69,7 +69,7 @@
 
 ## 比較用デモ
 
-`./scripts/compare-directions.sh` で `design.pen` から三つのローカルページを作る。架空のデータを使った画面遷移であり、外部サービスへの接続、エージェントの起動、送信や承認は行わない。
+`./scripts/compare-directions.sh` で `design.pen` から画像を埋め込んだローカルページを作る。単独で開く場合は `dist/Manta-workday.html`、比較用の3ページをまとめて持ち出す場合は `dist/ConversationDirections.zip` を使う。架空のデータを使った画面遷移であり、外部サービスへの接続、エージェントの起動、送信や承認は行わない。
 
 - `dist/ConversationDirections/workday.html` が現在の案。「今日 → GitHub のレビュー → 前回の調査 → 依頼と結果」と「共有内容を選ぶ → 時刻も添える → 下書きに追加」を試せる。「返信不要」の取り消し、Slack の取得失敗と再確認も含む。
 - `dist/ConversationDirections/index.html` では、時系列、依頼の一覧、仕事のノート、前回からの更新を同じ題材で比較する。

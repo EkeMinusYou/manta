@@ -3,7 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out=dist/ConversationDirections
 mkdir -p "$out"
+frames=()
 while IFS='|' read -r view id; do
+  frames+=("$view")
   lazypencil render design.pen --node "$id" -o "$out/$view.png" >/dev/null
 done <<'FRAMES'
 A|n0c24d2fcba5d4552bee38b98885c9189
@@ -42,8 +44,6 @@ approval|nb025856e211342a1be61a367d4f8681b
 connect|nffc31c0cd586429cae1d779f5aac31bb
 excluded|nc40ab39fc9bf45b8ae835379cc2a50f2
 FRAMES
-cp scripts/interaction.html "$out/system.html"
-cp scripts/workday.html "$out/workday.html"
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="ja">
@@ -157,4 +157,40 @@ update()
 </script>
 </html>
 HTML
+python3 - "$out" "${frames[@]}" <<'PY'
+import base64
+import json
+from pathlib import Path
+import re
+import sys
+from zipfile import ZipFile, ZIP_DEFLATED
+
+out = Path(sys.argv[1])
+names = sys.argv[2:]
+
+def image(name):
+    data = (out / (name + ".png")).read_bytes()
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+def bundle(page, template, group):
+    html = template.read_text()
+    html = re.sub(r'src="(?:\.\./dist/ConversationDirections/)?([\w-]+)\.png"',
+                  lambda match: 'src="' + image(match[1]) + '"', html)
+    if group:
+        assets = {name: image(name) for name in group}
+        assert "const frames = {}" in html
+        html = html.replace("const frames = {}", "const frames = " + json.dumps(assets))
+    (out / page).write_text(html)
+    return html
+
+bundle("index.html", out / "index.html", [])
+bundle("system.html", Path("scripts/interaction.html"), names[names.index("chat"):names.index("today")])
+workday = bundle("workday.html", Path("scripts/workday.html"), names[names.index("today"):])
+standalone = re.sub(r'<a href="(?:system|index)\.html">[^<]+</a>', '', workday)
+(out.parent / "Manta-workday.html").write_text(standalone)
+with ZipFile(out.with_suffix(".zip"), "w", ZIP_DEFLATED) as archive:
+    for page in ["workday.html", "system.html", "index.html"]:
+        archive.write(out / page, out.name + "/" + page)
+PY
 echo "$PWD/$out/index.html"
+echo "$PWD/dist/Manta-workday.html"

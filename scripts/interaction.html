@@ -28,7 +28,7 @@ input{accent-color:#0f7a70;vertical-align:middle}
 <nav aria-label="試せる操作"></nav>
 </header>
 <p id="caption" aria-live="polite"></p>
-<div id="stage"><img width="1280" src="chat.png" alt="メインの会話"></div>
+<div id="stage"><img width="1280" src="../dist/ConversationDirections/chat.png" alt="メインの会話"></div>
 <footer>
 <label><input type="checkbox"> 動かせる場所を表示</label>
 <span>架空のデータを使った画面遷移のデモです。実際の送信、承認、モデル利用はありません。</span>
@@ -36,6 +36,7 @@ input{accent-color:#0f7a70;vertical-align:middle}
 </footer>
 </main>
 <script>
+const frames = {}
 const screens = {
   chat: ['リリースノートを作成中。ほかの仕事の状況を読むか、別の相談を始められます。',
     ['更新を見る','updates',1030,286,157,57],
@@ -77,7 +78,8 @@ function show() {
   const [caption,...links] = screens[name]
   document.getElementById('caption').textContent = caption
   const image = stage.querySelector('img')
-  image.src = (sent && after.slice(0,3).includes(name) ? 'answered-' : '') + name + '.png'
+  const frame = (sent && after.slice(0,3).includes(name) ? 'answered-' : '') + name
+  image.src = frames[frame] || '../dist/ConversationDirections/' + frame + '.png'
   image.alt = caption
   nav.replaceChildren()
   stage.replaceChildren(image)

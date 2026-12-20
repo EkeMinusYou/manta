@@ -33,7 +33,7 @@ input{accent-color:#0f7a70;vertical-align:middle}
 <nav aria-label="次に試せる操作"></nav>
 </header>
 <p id="caption" aria-live="polite"></p>
-<div id="stage"><img width="1280" height="820" src="today.png" alt="今日の仕事と予定"></div>
+<div id="stage"><img width="1280" height="820" src="../dist/ConversationDirections/today.png" alt="今日の仕事と予定"></div>
 <div class="routes" aria-label="場面を選ぶ"></div>
 <footer>
 <label><input type="checkbox"> 動かせる場所を表示</label>
@@ -42,6 +42,10 @@ input{accent-color:#0f7a70;vertical-align:middle}
 </footer>
 </main>
 <script>
+const frames = {}
+function frameURL(name) {
+  return frames[name] || '../dist/ConversationDirections/' + name + '.png'
+}
 const today = [
   ['GitHub のレビュー','review',265,133,610,97],
   ['Gitea の再依頼','gitea',265,233,610,97],
@@ -148,7 +152,7 @@ function show() {
   const {screen,caption,actions,sidebar,target,draft} = view(location.hash.slice(1))
   document.getElementById('caption').textContent = caption
   const image = stage.querySelector('img')
-  image.src = (screen==='dispatch' ? draft || 'main' : screen) + '.png'
+  image.src = frameURL(screen==='dispatch' ? draft || 'main' : screen)
   image.alt = caption
   nav.replaceChildren()
   routes.replaceChildren()
@@ -157,7 +161,7 @@ function show() {
     const sheet = document.createElement('div')
     sheet.className = 'sheet'
     const preview = document.createElement('img')
-    preview.src = 'dispatch.png'
+    preview.src = frameURL('dispatch')
     preview.alt = 'ワーカーに依頼。二つの作業先が選ばれ、チャットとは別の依頼文が入っています。'
     sheet.append(preview)
     stage.append(sheet)
