@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manta · 今日の仕事</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#edf3f2;color:#193438;font:15px/1.6 -apple-system,sans-serif}
+main{max-width:1320px;margin:auto;padding:18px 20px}
+header,nav,footer,.routes{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header,footer{justify-content:space-between}
+h1{font-size:19px;margin:0}
+a{color:#11655d;text-underline-offset:3px}
+nav a,.routes a{padding:6px 12px;border-radius:8px;font-weight:600;background:#dceae9;text-decoration:none}
+nav a:first-child,.routes a[aria-current=page]{background:#106e65;color:white}
+a:focus-visible,nav a:hover,.routes a:hover{outline:2px solid #13776e;outline-offset:2px}
+#caption{margin:10px 0 14px}
+#stage{position:relative;border-radius:14px;background:white;box-shadow:0 8px 24px #0f2f2d12}
+.sheet{position:absolute;inset:0;display:grid;place-items:center;border-radius:inherit;background:#18383949}
+.sheet img{width:39.0625%;box-shadow:0 14px 42px #102d3080}
+img{display:block;width:100%;height:auto;border-radius:14px}
+#stage a{position:absolute;border-radius:8px}
+#stage a:hover,#stage a:focus-visible,.marked #stage a{outline:2px solid #08796f;outline-offset:-1px;background:#00867b12}
+footer{font-size:13px;color:#486267;padding-top:12px}
+input{accent-color:#0f7a70;vertical-align:middle}
+.routes{margin-top:12px;font-size:13px}
+.routes a{background:transparent}
+@media(max-width:780px){main{padding:12px}header{align-items:start}h1{font-size:17px}nav a,.routes a{font-size:13px;padding:5px 8px}#caption{font-size:14px}}
+</style>
+<main>
+<header>
+<h1>Manta　今日の仕事</h1>
+<nav aria-label="次に試せる操作"></nav>
+</header>
+<p id="caption" aria-live="polite"></p>
+<div id="stage"><img width="1280" height="820" src="today.png" alt="今日の仕事と予定"></div>
+<div class="routes" aria-label="場面を選ぶ"></div>
+<footer>
+<label><input type="checkbox"> 動かせる場所を表示</label>
+<span>架空の一日です。データの取得、送信、承認、モデルの呼び出しはありません。</span>
+<a href="system.html">Bot ごとの統合案</a><a href="index.html">4案の比較</a>
+</footer>
+</main>
+<script>
+const today = [
+  ['GitHub のレビュー','review',265,133,610,97],
+  ['Gitea の再依頼','gitea',265,233,610,97],
+  ['承認待ち','approval',265,335,610,100],
+  ['相手待ち','waiting',265,654,610,98],
+  ['14時の予定','meeting',932,395,327,112]
+]
+const side = [
+  ['今日','today',9,123,210,44],
+  ['依頼と結果','requests',9,170,210,44],
+  ['メインチャット','main',9,296,210,65],
+  ['サービス連携','connect',9,666,210,49]
+]
+const back = ['今日に戻る','today',250,7,93,49]
+const source = ['前回の調査','history',278,447,579,99]
+const details = ['レビューを見る','review',277,214,579,99]
+const compose = [
+  ['依頼と結果','requests',891,11,124,43],
+  ['最近の依頼','requests',929,469,239,53],
+  ['別の仕事を頼む','dispatch',968,687,143,46]
+]
+const share = [
+  ['レビューに戻る','review',248,8,182,49],
+  ['キャンセル','review',1096,510,118,54]
+]
+const screens = {
+  today:['10:34　次の会議まで26分。レビュー、返信の候補、Bot の承認待ちと、午後の予定を確認します。',
+    today[0],['Slack の返信候補','slack',265,487,610,107],...today.slice(1)],
+  review:['PR のリンクを手がかりに、Slack の相談、14時の会議、前回の調査を一緒に読めます。',
+    ['共有内容を選ぶ','share',923,459,193,65],
+    source,['関連する予定','meeting',278,333,579,99],back],
+  gitea:['社内の Gitea から来た再依頼です。前回の指摘とその後の変更を確認します。',
+    back,['一覧に戻る','today',925,458,176,66]],
+  meeting:['次の会議の準備です。カレンダーから関連する未レビューの PR と過去の依頼をたどれます。',
+    details,source,back,['関連レビューへ','review',921,433,237,64]],
+  requests:['B の依頼一覧です。作業中の依頼と完了した結果が並び、当時の言葉から会話を開けます。',
+    ['12月18日の原文','history',264,462,938,119],
+    ['承認待ち','approval',264,265,938,101],
+    ['メインチャットへ','main',1002,4,247,58],
+    ['今の依頼','main',264,155,938,101]],
+  history:['元の会話から、今のレビューに戻れます。過去の提案と、現在の未レビュー状態を区別します。',
+    ['今のレビュー','review',362,430,549,75],
+    ['一覧に戻る','requests',259,72,183,52],
+    ['最新の会話へ','main',1059,72,154,52],compose[0]],
+  main:['いつもの相談は Bot ごとのメインチャットで続けられます。別の仕事はワーカーに直接渡せます。',
+    ...compose],
+  dispatch:['会話の下書きを残して、別の作業先へ新しい依頼を書けます。この例は送信前までです。',
+    ['会話に戻る','main',585,587,119,51]],
+  share:['添付するのは PR 番号と件名です。会議の開始時刻も追加できます。Slack の本文は添えません。',
+    ['時刻も添える','time',287,332,535,95],
+    ['件名だけで下書き','limited',897,506,180,63],...share],
+  time:['開始時刻を追加しました。参加者、会議リンク、Slack の本文、コードの差分は含めません。',
+    ['下書きに追加','draft',897,506,180,63],
+    ['時刻を外す','share',287,332,535,95],...share],
+  limited:['件名から相談を始める下書きです。Bot が応答中でも編集する想定です。送信は行いません。',
+    ['共有内容を変更','share',1050,601,145,47],...compose],
+  draft:['14時の予定を考慮した相談の下書きです。「今日」や「依頼と結果」を見てからでも戻れます。',
+    ['共有内容を変更','time',1050,601,145,47],...compose],
+  slack:['自分宛てのメンションがあり、このスレッドにまだ返信がない例です。別の場所で返していれば候補から外せます。',
+    ['返信不要にする','dismiss',924,389,156,66],back],
+  dismiss:['この投稿だけを候補から外しました。Slack の既読や投稿には影響しません。取り消せます。',
+    ['元に戻す','undo',750,510,108,60],...today],
+  waiting:['相手からの返事を待つ投稿を自分で追跡できます。自動で催促を送ることはありません。',
+    back,['一覧に戻る','today',924,389,175,66]],
+  approval:['Manta の実行許可も自分の番です。ここでは対象とコマンドの確認までを試せます。',
+    ['依頼と結果に戻る','requests',270,630,226,70],back],
+  connect:['対象のリポジトリ、カレンダー、チャンネルを絞ります。外部データの読み取りと Bot への共有を分けます。',
+    ['今日に戻る','today',1082,7,165,49],['取得失敗の例','stale']],
+  stale:['Slack の更新に失敗した例です。未返信がないとは判断せず、最後に確認できた時刻を表示します。',
+    ['接続を確認','excluded',269,458,608,126],['通常時に戻る','today']],
+  excluded:['Slack だけを再確認します。このデモでは次の画面で接続が回復し、返信候補が表示されます。',
+    ['もう一度確認','today',975,649,190,65],['失敗時の一覧','stale',1082,7,165,49]]
+}
+const samples = [
+  ['今日','today'],['依頼と結果','requests'],['メインチャット','main'],['連携の範囲','connect'],
+  ['Slack 取得失敗の例','stale'],['最初から','reset']
+]
+function view(hash) {
+  const [route,...flags] = hash.split('/')
+  const mode = Object.hasOwn(screens,route) ? route : 'today'
+  const draft = ['draft','limited'].find(x=>x===mode || flags.includes(x))
+  const hidden = mode==='dismiss' || flags.includes('dismiss')
+  const screen = mode==='main' && draft ? draft : mode==='today' && hidden ? 'dismiss' : mode
+  const [caption,...actions] = screens[screen]
+  function target(goal) {
+    if (goal==='reset') return '#today'
+    if (goal.startsWith('system.html')) return goal
+    const next = goal==='undo' ? 'today' : goal
+    const carry = []
+    if (hidden && goal!=='undo' && goal!=='dismiss') carry.push('dismiss')
+    if (draft && !['draft','limited'].includes(next)) carry.push(draft)
+    return '#' + [next,...carry].join('/')
+  }
+  const offline = ['excluded','stale'].includes(screen)
+  const sidebar = side.map(([label,goal,...area])=>[
+    label, offline && goal==='connect' ? 'excluded' : offline && goal==='today' ? 'stale' : goal,...area
+  ])
+  return {screen,caption,actions,sidebar:screen==='dispatch'?[]:sidebar,target,draft}
+}
+const stage = document.getElementById('stage')
+const nav = document.querySelector('nav')
+const routes = document.querySelector('.routes')
+function show() {
+  const {screen,caption,actions,sidebar,target,draft} = view(location.hash.slice(1))
+  document.getElementById('caption').textContent = caption
+  const image = stage.querySelector('img')
+  image.src = (screen==='dispatch' ? draft || 'main' : screen) + '.png'
+  image.alt = caption
+  nav.replaceChildren()
+  routes.replaceChildren()
+  stage.replaceChildren(image)
+  if (screen==='dispatch') {
+    const sheet = document.createElement('div')
+    sheet.className = 'sheet'
+    const preview = document.createElement('img')
+    preview.src = 'dispatch.png'
+    preview.alt = 'ワーカーに依頼。二つの作業先が選ばれ、チャットとは別の依頼文が入っています。'
+    sheet.append(preview)
+    stage.append(sheet)
+  }
+  function link([label,goal]) {
+    const a = document.createElement('a')
+    a.href = target(goal)
+    a.textContent = label
+    return a
+  }
+  for (const action of actions.slice(0,3)) nav.append(link(action))
+  for (const sample of samples) {
+    const item = link(sample)
+    if (sample[1]!=='reset' && view(item.hash.slice(1)).screen===screen) item.setAttribute('aria-current','page')
+    routes.append(item)
+  }
+  for (const action of [...actions,...sidebar]) {
+    const [label,goal,x,y,w,h] = action
+    if (x===undefined) continue
+    const a = link(action)
+    if (a.hash && a.pathname===location.pathname && view(a.hash.slice(1)).screen===screen) continue
+    a.replaceChildren()
+    a.setAttribute('aria-label',label)
+    a.title = label
+    Object.assign(a.style,{left:x/12.8+'%',top:y/8.2+'%',width:w/12.8+'%',height:h/8.2+'%'})
+    stage.append(a)
+  }
+  if (document.activeElement===document.body && location.hash) nav.firstElementChild.focus({preventScroll:true})
+}
+document.querySelector('input').onchange = event => stage.classList.toggle('marked',event.target.checked)
+window.addEventListener('hashchange', show)
+document.addEventListener('keydown', event => {
+  const {screen,target} = view(location.hash.slice(1))
+  if (event.key==='Escape' && screen==='dispatch') location.hash = target('main')
+})
+show()
+</script>
+</html>

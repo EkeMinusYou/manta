@@ -22,8 +22,28 @@ work|ndb6f0d62acdf4495847430a6ea4c88d3
 answered-updates|nd0ecd6860e4e449494ab5cede13124c8
 answered-note|nb4ef6fc9d8fe419fab49a935db5ad514
 answered-original|ne18838fba9724fb2a8b6ab2ee18791ee
+today|n2579a1f254a24f0bbfeab5ea4675c1f7
+dispatch|n1259fd5747ee4ee8af49e8a8119b1df8
+gitea|nea72a6f5253d46d5a69dd1b000ea1e79
+meeting|nefe08f3536114a93afd2e8ee25f65f66
+review|n96827324b17b4f458f11cef09a9355d9
+history|nb7ede06938894e3d85becb93e45e5a2a
+main|n31d129b23e8c421f88f2769b6eb6d5bf
+requests|nce701bc612d9495a96ef0ed77ade0586
+dismiss|n13a85c97722d41f7a5a26ec794ffc13c
+draft|n3acae9077d3b4747b7679bb3197419c7
+limited|n6e20fe9920ab46ce8c6d192d6931b635
+stale|n5629f12786594f1b894fc8f0fa728eb3
+share|n15324cfd13dc416bb8a8eb46e1aebec5
+slack|naa75794caa2d446d94231e4ac04e4235
+time|nc0de5abeb74c4833add0660ee99e476c
+waiting|na38dd4ab9d434fe7b55e4730e0b224c1
+approval|nb025856e211342a1be61a367d4f8681b
+connect|nffc31c0cd586429cae1d779f5aac31bb
+excluded|nc40ab39fc9bf45b8ae835379cc2a50f2
 FRAMES
 cp scripts/interaction.html "$out/system.html"
+cp scripts/workday.html "$out/workday.html"
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="ja">
@@ -110,7 +130,7 @@ small{color:#496167}
 <figcaption>理由だけならこの場で確認できる。経緯を確かめるときは原文へ、今の設定を確かめるときは仕事のノートへ移動する。</figcaption>
 <div class="links"><a href="#D">理由を閉じる</a><a href="#A">会話で読む</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
 </figure>
-<p><a href="system.html">メインの会話を残した統合案を試す →</a></p>
+<p><a href="workday.html">今日の仕事・依頼と結果・メインチャットを試す →</a>　<a href="system.html">Bot ごとの統合案を見る</a></p>
 <small>LazyPencil の比較用デモです。左右キーで案を切り替え、画像の下のリンクで移動できます。承認や送信は動作しません。</small>
 </main>
 <script>
