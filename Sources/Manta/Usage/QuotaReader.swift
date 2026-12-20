@@ -91,6 +91,9 @@ enum QuotaReader {
     let pipe = Pipe()
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
+    if process.arguments == ["--help"] {
+      process.standardError = pipe
+    }
     let deadline = DispatchTime.now() + .seconds(timeout)
     return try withProcess(process) { terminated in
       var buffer = Data()
