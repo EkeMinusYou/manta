@@ -1,5 +1,23 @@
 import Foundation
 
+extension OutlineEntry {
+  func linkedJobs(_ jobs: [Job], approvals: [Approval]) -> [Job] {
+    func matches(_ job: Job) -> Bool {
+      guard let origin = job.originMessageID else { return false }
+      return origin == id || origin == responseID
+    }
+    let proposed = approvals.compactMap(\.proposal).filter(matches).map { job in
+      var proposed = job
+      proposed.status = "承認待ち"
+      return proposed
+    }
+    let linked = jobs.filter(matches)
+    return proposed + linked.filter { $0.status == "承認待ち" }
+      + linked.filter { $0.active && $0.status != "承認待ち" }
+      + linked.filter { !$0.active }
+  }
+}
+
 struct TimelineIndex {
   enum Scope: Hashable {
     case requests(Date?)

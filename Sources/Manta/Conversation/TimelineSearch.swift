@@ -192,7 +192,8 @@ struct TimelineSearch: View {
   }
 
   private func requestRow(_ entry: OutlineEntry) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 11) {
+    let jobs = entry.linkedJobs(store.jobs, approvals: store.approvals)
+    return HStack(alignment: .firstTextBaseline, spacing: 11) {
       Text(entry.date, format: .dateTime.hour().minute())
         .font(display.ui(13)).monospacedDigit().foregroundStyle(Color.mantaMuted)
         .frame(minWidth: 54, alignment: .leading)
@@ -203,6 +204,11 @@ struct TimelineSearch: View {
         }
       }
       .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+      if let first = jobs.first {
+        let label = jobs.count == 1 ? first.status : "\(first.status) ほか \(jobs.count - 1) 件"
+        Text(label).font(display.ui(13, .semibold)).foregroundStyle(first.statusColor(display.accent))
+          .fixedSize().help(jobs.map { $0.project.name + " · " + $0.status }.joined(separator: "\n"))
+      }
       Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.mantaMuted)
     }.padding(.horizontal, 9).padding(.vertical, 11).frame(minHeight: 53)
       .contentShape(Rectangle())

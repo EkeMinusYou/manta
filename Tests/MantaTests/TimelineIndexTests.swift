@@ -156,6 +156,27 @@ struct TimelineIndexTests {
     }
 
     @Test
+    func workLinksUseBothTheRequestAndItsActualResponse() throws {
+        let request = OutlineEntry(id: "question", date: .now, request: "検証", response: "了解", responseID: "answer")
+        let finished = Job(botID: "a", project: Project(path: "/work"), choice: Choice(),
+                           prompt: "Web", status: "完了", originMessageID: request.id)
+        var running = finished
+        running.id = "api"
+        running.status = "実行中"
+        running.originMessageID = request.responseID
+        var unrelated = finished
+        unrelated.id = "other"
+        unrelated.originMessageID = nil
+        let linked = request.linkedJobs([finished, unrelated, running], approvals: [])
+        #expect(linked.map(\.id) == [running.id, finished.id])
+        let proposal = Approval(botID: "a", detail: "確認", options: ["許可"], proposal: running)
+        let pending = request.linkedJobs([finished, unrelated], approvals: [proposal])
+        #expect(pending.map(\.status) == ["承認待ち", "完了"])
+        let pendingOnly = OutlineEntry(id: "other", date: .now, request: "検証", response: nil, responseID: nil)
+        #expect(pendingOnly.linkedJobs([unrelated, finished], approvals: [proposal]).isEmpty)
+    }
+
+    @Test
     func historyForADifferentBotHasItsOwnOutlineAndCursors() throws {
         try withHistory { history in
             let request = Message(id: "original", role: "user", text: "会話")

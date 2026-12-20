@@ -354,6 +354,14 @@ enum Preview {
       try archived.append(Message(date: date.addingTimeInterval(30), role: "assistant", text: answer))
     }
     let outline = try TimelineIndex(scope: .requests(nil), history: archived)
+    if case .request(let login) = outline.entries[1] {
+      archive.library.jobs = [
+        Job(botID: bot.id, project: projects[1], choice: choice, prompt: examples[2].3,
+            status: "実行中", originMessageID: outline.entries[0].id),
+        Job(botID: bot.id, project: projects[0], choice: choice, prompt: examples[1].3,
+            status: "承認待ち", originMessageID: login.responseID),
+      ]
+    }
     try render(TimelineSearch(saved: outline), archive, "outline", 620, 502)
     archive.reveal(outline.entries[1].id, from: outline)
     try render(ContentView(), archive, "outline-source", 860, 600, dark: true)
