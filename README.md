@@ -32,7 +32,7 @@ Git プロジェクトでワーカーを使うには Git と [Worktrunk](https:/
 | --- | --- |
 | [Codex](https://developers.openai.com/codex/app-server/) | 5時間・週間などの枠とクレジット残高。通常の枠がなく個人の支出上限がある場合は月間の使用率 |
 | [Claude Code](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent) | 会話や作業中に通知された枠。通知が届くまでは「会話時に更新」と表示 |
-| [Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/#checking-usage-from-your-shell) | モデルグループ別の5時間・週間などの枠。`agy usage --json` に対応したバージョンが必要 |
+| [Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/#checking-usage-from-your-shell) | モデルグループ別の5時間・週間などの枠。1.5.22 以降で Google アカウントのログインが必要。Gemini API キーでの利用は対象外 |
 | [OpenCode Go](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/usage-limits.ts) | OpenCode Console にログインしている Go プランの5時間・週間・月間の枠 |
 
 Claude Code 以外は Manta が手前にある間、約5分ごととリセット後に自動で確認します。右端の更新ボタンでも取得できます。取得に失敗したときは、期限内の値に「前回の値」と表示します。未取得の枠は 0% として扱いません。
