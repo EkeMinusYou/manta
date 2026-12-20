@@ -168,14 +168,10 @@ struct ConversationTimeline: View {
       switch message.role {
       case "user":
         VStack(alignment: .trailing, spacing: 4) {
-          Text(message.text)
-            .font(display.chatFont)
-            .foregroundStyle(display.textColor)
-            .lineSpacing(display.lineSpacing)
-            .textSelection(.enabled)
-            .padding(.horizontal, 18).padding(.vertical, 17)
-            .background(display.accent.bubble, in: RoundedRectangle(cornerRadius: 17))
-            .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
+          UserMessageBubble(text: message.text, isSource: store.sourceMessageID == message.id) {
+            position.scrollTo(id: message.id, anchor: .top)
+          }
+          .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
           if showsTime { timestamp(message.date) }
         }
         .padding(.leading, 55)
@@ -274,4 +270,43 @@ struct ConversationTimeline: View {
       .foregroundStyle(Color.mantaMuted)
   }
 
+}
+
+struct UserMessageBubble: View {
+  @Environment(\.display) private var display
+  @State private var expanded = false
+  let text: String
+  let isSource: Bool
+  let reveal: () -> Void
+
+  static func canFold(_ text: String) -> Bool {
+    let sample = text.prefix(1_401)
+    return sample.count > 1_400 || sample.lazy.filter(\.isNewline).prefix(15).count == 15
+  }
+
+  var body: some View {
+    let canFold = !isSource && Self.canFold(text)
+    VStack(alignment: .leading, spacing: 12) {
+      Text(text)
+        .font(display.chatFont)
+        .foregroundStyle(display.textColor)
+        .lineSpacing(display.lineSpacing)
+        .lineLimit(canFold && !expanded ? 8 : nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+      if canFold {
+        Button {
+          expanded.toggle()
+          reveal()
+        } label: {
+          Label(
+            expanded ? "折りたたむ" : "全文を表示",
+            systemImage: expanded ? "chevron.up" : "chevron.down")
+        }
+        .buttonStyle(.manta(.link))
+      }
+    }
+    .padding(.horizontal, 18).padding(.vertical, 17)
+    .background(display.accent.bubble, in: RoundedRectangle(cornerRadius: 17))
+  }
 }

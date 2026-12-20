@@ -184,6 +184,9 @@ enum Preview {
     ]
     try render(ContentView(), store, "long-paste", 1440, 900)
     try render(ContentView(), store, "long-paste-compact", 860, 600, dark: true)
+    try render(
+      UserMessageBubble(text: log.text, isSource: false, reveal: {}).background(Color.mantaSurface),
+      store, "folded-log", 568, 303)
     store.sourceMessageID = log.id
     try render(ContentView(), store, "long-source", 1440, 900)
     store.sourceMessageID = nil

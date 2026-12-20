@@ -5,6 +5,13 @@ import Testing
 
 @MainActor
 struct AppearanceTests {
+  @Test func longPastesCanFoldWhileNormalRequestsStayOpen() {
+    #expect(!UserMessageBubble.canFold("前回の文言でお願いします。"))
+    #expect(!UserMessageBubble.canFold(String(repeating: "確認", count: 180)))
+    #expect(UserMessageBubble.canFold(String(repeating: "log entry\n", count: 40)))
+    #expect(UserMessageBubble.canFold(String(repeating: "詳細", count: 900)))
+  }
+
   @Test func conversationSharesTheAvailableSpaceWithBothPanels() throws {
     let original = try JSONDecoder().decode(
       DisplayPreferences.self, from: Data(#"{"width":"standard"}"#.utf8))
