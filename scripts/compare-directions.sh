@@ -57,6 +57,17 @@ added|n7a3e0963273643ac9cd9148536e0361a
 quickadded|n0da8804ead534b16a1b62d85bc1c385d
 delivered|nf4226fe9fc2340dab264a28817bea46d
 finished|nacb2c719d1184bc19ef0d4a369acac3b
+schedule|nf2fa7e1bba054604a3cf7678a4ee3e0c
+weekly|n09c9a3f3ab884e9280bbfae753440889
+report|n5f99b7cfebdb44ef8fbaa86292387611
+materials|n3436c0d3ad614ee38a1732415d8c986d
+paused|nc37f567fcad041b1a6b40d9ee0bcf7f1
+yacho|n4a939164ba9340c688366fe7f1cc61ac
+mina|nda9b495073c34c2cb35ec4504566bb59
+sora|n5ecd239731924b5fbeb2a09de4753447
+runs|nfe0883612fa343f1bd4fb7a057f9fdce
+minaChat|n56c1c8c2241848c580831e447e10e329
+soraChat|nc84915b351914e8d9caf5625790058f5
 FRAMES
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
@@ -144,7 +155,7 @@ small{color:#496167}
 <figcaption>理由だけならこの場で確認できる。経緯を確かめるときは原文へ、今の設定を確かめるときは仕事のノートへ移動する。</figcaption>
 <div class="links"><a href="#D">理由を閉じる</a><a href="#A">会話で読む</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
 </figure>
-<p><a href="workday.html">今日の仕事・相談・依頼と結果を試す →</a>　<a href="system.html">Bot ごとの統合案を見る</a></p>
+<p><a href="workday.html">今日の仕事・チャット・依頼と結果・スケジュールを試す →</a>　<a href="system.html">Bot ごとの統合案を見る</a></p>
 <small>LazyPencil の比較用デモです。左右キーで案を切り替え、画像の下のリンクで移動できます。承認や送信は動作しません。</small>
 </main>
 <script>

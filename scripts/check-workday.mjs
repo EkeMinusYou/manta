@@ -20,6 +20,12 @@ assert.ok(boundary > 0)
 const {screens,samples,view} = runInNewContext(
   model.slice(0,boundary) + '\n({screens,samples,view})', {}, {timeout:2000}
 )
+for (const id of Object.keys(screens).filter(id=>id!=='dispatch')) {
+  const links = new Map(view(id).sidebar.map(([text,goal])=>[goal,text]))
+  assert.equal(links.get('start'),'チャット')
+  assert.equal(links.get('requests'),'依頼と結果')
+  assert.equal(links.get('schedule'),'スケジュール')
+}
 assert.deepEqual(Object.keys(assets).sort(),Object.keys(screens).sort())
 for (const [name,src] of Object.entries(assets)) {
   const prefix = 'data:image/png;base64,'
@@ -69,6 +75,12 @@ route('quick','start=general','requests','today=resume','quick','quickmemo',
 route('start','general','memo','permit','quickpermit','start=permit','quickpermit','quickadded',
   'requests=delivered','memo','quickmemo','memo','added','approval','today=finished')
 route('review','meeting','history','requests','history','review','share','time','draft',
-  'today','quick','quickmemo','main=draft','dispatch','main=draft','start=memo')
+  'today','quick','quickmemo','yacho','main=draft','dispatch','main=draft','start=memo')
 route('slack','dismiss','stale','excluded','retry=dismiss','undo=today','gitea','today')
+route('schedule','weekly','report','sora','soraChat','materials','meeting','schedule',
+  'paused','yacho','history','requests','runs','weekly','mina','minaChat','weekly')
+route('requests','weekly','report','runs','paused','schedule','materials','sora','report')
+route('review','share','limited','schedule','weekly','mina','minaChat','yacho','main=limited')
+route('quick','quickmemo','requests=recorded','runs','report','weekly','mina','minaChat',
+  'start=memo','permit','added','requests=delivered','runs','requests=delivered','start=added')
 console.log(seen.size,'screens and',pending.size,'route states checked')
