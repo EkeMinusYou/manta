@@ -113,7 +113,7 @@ struct ConversationComposer: View {
         .strokeBorder(focused ? display.accent.ink.opacity(0.65) : Color.mantaMuted.opacity(0.40))
     }
     .padding(.horizontal, store.focusedApproval == nil ? 32 : 28)
-    .padding(.bottom, store.focusedApproval == nil ? 24 : 18)
+    .padding(.bottom, store.focusedApproval == nil ? 12 : 18)
     .frame(maxWidth: layout.columnWidth)
     .fileImporter(
       isPresented: $importing, allowedContentTypes: [.folder], allowsMultipleSelection: true

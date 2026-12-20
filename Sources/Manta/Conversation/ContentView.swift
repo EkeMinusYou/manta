@@ -49,46 +49,53 @@ struct ContentView: View {
       let inspectorWidth: CGFloat = detail != nil && store.bot != nil ? (compact ? 304 : 340) : 0
       let layout = ConversationLayout(
         width: geometry.size.width - sidebarWidth - inspectorWidth, preference: display.width)
-      HStack(spacing: 0) {
-        if showSidebar {
-          sidebar.frame(width: sidebarWidth - 1)
-          Hairline(vertical: true)
-        }
-        VStack(spacing: 0) {
-          header(showSidebar: showSidebar, compact: compact)
-          Hairline()
-          if let bot = store.bot {
-            if bot.main.accountID.isEmpty && store.messages.isEmpty {
-              setup(bot)
-            } else {
-              ConversationTimeline(bot: bot) { jobID in
-                focusedJobID = jobID
-                detail = .work
-              }
-              .id(bot.id)
-              if let approval = store.focusedApproval {
-                ApprovalPanel(item: approval)
-                  .id(approval.id)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
-              if bot.main.accountID.isEmpty {
-                Button("会話用のアカウントを設定") { store.openSettings() }
-                  .buttonStyle(.manta(.primary)).padding(.bottom, 20)
+      let accounts = store.usageAccounts
+      VStack(spacing: 0) {
+        HStack(spacing: 0) {
+          if showSidebar {
+            sidebar.frame(width: sidebarWidth - 1)
+            Hairline(vertical: true)
+          }
+          VStack(spacing: 0) {
+            header(showSidebar: showSidebar, compact: compact)
+            Hairline()
+            if let bot = store.bot {
+              if bot.main.accountID.isEmpty && store.messages.isEmpty {
+                setup(bot)
               } else {
-                ConversationComposer(bot: bot)
+                ConversationTimeline(bot: bot) { jobID in
+                  focusedJobID = jobID
+                  detail = .work
+                }
+                .id(bot.id)
+                if let approval = store.focusedApproval {
+                  ApprovalPanel(item: approval)
+                    .id(approval.id)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if bot.main.accountID.isEmpty {
+                  Button("会話用のアカウントを設定") { store.openSettings() }
+                    .buttonStyle(.manta(.primary)).padding(.bottom, 20)
+                } else {
+                  ConversationComposer(bot: bot)
+                }
               }
+            } else {
+              setup(nil)
             }
-          } else {
-            setup(nil)
+          }
+          .frame(maxWidth: .infinity)
+          .environment(\.conversationLayout, layout)
+          .background(Color.mantaSurface)
+          if let detail, let bot = store.bot {
+            Hairline(vertical: true)
+            detailPanel(detail, bot)
+              .frame(width: inspectorWidth - 1)
           }
         }
-        .frame(maxWidth: .infinity)
-        .environment(\.conversationLayout, layout)
-        .background(Color.mantaSurface)
-        if let detail, let bot = store.bot {
-          Hairline(vertical: true)
-          detailPanel(detail, bot)
-            .frame(width: inspectorWidth - 1)
+        if !accounts.isEmpty {
+          UsageBar(usage: store.usage, accounts: accounts)
+            .id(store.selected)
         }
       }
     }

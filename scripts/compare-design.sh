@@ -48,7 +48,9 @@ while IFS='|' read -r name node title; do
   native="$out/$name-swift.png"
   lazypencil render design.pen --node "$node" -o "$reference" >/dev/null
   if [[ $name == memory || $name == schedules ]]; then
-    magick "$previews/$name.png" -gravity east -crop 340x820+0+0 +repage "$native"
+    magick "$previews/$name.png" -gravity northeast -crop 340x820+0+0 +repage "$native"
+  elif [[ $name == usage-large ]]; then
+    magick "$previews/$name.png" -gravity south -crop 860x36+0+0 +repage "$native"
   else
     cp "$previews/$name.png" "$native"
   fi
@@ -84,6 +86,11 @@ while IFS='|' read -r name node title; do
 HTML
 done <<'FRAMES'
 conversation|n06e22714dbad45e888c8b3a1c3342ff7|会話と並行作業
+wide-usage|n80d86f2944fe430ba03f92fe42e6b8bf|広い画面と使用量
+usage-detail|n0fa48e6bd56f4f01b9380f510361d699|使用量の内訳
+usage-groups|n99cbd41d8adb4198bf2551b2d9b973e4|モデル別の内訳
+usage-large|nb469c5fb52eb4d60acecd139e31968c8|最小幅での使用量
+folded-log|nb5a781a0f2804542a442924f9242f121|長い貼り付け
 settings|n2971ba6caf2d49238493b8e15164c2a5|Bot の設定
 accounts|n3c64c34c0215406f9ed8938e568b5283|アカウント
 projects|n21e538f18dd34ec48236c4ff77a94a15|プロジェクト

@@ -37,6 +37,20 @@ enum Preview {
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
       ], accounts: [personal, work], projects: projects)
     store.selected = bot.id
+    let now = Date()
+    let sampleTokens = UsageTokens(
+      input: 2_840, output: 310, cacheRead: 1_024, contextUsed: 3_150, contextLimit: 128_000)
+    let limits = [
+      UsageWindow(
+        id: "short", label: "5時間", usedPercent: 32, resetsAt: now.addingTimeInterval(12_000)),
+      UsageWindow(
+        id: "week", label: "週間", usedPercent: 18, resetsAt: now.addingTimeInterval(240_000)),
+    ]
+    store.usage.receive(
+      UsageReading(windows: limits, plan: "pro", tokens: sampleTokens), accountID: personal.id,
+      botID: bot.id, jobID: nil)
+    try render(
+      UsageDetails(usage: store.usage, accountID: personal.id), store, "usage-detail", 400, 452)
     try render(NewBotView(), store, "new-bot", 500, 390)
     try render(NewBotView(name: "ヤッチョ", accountID: personal.id), store, "new-bot-filled", 500, 390)
     try render(
@@ -167,6 +181,8 @@ enum Preview {
     try render(ContentView(), store, "wide-message", 1920, 1080, dark: true)
     try render(ContentView(), store, "wide-monitor", 2980, 2110, dark: true)
     try render(ContentView(), store, "compact-message", 860, 600)
+    try usageVariants(
+      store, bot: bot, personal: personal, work: work, limits: limits, tokens: sampleTokens)
     var fixed = DisplayPreferences()
     fixed.width = .narrow
     store.setAppearance(fixed)
@@ -221,7 +237,7 @@ enum Preview {
     try render(ProjectChooser(add: {}, done: {}), store, "picker", 360, 346)
     store.draft = ""
     store.selectedProjects = []
-    try render(ContentView(detail: .memory), store, "memory", 1280, 820)
+    try render(ContentView(detail: .memory), store, "memory", 1280, 856)
     try render(ContentView(detail: .memory), store, "memory-compact", 860, 600, dark: true)
     try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 285)
     try render(
@@ -326,6 +342,71 @@ enum Preview {
     try render(TimelineSearch(lookup: .init("変更点", in: store)), store, "search-long", 520, 440)
   }
 
+  static func usageVariants(
+    _ store: Store, bot: Bot, personal: Account, work: Account,
+    limits: [UsageWindow], tokens: UsageTokens
+  ) throws {
+    let saved = store.library
+    defer {
+      store.library = saved
+      store.setAppearance(DisplayPreferences())
+    }
+    let agy = Account(provider: .agy, name: "work")
+    let go = Account(provider: .go, name: "team")
+    store.library.accounts += [agy, go]
+    store.library.bots[0].allowed = [agy.id]
+    store.library.bots[0].main.accountID = agy.id
+    let groups = ["Gemini models", "Claude and GPT models"].flatMap { title in
+      limits.enumerated().map { index, value in
+        UsageWindow(
+          id: title + value.id, label: value.label, group: title,
+          usedPercent: title.hasPrefix("Gemini") ? value.usedPercent : [61, 23][index],
+          resetsAt: value.resetsAt)
+      }
+    }
+    var acpTokens = tokens
+    acpTokens.cacheRead = nil
+    store.usage.receive(
+      UsageReading(windows: groups, tokens: acpTokens), accountID: agy.id, botID: bot.id, jobID: nil
+    )
+    try render(ContentView(), store, "wide-usage", 1920, 1080, dark: true)
+    try render(ContentView(), store, "usage-compact", 860, 600)
+    try render(
+      UsageDetails(usage: store.usage, accountID: agy.id), store, "usage-groups", 400, 456,
+      dark: true)
+    store.library.bots[0].allowed = [work.id, agy.id, go.id, personal.id]
+    store.library.bots[0].worker.accountID = personal.id
+    store.usage.receive(
+      UsageReading(windows: [
+        UsageWindow(id: "hour", label: "5時間", usedPercent: 0),
+        UsageWindow(id: "week", label: "週間", usedPercent: 88.5),
+        UsageWindow(id: "month", label: "月間", usedPercent: 100, limited: true),
+      ]), accountID: go.id, botID: bot.id, jobID: nil)
+    try render(ContentView(), store, "usage-multiple", 1720, 960, dark: true)
+    try render(ContentView(), store, "usage-multiple-compact", 860, 600)
+    try render(UsageDetails(usage: store.usage, accountID: go.id), store, "usage-limits", 400, 332)
+    try render(
+      UsageDetails(usage: store.usage, accountID: work.id), store, "usage-claude", 400, 224)
+    var enlarged = DisplayPreferences()
+    enlarged.uiScale = 120
+    store.setAppearance(enlarged)
+    try render(ContentView(), store, "usage-large", 860, 600, dark: true)
+    if let ticket = store.usage.begin(agy.id, force: true) {
+      store.usage.finish(agy.id, ticket: ticket, result: .failure(MantaError("使用量を取得できませんでした。")))
+    }
+    try render(ContentView(), store, "usage-stale", 1280, 820)
+    try render(UsageDetails(usage: store.usage, accountID: agy.id), store, "usage-retry", 400, 456)
+    store.usage.clear(agy.id)
+    if let ticket = store.usage.begin(agy.id) {
+      try render(ContentView(), store, "usage-loading", 1280, 820)
+      store.usage.finish(
+        agy.id, ticket: ticket, result: .failure(MantaError("Antigravity のログインを確認してください。")))
+    }
+    store.setAppearance(DisplayPreferences())
+    try render(
+      UsageDetails(usage: store.usage, accountID: agy.id), store, "usage-unavailable", 400, 224)
+  }
+
   static func schedules(_ store: Store, bot: Bot, projects: [Project]) throws {
     let scheduler = store.scheduler
     let today = Calendar.current.startOfDay(for: Date())
@@ -359,7 +440,7 @@ enum Preview {
       Automation(
         botID: bot.id, name: "未対応の PR を確認", prompt: "未対応の PR をまとめて。", project: projects[1],
         recurrence: .weekdays, startsAt: tomorrow.addingTimeInterval(9 * 3600), enabled: false))
-    try render(ContentView(detail: .automation), store, "schedules", 1280, 820)
+    try render(ContentView(detail: .automation), store, "schedules", 1280, 856)
     try render(ContentView(detail: .automation), store, "schedules-compact", 860, 600, dark: true)
     try render(
       AutomationPanel(scheduler: scheduler, botID: bot.id, showingHistory: true).background(
