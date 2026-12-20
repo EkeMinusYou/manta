@@ -54,7 +54,7 @@ struct UsageReading: Equatable, Sendable {
       let data = dict(buckets[id])
       let name = str(data["limitName"])
       let group = id == "codex" ? nil : (name.isEmpty ? id : name)
-      return ["primary", "secondary"].compactMap { key in
+      let windows = ["primary", "secondary"].compactMap { key -> UsageWindow? in
         let value = dict(data[key])
         guard let used = number(value["usedPercent"]) else { return nil }
         let duration = number(value["windowDurationMins"]).flatMap { Int(exactly: $0) }
@@ -76,11 +76,29 @@ struct UsageReading: Equatable, Sendable {
           id: "\(id)/\(key)", label: label, group: group, usedPercent: min(100, used),
           resetsAt: timestamp(value["resetsAt"]), limited: used >= 100)
       }
+      let cap = dict(data["individualLimit"])
+      guard windows.isEmpty, str(cap["limit"]).lowercased() != "unlimited",
+        let remaining = number(cap["remainingPercent"]), remaining <= 100
+      else { return windows }
+      return [
+        UsageWindow(
+          id: "\(id)/individual", label: "月間", group: group, usedPercent: 100 - remaining,
+          resetsAt: timestamp(cap["resetsAt"]), limited: remaining == 0)
+      ]
     }
     let base = (buckets["codex"] as? WireObject) ?? primary
     let plan = base["planType"] as? String ?? data["planType"] as? String
     let credits = dict(base["credits"])
-    let balance = credits["unlimited"] as? Bool == true ? "無制限" : credits["balance"] as? String
+    let balance: String?
+    if credits["unlimited"] as? Bool == true {
+      balance = "無制限"
+    } else if credits["hasCredits"] as? Bool != false, let amount = credits["balance"] as? String,
+      let value = Double(amount), value.isFinite, value >= 0
+    {
+      balance = amount
+    } else {
+      balance = nil
+    }
     return UsageReading(windows: windows, plan: plan, credits: balance)
   }
 }

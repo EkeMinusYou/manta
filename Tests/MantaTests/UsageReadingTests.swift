@@ -40,4 +40,27 @@ struct UsageReadingTests {
     #expect(window?.usedPercent == 23)
     #expect(window?.resetsAt == nil)
   }
+
+  @Test func codexHandlesSpendOnlyPlansWithoutInventingAUsageRateForUnlimitedPlans() throws {
+    let cap: WireObject = ["remainingPercent": 72, "resetsAt": 1_900_000_000, "limit": "50"]
+    let reading = UsageReading.codex(["rateLimits": ["individualLimit": cap]])
+    let window = try #require(reading.windows.first)
+    #expect(window.usedPercent == 28)
+    #expect(window.label == "月間")
+    #expect(window.resetsAt == Date(timeIntervalSince1970: 1_900_000_000))
+    let withoutCap = UsageReading.codex([
+      "rateLimits": [
+        "individualLimit": ["remainingPercent": 100, "limit": "unlimited"],
+        "credits": ["hasCredits": false, "balance": "0.00"],
+      ]
+    ])
+    #expect(withoutCap.windows.isEmpty)
+    #expect(withoutCap.credits == nil)
+    let regular = UsageReading.codex([
+      "rateLimits": [
+        "individualLimit": cap, "primary": ["usedPercent": 5, "windowDurationMins": 300],
+      ]
+    ])
+    #expect(regular.windows.map(\.label) == ["5時間"])
+  }
 }
