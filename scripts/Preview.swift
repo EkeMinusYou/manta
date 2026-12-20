@@ -142,6 +142,52 @@ enum Preview {
       text: "API のテストは **すべて通りました**。\nいま Web 側で、入力し直したときの表示を確認しています。")
     for message in [request, reply, report] { try history.append(message) }
     store.messages = [request, reply, report]
+    try render(ContentView(), store, "wide-dark", 1920, 1080, dark: true)
+    let handoff = Message(
+      date: report.date.addingTimeInterval(120), role: "user",
+      text: """
+        次のリリースに向けて、ログイン画面の修正内容をサポートチームにも共有したい。前回の記録を踏まえて、確認できたことと今後の作業を分けて書いてください。
+
+        認証に失敗したときは、入力したメールアドレスが登録済みかどうかを第三者が判別できない表現に揃えます。モバイル版も同じ方針です。利用者が再入力するときに迷わないように、エラー文の直後にパスワード再設定へのリンクが必要かも検討してください。
+
+        Web ではキーボードだけでフォームに戻れること、画面を拡大しても入力欄とボタンが重ならないこと、同じエラーが続いてもメッセージが重複しないことを確認してください。API はエラー応答の形式を変えず、文言の変更だけで対応できるかを調べてください。
+        """)
+    store.messages += [
+      handoff,
+      Message(
+        date: handoff.date.addingTimeInterval(60), role: "assistant",
+        text: """
+          ## サポートチームへの共有案
+          ログインできない場合は、メールアドレスとパスワードの両方を確認するよう案内します。どちらが間違っているかは表示しません。
+
+          - **確認済み**　Web と API のエラー文を統一しました。API の応答形式は変わりません。
+          - **確認中**　再入力時のフォーカスと拡大時の表示、モバイル版の文言を確認しています。
+          """),
+    ]
+    try render(ContentView(), store, "wide-message", 1920, 1080, dark: true)
+    try render(ContentView(), store, "wide-monitor", 2980, 2110, dark: true)
+    try render(ContentView(), store, "compact-message", 860, 600)
+    var fixed = DisplayPreferences()
+    fixed.width = .narrow
+    store.setAppearance(fixed)
+    try render(ContentView(), store, "narrow-column", 1920, 1080, dark: true)
+    store.setAppearance(DisplayPreferences())
+    let log = Message(
+      role: "user",
+      text: "次の検証ログを見て、修正が必要なところを教えてください。\n"
+        + (1...95).map { index in
+          "case \(index)   LoginForm — エラー時の再入力とパスワード再設定リンクを確認"
+        }.joined(separator: "\n"))
+    store.messages += [
+      log,
+      Message(role: "assistant", text: "確認しました。再入力時のフォーカスを修正し、リンクの位置はそのままにします。"),
+    ]
+    try render(ContentView(), store, "long-paste", 1440, 900)
+    try render(ContentView(), store, "long-paste-compact", 860, 600, dark: true)
+    store.sourceMessageID = log.id
+    try render(ContentView(), store, "long-source", 1440, 900)
+    store.sourceMessageID = nil
+    store.messages = [request, reply, report]
     let web = Job(
       botID: bot.id, project: projects[0], choice: choice, prompt: "Web のエラー表示を修正", status: "実行中",
       startedAt: Date().addingTimeInterval(-378),
@@ -192,6 +238,7 @@ enum Preview {
     ]
     store.library.jobs[0].status = "承認待ち"
     try render(ContentView(), store, "approval", 1280, 820)
+    try render(ContentView(), store, "wide-approval", 1920, 1080, dark: true)
     try render(ContentView(), store, "approval-compact", 860, 600, dark: true)
     try render(
       VStack(spacing: 0) {

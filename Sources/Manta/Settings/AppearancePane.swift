@@ -128,7 +128,7 @@ struct AppearancePane: View {
         Spacer()
         Segments(
           label: "読み幅", selection: value.width,
-          items: [(.standard, "標準"), (.wide, "広い"), (.full, "全幅")]
+          items: [(.narrow, "狭い"), (.standard, "自動"), (.wide, "広い"), (.full, "全幅")]
         )
         .frame(width: 388)
       }.padding(.top, 4)

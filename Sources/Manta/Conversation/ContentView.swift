@@ -45,9 +45,13 @@ struct ContentView: View {
     GeometryReader { geometry in
       let compact = geometry.size.width < CGFloat(display.sidebarWidth) + 840
       let showSidebar = sidebarVisible && !(compact && detail != nil)
+      let sidebarWidth = showSidebar ? CGFloat(display.sidebarWidth) : 0
+      let inspectorWidth: CGFloat = detail != nil && store.bot != nil ? (compact ? 304 : 340) : 0
+      let layout = ConversationLayout(
+        width: geometry.size.width - sidebarWidth - inspectorWidth, preference: display.width)
       HStack(spacing: 0) {
         if showSidebar {
-          sidebar.frame(width: CGFloat(display.sidebarWidth) - 1)
+          sidebar.frame(width: sidebarWidth - 1)
           Hairline(vertical: true)
         }
         VStack(spacing: 0) {
@@ -79,11 +83,12 @@ struct ContentView: View {
           }
         }
         .frame(maxWidth: .infinity)
+        .environment(\.conversationLayout, layout)
         .background(Color.mantaSurface)
         if let detail, let bot = store.bot {
           Hairline(vertical: true)
           detailPanel(detail, bot)
-            .frame(width: compact ? 303 : 339)
+            .frame(width: inspectorWidth - 1)
         }
       }
     }

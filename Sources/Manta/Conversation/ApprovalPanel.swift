@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ApprovalPanel: View {
   @Environment(\.display) private var display
+  @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
   let item: Approval
   @State private var details = false
@@ -87,7 +88,7 @@ struct ApprovalPanel: View {
     .padding(.horizontal, 18).padding(.vertical, 18.5)
     .background(Color.mantaCaution, in: RoundedRectangle(cornerRadius: 14))
     .padding(.horizontal, 28).padding(.top, 18).padding(.bottom, 22).frame(
-      maxWidth: display.columnWidth)
+      maxWidth: layout.columnWidth)
   }
 
   @ViewBuilder private var choices: some View {

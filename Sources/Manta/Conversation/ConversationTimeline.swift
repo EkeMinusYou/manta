@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct ConversationTimeline: View {
   @Environment(\.display) private var display
+  @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
   @State private var position = ScrollPosition(idType: String.self)
   @State private var pinnedToBottom = true
@@ -46,7 +47,7 @@ struct ConversationTimeline: View {
           let newDay =
             previous.map { !Calendar.current.isDate($0, inSameDayAs: message.date) } ?? true
           let pause = previous.map { message.date.timeIntervalSince($0) >= 300 } ?? false
-          VStack(spacing: 22) {
+          VStack(spacing: min(18, display.messageSpacing)) {
             if newDay || pause {
               HStack(spacing: 6) {
                 if Calendar.current.isDateInToday(message.date) {
@@ -87,11 +88,16 @@ struct ConversationTimeline: View {
       .scrollTargetLayout()
       .padding(.horizontal, 31)
       .padding(.vertical, 24)
-      .frame(maxWidth: display.columnWidth)
+      .frame(maxWidth: layout.columnWidth)
       .frame(maxWidth: .infinity)
     }
     .scrollPosition($position)
     .defaultScrollAnchor(store.sourceMessageID == nil ? .bottom : .top, for: .initialOffset)
+    .defaultScrollAnchor(
+      pinnedToBottom && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
+    .onAppear {
+      if store.sourceMessageID == nil { position.scrollTo(edge: .bottom) }
+    }
     .onScrollGeometryChange(for: Bool.self) { geometry in
       geometry.visibleRect.maxY + 120 >= geometry.contentSize.height
     } action: { _, nearBottom in
@@ -169,9 +175,7 @@ struct ConversationTimeline: View {
             .textSelection(.enabled)
             .padding(.horizontal, 18).padding(.vertical, 17)
             .background(display.accent.bubble, in: RoundedRectangle(cornerRadius: 17))
-            .frame(
-              maxWidth: display.width == .standard ? 466 : display.width == .wide ? 655 : .infinity,
-              alignment: .trailing)
+            .frame(maxWidth: layout.bubbleWidth, alignment: .trailing)
           if showsTime { timestamp(message.date) }
         }
         .padding(.leading, 55)

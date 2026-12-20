@@ -5,6 +5,31 @@ import Testing
 
 @MainActor
 struct AppearanceTests {
+  @Test func conversationSharesTheAvailableSpaceWithBothPanels() throws {
+    let original = try JSONDecoder().decode(
+      DisplayPreferences.self, from: Data(#"{"width":"standard"}"#.utf8))
+    let compact = ConversationLayout(width: 520, preference: original.width)
+    let inspector = ConversationLayout(width: 700, preference: original.width)
+    let desktop = ConversationLayout(width: 1680, preference: original.width)
+    let monitor = ConversationLayout(width: 2740, preference: original.width)
+    #expect(compact.columnWidth == 520)
+    #expect(compact.bubbleWidth < compact.columnWidth - 100)
+    #expect(inspector.columnWidth == 700)
+    #expect(inspector.bubbleWidth == 466)
+    #expect(desktop.columnWidth > 1400)
+    #expect(desktop.bubbleWidth > 1000)
+    #expect(monitor.columnWidth > 2200)
+    #expect(monitor.bubbleWidth > 1600)
+    #expect(monitor.bubbleWidth < monitor.columnWidth)
+    let choices = DisplayPreferences.Width.allCases.map {
+      ConversationLayout(width: 1680, preference: $0).columnWidth
+    }
+    #expect(choices.first == 790)
+    #expect(choices.last == 1680)
+    #expect(choices == choices.sorted())
+    #expect(Set(choices).count == choices.count)
+  }
+
   @Test func preferencesPersistAcrossBotsAndResetWithoutChangingTheirSettings() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

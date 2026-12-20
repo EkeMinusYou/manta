@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct ConversationComposer: View {
   @Environment(\.display) private var display
+  @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
   @State private var choosing = false
   @State private var importing = false
@@ -113,7 +114,7 @@ struct ConversationComposer: View {
     }
     .padding(.horizontal, store.focusedApproval == nil ? 32 : 28)
     .padding(.bottom, store.focusedApproval == nil ? 24 : 18)
-    .frame(maxWidth: display.columnWidth)
+    .frame(maxWidth: layout.columnWidth)
     .fileImporter(
       isPresented: $importing, allowedContentTypes: [.folder], allowsMultipleSelection: true
     ) { result in

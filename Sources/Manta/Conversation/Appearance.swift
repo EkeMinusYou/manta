@@ -2,6 +2,31 @@ import SwiftUI
 
 extension EnvironmentValues {
   @Entry var display = DisplayPreferences()
+  @Entry var conversationLayout = ConversationLayout(width: 700, preference: .standard)
+}
+
+struct ConversationLayout {
+  let columnWidth: CGFloat
+  let bubbleWidth: CGFloat
+
+  init(width: CGFloat, preference: DisplayPreferences.Width) {
+    let width = max(0, width)
+    let extra = max(0, width - 900)
+    switch preference {
+    case .narrow: columnWidth = min(790, width)
+    case .standard: columnWidth = width - (extra * 0.20).rounded()
+    case .wide: columnWidth = width - (extra * 0.08).rounded()
+    case .full: columnWidth = width
+    }
+    let content = max(0, columnWidth - 70)
+    let available = max(0, content - 55)
+    switch preference {
+    case .narrow: bubbleWidth = min(466, available)
+    case .standard: bubbleWidth = min(available, max(466, (content * 0.735).rounded()))
+    case .wide: bubbleWidth = min(available, max(655, (content * 0.85).rounded()))
+    case .full: bubbleWidth = available
+    }
+  }
 }
 
 extension Color {
@@ -119,20 +144,13 @@ extension DisplayPreferences {
   var messageSpacing: CGFloat {
     switch spacing {
     case .compact: 16
-    case .standard: 32
-    case .spacious: 44
+    case .standard: 24
+    case .spacious: 40
     }
   }
   var sidebarSelection: Color {
     sidebar == .standard && accent == .teal
       ? .pair(0xD0E9E5, 0x293939) : accent.ink.opacity(0.12)
-  }
-  var columnWidth: CGFloat {
-    switch width {
-    case .standard: 790
-    case .wide: 1000
-    case .full: .infinity
-    }
   }
 }
 

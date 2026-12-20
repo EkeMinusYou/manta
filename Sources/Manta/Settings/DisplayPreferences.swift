@@ -3,7 +3,7 @@ import Foundation
 struct DisplayPreferences: Codable, Equatable {
   enum Theme: String, Codable, CaseIterable { case system, light, dark }
   enum Accent: String, Codable, CaseIterable { case teal, blue, violet, rose, orange, slate }
-  enum Width: String, Codable, CaseIterable { case standard, wide, full }
+  enum Width: String, Codable, CaseIterable { case narrow, standard, wide, full }
   enum Spacing: String, Codable, CaseIterable { case compact, standard, spacious }
   enum Sidebar: String, Codable, CaseIterable { case standard, tinted, translucent }
   enum Material: String, Codable, CaseIterable { case sidebar, window, menu, popover }
