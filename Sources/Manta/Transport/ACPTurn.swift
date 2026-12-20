@@ -16,6 +16,7 @@ final class ACPTurn {
     private let provider: Provider
     private var sessionID = ""
     private var receivingTurn = false
+    private var context: UsageTokens?
 
     init(wire: AgentWire, emit: @escaping (AgentEvent) -> Void, provider: Provider) {
         self.wire = wire
@@ -76,6 +77,9 @@ final class ACPTurn {
             "sessionId": sessionID, "prompt": [["type": "text", "text": prompt]]
         ], jsonRPC: true, timeout: nil, receive: receive)
         if str(result["stopReason"]) == "cancelled" { throw CancellationError() }
+        if let tokens = TurnMetrics.acpResult(dict(result["usage"]), context: context) {
+            emit(.usage(UsageReading(tokens: tokens)))
+        }
     }
 
     private func options(_ result: WireObject) -> [WireObject] {
@@ -126,6 +130,11 @@ final class ACPTurn {
         case "agent_message_chunk":
             let content = dict(update["content"])
             if str(content["type"]) == "text" { emit(.text(str(content["text"]))) }
+        case "usage_update":
+            guard dict(update["_meta"])["opencode/child-session"] == nil,
+                  let tokens = TurnMetrics.acpContext(update) else { return }
+            context = tokens
+            emit(.usage(UsageReading(tokens: tokens)))
         case "tool_call":
             emit(.tool("開始  " + str(update["title"])))
         case "tool_call_update":

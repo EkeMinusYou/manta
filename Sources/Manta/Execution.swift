@@ -147,7 +147,9 @@ extension Store {
           account: account, home: root, cwd: cwd, choice: choice, session: turn.session,
           prompt: prompt, executable: binary
         ) { event in
-          DispatchQueue.main.async { self.receive(event, key: key, nonce: turn.nonce) }
+          DispatchQueue.main.async {
+            self.receive(event, key: key, nonce: turn.nonce, account: account)
+          }
         }
       } catch { failure = error.localizedDescription }
       let result = failure
@@ -158,12 +160,17 @@ extension Store {
     }
   }
 
-  func receive(_ event: AgentEvent, key: String, nonce: String) {
+  func receive(_ event: AgentEvent, key: String, nonce: String, account: Account? = nil) {
     guard let turn = turns[key], turn.nonce == nonce, !turn.cancelled else {
       if case .approval(_, _, let reply) = event { reply(nil) }
       return
     }
     switch event {
+    case .usage(let reading):
+      guard let account, accounts.contains(account),
+        bots.first(where: { $0.id == turn.botID })?.allowed.contains(account.id) == true
+      else { return }
+      usage.receive(reading, accountID: account.id, botID: turn.botID, jobID: turn.jobID)
     case .session(let id):
       turns[key]?.session = id
       turns[key]?.activity = "応答を待っています…"

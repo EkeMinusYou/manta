@@ -4,6 +4,7 @@ final class CodexTurn {
     private let wire: AgentWire
     private let emit: (AgentEvent) -> Void
     private var threadID = ""
+    private var turnID: String?
     private var completion: WireObject?
     private var streamedItems: Set<String> = []
 
@@ -54,6 +55,15 @@ final class CodexTurn {
         }
         if let requestedThread = params["threadId"] as? String, requestedThread != threadID { return }
         switch method {
+        case "account/rateLimits/updated":
+            let usage = UsageReading.codex(params)
+            if !usage.windows.isEmpty { emit(.usage(usage)) }
+        case "thread/tokenUsage/updated":
+            guard params["threadId"] as? String == threadID,
+                  let turnID, params["turnId"] as? String == turnID else { return }
+            if let tokens = TurnMetrics.codex(dict(params["tokenUsage"])) {
+                emit(.usage(UsageReading(tokens: tokens)))
+            }
         case "turn/started":
             recordTurnID(str(dict(params["turn"])["id"]))
         case "item/agentMessage/delta":
@@ -80,6 +90,7 @@ final class CodexTurn {
 
     private func recordTurnID(_ turnID: String) {
         guard !turnID.isEmpty else { return }
+        self.turnID = turnID
         wire.cancelWith(["id": Int32.max, "method": "turn/interrupt", "params": ["threadId": threadID, "turnId": turnID]])
     }
 

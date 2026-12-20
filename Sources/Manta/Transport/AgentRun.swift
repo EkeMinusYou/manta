@@ -5,6 +5,7 @@ enum AgentEvent {
     case text(String)
     case tool(String)
     case session(String)
+    case usage(UsageReading)
     case approval(String, [String], (Int?) -> Void)
 }
 

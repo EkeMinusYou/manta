@@ -38,17 +38,23 @@ final class TransportTests: XCTestCase {
         case "$answer" in *'"decision":"accept"'*) ;; *) exit 3 ;; esac
         printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"saved","itemId":"text","delta":"金曜日"}}'
         printf '%s\n' '{"method":"item/completed","params":{"threadId":"saved","item":{"id":"text","type":"agentMessage","text":"金曜日"}}}'
+        printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":22,"windowDurationMins":300}}}}'
+        printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"saved","turnId":"previous","tokenUsage":{"last":{"inputTokens":900},"modelContextWindow":2000}}}'
+        printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"other","turnId":"turn","tokenUsage":{"last":{"inputTokens":776},"modelContextWindow":2000}}}'
+        printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"saved","turnId":"turn","tokenUsage":{"total":{"inputTokens":1990},"last":{"inputTokens":68,"outputTokens":11,"cachedInputTokens":42,"cacheWriteInputTokens":6,"totalTokens":79},"modelContextWindow":2000}}}'
         printf '%s\n' '{"method":"turn/completed","params":{"threadId":"saved","turn":{"status":"completed"}}}'
         """#]
         let wire = AgentWire(process: process)
         try process.run()
         defer { wire.close(); if process.isRunning { process.terminate() }; process.waitUntilExit() }
         var result = ""
+        var readings = [UsageReading]()
         var permissionCount = 0
         try CodexTurn(wire: wire) { event in
             switch event {
             case .text(let chunk): result += chunk
             case .session(let id): XCTAssertEqual(id, "saved")
+            case .usage(let usage): readings.append(usage)
             case .approval(_, let options, let answer):
                 permissionCount += 1
                 XCTAssertEqual(options, ["今回のみ許可", "拒否"])
@@ -59,6 +65,13 @@ final class TransportTests: XCTestCase {
         }.run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(), session: "saved", prompt: "Report day?")
         XCTAssertEqual(permissionCount, 1)
         XCTAssertEqual(result, "金曜日")
+        XCTAssertEqual(readings.count, 2)
+        XCTAssertEqual(readings.first?.windows, [
+            UsageWindow(id: "codex/primary", label: "5時間", usedPercent: 22)
+        ])
+        XCTAssertEqual(readings.last?.tokens, UsageTokens(
+            input: 68, output: 11, cacheRead: 42, cacheWrite: 6, contextUsed: 79, contextLimit: 2000
+        ))
     }
 
     func testClaudeTurnReturnsApprovalAndDoesNotRepeatStreamedText() throws {
@@ -74,12 +87,17 @@ final class TransportTests: XCTestCase {
         case "$answer" in *'"request_id":"ask"'*'"behavior":"deny"'*) ;; *) exit 2 ;; esac
         printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}}'
         printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Done"}]}}'
-        printf '%s\n' '{"type":"result","subtype":"success","session_id":"uuid"}'
+        printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0,"resetsAt":1900000001},"seven_day":{"utilization":0.25,"resetsAt":1900000002},"seven_day_opus":{"utilization":false}}}}'
+        printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_sonnet","resetsAt":1900000003}}'
+        printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"seven_day_opus","utilization":0.75}}'
+        printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}'
+        printf '%s\n' '{"type":"result","subtype":"success","session_id":"uuid","usage":{"input_tokens":31,"output_tokens":18,"cache_read_input_tokens":90,"cache_creation_input_tokens":null}}'
         """#]
         let wire = AgentWire(process: process)
         try process.run()
         defer { wire.close(); if process.isRunning { process.terminate() }; process.waitUntilExit() }
         var result = ""
+        var readings = [UsageReading]()
         try ClaudeTurn(wire: wire) { event in
             switch event {
             case .text(let chunk): result += chunk
@@ -87,10 +105,24 @@ final class TransportTests: XCTestCase {
                 XCTAssertTrue(prompt.contains("printf OK"))
                 answer(1)
             case .session(let id): XCTAssertEqual(id, "uuid")
+            case .usage(let usage): readings.append(usage)
             default: break
             }
         }.run(prompt: "Describe the command.")
         XCTAssertEqual(result, "Done")
+        XCTAssertEqual(readings.count, 4)
+        XCTAssertEqual(readings.first?.windows, [
+            UsageWindow(id: "claude/five_hour", label: "5時間", usedPercent: 0,
+                        resetsAt: Date(timeIntervalSince1970: 1_900_000_001)),
+            UsageWindow(id: "claude/seven_day", label: "週間", usedPercent: 25,
+                        resetsAt: Date(timeIntervalSince1970: 1_900_000_002)),
+        ])
+        let exhausted = try XCTUnwrap(readings.first(where: { $0.windows.first?.group == "Sonnet" })?.windows.first)
+        XCTAssertNil(exhausted.usedPercent)
+        XCTAssertTrue(exhausted.limited)
+        XCTAssertEqual(exhausted.resetsAt, Date(timeIntervalSince1970: 1_900_000_003))
+        XCTAssertEqual(readings.first(where: { $0.windows.first?.group == "Opus" })?.windows.first?.usedPercent, 75)
+        XCTAssertEqual(readings.last?.tokens, UsageTokens(input: 31, output: 18, cacheRead: 90))
     }
 
     func testOpenCodeRequiresGoModelConfirmationAndReturnsACPApproval() throws {
@@ -110,21 +142,31 @@ final class TransportTests: XCTestCase {
         IFS= read -r answer
         case "$answer" in *'"optionId":"deny"'*) ;; *) exit 4 ;; esac
         printf '%s\n' '{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Rejected"}}}}'
-        printf '%s\n' '{"id":4,"result":{"stopReason":"end_turn"}}'
+        printf '%s\n' '{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"usage_update","used":99,"size":100}}}'
+        printf '%s\n' '{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"usage_update","used":45,"size":100,"_meta":{"opencode/child-session":{"id":"child"}}}}}'
+        printf '%s\n' '{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"usage_update","used":false,"size":100}}}'
+        printf '%s\n' '{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"usage_update","used":73,"size":200}}}'
+        printf '%s\n' '{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":3,"totalTokens":73}}}'
         """#]
         let wire = AgentWire(process: process)
         try process.run()
         defer { wire.close(); if process.isRunning { process.terminate() }; process.waitUntilExit() }
         var result = ""
+        var readings = [UsageReading]()
         try ACPTurn(wire: wire, emit: { event in
             switch event {
             case .text(let chunk): result += chunk
             case .approval(_, let options, let answer):
                 XCTAssertEqual(options, ["Allow once", "Reject"])
                 answer(1)
+            case .usage(let usage): readings.append(usage)
             default: break
             }
         }, provider: .go).run(cwd: URL(fileURLWithPath: "/tmp"), choice: Choice(), session: "saved", prompt: "Read test file.")
         XCTAssertEqual(result, "Rejected")
+        XCTAssertEqual(readings, [
+            UsageReading(tokens: UsageTokens(contextUsed: 73, contextLimit: 200)),
+            UsageReading(tokens: UsageTokens(input: 70, output: 3, contextUsed: 73, contextLimit: 200)),
+        ])
     }
 }

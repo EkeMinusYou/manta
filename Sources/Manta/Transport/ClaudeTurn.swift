@@ -57,7 +57,13 @@ struct ClaudeTurn {
                     }
                 }
                 streamed = false
+            case "rate_limit_event":
+                let windows = TurnMetrics.claudeWindows(dict(message["rate_limit_info"]))
+                if !windows.isEmpty { emit(.usage(UsageReading(windows: windows))) }
             case "result":
+                if let tokens = TurnMetrics.claudeTokens(dict(message["usage"])) {
+                    emit(.usage(UsageReading(tokens: tokens)))
+                }
                 if message["is_error"] as? Bool == true || str(message["subtype"]).hasPrefix("error") {
                     let detail = (message["errors"] as? [String])?.joined(separator: "\n") ?? str(message["result"])
                     throw AgentFailure(message: detail.isEmpty ? "Claude Code の実行が失敗しました。" : detail)
