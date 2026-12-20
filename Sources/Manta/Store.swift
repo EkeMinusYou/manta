@@ -9,6 +9,7 @@ enum AppSheet: Identifiable {
 final class Store: ObservableObject {
   let home: URL
   let scheduler: Scheduler
+  let usage = UsageStore()
   let executable: (Provider) -> URL?
   @Published var library = Library()
   @Published private(set) var appearance = DisplayPreferences()
