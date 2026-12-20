@@ -430,6 +430,14 @@ enum Preview {
 
   static func dropdowns(_ store: Store, projects: [Project]) throws {
     defer { store.setAppearance(DisplayPreferences()) }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+    calendar.firstWeekday = 1
+    let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 15))!
+    let date = ScheduleDateDraft(date: start, calendar: calendar)
+    try render(
+      ScheduleDatePanel(draft: date, zone: "Asia/Tokyo", now: start.addingTimeInterval(-86400)) { _ in },
+      store, "menu-calendar", 336, 418)
     let accounts = store.accounts + [Account(provider: .agy, name: "work")]
     let entries = [DropdownOption("", "未設定")] + accounts.map(DropdownOption.account)
     try render(
@@ -459,6 +467,12 @@ enum Preview {
       ) { _ in }, store, "menu-projects", 354, 164, dark: true)
     custom.uiScale = 120
     store.setAppearance(custom)
+    var invalid = date
+    invalid.browse(1)
+    invalid.time = "25:10"
+    try render(
+      ScheduleDatePanel(draft: invalid, zone: "Asia/Tokyo", now: start) { _ in },
+      store, "menu-calendar-invalid", 336, 452, dark: true)
     let other = Project(path: "/Projects/previous/account/team/project/sources/manta-web")
     try render(
       DropdownList(

@@ -63,13 +63,7 @@ struct AutomationEditor: View {
               options: Recurrence.allCases.map { .init($0, $0.title) })
           }
           SettingsLine(title: "開始日時") {
-            HStack(spacing: 6) {
-              DatePicker("開始日時", selection: $value.startsAt).labelsHidden()
-                .environment(\.timeZone, value.calendar.timeZone).fixedSize()
-              Spacer(minLength: 0)
-              Text(value.timeZone).font(display.ui(12)).lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(Color.mantaMuted).help(value.timeZone)
-            }.frame(minHeight: 34)
+            ScheduleDateMenu(date: $value.startsAt, calendar: value.calendar, zone: value.timeZone)
           }
           if let date = changedTime ? value.firstRun : existing?.nextRunAt,
             value.recurrence != .once

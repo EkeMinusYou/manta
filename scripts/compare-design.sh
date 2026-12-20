@@ -107,6 +107,11 @@ memory|neda9bb3ab0814ac3a39bc909229d2195|人格と記憶
 edit-note|n0456f7246ca44959a8789a163edc6e14|記憶を編集
 schedules|nd1f706a45d874531b022811510fbe0c8|自動化
 edit-schedule|n08b0fd2dbec149c983a9945c4adc957a|予約を編集
+menu-accounts|naa8e12be6cc04c8d89d65f0ec6a7203c|アカウントの選択
+menu-permissions|nac3608fd69db4856a86365cd4ce40d2f|実行権限の選択
+menu-projects|nc66ebef444ac44c486a3d507e93892e8|予約の作業先
+menu-memory|nc0537b8a1a654d6ba6931d0a6bcf6e90|記憶の操作
+menu-calendar|n64bd26054cb04d0889768710ba6aad18|開始日時の選択
 approval-prompt|n371b746695fe4d1fb02050d438025b8f|承認と入力欄
 approval-short|n05914cd31fe244209ef931adb20496e4|最小幅の承認と入力欄
 search|n9df0429529fe4c788b52e10405dc0a22|履歴を検索
