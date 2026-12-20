@@ -1,8 +1,37 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 enum AgyKeychain {
   private static let lock = NSLock()
+
+  static func prepareForUsage(home: URL) throws {
+    try prepare(home: home, create: false)
+    let token = home.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+    let missing = WorkspaceError("Antigravity のログインを確認してください。")
+    if let values = try? token.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) {
+      guard values.isRegularFile == true, (values.fileSize ?? 0) > 0,
+        token.resolvingSymlinksInPath().path == token.standardizedFileURL.path
+      else { throw missing }
+      return
+    }
+    let path = home.appendingPathComponent("Library/Keychains/Manta.keychain-db")
+    var reference: SecKeychain?
+    guard SecKeychainOpen(path.path, &reference) == errSecSuccess, let reference else {
+      throw missing
+    }
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    let query: [CFString: Any] = [
+      kSecClass: kSecClassGenericPassword, kSecAttrService: "gemini",
+      kSecAttrAccount: "antigravity", kSecMatchSearchList: [reference],
+      kSecUseAuthenticationContext: context,
+    ]
+    guard SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess else {
+      throw missing
+    }
+  }
+
   static func prepare(home: URL, create: Bool) throws {
     try lock.withLock {
       let fm = FileManager.default

@@ -3,7 +3,8 @@ import SwiftUI
 @main
 struct MantaApp: App {
   @StateObject private var store = Store(
-    home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"))
+    home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"),
+    readUsage: { try QuotaReader.read($0, home: $1, executable: $2) })
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
 
   var body: some Scene {

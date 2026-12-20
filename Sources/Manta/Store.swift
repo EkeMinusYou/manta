@@ -10,6 +10,7 @@ final class Store: ObservableObject {
   let home: URL
   let scheduler: Scheduler
   let usage = UsageStore()
+  let readUsage: UsageReader?
   let executable: (Provider) -> URL?
   @Published var library = Library()
   @Published private(set) var appearance = DisplayPreferences()
@@ -69,8 +70,12 @@ final class Store: ObservableObject {
   var activity: String { turns[selected]?.activity ?? "" }
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
-  init(home: URL, executable: @escaping (Provider) -> URL? = Workspace.executable) {
+  init(
+    home: URL, readUsage: UsageReader? = nil,
+    executable: @escaping (Provider) -> URL? = Workspace.executable
+  ) {
     self.executable = executable
+    self.readUsage = readUsage
     self.home = home
     scheduler = Scheduler(home: home)
     do {
@@ -236,7 +241,9 @@ final class Store: ObservableObject {
 
   func login(_ account: Account) {
     guard accounts.contains(account) else { return }
-    attempt { try Workspace.login(account: account, home: home) }
+    if attempt({ try Workspace.login(account: account, home: home) }) {
+      usage.clear(account.id)
+    }
   }
 
   @discardableResult
