@@ -207,11 +207,10 @@ private struct ChoiceSettings: View {
       Text(title).font(display.ui(17, .bold))
         .accessibilityAddTraits(.isHeader).padding(.bottom, 9)
       SettingsLine(title: "アカウント") {
-        ChoiceMenu(label: title + "のアカウント", value: account?.label ?? fallback, selection: accountID)
-        {
-          Text(fallback).tag("")
-          ForEach(accounts) { Text($0.label).tag($0.id) }
-        }.disabled(accounts.isEmpty)
+        ChoiceMenu(
+          label: title + "のアカウント", selection: accountID,
+          options: [.init("", fallback)] + accounts.map(DropdownOption.account))
+          .disabled(accounts.isEmpty)
       }
       if worker, account == nil, let inherited {
         SettingsLine(title: "") {
@@ -229,19 +228,9 @@ private struct ChoiceSettings: View {
           .modifier(MantaField()).accessibilityLabel(title + "のモデル")
         }
         SettingsLine(title: "権限") {
-          let standard = defaultMode(account.provider)
           ChoiceMenu(
-            label: title + "の権限", value: choice.mode.isEmpty ? standard : label(choice.mode),
-            selection: $choice.mode
-          ) {
-            Text(standard).tag("")
-            ForEach(AgentRun.modes(account.provider), id: \.self) { mode in
-              Text(label(mode)).tag(mode)
-            }
-            if !choice.mode.isEmpty && !AgentRun.modes(account.provider).contains(choice.mode) {
-              Text(choice.mode).tag(choice.mode)
-            }
-          }
+            label: title + "の権限", selection: $choice.mode,
+            options: DropdownOption.permissions(for: account.provider, current: choice.mode))
         }
         if ["danger-full-access", "bypassPermissions"].contains(choice.mode) {
           Label("確認せずに作業先の外も変更できます。", systemImage: "exclamationmark.triangle")
@@ -251,25 +240,6 @@ private struct ChoiceSettings: View {
     }
   }
 
-  private func defaultMode(_ provider: Provider) -> String {
-    switch provider {
-    case .codex: "既定（作業フォルダ内で編集）"
-    case .claude: "既定（手動で承認）"
-    case .agy, .go: "エージェントの既定"
-    }
-  }
-  private func label(_ mode: String) -> String {
-    switch mode {
-    case "read-only": "読み取り専用"
-    case "workspace-write": "作業フォルダ内で編集"
-    case "danger-full-access", "bypassPermissions": "フルアクセス"
-    case "manual", "ask": "手動で承認"
-    case "auto": "自動"
-    case "plan": "計画のみ"
-    case "acceptEdits", "accept-edits": "編集を自動で許可"
-    default: mode
-    }
-  }
   private var accountID: Binding<String> {
     Binding(
       get: { account?.id ?? "" },
@@ -281,5 +251,33 @@ private struct ChoiceSettings: View {
           choice = Choice(accountID: value)
         }
       })
+  }
+}
+
+extension DropdownOption where Value == String {
+  static func permissions(for provider: Provider, current: String) -> [Self] {
+    let standard = switch provider {
+    case .codex: "既定（作業フォルダ内で編集）"
+    case .claude: "既定（手動で承認）"
+    case .agy, .go: "エージェントの既定"
+    }
+    var options = [Self("", standard, symbol: "checkmark.shield")]
+    var modes = AgentRun.modes(provider)
+    if !current.isEmpty && !modes.contains(current) { modes.append(current) }
+    for mode in modes {
+      let option: Self = switch mode {
+      case "read-only": .init(mode, "読み取り専用", symbol: "eye")
+      case "workspace-write": .init(mode, "作業フォルダ内で編集", symbol: "square.and.pencil")
+      case "danger-full-access", "bypassPermissions":
+        .init(mode, "フルアクセス", symbol: "exclamationmark.triangle", tone: .caution)
+      case "manual", "ask": .init(mode, "手動で承認", symbol: "hand.raised")
+      case "auto": .init(mode, "自動", symbol: "bolt")
+      case "plan": .init(mode, "計画のみ", symbol: "list.bullet")
+      case "acceptEdits", "accept-edits": .init(mode, "編集を自動で許可", symbol: "square.and.pencil")
+      default: .init(mode, mode, symbol: "gearshape")
+      }
+      options.append(option)
+    }
+    return options
   }
 }

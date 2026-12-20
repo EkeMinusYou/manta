@@ -58,9 +58,9 @@ struct AutomationEditor: View {
             .modifier(MantaField()).accessibilityLabel("予約名")
           }
           SettingsLine(title: "繰り返し") {
-            ChoiceMenu(label: "繰り返し", value: value.recurrence.title, selection: $value.recurrence) {
-              ForEach(Recurrence.allCases) { recurrence in Text(recurrence.title).tag(recurrence) }
-            }
+            ChoiceMenu(
+              label: "繰り返し", selection: $value.recurrence,
+              options: Recurrence.allCases.map { .init($0, $0.title) })
           }
           SettingsLine(title: "開始日時") {
             HStack(spacing: 6) {
@@ -116,16 +116,9 @@ struct AutomationEditor: View {
   private var project: some View {
     VStack(alignment: .leading, spacing: 6) {
       SettingsLine(title: "作業先") {
-        ChoiceMenu(label: "作業先", value: value.project?.name ?? "Bot の会話", selection: $value.project)
-        {
-          Text("Bot の会話").tag(Project?.none)
-          ForEach(store.projects(for: value.botID)) { project in
-            Text(project.name).tag(Optional(project))
-          }
-          if let project = value.project, missingProject {
-            Text("担当外 · " + project.name).tag(Optional(project))
-          }
-        }
+        ChoiceMenu(
+          label: "作業先", selection: $value.project,
+          options: DropdownOption.destinations(store.projects(for: value.botID), current: value.project))
       }
       if let project = value.project {
         Text(project.path).font(display.ui(12))
@@ -151,5 +144,18 @@ struct AutomationEditor: View {
         if scheduler.save(updated) { dismiss() }
       }.buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s").disabled(!valid)
     }.frame(height: 75).padding(.horizontal, 26)
+  }
+}
+
+extension DropdownOption where Value == Project? {
+  static func destinations(_ projects: [Project], current: Project?) -> [Self] {
+    var options = [Self(nil, "Bot の会話", symbol: "bubble.left.and.bubble.right")]
+    options += projects.map { Self($0, $0.name, symbol: "folder", detail: $0.path) }
+    if let current, !projects.contains(current) {
+      options.append(Self(
+        current, "担当外 · " + current.name, symbol: "folder.badge.questionmark",
+        detail: current.path, tone: .caution, enabled: false))
+    }
+    return options
   }
 }

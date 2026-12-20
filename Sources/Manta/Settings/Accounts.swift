@@ -42,11 +42,9 @@ struct NewBotView: View {
             adding = false
           }
         } else {
-          ChoiceMenu(label: "会話に使うアカウント", value: account?.label ?? "選んでください", selection: $accountID)
-          {
-            Text("選んでください").tag("")
-            ForEach(store.accounts) { Text($0.label).tag($0.id) }
-          }
+          ChoiceMenu(
+            label: "会話に使うアカウント", selection: $accountID,
+            options: [.init("", "選んでください")] + store.accounts.map(DropdownOption.account))
           HStack(spacing: 8) {
             Text("ワーカーも同じアカウントで開始します。あとから変更できます。")
               .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
@@ -183,9 +181,9 @@ struct RegisterAccount: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       SettingsLine(title: "エージェント") {
-        ChoiceMenu(label: "エージェント", value: provider.title, selection: $provider) {
-          ForEach(Provider.allCases) { Text($0.title).tag($0) }
-        }
+        ChoiceMenu(
+          label: "エージェント", selection: $provider,
+          options: Provider.allCases.map { .init($0, $0.title) })
       }
       SettingsLine(title: "識別名") {
         HStack(spacing: 10) {

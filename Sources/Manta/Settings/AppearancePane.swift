@@ -207,9 +207,9 @@ struct AppearancePane: View {
         }
       } else if display.sidebar == .translucent {
         SettingsLine(title: "マテリアル") {
-          ChoiceMenu(label: "マテリアル", value: display.material.title, selection: value.material) {
-            ForEach(DisplayPreferences.Material.allCases, id: \.self) { Text($0.title).tag($0) }
-          }
+          ChoiceMenu(
+            label: "マテリアル", selection: value.material,
+            options: DisplayPreferences.Material.allCases.map { .init($0, $0.title) })
         }
         if let materialNotice {
           Text(materialNotice).font(display.ui(13)).foregroundStyle(Color.mantaMuted)

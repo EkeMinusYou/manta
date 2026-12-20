@@ -136,30 +136,19 @@ struct FontChoice: View {
   let placeholder: String
   @Binding var name: String
   var monospaced = false
-  @State private var choosing = false
 
   var body: some View {
-    Button {
-      choosing = true
-    } label: {
-      FieldLabel(text: name.isEmpty ? placeholder : name)
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(label).accessibilityValue(name.isEmpty ? placeholder : name)
-    .popover(isPresented: $choosing) {
-      FontList(placeholder: placeholder, name: $name, monospaced: monospaced)
+    DropdownButton(label: label, value: name.isEmpty ? placeholder : name) { width in
+      FontList(placeholder: placeholder, name: $name, monospaced: monospaced, width: max(width, 315))
     }
   }
 }
 
 struct FontList: View {
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.display) private var display
   let placeholder: String
   @Binding var name: String
   let monospaced: Bool
-  @State private var query = ""
-  @FocusState private var focused: Bool
+  var width: CGFloat = 315
 
   private static let families = NSFontManager.shared.availableFontFamilies
     .filter { !$0.hasPrefix(".") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -167,51 +156,14 @@ struct FontList: View {
     NSFontManager.shared.font(withFamily: $0, traits: [], weight: 5, size: 13)?.isFixedPitch == true
   }
 
-  private var choices: [String] {
-    let names = monospaced ? Self.fixed : Self.families
-    return query.isEmpty ? names : names.filter { $0.localizedCaseInsensitiveContains(query) }
-  }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      TextField("フォントを検索", text: $query)
-        .textFieldStyle(.plain).fieldBorder(focused: focused).focused($focused)
-        .onSubmit { if let first = choices.first { choose(first) } }
-      let options = choices
-      row("")
-      Hairline()
-      ScrollView {
-        LazyVStack(spacing: 1) {
-          ForEach(options, id: \.self) { row($0) }
-          if options.isEmpty { Text("該当するフォントがありません。").foregroundStyle(Color.mantaMuted) }
-        }
-      }
-    }.padding(14).frame(width: 315, height: 335)
-      .background(Color.mantaSurface).onAppear { focused = true }
-  }
-
-  private func row(_ family: String) -> some View {
-    Button {
-      choose(family)
-    } label: {
-      HStack {
-        Image(systemName: "checkmark").opacity(family == name ? 1 : 0)
-          .foregroundStyle(display.accent.ink)
-        Text(family.isEmpty ? placeholder : family).lineLimit(1).truncationMode(.middle)
-        Spacer()
-        if !family.isEmpty { Text("Aa").font(.custom(family, fixedSize: 15)) }
-      }
-      .padding(.horizontal, 9).frame(height: 32)
-      .background(
-        family == name ? display.accent.tint : .clear, in: RoundedRectangle(cornerRadius: 7)
-      )
-      .contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityAddTraits(family == name ? .isSelected : [])
-  }
-
-  private func choose(_ family: String) {
-    name = family
-    dismiss()
+    let names = monospaced ? Self.fixed : Self.families
+    let options = [DropdownOption("", placeholder)] + names.map {
+      DropdownOption($0, $0, fontSample: $0)
+    }
+    DropdownList(options: options, selection: name, width: width, searchPrompt: "フォントを検索") {
+      name = $0
+    }
   }
 }
 

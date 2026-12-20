@@ -26,14 +26,9 @@ struct UsageDetails: View {
         .padding(.leading, 22).padding(.trailing, 12).padding(.top, 12)
         HStack(spacing: 12) {
           if accounts.count > 1 {
-            Menu {
-              Picker("アカウント", selection: $accountID) {
-                ForEach(accounts) { option in Text(option.label).tag(option.id) }
-              }.pickerStyle(.inline)
-            } label: {
-              Text(account.label)
-            }
-            .menuStyle(.borderlessButton)
+            ChoiceMenu(
+              label: "使用量を表示するアカウント", selection: $accountID,
+              options: accounts.map(DropdownOption.account), style: .inline)
           } else {
             Text(account.label)
           }

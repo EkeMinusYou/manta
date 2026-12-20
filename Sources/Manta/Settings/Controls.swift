@@ -43,41 +43,6 @@ struct MantaField: ViewModifier {
   }
 }
 
-struct FieldLabel: View {
-  @Environment(\.display) private var display
-  let text: String
-
-  var body: some View {
-    HStack(spacing: 6) {
-      Text(text).lineLimit(1).truncationMode(.middle).font(display.ui(14, .medium))
-        .foregroundStyle(Color.mantaInk)
-      Spacer(minLength: 0)
-      Image(systemName: "chevron.down")
-        .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.mantaMuted)
-    }.fieldBorder(menu: true).help(text)
-  }
-}
-
-struct ChoiceMenu<Value: Hashable, Options: View>: View {
-  let label: String
-  let value: String
-  @Binding var selection: Value
-  @ViewBuilder let options: () -> Options
-
-  var body: some View {
-    Menu {
-      Picker(label, selection: $selection, content: options)
-        .pickerStyle(.inline).labelsHidden()
-    } label: {
-      FieldLabel(text: value)
-    }
-    .menuStyle(.button).buttonStyle(.plain)
-    .menuIndicator(.hidden)
-    .accessibilityLabel(label)
-    .accessibilityValue(value)
-  }
-}
-
 extension EnvironmentValues {
   @Entry var settingsFieldWidth = 325.0
 }

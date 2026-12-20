@@ -61,7 +61,8 @@ enum Preview {
       RegisterAccount(name: "日本語", added: { _ in }).padding(20), store, "account-invalid", 565, 185)
     try render(
       FontList(placeholder: "システム等幅", name: .constant("Menlo"), monospaced: true), store, "fonts",
-      315, 335)
+      315, 336)
+    try dropdowns(store, projects: projects)
     try settingsVariants(store, projects: projects)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "accounts", 1120, 740)
@@ -425,6 +426,51 @@ enum Preview {
         text: String(repeating: "見直した点と理由を書いて。\n", count: 60)
           + "登録フォームの修正について報告し、" + String(repeating: "\n", count: 10) + "変更点と次の予定を先に書いてください。"))
     try render(TimelineSearch(query: "変更点"), store, "search-long", 620, 502)
+  }
+
+  static func dropdowns(_ store: Store, projects: [Project]) throws {
+    defer { store.setAppearance(DisplayPreferences()) }
+    let accounts = store.accounts + [Account(provider: .agy, name: "work")]
+    let entries = [DropdownOption("", "未設定")] + accounts.map(DropdownOption.account)
+    try render(
+      DropdownList(options: entries, selection: accounts[0].id) { _ in },
+      store, "menu-accounts", 325, 166)
+    try render(
+      DropdownList(
+        options: DropdownOption.permissions(for: .codex, current: ""), selection: "", width: 360
+      ) { _ in }, store, "menu-permissions", 360, 166)
+    try render(
+      DropdownList(options: MemoryAction.options(isItem: true, busy: false), width: 246) { _ in },
+      store, "menu-memory", 246, 175)
+    try render(
+      DropdownList(options: MemoryAction.options(isItem: true, busy: true), width: 246) { _ in },
+      store, "menu-memory-disabled", 246, 175, dark: true)
+    let many = (1...24).map { Account(provider: .claude, name: "work-\($0)") }
+    try render(
+      DropdownList(options: many.map(DropdownOption.account), selection: many[19].id) { _ in },
+      store, "menu-search", 325, 336)
+    var custom = DisplayPreferences()
+    custom.accent = .violet
+    store.setAppearance(custom)
+    try render(
+      DropdownList(
+        options: DropdownOption.destinations(projects, current: projects[0]),
+        selection: .some(projects[0]), width: 354
+      ) { _ in }, store, "menu-projects", 354, 164, dark: true)
+    custom.uiScale = 120
+    store.setAppearance(custom)
+    let other = Project(path: "/Projects/previous/account/team/project/sources/manta-web")
+    try render(
+      DropdownList(
+        options: DropdownOption.destinations(projects, current: other),
+        selection: .some(other), width: 310
+      ) { _ in }, store, "menu-projects-missing", 310, 230, dark: true)
+    let approval = Approval(
+      botID: store.selected, detail: "テストの実行",
+      options: ["今回のみ許可", "このセッションで許可", "次から同じ操作を許可する", "拒否", "中止"])
+    try render(
+      DropdownList(options: approval.answerOptions, width: 332) { _ in },
+      store, "menu-replies", 332, 216, dark: true)
   }
 
   static func settingsVariants(_ store: Store, projects: [Project]) throws {

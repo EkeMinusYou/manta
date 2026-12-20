@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TimelineSearch: View {
   @Environment(\.display) private var display
+  @Environment(\.locale) private var locale
   @EnvironmentObject private var store: Store
   @Environment(\.dismiss) private var dismiss
   @FocusState private var focused: Bool
@@ -119,27 +120,13 @@ struct TimelineSearch: View {
   }
 
   private func dateMenu(_ days: [Date]) -> some View {
-    Menu {
-      Picker("日付", selection: $day) {
-        Text("すべての日付").tag(Date?.none)
-        Divider()
-        ForEach(days, id: \.self) { date in
-          Text(date, format: .dateTime.year().month().day().weekday()).tag(Optional(date))
-        }
-      }.pickerStyle(.inline).labelsHidden()
-    } label: {
-      HStack(spacing: 7) {
-        Image(systemName: "calendar")
-        if let day {
-          Text(day, format: .dateTime.year().month().day())
-        } else {
-          Text("すべての日付")
-        }
-        Image(systemName: "chevron.down").font(.caption)
-      }.font(display.ui(13, .semibold)).foregroundStyle(display.accent.ink)
-        .padding(7).contentShape(Rectangle())
-    }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-      .accessibilityLabel("依頼の日付を絞り込む")
+    let dates = days.map { date in
+      DropdownOption<Date?>(date, date.formatted(.dateTime.year().month().day().weekday().locale(locale)))
+    }
+    return ChoiceMenu(
+      label: "依頼の日付を絞り込む", selection: $day,
+      options: [.init(nil, "すべての日付")] + dates,
+      value: day?.formatted(.dateTime.year().month().day().locale(locale)), symbol: "calendar", style: .inline)
   }
 
   private func results(_ index: TimelineIndex) -> some View {

@@ -9,13 +9,6 @@ struct ApprovalPanel: View {
 
   private var job: Job? { item.proposal ?? store.jobs.first { $0.id == item.jobID } }
 
-  private var command: String? {
-    guard let data = try? JSONSerialization.jsonObject(with: Data(item.detail.utf8)) as? WireObject,
-      let command = data["command"] as? String
-    else { return nil }
-    return [command, data["reason"] as? String].compactMap { $0 }.joined(separator: "\n")
-  }
-
   private var context: String {
     let choice = job?.choice ?? store.bot?.main
     let account = store.accounts.first { $0.id == choice?.accountID }
@@ -24,7 +17,7 @@ struct ApprovalPanel: View {
   }
 
   var body: some View {
-    let commandText = command
+    let commandText = item.commandText
     let compact = layout.compactHeight
     let maxHeight: CGFloat = compact ? 76 : 100
     let summary = item.proposal?.prompt ?? commandText ?? item.detail
@@ -38,17 +31,16 @@ struct ApprovalPanel: View {
         }
         Spacer()
         if store.approvals.count > 1 {
-          Menu("確認待ち \(store.approvals.count) 件") {
-            ForEach(store.approvals) { entry in
-              let work = entry.proposal ?? store.jobs.first { $0.id == entry.jobID }
-              Button(
-                (work?.project.name ?? store.bot?.name ?? "") + " · "
-                  + String(entry.detail.prefix(40))
-              ) {
-                store.focusedApprovalID = entry.id
-              }
+          DropdownButton(
+            label: "確認待ちの作業", value: "確認待ち \(store.approvals.count) 件", style: .inline
+          ) { _ in
+            DropdownList(
+              options: store.approvals.map(approvalOption),
+              selection: item.id, width: 356
+            ) { id in
+              if store.approvals.contains(where: { $0.id == id }) { store.focusedApprovalID = id }
             }
-          }.menuStyle(.borderlessButton).fixedSize()
+          }.fixedSize()
         }
       }
       Text(context).foregroundStyle(Color.mantaMuted).font(display.ui(13, .medium))
@@ -76,14 +68,11 @@ struct ApprovalPanel: View {
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 10) { choices }.fixedSize()
           HStack(spacing: 4) { choices }.controlSize(.small).fixedSize()
-          Menu {
-            choices
-          } label: {
-            HStack {
-              Text("回答を選ぶ")
-              Image(systemName: "chevron.down").font(.caption)
+          DropdownButton(label: "回答を選ぶ", value: "回答を選ぶ", style: .outline) { _ in
+            DropdownList(options: item.answerOptions, width: 332) { index in
+              store.answer(item, index)
             }
-          }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.manta(.outline)).fixedSize()
+          }.fixedSize()
         }
       }.padding(.top, compact ? 2 : 6)
     }
@@ -93,19 +82,46 @@ struct ApprovalPanel: View {
     .frame(maxWidth: layout.columnWidth)
   }
 
-  @ViewBuilder private var choices: some View {
-    let primary = item.options.firstIndex(of: item.proposal == nil ? "今回のみ許可" : "ワーカーを開始")
-    ForEach(item.options.indices, id: \.self) { index in
-      if index != primary {
-        Button(item.options[index]) { store.answer(item, index) }.buttonStyle(.manta(.plain))
-      }
+  private func approvalOption(_ entry: Approval) -> DropdownOption<UUID> {
+    let work = entry.proposal ?? store.jobs.first { $0.id == entry.jobID }
+    let title = work?.project.name ?? store.bot?.name ?? "Bot"
+    let summary = entry.proposal?.prompt ?? entry.commandText ?? entry.detail
+    return DropdownOption(
+      entry.id, title, symbol: work == nil ? "bubble.left" : "folder",
+      detail: String(summary.prefix(240)).replacingOccurrences(of: "\n", with: " "))
+  }
+
+  private var choices: some View {
+    ForEach(item.answerOptions) { option in
+      Button(option.title) { store.answer(item, option.id) }
+        .buttonStyle(
+          option.id != nil && option.id == item.primaryAnswer
+            ? .manta(.primary, width: 124) : .manta(.plain))
     }
-    if !item.options.contains(where: { ["拒否", "中止", "閉じる", "スキップ"].contains($0) }) {
-      Button("キャンセル") { store.answer(item, nil) }.buttonStyle(.manta(.plain))
+  }
+}
+
+extension Approval {
+  var commandText: String? {
+    guard let data = try? JSONSerialization.jsonObject(with: Data(detail.utf8)) as? WireObject,
+      let command = data["command"] as? String
+    else { return nil }
+    return [command, data["reason"] as? String].compactMap { $0 }.joined(separator: "\n")
+  }
+
+  var primaryAnswer: Int? {
+    options.firstIndex(of: proposal == nil ? "今回のみ許可" : "ワーカーを開始")
+  }
+
+  var answerOptions: [DropdownOption<Int?>] {
+    let primary = primaryAnswer
+    var rows = options.indices.filter { $0 != primary }.map {
+      DropdownOption<Int?>($0, options[$0])
     }
-    if let primary {
-      Button(item.options[primary]) { store.answer(item, primary) }
-        .buttonStyle(.manta(.primary, width: 124))
+    if !options.contains(where: { ["拒否", "中止", "閉じる", "スキップ"].contains($0) }) {
+      rows.append(.init(nil, "キャンセル"))
     }
+    if let primary { rows.append(.init(primary, options[primary])) }
+    return rows
   }
 }

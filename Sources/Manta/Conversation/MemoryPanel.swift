@@ -100,23 +100,20 @@ struct MemoryPanel: View {
           }.buttonStyle(.manta(.link)).padding(.leading, -5)
         }
         Spacer()
-        Menu {
-          if section.itemText != nil {
-            Button("この記憶を編集…") { edit(.item(section)) }
+        DropdownButton(label: "記憶の操作", value: "", style: .more) { _ in
+          DropdownList(
+            options: MemoryAction.options(isItem: section.itemText != nil, busy: store.busy),
+            width: max(246, 2.35 * CGFloat(display.uiScale))
+          ) { action in
+            switch action {
+            case .edit: edit(.item(section))
+            case .copy: CopyButton.copy(section.itemText ?? section.text)
+            case .editAll: edit(.memory)
+            case .remove:
+              if !store.busy { removing = Removal(section: section, baseline: store.memory) }
+            }
           }
-          Button("コピー") { CopyButton.copy(section.itemText ?? section.text) }
-          Button("長期記憶の全文を編集…") { edit(.memory) }
-          if section.itemText != nil {
-            Divider()
-            Button("この記憶を削除…", role: .destructive) {
-              removing = Removal(section: section, baseline: store.memory)
-            }.disabled(store.busy)
-          }
-        } label: {
-          Image(systemName: "ellipsis").foregroundStyle(Color.mantaMuted)
-            .frame(width: 30, height: 26).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-          .accessibilityLabel("記憶の操作").help("記憶の操作")
+        }
       }
     }
   }
@@ -210,5 +207,21 @@ struct UpkeepOptions: View {
       }
       Button("今すぐ整理") { store.tidy() }.buttonStyle(.manta(.secondary))
     }.padding(20).frame(width: 320).background(Color.mantaSurface)
+  }
+}
+
+enum MemoryAction {
+  case edit, copy, editAll, remove
+
+  static func options(isItem: Bool, busy: Bool) -> [DropdownOption<Self>] {
+    var rows: [DropdownOption<Self>] = []
+    if isItem { rows.append(.init(.edit, "この記憶を編集…", symbol: "pencil")) }
+    rows.append(.init(.copy, "コピー", symbol: "doc.on.doc"))
+    rows.append(.init(.editAll, "長期記憶の全文を編集…", symbol: "book"))
+    if isItem {
+      rows.append(.init(
+        .remove, "この記憶を削除…", symbol: "trash", tone: .destructive, enabled: !busy))
+    }
+    return rows
   }
 }
