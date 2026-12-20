@@ -19,7 +19,7 @@ enum Preview {
     let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
     try FileManager.default.createDirectory(at: badFile, withIntermediateDirectories: true)
     offline.selected = "offline"
-    try render(TimelineSearch(lookup: .init("テスト", in: offline)), offline, "search-error", 520, 440)
+    try render(TimelineSearch(query: "テスト"), offline, "search-error", 620, 502)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "accounts-empty", 860, 600)
     store.settingsPage = .projects
@@ -338,11 +338,48 @@ enum Preview {
     try render(ContentView(), store, "code", 1100, 740)
     try store.record(bot.id, "system", "manta-api · 完了\n**テスト 12 件が成功**。認証エラーの文言を統一しました。")
     try render(ContentView(), store, "report", 1080, 700)
-    try render(TimelineSearch(), store, "search-empty", 520, 440)
+    let archive = Store(home: home.appendingPathComponent("outline"), executable: { _ in nil })
+    archive.library = Library(bots: [bot], accounts: [personal], projects: projects)
+    archive.selected = bot.id
+    let archived = try archive.history(bot.id)
+    try render(TimelineSearch(), archive, "search-empty", 620, 502)
+    let examples = [
+      (-4, 16, 25, "来週から週次報告を金曜に変更して", "毎週金曜の 9 時に変更しました。次回は 12月25日です。"),
+      (0, 10, 24, "ログイン画面の表示を直して", "Web と API を並行して進めますね。"),
+      (0, 10, 31, "認証エラーの原因を調べて", "失敗したリクエストを確認中です。"),
+    ]
+    for (days, hour, minute, question, answer) in examples {
+      let date = today.addingTimeInterval(TimeInterval(days * 86400 + hour * 3600 + minute * 60))
+      try archived.append(Message(date: date, role: "user", text: question))
+      try archived.append(Message(date: date.addingTimeInterval(30), role: "assistant", text: answer))
+    }
+    let outline = try TimelineIndex(scope: .requests(nil), history: archived)
+    try render(TimelineSearch(saved: outline), archive, "outline", 620, 502)
+    archive.reveal(outline.entries[1].id, from: outline)
+    try render(ContentView(), archive, "outline-source", 860, 600, dark: true)
+    try render(TimelineSearch(saved: archive.historyIndex), archive, "outline-return", 620, 502, dark: true)
+    let chosenDay = try TimelineIndex(scope: .requests(today), history: archived)
+    try render(TimelineSearch(saved: chosenDay), archive, "outline-day", 620, 502)
+    let olderRequests = (0..<165).map { n in
+      Message(
+        date: today.addingTimeInterval(-7 * 86400 + Double(n) * 90),
+        role: n.isMultiple(of: 2) ? "user" : "assistant",
+        text: n.isMultiple(of: 2) ? "検証の依頼 \(n / 2 + 1)" : "検証 \(n / 2 + 1) を終えました。")
+    }
+    try archived.transaction {
+      for message in olderRequests { try archived.append(message) }
+    }
+    archive.restoreRecent()
+    try render(ContentView(), archive, "history-latest", 1280, 820)
+    var earlier = try TimelineIndex(scope: .requests(nil), history: archived)
+    try earlier.loadNext(history: archived)
+    archive.reveal(olderRequests[32].id, from: earlier)
+    try render(ContentView(), archive, "history-middle", 860, 600)
+    try render(TimelineSearch(saved: archive.historyIndex), archive, "history-return", 620, 502)
     try render(
-      TimelineSearch(lookup: .init("見つからない語", in: store)), store, "search-none", 520, 440,
+      TimelineSearch(query: "見つからない語"), store, "search-none", 620, 502,
       dark: true)
-    try render(TimelineSearch(lookup: .init("エラー", in: store)), store, "search", 520, 440)
+    try render(TimelineSearch(query: "エラー"), store, "search", 620, 502)
     store.setAppearance(colors)
     try render(ContentView(), store, "large-compact", 860, 600)
     try render(ContentView(detail: .memory), store, "memory-large", 860, 600)
@@ -379,7 +416,7 @@ enum Preview {
         role: "user",
         text: String(repeating: "見直した点と理由を書いて。\n", count: 60)
           + "登録フォームの修正について報告し、" + String(repeating: "\n", count: 10) + "変更点と次の予定を先に書いてください。"))
-    try render(TimelineSearch(lookup: .init("変更点", in: store)), store, "search-long", 520, 440)
+    try render(TimelineSearch(query: "変更点"), store, "search-long", 620, 502)
   }
 
   static func settingsVariants(_ store: Store, projects: [Project]) throws {
@@ -563,7 +600,7 @@ enum Preview {
     defer { window.contentView = nil }
     host.frame = frame
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    RunLoop.main.run(until: Date().addingTimeInterval(name.hasPrefix("search") ? 0.4 : 0.08))
     host.layoutSubtreeIfNeeded()
     guard
       let bitmap = NSBitmapImageRep(

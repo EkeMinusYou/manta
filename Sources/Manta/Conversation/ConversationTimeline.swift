@@ -10,6 +10,11 @@ struct ConversationTimeline: View {
   let bot: Bot
   let showWork: (String) -> Void
 
+  private struct Edges: Equatable {
+    let above: Bool
+    let below: Bool
+  }
+
   var body: some View {
     let messages = store.messages
     let messageIDs = Set(messages.map(\.id))
@@ -18,21 +23,20 @@ struct ConversationTimeline: View {
       return id
     }
     if store.sourceMessageID != nil {
-      HStack {
+      HStack(spacing: 14) {
         Label("過去の会話", systemImage: "clock.arrow.circlepath")
         Spacer()
-        Button("最新の会話に戻る") { store.restoreRecent() }.buttonStyle(.manta(.link))
-      }.padding(13).background(display.accent.tint)
+        if let index = store.historyIndex {
+          Button(index.scope.term.isEmpty ? "目次に戻る" : "検索結果に戻る") {
+            store.sheet = .search
+          }.buttonStyle(.manta(.link))
+        }
+        Button("最新へ") { store.restoreRecent() }.buttonStyle(.manta(.link))
+      }.font(display.ui(14, .medium)).lineLimit(1).padding(.horizontal, 20)
+        .padding(.vertical, 5).background(display.accent.tint)
     }
     ScrollView {
       LazyVStack(spacing: display.messageSpacing) {
-        if store.hasEarlier && store.sourceMessageID == nil {
-          Button("前の発言を表示") {
-            let top = store.messages.first?.id
-            store.loadMore()
-            if let top { position.scrollTo(id: top, anchor: .top) }
-          }.buttonStyle(.manta(.link))
-        }
         if store.messages.isEmpty && store.streaming.isEmpty {
           VStack(spacing: 15) {
             BotAvatar(size: 58, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
@@ -91,33 +95,39 @@ struct ConversationTimeline: View {
       .frame(maxWidth: layout.columnWidth)
       .frame(maxWidth: .infinity)
     }
-    .scrollPosition($position)
+    .scrollPosition($position, anchor: .top)
     .defaultScrollAnchor(store.sourceMessageID == nil ? .bottom : .top, for: .initialOffset)
     .defaultScrollAnchor(
       pinnedToBottom && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
     .onAppear {
       if store.sourceMessageID == nil { position.scrollTo(edge: .bottom) }
     }
-    .onScrollGeometryChange(for: Bool.self) { geometry in
-      geometry.visibleRect.maxY + 120 >= geometry.contentSize.height
-    } action: { _, nearBottom in
-      pinnedToBottom = nearBottom
+    .onScrollGeometryChange(for: Edges.self) { geometry in
+      Edges(
+        above: geometry.visibleRect.height > 0 && geometry.visibleRect.minY < 240,
+        below: geometry.visibleRect.maxY + 120 >= geometry.contentSize.height)
+    } action: { _, edges in
+      pinnedToBottom = edges.below
+      if edges.above { store.loadMore() }
+      if edges.below { store.loadLater() }
+    }
+    .onChange(of: store.latest[bot.id]) {
+      if pinnedToBottom { store.loadLater() }
     }
     .onChange(of: bot.id) {
       pinnedToBottom = true
       position.scrollTo(edge: .bottom)
     }
     .onChange(of: store.messages.last?.id) {
-      if let id = store.sourceMessageID {
-        position.scrollTo(id: id, anchor: .center)
-      } else if pinnedToBottom {
+      if pinnedToBottom && store.sourceMessageID == nil {
         position.scrollTo(edge: .bottom)
       }
     }
-    .onChange(of: store.sourceMessageID, initial: true) { previous, id in
-      if let id {
-        position.scrollTo(id: id, anchor: .center)
+    .onChange(of: store.historyJump, initial: true) { previous, jump in
+      if let jump {
+        position.scrollTo(id: jump.messageID, anchor: .center)
       } else if previous != nil {
+        pinnedToBottom = true
         position.scrollTo(edge: .bottom)
       }
     }

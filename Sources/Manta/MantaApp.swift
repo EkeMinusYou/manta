@@ -23,7 +23,7 @@ struct MantaApp: App {
         Group {
           switch sheet {
           case .newBot: NewBotView()
-          case .search: TimelineSearch()
+          case .search: TimelineSearch(saved: store.historyIndex)
           case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
           }
         }

@@ -51,7 +51,16 @@ final class Store: ObservableObject {
   private static let historyPageSize = 80
   @Published var latest = [String: String]()
   @Published var unread = Set<String>()
-  @Published var sourceMessageID: String?
+  struct HistoryJump: Equatable {
+    let messageID: String
+    let requestID = UUID()
+  }
+  @Published private(set) var historyJump: HistoryJump?
+  var sourceMessageID: String? {
+    get { historyJump?.messageID }
+    set { historyJump = newValue.map { HistoryJump(messageID: $0) } }
+  }
+  private(set) var historyIndex: TimelineIndex?
   @Published var turns = [String: Turn]()
   @Published var worktreeCleanupRows = [WorktreeCleanupRow]()
   @Published var worktreeCleanupActivity: WorktreeCleanupActivity?
@@ -375,6 +384,7 @@ final class Store: ObservableObject {
   }
   func restoreRecent() {
     sourceMessageID = nil
+    historyIndex = nil
     hasEarlier = false
     hasLater = false
     guard bot != nil else { return }
@@ -394,7 +404,7 @@ final class Store: ObservableObject {
     reply = MessageReply(message, selection: selection)
   }
   @discardableResult
-  func reveal(_ messageID: String) -> Bool {
+  func reveal(_ messageID: String, from listing: TimelineIndex? = nil) -> Bool {
     attempt {
       let radius = 24
       let around = try history(selected).surrounding(messageID, radius: radius + 1)
@@ -404,6 +414,10 @@ final class Store: ObservableObject {
       hasEarlier = index > radius
       hasLater = around.count - index - 1 > radius
       messages = Array(around[max(0, index - radius)...min(around.count - 1, index + radius)])
+      if let listing {
+        historyIndex = listing
+        historyIndex?.selectedID = messageID
+      }
       sourceMessageID = messageID
     }
   }

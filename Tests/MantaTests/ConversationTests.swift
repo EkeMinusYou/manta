@@ -162,7 +162,13 @@ struct ConversationTests {
     for _ in 0..<6 { store.loadMore() }
     #expect(store.messages == entries)
     #expect(!store.hasEarlier && !store.hasLater)
-    #expect(store.reveal(entries[215].id))
+    var listing = try TimelineIndex(scope: .requests(date), history: history)
+    for _ in 0..<3 { try listing.loadNext(history: history) }
+    #expect(listing.entries.count == 240)
+    #expect(listing.hasMore)
+    #expect(store.reveal(entries[215].id, from: listing))
+    #expect(store.historyIndex?.selectedID == entries[215].id)
+    #expect(store.historyIndex?.scope == .requests(date))
     #expect(store.messages == Array(entries[191...239]))
     #expect(store.hasEarlier && store.hasLater)
     for _ in 0..<3 {
@@ -177,8 +183,18 @@ struct ConversationTests {
     store.loadLater()
     #expect(store.messages.count == 408)
     #expect(!store.hasLater)
+    let search = try TimelineIndex(scope: .search("発言"), history: history)
+    #expect(search.entries.count == 60 && search.hasMore)
+    let hit = try #require(search.entries.first?.id)
+    #expect(store.reveal(hit, from: search))
+    #expect(store.historyIndex?.scope == .search("発言"))
+    #expect(store.historyIndex?.selectedID == hit)
+    let firstJump = store.historyJump
+    #expect(store.reveal(hit, from: search))
+    #expect(store.historyJump != firstJump)
     store.addBot("別の Bot")
     #expect(store.messages.isEmpty)
+    #expect(store.historyIndex == nil)
     #expect(!store.hasEarlier && !store.hasLater && store.sourceMessageID == nil)
   }
 
