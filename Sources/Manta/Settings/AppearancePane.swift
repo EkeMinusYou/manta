@@ -124,13 +124,12 @@ struct AppearancePane: View {
         ).frame(width: 153)
       }
       HStack {
-        Text("読み幅")
+        VStack(alignment: .leading, spacing: 4) {
+          Text("読み幅").frame(height: 36)
+          ReadingWidthValue().frame(height: 30)
+        }
         Spacer()
-        Segments(
-          label: "読み幅", selection: value.width,
-          items: [(.narrow, "狭い"), (.standard, "自動"), (.wide, "広い"), (.full, "全幅")]
-        )
-        .frame(width: 388)
+        ReadingWidthControl().frame(maxWidth: 428)
       }.padding(.top, 4)
       HStack {
         Text("発言の間隔")
@@ -139,7 +138,7 @@ struct AppearancePane: View {
           label: "発言の間隔", selection: value.spacing,
           items: [(.compact, "狭い"), (.standard, "標準"), (.spacious, "広い")]
         )
-        .frame(width: 388)
+        .frame(maxWidth: 428)
       }.padding(.top, 2)
     }.padding(.top, 20)
   }
@@ -171,7 +170,7 @@ struct AppearancePane: View {
           }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
             .background(display.sidebarSelection, in: RoundedRectangle(cornerRadius: 8))
         }
-        .padding(7).frame(width: CGFloat(display.sidebarWidth) * 0.95, height: 92)
+        .padding(7).frame(width: min(CGFloat(display.sidebarWidth) * 0.95, 314), height: 92)
         .background(SidebarBackground())
         VStack(alignment: .leading, spacing: 9) {
           RoundedRectangle(cornerRadius: 8).fill(display.accent.tint).frame(width: 124, height: 19)
@@ -218,13 +217,24 @@ struct AppearancePane: View {
         }
       }
       HStack {
-        Text("幅")
+        Text("左サイドバーの幅")
         Spacer()
         NumberField(
-          label: "サイドバーの幅", value: value.sidebarWidth, range: DisplayPreferences.sidebarWidths,
+          label: "左サイドバーの幅", value: value.sidebarWidth, range: DisplayPreferences.sidebarWidths,
           step: 10, unit: "pt"
         ).frame(width: 161)
       }
+      HStack {
+        Text("右サイドバーの幅")
+        Spacer()
+        NumberField(
+          label: "右サイドバーの幅", value: value.inspectorWidth,
+          range: DisplayPreferences.inspectorWidths, step: 10, unit: "pt"
+        ).frame(width: 161)
+      }
+      Text("会話画面で左右の境界をドラッグして調整できます。ダブルクリックで既定の幅に戻ります。")
+        .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
       Toggle("アプリ名を表示", isOn: value.showsTitle)
         .toggleStyle(MantaSwitch()).frame(minHeight: 34)
       Toggle("Bot の近況を表示", isOn: value.showsStatus)

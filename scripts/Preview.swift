@@ -187,6 +187,25 @@ enum Preview {
     fixed.width = .narrow
     store.setAppearance(fixed)
     try render(ContentView(), store, "narrow-column", 1920, 1080, dark: true)
+    for position in [36, 72, 108] {
+      store.setReadingWidth(.init(position: position))
+      try render(ContentView(), store, "width-\(position)", 1920, 1080, dark: true)
+    }
+    store.setReadingWidth(.init(position: 72))
+    store.viewport.width = 1680
+    try render(ReadingWidthPopover(), store, "reading-width", 356, 146)
+    try render(ContentView(), store, "width-monitor", 2980, 1400, dark: true)
+    var split = store.appearance
+    split.inspectorWidth = 660
+    split.sidebarWidth = 400
+    store.setAppearance(split)
+    try render(ContentView(detail: .memory), store, "panels-wide", 1780, 860)
+    split.uiScale = 120
+    store.setAppearance(split)
+    try render(ContentView(detail: .memory), store, "panels-medium", 1080, 700)
+    try render(ContentView(detail: .memory), store, "panels-compact", 860, 600)
+    store.viewport.width = 500
+    try render(ReadingWidthPopover(), store, "reading-width-short", 356, 192, dark: true)
     store.setAppearance(DisplayPreferences())
     let log = Message(
       role: "user",

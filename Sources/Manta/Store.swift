@@ -14,6 +14,9 @@ final class Store: ObservableObject {
   let executable: (Provider) -> URL?
   @Published var library = Library()
   @Published private(set) var appearance = DisplayPreferences()
+  let viewport = ConversationViewport()
+  @Published private var previewWidth: DisplayPreferences.Width?
+  var readingWidth: DisplayPreferences.Width { previewWidth ?? appearance.width }
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
@@ -116,6 +119,26 @@ final class Store: ObservableObject {
       appearance = value
     } catch {
       self.error = "外観を保存できなかったため、変更を戻しました。\n" + error.localizedDescription
+    }
+  }
+
+  func editReadingWidth(_ editing: Bool) {
+    if editing {
+      previewWidth = readingWidth
+    } else if let width = previewWidth {
+      previewWidth = nil
+      setReadingWidth(width)
+    }
+  }
+
+  func setReadingWidth(_ width: DisplayPreferences.Width) {
+    guard readingWidth != width else { return }
+    if previewWidth != nil {
+      previewWidth = width
+    } else {
+      var next = appearance
+      next.width = width
+      setAppearance(next)
     }
   }
 

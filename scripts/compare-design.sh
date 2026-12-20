@@ -86,6 +86,7 @@ while IFS='|' read -r name node title; do
 HTML
 done <<'FRAMES'
 conversation|n06e22714dbad45e888c8b3a1c3342ff7|会話と並行作業
+reading-width|n4a2a956ac7db4e8ba43e69834ce9ce19|読み幅の微調整
 wide-usage|n80d86f2944fe430ba03f92fe42e6b8bf|広い画面と使用量
 usage-detail|n0fa48e6bd56f4f01b9380f510361d699|使用量の内訳
 usage-groups|n99cbd41d8adb4198bf2551b2d9b973e4|モデル別の内訳

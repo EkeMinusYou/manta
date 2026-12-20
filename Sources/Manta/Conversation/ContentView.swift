@@ -39,6 +39,7 @@ struct ContentView: View {
   @State var detail: DetailTab?
   @State var focusedJobID: String?
   @State private var hideAutomaticWork = false
+  @State private var adjustingWidth = false
   @State private var resize: PanelResize?
 
   private struct PanelResize {
@@ -59,7 +60,7 @@ struct ContentView: View {
       } ?? fittedPanels
       let showSidebar = panels.sidebar > 0
       let layout = ConversationLayout(
-        width: panels.conversation, height: geometry.size.height, preference: display.width)
+        width: panels.conversation, height: geometry.size.height, preference: store.readingWidth)
       let accounts = store.usageAccounts
       VStack(spacing: 0) {
         HStack(spacing: 0) {
@@ -69,7 +70,7 @@ struct ContentView: View {
           }
           VStack(spacing: 0) {
             header(
-              showSidebar: showSidebar, compact: panels.compactHeader,
+              showSidebar: showSidebar, compact: panels.compactHeader || panels.conversation < 620,
               sidebarCollapsed: panels.sidebarCollapsed)
             Hairline()
             if let bot = store.bot {
@@ -99,6 +100,7 @@ struct ContentView: View {
           }
           .frame(maxWidth: .infinity)
           .environment(\.conversationLayout, layout)
+          .onChange(of: panels.conversation, initial: true) { store.viewport.width = panels.conversation }
           .background(Color.mantaSurface)
           if let detail, let bot = store.bot, panels.inspector > 0 {
             divider(.inspector, panels: fittedPanels, visibleWidth: panels.inspector)
@@ -345,12 +347,22 @@ struct ContentView: View {
         .buttonStyle(PanelButton()).help("履歴を検索").accessibilityLabel("履歴を検索")
       }
       if store.bot != nil {
+        Button {
+          adjustingWidth.toggle()
+        } label: {
+          Image(systemName: "arrow.left.and.right")
+        }
+        .buttonStyle(PanelButton(selected: adjustingWidth))
+        .help("読み幅を調整").accessibilityLabel("読み幅を調整")
+        .popover(isPresented: $adjustingWidth, arrowEdge: .bottom) {
+          ReadingWidthPopover()
+        }
         ForEach(DetailTab.allCases) { tab in
           Button {
             toggle(tab)
           } label: {
             HStack(spacing: 5) {
-              if !compact || showSidebar { Image(systemName: tab.icon) }
+              if !compact { Image(systemName: tab.icon) }
               Text(tab.rawValue)
               if tab == .work && running > 0 { Text("\(running)").monospacedDigit() }
             }.padding(.horizontal, compact ? 3 : 8)
