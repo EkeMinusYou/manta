@@ -53,6 +53,9 @@ final class History {
                 CREATE TABLE IF NOT EXISTS memory_source (
                     digest TEXT PRIMARY KEY, message_id TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS message_quote (
+                    message_id TEXT PRIMARY KEY, excerpt TEXT NOT NULL
+                );
                 """)
             try importLegacy()
         } catch {
@@ -67,7 +70,17 @@ final class History {
     }
 
     func append(_ message: Message) throws {
-        try insert(message)
+        guard let excerpt = message.quote else { return try insert(message) }
+        try transaction {
+            guard let source = message.sourceID, try position(of: source) != nil else {
+                throw HistoryError.database("返信先がこの Bot の履歴に見つかりません。")
+            }
+            try insert(message)
+            _ = try query(
+                "INSERT INTO message_quote(message_id, excerpt) SELECT ?, ? WHERE changes() = 1",
+                [.text(message.id), .text(excerpt)]
+            ) { _ in }
+        }
     }
 
     func setMemorySource(_ source: String?, for digest: String) throws {
@@ -207,13 +220,16 @@ final class History {
     }
 
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
-        try query("SELECT id, date, role, text, source FROM conversation_message " + clause, values) { row in
+        try query("""
+            SELECT id, date, role, text, source, message_quote.excerpt
+            FROM conversation_message LEFT JOIN message_quote ON message_quote.message_id = id
+            """ + " " + clause, values) { row in
             Message(
                 id: Self.string(row, 0) ?? "",
                 date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
                 role: Self.string(row, 2) ?? "",
                 text: Self.string(row, 3) ?? "",
-                sourceID: Self.string(row, 4)
+                sourceID: Self.string(row, 4), quote: Self.string(row, 5)
             )
         }
     }

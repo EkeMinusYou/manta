@@ -28,15 +28,68 @@ struct ConversationTests {
     #expect(first.main.accountID == personal.id)
     #expect(store.sheet == nil)
     store.draft = "共有しない下書き"
+    try store.record(first.id, "assistant", "来週の予定を見直しましょう。")
+    let original = try #require(store.messages.first)
+    store.replyTo(original, selection: "来週の予定")
     store.addBot("ミナ", accountID: work.id)
     let second = try #require(store.bot)
     #expect(second.allowed == [work.id])
     #expect(store.draft.isEmpty)
+    store.replyTo(original)
+    #expect(store.reply == nil)
     store.selected = first.id
     #expect(store.draft == "共有しない下書き")
+    #expect(store.reply?.id == original.id)
+    #expect(store.reply?.excerpt == "来週の予定")
     store.selected = second.id
     #expect(store.draft.isEmpty)
+    #expect(store.reply == nil)
     #expect(try Library.load(home).bots == [first, second])
+  }
+
+  @Test func replyKeepsItsSourceAndOnlySendsTheSelectedExcerpt() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = Store(home: home, executable: { _ in nil })
+    store.addBot("ミナ")
+    let bot = try #require(store.bot)
+    let history = try store.history(bot.id)
+    let excerpt = "  金曜 🗓️\n午前九時"
+    try store.record(bot.id, "assistant", "報告は" + excerpt + "にします。")
+    let original = try #require(store.messages.first)
+    store.replyTo(original)
+    #expect(store.reply?.excerpt == original.text)
+    store.replyTo(original, selection: excerpt)
+    store.draft = "この時間でお願い"
+    store.send()
+    #expect(store.error != nil)
+    #expect(store.draft == "この時間でお願い")
+    #expect(store.reply?.excerpt == excerpt)
+    let reply = try #require(store.reply)
+    let id = try store.record(bot.id, "user", store.draft, source: reply.id, quote: reply.excerpt)
+    var turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    turn.reply = reply
+    turn.requestID = id
+    turn.request = store.draft
+    let prompt = try turn.prompt(bot: bot, history: history, projects: [], context: "")
+    #expect(prompt.contains("Quoted assistant message [\(original.id)]"))
+    #expect(prompt.contains(excerpt))
+    #expect(!prompt.contains(original.text))
+    #expect(prompt.hasSuffix("Current request:\nこの時間でお願い"))
+
+    let afterRestart = try History(folder: store.folder(bot.id))
+    let saved = try #require(try afterRestart.search("この時間").first)
+    #expect(saved.sourceID == original.id)
+    #expect(saved.quote == excerpt)
+    #expect(saved.text == store.draft)
+    #expect(try afterRestart.surrounding(original.id).last?.id == id)
+    var duplicate = saved
+    duplicate.quote = "書き換え不可"
+    try afterRestart.append(duplicate)
+    #expect(try afterRestart.recent(limit: 1).first?.quote == excerpt)
+    let other = try History(folder: home.appendingPathComponent("other"))
+    #expect(throws: HistoryError.self) { try other.append(saved) }
+    #expect(try other.recent(limit: 1).isEmpty)
   }
 
   @Test func creatingABotInSettingsLeavesTheOpenConversationInPlace() throws {

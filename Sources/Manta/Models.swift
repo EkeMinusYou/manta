@@ -87,6 +87,27 @@ struct Message: Codable, Identifiable, Hashable {
   var role: String
   var text: String
   var sourceID: String? = nil
+  var quote: String? = nil
+}
+
+struct MessageReply: Equatable {
+  let id: String
+  let role: String
+  let excerpt: String
+
+  init(_ original: Message, selection: String? = nil) {
+    id = original.id
+    role = original.role
+    excerpt = selection ?? original.text
+  }
+
+  func author(bot: Bot) -> String {
+    switch role {
+    case "user": "あなた"
+    case "assistant": bot.name
+    default: "作業・通知"
+    }
+  }
 }
 struct Job: Identifiable, Codable {
   var id = UUID().uuidString

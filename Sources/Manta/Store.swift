@@ -20,8 +20,8 @@ final class Store: ObservableObject {
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
-      drafts[oldValue] = draft
-      draft = drafts[selected] ?? ""
+      drafts[oldValue] = (draft, reply)
+      (draft, reply) = drafts.removeValue(forKey: selected) ?? ("", nil)
       unread.remove(selected)
       messages = []
       soul = ""
@@ -34,6 +34,7 @@ final class Store: ObservableObject {
   @Published var messages = [Message]()
   @Published var pending = [Approval]()
   @Published var draft = ""
+  @Published var reply: MessageReply?
   var workDrafts: [String: String] = [:]
   @Published var soul = ""
   @Published var memory = ""
@@ -55,7 +56,7 @@ final class Store: ObservableObject {
   var worktreeCleanupLock: WorktreeCleanupLock?
   var nextWorktreeCleanupCheck: Date?
   var scheduledResults = [String: [String]]()
-  private var drafts = [String: String]()
+  private var drafts = [String: (String, MessageReply?)]()
   private var histories = [String: History]()
   private var readable = true
   var bots: [Bot] { library.bots }
@@ -371,6 +372,10 @@ final class Store: ObservableObject {
   func search(_ query: String) throws -> [Message] {
     try history(selected).search(query)
   }
+  func replyTo(_ message: Message, selection: String? = nil) {
+    guard messages.contains(message) else { return }
+    reply = MessageReply(message, selection: selection)
+  }
   @discardableResult
   func reveal(_ messageID: String) -> Bool {
     attempt {
@@ -381,9 +386,11 @@ final class Store: ObservableObject {
     }
   }
   @discardableResult
-  func record(_ id: String, _ role: String, _ text: String, source: String? = nil) throws -> String
+  func record(
+    _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil
+  ) throws -> String
   {
-    let message = Message(role: role, text: text, sourceID: source)
+    let message = Message(role: role, text: text, sourceID: source, quote: quote)
     try history(id).append(message)
     latest[id] = String(text.prefix(120))
     if selected == id {

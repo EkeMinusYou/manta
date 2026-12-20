@@ -77,6 +77,15 @@ struct FlowTests {
     #expect(restored.memory.contains("金曜"))
     #expect(restored.memorySections.first?.source?.id == restored.messages.first?.id)
     #expect(restored.library.sessions[bot.id] == "test")
+    let original = try #require(restored.messages.last)
+    restored.replyTo(original, selection: "了解")
+    restored.draft = "確認できました"
+    restored.send()
+    #expect(restored.draft.isEmpty && restored.reply == nil)
+    try await wait { !restored.busy }
+    let response = try #require(try restored.search("確認できました").first)
+    #expect(response.sourceID == original.id)
+    #expect(response.quote == "了解")
     for name in ["one", "two"] {
       let dir = root.appendingPathComponent(name)
       try fm.createDirectory(at: dir, withIntermediateDirectories: true)

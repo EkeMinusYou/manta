@@ -5,7 +5,10 @@ extension Store {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty, let bot, !busy else { return }
     if sourceMessageID != nil { restoreRecent() }
-    if submit(bot.id, text) { draft = "" }
+    if submit(bot.id, text, reply: reply) {
+      draft = ""
+      reply = nil
+    }
   }
 
   @discardableResult
@@ -30,7 +33,9 @@ extension Store {
   }
 
   @discardableResult
-  func submit(_ id: String, _ text: String, scheduled: String? = nil) -> Bool {
+  func submit(
+    _ id: String, _ text: String, scheduled: String? = nil, reply: MessageReply? = nil
+  ) -> Bool {
     var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
     guard let bot = bots.first(where: { $0.id == id }), turns[id] == nil else {
       if let scheduled { scheduler.finish(scheduled, result: "Bot を開始できませんでした。") }
@@ -39,7 +44,9 @@ extension Store {
     do {
       _ = try library.account(bot.main, for: id, home: home)
       turn.requestID = try record(
-        id, scheduled == nil ? "user" : "system", scheduled == nil ? text : "予約実行 · " + text)
+        id, scheduled == nil ? "user" : "system", scheduled == nil ? text : "予約実行 · " + text,
+        source: reply?.id, quote: reply?.excerpt)
+      turn.reply = reply
       turn.session = library.sessions[id]
       turn.request = text
       try converse(turn, context: "")
@@ -294,6 +301,7 @@ extension Store {
           next.session = turn.session
           next.request = turn.request
           next.requestID = turn.requestID
+          next.reply = turn.reply
           next.searches = turn.searches + 1
           let context = hits.map {
             "[\($0.id)] \($0.date.formatted()) \($0.role): \($0.text.prefix(900))"
