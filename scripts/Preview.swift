@@ -12,8 +12,8 @@ enum Preview {
     let store = Store(home: home, executable: { _ in URL(fileURLWithPath: "/example/agent") })
     try render(ContentView(), store, "empty", 1060, 680)
     try render(NewBotView(), store, "first", 500, 419)
-    try render(SettingsView(), store, "settings-empty", 760, 540)
-    try render(ProjectChooser(add: {}, done: {}), store, "picker-empty", 360, 228)
+    try render(SettingsView(), store, "settings-empty", 860, 600)
+    try render(WorkRequest(), store, "picker-empty", 500, 250)
     let offline = Store(home: home.appendingPathComponent("offline"), executable: { _ in nil })
     offline.library.bots = [Bot(id: "offline", name: "ミナ")]
     let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
@@ -21,15 +21,16 @@ enum Preview {
     offline.selected = "offline"
     try render(TimelineSearch(lookup: .init("テスト", in: offline)), offline, "search-error", 520, 440)
     store.settingsPage = .accounts
-    try render(SettingsView(), store, "accounts-empty", 760, 540)
+    try render(SettingsView(), store, "accounts-empty", 860, 600)
     store.settingsPage = .projects
-    try render(SettingsView(), store, "projects-empty", 760, 540, dark: true)
+    try render(SettingsView(), store, "projects-empty", 860, 600, dark: true)
     store.settingsPage = .bot
     let personal = Account(provider: .codex, name: "personal")
     let work = Account(provider: .claude, name: "work")
     let choice = Choice(accountID: personal.id)
-    let bot = Bot(id: "demo", name: "ヤッチョ", allowed: [personal.id], main: choice)
     let projects = ["manta-web", "manta-api"].map { Project(path: "/Projects/" + $0) }
+    let bot = Bot(id: "demo", name: "ヤッチョ", allowed: [personal.id], main: choice,
+                  projectIDs: projects.map(\.id))
     store.library = Library(
       bots: [
         bot, Bot(id: "mina", name: "ミナ", allowed: [work.id], main: Choice(accountID: work.id)),
@@ -61,45 +62,45 @@ enum Preview {
     try render(
       FontList(placeholder: "システム等幅", name: .constant("Menlo"), monospaced: true), store, "fonts",
       315, 335)
-    try render(SettingsView(), store, "settings", 760, 604)
+    try settingsVariants(store, projects: projects)
     store.settingsPage = .accounts
-    try render(SettingsView(), store, "accounts", 760, 604)
+    try render(SettingsView(), store, "accounts", 1120, 740)
     store.settingsPage = .projects
-    try render(SettingsView(), store, "projects", 760, 604)
+    try render(SettingsView(), store, "projects", 1120, 740)
     store.settingsPage = .appearance
-    try render(SettingsView(), store, "appearance", 760, 604)
-    try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat", 760, 604)
+    try render(SettingsView(), store, "appearance", 1120, 740)
+    try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat", 1120, 740)
     var colors = DisplayPreferences()
-    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-standard", 760, 604)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-standard", 1120, 740)
     colors.sidebar = .translucent
     colors.material = .menu
     store.setAppearance(colors)
-    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-material", 760, 604)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-material", 1120, 740)
     try render(ContentView(), store, "translucent", 1100, 720)
     colors.reduceEffects = true
     store.setAppearance(colors)
     try render(
-      SettingsView(appearanceTab: .sidebar), store, "sidebar-reduced", 760, 604, dark: true)
+      SettingsView(appearanceTab: .sidebar), store, "sidebar-reduced", 860, 600, dark: true)
     try render(ContentView(), store, "translucent-reduced", 860, 600, dark: true)
     colors = DisplayPreferences()
     colors.sidebar = .tinted
     store.setAppearance(colors)
-    try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar", 760, 604)
+    try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar", 1120, 740)
     colors.theme = .dark
     colors.accent = .violet
     colors.uiScale = 120
     colors.fontSize = 28
     colors.codeSize = 24
     store.setAppearance(colors)
-    try render(SettingsView(), store, "appearance-dark", 760, 604)
-    try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat-dark", 760, 540)
-    try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar-dark", 760, 604)
+    try render(SettingsView(), store, "appearance-dark", 860, 600)
+    try render(SettingsView(appearanceTab: .conversation), store, "appearance-chat-dark", 860, 600)
+    try render(SettingsView(appearanceTab: .sidebar), store, "appearance-sidebar-dark", 860, 600)
     var narrow = colors
     narrow.sidebarWidth = 200
     narrow.sidebarStrength = 30
     narrow.sidebarColor = .rose
     store.setAppearance(narrow)
-    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-min", 760, 604)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-min", 860, 600)
     try render(ContentView(), store, "sidebar-min-window", 860, 600)
     let missing = Store(home: home.appendingPathComponent("no-cli"), executable: { _ in nil })
     let long = Account(
@@ -112,13 +113,14 @@ enum Preview {
       bots: [longBot], accounts: [long, personal, work],
       projects: [Project(path: "/Projects/" + longName + "/" + longName)])
     missing.selected = longBot.id
+    missing.library.bots[0].projectIDs = missing.projects.map(\.id)
     missing.setAppearance(colors)
-    try render(SettingsView(), missing, "settings-long", 760, 604)
+    try render(SettingsView(), missing, "settings-long", 860, 600)
     missing.settingsPage = .accounts
-    try render(SettingsView(), missing, "accounts-missing", 760, 604)
+    try render(SettingsView(), missing, "accounts-missing", 860, 600)
     missing.settingsPage = .projects
-    try render(SettingsView(), missing, "projects-long", 760, 604)
-    try render(ProjectChooser(add: {}, done: {}), missing, "picker-long", 360, 315)
+    try render(SettingsView(), missing, "projects-long", 860, 600)
+    try render(WorkRequest(), missing, "picker-long", 500, 470)
     try render(NewBotView(name: longName, accountID: long.id), missing, "new-bot-missing", 500, 450)
     store.setAppearance(DisplayPreferences())
     store.settingsPage = .bot
@@ -251,11 +253,10 @@ enum Preview {
       WorkerInstruction(job: web, instruction: "登録画面も同じ文言に揃えてください。"),
       store, "follow-up", 465, 375)
     store.draft = "修正後の画面と API の返り値も確認して、差分をまとめてください。"
-    store.selectedProjects = Set(projects.map(\.path))
     try render(ContentView(), store, "dispatch", 1060, 690)
-    try render(ProjectChooser(add: {}, done: {}), store, "picker", 360, 346)
+    try render(WorkRequest(request: store.draft, selected: Set(projects.map(\.id))),
+               store, "picker", 500, 478)
     store.draft = ""
-    store.selectedProjects = []
     try render(ContentView(detail: .memory), store, "memory", 1280, 856)
     try render(ContentView(detail: .memory), store, "memory-compact", 860, 600, dark: true)
     try render(UpkeepOptions(bot: bot), store, "upkeep", 320, 285)
@@ -283,7 +284,7 @@ enum Preview {
         ApprovalPanel(item: store.pending[0]).fixedSize(horizontal: false, vertical: true)
         ConversationComposer(bot: bot)
       }.background(Color.mantaSurface),
-      store, "approval-prompt", 700, 356)
+      store, "approval-prompt", 700, 318)
     try render(
       VStack(spacing: 0) {
         ApprovalPanel(item: store.pending[0]).fixedSize(horizontal: false, vertical: true)
@@ -291,7 +292,7 @@ enum Preview {
       }.background(Color.mantaSurface)
         .environment(
           \.conversationLayout, ConversationLayout(width: 556, height: 600, preference: .standard)),
-      store, "approval-short", 556, 270)
+      store, "approval-short", 556, 236)
     store.pending[0].options = ["今回のみ許可", "このセッションで許可", "拒否", "中止"]
     store.pending[0].detail = #"{"command":"npm test -- LoginForm","reason":"ログイン時のエラー表示を調べます。"}"#
     store.pending.append(
@@ -299,14 +300,12 @@ enum Preview {
     try render(ContentView(), store, "approval-many", 860, 600)
     try render(ContentView(focusedJobID: web.id), store, "approval-many-wide", 1280, 820)
     store.setAppearance(colors)
-    store.selectedProjects = Set(projects.map(\.id))
     store.draft = String(repeating: "エラー時の表示と API の内容も確認してください。", count: 4)
     try render(ContentView(), store, "approval-large", 860, 600)
     store.pending[0].options.append("次から同じ操作を許可する")
     store.pending[0].detail = String(repeating: "修正を確認してください。\n", count: 18)
     try render(ContentView(), store, "approval-long", 860, 600)
     store.setAppearance(DisplayPreferences())
-    store.selectedProjects = []
     store.draft = ""
     store.focusedApprovalID = store.pending.last?.id
     try render(ContentView(), store, "proposal", 860, 600, dark: true)
@@ -356,7 +355,7 @@ enum Preview {
     store.setAppearance(colors)
     try render(ContentView(), store, "personalized", 1560, 930)
     store.settingsPage = .appearance
-    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-max", 760, 604)
+    try render(SettingsView(appearanceTab: .sidebar), store, "sidebar-max", 1120, 740)
     colors.width = .full
     store.setAppearance(colors)
     store.library.jobs = []
@@ -367,6 +366,51 @@ enum Preview {
         text: String(repeating: "見直した点と理由を書いて。\n", count: 60)
           + "登録フォームの修正について報告し、" + String(repeating: "\n", count: 10) + "変更点と次の予定を先に書いてください。"))
     try render(TimelineSearch(lookup: .init("変更点", in: store)), store, "search-long", 520, 440)
+  }
+
+  static func settingsVariants(_ store: Store, projects: [Project]) throws {
+    let saved = store.library
+    defer {
+      store.library = saved
+      store.settingsPage = .bot
+      store.settingsBotTab = .basics
+      store.worktreeCleanupRows = []
+      store.setAppearance(DisplayPreferences())
+    }
+    store.viewport.width = 880
+    let agy = Account(provider: .agy, name: "work")
+    store.library.accounts += [agy, Account(provider: .go, name: "personal")]
+    store.library.bots[0].allowed.append(agy.id)
+    store.library.projects.append(Project(path: "/Projects/design-notes"))
+    try render(SettingsView(), store, "settings", 1120, 740)
+    try render(SettingsView(), store, "settings-wide", 1720, 920)
+    store.settingsBotTab = .agents
+    try render(SettingsView(), store, "settings-agents", 1120, 740)
+    store.settingsBotTab = .projects
+    try render(SettingsView(), store, "settings-projects", 1120, 740)
+    var enlarged = DisplayPreferences()
+    enlarged.uiScale = 120
+    store.setAppearance(enlarged)
+    for (tab, name) in [(BotSettingsTab.projects, "projects"), (.basics, "bot"), (.agents, "roles")] {
+      store.settingsBotTab = tab
+      try render(SettingsView(), store, "settings-compact-" + name, 860, 600, dark: true)
+    }
+    store.setAppearance(DisplayPreferences())
+    store.settingsPage = .cleanup
+    try render(SettingsView(), store, "cleanup-empty", 860, 600)
+    let examples = ["ログイン画面の仕組みを調べる", "エラーの原因を確認する", "導入手順を書き直す"]
+    let results: [WorktreeCleanupOutcome] = [
+      .eligible, .kept("未コミットの変更、未追跡ファイル、または無視されたファイルがあります。"), .kept("保持期間内です。")
+    ]
+    store.worktreeCleanupRows = examples.enumerated().map { index, task in
+      let project = index < projects.count ? projects[index] : Project(path: "/Projects/manta-docs")
+      let job = Job(botID: store.selected, project: project, choice: store.bots[0].main,
+                    prompt: task, status: "完了", finishedAt: .now)
+      return WorktreeCleanupRow(job: job, outcome: results[index])
+    }
+    try render(SettingsView(), store, "cleanup", 1120, 740)
+    store.setAppearance(enlarged)
+    try render(SettingsView(), store, "cleanup-compact", 860, 600, dark: true)
   }
 
   static func usageVariants(

@@ -93,6 +93,9 @@ usage-groups|n99cbd41d8adb4198bf2551b2d9b973e4|モデル別の内訳
 usage-large|nb469c5fb52eb4d60acecd139e31968c8|最小幅での使用量
 folded-log|nb5a781a0f2804542a442924f9242f121|長い貼り付け
 settings|n2971ba6caf2d49238493b8e15164c2a5|Bot の設定
+settings-agents|n43d60486963449b6b9840e7ae55c016a|会話とワーカー
+settings-projects|n2436a27d818c410eb266669d41ca2fb2|担当するフォルダ
+cleanup|n3b2fd8842e554ad391a1c0078c43846a|作業領域の整理
 accounts|n3c64c34c0215406f9ed8938e568b5283|アカウント
 projects|n21e538f18dd34ec48236c4ff77a94a15|プロジェクト
 appearance|ne1039b7ef46d45928c9bdc6e96f18bd9|外観・テーマ
@@ -106,7 +109,7 @@ edit-schedule|n08b0fd2dbec149c983a9945c4adc957a|予約を編集
 approval-prompt|n371b746695fe4d1fb02050d438025b8f|承認と入力欄
 approval-short|n05914cd31fe244209ef931adb20496e4|最小幅の承認と入力欄
 search|n9df0429529fe4c788b52e10405dc0a22|履歴を検索
-picker|n1259fd5747ee4ee8af49e8a8119b1df8|作業先を選ぶ
+picker|n1259fd5747ee4ee8af49e8a8119b1df8|ワーカーへの依頼
 FRAMES
 {
   echo '</nav>'

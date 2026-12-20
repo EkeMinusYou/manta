@@ -243,7 +243,7 @@ struct SettingsView: View {
       case .appearance: AppearancePane(tab: $appearanceTab)
       case .accounts: AccountSettings()
       case .projects: ProjectSettings()
-      case .cleanup: Color.clear.frame(height: 0)
+      case .cleanup: CleanupPane()
       }
     }
   }
