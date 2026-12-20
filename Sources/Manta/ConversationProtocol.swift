@@ -6,7 +6,17 @@ struct Turn {
   let jobID: String?
   let scheduled: String?
   let nonce = UUID().uuidString
-  var output = ""
+  private var rawOutput = ""
+  private var response: ConversationResponse?
+  var output: String {
+    get { rawOutput }
+    set {
+      rawOutput = ""
+      response = nil
+      appendOutput(newValue)
+    }
+  }
+  var visibleOutput: String { response?.text ?? rawOutput }
   var activity = "接続中…"
   var steps: [ToolStep] = []
   var searches = 0
@@ -15,6 +25,83 @@ struct Turn {
   var requestID: String?
   var cancelled = false
   var prefix: String { "MANTA[\(nonce)]" }
+
+  mutating func appendOutput(_ fragment: String) {
+    rawOutput.append(fragment)
+    guard jobID == nil, !fragment.isEmpty else { return }
+    if response == nil { response = ConversationResponse(prefix: prefix) }
+    response?.append(fragment)
+  }
+}
+
+private struct ConversationResponse {
+  private enum Line {
+    case matching(Int), visible, directive
+  }
+
+  private let prefix: [UInt8]
+  private var line = Line.matching(0)
+  private var hasPreviousLine = false
+  private(set) var text = ""
+
+  init(prefix: String) {
+    self.prefix = Array(prefix.utf8)
+  }
+
+  mutating func append(_ fragment: String) {
+    let lines = fragment.utf8.split(separator: 10, omittingEmptySubsequences: false)
+    for (index, bytes) in lines.enumerated() {
+      let complete = index < lines.count - 1
+      switch line {
+      case .directive:
+        if complete { endDirective() }
+      case .visible:
+        appendText(bytes, complete: complete)
+      case .matching(let matched):
+        appendCandidate(bytes, matched: matched, complete: complete)
+      }
+    }
+  }
+
+  private mutating func appendCandidate(
+    _ bytes: UTF8View, matched: Int, complete: Bool
+  ) {
+    let common = zip(bytes, prefix.dropFirst(matched)).prefix { $0 == $1 }.count
+    let total = matched + common
+    if total == prefix.count || (common == bytes.count && !complete) {
+      if matched == 0, common > 0, hasPreviousLine { text.unicodeScalars.removeLast() }
+      if total == prefix.count {
+        line = .directive
+        if complete { endDirective() }
+      } else {
+        line = .matching(total)
+      }
+      return
+    }
+    if matched > 0 {
+      if hasPreviousLine { text.append("\n") }
+      text.append(String(decoding: prefix.prefix(matched), as: UTF8.self))
+    }
+    appendText(bytes, complete: complete)
+  }
+
+  private mutating func appendText(_ bytes: UTF8View, complete: Bool) {
+    text.append(String(decoding: bytes, as: UTF8.self))
+    if complete {
+      text.append("\n")
+      hasPreviousLine = true
+      line = .matching(0)
+    } else {
+      line = .visible
+    }
+  }
+
+  private mutating func endDirective() {
+    if hasPreviousLine { text.append("\n") }
+    line = .matching(0)
+  }
+
+  private typealias UTF8View = String.UTF8View.SubSequence
 }
 
 struct ToolStep: Equatable {

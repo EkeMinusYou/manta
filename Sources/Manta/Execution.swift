@@ -199,7 +199,7 @@ extension Store {
       if turn.jobID != nil { log(key, action) }
     case .text(let text):
       if turn.output.isEmpty && turn.jobID != nil { log(key, "") }
-      turns[key]?.output += text
+      turns[key]?.appendOutput(text)
       if let i = library.jobs.firstIndex(where: { $0.id == key }) {
         library.jobs[i].log = String((library.jobs[i].log + text).suffix(60000))
       }

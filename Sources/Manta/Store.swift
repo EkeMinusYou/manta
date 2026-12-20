@@ -65,11 +65,7 @@ final class Store: ObservableObject {
     Dictionary(grouping: pending, by: { $0.botID }).mapValues { $0.count }
   }
   var busy: Bool { turns[selected] != nil }
-  var streaming: String {
-    guard let turn = turns[selected] else { return "" }
-    return turn.output.components(separatedBy: "\n").filter { !$0.hasPrefix(turn.prefix) }.joined(
-      separator: "\n")
-  }
+  var streaming: String { turns[selected]?.visibleOutput ?? "" }
   var activity: String { turns[selected]?.activity ?? "" }
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
