@@ -16,6 +16,7 @@ nav a:first-child,.routes a[aria-current=page]{background:#106e65;color:white}
 a:focus-visible,nav a:hover,.routes a:hover{outline:2px solid #13776e;outline-offset:2px}
 #caption{margin:10px 0 14px}
 #stage{position:relative;border-radius:14px;background:white;box-shadow:0 8px 24px #0f2f2d12}
+.patch{position:absolute;inset:0;pointer-events:none}
 .sheet{position:absolute;inset:0;display:grid;place-items:center;border-radius:inherit;background:#18383949}
 .sheet img{width:39.0625%;box-shadow:0 14px 42px #102d3080}
 img{display:block;width:100%;height:auto;border-radius:14px}
@@ -46,19 +47,44 @@ const frames = {}
 function frameURL(name) {
   return frames[name] || '../dist/ConversationDirections/' + name + '.png'
 }
-const today = [
-  ['GitHub のレビュー','review',265,133,610,97],
-  ['Gitea の再依頼','gitea',265,233,610,97],
-  ['承認待ち','approval',265,335,610,100],
-  ['相手待ち','waiting',265,654,610,98],
-  ['14時の予定','meeting',932,395,327,112]
-]
 const side = [
-  ['今日','today',9,123,210,44],
-  ['依頼と結果','requests',9,170,210,44],
-  ['メインチャット','main',9,296,210,65],
-  ['サービス連携','connect',9,666,210,49]
+  ['今日','today',9,89,210,36],
+  ['相談','start',9,127,210,36],
+  ['依頼と結果','requests',9,165,210,36],
+  ['GitHub のレビュー · web #482','review',9,258,210,50],
+  ['Gitea の再依頼 · api #81','gitea',9,310,210,50],
+  ['承認待ち','approval',9,366,210,36],
+  ['返信の候補','slack',9,404,210,36],
+  ['相手待ち','waiting',9,442,210,36],
+  ['ヤッチョの会話','main',9,533,210,51],
+  ['サービス連携','connect',9,705,210,36]
 ]
+const agenda = ['14時の予定','meeting',932,395,327,112]
+const today = [
+  ['依頼と結果を開く','requests',699,98,171,50],
+  ['ヤッチョの作業','main',267,149,600,95],
+  ['コマンドを確認','approval',267,254,600,97],
+  agenda
+]
+const past = ['前回の調査','history',267,404,600,99]
+const expand = ['会話を広げる','start',724,539,155,51]
+const question = [
+  ['この場で相談する','quick',795,664,62,63],
+  expand,['添付した予定','meeting',283,666,197,58]
+]
+const resume = [
+  ['相談を続ける','quick',267,599,600,147],expand
+]
+const saved = [
+  ['会議メモを開く','quickmemo',267,599,427,147],expand,
+  ['依頼と結果で見る','requests',699,689,170,48]
+]
+const finished = [['結果を開く','quickadded',267,599,427,147],expand,saved[2]]
+const paired = [
+  ['会話を広げる','start',728,11,151,46],
+  ['進行中の仕事へ','today',504,11,142,46],agenda
+]
+const list = ['依頼と結果を開く','requests',1090,9,149,48]
 const back = ['今日に戻る','today',250,7,93,49]
 const source = ['前回の調査','history',278,447,579,99]
 const details = ['レビューを見る','review',277,214,579,99]
@@ -72,25 +98,66 @@ const share = [
   ['キャンセル','review',1096,510,118,54]
 ]
 const screens = {
-  today:['10:34　次の会議まで26分。レビュー、返信の候補、Bot の承認待ちと、午後の予定を確認します。',
-    today[0],['Slack の返信候補','slack',265,487,610,107],...today.slice(1)],
+  today:['左からレビューや承認待ちを開けます。14時の予定について、下の相談欄から聞いてみましょう。',
+    ...question,...today,past],
+  start:['Bot を選ばずに話せる「相談」です。朝の英語の質問に続けて、予定の説明を添えて会議の準備を始めます。',
+    ['会議について聞く','general',1113,676,64,64],
+    ['予定と並べる','today',925,8,152,50],['添付した予定','meeting',337,682,192,52],list],
+  quick:['予定を見ながら相談しています。続けて「じゃあ、その内容で会議メモを作って」と頼めます。',
+    ['このままメモを頼む','quickmemo',794,676,64,63],...paired,
+    ['参照した予定','meeting',292,403,317,62]],
+  general:['「今日」と同じ相談です。会話を広げても、答えと入力中の依頼はそのままです。',
+    ['このままメモを頼む','memo',1113,676,64,64],
+    ['予定と並べる','quick',925,8,152,50],['参照した予定','meeting',349,403,318,62],list],
+  quickmemo:['会議メモが同じ会話に残りました。「依頼と結果」からも開けます。Bot への共有や外部への送信はしていません。',
+    ['依頼と結果で見る','requests',268,414,598,175],['会話を広げる','memo',728,11,151,46],paired[1],agenda,
+    ['参照した予定','meeting',293,287,308,49]],
+  memo:['会議メモは自分用の下書きです。Bot を選んだり、会話を転送したりする操作はありません。',
+    ['依頼と結果で見る','requests',325,414,858,175],
+    ['予定と並べる','quickmemo',925,8,152,50],['参照した予定','meeting',350,287,308,49],list],
+  quickpermit:['web の担当が決まっている例です。変更先と渡す一文だけを確認できます。下書きに戻しても会議メモは残ります。',
+    ['変更を許可する例','quickadded',671,549,183,62],['下書きに戻す','quickmemo',532,549,135,62],
+    ['会話を広げる','permit',728,11,151,46],paired[1],agenda,['元の相談を読む','quickmemo',267,92,600,70]],
+  permit:['初めて作業先に書き込むところで確認します。Bot や会話を選び直す操作はありません。',
+    ['変更を許可する例','added',987,549,185,62],['下書きに戻す','memo',850,549,130,62],
+    ['予定と並べる','quickpermit',925,8,152,50],list,['元の相談を読む','memo',324,92,860,70]],
+  added:['元の相談にワーカーの結果が届く例です。テストの追加と、別件で承認を待つテストの実行は区別しています。',
+    ['依頼と結果で見る','requests',324,401,860,152],['元の相談を読む','memo',324,92,860,70],
+    ['予定と並べる','quickadded',925,8,152,50],list],
+  quickadded:['続きは元の相談で読めます。別のチャットを探したり、会議の説明を送り直したりする操作はありません。',
+    ['依頼と結果で見る','requests',267,401,600,152],['元の相談を読む','quickmemo',267,92,600,70],...paired],
+  delivered:['会議メモと、メモを元に依頼した作業を個別にたどれます。どちらも同じ相談に戻ります。',
+    ['テストの変更を見る','added',264,133,938,87],['会議メモを読む','memo',264,227,938,84],
+    ['今日に戻る','today'],['ヤッチョの作業','main',264,312,938,84],
+    ['承認待ち','approval',264,399,938,84],['12月18日の原文','history',264,543,938,85],
+    ['相談に戻る','start',1100,6,154,50]],
+  finished:['今日の予定を見ながら、相談の続きと作業結果を開けます。以前のテスト実行の依頼は承認待ちのままです。',
+    ...finished,...today,past],
+  recorded:['「依頼と結果」にメモが加わりました。依頼したときの言葉から、質問、答え、会議メモを一緒に読み返せます。',
+    ['元の相談を読む','memo',264,144,938,104],['今日に戻る','today'],
+    ['ヤッチョの作業','main',264,256,938,96],['承認待ち','approval',264,359,938,97],
+    ['12月18日の原文','history',264,527,938,99],['相談に戻る','start',1100,6,154,50]],
+  resume:['他の仕事を見ている間も、下の相談欄から会議の準備を再開できます。',
+    ...resume,...today,past],
+  saved:['下の相談欄に、さきほど作った会議メモが残っています。予定と並べて読むこともできます。',
+    ...saved,...today,past],
   review:['PR のリンクを手がかりに、Slack の相談、14時の会議、前回の調査を一緒に読めます。',
     ['共有内容を選ぶ','share',923,459,193,65],
     source,['関連する予定','meeting',278,333,579,99],back],
   gitea:['社内の Gitea から来た再依頼です。前回の指摘とその後の変更を確認します。',
     back,['一覧に戻る','today',925,458,176,66]],
   meeting:['次の会議の準備です。カレンダーから関連する未レビューの PR と過去の依頼をたどれます。',
-    details,source,back,['関連レビューへ','review',921,433,237,64]],
-  requests:['B の依頼一覧です。作業中の依頼と完了した結果が並び、当時の言葉から会話を開けます。',
+    ['予定について相談','start',921,503,243,56],details,source,back,['関連レビューへ','review',921,433,237,64]],
+  requests:['Bot に任せた仕事の一覧です。作業中の依頼と完了した結果が並び、当時の言葉から会話を開けます。',
     ['12月18日の原文','history',264,462,938,119],
     ['承認待ち','approval',264,265,938,101],
-    ['メインチャットへ','main',1002,4,247,58],
+    ['ヤッチョの会話へ','main',1002,4,247,58],
     ['今の依頼','main',264,155,938,101]],
   history:['元の会話から、今のレビューに戻れます。過去の提案と、現在の未レビュー状態を区別します。',
     ['今のレビュー','review',362,430,549,75],
     ['一覧に戻る','requests',259,72,183,52],
     ['最新の会話へ','main',1059,72,154,52],compose[0]],
-  main:['いつもの相談は Bot ごとのメインチャットで続けられます。別の仕事はワーカーに直接渡せます。',
+  main:['ヤッチョの記憶や過去の会話を踏まえて話せます。別の仕事はワーカーに直接渡せます。',
     ...compose],
   dispatch:['会話の下書きを残して、別の作業先へ新しい依頼を書けます。この例は送信前までです。',
     ['会話に戻る','main',585,587,119,51]],
@@ -107,7 +174,7 @@ const screens = {
   slack:['自分宛てのメンションがあり、このスレッドにまだ返信がない例です。別の場所で返していれば候補から外せます。',
     ['返信不要にする','dismiss',924,389,156,66],back],
   dismiss:['この投稿だけを候補から外しました。Slack の既読や投稿には影響しません。取り消せます。',
-    ['元に戻す','undo',750,510,108,60],...today],
+    ['元に戻す','undo',747,389,116,59],...today],
   waiting:['相手からの返事を待つ投稿を自分で追跡できます。自動で催促を送ることはありません。',
     back,['一覧に戻る','today',924,389,175,66]],
   approval:['Manta の実行許可も自分の番です。ここでは対象とコマンドの確認までを試せます。',
@@ -115,41 +182,85 @@ const screens = {
   connect:['対象のリポジトリ、カレンダー、チャンネルを絞ります。外部データの読み取りと Bot への共有を分けます。',
     ['今日に戻る','today',1082,7,165,49],['取得失敗の例','stale']],
   stale:['Slack の更新に失敗した例です。未返信がないとは判断せず、最後に確認できた時刻を表示します。',
-    ['接続を確認','excluded',269,458,608,126],['通常時に戻る','today']],
-  excluded:['Slack だけを再確認します。このデモでは次の画面で接続が回復し、返信候補が表示されます。',
-    ['もう一度確認','today',975,649,190,65],['失敗時の一覧','stale',1082,7,165,49]]
+    ['接続を確認','excluded',267,370,600,104],['通常時に戻る','retry'],...today],
+  excluded:['Slack だけを再確認します。接続が回復しても、返信不要にした投稿は候補から外れたままです。',
+    ['もう一度確認','retry',975,649,190,65],['失敗時の一覧','stale',1082,7,165,49]]
 }
 const samples = [
-  ['今日','today'],['依頼と結果','requests'],['メインチャット','main'],['連携の範囲','connect'],
-  ['Slack 取得失敗の例','stale'],['最初から','reset']
+  ['今日','today'],['相談','start'],['依頼と結果','requests'],['Bot の会話','main'],
+  ['連携の範囲','connect'],['Slack 取得失敗の例','stale'],['最初から','reset']
 ]
 function view(hash) {
   const [route,...flags] = hash.split('/')
   const mode = Object.hasOwn(screens,route) ? route : 'today'
-  const draft = ['draft','limited'].find(x=>x===mode || flags.includes(x))
-  const hidden = mode==='dismiss' || flags.includes('dismiss')
-  const screen = mode==='main' && draft ? draft : mode==='today' && hidden ? 'dismiss' : mode
-  const [caption,...actions] = screens[screen]
+  const has = key => key===mode || flags.includes(key)
+  const draft = ['draft','limited'].find(has)
+  const hidden = has('dismiss')
+  const offline = ['excluded','stale'].some(has)
+  const complete = ['added','quickadded','delivered','finished']
+  const withMemo = ['memo','quickmemo','recorded','saved','permit','quickpermit']
+  const changed = complete.some(has)
+  const reviewing = ['permit','quickpermit'].includes(mode)
+  const done = changed || withMemo.some(has)
+  const asked = done || ['quick','general','resume'].some(has)
+  const home = changed ? 'finished' : done ? 'saved' : asked ? 'resume' : 'today'
+  const resolve = {
+    main:draft || 'main',
+    today:offline ? 'stale' : hidden ? 'dismiss' : home,
+    start:changed ? 'added' : done ? 'memo' : asked ? 'general' : 'start',
+    requests:changed ? 'delivered' : done ? 'recorded' : 'requests',
+    quick:changed ? 'quickadded' : done ? 'quickmemo' : 'quick',
+    connect:offline ? 'excluded' : 'connect',
+    slack:offline ? 'excluded' : hidden ? 'dismiss' : 'slack',
+    waiting:offline ? 'excluded' : 'waiting'
+  }
+  const screen = resolve[mode] || mode
+  let [caption,...actions] = screens[screen]
+  const patches = []
+  if (screen==='memo' || screen==='quickmemo') {
+    const compact = screen==='quickmemo'
+    if (changed) {
+      caption = '会議メモを作ったときの会話です。追加したテストは「最新の結果」から開けます。'
+      actions.unshift(['最新の結果',compact ? 'quickadded' : 'added'])
+      patches.push(compact ? ['quickadded',260,606,620,147] : ['added',314,606,880,147])
+    } else {
+      actions.splice(1,0,['テスト追加を頼む',compact ? 'quickpermit' : 'permit',compact ? 794 : 1113,676,64,64])
+    }
+  }
+  if (screen==='dismiss' || screen==='stale') {
+    actions.push(...(changed ? finished : done ? saved : asked ? resume : question))
+    if (asked) patches.push([home,247,520,632,240])
+  }
+  // Reuse the same rendered sidebar and footer for status changes on other screens.
+  if (offline && !['stale','excluded'].includes(screen)) {
+    patches.push(['stale',15,406,197,72])
+    if (!['main','draft','limited','dispatch','history'].includes(screen)) {
+      patches.push(['stale',0,784,1280,36])
+    }
+  } else if (hidden && !offline && screen!=='dismiss') {
+    patches.push(['dismiss',177,408,29,27])
+  }
   function target(goal) {
     if (goal==='reset') return '#today'
-    if (goal.startsWith('system.html')) return goal
-    const next = goal==='undo' ? 'today' : goal
+    const next = ['undo','retry'].includes(goal) ? 'today' : reviewing && goal==='start' ? 'permit' : goal
     const carry = []
     if (hidden && goal!=='undo' && goal!=='dismiss') carry.push('dismiss')
+    if (offline && !['retry','stale','excluded'].includes(goal)) carry.push('stale')
     if (draft && !['draft','limited'].includes(next)) carry.push(draft)
+    if (changed && !complete.includes(next)) carry.push('added')
+    else if (asked && !withMemo.includes(next) && !complete.includes(next)) carry.push(done ? 'memo' : 'general')
     return '#' + [next,...carry].join('/')
   }
-  const offline = ['excluded','stale'].includes(screen)
-  const sidebar = side.map(([label,goal,...area])=>[
-    label, offline && goal==='connect' ? 'excluded' : offline && goal==='today' ? 'stale' : goal,...area
+  const sidebar = screen==='dispatch' ? [] : side.map(([label,goal,...area])=>[
+    offline && ['waiting','slack'].includes(goal) ? label + 'の接続を確認' : label,goal,...area
   ])
-  return {screen,caption,actions,sidebar:screen==='dispatch'?[]:sidebar,target,draft}
+  return {screen,caption,actions,sidebar,patches,target,draft}
 }
 const stage = document.getElementById('stage')
 const nav = document.querySelector('nav')
 const routes = document.querySelector('.routes')
 function show() {
-  const {screen,caption,actions,sidebar,target,draft} = view(location.hash.slice(1))
+  const {screen,caption,actions,sidebar,patches,target,draft} = view(location.hash.slice(1))
   document.getElementById('caption').textContent = caption
   const image = stage.querySelector('img')
   image.src = frameURL(screen==='dispatch' ? draft || 'main' : screen)
@@ -157,6 +268,14 @@ function show() {
   nav.replaceChildren()
   routes.replaceChildren()
   stage.replaceChildren(image)
+  for (const [frame,x,y,w,h] of patches) {
+    const overlay = document.createElement('img')
+    overlay.src = frameURL(frame)
+    overlay.alt = ''
+    overlay.className = 'patch'
+    overlay.style.clipPath = 'inset(' + [y/8.2,(1280-x-w)/12.8,(820-y-h)/8.2,x/12.8].join('% ') + '%)'
+    stage.append(overlay)
+  }
   if (screen==='dispatch') {
     const sheet = document.createElement('div')
     sheet.className = 'sheet'

@@ -43,6 +43,20 @@ waiting|na38dd4ab9d434fe7b55e4730e0b224c1
 approval|nb025856e211342a1be61a367d4f8681b
 connect|nffc31c0cd586429cae1d779f5aac31bb
 excluded|nc40ab39fc9bf45b8ae835379cc2a50f2
+start|n9049c3d06cf7446ab5763cd7e1357108
+quick|nb7687d60d64144c39c73694dfedbac9e
+general|na4bde888a84444bb9e3b6a24f41094fb
+quickmemo|nb9ab8b4634e74137a6f6d973774f76e9
+memo|n56d9544f17354cfcbcd215642e2b1e48
+recorded|nf29d584ae65847d5a4d1196934b3cc1f
+resume|n81228c113527485fbf1e15192fee3ca7
+saved|n04c803963bbb414ea65ec794029e5e9c
+permit|nffa34a95c0f843a7a25f9525974e4dab
+quickpermit|n3d1d02bfae934f0281d271eb34b71235
+added|n7a3e0963273643ac9cd9148536e0361a
+quickadded|n0da8804ead534b16a1b62d85bc1c385d
+delivered|nf4226fe9fc2340dab264a28817bea46d
+finished|nacb2c719d1184bc19ef0d4a369acac3b
 FRAMES
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
@@ -130,7 +144,7 @@ small{color:#496167}
 <figcaption>理由だけならこの場で確認できる。経緯を確かめるときは原文へ、今の設定を確かめるときは仕事のノートへ移動する。</figcaption>
 <div class="links"><a href="#D">理由を閉じる</a><a href="#A">会話で読む</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
 </figure>
-<p><a href="workday.html">今日の仕事・依頼と結果・メインチャットを試す →</a>　<a href="system.html">Bot ごとの統合案を見る</a></p>
+<p><a href="workday.html">今日の仕事・相談・依頼と結果を試す →</a>　<a href="system.html">Bot ごとの統合案を見る</a></p>
 <small>LazyPencil の比較用デモです。左右キーで案を切り替え、画像の下のリンクで移動できます。承認や送信は動作しません。</small>
 </main>
 <script>
@@ -170,6 +184,8 @@ names = sys.argv[2:]
 
 def image(name):
     data = (out / (name + ".png")).read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"Failed to render {name}.png")
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
 
 def bundle(page, template, group):
@@ -180,6 +196,8 @@ def bundle(page, template, group):
         assets = {name: image(name) for name in group}
         assert "const frames = {}" in html
         html = html.replace("const frames = {}", "const frames = " + json.dumps(assets))
+    if re.search(r'<img\b[^>]*\bsrc="(?!data:image/png;base64,)', html):
+        raise ValueError(f"{page} still depends on an external image")
     (out / page).write_text(html)
     return html
 
