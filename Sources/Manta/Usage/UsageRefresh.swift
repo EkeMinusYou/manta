@@ -34,7 +34,9 @@ extension Store {
     async
   {
     let id = account.id
-    guard selected == botID, !Task.isCancelled, let ticket = usage.begin(id, force: force) else {
+    guard selected == botID, bot?.allowed.contains(id) == true, !Task.isCancelled,
+      let ticket = usage.begin(id, force: force)
+    else {
       return
     }
     let choice = Choice(accountID: id)

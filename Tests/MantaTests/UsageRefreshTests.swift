@@ -86,15 +86,20 @@ struct UsageRefreshTests {
   @Test func permissionsRevokedDuringReadDiscardTheResult() async throws {
     defer { try? FileManager.default.removeItem(at: root) }
     let gate = DispatchSemaphore(value: 0)
+    let (started, signal) = AsyncStream<Void>.makeStream()
     let store = try makeStore { _, _, _ in
-      _ = gate.wait(timeout: .now() + 5)
+      signal.yield()
+      guard gate.wait(timeout: .now() + 30) == .success else {
+        throw MantaError("権限の変更が完了しませんでした。")
+      }
       return UsageReading(windows: [UsageWindow(id: "test", label: "5時間", usedPercent: 11)])
     }
-    let refresh = Task { await store.refreshUsage(accountID: personal.id) }
-    let limit = Date().addingTimeInterval(3)
-    while store.usage.accounts[personal.id]?.loading != true && Date() < limit {
-      await Task.yield()
+    let refresh = Task {
+      defer { signal.finish() }
+      await store.refreshUsage(accountID: personal.id)
     }
+    var iterator = started.makeAsyncIterator()
+    _ = await iterator.next()
     #expect(store.usage.accounts[personal.id]?.loading == true)
     store.library.bots[0].allowed.removeAll()
     gate.signal()
