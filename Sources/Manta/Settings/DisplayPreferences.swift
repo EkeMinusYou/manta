@@ -3,7 +3,47 @@ import Foundation
 struct DisplayPreferences: Codable, Equatable {
   enum Theme: String, Codable, CaseIterable { case system, light, dark }
   enum Accent: String, Codable, CaseIterable { case teal, blue, violet, rose, orange, slate }
-  enum Width: String, Codable, CaseIterable { case narrow, standard, wide, full }
+
+  struct Width: Codable, Hashable {
+    static let range = 0...200
+    static let narrow = Self(position: range.lowerBound)
+    static let standard = Self(position: 144)
+    static let wide = Self(position: 176)
+    static let full = Self(position: range.upperBound)
+    private static let named: [(name: String, width: Self)] = [
+      ("narrow", .narrow), ("standard", .standard), ("wide", .wide), ("full", .full),
+    ]
+    static let presets = named.map(\.width)
+
+    let position: Int
+
+    init(position: Int) {
+      self.position = min(Self.range.upperBound, max(Self.range.lowerBound, position))
+    }
+
+    init(from decoder: Decoder) throws {
+      let value = try decoder.singleValueContainer()
+      if let position = try? value.decode(Int.self) {
+        self.init(position: position)
+      } else if let name = try? value.decode(String.self),
+        let preset = Self.named.first(where: { $0.name == name })
+      {
+        self = preset.width
+      } else {
+        throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid reading width")
+      }
+    }
+
+    func encode(to encoder: Encoder) throws {
+      var value = encoder.singleValueContainer()
+      if let preset = Self.named.first(where: { $0.width == self }) {
+        try value.encode(preset.name)
+      } else {
+        try value.encode(position)
+      }
+    }
+  }
+
   enum Spacing: String, Codable, CaseIterable { case compact, standard, spacious }
   enum Sidebar: String, Codable, CaseIterable { case standard, tinted, translucent }
   enum Material: String, Codable, CaseIterable { case sidebar, window, menu, popover }

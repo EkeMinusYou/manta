@@ -14,20 +14,35 @@ struct ConversationLayout {
     compactHeight = height < 720
     let width = max(0, width)
     let extra = max(0, width - 900)
-    switch preference {
-    case .narrow: columnWidth = min(790, width)
-    case .standard: columnWidth = width - (extra * 0.20).rounded()
-    case .wide: columnWidth = width - (extra * 0.08).rounded()
-    case .full: columnWidth = width
+    let narrow = min(790, width)
+    let standard = width - (extra * 0.20).rounded()
+    let wide = width - (extra * 0.08).rounded()
+    let bubbleInset: CGFloat = 125
+    func stop(_ preset: DisplayPreferences.Width, _ column: CGFloat, _ bubble: CGFloat)
+      -> (position: Int, column: CGFloat, bubble: CGFloat)
+    {
+      (preset.position, column, min(max(0, column - bubbleInset), bubble))
     }
-    let content = max(0, columnWidth - 70)
-    let available = max(0, content - 55)
-    switch preference {
-    case .narrow: bubbleWidth = min(466, available)
-    case .standard: bubbleWidth = min(available, max(466, (content * 0.735).rounded()))
-    case .wide: bubbleWidth = min(available, max(655, (content * 0.85).rounded()))
-    case .full: bubbleWidth = available
+    let stops = [
+      stop(.narrow, narrow, 466),
+      stop(.standard, standard, max(466, ((standard - 70) * 0.735).rounded())),
+      stop(.wide, wide, max(655, ((wide - 70) * 0.85).rounded())),
+      stop(.full, width, width),
+    ]
+    let index = stops.dropFirst().firstIndex { preference.position <= $0.position }
+      ?? (stops.count - 1)
+    let lower = stops[index - 1]
+    let upper = stops[index]
+    let interval = CGFloat(upper.position - lower.position)
+    let fraction = CGFloat(preference.position - lower.position) / interval
+    func interpolate(_ start: CGFloat, _ end: CGFloat) -> CGFloat {
+      if fraction == 0 { return start }
+      if fraction == 1 { return end }
+      return min(end, max(start, (start + (end - start) * fraction).rounded()))
     }
+    let column = interpolate(lower.column, upper.column)
+    columnWidth = column
+    bubbleWidth = min(max(0, column - bubbleInset), interpolate(lower.bubble, upper.bubble))
   }
 }
 
