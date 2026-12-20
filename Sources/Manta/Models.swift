@@ -37,15 +37,49 @@ struct Choice: Codable, Hashable {
 struct Bot: Identifiable, Codable, Equatable {
   var id: String
   var name: String
-  var allowed: [String] = []
-  var main = Choice()
-  var worker = Choice()
-  var upkeepDays = 1
+  var allowed: [String]
+  var main: Choice
+  var worker: Choice
+  var upkeepDays: Int
+  private var assignedProjects: [String]?
+
+  var projectIDs: [String] {
+    get { assignedProjects ?? [] }
+    set { assignedProjects = newValue }
+  }
+
+  init(
+    id: String, name: String, allowed: [String] = [], main: Choice = Choice(),
+    worker: Choice = Choice(), upkeepDays: Int = 1, projectIDs: [String] = []
+  ) {
+    self.id = id
+    self.name = name
+    self.allowed = allowed
+    self.main = main
+    self.worker = worker
+    self.upkeepDays = upkeepDays
+    assignedProjects = projectIDs
+  }
+
+  mutating func restoreProjectAssignments(registeredIDs: [String]) {
+    projectIDs = (assignedProjects ?? registeredIDs).filter(Set(registeredIDs).contains)
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, name, allowed, main, worker, upkeepDays
+    case assignedProjects = "projectIDs"
+  }
 }
 struct Project: Codable, Identifiable, Hashable {
   var path: String
   var id: String { path }
   var name: String { URL(fileURLWithPath: path).lastPathComponent }
+
+  init(path: String) { self.path = path }
+
+  init(folder: URL) {
+    self.init(path: folder.resolvingSymlinksInPath().standardizedFileURL.path)
+  }
 }
 struct Message: Codable, Identifiable, Hashable {
   var id = UUID().uuidString

@@ -17,9 +17,8 @@ final class Store: ObservableObject {
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
-      drafts[oldValue] = (draft, selectedProjects)
-      (draft, selectedProjects) = drafts[selected] ?? ("", [])
-      selectedProjects.formIntersection(projects.map(\.id))
+      drafts[oldValue] = draft
+      draft = drafts[selected] ?? ""
       unread.remove(selected)
       messages = []
       soul = ""
@@ -46,12 +45,16 @@ final class Store: ObservableObject {
   @Published var sourceMessageID: String?
   @Published var turns = [String: Turn]()
   var scheduledResults = [String: [String]]()
-  private var drafts = [String: (String, Set<String>)]()
+  private var drafts = [String: String]()
   private var histories = [String: History]()
   private var readable = true
   var bots: [Bot] { library.bots }
   var accounts: [Account] { library.accounts }
   var projects: [Project] { library.projects }
+  func projects(for botID: String) -> [Project] {
+    let ids = Set(bots.first { $0.id == botID }?.projectIDs ?? [])
+    return projects.filter { ids.contains($0.id) }
+  }
   var bot: Bot? { bots.first { $0.id == selected } }
   var jobs: [Job] { library.jobs.filter { $0.botID == selected } }
   var approvals: [Approval] { pending.filter { $0.botID == selected } }
@@ -171,7 +174,7 @@ final class Store: ObservableObject {
   }
 
   @discardableResult
-  func saveBot(_ updated: Bot) -> Bool {
+  func saveBot(_ updated: Bot, adding projects: [Project] = []) -> Bool {
     guard let index = bots.firstIndex(where: { $0.id == updated.id }) else {
       error = "Bot が見つかりません。"
       return false
@@ -188,19 +191,39 @@ final class Store: ObservableObject {
       error = "Bot の名前を入力してください。"
       return false
     }
-    let old = bots[index]
-    let conversationChanged = old.main != updated.main || old.allowed != updated.allowed
-    let restart = conversationChanged || old.name != updated.name
     var candidate = library
+    let assigned = Set(updated.projectIDs)
+    for project in projects where assigned.contains(project.id) && !candidate.projects.contains(project) {
+      let folder = URL(fileURLWithPath: project.path, isDirectory: true)
+      guard project.path.hasPrefix("/"), Project(folder: folder) == project,
+        (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+      else {
+        error = "作業先のフォルダを開けません。確認して選び直してください。\n" + project.path
+        return false
+      }
+      candidate.projects.append(project)
+    }
+    guard assigned.isSubset(of: Set(candidate.projects.map(\.id))) else {
+      error = "担当するフォルダは登録済みの作業先から選んでください。"
+      return false
+    }
+    let old = bots[index]
+    let accountChanged = old.main != updated.main || old.allowed != updated.allowed
+    let restart = accountChanged || old.name != updated.name || Set(old.projectIDs) != assigned
     candidate.bots[index] = updated
     if restart { candidate.sessions.removeValue(forKey: old.id) }
     guard saveSettings(candidate) else { return false }
-    if conversationChanged || old.worker != updated.worker {
-      for item in pending where item.botID == old.id && item.proposal != nil { answer(item, nil) }
+    for item in pending where item.botID == old.id {
+      if let proposal = item.proposal,
+        accountChanged || old.worker != updated.worker || !assigned.contains(proposal.project.id)
+      {
+        answer(item, nil)
+      }
     }
     if restart { cancel(old.id) }
     for job in library.jobs
-    where job.botID == old.id && job.active && !updated.allowed.contains(job.choice.accountID) {
+    where job.botID == old.id && job.active
+      && (!updated.allowed.contains(job.choice.accountID) || !assigned.contains(job.project.id)) {
       stopJob(job.id)
     }
     return true
@@ -248,7 +271,7 @@ final class Store: ObservableObject {
 
   @discardableResult
   func addProject(_ url: URL) -> Bool {
-    let project = Project(path: url.resolvingSymlinksInPath().standardizedFileURL.path)
+    let project = Project(folder: url)
     guard !projects.contains(project) else { return true }
     var candidate = library
     candidate.projects.append(project)
@@ -263,8 +286,15 @@ final class Store: ObservableObject {
     }
     var candidate = library
     candidate.projects.removeAll { $0 == project }
+    let affectedBots = candidate.bots.indices.filter {
+      candidate.bots[$0].projectIDs.contains(project.id)
+    }
+    for index in affectedBots {
+      candidate.bots[index].projectIDs.removeAll { $0 == project.id }
+      candidate.sessions.removeValue(forKey: candidate.bots[index].id)
+    }
     guard saveSettings(candidate) else { return false }
-    selectedProjects.remove(project.id)
+    for index in affectedBots { cancel(candidate.bots[index].id) }
     for item in pending where item.proposal?.project == project { answer(item, nil) }
     return true
   }
@@ -352,6 +382,10 @@ final class Store: ObservableObject {
           .project,
           let bot = self.bots.first(where: { $0.id == id })
         {
+          guard self.projects(for: id).contains(project) else {
+            self.notStarted(id, scheduled: runID, reason: self.unassignedProjectMessage(project))
+            return
+          }
           let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
           do {
             let origin = try self.record(id, "system", "予約実行 · " + project.name + "\n" + prompt)

@@ -3,19 +3,25 @@ import Foundation
 extension Store {
   func send() {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, let bot, !busy || !selectedProjects.isEmpty else { return }
+    guard !text.isEmpty, let bot, !busy else { return }
     if sourceMessageID != nil { restoreRecent() }
-    let destinations = projects.filter { selectedProjects.contains($0.path) }
-    if destinations.isEmpty {
-      if submit(bot.id, text) { draft = "" }
-      return
+    if submit(bot.id, text) { draft = "" }
+  }
+
+  @discardableResult
+  func requestWork(_ request: String, projectIDs: Set<String>) -> Bool {
+    let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, let bot else { return false }
+    let destinations = projects(for: bot.id).filter { projectIDs.contains($0.id) }
+    guard !destinations.isEmpty, Set(destinations.map(\.id)) == projectIDs else {
+      error = "この Bot が担当する作業先を選んでください。"
+      return false
     }
-    attempt {
+    return attempt {
       let choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
       _ = try library.account(choice, for: bot.id, home: home)
+      if sourceMessageID != nil { restoreRecent() }
       let origin = try record(bot.id, "user", text)
-      draft = ""
-      selectedProjects = []
       for project in destinations {
         dispatch(Job(
           botID: bot.id, project: project, choice: choice, prompt: text, originMessageID: origin))
@@ -53,7 +59,7 @@ extension Store {
       throw MantaError("Bot が見つかりません。")
     }
     let prompt = try turn.prompt(
-      bot: bot, history: history(bot.id), projects: projects, context: context)
+      bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context)
     try launch(turn, choice: bot.main, cwd: folder(bot.id), prompt: prompt)
   }
 
@@ -62,7 +68,12 @@ extension Store {
       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return }
     if job.active {
-      library.jobs[index(job)!].queued.append(text)
+      guard turns[id]?.cancelled == false, let index = index(job) else { return }
+      guard projects(for: job.botID).contains(job.project) else {
+        error = unassignedProjectMessage(job.project)
+        return
+      }
+      library.jobs[index].queued.append(text)
       log(id, "次の指示を受け付けました: " + text)
       save()
     } else {
@@ -77,8 +88,9 @@ extension Store {
   }
 
   func dispatch(_ job: Job, next: String? = nil, scheduled: String? = nil) {
-    guard turns[job.id] == nil, projects.contains(job.project) else {
-      notStarted(job.botID, scheduled: scheduled, reason: job.project.name + " の作業先を確認してください。")
+    guard turns[job.id] == nil else { return }
+    guard projects(for: job.botID).contains(job.project) else {
+      notStarted(job.botID, scheduled: scheduled, reason: unassignedProjectMessage(job.project))
       return
     }
     do {
@@ -108,6 +120,9 @@ extension Store {
             finish(job.id, failure: "中断")
             return
           }
+          guard projects(for: job.botID).contains(job.project) else {
+            throw MantaError(unassignedProjectMessage(job.project))
+          }
           library.jobs[i].status = "実行中"
           save()
           let notes = try history(job.botID).memory()
@@ -126,7 +141,11 @@ extension Store {
     }
   }
 
-  private func notStarted(_ id: String, scheduled: String?, reason: String) {
+  func unassignedProjectMessage(_ project: Project) -> String {
+    "「\(project.name)」を作業先として使うには、Bot 設定で担当するフォルダに追加してください。"
+  }
+
+  func notStarted(_ id: String, scheduled: String?, reason: String) {
     let message = "未実行 · " + reason
     attempt { try record(id, "system", message) }
     if let scheduled { report(scheduled, result: message) } else { error = message }
@@ -333,9 +352,12 @@ extension Store {
   private func prepareProposal(
     _ id: String, _ path: String, _ task: String, _ cmd: Directive, scheduled: String?
   ) throws -> Approval {
-    guard let bot = bots.first(where: { $0.id == id }),
-      let project = projects.first(where: { $0.path == path })
-    else { throw MantaError("作業先が登録されていません。\(path)") }
+    guard let bot = bots.first(where: { $0.id == id }) else {
+      throw MantaError("Bot が見つかりません。")
+    }
+    guard let project = projects(for: id).first(where: { $0.path == path }) else {
+      throw MantaError("この Bot の作業先ではありません。\(path)")
+    }
     var choice = bot.worker.accountID.isEmpty ? bot.main : bot.worker
     if let account = cmd.account, account != choice.accountID {
       choice = Choice(accountID: account)

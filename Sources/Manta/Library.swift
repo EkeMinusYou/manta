@@ -42,6 +42,7 @@ struct Library: Codable {
       else {
         throw MantaError("設定に不正な識別子があります。")
       }
+      library.restoreProjectAssignments()
       for i in library.jobs.indices where library.jobs[i].active {
         library.jobs[i].status = "中断"
         if !library.jobs[i].queued.isEmpty {
@@ -81,6 +82,9 @@ struct Library: Codable {
         library.projects.append(project)
       }
     }
+    for index in library.bots.indices {
+      library.bots[index].projectIDs = library.projects.map(\.id)
+    }
     return library
   }
 
@@ -107,6 +111,14 @@ struct Library: Codable {
     }
     return account
   }
+
+  private mutating func restoreProjectAssignments() {
+    let registeredIDs = projects.map(\.id)
+    for index in bots.indices {
+      bots[index].restoreProjectAssignments(registeredIDs: registeredIDs)
+    }
+  }
+
   private struct LegacyBot: Decodable {
     var name: String
     var agent: String?

@@ -15,8 +15,10 @@ struct ProposalTests {
     var bot = try #require(store.bot)
     bot.allowed = [account.id]
     bot.main = Choice(accountID: account.id)
-    store.saveBot(bot)
     for path in ["web", "api"] { store.addProject(root.appendingPathComponent(path)) }
+    bot.projectIDs = store.projects.map(\.id)
+    #expect(store.saveBot(bot))
+    store.addProject(root.appendingPathComponent("unassigned"))
     let schedule = Automation(botID: bot.id, name: "会議", prompt: "進捗を集めて", startsAt: .distantPast)
     #expect(store.scheduler.save(schedule))
     store.scheduler.tick(
@@ -30,10 +32,11 @@ struct ProposalTests {
         store.finish(id, failure: nil)
       }, upkeep: { _ in })
     #expect(store.approvals.count == 2)
-    let proposalMessage = try #require(store.messages.last)
-    #expect(proposalMessage.role == "assistant")
+    #expect(Set(store.approvals.compactMap { $0.proposal?.project.id }) == Set(bot.projectIDs))
+    let proposalMessage = try #require(store.messages.first { $0.role == "assistant" })
     #expect(proposalMessage.text == "作業の依頼先を確認してください。")
     #expect(store.approvals.allSatisfy { $0.proposal?.originMessageID == proposalMessage.id })
+    #expect(store.messages.contains { $0.role == "system" && $0.text.hasSuffix("/unassigned") })
     #expect(store.scheduler.runs.first?.finishedAt == nil)
     var other = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     other.output = "別件です。"
@@ -59,11 +62,13 @@ struct ProposalTests {
     let account = Account(provider: .codex, name: "work")
     store.addAccount(account)
     store.addBot("ミナ", accountID: account.id)
-    let bot = try #require(store.bot)
+    var bot = try #require(store.bot)
     let folder = root.appendingPathComponent("web")
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
     store.addProject(folder)
     let project = try #require(store.projects.first)
+    bot.projectIDs = [project.id]
+    #expect(store.saveBot(bot))
     var turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     turn.output = "Web を確認します。\n" + turn.prefix + #"{"project":"\#(project.path)","task":"進捗を確認"}"#
     store.turns[bot.id] = turn
@@ -103,10 +108,18 @@ extension ProposalTests {
     let account = Account(provider: .codex, name: "work")
     store.addAccount(account)
     store.addBot("ミナ", accountID: account.id)
-    let bot = try #require(store.bot)
+    var bot = try #require(store.bot)
     let directory = root.appendingPathComponent("demo")
     store.addProject(directory)
     let project = try #require(store.projects.first)
+    bot.projectIDs = [project.id]
+    #expect(store.saveBot(bot))
+    let unassigned = Project(folder: root.appendingPathComponent("unassigned"))
+    store.addProject(URL(fileURLWithPath: unassigned.id, isDirectory: true))
+    store.draft = "会話の下書き"
+    #expect(!store.requestWork("確認", projectIDs: [project.id, unassigned.id]))
+    #expect(store.messages.isEmpty && store.turns.isEmpty && store.jobs.isEmpty)
+    #expect(store.draft == "会話の下書き")
     let schedule = Automation(botID: bot.id, name: "進捗", prompt: "進捗を集めて", startsAt: .distantPast)
     #expect(store.scheduler.save(schedule))
     store.scheduler.tick(
@@ -114,7 +127,7 @@ extension ProposalTests {
       run: { id, scheduled, _ in
         var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
         turn.output =
-          turn.prefix + #"{"project":"/gone","task":"確認"}"# + "\n"
+            turn.prefix + #"{"project":"\#(unassigned.id)","task":"確認"}"# + "\n"
           + turn.prefix + #"{"project":"\#(project.path)","account":"codex/other","task":"確認"}"#
         store.turns[id] = turn
         store.finish(id, failure: nil)
@@ -123,13 +136,15 @@ extension ProposalTests {
     let report = try #require(store.scheduler.runs.first?.result)
     #expect(report.contains("作業先") && report.contains("アカウント"))
     #expect(store.messages.last?.text.contains("未実行") == true)
-    store.removeProject(project)
+    bot.projectIDs = []
+    #expect(store.saveBot(bot))
     let direct = Automation(
       botID: bot.id, name: "直接", prompt: "確認", project: project, startsAt: .distantPast)
     #expect(store.scheduler.save(direct))
     store.tick()
     #expect(store.messages.last?.text.contains("未実行") == true)
     #expect(store.scheduler.runs.last?.result?.contains("未実行") == true)
+    #expect(!store.messages.contains { $0.text.hasPrefix("予約実行") })
     #expect(store.jobs.isEmpty)
   }
 

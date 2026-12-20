@@ -82,9 +82,11 @@ struct FlowTests {
       try fm.createDirectory(at: dir, withIntermediateDirectories: true)
       restored.addProject(dir)
     }
-    restored.selectedProjects = Set(restored.projects.map(\.path))
-    restored.draft = "テスト"
-    restored.send()
+    bot.projectIDs = restored.projects.map(\.id)
+    #expect(restored.saveBot(bot))
+    restored.draft = "続いて相談する内容"
+    #expect(restored.requestWork("テスト", projectIDs: Set(bot.projectIDs)))
+    #expect(restored.draft == "続いて相談する内容")
     try await wait { restored.approvals.count == 2 }
     let request = try #require(restored.messages.first { $0.role == "user" && $0.text == "テスト" })
     #expect(restored.jobs.allSatisfy { $0.originMessageID == request.id })
@@ -170,15 +172,15 @@ extension FlowTests {
     var bot = try #require(store.bot)
     bot.allowed.append(work.id)
     bot.worker = Choice(accountID: work.id)
-    store.saveBot(bot)
     let project = root.appendingPathComponent("project")
     try fm.createDirectory(at: project, withIntermediateDirectories: false)
-    store.addProject(project)
+    let assigned = Project(folder: project)
+    bot.projectIDs = [assigned.id]
+    #expect(store.saveBot(bot, adding: [assigned]))
     store.draft = "個人用"
     store.send()
-    store.selectedProjects = Set(store.projects.map(\.id))
-    store.draft = "業務用"
-    store.send()
+    #expect(store.jobs.isEmpty)
+    #expect(store.requestWork("業務用", projectIDs: [assigned.id]))
     try await wait { store.turns.isEmpty }
     let botLog = store.folder(bot.id).appendingPathComponent("observed")
     let jobLog = project.appendingPathComponent("observed")

@@ -25,21 +25,15 @@ struct ConversationTests {
     #expect(first.allowed == [personal.id])
     #expect(first.main.accountID == personal.id)
     #expect(store.sheet == nil)
-    let folder = home.appendingPathComponent("demo")
-    store.addProject(folder)
-    store.selectedProjects = Set(store.projects.map(\.id))
     store.draft = "共有しない下書き"
     store.addBot("ミナ", accountID: work.id)
     let second = try #require(store.bot)
     #expect(second.allowed == [work.id])
-    #expect(store.draft.isEmpty && store.selectedProjects.isEmpty)
+    #expect(store.draft.isEmpty)
     store.selected = first.id
     #expect(store.draft == "共有しない下書き")
-    #expect(store.selectedProjects == Set(store.projects.map(\.id)))
     store.selected = second.id
-    store.removeProject(try #require(store.projects.first))
-    store.selected = first.id
-    #expect(store.selectedProjects.isEmpty)
+    #expect(store.draft.isEmpty)
     #expect(try Library.load(home).bots == [first, second])
   }
 
