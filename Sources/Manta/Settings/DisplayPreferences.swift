@@ -66,6 +66,14 @@ struct DisplayPreferences: Codable, Equatable {
   var sidebarStrength = 8
   var material = Material.sidebar
   var sidebarWidth = 240
+  var inspectorWidthOverride: Int?
+  var inspectorWidth: Int {
+    get { inspectorWidthOverride ?? 340 }
+    set {
+      let range = Self.inspectorWidths
+      inspectorWidthOverride = min(range.upperBound, max(range.lowerBound, newValue))
+    }
+  }
   var showsTitle = true
   var showsStatus = true
 
@@ -74,7 +82,8 @@ struct DisplayPreferences: Codable, Equatable {
   static let lineHeights = 120...220
   static let contrasts = 50...150
   static let uiScales = 90...120
-  static let sidebarWidths = 200...320
+  static let sidebarWidths = 200...400
+  static let inspectorWidths = 300...660
   static let strengths = 2...30
 
   init() {}
@@ -105,6 +114,9 @@ struct DisplayPreferences: Codable, Equatable {
     sidebarStrength = number(.sidebarStrength, sidebarStrength, Self.strengths)
     material = read(.material, material)
     sidebarWidth = number(.sidebarWidth, sidebarWidth, Self.sidebarWidths)
+    if let width = read(.inspectorWidthOverride, nil as Int?) {
+      inspectorWidth = width
+    }
     showsTitle = read(.showsTitle, showsTitle)
     showsStatus = read(.showsStatus, showsStatus)
   }

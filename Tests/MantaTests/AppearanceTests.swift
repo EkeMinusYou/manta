@@ -148,7 +148,7 @@ struct AppearanceTests {
     #expect(settings.fontSize == 28)
     #expect(settings.lineHeight == 120)
     #expect(settings.codeSize == 10)
-    #expect(settings.sidebarWidth == 320)
+    #expect(settings.sidebarWidth == 400)
     #expect(settings.uiScale == 100)
     #expect(!settings.showsTitle)
   }
