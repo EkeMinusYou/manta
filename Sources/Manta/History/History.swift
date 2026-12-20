@@ -34,6 +34,14 @@ final class History {
                 CREATE TABLE IF NOT EXISTS legacy_import (
                     path TEXT PRIMARY KEY, stamp TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS legacy_message_scope (
+                    seq INTEGER PRIMARY KEY, is_internal INTEGER NOT NULL
+                );
+                CREATE VIEW IF NOT EXISTS conversation_message AS
+                    SELECT message.* FROM message WHERE NOT EXISTS (
+                        SELECT 1 FROM legacy_message_scope
+                        WHERE legacy_message_scope.seq = message.seq AND is_internal = 1
+                    );
                 CREATE TABLE IF NOT EXISTS memory_source (
                     digest TEXT PRIMARY KEY, message_id TEXT NOT NULL
                 );
@@ -59,13 +67,13 @@ final class History {
         guard let source else { return }
         _ = try query("""
             INSERT INTO memory_source(digest, message_id)
-            SELECT ?, id FROM message WHERE id = ? AND role = 'user'
+            SELECT ?, id FROM conversation_message WHERE id = ? AND role = 'user'
             """, [.text(digest), .text(source)]) { _ in }
     }
 
     func memorySources() throws -> [String: MemorySource] {
         let rows = try query("""
-            SELECT digest, id, date FROM memory_source JOIN message ON message_id = id
+            SELECT digest, id, date FROM memory_source JOIN conversation_message ON message_id = id
             """, []) { row in
             (Self.string(row, 0) ?? "", MemorySource(
                 id: Self.string(row, 1) ?? "",
@@ -93,7 +101,9 @@ final class History {
 
     func through(_ id: String) throws -> [Message] {
         try databaseLock.withLock {
-            let cursor = try query("SELECT date, seq FROM message WHERE id = ?", [.text(id)]) { row in
+            let cursor = try query(
+                "SELECT date, seq FROM conversation_message WHERE id = ?", [.text(id)]
+            ) { row in
                 (sqlite3_column_double(row, 0), sqlite3_column_int64(row, 1))
             }.first
             guard let (date, sequence) = cursor else { return [] }
@@ -109,7 +119,7 @@ final class History {
     }
 
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
-        try query("SELECT id, date, role, text, source FROM message " + clause, values) { row in
+        try query("SELECT id, date, role, text, source FROM conversation_message " + clause, values) { row in
             Message(
                 id: Self.string(row, 0) ?? "",
                 date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
@@ -120,7 +130,7 @@ final class History {
         }
     }
 
-    func insert(_ message: Message) throws {
+    private func insert(_ message: Message) throws {
         _ = try query("""
             INSERT INTO message(id, date, role, text, source) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
@@ -128,6 +138,16 @@ final class History {
                 .text(message.id), .number(message.date.timeIntervalSince1970),
                 .text(message.role), .text(message.text), message.sourceID.map(Value.text) ?? .null
             ]) { _ in }
+    }
+
+    func insertLegacy(_ message: Message, isInternal: Bool) throws {
+        try insert(message)
+        _ = try query("""
+            INSERT INTO legacy_message_scope(seq, is_internal)
+            SELECT seq, ? FROM message WHERE id = ?
+            ON CONFLICT(seq) DO UPDATE SET is_internal = excluded.is_internal
+            WHERE excluded.is_internal < legacy_message_scope.is_internal
+            """, [.integer(isInternal ? 1 : 0), .text(message.id)]) { _ in }
     }
 
     func legacyStamp(_ path: String) throws -> String? {

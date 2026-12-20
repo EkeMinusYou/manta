@@ -28,9 +28,12 @@ extension History {
                 .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey
             ])
             guard info.isRegularFile == true, info.isSymbolicLink != true else { continue }
-            let stamp = "\(info.fileSize ?? -1)/\(info.contentModificationDate?.timeIntervalSince1970 ?? 0)/\(String(describing: info.fileResourceIdentifier))"
+            let stamp = "scope-1/\(info.fileSize ?? -1)/\(info.contentModificationDate?.timeIntervalSince1970 ?? 0)/\(String(describing: info.fileResourceIdentifier))"
             guard try legacyStamp(key) != stamp else { continue }
 
+            let isInternal = key.range(
+                of: #"\Athreads/tidy-[0-9]{14}-[0-9a-f]{8}\.jsonl\z"#, options: .regularExpression
+            ) != nil
             let content = try Data(contentsOf: url, options: .mappedIfSafe)
             try transaction {
                 for line in content.split(separator: 0x0A) {
@@ -42,7 +45,7 @@ extension History {
                     let role = record.injected ? "system" : record.role
                     let fingerprint = "\(record.at)\n\(role)\n\(record.text)"
                     let id = "legacy-" + SHA256.hash(data: Data(fingerprint.utf8)).hexString
-                    try insert(Message(id: id, date: date, role: role, text: record.text))
+                    try insertLegacy(Message(id: id, date: date, role: role, text: record.text), isInternal: isInternal)
                 }
                 try setLegacyStamp(key, stamp)
             }
