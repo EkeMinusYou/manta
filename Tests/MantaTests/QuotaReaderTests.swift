@@ -49,6 +49,26 @@ struct QuotaReaderTests {
     #expect(windows.dropFirst().allSatisfy { $0.resetsAt == nil })
   }
 
+  @Test func agyDiscoversUsageInStandardErrorHelp() throws {
+    let fixture = try Fixture(
+      .agy,
+      #"""
+      if [ "$#" -eq 1 ] && [ "$1" = '--help' ]; then
+        printf 'Available subcommands:\n  usage     Show account quota usage\n' >&2
+        exit
+      fi
+      [ "$#" -eq 2 ] && [ "$1" = 'usage' ] && [ "$2" = '--json' ] || exit 2
+      printf '%s\n' '{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":1,"window":"5h"}]}]}' >&2
+      printf '%s\n' '{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.68,"window":"5h"}]}]}'
+      """#)
+    defer { fixture.remove() }
+    let windows = try fixture.read().windows
+    #expect(windows == [
+      UsageWindow(
+        id: "Gemini Models/gemini-5h", label: "5時間", group: "Gemini Models", usedPercent: 32)
+    ])
+  }
+
   @Test func agyRequiresDedicatedUsageCommand() throws {
     let fixture = try Fixture(
       .agy,
