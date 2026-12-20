@@ -173,18 +173,14 @@ enum Workspace {
         return folder
     }
 
-    private static func verifiedCheckout(job: Job, project: URL, repository: URL, checkout: URL) throws -> URL {
+    private static func verifiedCheckout(
+        job: Job, project: URL, repository: URL, checkout: URL,
+        environment: [String: String]? = nil, fields: [String]? = nil
+    ) throws -> URL {
         let actualCheckout = try existingDirectory(checkout)
-        let expectedBranch = "refs/heads/" + branch(job)
-        let worktrees = try git(["worktree", "list", "--porcelain", "-z"], at: repository)
-        let registered = worktrees.components(separatedBy: "\0\0").contains { entry in
-            let fields = entry.components(separatedBy: "\0")
-            guard let path = fields.first, path.hasPrefix("worktree ") else { return false }
-            return canonical(URL(fileURLWithPath: String(path.dropFirst("worktree ".count)))).path == actualCheckout.path
-                && fields.contains("branch " + expectedBranch)
-                && !fields.contains(where: { $0.hasPrefix("prunable") })
-        }
-        guard registered, try repositoryRoot(actualCheckout)?.path == actualCheckout.path else {
+        let registration = try fields ?? registeredCheckout(
+            job: job, repository: repository, checkout: actualCheckout, environment: environment)
+        guard !registration.isEmpty, try repositoryRoot(actualCheckout, environment: environment)?.path == actualCheckout.path else {
             throw WorkspaceError("登録済みのリポジトリにこのワーカーの worktree が見つかりません。")
         }
         let relative = project.pathComponents.dropFirst(repository.pathComponents.count)
@@ -194,6 +190,21 @@ enum Workspace {
             throw WorkspaceError("worktree 内の作業場所が変更されています。")
         }
         return resolved
+    }
+
+    private static func registeredCheckout(
+        job: Job, repository: URL, checkout: URL, environment: [String: String]? = nil
+    ) throws -> [String] {
+        let expectedBranch = "branch refs/heads/" + branch(job)
+        let worktrees = try git(["worktree", "list", "--porcelain", "-z"], at: repository, environment: environment)
+        let matches = worktrees.components(separatedBy: "\0\0")
+            .map { $0.components(separatedBy: "\0") }
+            .filter { $0.contains(expectedBranch) }
+        guard matches.count == 1, let fields = matches.first, let path = fields.first,
+              path.hasPrefix("worktree "),
+              canonical(URL(fileURLWithPath: String(path.dropFirst("worktree ".count)))).path == checkout.path,
+              !fields.contains(where: { $0.hasPrefix("prunable") }) else { return [] }
+        return fields
     }
 
     private static func branch(_ job: Job) -> String {
@@ -221,8 +232,8 @@ enum Workspace {
         url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
-    private static func repositoryRoot(_ folder: URL) throws -> URL? {
-        let result = try run(gitBinary, ["rev-parse", "--show-toplevel"], at: folder)
+    private static func repositoryRoot(_ folder: URL, environment: [String: String]? = nil) throws -> URL? {
+        let result = try run(gitBinary, ["rev-parse", "--show-toplevel"], at: folder, environment: environment)
         if result.status == 0 {
             return canonical(URL(fileURLWithPath: result.output, isDirectory: true))
         }
@@ -244,10 +255,22 @@ enum Workspace {
 
     private static var gitBinary: URL { URL(fileURLWithPath: "/usr/bin/git") }
 
-    private static func git(_ arguments: [String], at folder: URL) throws -> String {
-        let result = try run(gitBinary, arguments, at: folder)
+    private static func git(_ arguments: [String], at folder: URL, environment: [String: String]? = nil) throws -> String {
+        let result = try run(gitBinary, arguments, at: folder, environment: environment)
         guard result.status == 0 else { throw WorkspaceError(result.output) }
         return result.output
+    }
+
+    private static var localGitEnvironment: [String: String] {
+        [
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "PATH": searchPath,
+            "LC_ALL": "C",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": "/dev/null"
+        ]
     }
 
     private static func run(
@@ -258,15 +281,7 @@ enum Workspace {
         command.executableURL = binary
         command.arguments = arguments
         command.currentDirectoryURL = folder
-        command.environment = environment ?? [
-            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-            "PATH": searchPath,
-            "LC_ALL": "C",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "core.hooksPath",
-            "GIT_CONFIG_VALUE_0": "/dev/null"
-        ]
+        command.environment = environment ?? localGitEnvironment
         command.standardInput = FileHandle.nullDevice
         let output = Pipe()
         command.standardOutput = output
@@ -276,6 +291,142 @@ enum Workspace {
         command.waitUntilExit()
         return (command.terminationStatus, String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .newlines))
+    }
+}
+
+enum WorktreeCleanupOutcome: Equatable {
+    case notWorktree
+    case eligible
+    case kept(String)
+    case removed
+}
+
+extension Workspace {
+    private static var cleanupGitEnvironment: [String: String] {
+        var environment = localGitEnvironment
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_ATTR_NOSYSTEM"] = "1"
+        environment["GIT_ALLOW_PROTOCOL"] = ""
+        environment["GIT_NO_LAZY_FETCH"] = "1"
+        environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        let settings = [
+            ("core.fsmonitor", "false"),
+            ("core.untrackedCache", "false"),
+            ("core.ignoreStat", "false"),
+            ("core.trustctime", "true"),
+            ("core.checkStat", "default"),
+            ("core.fileMode", "true")
+        ]
+        environment["GIT_CONFIG_COUNT"] = String(settings.count + 1)
+        for (index, (key, value)) in settings.enumerated() {
+            environment["GIT_CONFIG_KEY_\(index + 1)"] = key
+            environment["GIT_CONFIG_VALUE_\(index + 1)"] = value
+        }
+        return environment
+    }
+
+    static func cleanup(job: Job, home: URL, remove: Bool) -> WorktreeCleanupOutcome {
+        guard !job.active, job.queued.isEmpty else { return .kept("実行中または追加指示を保留中です。") }
+        guard let path = job.path else { return .notWorktree }
+        guard path.hasPrefix("/") else { return .kept("作業場所を確認できません。") }
+        let environment = cleanupGitEnvironment
+        do {
+            let project = try projectFolder(job.project)
+            guard let repository = try repositoryRoot(project, environment: environment) else {
+                return path == project.path ? .notWorktree : .kept("元のリポジトリを確認できません。")
+            }
+            let checkout = try checkoutPath(job: job, home: home)
+            let registration = try registeredCheckout(
+                job: job, repository: repository, checkout: checkout, environment: environment)
+            guard !registration.isEmpty, repository.path != checkout.path else {
+                return .kept("Manta が作成した worktree を確認できません。")
+            }
+            guard !registration.contains(where: { $0.hasPrefix("locked") }) else {
+                return .kept("worktree はロックされています。")
+            }
+            let expected = try verifiedCheckout(
+                job: job, project: project, repository: repository, checkout: checkout,
+                environment: environment, fields: registration)
+            let commonDirectory = try git(
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], at: repository, environment: environment)
+            let checkoutCommonDirectory = try git(
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], at: checkout, environment: environment)
+            let adminPath = try git(["rev-parse", "--absolute-git-dir"], at: checkout, environment: environment)
+            let admin = canonical(URL(fileURLWithPath: adminPath, isDirectory: true))
+            let linkedCheckouts = canonical(URL(fileURLWithPath: commonDirectory).appendingPathComponent("worktrees"))
+            let backlink = try String(contentsOf: admin.appendingPathComponent("gitdir"), encoding: .utf8)
+                .trimmingCharacters(in: .newlines)
+            guard path == expected.path,
+                  canonical(URL(fileURLWithPath: commonDirectory)).path
+                    == canonical(URL(fileURLWithPath: checkoutCommonDirectory)).path,
+                  admin.deletingLastPathComponent().path == linkedCheckouts.path,
+                  canonical(URL(fileURLWithPath: backlink, relativeTo: admin)).path == checkout.appendingPathComponent(".git").path,
+                  try git(["symbolic-ref", "HEAD"], at: checkout, environment: environment) == "refs/heads/" + branch(job)
+            else {
+                return .kept("作業場所が記録と一致しません。")
+            }
+            if let reason = try cleanupHold(at: checkout, admin: admin, environment: environment) {
+                return .kept(reason)
+            }
+            let baseline = try git(["rev-parse", "--verify", "HEAD^{commit}"], at: repository, environment: environment)
+            let head = try git(["rev-parse", "--verify", "HEAD^{commit}"], at: checkout, environment: environment)
+            let ref = "refs/heads/" + branch(job)
+            let reflog = try git(["reflog", "show", "--format=%H", "HEAD", ref, "--"], at: checkout, environment: environment)
+            let commits = Set(reflog.split(separator: "\n").map(String.init))
+            guard !commits.isEmpty, ([baseline, head] + commits).allSatisfy(isGitObjectID) else {
+                return .kept("コミット履歴を確認できません。")
+            }
+            let missing = try git(
+                ["rev-list", "--max-count=1", head] + commits.sorted() + ["^" + baseline, "--"],
+                at: checkout, environment: environment)
+            guard missing.isEmpty else { return .kept("元のリポジトリにないコミットがあります。") }
+            guard remove else { return .eligible }
+            // Git's removal check omits ignored files.
+            if let reason = try cleanupHold(at: checkout, admin: admin, environment: environment) { return .kept(reason) }
+            _ = try git(["worktree", "remove", "--", checkout.path], at: repository, environment: environment)
+            dropMergedWorkerBranch(ref, job: job, head: head, at: repository, environment: environment)
+            return .removed
+        } catch {
+            return .kept("Git の状態を確認できないため保持しました。")
+        }
+    }
+
+    private static func cleanupHold(at checkout: URL, admin: URL, environment: [String: String]) throws -> String? {
+        let metadata = try FileManager.default.contentsOfDirectory(atPath: admin.path)
+        let operations: Set<String> = [
+            "index.lock", "locked", "MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+            "REBASE_HEAD", "rebase-apply", "rebase-merge", "sequencer", "BISECT_START", "BISECT_LOG"
+        ]
+        if !operations.isDisjoint(with: metadata) { return "Git の操作中です。" }
+        let filters = try run(gitBinary, ["config", "--name-only", "--get-regexp", #"^filter\."#],
+                              at: checkout, environment: environment)
+        if filters.status != 1 || !filters.output.isEmpty { return "外部 Git フィルタが設定されています。" }
+
+        let index = try git(["ls-files", "-v", "--stage", "-z"], at: checkout, environment: environment)
+        for entry in index.split(separator: "\0") {
+            guard entry.hasPrefix("H ") else { return "Git が一部のファイルの状態を追跡していません。" }
+            if entry.hasPrefix("H 160000 ") { return "サブモジュールがあります。" }
+        }
+        let status = try git(
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
+            at: checkout, environment: environment)
+        return status.isEmpty ? nil : "未コミットの変更、未追跡ファイル、または無視されたファイルがあります。"
+    }
+
+    private static func isGitObjectID(_ value: String) -> Bool {
+        (value.utf8.count == 40 || value.utf8.count == 64)
+            && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static func dropMergedWorkerBranch(
+        _ ref: String, job: Job, head: String, at repository: URL, environment: [String: String]
+    ) {
+        guard (try? git(["rev-parse", "--verify", ref], at: repository, environment: environment)) == head,
+              (try? git(["for-each-ref", "--format=%(upstream)", ref], at: repository, environment: environment)) == ""
+        else { return }
+        _ = try? git(["branch", "--delete", "--", branch(job)], at: repository, environment: environment)
     }
 }
 
