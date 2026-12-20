@@ -18,6 +18,24 @@ struct WorkspaceTests {
         #expect(throws: (any Error).self) { try Workspace.validate(job: job, home: base) }
     }
 
+    @Test func replacedProjectCannotRedirectANewOrResumedWorker() throws {
+        let base = try temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: base) }
+        let folder = base.appendingPathComponent("Allowed")
+        let elsewhere = base.appendingPathComponent("Elsewhere")
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        var job = Job(botID: "bot", project: Project(folder: folder), choice: Choice(), prompt: "")
+        job.path = try Workspace.prepare(job: job, home: base).path
+        try files.moveItem(at: folder, to: elsewhere)
+        try files.createSymbolicLink(at: folder, withDestinationURL: elsewhere)
+        #expect(throws: WorkspaceError.self) { try Workspace.validate(job: job, home: base) }
+        job.path = nil
+        #expect(throws: WorkspaceError.self) { try Workspace.prepare(job: job, home: base) }
+        job.project = Project(folder: folder)
+        #expect(try Workspace.prepare(job: job, home: base).path == elsewhere.path)
+    }
+
     @Test func separateJobsUseSeparateGitWorktrees() throws {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: base) }

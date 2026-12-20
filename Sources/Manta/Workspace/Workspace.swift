@@ -215,7 +215,11 @@ enum Workspace {
         guard project.path.hasPrefix("/") else {
             throw WorkspaceError("プロジェクトに絶対パスを指定してください。")
         }
-        return try existingDirectory(URL(fileURLWithPath: project.path, isDirectory: true))
+        let folder = try existingDirectory(URL(fileURLWithPath: project.path, isDirectory: true))
+        guard folder.path == project.path else {
+            throw WorkspaceError("登録した作業先の場所が変わっています。Bot の設定でフォルダを選び直してください。")
+        }
+        return folder
     }
 
     private static func existingDirectory(_ url: URL) throws -> URL {
