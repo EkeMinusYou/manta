@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manta · 会話と仕事をつなぐ</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#edf3f2;color:#193438;font:15px/1.6 -apple-system,sans-serif}
+main{max-width:1320px;margin:auto;padding:18px 20px}
+h1{font-size:19px;margin:0}
+header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,footer{justify-content:space-between}
+a{color:#11655d;text-underline-offset:3px}
+nav a{padding:6px 13px;border-radius:9px;font-weight:600;background:#dceae9;text-decoration:none}
+nav a:first-child{background:#106e65;color:white}
+nav a:hover{box-shadow:0 0 0 2px #418c85}
+p{margin:8px 0 14px}
+#stage{position:relative;border-radius:14px;background:white;box-shadow:0 8px 24px #0f2f2d12}
+img{display:block;width:100%;border-radius:14px}
+#stage a{position:absolute;border-radius:8px}
+#stage a:hover,#stage a:focus-visible,.marked #stage a{outline:2px solid #08796f;background:#00867b12}
+footer{font-size:13px;color:#486267;padding-top:14px}
+input{accent-color:#0f7a70;vertical-align:middle}
+</style>
+<main>
+<header>
+<h1>Manta　会話と仕事をつなぐ</h1>
+<nav aria-label="試せる操作"></nav>
+</header>
+<p id="caption" aria-live="polite"></p>
+<div id="stage"><img width="1280" src="chat.png" alt="メインの会話"></div>
+<footer>
+<label><input type="checkbox"> 動かせる場所を表示</label>
+<span>架空のデータを使った画面遷移のデモです。実際の送信、承認、モデル利用はありません。</span>
+<a href="index.html">4案の比較</a>
+</footer>
+</main>
+<script>
+const screens = {
+  chat: ['リリースノートを作成中。ほかの仕事の状況を読むか、別の相談を始められます。',
+    ['更新を見る','updates',1030,286,157,57],
+    ['送信先を選ぶ','choose',334,696,198,46],
+    ['調査に追加指示','work',690,286,277,57]],
+  updates: ['確認待ちを残したまま、週次報告の変更理由を確かめたり、調査中のワーカーに追加で指示できます。',
+    ['変更の理由','note',320,355,880,103],
+    ['調査に追加指示','work',320,490,880,75]],
+  note: ['次回の日時は予約から、変更の経緯は会話から読み出す想定です。元の発言を開けます。',
+    ['原文を開く','original',580,365,598,95],
+    ['更新に戻る','updates',311,77,146,48]],
+  original: ['週次報告を変更したときの発言です。前後を読んだ後で、元の仕事に戻れます。',
+    ['週次報告に戻る','note',310,70,186,40],
+    ['最新の会話へ','chat',1040,70,150,40]],
+  choose: ['応答中の送信先を選びます。別の相談を選んだ段階ではまだ送信しません。',
+    ['別の相談','side',344,485,426,62],
+    ['応答を待つ','chat',344,420,426,62],
+    ['調査に追加指示','work',344,551,426,62]],
+  side: ['送信前にアカウントと追加の使用量を確認します。このデモでは回答例を表示します。',
+    ['回答例を見る','answer',1125,686,65,61],
+    ['送信先を選び直す','choose',334,696,198,46]],
+  answer: ['別の相談への回答が届きました。リリースノートは引き続き作成中です。',
+    ['週次報告のノート','note',607,523,200,48],
+    ['更新を見る','updates',1030,286,157,57],
+    ['最初から','chat']],
+  work: ['認証調査への追加指示です。会話とは別に、宛先のワーカーと作業先を明示します。',
+    ['更新に戻る','updates',310,79,160,55],
+    ['会話へ','chat']]
+}
+const tabs = [['会話','chat',512,12,94,44],['更新','updates',613,12,121,44],['仕事','note',740,12,94,44]]
+const after = ['updates','note','original','work']
+const stage = document.getElementById('stage')
+const nav = document.querySelector('nav')
+function show() {
+  const route = location.hash.slice(1)
+  const sent = route === 'answer' || route.startsWith('answered-')
+  const key = route.replace(/^answered-/,'')
+  const name = Object.hasOwn(screens,key) ? key : 'chat'
+  const [caption,...links] = screens[name]
+  document.getElementById('caption').textContent = caption
+  const image = stage.querySelector('img')
+  image.src = (sent && after.slice(0,3).includes(name) ? 'answered-' : '') + name + '.png'
+  image.alt = caption
+  nav.replaceChildren()
+  stage.replaceChildren(image)
+  for (const [text,goal,x,y,width,height] of [...links,...tabs]) {
+    const next = !sent || text === '最初から' ? goal :
+      goal === 'chat' ? 'answer' : after.includes(goal) ? 'answered-' + goal : goal
+    const a = document.createElement('a')
+    a.href = '#' + next
+    a.textContent = text
+    if (links.some(row=>row[0]===text)) nav.append(a.cloneNode(true))
+    if (x === undefined || next === route) continue
+    a.replaceChildren()
+    a.setAttribute('aria-label',text)
+    a.title = text
+    Object.assign(a.style,{left:x/12.8+'%',top:y/8.2+'%',width:width/12.8+'%',height:height/8.2+'%'})
+    stage.append(a)
+  }
+}
+document.querySelector('input').onchange = event => stage.classList.toggle('marked',event.target.checked)
+window.addEventListener('hashchange', show)
+show()
+</script>
+</html>

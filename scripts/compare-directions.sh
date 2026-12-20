@@ -11,7 +11,19 @@ B|n673ff2edac9046868836ca4fbfcfc492
 C|nfdb815f3c6a94598a1758168534dba21
 D|n9dc3b4bf268045a6964e2ba2895dc6e4
 reason|n75b782c819b9449b9f5c970e545fc7a9
+chat|n8e383296aa284f3d97e8f0cc04037ef1
+choose|n757359d50b1647a2abffb731cf5cf908
+side|n65060e85a64a4f9786e27d3fc597ce33
+answer|naa534ad5c1e74410976252dd3e0e0e37
+updates|n03957013369e4902974643fad74e86c8
+note|na79ff3313e344a63a814af5f7a5984c1
+original|n75e6d9120df6451d8c21e4f75a83c98c
+work|ndb6f0d62acdf4495847430a6ea4c88d3
+answered-updates|nd0ecd6860e4e449494ab5cede13124c8
+answered-note|nb4ef6fc9d8fe419fab49a935db5ad514
+answered-original|ne18838fba9724fb2a8b6ab2ee18791ee
 FRAMES
+cp scripts/interaction.html "$out/system.html"
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="ja">
@@ -98,6 +110,7 @@ small{color:#496167}
 <figcaption>理由だけならこの場で確認できる。経緯を確かめるときは原文へ、今の設定を確かめるときは仕事のノートへ移動する。</figcaption>
 <div class="links"><a href="#D">理由を閉じる</a><a href="#A">会話で読む</a><a href="#C">週次報告のノート</a><a href="#B">依頼を見る</a></div>
 </figure>
+<p><a href="system.html">メインの会話を残した統合案を試す →</a></p>
 <small>LazyPencil の比較用デモです。左右キーで案を切り替え、画像の下のリンクで移動できます。承認や送信は動作しません。</small>
 </main>
 <script>
