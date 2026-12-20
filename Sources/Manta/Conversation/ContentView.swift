@@ -391,6 +391,16 @@ struct ContentView: View {
       HStack {
         Text(tab.rawValue).font(display.ui(18, .bold))
         Spacer()
+        if tab == .work {
+          Button {
+            store.sheet = .work
+          } label: {
+            Label("新しい依頼", systemImage: "plus")
+          }
+          .buttonStyle(.manta(.link))
+          .keyboardShortcut("n", modifiers: [.command, .shift])
+          .help("ワーカーに依頼（⇧⌘N）")
+        }
         Button {
           toggle(tab)
         } label: {

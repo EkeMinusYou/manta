@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AppSheet: Identifiable {
-  case newBot, search
+  case newBot, search, work
   var id: Self { self }
 }
 
@@ -34,7 +34,7 @@ final class Store: ObservableObject {
   @Published var messages = [Message]()
   @Published var pending = [Approval]()
   @Published var draft = ""
-  @Published var selectedProjects = Set<String>()
+  var workDrafts: [String: String] = [:]
   @Published var soul = ""
   @Published var memory = ""
   @Published var memorySections = [MemorySection]()

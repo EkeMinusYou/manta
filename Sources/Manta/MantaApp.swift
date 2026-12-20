@@ -24,6 +24,7 @@ struct MantaApp: App {
           switch sheet {
           case .newBot: NewBotView()
           case .search: TimelineSearch()
+          case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
           }
         }
         .modifier(ErrorAlert(sheet: sheet))

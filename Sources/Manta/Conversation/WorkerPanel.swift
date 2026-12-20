@@ -35,10 +35,13 @@ struct WorkerPanel: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 16) {
           if active.isEmpty && previous.isEmpty {
-            Label("作業を依頼する", systemImage: "folder.badge.plus").font(display.ui(16, .bold))
-            Text("入力欄で作業先を選ぶと、プロジェクトごとにワーカーが作業します。")
+            let empty = store.projects(for: store.selected).isEmpty
+            Text(empty ? "作業先を設定" : "ワーカーに依頼する").font(display.ui(16, .bold))
+            Text(empty ? "この Bot に任せるフォルダを選んでください。" : "フォルダごとにワーカーが作業し、この会話に結果を届けます。")
               .foregroundStyle(Color.mantaMuted).lineSpacing(4)
-            Button("プロジェクトを管理…") { store.openSettings(.projects) }.buttonStyle(.manta(.secondary))
+            Button(empty ? "Bot の作業先を設定" : "新しい依頼") {
+              if empty { store.openSettings(tab: .projects) } else { store.sheet = .work }
+            }.buttonStyle(.manta(.secondary))
           }
           if !active.isEmpty {
             heading("進行中", count: active.count)
@@ -110,6 +113,9 @@ struct WorkerInstruction: View {
         .padding(.vertical, 11).fieldBorder(focused: focused)
       if store.jobs.contains(where: { $0.id == job.id && $0.active }) {
         Text("現在の作業が完了したら続けて実行します。中断・失敗した場合は実行しません。")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineSpacing(4)
+      } else if store.jobs.first(where: { $0.id == job.id })?.cleanedAt != nil {
+        Text("作業領域は整理済みです。前回の依頼とログを引き継ぎ、新しい worktree で作業します。")
           .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineSpacing(4)
       }
       Hairline()
@@ -196,7 +202,8 @@ private struct WorkerCard: View {
         HStack(spacing: 9) {
           Button(action: followUp) {
             Label("追加指示", systemImage: "text.bubble").frame(maxWidth: .infinity)
-          }.buttonStyle(.manta(.secondary)).disabled(job.session == nil && !job.active)
+          }.buttonStyle(.manta(.secondary))
+            .disabled(job.cleanupStartedAt != nil || (job.session == nil && !job.active && job.cleanedAt == nil))
           if job.active {
             Button("中断", role: .destructive) { store.stopJob(job.id) }
               .buttonStyle(.manta(.outline, width: 80))
@@ -253,7 +260,10 @@ private struct WorkerCard: View {
   @ViewBuilder
   private var details: some View {
     Hairline()
-    if let path = job.path {
+    if let date = job.cleanedAt {
+      Label("作業領域を整理済み　\(date.formatted(date: .abbreviated, time: .omitted))", systemImage: "checkmark")
+        .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+    } else if let path = job.path {
       Text(path).font(display.ui(13)).foregroundStyle(Color.mantaMuted).textSelection(.enabled)
       Button("Finder で表示") {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])

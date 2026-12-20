@@ -37,7 +37,7 @@ struct ConversationTimeline: View {
           VStack(spacing: 15) {
             BotAvatar(size: 58, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
             Text("\(bot.name)との会話").font(.title2.bold())
-            Text("ここで相談を続けられます。作業を任せるときは、入力欄で作業先を選べます。")
+            Text("この会話で相談を続けられます。以前のやり取りは履歴から探せます。")
               .foregroundStyle(Color.mantaMuted).multilineTextAlignment(.center)
               .frame(maxWidth: 340).lineSpacing(4)
           }.padding(.vertical, 36)

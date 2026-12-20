@@ -15,10 +15,10 @@ struct AutomationEditor: View {
   }
   private var missingProject: Bool {
     guard let project = value.project else { return false }
-    return !store.projects.contains(project)
+    return !store.projects(for: value.botID).contains(project)
   }
   private var problem: String? {
-    if missingProject { return "登録が解除されています。別の作業先を選んでください。" }
+    if missingProject { return "この Bot の担当外です。別の作業先を選ぶか、Bot の設定で追加してください。" }
     if changedTime, let first = value.firstRun,
       (value.calendar.dateInterval(of: .minute, for: first)?.start ?? first) <= Date()
     {
@@ -119,11 +119,11 @@ struct AutomationEditor: View {
         ChoiceMenu(label: "作業先", value: value.project?.name ?? "Bot の会話", selection: $value.project)
         {
           Text("Bot の会話").tag(Project?.none)
-          ForEach(store.projects) { project in
+          ForEach(store.projects(for: value.botID)) { project in
             Text(project.name).tag(Optional(project))
           }
           if let project = value.project, missingProject {
-            Text("登録解除済み · " + project.name).tag(Optional(project))
+            Text("担当外 · " + project.name).tag(Optional(project))
           }
         }
       }
