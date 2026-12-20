@@ -398,7 +398,6 @@ struct ContentView: View {
             Label("新しい依頼", systemImage: "plus")
           }
           .buttonStyle(.manta(.link))
-          .keyboardShortcut("n", modifiers: [.command, .shift])
           .help("ワーカーに依頼（⇧⌘N）")
         }
         Button {

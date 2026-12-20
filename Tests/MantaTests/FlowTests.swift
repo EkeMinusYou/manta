@@ -94,10 +94,17 @@ struct FlowTests {
     }
     bot.projectIDs = restored.projects.map(\.id)
     #expect(restored.saveBot(bot))
+    let current = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    restored.turns[bot.id] = current
     restored.draft = "続いて相談する内容"
+    restored.replyTo(original, selection: "了解")
     #expect(restored.requestWork("テスト", projectIDs: Set(bot.projectIDs)))
     #expect(restored.draft == "続いて相談する内容")
     try await wait { restored.approvals.count == 2 }
+    #expect(restored.reply?.id == original.id)
+    #expect(restored.busy)
+    #expect(restored.turns[bot.id]?.nonce == current.nonce)
+    restored.turns[bot.id] = nil
     let request = try #require(restored.messages.first { $0.role == "user" && $0.text == "テスト" })
     #expect(restored.jobs.allSatisfy { $0.originMessageID == request.id })
     let one = restored.jobs[0].id

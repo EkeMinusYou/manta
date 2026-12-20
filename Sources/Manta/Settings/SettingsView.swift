@@ -51,6 +51,20 @@ struct SettingsView: View {
   }
   private var page: SettingsPage { store.settingsPage }
 
+  private enum Location: Hashable {
+    case bot(Bot.ID, BotSettingsTab)
+    case appearance(AppearanceTab)
+    case shared(SettingsPage)
+  }
+
+  private var location: Location {
+    switch page {
+    case .bot: .bot(store.settingsBotID, store.settingsBotTab)
+    case .appearance: .appearance(appearanceTab)
+    default: .shared(page)
+    }
+  }
+
   var body: some View {
     GeometryReader { geometry in
       let sidebar = geometry.size.width < 1000 ? 200.0 : 240.0
@@ -70,7 +84,7 @@ struct SettingsView: View {
               .padding(.horizontal, margin)
               .frame(maxWidth: .infinity)
           }
-          .id(page)
+          .id(location)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.settingsFieldWidth, min(428, width * 0.56))

@@ -42,6 +42,11 @@ struct MantaApp: App {
     .windowStyle(.hiddenTitleBar)
     .defaultSize(width: 1280, height: 820)
     .commands {
+      CommandGroup(after: .newItem) {
+        Button("ワーカーに依頼…") { store.sheet = .work }
+          .keyboardShortcut("n", modifiers: [.command, .shift])
+          .disabled(store.bot == nil || store.sheet != nil || store.showsSettings)
+      }
       CommandGroup(replacing: .appSettings) {
         Button("設定…") { store.openSettings() }.keyboardShortcut(",")
           .disabled(store.sheet != nil || store.showsSettings)
