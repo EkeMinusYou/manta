@@ -1,6 +1,13 @@
 import Foundation
 import SQLite3
 
+struct OutlineEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    let date: Date
+    let request: String
+    let response: String?
+}
+
 final class History {
     let folder: URL
     private var database: OpaquePointer?
@@ -31,6 +38,7 @@ final class History {
                     date REAL NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, source TEXT
                 );
                 CREATE INDEX IF NOT EXISTS message_date ON message(date, seq);
+                CREATE INDEX IF NOT EXISTS message_user_date ON message(date, seq) WHERE role = 'user';
                 CREATE TABLE IF NOT EXISTS legacy_import (
                     path TEXT PRIMARY KEY, stamp TEXT NOT NULL
                 );
@@ -99,23 +107,103 @@ final class History {
         )
     }
 
-    func through(_ id: String) throws -> [Message] {
+    func outline(before id: String? = nil, day: Date? = nil, limit: Int = 60) throws -> [OutlineEntry] {
+        guard limit > 0 else { return [] }
+        return try databaseLock.withLock {
+            var whereClause = "request.role = 'user'"
+            var values: [Value] = []
+            if let id {
+                guard let position = try position(of: id) else { return [] }
+                whereClause += " AND (request.date, request.seq) < (?, ?)"
+                values += position
+            }
+            if let day {
+                guard let interval = Calendar.current.dateInterval(of: .day, for: day) else { return [] }
+                whereClause += " AND request.date >= ? AND request.date < ?"
+                values += [.number(interval.start.timeIntervalSince1970), .number(interval.end.timeIntervalSince1970)]
+            }
+            values.append(.integer(Int64(limit)))
+            return try query("""
+                SELECT request.id, request.date, substr(request.text, 1, 220), (
+                    SELECT CASE WHEN next.role = 'assistant' THEN substr(next.text, 1, 220) END
+                    FROM conversation_message AS next
+                    WHERE (next.date, next.seq) > (request.date, request.seq)
+                        AND next.role IN ('user', 'assistant')
+                    ORDER BY next.date, next.seq LIMIT 1
+                )
+                FROM conversation_message AS request
+                WHERE \(whereClause)
+                ORDER BY request.date DESC, request.seq DESC LIMIT ?
+                """, values) { row in
+                    OutlineEntry(
+                        id: Self.string(row, 0) ?? "",
+                        date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
+                        request: Self.string(row, 2) ?? "",
+                        response: Self.string(row, 3)
+                    )
+                }
+        }
+    }
+
+    func outlineDays() throws -> [Date] {
+        let dates = try query("""
+            SELECT date FROM conversation_message
+            WHERE role = 'user' ORDER BY date DESC, seq DESC
+            """, []) { sqlite3_column_double($0, 0) }
+        let calendar = Calendar.current
+        var days: [Date] = []
+        for date in dates where days.last.map({ date < $0.timeIntervalSince1970 }) ?? true {
+            days.append(calendar.startOfDay(for: Date(timeIntervalSince1970: date)))
+        }
+        return days
+    }
+
+    func messages(before id: String, limit: Int) throws -> [Message] {
+        guard limit > 0 else { return [] }
+        return try databaseLock.withLock {
+            guard let position = try position(of: id) else { return [] }
+            return try messages(
+                "WHERE (date, seq) < (?, ?) ORDER BY date DESC, seq DESC LIMIT ?",
+                position + [.integer(Int64(limit))]
+            ).reversed()
+        }
+    }
+
+    func messages(after id: String, limit: Int) throws -> [Message] {
+        guard limit > 0 else { return [] }
+        return try databaseLock.withLock {
+            guard let position = try position(of: id) else { return [] }
+            return try messages(
+                "WHERE (date, seq) > (?, ?) ORDER BY date, seq LIMIT ?",
+                position + [.integer(Int64(limit))]
+            )
+        }
+    }
+
+    func surrounding(_ id: String, radius: Int = 24) throws -> [Message] {
         try databaseLock.withLock {
-            let cursor = try query(
-                "SELECT date, seq FROM conversation_message WHERE id = ?", [.text(id)]
-            ) { row in
-                (sqlite3_column_double(row, 0), sqlite3_column_int64(row, 1))
-            }.first
-            guard let (date, sequence) = cursor else { return [] }
-            let position: [Value] = [.number(date), .integer(sequence)]
+            guard let position = try position(of: id) else { return [] }
+            let limit = Int64(min(max(0, radius), Int.max - 1))
             let before = try messages(
-                "WHERE (date, seq) < (?, ?) ORDER BY date DESC, seq DESC LIMIT 4", position
+                "WHERE (date, seq) < (?, ?) ORDER BY date DESC, seq DESC LIMIT ?",
+                position + [.integer(limit)]
             )
             let after = try messages(
-                "WHERE (date, seq) >= (?, ?) ORDER BY date, seq LIMIT 5", position
+                "WHERE (date, seq) >= (?, ?) ORDER BY date, seq LIMIT ?",
+                position + [.integer(limit + 1)]
             )
             return Array(before.reversed()) + after
         }
+    }
+
+    func through(_ id: String) throws -> [Message] {
+        try surrounding(id, radius: 4)
+    }
+
+    private func position(of id: String) throws -> [Value]? {
+        try query("SELECT date, seq FROM conversation_message WHERE id = ?", [.text(id)]) { row in
+            [Value.number(sqlite3_column_double(row, 0)), .integer(sqlite3_column_int64(row, 1))]
+        }.first
     }
 
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
