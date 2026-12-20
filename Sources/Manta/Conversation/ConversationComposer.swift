@@ -23,7 +23,8 @@ struct ConversationComposer: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    let compact = layout.compactHeight
+    VStack(alignment: .leading, spacing: compact ? 6 : 10) {
       if !destinations.isEmpty {
         ScrollView(.horizontal) {
           HStack {
@@ -106,14 +107,14 @@ struct ConversationComposer: View {
         }
       }
     }
-    .padding(.horizontal, 16).padding(.vertical, 15)
+    .padding(.horizontal, 16).padding(.vertical, compact ? 10 : 15)
     .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 17))
     .overlay {
       RoundedRectangle(cornerRadius: 17)
         .strokeBorder(focused ? display.accent.ink.opacity(0.65) : Color.mantaMuted.opacity(0.40))
     }
     .padding(.horizontal, store.focusedApproval == nil ? 32 : 28)
-    .padding(.bottom, store.focusedApproval == nil ? 12 : 18)
+    .padding(.bottom, compact ? 10 : store.focusedApproval == nil ? 12 : 18)
     .frame(maxWidth: layout.columnWidth)
     .fileImporter(
       isPresented: $importing, allowedContentTypes: [.folder], allowsMultipleSelection: true

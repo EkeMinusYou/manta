@@ -265,6 +265,14 @@ enum Preview {
         ConversationComposer(bot: bot)
       }.background(Color.mantaSurface),
       store, "approval-prompt", 700, 356)
+    try render(
+      VStack(spacing: 0) {
+        ApprovalPanel(item: store.pending[0]).fixedSize(horizontal: false, vertical: true)
+        ConversationComposer(bot: bot)
+      }.background(Color.mantaSurface)
+        .environment(
+          \.conversationLayout, ConversationLayout(width: 556, height: 600, preference: .standard)),
+      store, "approval-short", 556, 270)
     store.pending[0].options = ["今回のみ許可", "このセッションで許可", "拒否", "中止"]
     store.pending[0].detail = #"{"command":"npm test -- LoginForm","reason":"ログイン時のエラー表示を調べます。"}"#
     store.pending.append(

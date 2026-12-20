@@ -8,8 +8,10 @@ extension EnvironmentValues {
 struct ConversationLayout {
   let columnWidth: CGFloat
   let bubbleWidth: CGFloat
+  let compactHeight: Bool
 
-  init(width: CGFloat, preference: DisplayPreferences.Width) {
+  init(width: CGFloat, height: CGFloat = .infinity, preference: DisplayPreferences.Width) {
+    compactHeight = height < 720
     let width = max(0, width)
     let extra = max(0, width - 900)
     switch preference {

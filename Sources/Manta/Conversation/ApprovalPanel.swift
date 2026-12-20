@@ -25,10 +25,12 @@ struct ApprovalPanel: View {
 
   var body: some View {
     let commandText = command
+    let compact = layout.compactHeight
+    let maxHeight: CGFloat = compact ? 76 : 100
     let summary = item.proposal?.prompt ?? commandText ?? item.detail
     let title =
       item.proposal != nil ? "ワーカーに依頼しますか？" : (commandText == nil ? "実行内容を確認" : "コマンドの実行を確認")
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: compact ? 6 : 10) {
       HStack {
         HStack(spacing: 10) {
           Image(systemName: "checkmark.shield").foregroundStyle(Color.mantaWarning)
@@ -54,14 +56,14 @@ struct ApprovalPanel: View {
       let body = Text(verbatim: summary)
         .font(item.proposal == nil ? display.monospace : display.ui(14))
         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14).padding(.vertical, 12)
+        .padding(.horizontal, 14).padding(.vertical, compact ? 8 : 12)
       ViewThatFits(in: .vertical) {
         body.fixedSize(horizontal: false, vertical: true)
-        ScrollView { body }.frame(height: 100)
+        ScrollView { body }.frame(height: maxHeight)
       }
-      .frame(minHeight: 44, maxHeight: 100)
+      .frame(minHeight: compact ? 40 : 44, maxHeight: maxHeight)
       .background(Color.mantaCard, in: RoundedRectangle(cornerRadius: 8))
-      .padding(.top, 8)
+      .padding(.top, compact ? 2 : 8)
       HStack {
         Button("詳細") { details = true }.buttonStyle(.manta(.link))
           .popover(isPresented: $details) {
@@ -83,12 +85,12 @@ struct ApprovalPanel: View {
             }
           }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.manta(.outline)).fixedSize()
         }
-      }.padding(.top, 6)
+      }.padding(.top, compact ? 2 : 6)
     }
-    .padding(.horizontal, 18).padding(.vertical, 18.5)
+    .padding(.horizontal, 18).padding(.vertical, compact ? 10 : 18.5)
     .background(Color.mantaCaution, in: RoundedRectangle(cornerRadius: 14))
-    .padding(.horizontal, 28).padding(.top, 18).padding(.bottom, 22).frame(
-      maxWidth: layout.columnWidth)
+    .padding(.horizontal, 28).padding(.top, compact ? 8 : 18).padding(.bottom, compact ? 10 : 22)
+    .frame(maxWidth: layout.columnWidth)
   }
 
   @ViewBuilder private var choices: some View {

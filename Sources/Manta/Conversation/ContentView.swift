@@ -48,7 +48,8 @@ struct ContentView: View {
       let sidebarWidth = showSidebar ? CGFloat(display.sidebarWidth) : 0
       let inspectorWidth: CGFloat = detail != nil && store.bot != nil ? (compact ? 304 : 340) : 0
       let layout = ConversationLayout(
-        width: geometry.size.width - sidebarWidth - inspectorWidth, preference: display.width)
+        width: geometry.size.width - sidebarWidth - inspectorWidth, height: geometry.size.height,
+        preference: display.width)
       let accounts = store.usageAccounts
       VStack(spacing: 0) {
         HStack(spacing: 0) {

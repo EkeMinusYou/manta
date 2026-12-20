@@ -103,6 +103,7 @@ edit-note|n0456f7246ca44959a8789a163edc6e14|記憶を編集
 schedules|nd1f706a45d874531b022811510fbe0c8|自動化
 edit-schedule|n08b0fd2dbec149c983a9945c4adc957a|予約を編集
 approval-prompt|n371b746695fe4d1fb02050d438025b8f|承認と入力欄
+approval-short|n05914cd31fe244209ef931adb20496e4|最小幅の承認と入力欄
 search|n9df0429529fe4c788b52e10405dc0a22|履歴を検索
 picker|n1259fd5747ee4ee8af49e8a8119b1df8|作業先を選ぶ
 FRAMES
