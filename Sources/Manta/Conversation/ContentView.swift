@@ -96,7 +96,7 @@ struct ContentView: View {
                       .fixedSize(horizontal: false, vertical: true)
                   }
                   if bot.main.accountID.isEmpty {
-                    Button("会話用のアカウントを設定") { store.openSettings() }
+                    Button("会話用のアカウントを設定") { store.openConversationSettings() }
                       .buttonStyle(.manta(.primary)).padding(.bottom, 20)
                   } else {
                     ConversationComposer(bot: bot)

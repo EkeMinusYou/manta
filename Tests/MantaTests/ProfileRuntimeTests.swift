@@ -174,4 +174,29 @@ struct ProfileRuntimeTests {
     app.load()
     #expect(app.active?.profileID == profile.id && app.error == nil)
   }
+
+  @Test func chatSetupOpensTheMissingStepWithoutChangingAccountsOrDrafts() throws {
+    defer { cleanup() }
+    let app = ProfileController(root: root, executable: { _ in nil })
+    let store = try #require(app.active)
+    store.draft = "未送信の質問"
+    store.openConversationSettings()
+    #expect(store.settingsPage == .accounts && store.settingsBotID == store.mainBotID)
+    store.showsSettings = false
+    store.addAccount(account)
+    store.openConversationSettings()
+    #expect(store.settingsPage == .bot && store.settingsBotTab == .basics)
+    #expect(store.mainBot?.allowed == [])
+    #expect(store.setChatChoice(account.chatDefault))
+    store.showsSettings = false
+    store.openConversationSettings()
+    #expect(store.settingsBotTab == .agents)
+    #expect(store.draft == "未送信の質問")
+    store.showsSettings = false
+    let specialist = try #require(store.addBot("設計", accountID: account.id, open: false))
+    #expect(store.setMainBot(specialist.id))
+    store.navigate(.requests)
+    store.openSettings()
+    #expect(store.settingsBotID == specialist.id)
+  }
 }

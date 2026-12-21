@@ -264,7 +264,7 @@ struct SettingsView: View {
         }
       case .appearance: AppearancePane(tab: $appearanceTab)
       case .accounts:
-        AccountSettings { navigate(.bot($0, tab: .agents)) }
+        AccountSettings { id in navigate(.bot(id, tab: store.conversationSettingsTab(for: id))) }
       case .projects: ProjectSettings()
       case .cleanup: CleanupPane()
       }

@@ -62,7 +62,15 @@ extension Preview {
     try controller.create(name: "仕事", symbol: "briefcase")
     guard let store = controller.active else { throw MantaError("Preview work profile is missing") }
     let account = Account(provider: .codex, name: "work")
+    store.openConversationSettings()
+    try render(SettingsView(), store, "profile-first-account-wide", 1120, 740)
+    try render(SettingsView(), store, "profile-first-account-compact", 860, 600, dark: true)
+    store.showsSettings = false
     store.addAccount(account)
+    store.openConversationSettings()
+    try render(SettingsView(), store, "profile-first-permission-wide", 1120, 740)
+    try render(SettingsView(), store, "profile-first-permission-compact", 860, 600, dark: true)
+    store.showsSettings = false
     store.setChatChoice(account.chatDefault)
     guard let source = store.mainBot else { throw MantaError("Preview main bot is missing") }
     var dev = Bot(id: "dev", name: "開発担当", allowed: [account.id], main: account.chatDefault)

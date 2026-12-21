@@ -205,9 +205,19 @@ final class Store: ObservableObject {
     return h
   }
 
+  func conversationSettingsTab(for id: String) -> BotSettingsTab {
+    guard let bot = library.conversation(id), accounts.contains(where: { bot.allowed.contains($0.id) })
+    else { return .basics }
+    return .agents
+  }
+
+  func openConversationSettings() {
+    openSettings(accounts.isEmpty ? .accounts : .bot, tab: conversationSettingsTab(for: selected))
+  }
+
   func openSettings(_ page: SettingsPage = .bot, tab: BotSettingsTab = .basics) {
     if !showsSettings {
-      settingsBotID = bots.first(where: { $0.id == selected })?.id ?? bots.first?.id ?? ""
+      settingsBotID = bot?.id ?? mainBot?.id ?? ""
     }
     settingsPage = page
     settingsBotTab = tab

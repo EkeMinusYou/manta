@@ -38,7 +38,7 @@ struct ConversationComposer: View {
       }
       if isMainChat {
         HStack(spacing: 8) {
-          Button { store.openSettings() } label: {
+          Button { store.openConversationSettings() } label: {
             Label(account?.label ?? "アカウントを設定",
                   systemImage: account == nil ? "person.crop.circle.badge.plus" : "gearshape")
               .lineLimit(1).truncationMode(.middle)
@@ -76,7 +76,7 @@ struct ConversationComposer: View {
               .lineLimit(1).frame(height: 36).accessibilityHidden(true)
           }
           Button {
-            if isMainChat && account == nil { store.openSettings() }
+            if isMainChat && account == nil { store.openConversationSettings() }
             else { store.send() }
             focused = true
           } label: {
@@ -86,8 +86,8 @@ struct ConversationComposer: View {
           }
           .buttonStyle(.plain).keyboardShortcut(.return, modifiers: .command)
           .disabled(empty)
-          .accessibilityLabel("送信")
-          .help("⌘Return で送信")
+          .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : "送信")
+          .help(isMainChat && account == nil ? "送信するにはアカウントを設定してください" : "⌘Return で送信")
         }
       }
     }

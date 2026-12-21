@@ -94,12 +94,13 @@ struct AccountSettings: View {
           Text("メイン担当 · " + bot.name).font(display.ui(16, .semibold))
             .lineLimit(1).truncationMode(.middle).help(bot.name)
           let account = store.accounts.first { $0.id == bot.main.accountID && bot.allowed.contains($0.id) }
-          Text(account?.label ?? "会話に使うアカウントを選んでください。")
+          let prompt = store.accounts.isEmpty ? "まず下でアカウントを追加してください。" : "会話に使うアカウントを選んでください。"
+          Text(account?.label ?? prompt)
             .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
         Button("Bot の会話設定…") { editMainBot(bot.id) }
-          .buttonStyle(.manta(.secondary)).fixedSize()
+          .buttonStyle(.manta(.secondary)).fixedSize().disabled(store.accounts.isEmpty)
       }
       Hairline().padding(.vertical, 22)
     }
@@ -114,8 +115,10 @@ struct AccountSettings: View {
           .accessibilityAddTraits(.isHeader)
         Spacer()
         if !store.bots.isEmpty {
-          Button("Bot に利用を許可する…") { store.settingsPage = .bot }
-            .buttonStyle(.manta(.link))
+          Button("Bot に利用を許可する…") {
+            store.settingsBotTab = .basics
+            store.settingsPage = .bot
+          }.buttonStyle(.manta(.link))
         }
       }.padding(.bottom, 6)
       let accounts = store.accounts.sorted { $0 == added && $1 != added }

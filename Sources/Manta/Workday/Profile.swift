@@ -38,7 +38,7 @@ struct Profile: View {
         }.buttonStyle(.manta(.primary)).fixedSize()
       }
       if bot.main.accountID.isEmpty {
-        Button("アカウントを設定") { store.openSettings() }.buttonStyle(.manta(.secondary))
+        Button("アカウントを設定") { store.openConversationSettings() }.buttonStyle(.manta(.secondary))
       }
       Hairline()
       HStack {
