@@ -276,26 +276,26 @@ extension Store {
       pending.append(
         Approval(
           botID: turn.botID, jobID: turn.jobID, detail: detail, options: options,
-          scheduled: turn.scheduled, workID: turn.requestKey, runKey: key, reply: reply))
+          scheduled: turn.scheduled, workID: turn.requestKey,
+          action: .permission(key: key, nonce: nonce, reply: reply)))
     }
   }
 
   func answer(_ approval: Approval, _ index: Int?) {
     guard let i = pending.firstIndex(where: { $0.id == approval.id }) else { return }
-    if pending[i].delegation != nil {
+    let item = pending[i]
+    if let index, !item.options.indices.contains(index) { return }
+    switch item.action {
+    case .delegate:
       if index == 0 {
-        _ = confirmDelegation(approval.id, task: delegationText[approval.id] ?? pending[i].detail)
+        _ = confirmDelegation(item.id, task: delegationText[item.id] ?? item.detail)
       } else {
-        declineDelegation(approval.id, outcome: index == nil ? .interrupted : .rejected)
+        declineDelegation(item.id, outcome: index == nil ? .interrupted : .rejected)
       }
-      return
-    }
-    if pending[i].handoff != nil {
-      if index != 0 { returnHandoff(approval.id) }
-      return
-    }
-    let item = pending.remove(at: i)
-    if let job = item.proposal {
+    case .handoff:
+      if index != 0 { returnHandoff(item.id) }
+    case .worker(let job):
+      pending.remove(at: i)
       if index == 0 {
         dispatch(job, scheduled: item.scheduled)
       } else {
@@ -305,26 +305,34 @@ extension Store {
                         delegationID: job.delegationID)
         if let runID = item.scheduled { report(runID, result: result, outcome: .rejected) }
       }
-      return
-    }
-    if let j = library.jobs.firstIndex(where: { $0.id == item.jobID }), library.jobs[j].active,
-      !pending.contains(where: { $0.jobID == item.jobID })
-    {
-      library.jobs[j].status = "実行中"
-    }
-    if index != nil, let key = item.turnKey, let turn = turns[key], let choice = turn.choice {
-      let work = library.jobs.first { $0.id == item.jobID }
-      guard !turn.cancelled, (try? library.account(choice, for: turn.botID, home: home)) != nil,
-            work.map({ canAssign($0.project, to: turn.botID) }) ?? (turn.jobID == nil)
-      else {
-        item.reply?(nil)
-        cancel(key)
-        error = "担当または権限が変わったため、操作を中断しました。"
+    case .permission(let key, let nonce, let reply):
+      pending.remove(at: i)
+      guard let turn = turns[key], turn.nonce == nonce, turn.botID == item.botID, turn.jobID == item.jobID,
+            !turn.cancelled else {
+        reply(nil)
         return
       }
+      let jobIndex = library.jobs.firstIndex { $0.id == item.jobID && $0.botID == turn.botID }
+      if index != nil {
+        let work = jobIndex.map { library.jobs[$0] }
+        guard let choice = turn.choice,
+              (try? library.account(choice, for: turn.botID, home: home)) != nil,
+              work.map({ $0.active && $0.choice == choice && canAssign($0.project, to: turn.botID) })
+                ?? (turn.jobID == nil)
+        else {
+          reply(nil)
+          cancel(key)
+          error = "担当または権限が変わったため、操作を中断しました。"
+          return
+        }
+      }
+      if let jobIndex, library.jobs[jobIndex].active, !pending.contains(where: { $0.jobID == item.jobID }) {
+        library.jobs[jobIndex].status = "実行中"
+      }
+      reply(index)
     }
-    item.reply?(index)
   }
+
   func stop() { cancel(selected) }
   func stopJob(_ id: String) { cancel(id) }
   func cancel(_ key: String) {
@@ -459,9 +467,7 @@ extension Store {
                            delegations: proposals.compactMap(\.delegation))
           }
           for var item in proposals {
-            item.workID = turn.requestKey ?? WorkItem.key(id, origin)
-            item.proposal?.originMessageID = origin
-            item.proposal?.workID = item.workID
+            item.attach(to: turn.requestKey ?? WorkItem.key(id, origin), origin: origin)
             pending.append(item)
           }
         }
@@ -517,6 +523,6 @@ extension Store {
     return Approval(
       botID: id, jobID: nil,
       detail: "\(project.isTaskFolder ? project.name : path)\n\(choice.accountID) · \(choice.model) · \(choice.mode)\n\(task)",
-      options: ["ワーカーを開始", "拒否"], proposal: job, scheduled: scheduled)
+      options: ["ワーカーを開始", "拒否"], scheduled: scheduled, action: .worker(job))
   }
 }

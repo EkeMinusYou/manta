@@ -293,7 +293,7 @@ enum Preview {
       Approval(
         botID: bot.id, jobID: web.id, detail: #"{"command":"npm test -- LoginForm"}"#,
         options: ["今回のみ許可", "拒否"],
-        reply: { _ in })
+        action: .permission(key: web.id, nonce: "preview", reply: { _ in }))
     ]
     store.library.jobs[0].status = "承認待ち"
     try render(ContentView(), store, "approval", 1280, 820)
@@ -316,7 +316,7 @@ enum Preview {
     store.pending[0].options = ["今回のみ許可", "このセッションで許可", "拒否", "中止"]
     store.pending[0].detail = #"{"command":"npm test -- LoginForm","reason":"ログイン時のエラー表示を調べます。"}"#
     store.pending.append(
-      Approval(botID: bot.id, detail: "API のテストを開始", options: ["ワーカーを開始", "拒否"], proposal: api))
+      Approval(botID: bot.id, detail: "API のテストを開始", options: ["ワーカーを開始", "拒否"], action: .worker(api)))
     try render(ContentView(), store, "approval-many", 860, 600)
     try render(ContentView(focusedJobID: web.id), store, "approval-many-wide", 1280, 820)
     store.setAppearance(colors)
@@ -486,7 +486,8 @@ enum Preview {
       ) { _ in }, store, "menu-projects-missing", 310, 230, dark: true)
     let approval = Approval(
       botID: store.selected, detail: "テストの実行",
-      options: ["今回のみ許可", "このセッションで許可", "次から同じ操作を許可する", "拒否", "中止"])
+      options: ["今回のみ許可", "このセッションで許可", "次から同じ操作を許可する", "拒否", "中止"],
+      action: .permission(key: store.selected, nonce: "preview", reply: { _ in }))
     try render(
       DropdownList(options: approval.answerOptions, width: 332) { _ in },
       store, "menu-replies", 332, 216, dark: true)

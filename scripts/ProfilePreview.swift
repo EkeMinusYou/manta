@@ -31,7 +31,8 @@ extension Preview {
                work, "profile-recovery", 520, 292)
     personal.unread.insert(personal.mainBotID)
     personal.pending = [
-      Approval(botID: personal.mainBotID, detail: "Private sample approval", options: ["承認", "拒否"])
+      Approval(botID: personal.mainBotID, detail: "Private sample approval", options: ["承認", "拒否"],
+               action: .permission(key: personal.mainBotID, nonce: "preview", reply: { _ in }))
     ]
     personal.library.jobs = [
       Job(botID: personal.mainBotID, project: Project(path: "/Projects/PrivateExample"),
@@ -115,7 +116,8 @@ extension Preview {
       .background(Color.mantaSurface)
     try render(progress, store, "profile-progress", 592, 298)
     store.pending = [
-      Approval(botID: qa.id, jobID: job.id, detail: "テストを実行", options: ["今回のみ許可", "拒否"], workID: key)
+      Approval(botID: qa.id, jobID: job.id, detail: "テストを実行", options: ["今回のみ許可", "拒否"], workID: key,
+               action: .permission(key: job.id, nonce: "preview", reply: { _ in }))
     ]
     store.navigate(.profile, botID: qa.id)
     try render(ContentView(), store, "profile-specialist-compact", 860, 600, dark: true)

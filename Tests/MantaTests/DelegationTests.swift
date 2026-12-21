@@ -367,4 +367,26 @@ struct DelegationTests {
     #expect(store.workItem(key)?.delegations.first?.outcome == .interrupted)
     #expect(store.workItem(key)?.status == "中断")
   }
+
+  @Test func stalePermissionsCannotApproveANewTurnUsingTheSameKey() throws {
+    defer { cleanup() }
+    let (store, bot, _) = try makeStore()
+    let old = Turn(botID: bot.id, jobID: nil, scheduled: nil, choice: bot.main)
+    store.turns[bot.id] = old
+    var replies = [Int?]()
+    store.receive(.approval("操作", ["許可", "拒否"], { replies.append($0) }), key: bot.id, nonce: old.nonce)
+    let approval = try #require(store.pending.first)
+    let current = Turn(botID: bot.id, jobID: nil, scheduled: nil, choice: bot.main)
+    store.turns[bot.id] = current
+    store.answer(approval, 0)
+    #expect(replies == [nil])
+    #expect(store.pending.isEmpty)
+    #expect(store.turns[bot.id]?.cancelled == false)
+    store.receive(.approval("新しい操作", ["許可", "拒否"], { replies.append($0) }), key: bot.id, nonce: current.nonce)
+    let live = try #require(store.pending.first)
+    store.answer(live, -1)
+    #expect(replies == [nil] && store.pending.count == 1)
+    store.answer(live, 0)
+    #expect(replies == [nil, 0] && store.pending.isEmpty)
+  }
 }

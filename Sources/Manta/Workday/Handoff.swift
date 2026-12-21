@@ -41,7 +41,7 @@ extension Store {
                           choices: choices, suggestedID: matched.count == 1 ? matched.first?.id : nil)
     return Approval(
       botID: mainBotID, detail: instructions, options: ["ワーカーを開始", "下書きに戻す"],
-      workID: WorkItem.key(mainBotID, origin), handoff: handoff)
+      workID: WorkItem.key(mainBotID, origin), action: .handoff(handoff))
   }
 
   @discardableResult

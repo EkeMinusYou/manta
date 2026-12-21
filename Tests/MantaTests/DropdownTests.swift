@@ -60,7 +60,8 @@ struct DropdownTests {
 
   @Test func approvalActionsUseOriginalIndicesWithNoImplicitDefault() {
     var approval = Approval(
-      botID: "bot", detail: "command", options: ["今回のみ許可", "後で", "後で"])
+      botID: "bot", detail: "command", options: ["今回のみ許可", "後で", "後で"],
+      action: .permission(key: "bot", nonce: "test", reply: { _ in }))
     let choices = DropdownChoices(approval.answerOptions, selection: nil)
     #expect(choices.rows.map(\.id) == [1, 2, nil, 0])
     #expect(choices.rows.map(\.title) == ["後で", "後で", "キャンセル", "今回のみ許可"])

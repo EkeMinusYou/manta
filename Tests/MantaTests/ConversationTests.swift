@@ -235,12 +235,16 @@ struct ConversationTests {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let store = Store(home: root)
-    store.addBot("ミナ")
+    let account = Account(provider: .codex, name: "work")
+    store.addAccount(account)
+    let bot = try #require(store.addBot("ミナ", accountID: account.id))
+    let turn = Turn(botID: bot.id, jobID: nil, scheduled: nil, choice: bot.main)
+    store.turns[bot.id] = turn
     var firstGranted = false
-    let first = Approval(
-      botID: store.selected, detail: "API", options: ["許可"], reply: { firstGranted = $0 == 0 })
-    let other = Approval(botID: store.selected, detail: "Web", options: ["許可"], reply: { _ in })
-    store.pending = [first, other]
+    store.receive(.approval("API", ["許可"], { firstGranted = $0 == 0 }), key: bot.id, nonce: turn.nonce)
+    store.receive(.approval("Web", ["許可"], { _ in }), key: bot.id, nonce: turn.nonce)
+    let first = try #require(store.pending.first)
+    let other = try #require(store.pending.last)
     store.focusedApprovalID = other.id
     let shown = try #require(store.focusedApproval)
     store.answer(other, nil)

@@ -169,7 +169,7 @@ struct TimelineIndexTests {
         unrelated.originMessageID = nil
         let linked = request.linkedJobs([finished, unrelated, running], approvals: [])
         #expect(linked.map(\.id) == [running.id, finished.id])
-        let proposal = Approval(botID: "a", detail: "確認", options: ["許可"], proposal: running)
+        let proposal = Approval(botID: "a", detail: "確認", options: ["許可"], action: .worker(running))
         let pending = request.linkedJobs([finished, unrelated], approvals: [proposal])
         #expect(pending.map(\.status) == ["承認待ち", "完了"])
         let pendingOnly = OutlineEntry(id: "other", date: .now, request: "検証", response: nil, responseID: nil)

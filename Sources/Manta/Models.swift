@@ -141,22 +141,47 @@ struct Job: Identifiable, Codable {
   var delegationID: String?
   var active: Bool { ["準備中", "実行中", "承認待ち"].contains(status) }
 }
+
 struct Approval: Identifiable {
-  var id = UUID()
+  enum Action {
+    case worker(Job)
+    case handoff(Handoff)
+    case delegate(Delegation)
+    case permission(key: String, nonce: String, reply: (Int?) -> Void)
+  }
+
+  let id = UUID()
   var botID: String
   var jobID: String?
   var detail: String
   var options: [String]
-  var proposal: Job?
   var scheduled: String?
   var workID: String?
-  var handoff: Handoff?
-  var delegation: Delegation?
-  var runKey: String?
-  var reply: ((Int?) -> Void)?
+  var action: Action
 
+  var proposal: Job? {
+    if case .worker(let job) = action { return job }
+    return nil
+  }
+  var handoff: Handoff? {
+    if case .handoff(let value) = action { return value }
+    return nil
+  }
+  var delegation: Delegation? {
+    if case .delegate(let value) = action { return value }
+    return nil
+  }
   var turnKey: String? {
-    guard proposal == nil, handoff == nil, delegation == nil else { return nil }
-    return runKey ?? jobID ?? botID
+    if case .permission(let key, _, _) = action { return key }
+    return nil
+  }
+
+  mutating func attach(to key: String?, origin: String?, delegationID: String? = nil) {
+    workID = key
+    guard case .worker(var job) = action else { return }
+    job.originMessageID = origin
+    job.workID = key
+    job.delegationID = delegationID
+    action = .worker(job)
   }
 }

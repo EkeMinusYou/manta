@@ -17,13 +17,14 @@ struct ApprovalPanel: View {
   }
 
   var body: some View {
-    if let delegation = item.delegation {
+    switch item.action {
+    case .delegate(let delegation):
       DelegationPanel(approval: item, delegation: delegation)
         .padding(.horizontal, 28).padding(.vertical, layout.compactHeight ? 8 : 15)
         .frame(maxWidth: layout.columnWidth)
-    } else if let handoff = item.handoff {
+    case .handoff(let handoff):
       HandoffPanel(approval: item, handoff: handoff)
-    } else {
+    case .worker, .permission:
       regularApproval
     }
   }

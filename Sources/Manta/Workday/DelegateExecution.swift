@@ -13,7 +13,7 @@ extension Store {
     }
     _ = try library.account(bot.main, for: bot.id, home: home)
     return Approval(botID: mainBotID, detail: task, options: ["Bot に依頼", "見送る"],
-                    delegation: Delegation(botID: bot.id, name: bot.name, choice: bot.main))
+                    action: .delegate(Delegation(botID: bot.id, name: bot.name, choice: bot.main)))
   }
 
   @discardableResult
@@ -123,11 +123,7 @@ extension Store {
               throw MantaError("担当 Bot からの再委任や予約は実行できません。")
             }
             guard case .worker(let path, let prompt) = try directive.taskRequest() else { continue }
-            var approval = try prepareProposal(turn.botID, path, prompt, directive, scheduled: nil)
-            approval.workID = key
-            approval.proposal?.workID = key
-            approval.proposal?.delegationID = delegation.id
-            proposals.append(approval)
+            proposals.append(try prepareProposal(turn.botID, path, prompt, directive, scheduled: nil))
           } catch {
             outcome = .notStarted
             delegation.problemID = try record(turn.botID, "system", "未実行 · " + error.localizedDescription,
@@ -151,7 +147,7 @@ extension Store {
     delegation.state = proposals.isEmpty ? .finished(outcome) : .workers(outcome)
     setDelegation(delegation, in: key)
     for var proposal in proposals {
-      proposal.proposal?.originMessageID = delegation.resultID ?? delegation.requestID
+      proposal.attach(to: key, origin: delegation.resultID ?? delegation.requestID, delegationID: delegation.id)
       pending.append(proposal)
     }
     collectResults(key)
