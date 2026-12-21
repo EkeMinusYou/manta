@@ -368,6 +368,7 @@ struct WorkdayTests {
     store.addProject(project)
     bot.projectIDs = store.projects.map(\.id)
     #expect(store.saveBot(bot))
+    try store.saveSharedNote("common-profile-reference", note: .memory, expecting: "")
     try store.history(bot.id).remember("private-bot-fact", source: nil)
     let busy = Turn(botID: bot.id, jobID: nil, scheduled: nil)
     store.turns[bot.id] = busy
@@ -389,6 +390,7 @@ struct WorkdayTests {
     try await FlowTests().wait { store.library.jobs.first?.active == false }
     let input = try String(contentsOf: project.appendingPathComponent("observed"), encoding: .utf8)
     #expect(input.contains("codex/assigned") && input.contains("approved-text"))
+    #expect(input.contains("common-profile-reference"))
     #expect(!input.contains("request-private-chat") && !input.contains("private-bot-fact"))
     #expect(!input.contains("proposal"))
     #expect(store.workItems.count == 1)

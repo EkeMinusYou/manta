@@ -177,7 +177,7 @@ struct HandoffPanel: View {
         .lineLimit(1...(layout.compactHeight ? 2 : 4)).modifier(MantaField())
       HStack {
         if !layout.compactHeight {
-          Text("依頼文だけを渡し、結果はこのチャットにも届きます。")
+          Text("依頼文と共有ノートを渡し、結果をここに返します。")
             .font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
@@ -187,7 +187,7 @@ struct HandoffPanel: View {
           if let selected { _ = store.confirmHandoff(approval.id, assignment: selected, task: text) }
         }.buttonStyle(.manta(.primary))
           .disabled(selected == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          .help("依頼文だけを渡し、結果はこのチャットにも届きます。")
+          .help("依頼文と共有ノートを渡し、結果をここに返します。")
       }
     }.padding(layout.compactHeight ? 12 : 17)
       .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 14))

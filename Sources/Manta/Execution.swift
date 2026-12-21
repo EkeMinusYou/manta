@@ -165,14 +165,15 @@ extension Store {
           }
           library.jobs[i].status = "実行中"
           save()
+          let shared = try ProfileKnowledge.read(home).context
           let notes: String
           if job.chatOrigin == nil {
             let h = try history(job.botID)
             let role = bots.first { $0.id == job.botID }?.role ?? ""
-            notes = try [ProfileKnowledge.read(home).context, role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
+            notes = try [shared, role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
               .filter { !$0.isEmpty }.joined(separator: "\n")
           } else {
-            notes = ""
+            notes = shared
           }
           let continuation = worktreeContinuationContext(for: job)
           let prompt = """
