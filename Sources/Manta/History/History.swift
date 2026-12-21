@@ -125,6 +125,28 @@ final class History {
         try messages("WHERE id = ? LIMIT 1", [.text(id)]).first
     }
 
+    func matchingIDs(_ ids: [String], containing term: String) throws -> Set<String> {
+        guard !term.isEmpty else { return [] }
+        var found = Set<String>()
+        for offset in stride(from: 0, to: ids.count, by: 200) {
+            try Task.checkCancellation()
+            let chunk = ids[offset..<min(offset + 200, ids.count)]
+            let slots = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let matches = try query("""
+                SELECT id FROM conversation_message
+                WHERE id IN (\(slots)) AND instr(lower(text), lower(?)) > 0
+                """, chunk.map(Value.text) + [.text(term)]) { Self.string($0, 0) ?? "" }
+            found.formUnion(matches)
+        }
+        return found
+    }
+
+    func excerpt(_ id: String) throws -> String? {
+        try query("SELECT substr(text, 1, 160) FROM conversation_message WHERE id = ?", [.text(id)]) {
+            Self.string($0, 0)
+        }.first ?? nil
+    }
+
     func recent(limit: Int) throws -> [Message] {
         guard limit > 0 else { return [] }
         return try messages(

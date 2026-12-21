@@ -24,6 +24,14 @@ enum DeskPage: Hashable {
 struct DeskLocation {
   let page: DeskPage
   let selected: String
+  let todayChatVisible: Bool
+  let source: String?
+  let index: TimelineIndex?
+  let job: String?
+  let requestAnchor: String?
+  let requestFilter: String
+  let scheduledOnly: Bool
+  let agendaDay: Int
 }
 
 extension Account {
@@ -55,12 +63,25 @@ extension Store {
     default: destination = ""
     }
     if !push { backStack.removeAll() }
-    if target == .today && !push { todayChatVisible = false }
-    if target == .today && page == .chat && push { todayChatVisible = true }
     if push && (page != target || selected != destination),
        page != .conversation || !selected.isEmpty {
-      backStack.append(DeskLocation(page: page, selected: selected))
+      var anchor: String?
+      if page == .requests, case .request(let id) = target { anchor = id }
+      backStack.append(DeskLocation(
+        page: page, selected: selected, todayChatVisible: todayChatVisible,
+        source: sourceMessageID, index: historyIndex, job: jobFocus,
+        requestAnchor: anchor, requestFilter: requestFilter, scheduledOnly: scheduledOnly,
+        agendaDay: agendaDay))
       if backStack.count > 32 { backStack.removeFirst() }
+    }
+    if target == .today {
+      todayChatVisible = push && page == .chat
+      if !push { agendaDay = 0 }
+    }
+    if target == .requests && page != .requests {
+      requestFilter = ""
+      scheduledOnly = false
+      requestAnchor = nil
     }
     if destination != selected || target != .conversation { jobFocus = nil }
     if !target.hasTimeline || destination != selected { focusedApprovalID = nil }
@@ -77,6 +98,19 @@ extension Store {
     let stack = backStack
     navigate(previous.page, botID: previous.selected, push: false)
     backStack = stack
+    todayChatVisible = previous.todayChatVisible
+    agendaDay = previous.agendaDay
+    if previous.page == .requests {
+      requestAnchor = previous.requestAnchor
+      requestFilter = previous.requestFilter
+      scheduledOnly = previous.scheduledOnly
+    }
+    if previous.page.hasTimeline {
+      jobFocus = previous.job
+      if let id = previous.source {
+        reveal(id, from: previous.index)
+      } else if sourceMessageID != nil { restoreRecent() }
+    }
   }
 
   func showMessage(in conversation: String, id: String) {

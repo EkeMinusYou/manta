@@ -6,23 +6,24 @@ struct RequestsView: View {
   @EnvironmentObject private var scheduler: Scheduler
   @FocusState private var filtering: Bool
 
-  private var matching: [WorkItem] {
-    let term = store.requestFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-    return WorkItem.collect(jobs: store.library.jobs, runs: scheduler.runs,
-                            receipts: store.library.receipts ?? [], approvals: store.pending)
-      .filter { item in
-        guard !store.scheduledOnly || item.run != nil else { return false }
-        guard !term.isEmpty else { return true }
-        let fields = [item.title, item.assignee(in: store.library), item.status,
-                      item.run?.prompt ?? "", item.run?.result ?? ""]
-        return fields.contains { $0.localizedStandardContains(term) }
-          || item.jobs.contains { $0.project.path.localizedStandardContains(term)
-            || $0.prompt.localizedStandardContains(term) }
-      }
-  }
+  @State private var searched: ResultSearch?
+  @State private var hits = Set<String>()
+  @State private var failed = false
 
   var body: some View {
-    let items = matching
+    let source = WorkItem.collect(jobs: store.library.jobs, runs: scheduler.runs,
+                                  receipts: store.library.receipts ?? [], approvals: store.pending)
+      .filter { !store.scheduledOnly || $0.run != nil }
+    let query = ResultSearch(store.requestFilter, items: source)
+    let searching = !query.term.isEmpty && searched != query
+    let items = source.filter { item in
+      if query.term.isEmpty || (!searching && hits.contains(item.id)) { return true }
+      let fields = [item.title, item.assignee(in: store.library), item.status, item.run?.prompt ?? "",
+                    item.run?.result ?? ""] + item.accountIDs
+      return fields.contains { $0.localizedStandardContains(query.term) }
+        || item.jobs.contains { $0.project.path.localizedStandardContains(query.term)
+          || $0.prompt.localizedStandardContains(query.term) }
+    }
     VStack(spacing: 0) {
       HStack(spacing: 18) {
         Segments(label: "依頼の絞り込み", selection: $store.scheduledOnly,
@@ -32,7 +33,7 @@ struct RequestsView: View {
         HStack(spacing: 8) {
           Button { filtering = true } label: { Image(systemName: "magnifyingglass") }
             .buttonStyle(.plain).keyboardShortcut("f").help("検索（⌘F）").accessibilityLabel("依頼を検索")
-          TextField("依頼・担当を検索", text: $store.requestFilter)
+          TextField("依頼・担当・結果を検索", text: $store.requestFilter)
             .textFieldStyle(.plain).font(display.ui(13)).focused($filtering)
           if !store.requestFilter.isEmpty {
             Button { store.requestFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -40,24 +41,57 @@ struct RequestsView: View {
           }
         }.foregroundStyle(Color.mantaMuted).fieldBorder(focused: filtering).frame(maxWidth: 290)
       }.padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 10)
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          if let error = scheduler.error { DeskNote(error, warning: true).padding(.vertical, 14) }
-          if items.isEmpty { empty }
-          ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            if index == 0 || !sameDay(items[index - 1], item) {
-              Group {
-                if let date = item.startedAt {
-                  Text(date, format: .dateTime.year().month().day().weekday())
-                } else {
-                  Text(item.active ? "確認が必要な仕事" : "以前の依頼")
-                }
-              }.font(display.ui(17, .bold)).padding(.top, 26).padding(.bottom, 9)
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            if let error = scheduler.error { DeskNote(error, warning: true).padding(.vertical, 14) }
+            if failed && !query.term.isEmpty && !searching {
+              DeskNote("一部の結果本文を読み込めませんでした。依頼名と担当からも検索できます。", warning: true)
+                .padding(.vertical, 10)
             }
-            WorkRow(item: item, showsDate: true)
+            if searching {
+              ProgressView("結果の本文を検索中…").controlSize(.small).padding(.vertical, 12)
+            } else if items.isEmpty { empty }
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+              VStack(alignment: .leading, spacing: 0) {
+                if index == 0 || !sameDay(items[index - 1], item) {
+                  Group {
+                    if let date = item.startedAt {
+                      Text(date, format: .dateTime.year().month().day().weekday())
+                    } else {
+                      Text(item.active ? "確認が必要な仕事" : "以前の依頼")
+                    }
+                  }.font(display.ui(17, .bold)).padding(.top, 26).padding(.bottom, 9)
+                }
+                WorkRow(item: item, showsDate: true)
+              }.id(item.id)
+            }
+          }.padding(.horizontal, 36).padding(.bottom, 34)
+        }.id(store.scheduledOnly)
+        .task(id: query) {
+          let anchor = store.requestAnchor
+          do {
+            if !query.term.isEmpty {
+              try await Task.sleep(for: .milliseconds(160))
+              let fresh = try await query.matches(in: store)
+              try Task.checkCancellation()
+              hits = fresh
+            } else { hits = [] }
+            failed = false
+          } catch {
+            guard !Task.isCancelled else { return }
+            hits = []
+            failed = true
           }
-        }.padding(.horizontal, 36).padding(.bottom, 34)
-      }.id(store.scheduledOnly)
+          searched = query
+          if let anchor {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo(anchor, anchor: .center)
+            store.requestAnchor = nil
+          }
+        }
+      }
     }
   }
 
@@ -90,6 +124,7 @@ struct WorkRow: View {
   @EnvironmentObject private var store: Store
   let item: WorkItem
   var showsDate = false
+  @State private var excerpt: String?
 
   private var summary: String {
     let owner = item.assignee(in: store.library)
@@ -100,6 +135,8 @@ struct WorkRow: View {
       label = store.turns[job.id]?.activity ?? job.status
     } else if let run = item.run {
       label = run.result?.components(separatedBy: "\n").first ?? "予約から実行"
+    } else if let excerpt, !excerpt.isEmpty {
+      label = excerpt
     } else if !item.jobs.isEmpty {
       label = item.jobs.map(\.project.name).joined(separator: "・")
     } else {
@@ -109,6 +146,20 @@ struct WorkRow: View {
   }
 
   var body: some View {
+    let job = item.jobs.first { $0.resultMessageID != nil }
+    let result = job.flatMap { job in job.resultMessageID.map { (job.botID, $0) } }
+      ?? item.receipt.flatMap { entry in entry.response.map { (entry.botID, $0) } }
+    row.task(id: result?.1) {
+      excerpt = nil
+      guard item.run == nil, let (conversation, id) = result,
+            let text = try? store.history(conversation).excerpt(id) else { return }
+      let lines = text.split(whereSeparator: \.isNewline)
+      // A worker result starts with the project and status already shown in this row.
+      excerpt = (job == nil ? lines.first : lines.dropFirst().first ?? lines.first).map(String.init)
+    }
+  }
+
+  @ViewBuilder private var row: some View {
     let warning = !item.approvals.isEmpty
     let title = String(item.title.prefix(240))
     let symbol = warning ? "checkmark.shield" : item.run == nil ? "doc.text" : "calendar.badge.clock"

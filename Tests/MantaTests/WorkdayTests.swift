@@ -75,6 +75,45 @@ struct WorkdayTests {
     #expect(try restored.history(Library.chatID).message(user)?.text == "会議メモを作って")
   }
 
+  @Test func resultSearchOnlyFollowsReferencesAndBackRestoresTheReadingContext() async throws {
+    defer { cleanup() }
+    let store = Store(home: root, opensToday: true)
+    store.addBot("担当")
+    let bot = try #require(store.bot)
+    let same = "duplicate"
+    let privateQuestion = Message(id: same, role: "user", text: "無関係な発言")
+    try store.history(bot.id).append(privateQuestion)
+    let message = Message(id: same, role: "user", text: "確認して")
+    try store.history(Library.chatID).append(message)
+    let result = try store.record(Library.chatID, "assistant", "明日のリリースは延期します。", requestID: same)
+    let saved = try store.history(Library.chatID).message(result)
+    let answer = try #require(saved)
+    let key = try store.keepResult(answer, in: Library.chatID)
+    let query = ResultSearch("延期", items: store.workItems)
+    #expect(try await query.matches(in: store) == [key])
+    #expect(try await ResultSearch("無関係", items: store.workItems).matches(in: store).isEmpty)
+    #expect(try store.history(Library.chatID).excerpt(result) == answer.text)
+    store.navigate(.today)
+    store.todayChatVisible = true
+    store.agendaDay = 2
+    let index = try TimelineIndex(scope: .search("延期"), history: store.history(Library.chatID))
+    #expect(store.reveal(result, from: index))
+    store.navigate(.requests)
+    store.requestFilter = "延期"
+    store.navigate(.request(key))
+    store.navigate(.schedules)
+    store.navigate(.requests)
+    store.scheduledOnly = true
+    store.goBack()
+    store.goBack()
+    store.goBack()
+    #expect(store.page == .requests && store.requestAnchor == key)
+    #expect(store.requestFilter == "延期" && !store.scheduledOnly)
+    store.goBack()
+    #expect(store.page == .today && store.todayChatVisible && store.agendaDay == 2)
+    #expect(store.sourceMessageID == answer.id && store.historyIndex?.scope == .search("延期"))
+  }
+
   @Test func chatDoesNotTurnEveryQuestionIntoARequest() throws {
     defer { cleanup() }
     let store = Store(home: root, opensToday: true)

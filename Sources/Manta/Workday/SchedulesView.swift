@@ -28,9 +28,8 @@ struct SchedulesView: View {
         DeskTitle("予約した仕事")
         Spacer()
         Button("実行履歴") {
-          store.scheduledOnly = true
-          store.requestFilter = ""
           store.navigate(.requests)
+          store.scheduledOnly = true
         }.buttonStyle(.manta(.link))
       }
       if let error = scheduler.error { DeskNote(error, warning: true) }

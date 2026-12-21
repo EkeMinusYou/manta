@@ -21,6 +21,7 @@ final class Store: ObservableObject {
   @Published var page = DeskPage.conversation
   @Published var scheduledOnly = false
   @Published var requestFilter = ""
+  var requestAnchor: String?
   @Published var editingSchedule: Automation?
   @Published var agendaDay = 0
   @Published var todayChatVisible = false

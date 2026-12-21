@@ -69,8 +69,6 @@ struct Profile: View {
           ForEach(past.prefix(5)) { item in WorkRow(item: item) }
         }
         Button("すべての依頼と結果を見る") {
-          store.scheduledOnly = false
-          store.requestFilter = ""
           store.navigate(.requests)
         }.buttonStyle(.manta(.link))
       }
