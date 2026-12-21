@@ -33,10 +33,11 @@ struct ScheduleSuggestionTests {
     #expect(message.requestID == user && message.role == "assistant")
     #expect(!message.text.contains("MANTA["))
     let suggestion = try #require(message.suggestion)
-    let entry = suggestion.draft(from: Library.chatID, messageID: message.id, in: store.bots)
+    let original = try #require(restored.messages.first)
+    let entry = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots)
     #expect(entry.botID == mina.id && entry.project == nil)
     #expect(entry.recurrence == .weekly && entry.prompt == "先週との違いを報告")
-    let second = suggestion.draft(from: Library.chatID, messageID: message.id, in: store.bots)
+    let second = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots)
     #expect(restored.saveSchedule(entry))
     #expect(!restored.saveSchedule(second))
     #expect(restored.scheduler.automations.count == 1)
@@ -46,14 +47,45 @@ struct ScheduleSuggestionTests {
     let final = Store(home: root, opensToday: true)
     let saved = try #require(final.scheduler.automations.first)
     #expect(saved.botID == sora.id && saved.confirmedChoice == sora.main)
-    #expect(saved.source == ScheduleSource(conversation: Library.chatID, message: message.id))
+    #expect(saved.source == ScheduleSource(conversation: Library.chatID, message: user))
     #expect(try final.history(sora.id).recent(limit: 10).isEmpty)
     let source = try #require(saved.source)
-    final.navigate(.schedule(saved.id))
+    final.openSchedule(from: original, in: Library.chatID)
+    #expect(final.page == .schedule(saved.id) && final.sheet == nil)
     final.showMessage(in: source.conversation, id: source.message)
-    #expect(final.sourceMessageID == message.id && final.page == .chat)
+    #expect(final.sourceMessageID == user && final.page == .chat)
     final.goBack()
     #expect(final.page == .schedule(saved.id))
+  }
+
+  @Test func manualReservationAndLaterSuggestionUseTheSameConversationAndRequest() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root, opensToday: true)
+    let account = Account(provider: .codex, name: "test")
+    store.addAccount(account)
+    let bot = try #require(store.addBot("ミナ", accountID: account.id))
+    let user = Message(role: "user", text: "明日の確認")
+    try store.history(Library.chatID).append(user)
+    try store.history(bot.id).append(user)
+    store.openSchedule(from: user, in: Library.chatID)
+    var entry = try #require(store.editingSchedule)
+    #expect(!entry.assigned && entry.prompt == user.text)
+    entry.name = "確認"
+    entry.botID = bot.id
+    #expect(store.saveSchedule(entry))
+    store.sheet = nil
+    let date = ScheduleSuggestion.localTime(in: .current).string(from: Date().addingTimeInterval(86400))
+    let proposal = try #require(ScheduleSuggestion(.init(name: "再確認", prompt: "同じ確認", start: date, recurrence: "once")))
+    let draft = proposal.draft(from: Library.chatID, messageID: user.id, in: store.bots)
+    #expect(entry.source == draft.source)
+    var duplicate = draft
+    duplicate.botID = bot.id
+    #expect(!store.saveSchedule(duplicate))
+    store.openSchedule(from: user, in: bot.id)
+    let distinct = try #require(store.editingSchedule)
+    #expect(distinct.botID == bot.id && distinct.source != entry.source)
+    #expect(store.scheduler.automations.count == 1)
   }
 
   @Test func creatingAMissingOwnerDoesNotReplaceTheScheduleOrPersonalDraft() throws {

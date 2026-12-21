@@ -5,6 +5,7 @@ struct ConversationTimeline: View {
   @Environment(\.display) private var display
   @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
+  @EnvironmentObject private var scheduler: Scheduler
   @State private var position = ScrollPosition(idType: String.self)
   @State private var pinnedToBottom = true
   let bot: Bot
@@ -74,8 +75,8 @@ struct ConversationTimeline: View {
               .accessibilityAddTraits(.isHeader)
             }
             row(message, showsTime: !newDay && !pause)
-            if let suggestion = message.suggestion {
-              ScheduleSuggestionLink(conversation: bot.id, messageID: message.id, suggestion: suggestion)
+            if let suggestion = message.suggestion, let request = message.requestID {
+              ScheduleSuggestionLink(conversation: bot.id, messageID: request, suggestion: suggestion)
             }
             if let linked = jobs[message.id] { workLinks(linked) }
           }
@@ -277,7 +278,7 @@ struct ConversationTimeline: View {
     .help("この発言に返信").accessibilityLabel("この発言に返信")
     CopyButton(value: message.text)
     if message.role == "assistant", message.suggestion == nil, let request = message.requestID {
-      let run = store.scheduler.runs.last { $0.botID == bot.id && $0.originMessageID == request }
+      let run = scheduler.runs.last { $0.botID == bot.id && $0.originMessageID == request }
       let key = run?.workID ?? WorkItem.key(bot.id, request)
       let saved = run != nil || store.library.receipts?.contains { $0.id == key } == true
       Button {
@@ -291,9 +292,13 @@ struct ConversationTimeline: View {
         .accessibilityLabel(saved ? "依頼と結果で開く" : "依頼と結果に残す")
     }
     if message.role == "user" {
-      Button { store.editSchedule(botID: bot.id == Library.chatID ? "" : bot.id, prompt: message.text) } label: {
-        Image(systemName: "calendar.badge.plus").font(.system(size: 13)).foregroundStyle(Color.mantaMuted)
-      }.buttonStyle(MessageActionStyle()).help("この内容で予約を作成").accessibilityLabel("この内容で予約を作成")
+      let source = ScheduleSource(conversation: bot.id, message: message.id)
+      let saved = scheduler.automations.contains { $0.source == source }
+      let label = saved ? "この発言から作った予約を見る" : "この内容で予約を作成"
+      Button { store.openSchedule(from: message, in: bot.id) } label: {
+        Image(systemName: saved ? "calendar.badge.checkmark" : "calendar.badge.plus")
+          .font(.system(size: 13)).foregroundStyle(saved ? display.accent.ink : Color.mantaMuted)
+      }.buttonStyle(MessageActionStyle()).help(label).accessibilityLabel(label)
     }
   }
 

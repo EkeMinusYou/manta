@@ -164,6 +164,18 @@ extension Store {
     editingSchedule = entry ?? Automation(botID: botID, prompt: prompt)
     sheet = .schedule
   }
+
+  // Both the message action and a suggested reservation refer to the same user request.
+  func openSchedule(from message: Message, in conversation: String) {
+    guard message.role == "user", library.conversation(conversation) != nil else { return }
+    let source = ScheduleSource(conversation: conversation, message: message.id)
+    if let saved = scheduler.automations.first(where: { $0.source == source }) {
+      navigate(.schedule(saved.id))
+      return
+    }
+    let owner = conversation == Library.chatID ? "" : conversation
+    editSchedule(Automation(botID: owner, prompt: message.text, source: source))
+  }
 }
 
 extension Bot {

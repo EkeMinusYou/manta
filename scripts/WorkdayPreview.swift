@@ -139,10 +139,10 @@ extension Preview {
       name: reassigned.name, prompt: reassigned.prompt,
       start: ScheduleSuggestion.localTime(in: .current).string(from: reassigned.startsAt), recurrence: "weekly")
     if let suggestion = ScheduleSuggestion(proposal) {
-      let reply = try store.record(mina.id, "assistant", "毎週金曜の9時に週報を作る予約案を用意しました。担当と日時を確認してください。",
-                                   requestID: source, suggestion: suggestion)
+      try store.record(mina.id, "assistant", "毎週金曜の9時に週報を作る予約案を用意しました。担当と日時を確認してください。",
+                       requestID: source, suggestion: suggestion, choice: mina.main)
       try screen("proposal", .conversation, botID: mina.id)
-      reassigned.source = ScheduleSource(conversation: mina.id, message: reply)
+      reassigned.source = ScheduleSource(conversation: mina.id, message: source)
       store.saveSchedule(reassigned)
       try screen("confirmed", .conversation, botID: mina.id)
     }
