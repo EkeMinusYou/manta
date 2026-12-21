@@ -9,6 +9,7 @@ enum AppSheet: Identifiable {
 final class Store: ObservableObject {
   let home: URL
   let scheduler: Scheduler
+  let services: ServiceHub
   let usage = UsageStore()
   let readUsage: UsageReader?
   let executable: (Provider) -> URL?
@@ -103,6 +104,7 @@ final class Store: ObservableObject {
     self.readUsage = readUsage
     self.home = home
     scheduler = Scheduler(home: home)
+    services = ServiceHub(home: home)
     do {
       appearance = try DisplayPreferences.load(home)
     } catch {
