@@ -248,8 +248,8 @@ struct HandoffPanel: View {
         .lineLimit(1...(layout.compactHeight ? 2 : 4)).modifier(MantaField())
       HStack {
         if !layout.compactHeight {
-          Text("この依頼文だけを渡します。").font(display.ui(12)).foregroundStyle(Color.mantaMuted)
-            .lineLimit(1)
+          Text("依頼文だけを渡し、結果はこのチャットにも届きます。")
+            .font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(2)
         }
         Spacer(minLength: 0)
         Button("下書きに戻す") { store.returnHandoff(approval.id, text: text) }
@@ -258,6 +258,7 @@ struct HandoffPanel: View {
           if let selected { _ = store.confirmHandoff(approval.id, assignment: selected, task: text) }
         }.buttonStyle(.manta(.primary))
           .disabled(selected == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .help("依頼文だけを渡し、結果はこのチャットにも届きます。")
       }
     }.padding(layout.compactHeight ? 12 : 17)
       .background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 14))

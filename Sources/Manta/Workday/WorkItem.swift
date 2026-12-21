@@ -138,7 +138,7 @@ extension Store {
 
   @discardableResult
   func keepResult(
-    _ message: Message, in id: String, title: String? = nil, choice: Choice? = nil,
+    _ message: Message, in id: String, title: String? = nil,
     outcome: WorkOutcome? = .completed
   ) throws -> String {
     guard let bot = library.conversation(id), message.role == "assistant",
@@ -148,9 +148,11 @@ extension Store {
           saved.requestID == original, saved.role == "assistant", saved.text == message.text
     else { throw MantaError("元の依頼と回答を確認できませんでした。") }
     let key = WorkItem.key(id, original)
+    let author = try history(id).author(of: saved.id)
     let label = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let receipt = WorkReceipt(
-      id: key, botID: id, botName: bot.name, choice: choice ?? Choice(), createdAt: prompt.date,
+      id: key, botID: id, botName: author?.name ?? bot.name,
+      choice: author?.choice ?? Choice(), createdAt: prompt.date,
       origin: original, title: String((label.isEmpty ? prompt.text : label).prefix(140)),
       response: message.id, outcome: outcome,
       references: InboxItem.pullLinks(in: prompt.text).union(InboxItem.pullLinks(in: message.text)))

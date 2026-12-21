@@ -461,12 +461,15 @@ final class Store: ObservableObject {
   @discardableResult
   func record(
     _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil,
-    requestID: String? = nil, suggestion: ScheduleSuggestion? = nil
+    requestID: String? = nil, suggestion: ScheduleSuggestion? = nil, choice: Choice? = nil
   ) throws -> String
   {
     let message = Message(role: role, text: text, sourceID: source, quote: quote, requestID: requestID,
                           suggestion: suggestion)
-    try history(id).append(message)
+    let author = choice.flatMap { choice in
+      library.conversation(id).map { AnswerAuthor(name: $0.name, choice: choice) }
+    }
+    try history(id).append(message, author: author)
     latest[id] = String(text.prefix(120))
     if selected == id {
       if sourceMessageID == nil {

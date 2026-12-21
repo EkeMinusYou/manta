@@ -131,6 +131,38 @@ struct WorkdayTests {
     #expect(store.workItems.first?.title == "こんにちは")
   }
 
+  @Test func savingAnOldAnswerAfterReassignmentKeepsItsOriginalAuthor() throws {
+    defer { cleanup() }
+    let store = Store(home: root)
+    store.addAccount(chat)
+    store.addAccount(work)
+    store.addBot("元の担当", accountID: work.id)
+    var bot = try #require(store.bot)
+    let request = try store.record(bot.id, "user", "次の会議は？")
+    var turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    turn.requestID = request
+    turn.choice = bot.main
+    turn.output = "金曜日です。"
+    store.turns[bot.id] = turn
+    store.finish(bot.id, failure: nil)
+    let response = try #require(store.messages.last)
+    #expect(store.workItems.isEmpty)
+    bot.name = "新しい担当"
+    bot.allowed = [chat.id]
+    bot.main = chat.chatDefault
+    bot.worker = Choice()
+    #expect(store.saveBot(bot))
+    let restored = Store(home: root, opensToday: true)
+    let history = try restored.history(bot.id)
+    try history.append(response, author: AnswerAuthor(name: bot.name, choice: bot.main))
+    let key = try restored.keepResult(response, in: bot.id)
+    let item = try #require(restored.workItem(key))
+    #expect(item.assignee(in: restored.library) == "元の担当")
+    #expect(item.accountIDs == [work.id])
+    #expect(item.receipt?.choice == turn.choice)
+    #expect(restored.bots.first?.main == bot.main)
+  }
+
   @Test func oneRequestGroupsJobsAndSurvivesApprovalAndRestart() throws {
     defer { cleanup() }
     let store = Store(home: root)

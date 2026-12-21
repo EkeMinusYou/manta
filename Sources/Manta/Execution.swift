@@ -418,11 +418,11 @@ extension Store {
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
         if !result.isEmpty {
           let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID,
-                                  suggestion: suggestion)
+                                  suggestion: suggestion, choice: turn.choice)
           let title = reservation == nil ? directives.compactMap(\.resultTitle).first : nil
           if turn.scheduled == nil, turn.requestID != nil, title != nil || !proposals.isEmpty,
              let response = try h.message(origin) {
-            try keepResult(response, in: id, title: title, choice: turn.choice,
+            try keepResult(response, in: id, title: title,
                            outcome: proposals.isEmpty ? .completed : nil)
           }
           for var item in proposals {

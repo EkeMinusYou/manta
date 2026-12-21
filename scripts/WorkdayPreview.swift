@@ -82,9 +82,9 @@ extension Preview {
     store.scheduler.save(Automation(botID: sora.id, name: "リリース判定の資料を準備", prompt: "会議資料をまとめて", startsAt: time(13)))
     store.scheduler.save(Automation(botID: "", name: "リリース後の動作確認", prompt: "表示を確認", project: web, recurrence: .weekly, startsAt: time(177)))
     let ask = try store.record(dev.id, "user", "web #482 のエラー文言を調べて\n" + pull)
-    let answer = try store.record(dev.id, "assistant", "次に何をするかが分かる「再試行」を推奨します。", requestID: ask)
+    let answer = try store.record(dev.id, "assistant", "次に何をするかが分かる「再試行」を推奨します。", requestID: ask, choice: dev.main)
     if let response = try store.history(dev.id).message(answer) {
-      try store.keepResult(response, in: dev.id, title: "web #482 のエラー文言を調べて", choice: dev.main)
+      try store.keepResult(response, in: dev.id, title: "web #482 のエラー文言を調べて")
     }
     let first = Job(botID: dev.id, project: web, choice: dev.worker, prompt: "リリースノートの下書きを作って",
                     status: "実行中", startedAt: time(10,27))

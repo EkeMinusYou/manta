@@ -1,6 +1,11 @@
 import Foundation
 import SQLite3
 
+struct AnswerAuthor: Codable, Equatable {
+    let name: String
+    let choice: Choice
+}
+
 struct OutlineEntry: Identifiable, Equatable, Sendable {
     let id: String
     let date: Date
@@ -58,6 +63,9 @@ final class History {
                     message_id TEXT PRIMARY KEY, excerpt TEXT, request_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS answer_request ON message_context(request_id);
+                CREATE TABLE IF NOT EXISTS answer_author (
+                    answer_id TEXT PRIMARY KEY, author TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS schedule_suggestion (
                     answer_id TEXT PRIMARY KEY, suggestion TEXT NOT NULL
                 );
@@ -74,7 +82,7 @@ final class History {
         if let database { sqlite3_close(database) }
     }
 
-    func append(_ message: Message) throws {
+    func append(_ message: Message, author: AnswerAuthor? = nil) throws {
         guard message.quote != nil || message.requestID != nil || message.suggestion != nil
         else { return try insert(message) }
         try transaction {
@@ -91,7 +99,15 @@ final class History {
                 "INSERT INTO message_context(message_id, excerpt, request_id) SELECT ?, ?, ? WHERE changes() = 1",
                 [.text(message.id), message.quote.map(Value.text) ?? .null, message.requestID.map(Value.text) ?? .null]
             ) { _ in }
-            if let suggestion = message.suggestion, message.role == "assistant", message.requestID != nil {
+            guard message.role == "assistant", message.requestID != nil else { return }
+            if let author {
+                let data = try JSONEncoder().encode(author)
+                _ = try query(
+                    "INSERT INTO answer_author(answer_id, author) SELECT ?, ? WHERE changes() = 1",
+                    [.text(message.id), .text(String(decoding: data, as: UTF8.self))]
+                ) { _ in }
+            }
+            if let suggestion = message.suggestion {
                 let data = try JSONEncoder().encode(suggestion)
                 _ = try query(
                     "INSERT INTO schedule_suggestion(answer_id, suggestion) SELECT ?, ? WHERE changes() = 1",
@@ -99,6 +115,14 @@ final class History {
                 ) { _ in }
             }
         }
+    }
+
+    func author(of id: String) throws -> AnswerAuthor? {
+        let values = try query("SELECT author FROM answer_author WHERE answer_id = ?", [.text(id)]) {
+            Self.string($0, 0) ?? ""
+        }
+        guard let value = values.first else { return nil }
+        return try JSONDecoder().decode(AnswerAuthor.self, from: Data(value.utf8))
     }
 
     func setMemorySource(_ source: String?, for digest: String) throws {
