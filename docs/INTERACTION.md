@@ -72,11 +72,12 @@ Bot は継続して仕事を受け持つ。複数のプロジェクトをまた�
 
 レビューの詳細で「共有内容を選ぶ」から進んだときは、宛先とアカウント、添える内容を確認する。例では PR の番号と件名を添え、会議の開始時刻を任意で追加する。会議参加者、Slack の本文、差分、認証情報は添付しない。下書きに追加しただけでは送信しない。送信した内容はその Bot の履歴に残る。接続解除で送信済みの会話まで消えるような案内はしない。
 
-### 0.7.0 で扱う範囲
+### 0.7.1 で扱う範囲
 
 - 「依頼と結果」は、作業先が複数あっても元の発言や予約の一回分でまとめる。依頼名、担当、状態、依頼文や結果を検索できる。短い質問への回答も後から「依頼と結果に残す」で追加できる。実行者の記録がない旧履歴では現在のアカウントを当時の利用先として補わない。
 - チャットでの作業や予約の提案はエージェントの応答に依存する。提案がない場合も ⇧⌘N で直接依頼でき、発言のカレンダーボタンから予約できる。予約を編集するには「スケジュール」を開く。
-- [GitHub](https://docs.github.com/en/rest/pulls/pulls) と [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) の開いている PR を選択したリポジトリごとに取得する。本人が依頼先に含まれるものを表示する。依頼先の欄や後続ページを確認できない場合は警告する。
+- GitHub の「アカウント全体」は[検索 API](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) に `is:pr is:open user-review-requested:@me` を渡す。[本人宛ての条件](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-pull-request-review-status-and-reviewer)を使い、組織やリポジトリを列挙せずに確認する。トークンの権限と GitHub の検索範囲に従う。検索の打ち切り、1,000件を超える結果、SSO による一部取得の通知を受けた場合は警告する。
+- GitHub の「個別に指定」と [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) は指定したリポジトリごとに開いている PR を取得し、依頼先に本人が含まれるものを表示する。同じ GitHub アカウント宛ての同じ PR は、複数の接続で取得しても一件と数える。別のアカウントへの依頼はそれぞれ表示する。依頼先の欄や後続ページを確認できない場合は警告する。
 - [Google Calendar の予定一覧](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)から、選択したカレンダーの今日から7日分を読む。日付だけの予定と開始・終了時刻のある予定を区別する。会議に合わせて「準備を予約…」から依頼を作れる。
 - Slack の[履歴](https://docs.slack.dev/reference/methods/conversations.history/)と[スレッド](https://docs.slack.dev/reference/methods/conversations.replies/)から、選んだチャンネルで直近7日間に届いたメンションと追跡した投稿を調べる。読めなかった範囲や別の場所での返信があり得るため、未返信の候補として扱う。
 

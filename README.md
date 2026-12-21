@@ -59,10 +59,16 @@ Git プロジェクトでワーカーを使うには Git と [Worktrunk](https:/
 
 | 接続先 | 入力する対象と認証情報 | Manta で見える範囲 |
 | --- | --- | --- |
-| [GitHub](https://docs.github.com/en/rest/pulls/pulls) | `owner/repository` と本人情報、対象の PR を読めるトークン | 開いている PR のうち自分に直接届いたレビュー依頼 |
+| [GitHub](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) | 本人情報、対象の PR を読めるトークン。確認範囲は「アカウント全体」か「個別に指定」 | 開いている PR のうち自分に直接届いたレビュー依頼 |
 | [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) | HTTPS のサーバー URL、`owner/repository` と本人情報、リポジトリ、PR を読めるトークン | 自分に直接届いたレビュー依頼。依頼先が返らない場合は要確認 |
 | [Google Calendar](https://developers.google.com/workspace/calendar/api/v3/reference/events/list) | `primary` またはカレンダー ID と、予定を読めるアクセストークンか更新用の OAuth JSON | 今日から7日分。辞退・取り消しを除く。会議の準備を別途予約できる |
 | [Slack](https://docs.slack.dev/reference/methods/conversations.history/) | チャンネル ID と対象の履歴を読めるユーザートークン | 直近7日間の投稿と[スレッド](https://docs.slack.dev/reference/methods/conversations.replies/)から未返信のメンションを抽出。自分の投稿を「相手待ち」に追加できる |
+
+**GitHub の新規接続は「アカウント全体」で始まります。** リポジトリ名を入力せず、トークンで検索できる範囲の[本人宛てのレビュー依頼](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-pull-request-review-status-and-reviewer)をまとめて確認できます。チーム宛てだけの依頼は含みません。
+
+以前の接続を切り替えるには「サービス連携」→ GitHub の「編集」→「アカウント全体」→「保存して確認」を選びます。「個別に指定」に戻すと、前に指定した `owner/repository` の一覧を使えます。
+
+トークンに許可した範囲は変わりません。[組織ごとにトークンを分けている場合](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)は、それぞれを別の接続として追加します。同じアカウントで重複した依頼は一件にまとめます。組織の結果が欠ける場合は、対象リポジトリの権限と [SSO 承認](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api)を確認してください。
 
 Google の更新用 JSON は `client_id` と `refresh_token` を含む形式です。必要に応じて `client_secret` も指定できます。トークンは既定で今回の起動中だけ使い、明示的に選択した場合にキーチェーンに保存します。
 

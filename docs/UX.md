@@ -35,10 +35,11 @@
 
 ## LazyPencil と SwiftUI を照合する
 
-`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む47組の比較を `.build/previews/comparison/index.html` に出力する。
+`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む49組の比較を `.build/previews/comparison/index.html` に出力する。
 
 - `desk-today`、`desk-handoff`、`desk-requests`、`desk-result`、`desk-schedule`、`desk-profile` をそれぞれ `-compact` と比べる。予定、送信先、進行中の仕事、次の担当と実行時の担当が読めることを確認する。
 - `desk-proposal` と `desk-confirmed` は未登録と登録後の予約を区別する。`desk-no-services`、`desk-stale`、`desk-share` で未接続、取得失敗、送信前の確認を見る。
+- `desk-github` と `desk-github-selected` を比べ、リポジトリの入力欄は個別指定のときだけ表示されることを確かめる。`desk-services` と `desk-github-partial` は確認範囲と取得できなかった組織の警告を広幅・最小幅で見る。
 - 「重ねて見る」でスライダーを動かし、見出し、区切り線、入力欄、ボタン、本文の折り返しを確認する。記憶と自動化は右端のパネル、`usage-large` は下端の使用量バーを切り出す。
 - `wide-monitor`、`wide-message`、`narrow-column`、`compact-message` で同じ長文の折り返しと入力欄の位置を見る。`long-paste` と `long-source` で折りたたみと出典表示、`approval-short` で高さ600 ptの承認待ちを確認する。
 - `wide-usage`、`usage-large`、`usage-groups`、`usage-detail` で使用率と内訳を照合する。`usage-stale`、`usage-retry` で前回値と取得失敗、再試行の導線を確認する。
