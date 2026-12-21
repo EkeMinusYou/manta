@@ -26,12 +26,14 @@ struct UsageRefreshTests {
       id: "a", name: "ミナ", allowed: [go.id, personal.id, claude.id],
       main: Choice(accountID: personal.id), worker: Choice(accountID: claude.id))
     let other = Bot(id: "b", name: "ソラ", allowed: [work.id], main: Choice(accountID: work.id))
-    store.library = Library(bots: [bot, other], accounts: accounts)
+    var library = Library(bots: [bot, other], accounts: accounts)
+    _ = try library.prepareMainBot()
+    store.library = library
     store.selected = bot.id
     return store
   }
 
-  @Test func personalChatRefreshUsesItsExactAccountAndMode() async throws {
+  @Test func mainBotRefreshUsesOnlyItsAllowedAccounts() async throws {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = try makeStore { account, _, _ in
       #expect(account.name == "work")
@@ -44,6 +46,9 @@ struct UsageRefreshTests {
     await store.refreshUsage()
     #expect(Set(store.usage.accounts.keys) == [work.id])
     #expect(store.usage.accounts[work.id]?.reading.windows.first?.usedPercent == 37)
+    #expect(store.setMainBot("a"))
+    #expect(store.selected == "a")
+    #expect(store.usageAccounts == [personal, claude, go])
     store.navigate(.requests)
     #expect(store.usageAccounts.isEmpty)
   }

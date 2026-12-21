@@ -60,6 +60,7 @@ struct SettingsPersistenceTests {
     #expect(replies == [nil])
     #expect(store.messages.last?.text.contains("依頼を取り消しました") == true)
     let reopened = Store(home: root, executable: { _ in nil })
+    reopened.navigate(.conversation, botID: original.id)
     #expect(reopened.bot == updated)
     #expect(reopened.library.sessions[original.id] == nil)
   }

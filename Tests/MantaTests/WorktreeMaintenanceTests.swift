@@ -45,6 +45,7 @@ struct WorktreeMaintenanceTests {
     #expect(fixture.exists(second) && fixture.exists(recent) && fixture.exists(failed))
     #expect(fixture.exists(ordinary) && fixture.exists(queued))
     let loaded = Store(home: fixture.home)
+    loaded.navigate(.conversation, botID: first.botID)
     let cleaned = try #require(loaded.jobs.first { $0.id == first.id })
     #expect(cleaned.cleanedAt != nil && cleaned.path == nil && cleaned.session == nil)
     #expect(cleaned.cleanupStartedAt == nil)
@@ -189,6 +190,7 @@ struct WorktreeMaintenanceTests {
     }
     fixture.store.save()
     let restored = Store(home: fixture.home)
+    restored.navigate(.conversation, botID: exists.botID)
     let existing = try #require(restored.jobs.first { $0.id == exists.id })
     let collected = try #require(restored.jobs.first { $0.id == missing.id })
     #expect(existing.cleanedAt == nil && existing.cleanupStartedAt == nil)

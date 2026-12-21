@@ -39,7 +39,7 @@ extension Store {
     else {
       return
     }
-    let choice = botID == Library.chatID ? library.chatChoice ?? Choice() : Choice(accountID: id)
+    let choice = Choice(accountID: id)
     guard (try? library.account(choice, for: botID, home: home)) == account else {
       usage.finish(id, ticket: ticket, result: .failure(MantaError("アカウントの保存先と利用許可を確認してください。")))
       return

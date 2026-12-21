@@ -34,10 +34,10 @@ struct ScheduleSuggestionTests {
     #expect(!message.text.contains("MANTA["))
     let suggestion = try #require(message.suggestion)
     let original = try #require(restored.messages.first)
-    let entry = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots)
+    let entry = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.botID == mina.id && entry.project == nil)
     #expect(entry.recurrence == .weekly && entry.prompt == "先週との違いを報告")
-    let second = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots)
+    let second = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(restored.saveSchedule(entry))
     #expect(!restored.saveSchedule(second))
     #expect(restored.scheduler.automations.count == 1)
@@ -70,14 +70,14 @@ struct ScheduleSuggestionTests {
     try store.history(bot.id).append(user)
     store.openSchedule(from: user, in: Library.chatID)
     var entry = try #require(store.editingSchedule)
-    #expect(!entry.assigned && entry.prompt == user.text)
+    #expect(entry.botID == Library.chatID && entry.prompt == user.text)
     entry.name = "確認"
     entry.botID = bot.id
     #expect(store.saveSchedule(entry))
     store.sheet = nil
     let date = ScheduleSuggestion.localTime(in: .current).string(from: Date().addingTimeInterval(86400))
     let proposal = try #require(ScheduleSuggestion(.init(name: "再確認", prompt: "同じ確認", start: date, recurrence: "once")))
-    let draft = proposal.draft(from: Library.chatID, messageID: user.id, in: store.bots)
+    let draft = proposal.draft(from: Library.chatID, messageID: user.id, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.source == draft.source)
     var duplicate = draft
     duplicate.botID = bot.id
@@ -99,24 +99,34 @@ struct ScheduleSuggestionTests {
     #expect(store.page == .today && store.sheet == .schedule)
     #expect(store.draft == "書きかけ" && store.selected == Library.chatID)
     #expect(store.editingSchedule?.id == id && store.editingSchedule?.prompt == "一度だけ作成")
-    #expect(store.bots.first?.id == bot.id)
+    #expect(store.bots.contains(where: { $0.id == bot.id }))
     #expect(store.scheduler.automations.isEmpty && store.turns.isEmpty)
   }
 
-  @Test func localTimeIsStrictAndPrivateBotCanOnlySuggestItself() throws {
+  @Test func localTimeIsStrictAndNamedOwnersMustBeUnambiguous() throws {
     let zone = try #require(TimeZone(identifier: "Asia/Tokyo"))
     let today = Date(timeIntervalSince1970: 1_792_000_000)
     var value = ScheduleSuggestion.Proposal(name: "週報", prompt: "まとめて", start: "2027-01-08 09:00",
                                             recurrence: "weekly", owner: "ミナ")
-    let draft = try #require(ScheduleSuggestion(value, now: today, zone: zone))
     let bots = [Bot(id: "mina", name: "ミナ"), Bot(id: "sora", name: "ソラ")]
-    let proposed = draft.draft(from: "sora", messageID: "message", in: bots)
+    let named = try #require(ScheduleSuggestion(value, now: today, zone: zone))
+    #expect(named.draft(from: "sora", messageID: "message", in: bots,
+                        mainBotID: "another").botID.isEmpty)
+    #expect(named.draft(from: "sora", messageID: "message", in: bots,
+                        mainBotID: "sora").botID == "mina")
+    #expect(named.draft(from: "sora", messageID: "message",
+                        in: bots + [Bot(id: "other", name: "ミナ")], mainBotID: "sora").botID.isEmpty)
+    value.owner = "不明"
+    let unknown = try #require(ScheduleSuggestion(value, now: today, zone: zone))
+    #expect(unknown.draft(from: "sora", messageID: "message", in: bots,
+                           mainBotID: "sora").botID.isEmpty)
+    value.owner = nil
+    let draft = try #require(ScheduleSuggestion(value, now: today, zone: zone))
+    let proposed = draft.draft(from: "sora", messageID: "message", in: bots, mainBotID: "another")
     #expect(proposed.botID == "sora")
     #expect(proposed.calendar.component(.hour, from: proposed.startsAt) == 9)
     #expect(proposed.calendar.component(.weekday, from: proposed.startsAt) == 6)
     #expect(proposed.timeZone == zone.identifier)
-    #expect(draft.draft(from: Library.chatID, messageID: "message",
-                        in: bots + [Bot(id: "other", name: "ミナ")]).botID.isEmpty)
     for invalid in ["2027-02-29 09:00", "2026-01-01 00:00", "2027-01-11 29:10", "tomorrow", ""] {
       value.start = invalid
       #expect(ScheduleSuggestion(value, now: today, zone: zone) == nil)

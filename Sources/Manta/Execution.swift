@@ -71,7 +71,8 @@ extension Store {
     let target = try agent(for: bot.id, choice: bot.main)
     turn.choice = bot.main
     let prompt = try turn.prompt(
-      bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context)
+      bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context,
+      shared: ProfileKnowledge.read(home))
     if turn.requestID == nil {
       let scheduled = turn.scheduled != nil
       turn.requestID = try record(
@@ -164,7 +165,7 @@ extension Store {
           if job.chatOrigin == nil {
             let h = try history(job.botID)
             let role = bots.first { $0.id == job.botID }?.role ?? ""
-            notes = try [role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
+            notes = try [ProfileKnowledge.read(home).context, role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
               .filter { !$0.isEmpty }.joined(separator: "\n")
           } else {
             notes = ""
@@ -382,7 +383,7 @@ extension Store {
         let reservation = turn.scheduled == nil ? directives.compactMap(\.schedule).first : nil
         let suggestion = reservation.flatMap { ScheduleSuggestion($0) }
         for cmd in directives {
-          if id != Library.chatID, let value = cmd.remember, !value.isEmpty, value.count <= 500 {
+          if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
               try h.updateMemory(replacing: old, with: value, source: turn.requestID)
             } else {

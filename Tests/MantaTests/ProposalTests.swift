@@ -82,7 +82,9 @@ struct ProposalTests {
     let job = try #require(store.jobs.first)
     #expect(job.originMessageID == proposalMessage.id)
     #expect(job.originMessageID != later)
-    #expect(Store(home: root).jobs.first?.originMessageID == proposalMessage.id)
+    let reopened = Store(home: root)
+    reopened.navigate(.conversation, botID: bot.id)
+    #expect(reopened.jobs.first { $0.id == job.id }?.originMessageID == proposalMessage.id)
   }
 
   @Test func workerReportsReachAnExistingBotSession() throws {
@@ -154,7 +156,9 @@ extension ProposalTests {
     defer { try? fm.removeItem(at: root) }
     let store = Store(home: root)
     let blocked = root.appendingPathComponent("native.json")
-    try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
+    let backup = root.appendingPathComponent("native.backup")
+    try fm.moveItem(at: blocked, to: backup)
+    try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
     try Data("occupied".utf8).write(to: blocked.appendingPathComponent("existing"))
     let account = Account(provider: .codex, name: "work")
     store.addAccount(account)
@@ -162,9 +166,13 @@ extension ProposalTests {
     #expect(store.accounts.isEmpty)
     #expect(!fm.fileExists(atPath: AgentRun.accountDirectory(account, home: root).path))
     try fm.removeItem(at: blocked)
+    try fm.moveItem(at: backup, to: blocked)
     store.error = nil
     store.addAccount(account)
     #expect(store.error == nil)
     #expect(store.accounts == [account])
+    let reopened = Store(home: root)
+    #expect(reopened.accounts == [account])
+    #expect(reopened.mainBotID == store.mainBotID)
   }
 }

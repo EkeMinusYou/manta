@@ -53,7 +53,7 @@ extension Store {
   func navigate(_ target: DeskPage, botID: String? = nil, push: Bool = true) {
     let destination: String
     switch target {
-    case .today, .chat: destination = Library.chatID
+    case .today, .chat: destination = mainBotID
     case .profile, .conversation:
       guard let id = botID ?? bot?.id, bots.contains(where: { $0.id == id }) else {
         error = "担当の Bot が見つかりません。"
@@ -105,11 +105,15 @@ extension Store {
       requestFilter = previous.requestFilter
       scheduledOnly = previous.scheduledOnly
     }
-    if previous.page.hasTimeline {
-      jobFocus = previous.job
-      if let id = previous.source {
-        reveal(id, from: previous.index)
-      } else if sourceMessageID != nil { restoreRecent() }
+    if previous.page.hasTimeline, page == previous.page {
+      if selected == previous.selected {
+        jobFocus = previous.job
+        if let id = previous.source {
+          reveal(id, from: previous.index)
+          return
+        }
+      }
+      if sourceMessageID != nil { restoreRecent() }
     }
   }
 
@@ -118,7 +122,7 @@ extension Store {
       error = "元の会話が見つかりません。"
       return
     }
-    navigate(conversation == Library.chatID ? .chat : .conversation, botID: conversation)
+    navigate(conversation == mainBotID ? .chat : .conversation, botID: conversation)
     reveal(id)
   }
 
@@ -133,33 +137,11 @@ extension Store {
 
   func showApproval(_ item: Approval) {
     guard pending.contains(where: { $0.id == item.id }) else { return }
-    navigate(item.botID == Library.chatID ? .chat : .conversation, botID: item.botID)
+    navigate(item.botID == mainBotID ? .chat : .conversation, botID: item.botID)
     focusedApprovalID = item.id
     if let id = item.jobID { jobFocus = id }
   }
 
-  @discardableResult
-  func setChatChoice(_ requested: Choice) -> Bool {
-    var choice = requested
-    guard turns[Library.chatID] == nil else {
-      error = "チャットの応答が終わってから変更してください。"
-      return false
-    }
-    if !choice.accountID.isEmpty {
-      guard let account = accounts.first(where: { $0.id == choice.accountID }),
-            choice.mode.isEmpty || account.chatModes.contains(choice.mode)
-      else {
-        error = "チャットで利用するアカウントと権限を確認してください。"
-        return false
-      }
-      if choice.mode.isEmpty { choice.mode = account.chatDefault.mode }
-    }
-    guard library.chatChoice != choice else { return true }
-    var updated = library
-    updated.chatChoice = choice.accountID.isEmpty ? nil : choice
-    updated.sessions[Library.chatID] = nil
-    return saveSettings(updated)
-  }
   func editSchedule(_ entry: Automation? = nil, botID: String = "", prompt: String = "") {
     editingSchedule = entry ?? Automation(botID: botID, prompt: prompt)
     sheet = .schedule
@@ -173,8 +155,7 @@ extension Store {
       navigate(.schedule(saved.id))
       return
     }
-    let owner = conversation == Library.chatID ? "" : conversation
-    editSchedule(Automation(botID: owner, prompt: message.text, source: source))
+    editSchedule(Automation(botID: conversation, prompt: message.text, source: source))
   }
 }
 

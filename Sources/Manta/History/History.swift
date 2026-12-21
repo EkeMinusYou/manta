@@ -429,7 +429,8 @@ final class History {
             [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
             return
         }
-        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              (attributes[.referenceCount] as? NSNumber)?.intValue == 1 else {
             throw HistoryError.notRegularFile(url.lastPathComponent)
         }
     }

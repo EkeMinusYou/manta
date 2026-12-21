@@ -8,6 +8,8 @@ enum AppSheet: Identifiable {
 @MainActor
 final class Store: ObservableObject {
   let home: URL
+  let profileID: String?
+  weak var profiles: ProfileController?
   let scheduler: Scheduler
   let services: ServiceHub
   let usage = UsageStore()
@@ -88,7 +90,7 @@ final class Store: ObservableObject {
   var projects: [Project] { library.projects }
   func projects(for botID: String) -> [Project] {
     let ids = Set(bots.first { $0.id == botID }?.projectIDs ?? [])
-    return projects.filter { ids.contains($0.id) }
+    return projects.filter { ids.contains($0.id) && profiles?.manages($0) != true }
   }
   var bot: Bot? { library.conversation(selected) }
   var jobs: [Job] { library.jobs.filter { $0.botID == selected } }
@@ -105,14 +107,15 @@ final class Store: ObservableObject {
   var upkeepResult: String { library.upkeep[selected] ?? "" }
 
   init(
-    home: URL, opensToday: Bool = false, readUsage: UsageReader? = nil,
+    home: URL, profile: ProfileRecord? = nil, opensToday: Bool = false, readUsage: UsageReader? = nil,
     executable: @escaping (Provider) -> URL? = Workspace.executable
   ) {
     self.executable = executable
     self.readUsage = readUsage
     self.home = home
+    profileID = profile?.id
     scheduler = Scheduler(home: home)
-    services = ServiceHub(home: home)
+    services = ServiceHub(home: home, keychainScope: profile?.legacy == false ? profile?.id : nil)
     do {
       appearance = try DisplayPreferences.load(home)
     } catch {
@@ -120,9 +123,10 @@ final class Store: ObservableObject {
     }
     do {
       var loaded = try Library.load(home)
+      let prepared = try loaded.prepareMainBot()
       let recovered = loaded.recoverWorktreeCleanup(home: home)
+      if prepared || recovered { try loaded.save(home) }
       library = loaded
-      if recovered { save() }
       if opensToday { navigate(.today, push: false) } else { selectFirst() }
     } catch {
       readable = false
@@ -130,7 +134,7 @@ final class Store: ObservableObject {
     }
   }
 
-  private func selectFirst() { selected = bots.first?.id ?? "" }
+  private func selectFirst() { selected = mainBotID }
   @discardableResult
   func attempt(_ body: () throws -> Void) -> Bool {
     guard readable else {
@@ -189,11 +193,11 @@ final class Store: ObservableObject {
     home.appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)", isDirectory: true)
   }
   func history(_ id: String) throws -> History {
-    if let h = histories[id] { return h }
     guard library.conversation(id) != nil, (id == Library.chatID || Library.valid(id)),
       folder(id).resolvingSymlinksInPath().path
         == home.resolvingSymlinksInPath().appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)").path
     else { throw MantaError("Bot の保存先が無効です。") }
+    if let h = histories[id] { return h }
     let h = try History(folder: folder(id))
     histories[id] = h
     return h
@@ -276,7 +280,8 @@ final class Store: ObservableObject {
     }
     for project in projects where assigned.contains(project.id) && !candidate.projects.contains(project) {
       let folder = URL(fileURLWithPath: project.path, isDirectory: true)
-      guard project.path.hasPrefix("/"), Project(folder: folder) == project,
+      guard profiles?.manages(project) != true,
+        project.path.hasPrefix("/"), Project(folder: folder) == project,
         (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
       else {
         error = "作業先のフォルダを開けません。確認して選び直してください。\n" + project.path
@@ -355,6 +360,10 @@ final class Store: ObservableObject {
   @discardableResult
   func addProject(_ url: URL) -> Bool {
     let project = Project(folder: url)
+    guard profiles?.manages(project) != true else {
+      error = "Manta のデータフォルダは作業先に指定できません。"
+      return false
+    }
     if worktreeCleanupLock?.contains(project.path) == true {
       error = "worktree の整理が終わってからフォルダを登録してください。"
       return false
@@ -483,7 +492,7 @@ final class Store: ObservableObject {
     return message.id
   }
   func refreshNotes() {
-    guard bot != nil, selected != Library.chatID else { return }
+    guard bot != nil else { return }
     attempt {
       let h = try history(selected)
       soul = try h.soul()
@@ -492,7 +501,6 @@ final class Store: ObservableObject {
     }
   }
   func saveNote(_ value: String, isSoul: Bool, baseline: String) {
-    guard selected != Library.chatID else { return }
     attempt {
       guard !busy else { throw MantaError("応答が終わってから保存してください。") }
       let h = try history(selected)
@@ -508,7 +516,6 @@ final class Store: ObservableObject {
   }
   func tidy() { tidy(selected) }
   func tidy(_ id: String) {
-    guard id != Library.chatID else { return }
     attempt {
       let result = try history(id).tidy()
       library.upkeep[id] = Date().formatted() + "  " + result

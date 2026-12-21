@@ -41,11 +41,21 @@ struct ScheduleSuggestion: Codable, Hashable {
     timeZone = zone.identifier
   }
 
-  func draft(from conversation: String, messageID: String, in bots: [Bot]) -> Automation {
-    let candidates = bots.filter {
-      conversation == Library.chatID ? $0.name == owner : $0.id == conversation
+  func draft(from conversation: String, messageID: String, in bots: [Bot], mainBotID: String)
+    -> Automation
+  {
+    let candidates: [Bot]
+    if let owner {
+      candidates = bots.filter { $0.name == owner }
+    } else {
+      candidates = bots.filter { $0.id == conversation }
     }
-    let id = candidates.count == 1 ? candidates[0].id : ""
+    let id: String
+    if candidates.count == 1, conversation == mainBotID || candidates[0].id == conversation {
+      id = candidates[0].id
+    } else {
+      id = ""
+    }
     var proposed = Automation(botID: id, name: name, prompt: prompt, recurrence: recurrence,
                               startsAt: startsAt, timeZone: timeZone)
     proposed.source = ScheduleSource(conversation: conversation, message: messageID)

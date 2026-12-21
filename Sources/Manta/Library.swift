@@ -13,6 +13,7 @@ struct Library: Codable {
   var upkeep: [String: String] = [:]
   var sessions: [String: String] = [:]
   var chatChoice: Choice?
+  var mainBotID: String? = nil
   var receipts: [WorkReceipt]?
   var worktreeCleanupPolicy: WorktreeCleanupPolicy?
   var worktreeCleanupLastRun: WorktreeCleanupReport?
@@ -41,7 +42,7 @@ struct Library: Codable {
     var library = Library()
     if FileManager.default.fileExists(atPath: url.path) {
       library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: url))
-      guard library.bots.allSatisfy({ valid($0.id) }),
+      guard library.bots.allSatisfy({ valid($0.id) || $0.id == Self.chatID }),
         library.accounts.allSatisfy({ valid($0.name) })
       else {
         throw MantaError("設定に不正な識別子があります。")
@@ -57,11 +58,6 @@ struct Library: Codable {
           library.jobs[i].queued = []
         }
         library.jobs[i].log += "\nアプリ終了により中断しました。"
-      }
-      if let choice = library.chatChoice, let account = library.accounts.first(where: { $0.id == choice.accountID }),
-         !account.chatModes.contains(choice.mode) {
-        library.chatChoice = nil
-        library.sessions[Self.chatID] = nil
       }
       return library
     }
@@ -107,14 +103,11 @@ struct Library: Codable {
       to: home.appendingPathComponent("native.json"), options: .atomic)
   }
 
-  // This adapter lets the chat use the existing timeline and CLI without granting a bot's rights.
+  // Keep the original chat directory and conversation references addressable.
   static let chatID = "@chat"
 
   func conversation(_ id: String) -> Bot? {
-    guard id == Self.chatID else { return bots.first { $0.id == id } }
-    let choice = chatChoice ?? Choice()
-    return Bot(id: id, name: "Manta", allowed: choice.accountID.isEmpty ? [] : [choice.accountID],
-               main: choice, upkeepDays: 0)
+    bots.first { $0.id == id }
   }
 
   func account(_ choice: Choice, for botID: String, home: URL) throws -> Account {
@@ -122,11 +115,7 @@ struct Library: Codable {
       bot.allowed.contains(choice.accountID),
       let account = accounts.first(where: { $0.id == choice.accountID })
     else {
-      if botID == Self.chatID { throw MantaError("チャット用のアカウントを選んでください。") }
       throw MantaError("Bot 設定で利用を許可したアカウントを選んでください。")
-    }
-    if botID == Self.chatID, choice != chatChoice || !account.chatModes.contains(choice.mode) {
-      throw MantaError("チャット用のアカウントと権限を確認してください。")
     }
     let url = home.appendingPathComponent("accounts/\(account.id)")
     guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,

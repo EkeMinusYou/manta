@@ -2,81 +2,112 @@ import SwiftUI
 
 @main
 struct MantaApp: App {
-  @StateObject private var store = Store(
-    home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"), opensToday: true,
+  @StateObject private var profiles = ProfileController(
+    root: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"),
     readUsage: { try QuotaReader.read($0, home: $1, executable: $2) })
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
 
   var body: some Scene {
     Window("Manta", id: "manta") {
-      ZStack {
-        ContentView()
-          .opacity(store.showsSettings ? 0 : 1)
-          .disabled(store.showsSettings)
-          .allowsHitTesting(!store.showsSettings)
-          .accessibilityHidden(store.showsSettings)
-        if store.showsSettings { SettingsView() }
-      }
-      .frame(minWidth: 860, minHeight: 600)
-      .ignoresSafeArea(.container, edges: .top)
-      .sheet(item: $store.sheet) { sheet in
-        Group {
-          switch sheet {
-          case .newBot: NewBotView()
-          case .search: TimelineSearch(saved: store.historyIndex)
-          case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
-          case .schedule:
-            if let entry = store.editingSchedule {
-              AutomationEditor(value: entry, scheduler: store.scheduler)
-            }
-          case .chatSetup: ChatSetup(choice: store.library.chatChoice ?? Choice())
+      Group {
+        if let store = profiles.active {
+          MantaWindow(store: store).id(store.profileID)
+        } else {
+          ContentUnavailableView {
+            Label("プロフィールを開けません", systemImage: "folder.badge.questionmark")
+          } description: {
+            Text(profiles.error ?? "").textSelection(.enabled)
+          } actions: {
+            Button("読み込み直す") { profiles.load() }
           }
+          .frame(minWidth: 660, minHeight: 420)
         }
-        .modifier(ErrorAlert(sheet: sheet))
-        .mantaStyle(store.appearance)
-        .presentationSizing(.fitted)
       }
-      .onChange(of: store.showsSettings) {
-        NSApp.keyWindow?.makeFirstResponder(nil)
-      }
-      .modifier(ErrorAlert(sheet: nil))
-      .environmentObject(store)
-      .mantaStyle(store.appearance)
-      .onAppear { delegate.start(store) }
+      .onAppear { delegate.start(profiles) }
     }
     .windowStyle(.hiddenTitleBar)
     .defaultSize(width: 1280, height: 820)
     .commands {
-      CommandGroup(after: .newItem) {
-        Button("ワーカーに依頼…") { store.sheet = .work }
-          .keyboardShortcut("n", modifiers: [.command, .shift])
-          .disabled(store.sheet != nil || store.showsSettings)
-        Button("仕事を予約…") { store.editSchedule() }
-          .keyboardShortcut("n", modifiers: [.command, .option])
-          .disabled(store.sheet != nil || store.showsSettings)
+      if let store = profiles.active {
+        MantaCommands(store: store)
       }
-      CommandGroup(replacing: .appSettings) {
-        Button("設定…") { store.openSettings() }.keyboardShortcut(",")
-          .disabled(store.sheet != nil || store.showsSettings)
-      }
-      CommandGroup(after: .toolbar) {
-        ForEach(Array(DeskPage.primary.enumerated()), id: \.offset) { index, destination in
-          Button(destination.title) { store.navigate(destination, push: false) }
-            .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
-            .disabled(store.sheet != nil || store.showsSettings)
+    }
+  }
+}
+
+private struct MantaWindow: View {
+  @ObservedObject var store: Store
+
+  var body: some View {
+    ZStack {
+      ContentView()
+        .opacity(store.showsSettings ? 0 : 1)
+        .disabled(store.showsSettings)
+        .allowsHitTesting(!store.showsSettings)
+        .accessibilityHidden(store.showsSettings)
+      if store.showsSettings { SettingsView() }
+    }
+    .frame(minWidth: 860, minHeight: 600)
+    .ignoresSafeArea(.container, edges: .top)
+    .sheet(item: $store.sheet) { sheet in
+      Group {
+        switch sheet {
+        case .newBot: NewBotView()
+        case .search: TimelineSearch(saved: store.historyIndex)
+        case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
+        case .schedule:
+          if let entry = store.editingSchedule {
+            AutomationEditor(value: entry, scheduler: store.scheduler)
+          }
+        case .chatSetup: ChatSetup(choice: store.library.chatChoice ?? Choice())
         }
-        Button("戻る") { store.goBack() }.keyboardShortcut("[")
-          .disabled(store.sheet != nil || store.showsSettings || store.backStack.isEmpty)
-        Divider()
-        Button("画面の文字を大きくする") { scale(by: 5) }
-          .keyboardShortcut("=")
-          .disabled(store.appearance.uiScale >= DisplayPreferences.uiScales.upperBound)
-        Button("画面の文字を小さくする") { scale(by: -5) }
-          .keyboardShortcut("-")
-          .disabled(store.appearance.uiScale <= DisplayPreferences.uiScales.lowerBound)
-        Button("画面の文字を標準に戻す") { scale(by: 100 - store.appearance.uiScale) }
-          .keyboardShortcut("0")
       }
+      .modifier(ErrorAlert(sheet: sheet))
+      .mantaStyle(store.appearance)
+      .presentationSizing(.fitted)
+    }
+    .onChange(of: store.showsSettings) {
+      NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+    .modifier(ErrorAlert(sheet: nil))
+    .environmentObject(store)
+    .mantaStyle(store.appearance)
+  }
+}
+
+private struct MantaCommands: Commands {
+  @ObservedObject var store: Store
+
+  var body: some Commands {
+    CommandGroup(after: .newItem) {
+      Button("ワーカーに依頼…") { store.sheet = .work }
+        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .disabled(store.sheet != nil || store.showsSettings)
+      Button("仕事を予約…") { store.editSchedule() }
+        .keyboardShortcut("n", modifiers: [.command, .option])
+        .disabled(store.sheet != nil || store.showsSettings)
+    }
+    CommandGroup(replacing: .appSettings) {
+      Button("設定…") { store.openSettings() }.keyboardShortcut(",")
+        .disabled(store.sheet != nil || store.showsSettings)
+    }
+    CommandGroup(after: .toolbar) {
+      ForEach(Array(DeskPage.primary.enumerated()), id: \.offset) { index, destination in
+        Button(destination.title) { store.navigate(destination, push: false) }
+          .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+          .disabled(store.sheet != nil || store.showsSettings)
+      }
+      Button("戻る") { store.goBack() }.keyboardShortcut("[")
+        .disabled(store.sheet != nil || store.showsSettings || store.backStack.isEmpty)
+      Divider()
+      Button("画面の文字を大きくする") { scale(by: 5) }
+        .keyboardShortcut("=")
+        .disabled(store.appearance.uiScale >= DisplayPreferences.uiScales.upperBound)
+      Button("画面の文字を小さくする") { scale(by: -5) }
+        .keyboardShortcut("-")
+        .disabled(store.appearance.uiScale <= DisplayPreferences.uiScales.lowerBound)
+      Button("画面の文字を標準に戻す") { scale(by: 100 - store.appearance.uiScale) }
+        .keyboardShortcut("0")
     }
   }
 
@@ -107,24 +138,21 @@ private struct ErrorAlert: ViewModifier {
 
 @MainActor
 final class Delegate: NSObject, NSApplicationDelegate {
-  var store: Store?
+  private var profiles: ProfileController?
   private var timer: Timer?
-  func start(_ store: Store) {
+
+  func start(_ profiles: ProfileController) {
     guard timer == nil else { return }
-    self.store = store
-    store.tick()
-    store.services.refresh(force: false)
+    self.profiles = profiles
+    profiles.tick(refreshServices: true)
     timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
-      Task { @MainActor in
-        store.tick()
-        if NSApp.isActive { store.services.refresh(force: false) }
-      }
+      Task { @MainActor in profiles.tick(refreshServices: NSApp.isActive) }
     }
   }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationWillTerminate(_ notification: Notification) {
-    guard let store else { return }
-    for key in Array(store.turns.keys) { store.cancel(key) }
-    store.save()
+    timer?.invalidate()
+    profiles?.stop()
   }
 }

@@ -10,14 +10,15 @@ struct WorkdayTests {
 
   private func cleanup() { try? FileManager.default.removeItem(at: root) }
 
-  @Test func personalChatIsIndependentAndSharesOnlyItsOwnDraft() throws {
+  @Test func mainBotSharesItsDraftAndKeepsItsOwnHistoryMemoryAndAccounts() throws {
     defer { cleanup() }
     let store = Store(home: root, opensToday: true)
-    #expect(store.selected == Library.chatID && store.bots.isEmpty)
+    let main = try #require(store.mainBot)
+    #expect(main.id == Library.chatID)
+    #expect(store.selected == main.id && store.bots == [main])
     store.addAccount(chat)
     store.addAccount(work)
-    store.addBot("Bot A", accountID: work.id)
-    let id = store.selected
+    let id = try #require(store.addBot("Bot A", accountID: work.id)).id
     store.draft = "担当者用"
     try store.record(id, "user", "社内用")
     try store.history(id).remember("担当者の取り決め", source: nil)
@@ -27,52 +28,62 @@ struct WorkdayTests {
     #expect(store.draft.isEmpty && store.memory.isEmpty)
     #expect(try store.search("社内用").isEmpty)
     #expect(!store.setChatChoice(Choice(accountID: chat.id, mode: "danger-full-access")))
-    #expect(store.setChatChoice(Choice(accountID: chat.id)))
-    #expect(store.library.chatChoice == chat.chatDefault)
     #expect(throws: MantaError.self) {
-      try store.library.account(Choice(accountID: chat.id, mode: "workspace-write"), for: Library.chatID, home: root)
+      try store.library.account(chat.chatDefault, for: main.id, home: root)
     }
+    #expect(store.setChatChoice(Choice(accountID: chat.id)))
+    #expect(store.mainBot?.main == chat.chatDefault)
+    #expect(store.mainBot?.allowed == [chat.id])
+    #expect(try store.library.account(chat.chatDefault, for: main.id, home: root) == chat)
     #expect(store.usageAccounts == [chat])
     #expect(throws: MantaError.self) {
-      try store.library.account(Choice(accountID: work.id), for: Library.chatID, home: root)
+      try store.library.account(Choice(accountID: work.id), for: main.id, home: root)
     }
     #expect(throws: MantaError.self) {
       try store.library.account(Choice(accountID: chat.id), for: id, home: root)
     }
-    let user = try store.record(Library.chatID, "user", "会議メモを作って")
+    let user = try store.record(main.id, "user", "会議メモを作って")
     store.draft = "入力中"
     store.navigate(.chat)
     #expect(store.draft == "入力中")
-    var turn = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    var turn = Turn(botID: main.id, jobID: nil, scheduled: nil)
     turn.requestID = user
     turn.choice = store.bot?.main
-    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.chatID),
+    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(main.id),
                                  projects: store.projects, context: "")
     #expect(!prompt.contains("社内用") && !prompt.contains("担当者の取り決め"))
-    turn.output = "会議メモです。\n" + turn.prefix + #"{"resultTitle":"会議メモ","remember":"not permitted"}"#
-    store.turns[Library.chatID] = turn
-    store.finish(Library.chatID, failure: nil)
+    turn.output = "会議メモです。\n" + turn.prefix + #"{"resultTitle":"会議メモ","remember":"会議メモは箇条書き"}"#
+    store.turns[main.id] = turn
+    store.finish(main.id, failure: nil)
     let receipt = try #require(store.workItems.first)
     #expect(receipt.status == "完了" && receipt.source?.message == user)
     #expect(receipt.accountIDs == [chat.id])
-    #expect(!FileManager.default.fileExists(atPath: store.folder(Library.chatID).appendingPathComponent("MEMORY.md").path))
+    #expect(store.memory.contains("会議メモは箇条書き"))
+    #expect(store.memorySections.first?.source?.id == user)
     store.navigate(.requests)
     store.navigate(.conversation, botID: id)
     #expect(store.draft == "担当者用")
     #expect(try store.search("会議メモ").isEmpty)
+    #expect(store.memory.contains("担当者の取り決め"))
+    #expect(!store.memory.contains("会議メモは箇条書き"))
     store.goBack()
     store.goBack()
     #expect(store.page == .chat && store.draft == "入力中")
-    store.library.sessions[Library.chatID] = "personal"
-    #expect(store.setChatChoice(Choice(accountID: work.id)))
+    store.library.sessions[main.id] = "personal"
+    #expect(!store.setChatChoice(Choice(accountID: work.id)))
+    #expect(store.mainBot?.main == chat.chatDefault)
+    #expect(store.library.sessions[main.id] == "personal")
+    #expect(store.setChatChoice(work.chatDefault))
     #expect(store.library.sessions[id] == "assigned")
-    #expect(store.library.sessions[Library.chatID] == nil)
+    #expect(store.library.sessions[main.id] == nil)
     let restored = Store(home: root, opensToday: true)
-    #expect(restored.bots.count == 1 && restored.messages.count == 2)
-    #expect(restored.bot?.main.accountID == work.id)
+    #expect(restored.selected == main.id && restored.messages.count == 2)
+    #expect(restored.bots.map(\.id) == [main.id, id])
+    #expect(restored.bot?.main == work.chatDefault)
+    #expect(restored.memory.contains("会議メモは箇条書き"))
     #expect(restored.workItems.first?.accountIDs == [chat.id])
     #expect(restored.workItems.first?.id == receipt.id)
-    #expect(try restored.history(Library.chatID).message(user)?.text == "会議メモを作って")
+    #expect(try restored.history(main.id).message(user)?.text == "会議メモを作って")
   }
 
   @Test func resultSearchOnlyFollowsReferencesAndBackRestoresTheReadingContext() async throws {
@@ -160,7 +171,7 @@ struct WorkdayTests {
     #expect(item.assignee(in: restored.library) == "元の担当")
     #expect(item.accountIDs == [work.id])
     #expect(item.receipt?.choice == turn.choice)
-    #expect(restored.bots.first?.main == bot.main)
+    #expect(restored.library.conversation(bot.id)?.main == bot.main)
   }
 
   @Test func oneRequestGroupsJobsAndSurvivesApprovalAndRestart() throws {
@@ -400,7 +411,7 @@ struct WorkdayTests {
 
   @Test func ambiguousProjectsAreNeverPickedAndRevocationBlocksAStaleApproval() throws {
     defer { cleanup() }
-    let store = Store(home: root, opensToday: true)
+    let store = Store(home: root, opensToday: true, executable: { _ in nil })
     store.addAccount(chat)
     store.addProject(root.appendingPathComponent("web"))
     for name in ["first", "second"] {
@@ -413,12 +424,16 @@ struct WorkdayTests {
     let origin = try store.record(Library.chatID, "user", "web")
     let approval = try store.proposeHandoff(project: "web", task: "qa", origin: origin)
     store.pending = [approval]
-    #expect(approval.handoff?.suggestedID == nil)
-    let assignment = try #require(approval.handoff?.choices.first)
-    var bot = try #require(store.bots.first)
+    let handoff = try #require(approval.handoff)
+    #expect(handoff.suggestedID == nil)
+    #expect(handoff.choices.count == 2)
+    let assignment = try #require(handoff.choices.first)
+    var bot = try #require(store.library.conversation(assignment.botID))
     bot.projectIDs = []
     #expect(store.saveBot(bot))
     #expect(!store.confirmHandoff(approval.id, assignment: assignment, task: "qa"))
+    #expect(store.error?.contains("担当または権限が変わりました") == true)
+    #expect(store.pending.map(\.id) == [approval.id])
     #expect(store.library.jobs.isEmpty)
     store.draft = "別の入力"
     store.returnHandoff(approval.id, text: "修正した内容")

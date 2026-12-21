@@ -20,7 +20,7 @@ struct ProfileCatalog {
   private static let lock = NSLock()
 
   init(root: URL) throws {
-    guard root.isFileURL else { throw MantaError("Profile の保存先を確認できません。") }
+    guard root.isFileURL else { throw MantaError("プロフィールの保存先を確認できません。") }
     let root = root.standardizedFileURL
     self.root = root
     let snapshot = try Self.lock.withLock {
@@ -33,13 +33,14 @@ struct ProfileCatalog {
 
   func home(for profile: ProfileRecord) throws -> URL {
     guard let registered = profiles.first(where: { $0.id == profile.id }) else {
-      throw MantaError("指定の Profile が見つかりません。")
+      throw MantaError("指定のプロフィールが見つかりません。")
     }
     return try Self.checkedHome(for: registered, at: root)
   }
 
   mutating func create(name: String, symbol: String) throws -> ProfileRecord {
     let profile = try Self.makeProfile(name: name, symbol: symbol, legacy: false)
+    try requireUniqueName(profile.name)
     let updated = Snapshot(profiles: profiles + [profile], activeID: profile.id)
     try Self.lock.withLock {
       try requireCurrentSnapshot()
@@ -74,6 +75,7 @@ struct ProfileCatalog {
       throw MantaError("指定の Profile が見つかりません。")
     }
     let name = try Self.checkedName(name)
+    try requireUniqueName(name, excluding: id)
     try Self.checkSymbol(symbol)
     var updated = Snapshot(profiles: profiles, activeID: activeID)
     updated.profiles[index].name = name
@@ -85,9 +87,15 @@ struct ProfileCatalog {
     profiles = updated.profiles
   }
 
+  private func requireUniqueName(_ name: String, excluding id: String? = nil) throws {
+    guard !profiles.contains(where: {
+      $0.id != id && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }) else { throw MantaError("同じ名前のプロフィールがあります。別の名前を入力してください。") }
+  }
+
   private func requireCurrentSnapshot() throws {
     guard try Self.load(at: root) == Snapshot(profiles: profiles, activeID: activeID) else {
-      throw MantaError("Profile 台帳が変更されています。アプリを再起動してください。")
+      throw MantaError("プロフィール一覧が変更されています。アプリを再起動してください。")
     }
   }
 
@@ -99,10 +107,10 @@ struct ProfileCatalog {
     do {
       snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: catalog))
     } catch {
-      throw MantaError("Profile 台帳を読み込めません。\n" + error.localizedDescription)
+      throw MantaError("プロフィール一覧を読み込めません。\n" + error.localizedDescription)
     }
     guard snapshot.version == 1 else {
-      throw MantaError("このバージョンの Profile 台帳には対応していません。")
+      throw MantaError("このバージョンの プロフィール一覧には対応していません。")
     }
     let profiles = snapshot.profiles
     guard Set(profiles.map(\.id)).count == profiles.count,
@@ -110,7 +118,7 @@ struct ProfileCatalog {
       profiles.dropFirst().allSatisfy({ !$0.legacy }),
       profiles.allSatisfy({ UUID(uuidString: $0.id)?.uuidString.lowercased() == $0.id })
     else {
-      throw MantaError("Profile 台帳の識別子または保存先が不正です。")
+      throw MantaError("プロフィール一覧の識別子または保存先が不正です。")
     }
     try check(profileDirectory(at: root), type: .typeDirectory, required: true)
     for profile in profiles {
@@ -124,7 +132,7 @@ struct ProfileCatalog {
   private static func initialize(at root: URL) throws -> Snapshot {
     let directory = profileDirectory(at: root)
     if try check(directory, type: .typeDirectory) {
-      throw MantaError("Profile 台帳が見つかりません。保存先を確認してください。")
+      throw MantaError("プロフィール一覧が見つかりません。保存先を確認してください。")
     }
     let fm = FileManager.default
     let hasLegacyData: Bool
@@ -172,13 +180,13 @@ struct ProfileCatalog {
 
   private static func checkedName(_ name: String) throws -> String {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { throw MantaError("Profile 名を入力してください。") }
+    guard !trimmed.isEmpty else { throw MantaError("プロフィール名を入力してください。") }
     return trimmed
   }
 
   private static func checkSymbol(_ symbol: String) throws {
     guard symbol.range(of: #"\A[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*\z"#, options: .regularExpression) != nil
-    else { throw MantaError("Profile のアイコンを確認してください。") }
+    else { throw MantaError("プロフィールのアイコンを確認してください。") }
   }
 
   private static func catalogFile(at root: URL) -> URL {
@@ -210,7 +218,7 @@ struct ProfileCatalog {
     "settings.json", "schedules.json", "usage-claude.json", "mcp-servers.json",
     "worker-commits.json", "window-state.json", "bot-proposals.json"
   ]
-  private static let dataDirectories = ["accounts", "automations", "bots", "chat", "projects", "worktrees"]
+  private static let dataDirectories = ["accounts", "automations", "bots", "chat", "projects", "worktrees", "tasks"]
   private static let legacyEntries = Set((dataFiles + dataDirectories + [
     "groups", "groups-archive", "look-around", "memory-history",
     "memory-upkeep", "manta.sock", "pr", "trash"
@@ -281,7 +289,7 @@ struct ProfileCatalog {
       guard found == type else { throw unsafePath(url) }
       return true
     }
-    if required { throw MantaError("Profile の保存先が見つかりません。\n" + url.path) }
+    if required { throw MantaError("プロフィールの保存先が見つかりません。\n" + url.path) }
     return false
   }
 
@@ -297,7 +305,7 @@ struct ProfileCatalog {
   }
 
   private static func unsafePath(_ url: URL) -> MantaError {
-    MantaError("Profile の保存先にリンクまたは想定外の項目があります。\n" + url.path)
+    MantaError("プロフィールの保存先にリンクまたは想定外の項目があります。\n" + url.path)
   }
 
   private static func makeDirectory(at url: URL) throws {

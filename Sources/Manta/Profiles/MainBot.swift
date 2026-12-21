@@ -1,0 +1,103 @@
+import Foundation
+
+extension Library {
+  mutating func prepareMainBot() throws -> Bool {
+    if let mainBotID {
+      guard (Self.valid(mainBotID) || mainBotID == Self.chatID),
+        bots.filter({ $0.id == mainBotID }).count == 1
+      else { throw MantaError("メイン担当の Bot を確認できません。") }
+      return false
+    }
+    guard !bots.contains(where: { $0.id == Self.chatID }) else {
+      throw MantaError("メイン担当の設定を確認できません。")
+    }
+
+    var bot = Bot(id: Self.chatID, name: "Manta", upkeepDays: 0)
+    if let choice = chatChoice {
+      let matches = accounts.filter { $0.id == choice.accountID }
+      if matches.count == 1, matches[0].chatModes.contains(choice.mode) {
+        bot.allowed = [choice.accountID]
+        bot.main = choice
+      }
+    }
+    bots.append(bot)
+    mainBotID = bot.id
+    chatChoice = nil
+    sessions[bot.id] = nil
+    return true
+  }
+}
+
+extension Store {
+  var mainBotID: String { library.mainBotID ?? Library.chatID }
+  var mainBot: Bot? { library.conversation(mainBotID) }
+
+  @discardableResult
+  func setMainBot(_ id: String) -> Bool {
+    guard (Library.valid(id) || id == Library.chatID),
+      bots.filter({ $0.id == id }).count == 1
+    else {
+      error = "メイン担当の Bot が見つかりません。"
+      return false
+    }
+    if library.mainBotID == id { return true }
+    guard turns[mainBotID] == nil, turns[id] == nil else {
+      error = "会話の応答が終わってからメイン担当を変更してください。"
+      return false
+    }
+    var updated = library
+    updated.mainBotID = id
+    guard saveSettings(updated) else { return false }
+    if page.personal {
+      jobFocus = nil
+      focusedApprovalID = nil
+      selected = id
+      unread.remove(id)
+    }
+    return true
+  }
+
+  @discardableResult
+  func setChatChoice(_ requested: Choice) -> Bool {
+    guard let current = mainBot else {
+      error = "メイン担当の Bot が見つかりません。"
+      return false
+    }
+    guard turns[current.id] == nil else {
+      error = "チャットの応答が終わってから変更してください。"
+      return false
+    }
+    var bot = current
+    if requested.accountID.isEmpty {
+      bot.main = Choice()
+    } else {
+      guard let account = accounts.first(where: { $0.id == requested.accountID }) else {
+        error = "チャットで利用するアカウントを確認してください。"
+        return false
+      }
+      var choice = requested
+      if choice.mode.isEmpty {
+        if current.main.accountID.isEmpty {
+          choice.mode = account.chatDefault.mode
+        } else if !current.main.mode.isEmpty
+          || current.main.accountID.hasPrefix(account.provider.rawValue + "/")
+        {
+          choice.mode = current.main.mode
+        } else {
+          error = "別の種類のエージェントを使う場合は権限を指定してください。"
+          return false
+        }
+      }
+      guard choice.mode.isEmpty || account.chatModes.contains(choice.mode)
+        || (choice.mode == current.main.mode && AgentRun.modes(account.provider).contains(choice.mode))
+      else {
+        error = "チャットで利用する権限を確認してください。"
+        return false
+      }
+      bot.main = choice
+      if !bot.allowed.contains(account.id) { bot.allowed.append(account.id) }
+    }
+    guard bot != current else { return true }
+    return saveBot(bot)
+  }
+}

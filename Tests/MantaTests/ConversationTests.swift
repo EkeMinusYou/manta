@@ -9,6 +9,8 @@ struct ConversationTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let store = Store(home: home)
+    let main = try #require(store.mainBot)
+    #expect(store.selected == main.id)
     let personal = Account(provider: .codex, name: "personal")
     let work = Account(provider: .codex, name: "work")
     store.addAccount(personal)
@@ -19,7 +21,7 @@ struct ConversationTests {
     store.showsSettings = false
     store.sheet = .newBot
     store.addBot("未登録", accountID: "codex/missing")
-    #expect(store.bots.isEmpty)
+    #expect(store.bots == [main])
     #expect(store.sheet == .newBot)
     store.error = nil
     store.addBot("アイ", accountID: personal.id)
@@ -44,7 +46,9 @@ struct ConversationTests {
     store.selected = second.id
     #expect(store.draft.isEmpty)
     #expect(store.reply == nil)
-    #expect(try Library.load(home).bots == [first, second])
+    let saved = try Library.load(home)
+    #expect(saved.bots == [main, first, second])
+    #expect(saved.mainBotID == main.id)
   }
 
   @Test func replyKeepsItsSourceAndOnlySendsTheSelectedExcerpt() throws {
@@ -126,11 +130,10 @@ struct ConversationTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
     let store = Store(home: home, executable: { _ in nil })
+    let conversation = try #require(store.addBot("作業中の Bot")).id
     store.openSettings()
-    store.sheet = .newBot
-    store.addBot("作業中の Bot")
-    let conversation = store.selected
     #expect(store.bot?.name == "作業中の Bot")
+    #expect(store.selected == conversation)
     #expect(store.settingsBotID == conversation)
     store.draft = "送信前の会話"
     store.openSettings(.bot, tab: .projects)

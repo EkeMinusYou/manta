@@ -10,7 +10,7 @@ struct ScheduleSuggestionLink: View {
   let suggestion: ScheduleSuggestion
 
   var body: some View {
-    let draft = suggestion.draft(from: conversation, messageID: messageID, in: store.bots)
+    let draft = suggestion.draft(from: conversation, messageID: messageID, in: store.bots, mainBotID: store.mainBotID)
     let saved = scheduler.automations.first { $0.source == draft.source }
     let entry = saved ?? draft
     HStack {
