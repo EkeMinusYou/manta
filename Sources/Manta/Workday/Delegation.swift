@@ -15,6 +15,17 @@ struct Delegation: Identifiable, Codable, Equatable {
   var state = State.proposed
   var requestID: String?
   var resultID: String?
+  var problemID: String?
+  var blockedRequest: Bool?
+
+  var guidance: String? {
+    if blockedRequest == true { return "担当 Bot からの再委任や予約は実行できません。メイン担当から直接依頼してください。" }
+    switch outcome {
+    case .failed, .notStarted:
+      return "「依頼と結果」で担当 Bot またはワーカーを開き、詳細を確認してください。"
+    default: return nil
+    }
+  }
 
   var key: String { "delegation/" + id }
   var outcome: WorkOutcome? {
@@ -39,6 +50,24 @@ struct SpecialistRun {
 }
 
 extension Library {
+  func deliveries(for id: String) -> Set<String> {
+    var ids = Set<String>()
+    for receipt in receipts ?? [] {
+      guard let assignments = receipt.delegations else { continue }
+      if receipt.botID == id {
+        if let report = receipt.reportID { ids.insert(report) }
+        if receipt.choice.accountID.isEmpty {
+          ids.insert(receipt.origin)
+          if let response = receipt.response { ids.insert(response) }
+        }
+      }
+      for entry in assignments where entry.botID == id {
+        if let result = entry.resultID { ids.insert(result) }
+      }
+    }
+    return ids
+  }
+
   mutating func recoverDelegations() {
     guard var saved = receipts else { return }
     for index in saved.indices {

@@ -235,7 +235,7 @@ struct StatusPill: View {
   @Environment(\.display) private var display
   let value: String
   var warning: Bool {
-    ["失敗", "承認待ち", "一時停止中", "担当なし", "未実行", "要確認", "未回答", "確認待ち"].contains(value)
+    ["失敗", "承認待ち", "一時停止中", "担当なし", "未実行", "一部未実行", "要確認", "未回答", "確認待ち"].contains(value)
   }
 
   var body: some View {

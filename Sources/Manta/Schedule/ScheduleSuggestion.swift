@@ -8,6 +8,7 @@ struct ScheduleSuggestion: Codable, Hashable {
   let timeZone: String
   let recurrence: Recurrence
   let owner: String?
+  private var proposedBotID: String?
 
   struct Proposal: Codable {
     var name: String
@@ -41,21 +42,29 @@ struct ScheduleSuggestion: Codable, Hashable {
     timeZone = zone.identifier
   }
 
-  func draft(from conversation: String, messageID: String, in bots: [Bot], mainBotID: String)
-    -> Automation
-  {
+  func assigned(from conversation: String, in bots: [Bot], mainBotID: String) -> Self {
+    var suggestion = self
+    suggestion.proposedBotID = resolveOwner(from: conversation, in: bots, mainBotID: mainBotID)
+    return suggestion
+  }
+
+  private func resolveOwner(from conversation: String, in bots: [Bot], mainBotID: String) -> String {
     let candidates: [Bot]
     if let owner {
       candidates = bots.filter { $0.name == owner }
     } else {
       candidates = bots.filter { $0.id == conversation }
     }
-    let id: String
-    if candidates.count == 1, conversation == mainBotID || candidates[0].id == conversation {
-      id = candidates[0].id
-    } else {
-      id = ""
-    }
+    guard candidates.count == 1, conversation == mainBotID || candidates[0].id == conversation
+    else { return "" }
+    return candidates[0].id
+  }
+
+  func draft(from conversation: String, messageID: String, in bots: [Bot], mainBotID: String)
+    -> Automation
+  {
+    let candidate = proposedBotID ?? resolveOwner(from: conversation, in: bots, mainBotID: mainBotID)
+    let id = bots.contains { $0.id == candidate } ? candidate : ""
     var proposed = Automation(botID: id, name: name, prompt: prompt, recurrence: recurrence,
                               startsAt: startsAt, timeZone: timeZone)
     proposed.source = ScheduleSource(conversation: conversation, message: messageID)

@@ -311,21 +311,23 @@ final class Store: ObservableObject {
         answer(item, nil)
       }
     }
-    if restart {
-      cancel(old.id)
-      for item in pending where item.delegation?.botID == old.id {
-        declineDelegation(item.id, outcome: .notStarted)
-      }
-      for turn in turns.values where turn.botID == old.id && turn.assignment != nil {
-        cancel(turn.executionKey)
-      }
-    }
+    if restart { invalidateBotRuns(old.id) }
     for job in library.jobs
     where job.botID == old.id && job.active
       && (!updated.allowed.contains(job.choice.accountID) || !canAssign(job.project, to: old.id)) {
       stopJob(job.id)
     }
     return true
+  }
+
+  private func invalidateBotRuns(_ id: String) {
+    cancel(id)
+    for item in pending where item.delegation?.botID == id {
+      declineDelegation(item.id, outcome: .notStarted)
+    }
+    for turn in turns.values where turn.botID == id && turn.assignment != nil {
+      cancel(turn.executionKey)
+    }
   }
 
   func addAccount(_ account: Account) {
@@ -406,7 +408,7 @@ final class Store: ObservableObject {
     }
     guard saveSettings(candidate) else { return false }
     pauseInvalidSchedules()
-    for index in affectedBots { cancel(candidate.bots[index].id) }
+    for index in affectedBots { invalidateBotRuns(candidate.bots[index].id) }
     for item in pending where item.proposal?.project == project { answer(item, nil) }
     return true
   }

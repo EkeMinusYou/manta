@@ -26,6 +26,7 @@ struct WorkReceipt: Codable, Identifiable {
   var references: Set<String>?
   var delegations: [Delegation]?
   var reportID: String?
+  var unstartedCount: Int?
 }
 
 extension Job {
@@ -73,6 +74,10 @@ struct WorkItem: Identifiable {
     if !approvals.isEmpty || jobs.contains(where: { $0.status == "承認待ち" }) { return "承認待ち" }
     if active { return "実行中" }
     if let run { return run.outcome?.rawValue ?? "終了" }
+    if receipt?.outcome == .notStarted,
+      delegations.contains(where: { $0.outcome == .completed }) || jobs.contains(where: { $0.status == "完了" }) {
+      return "一部未実行"
+    }
     if !delegations.isEmpty, let outcome = receipt?.outcome { return outcome.rawValue }
     let previous = Set(jobs.compactMap(\.previousJobID))
     var results = jobs.filter { !previous.contains($0.id) }.compactMap { WorkOutcome(rawValue: $0.status) }
@@ -151,7 +156,7 @@ extension Store {
   @discardableResult
   func keepResult(
     _ message: Message, in id: String, title: String? = nil,
-    outcome: WorkOutcome? = .completed, delegations: [Delegation] = []
+    outcome: WorkOutcome? = .completed, unstartedCount: Int = 0, delegations: [Delegation] = []
   ) throws -> String {
     guard let bot = library.conversation(id), message.role == "assistant",
           let original = message.requestID,
@@ -166,9 +171,10 @@ extension Store {
       id: key, botID: id, botName: author?.name ?? bot.name,
       choice: author?.choice ?? Choice(), createdAt: prompt.date,
       origin: original, title: String((label.isEmpty ? prompt.text : label).prefix(140)),
-      response: message.id, outcome: outcome,
+      response: message.id, outcome: unstartedCount > 0 ? .notStarted : outcome,
       references: InboxItem.pullLinks(in: prompt.text).union(InboxItem.pullLinks(in: message.text)),
-      delegations: delegations.isEmpty ? nil : delegations)
+      delegations: delegations.isEmpty ? nil : delegations,
+      unstartedCount: unstartedCount > 0 ? unstartedCount : nil)
     guard library.receipts?.contains(where: { $0.id == key }) != true else { return key }
     var updated = library
     updated.receipts = (updated.receipts ?? []) + [receipt]

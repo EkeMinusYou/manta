@@ -6,6 +6,15 @@ extension Store {
     return library.receipts?.first(where: { $0.id == key })?.delegations?.isEmpty == false
   }
 
+  func resumeDelegation(for job: Job) {
+    guard let key = job.workID, let id = job.delegationID,
+      let receipt = library.receipts?.first(where: { $0.id == key }), receipt.reportID == nil,
+      var entry = receipt.delegations?.first(where: { $0.id == id && $0.botID == job.botID }),
+      let outcome = entry.outcome else { return }
+    entry.state = .workers(outcome)
+    setDelegation(entry, in: key)
+  }
+
   func concludeReceipt(_ key: String?, _ outcome: WorkOutcome, delegationID: String? = nil) {
     guard let key, let index = library.receipts?.firstIndex(where: { $0.id == key }),
       let receipt = library.receipts?[index], receipt.reportID == nil else { return }
@@ -42,23 +51,27 @@ extension Store {
     let overall = WorkOutcome.combined(outcomes + [receipt.outcome ?? .completed])
     library.receipts?[index].outcome = overall
     attempt {
-      // A stable message ID keeps a retry after a failed metadata write idempotent.
-      if try history(receipt.botID).message(first.id) == nil {
-        let report = try renderReport(group, jobs: related)
-        try record(receipt.botID, "assistant", report, requestID: receipt.origin, messageID: first.id)
+      let reportID = first.id
+      if try history(receipt.botID).message(reportID) == nil {
+        let report = try renderReport(group, jobs: related, unstarted: receipt.unstartedCount ?? 0)
+        try record(receipt.botID, "assistant", report, requestID: receipt.origin, messageID: reportID)
       }
-      library.receipts?[index].reportID = first.id
+      library.receipts?[index].reportID = reportID
     }
   }
 
-  private func renderReport(_ group: [Delegation], jobs: [Job]) throws -> String {
+  private func renderReport(_ group: [Delegation], jobs: [Job], unstarted: Int) throws -> String {
     var sections = [String]()
+    if unstarted > 0 {
+      sections.append("**未実行 · \(unstarted) 件**\n\n依頼先を確認できなかった提案があります。元の依頼の下に理由を表示しています。")
+    }
     for entry in group {
       var parts = ["**\(entry.name) · \(entry.label)**"]
       if let id = entry.resultID, let result = try history(entry.botID).message(id),
          result.requestID == entry.requestID, result.role == "assistant" {
         parts.append(result.text)
       }
+      if let guidance = entry.guidance { parts.append(guidance) }
       for job in jobs.reversed() where job.delegationID == entry.id {
         parts.append(try workerSummary(job))
       }

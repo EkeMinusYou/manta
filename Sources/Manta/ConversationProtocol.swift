@@ -152,6 +152,28 @@ struct Directive: Codable {
   var task: String?
   var account: String?
   var model: String?
+
+  enum TaskRequest {
+    case specialist(id: String, task: String)
+    case worker(path: String, task: String)
+  }
+
+  func taskRequest() throws -> TaskRequest? {
+    if task == nil, delegate == nil, project == nil, worker == nil { return nil }
+    guard let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw MantaError("依頼内容を入力してください。")
+    }
+    switch (delegate, project, worker) {
+    case (let id?, nil, nil) where account == nil && model == nil:
+      return .specialist(id: id, task: task)
+    case (nil, let path?, nil) where !path.isEmpty && path != Project.taskFolder.id:
+      return .worker(path: path, task: task)
+    case (nil, nil, true):
+      return .worker(path: Project.taskFolder.id, task: task)
+    default:
+      throw MantaError("依頼先を特定できません。担当 Bot または作業先を一つ指定してください。")
+    }
+  }
 }
 
 extension Turn {
@@ -183,7 +205,8 @@ extension Turn {
   }
 
   func prompt(bot: Bot, history: History, projects: [Project], context: String,
-              shared: ProfileKnowledge = ProfileKnowledge(), specialists: [Bot] = []) throws -> String {
+              shared: ProfileKnowledge = ProfileKnowledge(), deliveries: Set<String> = [],
+              specialists: [Bot] = []) throws -> String {
     let workerOptions = """
       \(prefix){"project":"exact registered path","task":"specific requested work"}
       \(prefix){"worker":true,"task":"independent task such as research without repository access"}
@@ -218,7 +241,8 @@ extension Turn {
       \(roster)
       """
     let prior = try history.recent(limit: 16).filter {
-      $0.id != requestID && $0.id != reply?.id && (session == nil || $0.role == "system")
+      $0.id != requestID && $0.id != reply?.id &&
+        (session == nil || $0.role == "system" || deliveries.contains($0.id))
     }.map {
       "[\($0.id)] \($0.role): \($0.text.prefix(1400))"
     }.joined(separator: "\n")

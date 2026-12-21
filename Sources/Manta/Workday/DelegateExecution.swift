@@ -81,8 +81,11 @@ extension Store {
       return true
     } catch {
       proposal.state = .finished(.notStarted)
+      attempt {
+        proposal.problemID = try record(bot.id, "system", "未実行 · " + error.localizedDescription,
+                                        requestID: proposal.requestID)
+      }
       setDelegation(proposal, in: key)
-      attempt { try record(bot.id, "system", "未実行 · " + error.localizedDescription) }
       collectResults(key)
       self.error = error.localizedDescription
       return false
@@ -109,18 +112,17 @@ extension Store {
     do {
       if turn.cancelled || failure != nil {
         if !turn.cancelled { outcome = .failed }
-        try record(turn.botID, "system", turn.cancelled ? "依頼を中断しました。" : failure ?? "実行できませんでした。")
+        let problem = turn.cancelled ? "依頼を中断しました。" : failure ?? "実行できませんでした。"
+        delegation.problemID = try record(turn.botID, "system", problem, requestID: delegation.requestID)
       } else {
         let (result, directives) = turn.parse()
         for directive in directives {
-          guard directive.delegate == nil, directive.schedule == nil,
-                let prompt = directive.task,
-                let path = directive.worker == true ? Project.taskFolder.id : directive.project
-          else {
-            if directive.delegate != nil || directive.schedule != nil { outcome = .notStarted }
-            continue
-          }
           do {
+            if directive.delegate != nil || directive.schedule != nil {
+              delegation.blockedRequest = true
+              throw MantaError("担当 Bot からの再委任や予約は実行できません。")
+            }
+            guard case .worker(let path, let prompt) = try directive.taskRequest() else { continue }
             var approval = try prepareProposal(turn.botID, path, prompt, directive, scheduled: nil)
             approval.workID = key
             approval.proposal?.workID = key
@@ -128,7 +130,8 @@ extension Store {
             proposals.append(approval)
           } catch {
             outcome = .notStarted
-            try record(turn.botID, "system", "未実行 · " + error.localizedDescription)
+            delegation.problemID = try record(turn.botID, "system", "未実行 · " + error.localizedDescription,
+                                              requestID: delegation.requestID)
           }
         }
         if !result.isEmpty {
@@ -136,7 +139,8 @@ extension Store {
             requestID: delegation.requestID, choice: delegation.choice)
         } else if proposals.isEmpty && outcome == .completed {
           outcome = .failed
-          try record(turn.botID, "system", "担当 Bot から結果が返りませんでした。")
+          delegation.problemID = try record(turn.botID, "system", "担当 Bot から結果が返りませんでした。",
+                                            requestID: delegation.requestID)
         }
       }
     } catch {

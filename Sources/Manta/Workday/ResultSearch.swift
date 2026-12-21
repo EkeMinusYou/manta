@@ -21,7 +21,7 @@ struct ResultSearch: Equatable {
           targets.append(Link(workID: item.id, conversation: receipt.botID, message: message))
         }
         for delegation in item.delegations {
-          for message in [delegation.requestID, delegation.resultID].compactMap({ $0 }) {
+          for message in [delegation.requestID, delegation.resultID, delegation.problemID].compactMap({ $0 }) {
             targets.append(Link(workID: item.id, conversation: delegation.botID, message: message))
           }
         }

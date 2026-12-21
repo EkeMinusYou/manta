@@ -37,6 +37,11 @@ struct ScheduleSuggestionTests {
     let entry = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.botID == mina.id && entry.project == nil)
     #expect(entry.recurrence == .weekly && entry.prompt == "先週との違いを報告")
+    #expect(restored.setMainBot(sora.id))
+    let afterSwitch = suggestion.draft(from: Library.chatID, messageID: user, in: restored.bots,
+                                       mainBotID: restored.mainBotID)
+    #expect(afterSwitch.botID == mina.id)
+    #expect(restored.setMainBot(Library.chatID))
     let second = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(restored.saveSchedule(entry))
     #expect(!restored.saveSchedule(second))

@@ -74,6 +74,7 @@ extension Store {
     let prompt = try turn.prompt(
       bot: bot, history: history(bot.id), projects: projects(for: bot.id), context: context,
       shared: ProfileKnowledge.read(home),
+      deliveries: turn.session == nil ? [] : library.deliveries(for: bot.id),
       specialists: bot.id == mainBotID && turn.assignment == nil ? specialists : [])
     if turn.requestID == nil {
       let scheduled = turn.scheduled != nil
@@ -142,6 +143,7 @@ extension Store {
         library.jobs.insert(job, at: 0)
         library.jobs[0].startedAt = Date()
       }
+      resumeDelegation(for: job)
       log(job.id, next ?? job.prompt)
       turns[job.id] = turn
       save()
@@ -400,7 +402,8 @@ extension Store {
         var rejected = [String]()
         var proposals = [Approval]()
         let reservation = turn.scheduled == nil ? directives.compactMap(\.schedule).first : nil
-        let suggestion = reservation.flatMap { ScheduleSuggestion($0) }
+        let suggestion = reservation.flatMap { ScheduleSuggestion($0) }?
+          .assigned(from: id, in: bots, mainBotID: mainBotID)
         for cmd in directives {
           if let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
@@ -414,18 +417,14 @@ extension Store {
           {
             source = candidate
           }
-          if reservation == nil, let task = cmd.task {
-            if let target = cmd.delegate {
-              do {
-                guard turn.scheduled == nil, id == mainBotID, turn.requestID != nil,
-                  cmd.account == nil, cmd.model == nil, cmd.project == nil, cmd.worker == nil
-                else { throw MantaError("この会話からは指定された Bot に依頼できません。") }
-                proposals.append(try proposeDelegation(to: target, task: task))
-              } catch { rejected.append("未実行 · " + error.localizedDescription) }
-              continue
-            }
-            guard let path = cmd.worker == true ? Project.taskFolder.id : cmd.project else { continue }
-            do {
+          guard reservation == nil else { continue }
+          do {
+            switch try cmd.taskRequest() {
+            case .specialist(let target, let task):
+              guard turn.scheduled == nil, id == mainBotID, turn.requestID != nil
+              else { throw MantaError("この会話からは指定された Bot に依頼できません。") }
+              proposals.append(try proposeDelegation(to: target, task: task))
+            case .worker(let path, let task):
               if id == mainBotID, turn.scheduled == nil, let origin = turn.requestID,
                 path != Project.taskFolder.id, !projects(for: id).contains(where: { $0.id == path })
               {
@@ -433,8 +432,9 @@ extension Store {
               } else {
                 proposals.append(try prepareProposal(id, path, task, cmd, scheduled: turn.scheduled))
               }
-            } catch { rejected.append("未実行 · " + error.localizedDescription) }
-          }
+            case nil: continue
+            }
+          } catch { rejected.append("未実行 · " + error.localizedDescription) }
         }
         if selected == id { refreshNotes() }
         result = answer
@@ -455,7 +455,7 @@ extension Store {
           if turn.scheduled == nil, turn.requestID != nil, title != nil || !proposals.isEmpty,
              let response = try h.message(origin) {
             try keepResult(response, in: id, title: title,
-                           outcome: proposals.isEmpty ? .completed : nil,
+                           outcome: proposals.isEmpty ? .completed : nil, unstartedCount: rejected.count,
                            delegations: proposals.compactMap(\.delegation))
           }
           for var item in proposals {

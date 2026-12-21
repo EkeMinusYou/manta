@@ -42,6 +42,7 @@ struct DelegationTests {
     #expect(store.pending.isEmpty)
     try propose(store, [
       #"{"delegate":"unknown","task":"外部"}"#,
+      #"{"worker":true,"project":"web","task":"競合する依頼"}"#,
       #"{"delegate":"@chat","task":"自分"}"#,
       #"{"delegate":"\#(design.id)","task":"  "}"#,
       #"{"delegate":"\#(design.id)","account":"codex/personal","task":"別の権限"}"#
@@ -96,11 +97,11 @@ struct DelegationTests {
               *"調査を分担"*) response "確認します。\n$prefix{\\\"worker\\\":true,\\\"task\\\":\\\"専用調査\\\"}" ;;
               *"再委任の試行"*) response "戻します。\n$prefix{\\\"delegate\\\":\\\"@chat\\\",\\\"task\\\":\\\"再帰\\\"}" ;;
               *"空回答"*) : ;;
-              *"失敗する依頼"*) exit 1 ;;
+              *"失敗する依頼"*) echo "private-detail-243" >&2; exit 1 ;;
               *) confirm; response "専門的な回答-52" ;;
             esac
             ;;
-          *) response "通常の回答です" ;;
+          *) printf '%s' "$prompt" > direct-prompt; response "通常の回答です" ;;
         esac
         ;;
     esac
@@ -257,7 +258,11 @@ struct DelegationTests {
     #expect(rejected.status == "未実行" && rejected.receipt?.reportID != nil)
     let failed = try #require(store.workItems.first { $0.title == "失敗する依頼" })
     #expect(failed.status == "失敗" && failed.receipt?.reportID != nil)
-    #expect(!store.messages.contains { $0.text.contains("MANTA[") })
+    #expect(!store.messages.contains { $0.text.contains("MANTA[") || $0.text.contains("private-detail-243") })
+    let report = try #require(store.messages.first { $0.id == failed.receipt?.reportID })
+    #expect(report.text.contains("担当 Bot") && report.text.contains("確認"))
+    let blocked = try #require(store.messages.first { $0.id == rejected.receipt?.reportID })
+    #expect(blocked.text.contains("再委任"))
   }
 
   @Test func standaloneWorkerNeedsNoRegisteredProjectOrGitRepository() async throws {
@@ -277,5 +282,79 @@ struct DelegationTests {
     store.answer(item, 0)
     try await wait { store.turns.isEmpty }
     #expect(store.jobs.first?.status == "完了")
+  }
+
+  @Test func partialAssignmentAndReportAreAvailableToResumedMainSession() async throws {
+    defer { cleanup() }
+    let (store, design, _) = try makeStore(cli: fixture())
+    let source = store.mainBotID
+    let origin = try propose(store, [
+      #"{"delegate":"\#(design.id)","task":"段取りを確認"}"#,
+      #"{"delegate":"unknown","task":"未登録の担当"}"#
+    ])
+    let approval = try #require(store.pending.first)
+    store.answer(approval, 0)
+    let wait = FlowTests().wait
+    try await wait { !store.pending.isEmpty || store.turns.isEmpty }
+    store.answer(try #require(store.pending.first), 0)
+    try await wait { store.turns.isEmpty }
+    let item = try #require(store.workItem(WorkItem.key(source, origin)))
+    #expect(item.status == "一部未実行")
+    let text = try #require(store.messages.last?.text)
+    #expect(text.contains("未実行") && text.contains("専門的な回答-52"))
+    store.library.sessions[source] = "main"
+    #expect(store.submit(source, "いまの結果を比較して"))
+    try await wait { !store.busy }
+    let prompt = try String(contentsOf: store.folder(source).appendingPathComponent("direct-prompt"), encoding: .utf8)
+    #expect(prompt.contains("専門的な回答-52"))
+  }
+
+  @Test func removingProjectStopsActiveSpecialistEvenBeforeAWorkerStarts() async throws {
+    defer { cleanup() }
+    let (store, bot, _) = try makeStore(cli: fixture())
+    let folder = root.appendingPathComponent("project")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let project = Project(folder: folder)
+    var design = bot
+    design.projectIDs = [project.id]
+    #expect(store.saveBot(design, adding: [project]))
+    #expect(store.requestDelegation(to: [design], task: "担当の確認"))
+    let wait = FlowTests().wait
+    try await wait { !store.pending.isEmpty || store.turns.isEmpty }
+    let approval = try #require(store.pending.first)
+    #expect(store.removeProject(project))
+    #expect(store.pending.isEmpty)
+    #expect(store.turns.values.allSatisfy { $0.cancelled })
+    store.answer(approval, 0)
+    try await wait { store.turns.isEmpty }
+    #expect(store.workItems.first?.status == "中断")
+  }
+
+  @Test func followUpBeforeOtherBotFinishesReopensItsBranch() async throws {
+    defer { cleanup() }
+    let (store, design, support) = try makeStore(cli: fixture())
+    let origin = try propose(store, [
+      #"{"delegate":"\#(design.id)","task":"調査を分担"}"#,
+      #"{"delegate":"\#(support.id)","task":"案内を作成"}"#
+    ])
+    let key = WorkItem.key(store.mainBotID, origin)
+    let wait = FlowTests().wait
+    store.answer(try #require(store.pending.first), 0)
+    try await wait { store.turns.isEmpty }
+    store.answer(try #require(store.pending.first { $0.proposal != nil }), 0)
+    try await wait { store.pending.count == 2 || store.turns.isEmpty }
+    store.answer(try #require(store.pending.first { $0.jobID != nil }), 0)
+    try await wait { store.turns.isEmpty }
+    #expect(store.workItem(key)?.delegations.first?.outcome == .completed)
+    store.navigate(.conversation, botID: design.id)
+    let job = try #require(store.jobs.first)
+    store.followUp(job.id, "変更を確認")
+    #expect(store.workItem(key)?.delegations.first?.outcome == nil)
+    try await wait { store.pending.count == 2 || store.turns.isEmpty }
+    store.stopJob(job.id)
+    try await wait { store.turns.isEmpty }
+    store.answer(try #require(store.pending.first), 1)
+    #expect(store.workItem(key)?.delegations.first?.outcome == .interrupted)
+    #expect(store.workItem(key)?.status == "中断")
   }
 }
