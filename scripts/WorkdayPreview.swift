@@ -40,7 +40,16 @@ extension Preview {
     }
     var github = ServiceConnection.draft(for: .github)
     github.name = "開発チーム"
-    var selectedRepos = github
+    var oauth = github
+    oauth.id = UUID()
+    let manual = github
+    github.gitHubAccount = GitHubAccount(login: "akari", id: 123, clientID: "Iv1.1234567890abcdef")
+    github.keepLogin = true
+    let shared = ServiceHub(home: home.appendingPathComponent("shared"),
+                            gitHubApp: GitHubAppRegistration(clientID: github.gitHubAccount?.clientID,
+                                                            slug: "manta-demo"))
+    let challenge = GitHubOAuth.Code(value: "ABCD-EFGH", expires: time(10,49))
+    var selectedRepos = oauth
     selectedRepos.allGitHubRepositories = false
     selectedRepos.scopes = ["team/web", "team/docs"]
     let gitea = ServiceConnection(kind: .gitea, name: "社内サーバー", server: "https://git.example.org",
@@ -131,7 +140,7 @@ extension Preview {
     var personalGitHub = github
     personalGitHub.name = "GitHub"
     store.services.preview([personalGitHub, gitea, calendar, slack], items, at: now,
-                           warnings: [github.id: "一部の組織の依頼を取得できません。GitHub でトークンの SSO 承認を確認してください。"])
+                           warnings: [github.id: "一部の組織の依頼を取得できません。GitHub で組織の SSO 承認を確認してください。"])
     try screen("github-partial", .reviews)
     store.services.preview([github, gitea, calendar, slack], items, at: now.addingTimeInterval(-600),
                            warnings: [slack.id: "通信できませんでした。接続を確認して再試行してください。"])
@@ -139,8 +148,15 @@ extension Preview {
     store.services.preview([github, gitea, calendar, slack], items, at: now)
     try render(ShareReference(item: review, event: meeting), store, "desk-share", 510, 535)
     try render(ConnectionEditor(value: gitea), store, "desk-connection", 560, 500)
-    try render(ConnectionEditor(value: github), store, "desk-github", 560, 452)
-    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected", 560, 500)
+    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected", 560, 454)
+    try render(ConnectionEditor(value: github), store, "desk-github-linked", 560, 462)
+    try render(ConnectionEditor(value: oauth, stage: .setup), store, "desk-github-setup", 560, 512)
+    try render(ConnectionEditor(value: oauth, stage: .code(challenge)), store, "desk-github-code", 560, 340)
+    store.services.preview([manual, gitea, calendar, slack], items, at: now)
+    try render(ConnectionEditor(value: oauth), store, "desk-github", 560, 406)
+    try render(ConnectionEditor(value: oauth).environmentObject(shared), store, "desk-github-shared", 560, 422)
+    try render(ConnectionEditor(value: manual), store, "desk-github-token", 560, 500)
+    store.services.preview([github, gitea, calendar, slack], items, at: now)
     try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 462)
     try render(WorkRequest(request: "API のテストを追加", selected: [web.id, api.id], chosen: dev.id),
                store, "desk-work", 500, 525)
@@ -164,8 +180,16 @@ extension Preview {
     store.setAppearance(large)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "desk-accounts-compact", 860, 600, dark: true)
-    try render(ConnectionEditor(value: github), store, "desk-github-large", 560, 510, dark: true)
-    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected-large", 560, 560, dark: true)
+    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected-large", 560, 510, dark: true)
+    try render(ConnectionEditor(value: github), store, "desk-github-linked-large", 560, 495, dark: true)
+    try render(ConnectionEditor(value: oauth, stage: .setup), store, "desk-github-setup-large", 560, 530, dark: true)
+    try render(ConnectionEditor(value: oauth, stage: .code(challenge)), store, "desk-github-code-large", 560, 390, dark: true)
+    store.services.preview([manual, gitea, calendar, slack], items, at: now)
+    try render(ConnectionEditor(value: oauth), store, "desk-github-large", 560, 460, dark: true)
+    try render(ConnectionEditor(value: oauth).environmentObject(shared), store,
+               "desk-github-shared-large", 560, 488, dark: true)
+    try render(ConnectionEditor(value: manual), store, "desk-github-token-large", 560, 540, dark: true)
+    store.services.preview([github, gitea, calendar, slack], items, at: now)
     try screen("large", .today)
     try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
                store, "desk-share-large", 510, 554)

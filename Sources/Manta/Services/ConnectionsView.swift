@@ -32,7 +32,7 @@ struct ConnectionsView: View {
         .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
     }
     .sheet(item: $editing) { connection in
-      ConnectionEditor(value: connection).environmentObject(hub)
+      ConnectionEditor(value: connection).environmentObject(hub).presentationSizing(.fitted)
     }
     .alert("接続を解除しますか？", isPresented: Binding(
       get: { removal != nil }, set: { if !$0 { removal = nil } }
@@ -41,8 +41,10 @@ struct ConnectionsView: View {
         do { try hub.disconnect(item) } catch { hub.error = error.localizedDescription }
       }
       Button("キャンセル", role: .cancel) {}
-    } message: { _ in
-      Text("この Mac の連携設定と追跡を削除します。送信済みのチャットと外部サービスのデータは残ります。")
+    } message: { connection in
+      Text(connection.gitHubAccount != nil
+           ? "この Mac から接続と保存した認証情報を削除します。GitHub 側の承認とインストールは残ります。"
+           : "この Mac の連携設定と追跡を削除します。送信済みのチャットと外部サービスのデータは残ります。")
     }
   }
 
@@ -61,10 +63,18 @@ struct ConnectionsView: View {
         Button("解除…") { removal = connection }.buttonStyle(.manta(.plain))
       }
       let account = state?.account == connection.name ? "" : state?.account ?? ""
-      let info = [account, connection.server, connection.scopeSummary]
+      let info = [connection.gitHubAccount.map { "@\($0.login) · OAuth" } ?? account,
+                  connection.server, connection.scopeSummary]
       DeskNote(info.filter { !$0.isEmpty }.joined(separator: " · "))
       if let warning = state?.warning {
         DeskNote(warning, warning: true)
+        if let id = connection.gitHubAccount?.clientID {
+          if let install = hub.gitHubApp?.installationURL(for: id) {
+            Link("GitHub でインストール先を選ぶ", destination: install).buttonStyle(.manta(.link))
+          } else if id != hub.gitHubApp?.clientID {
+            Link("GitHub App の設定を開く", destination: GitHubOAuth.settingsURL).buttonStyle(.manta(.link))
+          }
+        }
       } else if state == nil {
         DeskNote("未確認")
       }
@@ -98,15 +108,58 @@ struct ConnectionEditor: View {
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject private var hub: ServiceHub
   @Environment(\.display) private var display
-  @State var value: ServiceConnection
+  @State private var value: ServiceConnection
   @State private var token = ""
   @State private var problem: String?
+  @State private var oauthChoice: Bool?
+  @StateObject private var signIn: GitHubSignIn
+
+  init(value: ServiceConnection, stage: GitHubSignIn.Stage = .idle) {
+    _value = State(initialValue: value)
+    _signIn = StateObject(wrappedValue: GitHubSignIn(stage: stage))
+  }
 
   private var existing: Bool { hub.connections.contains { $0.id == value.id } }
+  private var oauth: Bool {
+    value.kind == .github && (oauthChoice ?? (!existing || value.gitHubAccount != nil))
+  }
+
+  private var account: GitHubAccount? {
+    signIn.grant?.account ?? (hub.hasLogin(value) ? value.gitHubAccount : nil)
+  }
+
+  private var clientID: String? {
+    signIn.grant?.account.clientID ?? value.gitHubAccount?.clientID ?? hub.gitHubClientID
+  }
 
   var body: some View {
+    VStack(spacing: 0) {
+      if signIn.stage == .idle {
+        editor
+      } else {
+        GitHubSignInView(signIn: signIn)
+      }
+    }
+    .padding(26).frame(width: 560).background(Color.mantaSurface)
+    .onDisappear { signIn.close() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+      signIn.cancel()
+    }
+  }
+
+  private var editor: some View {
     VStack(alignment: .leading, spacing: value.kind == .github ? 12 : 15) {
       DeskTitle(value.kind.rawValue + " の接続")
+      ViewThatFits(in: .vertical) {
+        fields.fixedSize(horizontal: false, vertical: true)
+        ScrollView { fields }.frame(height: 394)
+      }.frame(maxHeight: 394).fixedSize(horizontal: false, vertical: true)
+      actions
+    }
+  }
+
+  private var fields: some View {
+    VStack(alignment: .leading, spacing: value.kind == .github ? 12 : 15) {
       DeskNote(value.kind.explanation)
       SettingsLine(title: "接続の表示名") {
         TextField("例　開発チーム", text: $value.name).modifier(MantaField())
@@ -126,7 +179,7 @@ struct ConnectionEditor: View {
         }
       }
       if value.searchesGitHubAccount {
-        DeskNote("トークンで検索できるすべてのリポジトリが対象です。")
+        DeskNote("アクセスできるリポジトリをまとめて確認します。")
       } else {
         SettingsLine(title: value.kind.scopeLabel) {
           TextField(value.kind.example, text: Binding(
@@ -137,31 +190,105 @@ struct ConnectionEditor: View {
         DeskNote(existing && value.kind == .slack ? "対象から外したチャンネルの追跡も解除されます。" : "複数ある場合はカンマで区切ります。")
       }
       Hairline()
-      DeskNote(value.kind.loginHint)
-      SecureField(existing && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力", text: $token)
-        .modifier(MantaField()).accessibilityLabel("認証情報")
-      Toggle("次回も使うためにキーチェーンに保存", isOn: $value.keepLogin)
-        .toggleStyle(MantaSwitch())
-      if let problem {
-        DeskNote(problem, warning: true)
-      } else {
-        DeskNote(value.keepLogin ? "読み取れない場合は接続を止めます。" : "認証情報は今回の起動中だけ保持します。")
+      if value.kind == .github {
+        SettingsLine(title: "認証方法") {
+          Segments(label: "認証方法", selection: Binding(
+            get: { oauth },
+            set: { oauthChoice = $0; problem = nil; signIn.cancel() }
+          ), items: [(true, "OAuth"), (false, "トークン")])
+        }
       }
-      HStack(spacing: 12) {
-        Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }
-          .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
-        Button("保存して確認") {
+      if oauth { gitHubLogin } else { manualLogin }
+      if let problem { DeskNote(problem, warning: true) }
+    }
+  }
+
+  private var actions: some View {
+    HStack(spacing: 12) {
+      if oauth, let clientID {
+        Button(clientID == hub.gitHubApp?.clientID ? "別の App を使う" : "GitHub App の設定") {
+          problem = nil
+          signIn.setup(clientID)
+        }.buttonStyle(.manta(.link))
+      }
+      Spacer()
+      Button("キャンセル", role: .cancel) { dismiss() }
+        .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
+      if oauth && account == nil {
+        Button(clientID == nil ? "GitHub App を設定" : "GitHub でログイン") {
           do {
-            let saved = try hub.configure(value, token: token)
-            hub.refresh(saved.id)
-            token = ""
-            dismiss()
+            _ = try value.validated()
+            problem = nil
+            if let clientID { signIn.start(hub.gitHub, clientID: clientID) }
+            else { signIn.setup(nil) }
           } catch { problem = error.localizedDescription }
-        }.buttonStyle(.manta(.primary)).keyboardShortcut("s")
+        }.buttonStyle(.manta(.primary))
+      } else {
+        Button("保存して確認", action: save).buttonStyle(.manta(.primary)).keyboardShortcut("s")
       }
     }
-    .padding(26).frame(width: 560).background(Color.mantaSurface)
+  }
+
+  @ViewBuilder private var loginStorage: some View {
+    Toggle("次回も使うためにキーチェーンに保存", isOn: $value.keepLogin)
+      .toggleStyle(MantaSwitch())
+    if problem == nil {
+      DeskNote(value.keepLogin ? "読み取れない場合は接続を止めます。" : "認証情報は今回の起動中だけ保持します。")
+    }
+  }
+
+  @ViewBuilder private var manualLogin: some View {
+    DeskNote(value.kind.loginHint)
+    SecureField(value.gitHubAccount == nil && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力",
+                text: $token)
+      .modifier(MantaField()).accessibilityLabel("認証情報")
+    loginStorage
+  }
+
+  @ViewBuilder private var gitHubLogin: some View {
+    if let account {
+      SettingsLine(title: "アカウント") {
+        HStack {
+          Text(verbatim: "@" + account.login).font(display.ui(15, .semibold))
+            .lineLimit(1).truncationMode(.middle).help("@" + account.login)
+          Spacer()
+          Button("ログインし直す") {
+            problem = nil
+            signIn.start(hub.gitHub, clientID: account.clientID)
+          }.buttonStyle(.manta(.link))
+        }
+      }
+      if let old = value.gitHubAccount, old.id != account.id {
+        DeskNote("保存すると @\(old.login) から @\(account.login) に切り替わります。")
+      } else if value.gitHubAccount == nil && hub.connections.contains(where: { $0.id == value.id && $0.keepLogin }) {
+        DeskNote("保存すると、この接続の古いトークンは置き換えられます。")
+      }
+      loginStorage
+    } else if clientID == nil {
+      DeskNote("初回は GitHub App を登録します。\nレビュー依頼を読むための設定を順に案内します。")
+    } else if let previous = value.gitHubAccount {
+      DeskNote("前回は @\(previous.login) で接続しました。もう一度ログインしてください。")
+    } else if let install = hub.gitHubApp?.installationURL(for: clientID) {
+      DeskNote("初回は、レビューを確認する個人や組織に GitHub App をインストールします。")
+      Link(destination: install) {
+        Label("GitHub でインストール先を選ぶ", systemImage: "arrow.up.right.square")
+      }.buttonStyle(.manta(.link))
+    } else {
+      DeskNote("ブラウザで GitHub にログインし、接続するアカウントを確認します。")
+    }
+    if let warning = signIn.warning { DeskNote(warning, warning: true) }
+  }
+
+  private func save() {
+    do {
+      var input = value
+      input.gitHubAccount = oauth ? account : nil
+      guard !oauth || input.gitHubAccount != nil else { return }
+      let saved = try hub.configure(input, token: oauth ? "" : token, grant: oauth ? signIn.grant : nil)
+      hub.refresh(saved.id)
+      token = ""
+      dismiss()
+    } catch { problem = error.localizedDescription }
   }
 }
 

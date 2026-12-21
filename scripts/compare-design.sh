@@ -97,6 +97,11 @@ desk-profile|nda9b495073c34c2cb35ec4504566bb59|Bot の担当と記憶
 desk-services|nffc31c0cd586429cae1d779f5aac31bb|サービス連携
 desk-github|n55edeca52c3b48cea23958a1f908b807|GitHub のアカウント全体
 desk-github-selected|n12942288766b447c92fabb141e152384|GitHub のリポジトリ指定
+desk-github-setup|n9db5fe5ba0ec43f6b1ad97f2c427bb68|GitHub App の初回設定
+desk-github-shared|n1ecfe280fe6041eb818a5c82743b9cac|GitHub App を登録済みの配布版
+desk-github-code|n21e916cbe22441a6b03a3d43da25834d|GitHub のデバイス認証
+desk-github-linked|n838968a7135f47bf8e7c5b41c950f94a|GitHub の OAuth 認証済み
+desk-github-token|n713161ac24084bb5a580e1c28c99dbde|GitHub のトークン入力
 desk-review|n96827324b17b4f458f11cef09a9355d9|レビューと関連する仕事
 desk-gitea|nea72a6f5253d46d5a69dd1b000ea1e79|Gitea のレビュー
 desk-meeting|nefe08f3536114a93afd2e8ee25f65f66|予定の詳細
