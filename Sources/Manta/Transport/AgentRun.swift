@@ -83,6 +83,7 @@ final class AgentRun: @unchecked Sendable {
     }
 
     func run(account: Account, home: URL, cwd: URL, choice: Choice, session: String?, prompt: String, executable: URL? = nil,
+             images: [URL] = [],
              event: @escaping (AgentEvent) -> Void) throws {
         guard account.name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil,
               choice.accountID == account.id else {
@@ -91,6 +92,7 @@ final class AgentRun: @unchecked Sendable {
         if !choice.mode.isEmpty && !Self.modes(account.provider).contains(choice.mode) {
             throw AgentFailure(message: "このエージェントでは指定した権限モードを使えません。")
         }
+        let promptImages = try images.map(PromptImage.init)
         let directory = Self.accountDirectory(account, home: home)
         let accounts = home.appendingPathComponent("accounts", isDirectory: true).resolvingSymlinksInPath()
         let expectedDirectory = accounts.appendingPathComponent(account.provider.rawValue, isDirectory: true)
@@ -158,12 +160,13 @@ final class AgentRun: @unchecked Sendable {
         do {
             switch account.provider {
             case .codex:
-                try CodexTurn(wire: connection, emit: event).run(cwd: cwd, choice: choice, session: session, prompt: prompt)
+                try CodexTurn(wire: connection, emit: event)
+                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages)
             case .claude:
-                try ClaudeTurn(wire: connection, emit: event).run(prompt: prompt)
+                try ClaudeTurn(wire: connection, emit: event).run(prompt: prompt, images: promptImages)
             case .agy, .go:
                 try ACPTurn(wire: connection, emit: event, provider: account.provider)
-                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt)
+                    .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages)
             }
         } catch {
             if state.withLock({ cancellationRequested }) { throw CancellationError() }

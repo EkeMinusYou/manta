@@ -4,7 +4,19 @@ struct ClaudeTurn {
     let wire: AgentWire
     let emit: (AgentEvent) -> Void
 
-    func run(prompt: String) throws {
+    func run(prompt: String, images: [PromptImage] = []) throws {
+        var content: Any = prompt
+        if !images.isEmpty {
+            var blocks: [WireObject] = []
+            if !prompt.isEmpty { blocks.append(["type": "text", "text": prompt]) }
+            blocks += try images.map {
+                ["type": "image", "source": [
+                    "type": "base64", "media_type": PromptImage.mimeType, "data": try $0.base64Data()
+                ]]
+            }
+            content = blocks
+        }
+
         let initID = UUID().uuidString
         try wire.write(["type": "control_request", "request_id": initID, "request": ["subtype": "initialize"]])
         let deadline = Date().addingTimeInterval(30)
@@ -23,7 +35,7 @@ struct ClaudeTurn {
 
         wire.cancelWith(["type": "control_request", "request_id": UUID().uuidString,
                          "request": ["subtype": "interrupt"]])
-        try wire.write(["type": "user", "message": ["role": "user", "content": prompt]])
+        try wire.write(["type": "user", "message": ["role": "user", "content": content]])
         var streamed = false
         var sessionID: String?
         while true {

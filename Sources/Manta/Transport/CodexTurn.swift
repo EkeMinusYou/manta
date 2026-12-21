@@ -13,7 +13,7 @@ final class CodexTurn {
         self.emit = emit
     }
 
-    func run(cwd: URL, choice: Choice, session: String?, prompt: String) throws {
+    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = []) throws {
         _ = try wire.rpc("initialize", [
             "clientInfo": ["name": "manta", "title": "Manta", "version": "0.1.0"]
         ], jsonRPC: false)
@@ -33,9 +33,13 @@ final class CodexTurn {
         threadID = str(dict(opened["thread"])["id"])
         guard !threadID.isEmpty else { throw AgentFailure(message: "Codex がスレッド ID を返しませんでした。") }
         emit(.session(threadID))
-        let started = try wire.rpc("turn/start", [
-            "threadId": threadID, "input": [["type": "text", "text": prompt, "text_elements": []]]
-        ], jsonRPC: false, timeout: nil, receive: receive)
+        var input: [WireObject] = []
+        if !prompt.isEmpty || images.isEmpty {
+            input.append(["type": "text", "text": prompt, "text_elements": []])
+        }
+        input += images.map { ["type": "localImage", "path": $0.url.path] }
+        let started = try wire.rpc("turn/start", ["threadId": threadID, "input": input],
+                                   jsonRPC: false, timeout: nil, receive: receive)
         recordTurnID(str(dict(started["turn"])["id"]))
         while completion == nil {
             try receive(wire.read())

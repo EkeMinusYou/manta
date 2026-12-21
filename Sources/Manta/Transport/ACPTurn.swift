@@ -24,7 +24,7 @@ final class ACPTurn {
         self.provider = provider
     }
 
-    func run(cwd: URL, choice: Choice, session: String?, prompt: String) throws {
+    func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = []) throws {
         let response = try wire.rpc("initialize", [
             "protocolVersion": 1,
             "clientCapabilities": [:],
@@ -32,6 +32,18 @@ final class ACPTurn {
         ], jsonRPC: true, receive: receive)
 
         let capabilities = dict(response["agentCapabilities"])
+        let supportsImages = dict(capabilities["promptCapabilities"])["image"] as? Bool == true
+        var blocks: [WireObject] = []
+        if !prompt.isEmpty || images.isEmpty { blocks.append(["type": "text", "text": prompt]) }
+        if supportsImages {
+            blocks += try images.map {
+                ["type": "image", "mimeType": PromptImage.mimeType, "data": try $0.base64Data()]
+            }
+        } else if !images.isEmpty {
+            let paths = images.map { $0.url.path }.joined(separator: "\n")
+            blocks.append(["type": "text", "text": "添付画像のローカルパス\n" + paths])
+        }
+
         if provider == .go {
             let info = dict(response["agentInfo"])
             let version = str(info["version"])
@@ -74,7 +86,7 @@ final class ACPTurn {
         receivingTurn = true
         wire.cancelWith(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": sessionID]])
         let result = try wire.rpc("session/prompt", [
-            "sessionId": sessionID, "prompt": [["type": "text", "text": prompt]]
+            "sessionId": sessionID, "prompt": blocks
         ], jsonRPC: true, timeout: nil, receive: receive)
         if str(result["stopReason"]) == "cancelled" { throw CancellationError() }
         if let tokens = TurnMetrics.acpResult(dict(result["usage"]), context: context) {
