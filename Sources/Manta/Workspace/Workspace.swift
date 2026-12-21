@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import AppKit
 
@@ -21,6 +22,7 @@ enum Workspace {
     }
 
     static func prepare(job: Job, home: URL) throws -> URL {
+        if job.project.isTaskFolder { return try taskFolder(job: job, home: home, create: true) }
         let project = try projectFolder(job.project)
         guard let repository = try repositoryRoot(project) else { return project }
 
@@ -45,6 +47,7 @@ enum Workspace {
     }
 
     static func validate(job: Job, home: URL) throws -> URL {
+        if job.project.isTaskFolder { return try taskFolder(job: job, home: home, create: false) }
         guard let savedPath = job.path, savedPath.hasPrefix("/") else {
             throw WorkspaceError("このワーカーの作業場所が記録されていません。")
         }
@@ -61,6 +64,49 @@ enum Workspace {
             throw WorkspaceError("このワーカーの作業場所が変更されています。")
         }
         return current
+    }
+
+    private static func taskFolder(job: Job, home: URL, create: Bool) throws -> URL {
+        guard let id = UUID(uuidString: job.id), id.uuidString == job.id.uppercased() else {
+            throw WorkspaceError("ワーカーの ID が無効です。")
+        }
+        let profile = home.standardizedFileURL
+        let root = canonical(profile.deletingLastPathComponent())
+            .appendingPathComponent(profile.lastPathComponent, isDirectory: true)
+        let tasks = root.appendingPathComponent("tasks", isDirectory: true)
+        let folder = tasks.appendingPathComponent(id.uuidString, isDirectory: true)
+        let invalid = WorkspaceError("このワーカーの専用フォルダを確認できません。")
+        guard create ? job.path == nil : job.path == folder.path else { throw invalid }
+
+        let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        if create && !FileManager.default.fileExists(atPath: root.path) {
+            try FileManager.default.createDirectory(
+                at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let profileFD = open(root.path, directoryFlags)
+        guard profileFD >= 0 else { throw invalid }
+        defer { close(profileFD) }
+
+        if create, mkdirat(profileFD, "tasks", 0o700) != 0, errno != EEXIST { throw invalid }
+        let tasksFD = openat(profileFD, "tasks", directoryFlags)
+        guard tasksFD >= 0 else { throw invalid }
+        defer { close(tasksFD) }
+        guard isPrivateTaskDirectory(tasksFD) else { throw invalid }
+
+        if create, mkdirat(tasksFD, id.uuidString, 0o700) != 0 {
+            if errno == EEXIST { throw WorkspaceError("このワーカーの専用フォルダはすでに存在します。") }
+            throw invalid
+        }
+        let folderFD = openat(tasksFD, id.uuidString, directoryFlags)
+        guard folderFD >= 0 else { throw invalid }
+        defer { close(folderFD) }
+        guard isPrivateTaskDirectory(folderFD), canonical(folder).path == folder.path else { throw invalid }
+        return folder
+    }
+
+    private static func isPrivateTaskDirectory(_ fd: Int32) -> Bool {
+        var info = stat()
+        return fstat(fd, &info) == 0 && info.st_uid == getuid() && info.st_mode & 0o077 == 0
     }
 
     static func login(account: Account, home: URL) throws {
@@ -332,6 +378,7 @@ extension Workspace {
     }
 
     static func cleanup(job: Job, home: URL, remove: Bool) -> WorktreeCleanupOutcome {
+        guard !job.project.isTaskFolder else { return .notWorktree }
         guard !job.active, job.queued.isEmpty else { return .kept("実行中または追加指示を保留中です。") }
         guard let path = job.path else { return .notWorktree }
         guard path.hasPrefix("/") else { return .kept("作業場所を確認できません。") }

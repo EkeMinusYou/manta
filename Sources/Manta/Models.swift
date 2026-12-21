@@ -73,9 +73,12 @@ struct Bot: Identifiable, Codable, Equatable {
   }
 }
 struct Project: Codable, Identifiable, Hashable {
+  static let taskFolder = Project(path: "@task")
+
   var path: String
   var id: String { path }
-  var name: String { URL(fileURLWithPath: path).lastPathComponent }
+  var isTaskFolder: Bool { path == Self.taskFolder.path }
+  var name: String { isTaskFolder ? "専用フォルダ" : URL(fileURLWithPath: path).lastPathComponent }
 
   init(path: String) { self.path = path }
 
