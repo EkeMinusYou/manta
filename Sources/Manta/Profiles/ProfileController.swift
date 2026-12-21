@@ -28,41 +28,47 @@ final class ProfileController: ObservableObject {
   }
 
   func load() {
-    guard stores.isEmpty else { return }
     do {
-      let loaded = try ProfileCatalog(root: root)
-      let locations = try loaded.profiles.map { ($0, try loaded.home(for: $0)) }
-      for (profile, home) in locations {
-        open(profile, at: home)
+      let index = try catalog ?? ProfileCatalog(root: root, validateAllHomes: false)
+      var activeProblem: String?
+      for profile in index.profiles where stores[profile.id] == nil {
+        do {
+          stores[profile.id] = try open(profile, in: index)
+        } catch {
+          if index.activeID == profile.id { activeProblem = error.localizedDescription }
+        }
       }
-      catalog = loaded
-      error = nil
+      catalog = index
+      error = activeProblem
     } catch {
       self.error = error.localizedDescription
     }
   }
 
-  private func open(_ profile: ProfileRecord, at home: URL) {
+  private func open(_ profile: ProfileRecord, in index: ProfileCatalog) throws -> Store {
+    let home = try index.home(for: profile)
     let store = Store(home: home, profile: profile, opensToday: true, readUsage: readUsage,
                       executable: executable)
+    guard store.readable else { throw MantaError(store.error ?? "設定を読み込めません。") }
     store.profiles = self
-    stores[profile.id] = store
+    return store
   }
 
   func select(_ id: String) throws {
-    guard var updated = catalog, let destination = stores[id],
-      let record = updated.profiles.first(where: { $0.id == id }),
-      try updated.home(for: record) == destination.home
+    guard var updated = catalog, let profile = updated.profiles.first(where: { $0.id == id })
     else { throw MantaError("プロフィールの保存先を確認できません。") }
+    let store = try stores[id] ?? open(profile, in: updated)
     try updated.select(id)
+    stores[id] = store
     catalog = updated
+    error = nil
   }
 
   func create(name: String, symbol: String) throws {
     guard var updated = catalog else { throw MantaError("プロフィール一覧を読み込めません。") }
-    let record = try updated.create(name: name, symbol: symbol)
-    open(record, at: try updated.home(for: record))
+    _ = try updated.create(name: name, symbol: symbol)
     catalog = updated
+    load()
   }
 
   func update(id: String, name: String, symbol: String) throws {

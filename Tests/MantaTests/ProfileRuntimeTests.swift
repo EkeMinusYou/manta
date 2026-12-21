@@ -49,11 +49,16 @@ struct ProfileRuntimeTests {
     #expect(answer == 0)
     personal.receive(.text("夕食の献立です"), key: id, nonce: active.nonce)
     personal.finish(id, failure: nil)
+    #expect(personal.unread.contains(id))
+    #expect(work.unread.isEmpty)
     app.tick(refreshServices: false)
     #expect(personal.scheduler.runs.first?.prompt == "予約分")
     #expect(work.scheduler.runs.isEmpty && work.messages.isEmpty && work.error == nil)
     try app.select(owner)
     #expect(app.active === personal && personal.draft == "続き")
+    #expect(personal.unread.contains(id))
+    personal.navigate(.chat)
+    #expect(!personal.unread.contains(id))
     #expect(personal.messages.contains { $0.text == "夕食の献立です" })
     #expect(try ProfileKnowledge.read(personal.home).soul.isEmpty)
     try app.select(try #require(work.profileID))
@@ -119,5 +124,54 @@ struct ProfileRuntimeTests {
     try "outside".write(to: source, atomically: true, encoding: .utf8)
     try FileManager.default.linkItem(at: source, to: store.home.appendingPathComponent("MEMORY.md"))
     #expect(throws: (any Error).self) { try ProfileKnowledge.read(store.home) }
+  }
+
+  @Test func aMissingHomeCanBeRestoredWithoutReplacingRunningProfiles() throws {
+    defer { cleanup() }
+    var catalog = try ProfileCatalog(root: root)
+    let original = try #require(catalog.profiles.first)
+    let work = try catalog.create(name: "仕事", symbol: "briefcase")
+    let home = try catalog.home(for: work)
+    let archived = root.appendingPathComponent("temporarily-offline")
+    let fm = FileManager.default
+    try fm.moveItem(at: home, to: archived)
+    let app = ProfileController(root: root, executable: { _ in nil })
+    #expect(app.active == nil && app.error != nil)
+    #expect(app.current?.id == work.id)
+    #expect(!fm.fileExists(atPath: home.path))
+    let personal = try #require(app.stores[original.id])
+    personal.draft = "途中の入力"
+    try app.select(original.id)
+    #expect(app.active === personal)
+    #expect(throws: MantaError.self) { try app.select(work.id) }
+    #expect(app.active === personal)
+    let reopened = ProfileController(root: root, executable: { _ in nil })
+    #expect(reopened.active?.profileID == original.id)
+    #expect(reopened.stores[work.id] == nil)
+    #expect(!fm.fileExists(atPath: home.path))
+    try fm.moveItem(at: archived, to: home)
+    try app.select(work.id)
+    #expect(app.active?.profileID == work.id)
+    #expect(app.active?.draft.isEmpty == true)
+    try app.select(original.id)
+    #expect(app.active === personal && personal.draft == "途中の入力")
+  }
+
+  @Test func corruptProfileDataIsNotSavedOverAndCanBeRetried() throws {
+    defer { cleanup() }
+    let catalog = try ProfileCatalog(root: root)
+    let profile = try #require(catalog.profiles.first)
+    let home = try catalog.home(for: profile)
+    let file = home.appendingPathComponent("native.json")
+    let bad = Data("{broken".utf8)
+    try bad.write(to: file)
+    let app = ProfileController(root: root, executable: { _ in nil })
+    #expect(app.active == nil && app.error != nil)
+    app.tick(refreshServices: false)
+    app.stop()
+    #expect(try Data(contentsOf: file) == bad)
+    try FileManager.default.removeItem(at: file)
+    app.load()
+    #expect(app.active?.profileID == profile.id && app.error == nil)
   }
 }

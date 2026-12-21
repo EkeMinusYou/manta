@@ -67,7 +67,8 @@ struct ProfileSwitcherPanel: View {
         + store.turns.values.lazy.filter { $0.jobID == nil }.count
       let counts = [
         approvals > 0 ? "承認待ち \(approvals)件" : nil,
-        work > 0 ? "進行中 \(work)件" : nil
+        work > 0 ? "進行中 \(work)件" : nil,
+        store.unread.isEmpty ? nil : "未読あり"
       ].compactMap { $0 }
       if !counts.isEmpty { result[id] = counts.joined(separator: " · ") }
     }
@@ -77,7 +78,8 @@ struct ProfileSwitcherPanel: View {
     let counts = liveCounts ?? otherCounts
     let ordered = controller.profiles.sorted { $0.id == profileID && $1.id != profileID }
     let options = ordered.map {
-      DropdownOption($0.id, $0.name, symbol: $0.symbol, detail: counts[$0.id])
+      DropdownOption($0.id, $0.name, symbol: $0.symbol,
+                     detail: controller.stores[$0.id] == nil ? "開けません · 選択して再試行" : counts[$0.id])
     }
     VStack(alignment: .leading, spacing: 0) {
       Text("プロフィール").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)

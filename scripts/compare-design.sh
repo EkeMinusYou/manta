@@ -87,6 +87,7 @@ HTML
 done <<'FRAMES'
 profile-switcher|nc60a7922427746ceae28599cd8baf660|プロフィールを切り替える
 profile-create|n0ee6aff4d67546d0a5bbd5e1000b858c|仕事用のプロフィールを追加
+profile-recovery|nbacba5bd58874870984e34523a98142f|保存先を復旧する・別のプロフィールを開く
 profile-settings|nd231a3f502734c41a72c3323abc75b71|メイン担当と共有ノート
 profile-assign|nd836a05af7864f6d900614d5847c2b20|担当 Bot を選択
 profile-approval|n55c14a6eef3646c4a465d49b1c26cafe|専門 Bot への依頼文を確認

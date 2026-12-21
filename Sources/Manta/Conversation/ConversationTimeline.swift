@@ -98,7 +98,10 @@ struct ConversationTimeline: View {
     .defaultScrollAnchor(
       pinnedToBottom && store.sourceMessageID == nil ? .bottom : nil, for: .sizeChanges)
     .onAppear {
-      if store.sourceMessageID == nil { position.scrollTo(edge: .bottom) }
+      if store.sourceMessageID == nil {
+        store.markConversationRead()
+        position.scrollTo(edge: .bottom)
+      }
     }
     .onScrollGeometryChange(for: Edges.self) { geometry in
       Edges(

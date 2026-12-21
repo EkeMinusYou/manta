@@ -87,7 +87,7 @@ extension Store {
     if !target.hasTimeline || destination != selected { focusedApprovalID = nil }
     page = target
     if selected != destination { selected = destination }
-    if target.hasTimeline { unread.remove(destination) }
+    markConversationRead()
   }
 
   func goBack(_ fallback: DeskPage = .today) {

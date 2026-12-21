@@ -37,7 +37,6 @@ final class Store: ObservableObject {
       guard oldValue != selected else { return }
       drafts[oldValue] = (draft, reply)
       (draft, reply) = drafts.removeValue(forKey: selected) ?? ("", nil)
-      unread.remove(selected)
       messages = []
       soul = ""
       memory = ""
@@ -86,7 +85,7 @@ final class Store: ObservableObject {
   var scheduledOutcomes = [String: [WorkOutcome]]()
   private var drafts = [String: (String, MessageReply?)]()
   private var histories = [String: History]()
-  private var readable = true
+  private(set) var readable = true
   var bots: [Bot] { library.bots }
   var accounts: [Account] { library.accounts }
   var projects: [Project] { library.projects }
@@ -453,6 +452,7 @@ final class Store: ObservableObject {
       hasEarlier = entries.count > limit
       messages = Array(entries.suffix(limit))
       latest[selected] = entries.last.map { String($0.text.prefix(120)) }
+      markConversationRead()
     }
   }
   func search(_ query: String) throws -> [Message] {
@@ -480,6 +480,15 @@ final class Store: ObservableObject {
       sourceMessageID = messageID
     }
   }
+  private var showingConversation: Bool {
+    if let profiles, profiles.active !== self { return false }
+    return !showsSettings && page.hasTimeline && (page != .today || todayChatVisible) && sourceMessageID == nil
+  }
+
+  func markConversationRead() {
+    if showingConversation, unread.contains(selected) { unread.remove(selected) }
+  }
+
   @discardableResult
   func record(
     _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil,
@@ -500,7 +509,8 @@ final class Store: ObservableObject {
       } else {
         hasLater = true
       }
-    } else {
+    }
+    if role != "user", selected != id || !showingConversation {
       unread.insert(id)
     }
     return message.id

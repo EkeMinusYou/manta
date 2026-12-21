@@ -25,6 +25,11 @@ extension Preview {
     let switcher = ProfileSwitcherPanel(
       controller: controller, profileID: profileID, select: { _ in }, add: {}, settings: {})
     try render(switcher.frame(maxHeight: .infinity, alignment: .top), work, "profile-switcher", 308, 242)
+    let recovery = ProfileRecovery(name: "仕事", issue: "プロフィールの保存先が見つかりません。",
+      available: Array(controller.profiles.prefix(1)), reload: {}, select: { _ in })
+    try render(recovery.frame(maxHeight: .infinity, alignment: .top).background(Color.mantaSurface),
+               work, "profile-recovery", 520, 292)
+    personal.unread.insert(personal.mainBotID)
     personal.pending = [
       Approval(botID: personal.mainBotID, detail: "Private sample approval", options: ["承認", "拒否"])
     ]

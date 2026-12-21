@@ -13,14 +13,19 @@ struct MantaApp: App {
         if let store = profiles.active {
           MantaWindow(store: store).id(store.profileID)
         } else {
-          ContentUnavailableView {
-            Label("プロフィールを開けません", systemImage: "folder.badge.questionmark")
-          } description: {
-            Text(profiles.error ?? "").textSelection(.enabled)
-          } actions: {
-            Button("読み込み直す") { profiles.load() }
+          ScrollView {
+            ProfileRecovery(
+              name: profiles.current?.name, issue: profiles.error ?? "",
+              available: profiles.profiles.filter { profiles.stores[$0.id] != nil },
+              reload: { profiles.load() },
+              select: { id in
+                do { try profiles.select(id) }
+                catch { profiles.error = error.localizedDescription }
+              })
+              .frame(maxWidth: .infinity).padding(.vertical, 30)
           }
           .frame(minWidth: 660, minHeight: 420)
+          .background(Color.mantaSurface)
         }
       }
       .onAppear { delegate.start(profiles) }
@@ -68,6 +73,7 @@ private struct MantaWindow: View {
       .presentationSizing(.fitted)
     }
     .onChange(of: store.showsSettings) {
+      store.markConversationRead()
       NSApp.keyWindow?.makeFirstResponder(nil)
     }
     .modifier(ErrorAlert(sheet: nil))

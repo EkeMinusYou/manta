@@ -19,7 +19,7 @@ struct ProfileCatalog {
   private(set) var activeID: String
   private static let lock = NSLock()
 
-  init(root: URL) throws {
+  init(root: URL, validateAllHomes: Bool = true) throws {
     guard root.isFileURL else { throw MantaError("プロフィールの保存先を確認できません。") }
     let root = root.standardizedFileURL
     self.root = root
@@ -29,6 +29,9 @@ struct ProfileCatalog {
     }
     profiles = snapshot.profiles
     activeID = snapshot.activeID
+    if validateAllHomes {
+      for profile in profiles { _ = try home(for: profile) }
+    }
   }
 
   func home(for profile: ProfileRecord) throws -> URL {
@@ -44,6 +47,7 @@ struct ProfileCatalog {
     let updated = Snapshot(profiles: profiles + [profile], activeID: profile.id)
     try Self.lock.withLock {
       try requireCurrentSnapshot()
+      if let current = profiles.first(where: { $0.id == activeID }) { _ = try self.home(for: current) }
       let home = Self.profileDirectory(at: root).appendingPathComponent(profile.id, isDirectory: true)
       try Self.makeDirectory(at: home)
       do {
@@ -60,11 +64,12 @@ struct ProfileCatalog {
 
   mutating func select(_ id: String) throws {
     guard let profile = profiles.first(where: { $0.id == id }) else {
-      throw MantaError("指定の Profile が見つかりません。")
+      throw MantaError("指定のプロフィールが見つかりません。")
     }
     let updated = Snapshot(profiles: profiles, activeID: profile.id)
     try Self.lock.withLock {
       try requireCurrentSnapshot()
+      _ = try home(for: profile)
       try Self.save(updated, at: root)
     }
     activeID = profile.id
@@ -72,7 +77,7 @@ struct ProfileCatalog {
 
   mutating func update(id: String, name: String, symbol: String) throws {
     guard let index = profiles.firstIndex(where: { $0.id == id }) else {
-      throw MantaError("指定の Profile が見つかりません。")
+      throw MantaError("指定のプロフィールが見つかりません。")
     }
     let name = try Self.checkedName(name)
     try requireUniqueName(name, excluding: id)
@@ -82,6 +87,7 @@ struct ProfileCatalog {
     updated.profiles[index].symbol = symbol
     try Self.lock.withLock {
       try requireCurrentSnapshot()
+      _ = try home(for: profiles[index])
       try Self.save(updated, at: root)
     }
     profiles = updated.profiles
@@ -110,7 +116,7 @@ struct ProfileCatalog {
       throw MantaError("プロフィール一覧を読み込めません。\n" + error.localizedDescription)
     }
     guard snapshot.version == 1 else {
-      throw MantaError("このバージョンの プロフィール一覧には対応していません。")
+      throw MantaError("このバージョンのプロフィール一覧には対応していません。")
     }
     let profiles = snapshot.profiles
     guard Set(profiles.map(\.id)).count == profiles.count,
@@ -124,14 +130,13 @@ struct ProfileCatalog {
     for profile in profiles {
       _ = try checkedName(profile.name)
       try checkSymbol(profile.symbol)
-      _ = try checkedHome(for: profile, at: root)
     }
     return snapshot
   }
 
   private static func initialize(at root: URL) throws -> Snapshot {
-    let directory = profileDirectory(at: root)
-    if try check(directory, type: .typeDirectory) {
+    let profilesDirectory = profileDirectory(at: root)
+    if try check(profilesDirectory, type: .typeDirectory) {
       throw MantaError("プロフィール一覧が見つかりません。保存先を確認してください。")
     }
     let fm = FileManager.default
@@ -148,19 +153,18 @@ struct ProfileCatalog {
       symbol: hasLegacyData ? "archivebox" : "person.crop.circle", legacy: hasLegacyData)
     let snapshot = Snapshot(profiles: [profile], activeID: profile.id)
     if hasLegacyData { try checkData(in: root) }
-    // Keep the parent even for a legacy-only catalog to detect a missing manifest.
-    try makeDirectory(at: directory)
+    try makeDirectory(at: profilesDirectory)
     var createdHome: URL?
     do {
       if !hasLegacyData {
-        let home = directory.appendingPathComponent(profile.id, isDirectory: true)
+        let home = profilesDirectory.appendingPathComponent(profile.id, isDirectory: true)
         try makeDirectory(at: home)
         createdHome = home
       }
       try save(snapshot, at: root)
     } catch {
       if let createdHome { removeEmptyDirectory(at: createdHome) }
-      removeEmptyDirectory(at: directory)
+      removeEmptyDirectory(at: profilesDirectory)
       throw error
     }
     return snapshot

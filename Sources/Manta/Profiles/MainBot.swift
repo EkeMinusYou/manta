@@ -52,7 +52,7 @@ extension Store {
       jobFocus = nil
       focusedApprovalID = nil
       selected = id
-      unread.remove(id)
+      markConversationRead()
     }
     return true
   }
