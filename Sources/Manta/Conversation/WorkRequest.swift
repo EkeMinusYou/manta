@@ -7,6 +7,7 @@ struct WorkRequest: View {
   @State var request = ""
   @State var selected = Set<String>()
   @State var chosen: String?
+  @State private var creatingBot = false
   private var owner: String { chosen ?? (store.page == .conversation || store.page == .profile ? store.selected : "") }
   @FocusState private var focused: Bool
 
@@ -80,7 +81,7 @@ struct WorkRequest: View {
           .padding(.vertical, 10).frame(minHeight: 68, alignment: .topLeading)
           .fieldBorder(focused: focused).padding(.top, 10)
       } else if store.bots.isEmpty {
-        Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.secondary)).padding(.vertical, 20)
+        Button("Bot を作成") { creatingBot = true }.buttonStyle(.manta(.secondary)).padding(.vertical, 20)
       } else {
         Text(owner.isEmpty ? "担当を選ぶと作業先を確認できます。" :
           account == nil ? "Bot の設定で利用するアカウントを選んでください。" : "Bot の設定で担当するフォルダを選んでください。")
@@ -108,6 +109,12 @@ struct WorkRequest: View {
     }
     .padding(.horizontal, 24).padding(.top, 18).padding(.bottom, 20)
     .frame(width: 500).background(Color.mantaSurface)
+    .sheet(isPresented: $creatingBot) {
+      NewBotView { bot in
+        chosen = bot.id
+        creatingBot = false
+      }.presentationSizing(.fitted)
+    }
     .onAppear {
       if folders.count == 1, let first = folders.first { selected = [first.id] }
       focused = ready

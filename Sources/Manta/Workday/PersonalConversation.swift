@@ -151,16 +151,24 @@ struct ChatSetup: View {
   @State var choice: Choice
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 19) {
+    VStack(alignment: .leading, spacing: 16) {
       DeskTitle("チャットの設定")
       DeskNote("「今日」と「チャット」で使います。Bot ごとの会話、記憶、作業先は共有しません。")
-      if !store.accounts.isEmpty {
+      if store.accounts.isEmpty {
+        DeskNote("最初のアカウントを登録して、CLI にログインしてください。")
+        RegisterAccount(compact: true) { registered in choice = registered.chatDefault }
+      } else {
         ChoiceMenu(
           label: "チャットで使うアカウント",
           selection: Binding(get: { choice.accountID }, set: { id in
             choice = store.accounts.first { $0.id == id }?.chatDefault ?? Choice()
           }), options: [.init("", "アカウントを選択")] + store.accounts.map(DropdownOption.account))
         if let account = store.accounts.first(where: { $0.id == choice.accountID }) {
+          HStack {
+            DeskLabel("認証")
+            Spacer()
+            LoginButton(account: account, compact: true)
+          }
           SettingsLine(title: "モデル") {
             TextField("既定のモデル", text: $choice.model).modifier(MantaField())
           }
@@ -172,10 +180,15 @@ struct ChatSetup: View {
           DeskNote("会話を別のアカウントで続ける場合も履歴は残り、直近の発言が新しい利用先に送られます。")
         }
       }
-      Button("アカウントを登録・管理…") {
-        store.sheet = nil
-        store.openSettings(.accounts)
-      }.buttonStyle(.manta(.link))
+      if !store.showsSettings && !store.accounts.isEmpty {
+        Button("アカウントを登録・管理…") {
+          store.sheet = nil
+          store.openSettings(.accounts)
+        }.buttonStyle(.manta(.link))
+      }
+      if store.turns[Library.chatID] != nil {
+        DeskNote("応答が終わると設定を変更できます。")
+      }
       Hairline()
       HStack {
         Spacer()

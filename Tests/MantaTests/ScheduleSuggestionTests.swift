@@ -56,6 +56,21 @@ struct ScheduleSuggestionTests {
     #expect(final.page == .schedule(saved.id))
   }
 
+  @Test func creatingAMissingOwnerDoesNotReplaceTheScheduleOrPersonalDraft() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(home: root, opensToday: true)
+    store.draft = "書きかけ"
+    store.editSchedule(prompt: "一度だけ作成")
+    let id = try #require(store.editingSchedule?.id)
+    let bot = try #require(store.addBot("新しい担当", open: false))
+    #expect(store.page == .today && store.sheet == .schedule)
+    #expect(store.draft == "書きかけ" && store.selected == Library.chatID)
+    #expect(store.editingSchedule?.id == id && store.editingSchedule?.prompt == "一度だけ作成")
+    #expect(store.bots.first?.id == bot.id)
+    #expect(store.scheduler.automations.isEmpty && store.turns.isEmpty)
+  }
+
   @Test func localTimeIsStrictAndPrivateBotCanOnlySuggestItself() throws {
     let zone = try #require(TimeZone(identifier: "Asia/Tokyo"))
     let today = Date(timeIntervalSince1970: 1_792_000_000)

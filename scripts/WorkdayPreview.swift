@@ -12,6 +12,7 @@ extension Preview {
       try render(ContentView(), store, "desk-" + name + "-compact", 860, 600, dark: true)
     }
     try screen("empty", .today)
+    try render(ChatSetup(choice: Choice()), store, "desk-first-login", 518, 343)
     try screen("no-chat", .chat)
     try screen("no-services", .services)
     try screen("no-requests", .requests)
@@ -128,7 +129,7 @@ extension Preview {
     store.services.preview([github, gitea, calendar, slack], items, at: now)
     try render(ShareReference(item: review, event: meeting), store, "desk-share", 510, 535)
     try render(ConnectionEditor(value: gitea), store, "desk-connection", 560, 500)
-    try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 448)
+    try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 462)
     try render(WorkRequest(request: "API のテストを追加", selected: [web.id, api.id], chosen: dev.id),
                store, "desk-work", 500, 525)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
@@ -149,10 +150,12 @@ extension Preview {
     large.uiScale = 120
     large.sidebarWidth = 200
     store.setAppearance(large)
+    store.settingsPage = .accounts
+    try render(SettingsView(), store, "desk-accounts-compact", 860, 600, dark: true)
     try screen("large", .today)
     try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
                store, "desk-share-large", 510, 554)
-    try render(ChatSetup(choice: personal.chatDefault), store, "desk-setup-large", 518, 490)
+    try render(ChatSetup(choice: personal.chatDefault), store, "desk-setup-large", 518, 511)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
                "desk-editor-large", 560, 552)
     large.sidebarWidth = 380

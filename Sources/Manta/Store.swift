@@ -207,7 +207,9 @@ final class Store: ObservableObject {
     showsSettings = true
   }
 
-  func addBot(_ name: String, accountID: String = "") {
+  @discardableResult
+  func addBot(_ name: String, accountID: String = "", open: Bool = true) -> Bot? {
+    var created: Bot?
     attempt {
       let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !clean.isEmpty else { throw MantaError("名前を入力してください。") }
@@ -228,6 +230,8 @@ final class Store: ObservableObject {
       updated.bots.append(bot)
       try updated.save(home)
       library = updated
+      created = bot
+      guard open else { return }
       if !showsSettings { navigate(.conversation, botID: id, push: false) }
       else if selected.isEmpty && page == .conversation { selected = id }
       if showsSettings {
@@ -237,6 +241,7 @@ final class Store: ObservableObject {
       }
       sheet = nil
     }
+    return created
   }
 
   @discardableResult

@@ -6,12 +6,19 @@ struct NewBotView: View {
   @Environment(\.dismiss) private var dismiss
   @State var name = ""
   @State var accountID = ""
+  var onCreate: ((Bot) -> Void)?
   @State private var adding = false
   @FocusState private var focused: Bool
 
   private var clean: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var addingAccount: Bool { adding || store.accounts.isEmpty }
   private var account: Account? { store.accounts.first { $0.id == accountID } }
+
+  private func create(account: String = "") {
+    if let bot = store.addBot(clean, accountID: account, open: onCreate == nil) {
+      onCreate?(bot)
+    }
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -58,12 +65,12 @@ struct NewBotView: View {
       }.padding(.horizontal, 28).padding(.top, 28).padding(.bottom, 12)
       Hairline()
       HStack(spacing: 8) {
-        Button("名前だけで作成") { store.addBot(clean) }
+        Button("名前だけで作成") { create() }
           .buttonStyle(.manta(.link)).disabled(clean.isEmpty)
         Spacer(minLength: 0)
         Button("キャンセル", role: .cancel) { dismiss() }
           .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
-        Button(store.showsSettings ? "作成" : "作成して開く") { store.addBot(clean, accountID: accountID) }
+        Button(store.showsSettings || onCreate != nil ? "作成" : "作成して開く") { create(account: accountID) }
           .buttonStyle(.manta(.primary, width: 121)).keyboardShortcut(.defaultAction)
           .disabled(addingAccount || account == nil || clean.isEmpty)
       }.padding(.horizontal, 28).frame(height: 76)
@@ -79,6 +86,19 @@ struct AccountSettings: View {
   @State private var added: Account?
 
   var body: some View {
+    HStack(spacing: 15) {
+      SettingsIcon(systemName: "bubble.left.and.bubble.right")
+      VStack(alignment: .leading, spacing: 6) {
+        Text("自分用チャット").font(display.ui(16, .semibold))
+        let account = store.accounts.first { $0.id == store.library.chatChoice?.accountID }
+        Text(account?.label ?? "「今日」と「チャット」で使うアカウントを指定できます。")
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
+      }
+      Spacer(minLength: 0)
+      Button("チャットの設定…") { store.sheet = .chatSetup }
+        .buttonStyle(.manta(.secondary)).fixedSize()
+    }
+    Hairline().padding(.vertical, 22)
     Text("アカウントを追加").font(display.ui(17, .bold))
       .accessibilityAddTraits(.isHeader).frame(minHeight: 34)
       .padding(.bottom, 16)
@@ -128,7 +148,7 @@ struct AccountSettings: View {
   }
 }
 
-private struct LoginButton: View {
+struct LoginButton: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   let account: Account

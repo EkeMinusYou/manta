@@ -7,6 +7,7 @@ struct AutomationEditor: View {
   @State var value: Automation
   @ObservedObject var scheduler: Scheduler
   @State private var deleting = false
+  @State private var creatingBot = false
   @FocusState private var editingPrompt: Bool
 
   private var existing: Automation? { scheduler.automations.first { $0.id == value.id } }
@@ -80,7 +81,7 @@ struct AutomationEditor: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
           } else if store.bots.isEmpty {
-            Button("担当する Bot を作成…") { store.sheet = .newBot }.buttonStyle(.manta(.link))
+            Button("担当する Bot を作成…") { creatingBot = true }.buttonStyle(.manta(.link))
           }
           SettingsLine(title: "繰り返し") {
             ChoiceMenu(
@@ -121,6 +122,12 @@ struct AutomationEditor: View {
       Hairline().padding(.horizontal, 26)
       footer
     }.frame(width: 560, height: 552).background(Color.mantaSurface)
+      .sheet(isPresented: $creatingBot) {
+        NewBotView { bot in
+          value.botID = bot.id
+          creatingBot = false
+        }.presentationSizing(.fitted)
+      }
       .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {
         Button("削除", role: .destructive) {
           scheduler.remove(value.id)
