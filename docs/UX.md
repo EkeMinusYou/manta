@@ -35,10 +35,12 @@
 
 ## LazyPencil と SwiftUI を照合する
 
-`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む54組の比較を `.build/previews/comparison/index.html` に出力する。
+`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む56組の比較を `.build/previews/comparison/index.html` に出力する。
 
 - `desk-today`、`desk-handoff`、`desk-requests`、`desk-result`、`desk-schedule`、`desk-profile` をそれぞれ `-compact` と比べる。予定、送信先、進行中の仕事、次の担当と実行時の担当が読めることを確認する。
 - `desk-proposal` と `desk-confirmed` は未登録と登録後の予約を区別する。`desk-no-services`、`desk-stale`、`desk-share` で未接続、取得失敗、送信前の確認を見る。
+- `syntax-light` と `syntax-dark` で、本文中のコード、構文の色、行間、コピーの位置を見比べる。色を外しても書体と背景で本文とコードを区別できるようにする。
+- `code-conversation` と `code-compact` で送信側と回答側の表示を比べる。`code-streaming` で閉じる前のコードブロック、`code-folded` で長い貼り付け、`code-large` で文字を拡大したときの長い行と単色の出力を確認する。
 - `desk-github-shared` は共通の GitHub App を設定した配布版。登録手順を経ずにインストール先を選び、ログインできることを確認する。
 - `desk-github-setup` で初回登録の手順と Client ID の入力欄、`desk-github-code` で承認先、期限、中止とコピーの導線を確認する。`desk-github-linked` と `desk-github-token` では認証方法、保存先と利用者を見分けられることを確認する。各画面の `-large` は文字を120%にしたダーク表示。
 - `desk-github` と `desk-github-selected` を比べ、リポジトリの入力欄は個別指定のときだけ表示されることを確かめる。`desk-services` と `desk-github-partial` は確認範囲と取得できなかった組織の警告を広幅・最小幅で見る。
