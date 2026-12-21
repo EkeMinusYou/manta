@@ -117,6 +117,10 @@ extension Preview {
     store.pending = [
       Approval(botID: qa.id, jobID: job.id, detail: "テストを実行", options: ["今回のみ許可", "拒否"], workID: key)
     ]
+    store.navigate(.profile, botID: qa.id)
+    try render(ContentView(), store, "profile-specialist-compact", 860, 600, dark: true)
+    store.navigate(.profile, botID: dev.id)
+    try render(ContentView(), store, "profile-specialist-wide", 1280, 820)
     store.navigate(.request(key))
     try render(ContentView(), store, "profile-result-wide", 1280, 820)
     try render(ContentView(), store, "profile-result-compact", 860, 600, dark: true)

@@ -133,7 +133,8 @@ struct WorkRow: View {
       label = "確認が必要です"
     } else if !item.delegations.isEmpty {
       let count = item.delegations.filter { $0.outcome == .completed }.count
-      label = "\(count) / \(item.delegations.count) 件完了"
+      let unstarted = item.receipt?.unstartedCount ?? 0
+      label = "\(count) / \(item.delegations.count + unstarted) 件完了"
     } else if let job = item.jobs.first(where: \.active) {
       label = store.turns[job.id]?.activity ?? job.status
     } else if let run = item.run {
@@ -218,11 +219,9 @@ struct RequestDetails: View {
           }
         }
         if !hasInspector { RequestOrigin(item: item) }
-        ForEach(item.approvals.filter { approval in
-          approval.delegation == nil && approval.proposal?.delegationID == nil &&
-            !item.delegations.contains { $0.key == approval.turnKey } &&
-            !item.jobs.contains { $0.id == approval.jobID && $0.delegationID != nil }
-        }) { confirmation in PendingRow(approval: confirmation) }
+        ForEach(item.approvals.filter { item.delegationID(for: $0) == nil }) { confirmation in
+          PendingRow(approval: confirmation)
+        }
         if let run = item.run {
           if let prompt = run.prompt {
             DeskLabel("依頼内容")

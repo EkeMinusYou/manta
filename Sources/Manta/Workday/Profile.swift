@@ -27,7 +27,7 @@ struct Profile: View {
 
   var body: some View {
     let schedules = scheduler.automations.filter { $0.botID == bot.id && $0.nextRunAt != nil }
-    let items = store.workItems.filter { $0.ownerID == bot.id }
+    let items = store.workItems.compactMap { $0.assigned(to: bot.id) }
     let active = items.filter(\.active)
     DeskScroll {
       HStack(spacing: 14) {
@@ -123,7 +123,7 @@ struct ProfileNotes: View {
       }
       Button("担当と権限を設定") { store.openSettings() }.buttonStyle(.manta(.link))
       Hairline()
-      DeskNote("会話と記憶はこの Bot 専用です。")
+      DeskNote("会話と記憶は Bot ごとに保存します。共通の方針と記憶はプロフィールの設定で編集できます。")
     }
     .sheet(item: $editor) { target in NoteEditor(target: target, initial: store.memory) }
   }

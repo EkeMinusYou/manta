@@ -26,6 +26,10 @@ struct DeskSidebar: View {
     return store.page.section
   }
 
+  private var selectedBot: String? {
+    store.page == .profile || store.page == .conversation ? store.selected : nil
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 0) {
@@ -45,40 +49,49 @@ struct DeskSidebar: View {
         ProfileSwitcher(controller: controller, profileID: profileID)
           .padding(.horizontal, 4).padding(.vertical, compact ? 6 : 8)
       }
-      ScrollView {
-        VStack(spacing: compact ? 1 : 3) {
-          navigation(.today)
-          navigation(.chat, count: store.unread.contains(store.mainBotID) ? "●" : nil,
-                     detail: store.mainBot?.name)
-          navigation(.requests)
-          navigation(.schedules)
-          rule
-          navigation(.reviews, count: hub.count(hub.reviews.count, for: [.github, .gitea]))
-          ForEach(hub.reviews.prefix(reviewLimit)) { review in reviewLink(review) }
-          navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
-          navigation(.replies, count: hub.count(hub.mentions.count, for: [.slack]))
-          navigation(.waiting, count: hub.count(hub.preferences.watching.count, for: [.slack]))
-          rule
-          HStack {
-            Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
-              .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button { store.sheet = .newBot } label: { Image(systemName: "plus") }
-              .keyboardShortcut("n", modifiers: .command)
-              .buttonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
-          }.frame(height: 29).padding(.leading, 12).padding(.trailing, 2)
-          if store.bots.isEmpty {
-            Button("最初の Bot を作成") { store.sheet = .newBot }
-              .buttonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.leading, 7)
+      ScrollViewReader { scroll in
+        ScrollView {
+          VStack(spacing: compact ? 0 : 3) {
+            navigation(.today).id(DeskPage.today)
+            navigation(.chat, count: store.unread.contains(store.mainBotID) ? "●" : nil,
+                       detail: store.mainBot?.name)
+            navigation(.requests)
+            navigation(.schedules)
+            rule
+            navigation(.reviews, count: hub.count(hub.reviews.count, for: [.github, .gitea]))
+            ForEach(hub.reviews.prefix(reviewLimit)) { review in reviewLink(review) }
+            navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
+            navigation(.replies, count: hub.count(hub.mentions.count, for: [.slack]))
+            navigation(.waiting, count: hub.count(hub.preferences.watching.count, for: [.slack]))
+            rule
+            HStack {
+              Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+                .accessibilityAddTraits(.isHeader)
+              Spacer()
+              Button { store.sheet = .newBot } label: { Image(systemName: "plus") }
+                .keyboardShortcut("n", modifiers: .command)
+                .buttonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
+            }.frame(height: 29).padding(.leading, 12).padding(.trailing, 2)
+            if store.bots.isEmpty {
+              Button("最初の Bot を作成") { store.sheet = .newBot }
+                .buttonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 7)
+            }
+            ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
+              botRow(bot, colorIndex: index).id(bot.id)
+            }
           }
-          ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
-            botRow(bot, colorIndex: index)
+          .padding(.bottom, compact ? 4 : 10)
+        }
+        .scrollIndicators(.automatic)
+        .onChange(of: selectedBot, initial: true) { previous, id in
+          if let id {
+            scroll.scrollTo(id)
+          } else if previous != nil, store.page.personal {
+            scroll.scrollTo(DeskPage.today)
           }
         }
-        .padding(.bottom, 10)
       }
-      .scrollIndicators(.automatic)
       Hairline().padding(.horizontal, 10).padding(.vertical, 6)
       navigation(.services, count: hub.snapshots.values.contains { $0.warning != nil } ? "!" : nil,
                  warning: true)
@@ -91,7 +104,7 @@ struct DeskSidebar: View {
   }
 
   private var rule: some View {
-    Hairline().padding(.horizontal, 10).padding(.vertical, compact ? 4 : 7)
+    Hairline().padding(.horizontal, 10).padding(.vertical, compact ? 3 : 7)
   }
 
   private func navigation(
@@ -125,7 +138,7 @@ struct DeskSidebar: View {
       }
     }
     .foregroundStyle(selected ? display.accent.ink : .mantaInk)
-    .padding(.horizontal, 12).frame(minHeight: compact ? 30 : 34)
+    .padding(.horizontal, 12).frame(minHeight: compact ? 28 : 34)
   }
 
   private func reviewLink(_ review: InboxItem) -> some View {

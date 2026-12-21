@@ -53,6 +53,9 @@ struct DelegationTests {
     let item = try #require(store.workItem(WorkItem.key(store.mainBotID, id)))
     #expect(item.approvals.count == 2 && item.status == "承認待ち")
     #expect(item.ownerID == store.mainBotID)
+    #expect(item.assigned(to: store.mainBotID)?.approvals.count == 2)
+    #expect(item.assigned(to: design.id)?.approvals.count == 1)
+    #expect(item.assigned(to: "unknown") == nil)
     #expect(try store.history(design.id).recent(limit: 5).isEmpty)
     for proposal in store.pending { store.answer(proposal, 1) }
     #expect(store.pending.isEmpty && store.turns.isEmpty)
@@ -345,7 +348,14 @@ struct DelegationTests {
     try await wait { store.pending.count == 2 || store.turns.isEmpty }
     store.answer(try #require(store.pending.first { $0.jobID != nil }), 0)
     try await wait { store.turns.isEmpty }
-    #expect(store.workItem(key)?.delegations.first?.outcome == .completed)
+    let group = try #require(store.workItem(key))
+    #expect(group.delegations.first?.outcome == .completed)
+    let done = try #require(group.assigned(to: design.id))
+    #expect(done.id == key && done.status == "完了" && !done.active)
+    #expect(done.jobs.count == 1 && done.delegations.count == 1)
+    let waiting = try #require(group.assigned(to: support.id))
+    #expect(waiting.id == key && waiting.active && waiting.status == "承認待ち")
+    #expect(waiting.jobs.isEmpty && waiting.approvals.count == 1)
     store.navigate(.conversation, botID: design.id)
     let job = try #require(store.jobs.first)
     store.followUp(job.id, "変更を確認")

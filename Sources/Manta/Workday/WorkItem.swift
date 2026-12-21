@@ -70,6 +70,26 @@ struct WorkItem: Identifiable {
       ?? approvals.first?.detail ?? "依頼"
   }
   var delegations: [Delegation] { receipt?.delegations ?? [] }
+  func delegationID(for approval: Approval) -> String? {
+    if let id = approval.delegation?.id ?? approval.proposal?.delegationID { return id }
+    if let job = approval.jobID { return jobs.first(where: { $0.id == job })?.delegationID }
+    return delegations.first(where: { $0.key == approval.turnKey })?.id
+  }
+
+  func assigned(to botID: String) -> Self? {
+    if ownerID == botID { return self }
+    let entries = delegations.filter { $0.botID == botID }
+    guard !entries.isEmpty else { return nil }
+    let ids = Set(entries.map(\.id))
+    var item = self
+    item.receipt?.delegations = entries
+    item.receipt?.unstartedCount = nil
+    item.receipt?.outcome = .combined(entries.compactMap(\.outcome))
+    item.jobs = jobs.filter { $0.delegationID.map(ids.contains) == true }
+    item.approvals = approvals.filter { delegationID(for: $0).map(ids.contains) == true }
+    return item
+  }
+
   var status: String {
     if !approvals.isEmpty || jobs.contains(where: { $0.status == "承認待ち" }) { return "承認待ち" }
     if active { return "実行中" }
