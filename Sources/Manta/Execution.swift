@@ -366,7 +366,7 @@ extension Store {
         library.jobs[i].resultMessageID = response
       }
       if let chat = turn.replyToChat, !hasDelegations(job.workID) {
-        attempt { try record(job.chatBotID ?? Library.chatID, "system", summary, requestID: chat) }
+        attempt { try record(job.chatBotID ?? Library.initialBotID, "system", summary, requestID: chat) }
       }
       let queue = library.jobs[i].queued
       library.jobs[i].queued = []

@@ -14,7 +14,7 @@ struct WorkdayTests {
     defer { cleanup() }
     let store = Store(home: root, opensToday: true)
     let main = try #require(store.mainBot)
-    #expect(main.id == Library.chatID)
+    #expect(main.id == Library.initialBotID)
     #expect(store.selected == main.id && store.bots == [main])
     store.addAccount(chat)
     store.addAccount(work)
@@ -95,19 +95,19 @@ struct WorkdayTests {
     let privateQuestion = Message(id: same, role: "user", text: "無関係な発言")
     try store.history(bot.id).append(privateQuestion)
     let message = Message(id: same, role: "user", text: "確認して")
-    try store.history(Library.chatID).append(message)
-    let result = try store.record(Library.chatID, "assistant", "明日のリリースは延期します。", requestID: same)
-    let saved = try store.history(Library.chatID).message(result)
+    try store.history(Library.initialBotID).append(message)
+    let result = try store.record(Library.initialBotID, "assistant", "明日のリリースは延期します。", requestID: same)
+    let saved = try store.history(Library.initialBotID).message(result)
     let answer = try #require(saved)
-    let key = try store.keepResult(answer, in: Library.chatID)
+    let key = try store.keepResult(answer, in: Library.initialBotID)
     let query = ResultSearch("延期", items: store.workItems)
     #expect(try await query.matches(in: store) == [key])
     #expect(try await ResultSearch("無関係", items: store.workItems).matches(in: store).isEmpty)
-    #expect(try store.history(Library.chatID).excerpt(result) == answer.text)
+    #expect(try store.history(Library.initialBotID).excerpt(result) == answer.text)
     store.navigate(.today)
     store.todayChatVisible = true
     store.agendaDay = 2
-    let index = try TimelineIndex(scope: .search("延期"), history: store.history(Library.chatID))
+    let index = try TimelineIndex(scope: .search("延期"), history: store.history(Library.initialBotID))
     #expect(store.reveal(result, from: index))
     store.navigate(.requests)
     store.requestFilter = "延期"
@@ -128,16 +128,16 @@ struct WorkdayTests {
   @Test func chatDoesNotTurnEveryQuestionIntoARequest() throws {
     defer { cleanup() }
     let store = Store(home: root, opensToday: true)
-    let id = try store.record(Library.chatID, "user", "こんにちは")
-    var turn = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    let id = try store.record(Library.initialBotID, "user", "こんにちは")
+    var turn = Turn(botID: Library.initialBotID, jobID: nil, scheduled: nil)
     turn.requestID = id
     turn.output = "こんにちは！"
-    store.turns[Library.chatID] = turn
-    store.finish(Library.chatID, failure: nil)
+    store.turns[Library.initialBotID] = turn
+    store.finish(Library.initialBotID, failure: nil)
     #expect(store.workItems.isEmpty)
     let answer = try #require(store.messages.last)
-    let key = try store.keepResult(answer, in: Library.chatID)
-    #expect(try store.keepResult(answer, in: Library.chatID) == key)
+    let key = try store.keepResult(answer, in: Library.initialBotID)
+    #expect(try store.keepResult(answer, in: Library.initialBotID) == key)
     #expect(store.workItems.count == 1)
     #expect(store.workItems.first?.title == "こんにちは")
   }
@@ -312,7 +312,7 @@ struct WorkdayTests {
     let text = try turn.prompt(bot: bot, history: store.history(bot.id), projects: [], context: "")
     #expect(text.contains("集計・週報"))
     store.navigate(.today)
-    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.chatID), projects: [], context: "")
+    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.initialBotID), projects: [], context: "")
     #expect(!prompt.contains("集計・週報"))
   }
 
@@ -405,9 +405,9 @@ struct WorkdayTests {
     store.followUp(job.id, "private-extra-step")
     try await FlowTests().wait { store.jobs.first?.active == false }
     #expect(try store.history(bot.id).search("worker result").count == 2)
-    #expect(try store.history(Library.chatID).recent(limit: 100).map(\.id) == chatHistory)
+    #expect(try store.history(Library.initialBotID).recent(limit: 100).map(\.id) == chatHistory)
     let restored = Store(home: root, opensToday: true)
-    #expect(restored.workItem(workID)?.source?.conversation == Library.chatID)
+    #expect(restored.workItem(workID)?.source?.conversation == Library.initialBotID)
     #expect(restored.workItem(workID)?.jobs.count == 1)
   }
 
@@ -423,7 +423,7 @@ struct WorkdayTests {
       #expect(store.saveBot(bot))
     }
     store.navigate(.chat)
-    let origin = try store.record(Library.chatID, "user", "web")
+    let origin = try store.record(Library.initialBotID, "user", "web")
     let approval = try store.proposeHandoff(project: "web", task: "qa", origin: origin)
     store.pending = [approval]
     let handoff = try #require(approval.handoff)

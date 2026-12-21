@@ -192,12 +192,12 @@ final class Store: ObservableObject {
   }
 
   func folder(_ id: String) -> URL {
-    home.appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)", isDirectory: true)
+    home.appendingPathComponent(id == Library.initialBotID ? "chat" : "bots/\(id)", isDirectory: true)
   }
   func history(_ id: String) throws -> History {
-    guard library.conversation(id) != nil, (id == Library.chatID || Library.valid(id)),
+    guard library.conversation(id) != nil, (id == Library.initialBotID || Library.valid(id)),
       folder(id).resolvingSymlinksInPath().path
-        == home.resolvingSymlinksInPath().appendingPathComponent(id == Library.chatID ? "chat" : "bots/\(id)").path
+        == home.resolvingSymlinksInPath().appendingPathComponent(id == Library.initialBotID ? "chat" : "bots/\(id)").path
     else { throw MantaError("Bot の保存先が無効です。") }
     if let h = histories[id] { return h }
     let h = try History(folder: folder(id))

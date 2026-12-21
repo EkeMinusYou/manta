@@ -16,15 +16,15 @@ struct ScheduleSuggestionTests {
     let sora = try #require(store.bot)
     #expect(store.setChatChoice(account.chatDefault))
     store.navigate(.chat)
-    let user = try store.record(Library.chatID, "user", "ミナに毎週金曜の週報をお願い")
-    var turn = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    let user = try store.record(Library.initialBotID, "user", "ミナに毎週金曜の週報をお願い")
+    var turn = Turn(botID: Library.initialBotID, jobID: nil, scheduled: nil)
     turn.requestID = user
     let date = ScheduleSuggestion.localTime(in: .current).string(from: Date().addingTimeInterval(604_800))
     turn.output = turn.prefix
       + #"{"schedule":{"name":"週報","prompt":"先週との違いを報告","start":"\#(date)","recurrence":"weekly","owner":"ミナ"}}"#
       + "\n" + turn.prefix + #"{"project":"web","task":"run now","resultTitle":"not a result"}"#
-    store.turns[Library.chatID] = turn
-    store.finish(Library.chatID, failure: nil)
+    store.turns[Library.initialBotID] = turn
+    store.finish(Library.initialBotID, failure: nil)
     #expect(store.pending.isEmpty && store.workItems.isEmpty && store.library.jobs.isEmpty)
     #expect(store.scheduler.automations.isEmpty)
     #expect(try store.history(mina.id).recent(limit: 10).isEmpty)
@@ -34,15 +34,15 @@ struct ScheduleSuggestionTests {
     #expect(!message.text.contains("MANTA["))
     let suggestion = try #require(message.suggestion)
     let original = try #require(restored.messages.first)
-    let entry = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
+    let entry = suggestion.draft(from: Library.initialBotID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.botID == mina.id && entry.project == nil)
     #expect(entry.recurrence == .weekly && entry.prompt == "先週との違いを報告")
     #expect(restored.setMainBot(sora.id))
-    let afterSwitch = suggestion.draft(from: Library.chatID, messageID: user, in: restored.bots,
+    let afterSwitch = suggestion.draft(from: Library.initialBotID, messageID: user, in: restored.bots,
                                        mainBotID: restored.mainBotID)
     #expect(afterSwitch.botID == mina.id)
-    #expect(restored.setMainBot(Library.chatID))
-    let second = suggestion.draft(from: Library.chatID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
+    #expect(restored.setMainBot(Library.initialBotID))
+    let second = suggestion.draft(from: Library.initialBotID, messageID: user, in: store.bots, mainBotID: store.mainBotID)
     #expect(restored.saveSchedule(entry))
     #expect(!restored.saveSchedule(second))
     #expect(restored.scheduler.automations.count == 1)
@@ -52,10 +52,10 @@ struct ScheduleSuggestionTests {
     let final = Store(home: root, opensToday: true)
     let saved = try #require(final.scheduler.automations.first)
     #expect(saved.botID == sora.id && saved.confirmedChoice == sora.main)
-    #expect(saved.source == ScheduleSource(conversation: Library.chatID, message: user))
+    #expect(saved.source == ScheduleSource(conversation: Library.initialBotID, message: user))
     #expect(try final.history(sora.id).recent(limit: 10).isEmpty)
     let source = try #require(saved.source)
-    final.openSchedule(from: original, in: Library.chatID)
+    final.openSchedule(from: original, in: Library.initialBotID)
     #expect(final.page == .schedule(saved.id) && final.sheet == nil)
     final.showMessage(in: source.conversation, id: source.message)
     #expect(final.sourceMessageID == user && final.page == .chat)
@@ -71,18 +71,18 @@ struct ScheduleSuggestionTests {
     store.addAccount(account)
     let bot = try #require(store.addBot("ミナ", accountID: account.id))
     let user = Message(role: "user", text: "明日の確認")
-    try store.history(Library.chatID).append(user)
+    try store.history(Library.initialBotID).append(user)
     try store.history(bot.id).append(user)
-    store.openSchedule(from: user, in: Library.chatID)
+    store.openSchedule(from: user, in: Library.initialBotID)
     var entry = try #require(store.editingSchedule)
-    #expect(entry.botID == Library.chatID && entry.prompt == user.text)
+    #expect(entry.botID == Library.initialBotID && entry.prompt == user.text)
     entry.name = "確認"
     entry.botID = bot.id
     #expect(store.saveSchedule(entry))
     store.sheet = nil
     let date = ScheduleSuggestion.localTime(in: .current).string(from: Date().addingTimeInterval(86400))
     let proposal = try #require(ScheduleSuggestion(.init(name: "再確認", prompt: "同じ確認", start: date, recurrence: "once")))
-    let draft = proposal.draft(from: Library.chatID, messageID: user.id, in: store.bots, mainBotID: store.mainBotID)
+    let draft = proposal.draft(from: Library.initialBotID, messageID: user.id, in: store.bots, mainBotID: store.mainBotID)
     #expect(entry.source == draft.source)
     var duplicate = draft
     duplicate.botID = bot.id
@@ -102,7 +102,7 @@ struct ScheduleSuggestionTests {
     let id = try #require(store.editingSchedule?.id)
     let bot = try #require(store.addBot("新しい担当", open: false))
     #expect(store.page == .today && store.sheet == .schedule)
-    #expect(store.draft == "書きかけ" && store.selected == Library.chatID)
+    #expect(store.draft == "書きかけ" && store.selected == Library.initialBotID)
     #expect(store.editingSchedule?.id == id && store.editingSchedule?.prompt == "一度だけ作成")
     #expect(store.bots.contains(where: { $0.id == bot.id }))
     #expect(store.scheduler.automations.isEmpty && store.turns.isEmpty)

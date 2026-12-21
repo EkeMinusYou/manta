@@ -3,16 +3,16 @@ import Foundation
 extension Library {
   mutating func prepareMainBot() throws -> Bool {
     if let mainBotID {
-      guard (Self.valid(mainBotID) || mainBotID == Self.chatID),
+      guard (Self.valid(mainBotID) || mainBotID == Self.initialBotID),
         bots.filter({ $0.id == mainBotID }).count == 1
       else { throw MantaError("メイン担当の Bot を確認できません。") }
       return false
     }
-    guard !bots.contains(where: { $0.id == Self.chatID }) else {
+    guard !bots.contains(where: { $0.id == Self.initialBotID }) else {
       throw MantaError("メイン担当の設定を確認できません。")
     }
 
-    var bot = Bot(id: Self.chatID, name: "Manta", upkeepDays: 0)
+    var bot = Bot(id: Self.initialBotID, name: "Manta", upkeepDays: 0)
     if let choice = chatChoice {
       let matches = accounts.filter { $0.id == choice.accountID }
       if matches.count == 1, matches[0].chatModes.contains(choice.mode) {
@@ -29,12 +29,12 @@ extension Library {
 }
 
 extension Store {
-  var mainBotID: String { library.mainBotID ?? Library.chatID }
+  var mainBotID: String { library.mainBotID ?? Library.initialBotID }
   var mainBot: Bot? { library.conversation(mainBotID) }
 
   @discardableResult
   func setMainBot(_ id: String) -> Bool {
-    guard (Library.valid(id) || id == Library.chatID),
+    guard (Library.valid(id) || id == Library.initialBotID),
       bots.filter({ $0.id == id }).count == 1
     else {
       error = "メイン担当の Bot が見つかりません。"

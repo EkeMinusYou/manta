@@ -688,10 +688,10 @@ enum Preview {
     store.setChatChoice(account.chatDefault)
     store.navigate(.chat, push: false)
     store.messages = [request]
-    var stream = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    var stream = Turn(botID: Library.initialBotID, jobID: nil, scheduled: nil)
     stream.output = String(sample.dropLast(5))
     stream.activity = "回答を作成中"
-    store.turns[Library.chatID] = stream
+    store.turns[Library.initialBotID] = stream
     try render(ContentView(), store, "code-streaming", 960, 720, dark: true)
     store.turns = [:]
     let long = "以下の処理を確認して。\n```py\n" + (1...28).map { "print(\"行\", \($0))" }.joined(separator: "\n") + "\n```"

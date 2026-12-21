@@ -42,7 +42,7 @@ struct Library: Codable {
     var library = Library()
     if FileManager.default.fileExists(atPath: url.path) {
       library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: url))
-      guard library.bots.allSatisfy({ valid($0.id) || $0.id == Self.chatID }),
+      guard library.bots.allSatisfy({ valid($0.id) || $0.id == Self.initialBotID }),
         library.accounts.allSatisfy({ valid($0.name) })
       else {
         throw MantaError("設定に不正な識別子があります。")
@@ -104,8 +104,7 @@ struct Library: Codable {
       to: home.appendingPathComponent("native.json"), options: .atomic)
   }
 
-  // Keep the original chat directory and conversation references addressable.
-  static let chatID = "@chat"
+  static let initialBotID = "@chat"
 
   func conversation(_ id: String) -> Bot? {
     bots.first { $0.id == id }

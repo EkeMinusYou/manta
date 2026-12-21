@@ -16,7 +16,7 @@ struct MainBotTests {
                        main: Choice(accountID: otherAccount.id), projectIDs: [project.id])
     let choice = Choice(accountID: account.id, model: "fixture", mode: "read-only")
     try Library(bots: [existing], accounts: [account, otherAccount], projects: [project],
-                sessions: [Library.chatID: "stale", existing.id: "existing-session"],
+                sessions: [Library.initialBotID: "stale", existing.id: "existing-session"],
                 chatChoice: choice).save(home)
     try FileManager.default.createDirectory(
       at: AgentRun.accountDirectory(account, home: home), withIntermediateDirectories: true)
@@ -26,7 +26,7 @@ struct MainBotTests {
 
     let store = Store(home: home, opensToday: true)
     let manta = try #require(store.mainBot)
-    #expect(manta.id == Library.chatID && manta.name == "Manta")
+    #expect(manta.id == Library.initialBotID && manta.name == "Manta")
     #expect(manta.main == choice && manta.allowed == [account.id])
     #expect(manta.projectIDs.isEmpty && manta.worker == Choice())
     #expect(store.library.conversation(existing.id) == existing)
@@ -50,10 +50,10 @@ struct MainBotTests {
       Choice(accountID: account.id, mode: "danger-full-access"),
     ] {
       var library = Library(accounts: [account], projects: [Project(path: "/work/web")],
-                            sessions: [Library.chatID: "stale"], chatChoice: choice)
+                            sessions: [Library.initialBotID: "stale"], chatChoice: choice)
       let changed = try library.prepareMainBot()
       #expect(changed)
-      let bot = try #require(library.conversation(Library.chatID))
+      let bot = try #require(library.conversation(Library.initialBotID))
       #expect(bot.main == Choice() && bot.allowed.isEmpty && bot.projectIDs.isEmpty)
       #expect(library.sessions.isEmpty && library.chatChoice == nil)
     }

@@ -154,7 +154,7 @@ struct ConversationTimeline: View {
       let origin: String?
       if job.botID == bot.id {
         origin = job.originMessageID
-      } else if let id = job.chatOrigin, (job.chatBotID ?? Library.chatID) == bot.id {
+      } else if let id = job.chatOrigin, (job.chatBotID ?? Library.initialBotID) == bot.id {
         origin = id
       } else {
         continue

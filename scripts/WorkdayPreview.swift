@@ -112,8 +112,8 @@ extension Preview {
     store.pending = [Approval(botID: dev.id, jobID: second.id, detail: "npm test -- LoginForm",
                               options: ["今回のみ許可", "拒否"],
                               action: .permission(key: second.id, nonce: "preview", reply: { _ in }))]
-    let q = try store.record(Library.chatID, "user", "「お手すきの際に」を英語で自然に言いたい")
-    try store.record(Library.chatID, "assistant", "同僚なら **when you get a chance** が自然です。\n\nCould you take a look when you get a chance?\n\n少し丁寧にしたければ **when you have a moment** も使えます。", requestID: q)
+    let q = try store.record(Library.initialBotID, "user", "「お手すきの際に」を英語で自然に言いたい")
+    try store.record(Library.initialBotID, "assistant", "同僚なら **when you get a chance** が自然です。\n\nCould you take a look when you get a chance?\n\n少し丁寧にしたければ **when you have a moment** も使えます。", requestID: q)
     store.navigate(.today, push: false)
     store.draft = "14時のリリース判定で、何を確認すればいい？"
     try screen("today", .today)
