@@ -37,7 +37,31 @@ final class ServiceHub: ObservableObject {
   var connections: [ServiceConnection] { preferences.connections }
   var items: [InboxItem] { snapshots.values.flatMap(\.items) }
   var reviews: [InboxItem] {
-    items.filter { $0.kind == .review }.sorted { $0.date > $1.date }
+    uniqueReviews(items.filter { $0.kind == .review }.sorted { ($0.date, $0.id) > ($1.date, $1.id) })
+  }
+
+  func sourceTitle(_ connection: ServiceConnection) -> String {
+    let service = connection.kind.rawValue
+    if service != connection.name { return service + " · " + connection.name }
+    if connection.kind == .github, let login = snapshots[connection.id]?.account, !login.isEmpty {
+      return service + " · @" + login
+    }
+    return service
+  }
+
+  // A token per organization and a repository-specific connection can see the same request.
+  private func uniqueReviews(_ entries: [InboxItem], excluding current: InboxItem? = nil) -> [InboxItem] {
+    let github = Set(connections(for: [.github]).map(\.id))
+    func key(_ item: InboxItem) -> String {
+      guard item.kind == .review, github.contains(item.connectionID),
+            let login = snapshots[item.connectionID]?.account, !login.isEmpty, let url = item.url else {
+        return item.id
+      }
+      return login.lowercased() + "/" + url.absoluteString.lowercased()
+    }
+    var seen = Set<String>()
+    if let current { seen.insert(key(current)) }
+    return entries.filter { seen.insert(key($0)).inserted }
   }
   var mentions: [InboxItem] {
     items.filter { $0.kind == .mention && !preferences.dismissed.contains($0.id) }.sorted { $0.date > $1.date }
@@ -62,10 +86,11 @@ final class ServiceHub: ObservableObject {
 
   func matching(_ item: InboxItem) -> [InboxItem] {
     guard !item.references.isEmpty else { return [] }
-    return items.filter {
+    let matches = items.filter {
       $0.id != item.id && !$0.references.isDisjoint(with: item.references)
         && !preferences.dismissed.contains($0.id)
     }.sorted { $0.date > $1.date }
+    return uniqueReviews(matches, excluding: item)
   }
 
   func connections(for kinds: Set<ServiceKind>) -> [ServiceConnection] {
@@ -213,7 +238,8 @@ final class ServiceHub: ObservableObject {
     preferences.connections = connections
     for connection in connections {
       snapshots[connection.id] = ServiceSnapshot(
-        items: items.filter { $0.connectionID == connection.id }, checkedAt: at, account: connection.name,
+        items: items.filter { $0.connectionID == connection.id }, checkedAt: at,
+        account: connection.kind == .github ? "akari" : connection.name,
         warning: warnings[connection.id])
     }
   }

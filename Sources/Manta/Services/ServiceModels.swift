@@ -37,6 +37,21 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
   var server = ""
   var scopes = [String]()
   var keepLogin = false
+  // Missing in 0.7.0. An empty or missing repository list must never broaden an existing connection.
+  var allGitHubRepositories: Bool?
+
+  static func draft(for kind: ServiceKind) -> Self {
+    switch kind {
+    case .github: Self(kind: kind, name: "GitHub", allGitHubRepositories: true)
+    case .calendar: Self(kind: kind, scopes: ["primary"])
+    default: Self(kind: kind)
+    }
+  }
+
+  var searchesGitHubAccount: Bool { kind == .github && allGitHubRepositories == true }
+  var scopeSummary: String {
+    searchesGitHubAccount ? "アカウント全体" : scopes.joined(separator: "、")
+  }
 
   var serviceRoot: URL? {
     switch kind {
@@ -56,6 +71,13 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
       && url.user == nil && url.password == nil
   }
 
+  static func validRepository(_ name: String) -> Bool {
+    let parts = name.components(separatedBy: "/")
+    return parts.count == 2 && parts.allSatisfy {
+      $0 != "." && $0 != ".." && $0.range(of: #"^[a-zA-Z0-9_.-]+\z"#, options: .regularExpression) != nil
+    }
+  }
+
   func validated() throws -> Self {
     var value = self
     value.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,15 +87,18 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
     var seen = Set<String>()
     value.scopes = scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty && seen.insert($0).inserted }
+    if value.searchesGitHubAccount {
+      // Retain a previous selection for switching back. It never enters an account query.
+      value.scopes = value.scopes.filter(Self.validRepository)
+      return value
+    }
+    value.allGitHubRepositories = nil
     guard !value.scopes.isEmpty else { throw MantaError(kind.scopeLabel + "を入力してください。") }
     for scope in value.scopes {
       let valid: Bool
       switch kind {
       case .github, .gitea:
-        let parts = scope.components(separatedBy: "/")
-        valid = parts.count == 2 && parts.allSatisfy {
-          $0 != "." && $0 != ".." && $0.range(of: #"^[a-zA-Z0-9_.-]+$"#, options: .regularExpression) != nil
-        }
+        valid = Self.validRepository(scope)
       case .calendar:
         valid = scope != "." && scope != ".."
           && scope.range(of: #"^[A-Za-z0-9_.+%#@-]+$"#, options: .regularExpression) != nil

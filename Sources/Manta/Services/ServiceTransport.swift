@@ -76,7 +76,8 @@ struct ServiceClient {
     if connection.kind == .slack && path == "auth.test" { request.httpMethod = "POST" }
     let prefix = connection.kind == .gitea ? "token " : "Bearer "
     request.setValue(prefix + value, forHTTPHeaderField: "Authorization")
-    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    let accept = connection.kind == .github ? "application/vnd.github+json" : "application/json"
+    request.setValue(accept, forHTTPHeaderField: "Accept")
     return try await send(request)
   }
 
@@ -84,13 +85,20 @@ struct ServiceClient {
     try Task.checkCancellation()
     let (data, response) = try await transport(request)
     try Task.checkCancellation()
+    let github = connection.kind == .github
+    let retry = response.value(forHTTPHeaderField: "Retry-After")
+    let exhausted = github && response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
     switch response.statusCode {
     case 200..<300: break
-    case 429:
-      let value = Double(response.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
-      let seconds = value.isFinite ? value : 60
+    case 403 where github && response.value(forHTTPHeaderField: "X-GitHub-SSO") != nil:
+      throw ServiceFailure(message: "GitHub でトークンの SSO 承認を確認してください。")
+    case 429,
+         403 where github && (exhausted || retry != nil):
+      let reset = exhausted ? response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) : nil
+      let seconds = [retry.flatMap(Double.init), reset.map { $0 - now.timeIntervalSince1970 }]
+        .compactMap { $0 }.filter { $0.isFinite && $0 > 0 }.max() ?? 60
       throw ServiceFailure(message: "取得回数の上限に達しました。しばらくしてから再確認してください。",
-                           retryAfter: now.addingTimeInterval(max(1, seconds)))
+                           retryAfter: now.addingTimeInterval(seconds))
     case 401, 403: throw ServiceFailure(message: "認証または読み取り権限を確認してください。")
     case 404: throw ServiceFailure(message: "対象が見つかりません。指定と権限を確認してください。")
     default: throw ServiceFailure(message: "取得できませんでした（HTTP \(response.statusCode)）。")

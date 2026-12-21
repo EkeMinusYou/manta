@@ -2,6 +2,7 @@ import Foundation
 
 extension ServiceClient {
   private struct User: Decodable { let login: String }
+  private struct PullMarker: Decodable {}
   private struct Pull: Decodable {
     let number: Int
     let title: String
@@ -10,16 +11,30 @@ extension ServiceClient {
     let updated_at: String?
     let draft: Bool?
     let state: String?
+    let repository_url: String?
+    let pull_request: PullMarker?
+
+    var gitHubRepository: String? {
+      let prefix = "https://api.github.com/repos/"
+      guard let url = repository_url, url.hasPrefix(prefix) else { return nil }
+      let name = String(url.dropFirst(prefix.count))
+      return ServiceConnection.validRepository(name) ? name : nil
+    }
+  }
+
+  private struct SearchPage: Decodable {
+    let total_count: Int
+    let incomplete_results: Bool
+    let items: [Pull]
   }
 
   func reviews() async throws -> ServiceSnapshot {
     let (me, _): (User, _) = try await get("user")
     guard !me.login.isEmpty else { throw ServiceFailure(message: "ユーザーを確認できませんでした。") }
+    if connection.searchesGitHubAccount { return try await accountReviews(me) }
     let github = connection.kind == .github
     let limit = github ? 100 : 30
     var result = ServiceSnapshot(checkedAt: now, account: me.login)
-    let site = github ? "https://github.com" : connection.server
-    let base = site.hasSuffix("/") ? String(site.dropLast()) : site
     let iso = ISO8601DateFormatter()
     var seen = Set<String>()
     for repo in connection.scopes {
@@ -38,15 +53,8 @@ extension ServiceClient {
           guard reviewers.contains(where: {
             $0.login.caseInsensitiveCompare(me.login) == .orderedSame
           }) else { continue }
-          let link = base + "/" + repo + (github ? "/pull/" : "/pulls/") + String(pull.number)
-          let id = connection.id.uuidString + "/" + link.lowercased()
-          guard seen.insert(id).inserted else { continue }
-          let label = [pull.draft == true ? "下書き" : nil, pull.user?.login].compactMap { $0 }
-          let item = InboxItem(
-            id: id, connectionID: connection.id, kind: .review,
-            scope: "\(repo) #\(pull.number)", title: pull.title, detail: label.joined(separator: " · "),
-            date: pull.updated_at.flatMap(iso.date) ?? now, url: URL(string: link), references: [link])
-          result.items.append(item)
+          let item = reviewItem(pull, in: repo, iso: iso)
+          if seen.insert(item.id).inserted { result.items.append(item) }
         }
         let links = response.value(forHTTPHeaderField: "Link")
         let total = Int(response.value(forHTTPHeaderField: "X-Total-Count") ?? "")
@@ -60,5 +68,63 @@ extension ServiceClient {
       }
     }
     return result
+  }
+
+  private func accountReviews(_ me: User) async throws -> ServiceSnapshot {
+    var result = ServiceSnapshot(checkedAt: now, account: me.login)
+    let iso = ISO8601DateFormatter()
+    var seen = Set<String>()
+    var received = 0
+    var missingOrganizations = false
+    // GitHub's issue search returns at most 1,000 hits. The user-only qualifier excludes team reviews.
+    for page in 1...10 {
+      let (batch, response): (SearchPage, _) = try await get("search/issues", query: [
+        "q": "is:pr is:open user-review-requested:@me", "sort": "updated", "order": "desc",
+        "per_page": "100", "page": String(page)
+      ])
+      if response.value(forHTTPHeaderField: "X-GitHub-SSO")?.hasPrefix("partial-results") == true {
+        missingOrganizations = true
+      }
+      if batch.incomplete_results {
+        result.warning = "GitHub の検索が途中で終了しました。時間をおいて再確認してください。"
+      }
+      for pull in batch.items {
+        guard pull.state == "open", pull.number > 0, pull.pull_request != nil,
+              let repo = pull.gitHubRepository else {
+          result.warning = "一部の PR を確認できませんでした。GitHub でレビュー依頼を確認してください。"
+          continue
+        }
+        let item = reviewItem(pull, in: repo, iso: iso)
+        if seen.insert(item.id).inserted { result.items.append(item) }
+      }
+      received += batch.items.count
+      let next = response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true
+      if !next && received >= batch.total_count {
+        if seen.count < batch.total_count && result.warning == nil {
+          result.warning = "検索中にレビュー依頼が変わりました。再確認してください。"
+        }
+        break
+      }
+      if page == 10 || batch.items.isEmpty {
+        result.warning = "すべての依頼を取得できませんでした。GitHub で確認するか、リポジトリを指定してください。"
+        break
+      }
+    }
+    if missingOrganizations {
+      result.warning = "一部の組織の依頼を取得できません。GitHub でトークンの SSO 承認を確認してください。"
+    }
+    return result
+  }
+
+  private func reviewItem(_ pull: Pull, in repo: String, iso: ISO8601DateFormatter) -> InboxItem {
+    let github = connection.kind == .github
+    let site = github ? "https://github.com" : connection.server
+    let base = site.hasSuffix("/") ? String(site.dropLast()) : site
+    let link = base + "/" + repo + (github ? "/pull/" : "/pulls/") + String(pull.number)
+    let label = [pull.draft == true ? "下書き" : nil, pull.user?.login].compactMap { $0 }
+    return InboxItem(
+      id: connection.id.uuidString + "/" + link.lowercased(), connectionID: connection.id, kind: .review,
+      scope: "\(repo) #\(pull.number)", title: pull.title, detail: label.joined(separator: " · "),
+      date: pull.updated_at.flatMap(iso.date) ?? now, url: URL(string: link), references: [link])
   }
 }
