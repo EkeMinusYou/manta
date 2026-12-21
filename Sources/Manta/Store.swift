@@ -35,8 +35,8 @@ final class Store: ObservableObject {
   @Published var selected = "" {
     didSet {
       guard oldValue != selected else { return }
-      drafts[oldValue] = (draft, reply)
-      (draft, reply) = drafts.removeValue(forKey: selected) ?? ("", nil)
+      drafts[oldValue] = (draft, reply, draftImages)
+      (draft, reply, draftImages) = drafts.removeValue(forKey: selected) ?? ("", nil, [])
       messages = []
       soul = ""
       memory = ""
@@ -48,6 +48,8 @@ final class Store: ObservableObject {
   @Published var messages = [Message]()
   @Published var pending = [Approval]()
   @Published var draft = ""
+  @Published var outbox: [String: [OutgoingChat]] = [:]
+  @Published var draftImages: [ChatImage] = []
   @Published var reply: MessageReply?
   var workDrafts: [String: String] = [:]
   var delegationDrafts: [String: String] = [:]
@@ -83,7 +85,7 @@ final class Store: ObservableObject {
   var nextWorktreeCleanupCheck: Date?
   var scheduledResults = [String: [String]]()
   var scheduledOutcomes = [String: [WorkOutcome]]()
-  private var drafts = [String: (String, MessageReply?)]()
+  private var drafts = [String: (String, MessageReply?, [ChatImage])]()
   private var histories = [String: History]()
   private(set) var readable = true
   var bots: [Bot] { library.bots }
@@ -427,8 +429,8 @@ final class Store: ObservableObject {
     if selected == conversation {
       draft += (draft.isEmpty ? "" : "\n\n") + text
     } else {
-      let (old, reply) = drafts[conversation] ?? ("", nil)
-      drafts[conversation] = (old + (old.isEmpty ? "" : "\n\n") + text, reply)
+      let (old, reply, images) = drafts[conversation] ?? ("", nil, [])
+      drafts[conversation] = (old + (old.isEmpty ? "" : "\n\n") + text, reply, images)
     }
   }
 

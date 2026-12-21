@@ -6,15 +6,17 @@ struct MessageBody: View {
   var chat = false
   var sent = false
   var lineLimit: Int?
+  var attachmentDirectory: MessageImageDirectory?
   var onQuote: ((String) -> Void)?
 
   enum Block: Equatable {
     case text(String)
     case heading(String)
     case code(String, String)
+    case image(MessageImageReference)
   }
 
-  static func blocks(_ text: String, preserveProse: Bool = false) -> [Block] {
+  static func blocks(_ text: String, preserveProse: Bool = false, showsImages: Bool = false) -> [Block] {
     var result: [Block] = []
     var lines: [String] = []
     var fence: String?
@@ -49,6 +51,9 @@ struct MessageBody: View {
           language = info.trimmingCharacters(in: .whitespaces)
           fence = marker
         }
+      } else if showsImages, let image = MessageImageReference(line: trimmed) {
+        flush()
+        result.append(.image(image))
       } else if preserveProse {
         lines.append(line)
       } else if trimmed.isEmpty {
@@ -74,11 +79,13 @@ struct MessageBody: View {
     guard var remaining = lineLimit else { return blocks.map { ($0, nil) } }
     var result = [(Block, Int?)]()
     for block in blocks {
-      guard remaining > 0 else { break }
-      result.append((block, remaining))
       switch block {
       case .code(_, let text), .heading(let text), .text(let text):
+        guard remaining > 0 else { continue }
+        result.append((block, remaining))
         remaining -= 1 + text.lazy.filter(\.isNewline).prefix(remaining).count
+      case .image:
+        result.append((block, nil))
       }
     }
     return result
@@ -91,11 +98,18 @@ struct MessageBody: View {
   }
 
   var body: some View {
-    let blocks = Self.blocksForDisplay(Self.blocks(text, preserveProse: sent), lineLimit: lineLimit)
+    let parsed = Self.blocks(text, preserveProse: sent, showsImages: attachmentDirectory != nil)
+    let blocks = Self.blocksForDisplay(parsed, lineLimit: lineLimit)
     VStack(alignment: .leading, spacing: 11) {
       ForEach(Array(blocks.enumerated()), id: \.offset) { _, part in
         let (block, limit) = part
         switch block {
+        case .image(let reference):
+          if let attachmentDirectory {
+            MessageImageView(reference: reference, directory: attachmentDirectory)
+              .id(reference)
+              .id(attachmentDirectory)
+          }
         case .heading(let value):
           if chat {
             QuotableText(text: value, style: .heading, onQuote: onQuote)

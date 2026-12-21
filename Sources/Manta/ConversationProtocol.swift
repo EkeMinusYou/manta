@@ -22,12 +22,14 @@ struct Turn {
   var searches = 0
   var session: String?
   var choice: Choice?
+  var images: [URL] = []
   var request: String = ""
   var requestID: String?
   var replyToChat: String?
   var assignment: SpecialistRun?
   var executionKey: String { assignment?.key ?? jobID ?? botID }
   var reply: MessageReply?
+  var sendAfterCancel = false
   var cancelled = false
   var prefix: String { "MANTA[\(nonce)]" }
 
@@ -263,6 +265,7 @@ extension Turn {
     return """
       You are \(bot.name) in Manta. Reply in the user's language. Stay in your Bot home.
       \(shared.context)
+      To display an image in chat, save a new PNG or JPEG in the attachments directory of your Bot home (create it if needed). Use a unique ASCII filename and write ![description](attachments/example.png) on its own line in your reply.
       Assigned role: \(bot.role ?? "")
       Do not modify Manta files directly. Delegate project work to workers. Never inspect other profiles, bots, accounts or history using tools. Use only the tools and context provided for this request.
       \(try history.soul().prefix(6000))

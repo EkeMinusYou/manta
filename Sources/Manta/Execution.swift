@@ -1,15 +1,58 @@
 import Foundation
 
+struct OutgoingChat {
+  let text: String
+  let images: [ChatImage]
+  let reply: MessageReply?
+  let choice: Choice
+}
+
 extension Store {
-  func send() {
+  func send(interrupt: Bool = false) {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, let bot, !busy else { return }
-    if submit(bot.id, text, reply: reply) {
-      if page == .today { todayChatVisible = true }
-      if sourceMessageID != nil { restoreRecent() }
-      draft = ""
-      reply = nil
+    guard !text.isEmpty || !draftImages.isEmpty, let bot else { return }
+    let message = OutgoingChat(text: text, images: draftImages, reply: reply, choice: bot.main)
+    if busy {
+      if interrupt {
+        outbox[bot.id, default: []].insert(message, at: 0)
+        turns[bot.id]?.sendAfterCancel = true
+        stop()
+      } else {
+        outbox[bot.id, default: []].append(message)
+      }
+    } else if !deliver(message, to: bot.id) { return }
+    if page == .today { todayChatVisible = true }
+    if sourceMessageID != nil { restoreRecent() }
+    draftImages.removeAll()
+    draft = ""
+    reply = nil
+  }
+
+  func sendNext(_ id: String) {
+    guard turns[id] == nil, let next = outbox[id]?.first else { return }
+    guard next.choice == library.conversation(id)?.main else {
+      error = "送信待ちの間に Bot の設定が変わりました。元の設定に戻すか、送信を取り消してください。"
+      return
     }
+    if deliver(next, to: id) { outbox[id]?.removeFirst() }
+  }
+
+  private func deliver(_ outgoing: OutgoingChat, to id: String) -> Bool {
+    var files: [URL] = []
+    defer {
+      for url in files { try? FileManager.default.removeItem(at: url) }
+    }
+    if !outgoing.images.isEmpty {
+      guard attempt({
+        _ = try history(id)
+        for image in outgoing.images { files.append(try image.save(in: folder(id))) }
+      }) else { return false }
+    }
+    let links = files.map { "![画像](attachments/\($0.lastPathComponent))" }
+    let message = ([outgoing.text] + links).filter { !$0.isEmpty }.joined(separator: "\n")
+    guard submit(id, message, reply: outgoing.reply, images: files) else { return false }
+    files.removeAll()
+    return true
   }
 
   @discardableResult
@@ -41,7 +84,8 @@ extension Store {
 
   @discardableResult
   func submit(
-    _ id: String, _ text: String, scheduled: String? = nil, reply: MessageReply? = nil
+    _ id: String, _ text: String, scheduled: String? = nil, reply: MessageReply? = nil,
+    images: [URL] = []
   ) -> Bool {
     var turn = Turn(botID: id, jobID: nil, scheduled: scheduled)
     guard turns[id] == nil else {
@@ -49,6 +93,7 @@ extension Store {
       return false
     }
     do {
+      turn.images = images
       turn.reply = reply
       turn.session = library.sessions[id]
       turn.request = text
@@ -231,7 +276,7 @@ extension Store {
       do {
         try turn.run.run(
           account: target.account, home: root, cwd: cwd, choice: target.choice, session: turn.session,
-          prompt: prompt, executable: target.binary
+          prompt: prompt, executable: target.binary, images: turn.images
         ) { event in
           DispatchQueue.main.async {
             self.receive(event, key: key, nonce: turn.nonce, account: target.account)
@@ -346,7 +391,12 @@ extension Store {
     guard let turn = turns.removeValue(forKey: key) else { return }
     for item in pending where item.turnKey == key { answer(item, nil) }
     let id = turn.botID
-    defer { save() }
+    defer {
+      save()
+      if key == id && (turn.sendAfterCancel || (!turn.cancelled && failure == nil)) {
+        sendNext(id)
+      }
+    }
     if let assignment = turn.assignment {
       finishDelegation(turn, assignment: assignment, failure: failure)
       return
@@ -394,6 +444,7 @@ extension Store {
           let hits = try h.search(term).filter { $0.text != turn.request }.prefix(8)
           var next = Turn(botID: id, jobID: nil, scheduled: turn.scheduled)
           next.session = turn.session
+          next.images = turn.images
           next.request = turn.request
           next.requestID = turn.requestID
           next.reply = turn.reply

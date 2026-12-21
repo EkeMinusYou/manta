@@ -4,7 +4,7 @@ struct ConversationComposer: View {
   @Environment(\.display) private var display
   @Environment(\.conversationLayout) private var layout
   @EnvironmentObject private var store: Store
-  @FocusState private var focused: Bool
+  @State private var focused = false
   let bot: Bot
 
   private var account: Account? {
@@ -16,6 +16,15 @@ struct ConversationComposer: View {
     let hint = "\(bot.name)にメッセージ"
     let compact = layout.compactHeight
     let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && store.draftImages.isEmpty
+    let send: (Bool) -> Void = { interrupt in
+      guard store.selected == bot.id,
+        !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.draftImages.isEmpty
+      else { return }
+      if isMainChat && account == nil { store.openConversationSettings() }
+      else { store.send(interrupt: interrupt) }
+      focused = true
+    }
     VStack(alignment: .leading, spacing: 12) {
       if let reply = store.reply {
         HStack(spacing: 11) {
@@ -53,15 +62,25 @@ struct ConversationComposer: View {
           }.buttonStyle(.manta(.secondary)).controlSize(.small)
         }
       }
+      ChatAttachments()
       HStack(alignment: .bottom, spacing: 12) {
-        TextField(
-          hint, text: $store.draft,
-          prompt: Text(hint).foregroundStyle(Color.mantaMuted), axis: .vertical
+        AttachImageButton()
+        ConversationInput(
+          text: Binding(
+            get: { store.draft },
+            set: { if store.selected == bot.id { store.draft = $0 } }),
+          focused: $focused, hint: hint, lineLimit: store.focusedApproval == nil ? 5 : 2,
+          send: send,
+          pasteImages: { store.selected == bot.id && store.pasteImages($0) }
         )
-        .textFieldStyle(.plain).font(display.chatFont).foregroundStyle(display.textColor)
-        .lineLimit(1...(store.focusedApproval == nil ? 5 : 2)).focused($focused)
-        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.leading, 4)
-        .accessibilityLabel(hint)
+        .overlay(alignment: .leading) {
+          if store.draft.isEmpty {
+            Text(hint).font(display.chatFont).foregroundStyle(Color.mantaMuted).lineLimit(1)
+              .allowsHitTesting(false).accessibilityHidden(true)
+          }
+        }
+        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .id(bot.id)
         .onAppear { focused = store.draft.isEmpty }
         .onChange(of: bot.id) { focused = store.draft.isEmpty }
         .onChange(of: store.reply) { if store.reply != nil { focused = true } }
@@ -70,25 +89,23 @@ struct ConversationComposer: View {
             Label("応答を中断", systemImage: "stop.fill")
           }
           .buttonStyle(.borderless).foregroundStyle(Color.mantaWarning).frame(height: 36)
-        } else {
-          if !compact || empty {
-            Text("⌘ ↵  送信").font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
-              .lineLimit(1).frame(height: 36).accessibilityHidden(true)
-          }
-          Button {
-            if isMainChat && account == nil { store.openConversationSettings() }
-            else { store.send() }
-            focused = true
-          } label: {
-            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
-              .foregroundStyle(.white).frame(width: 36, height: 36)
-              .background(display.accent.solid.opacity(empty ? 0.70 : 1), in: Circle())
-          }
-          .buttonStyle(.plain).keyboardShortcut(.return, modifiers: .command)
-          .disabled(empty)
-          .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : "送信")
-          .help(isMainChat && account == nil ? "送信するにはアカウントを設定してください" : "⌘Return で送信")
         }
+        if layout.columnWidth >= 490 && (!compact || empty) {
+          Text(store.busy ? "↵ 送信待ち · ⌘↵ 中断して送信" : "↵ 送信 · ⇧↵ 改行")
+            .font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
+            .lineLimit(1).frame(height: 36).accessibilityHidden(true)
+        }
+        Button { send(false) } label: {
+          Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white).frame(width: 36, height: 36)
+            .background(display.accent.solid.opacity(empty ? 0.70 : 1), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(empty)
+        .accessibilityLabel(isMainChat && account == nil ? "アカウントを設定" : store.busy ? "送信待ちに追加" : "送信")
+        .help(isMainChat && account == nil ? "送信するにはアカウントを設定してください"
+          : store.busy ? "Return で送信待ちに追加、⌘Return で応答を中断して送信、⇧Return で改行"
+          : "Return または ⌘Return で送信、⇧Return で改行")
       }
     }
     .padding(.horizontal, 16).padding(.vertical, compact ? 10 : 15)
@@ -99,6 +116,7 @@ struct ConversationComposer: View {
         .allowsHitTesting(false)
     }
     .padding(.horizontal, store.focusedApproval == nil ? 32 : 28)
+    .padding(.top, compact ? 12 : 18)
     .padding(.bottom, compact ? 10 : store.focusedApproval == nil ? 12 : 18)
     .frame(maxWidth: layout.columnWidth)
   }

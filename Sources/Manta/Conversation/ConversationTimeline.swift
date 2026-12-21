@@ -11,6 +11,10 @@ struct ConversationTimeline: View {
   let bot: Bot
   let showWork: (String) -> Void
 
+  private var attachmentDirectory: MessageImageDirectory {
+    MessageImageDirectory(profile: store.home, bot: store.folder(bot.id))
+  }
+
   private struct Edges: Equatable {
     let above: Bool
     let below: Bool
@@ -214,6 +218,7 @@ struct ConversationTimeline: View {
           }
           UserMessageBubble(
             text: message.text, isSource: store.sourceMessageID == message.id,
+            attachmentDirectory: attachmentDirectory,
             onQuote: { store.replyTo(message, selection: $0) }
           ) {
             position.scrollTo(id: message.id, anchor: .top)
@@ -343,7 +348,9 @@ struct ConversationTimeline: View {
           if let message { actions(message) }
         }
         if let message {
-          MessageBody(text: text, chat: true) { store.replyTo(message, selection: $0) }
+          MessageBody(text: text, chat: true, attachmentDirectory: attachmentDirectory) {
+            store.replyTo(message, selection: $0)
+          }
         } else if text.contains("`") || text.contains("~~~") {
           MessageBody(text: text, chat: true)
         } else {
@@ -370,6 +377,7 @@ struct UserMessageBubble: View {
   @State private var expanded = false
   let text: String
   let isSource: Bool
+  let attachmentDirectory: MessageImageDirectory
   let onQuote: (String) -> Void
   let reveal: () -> Void
 
@@ -382,8 +390,10 @@ struct UserMessageBubble: View {
     let canFold = !isSource && Self.canFold(text)
     VStack(alignment: .leading, spacing: 12) {
       let limit = canFold && !expanded ? 8 : nil
-      if text.contains("```") || text.contains("~~~") {
-        MessageBody(text: text, chat: true, sent: true, lineLimit: limit, onQuote: onQuote)
+      if text.contains("```") || text.contains("~~~") || text.contains("![") {
+        MessageBody(
+          text: text, chat: true, sent: true, lineLimit: limit,
+          attachmentDirectory: attachmentDirectory, onQuote: onQuote)
       } else {
         QuotableText(text: text, style: .sent, lineLimit: limit, onQuote: onQuote)
       }

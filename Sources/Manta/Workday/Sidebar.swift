@@ -27,7 +27,7 @@ struct DeskSidebar: View {
   }
 
   private var selectedBot: String? {
-    store.page == .profile || store.page == .conversation ? store.selected : nil
+    store.page == .profile || store.page == .conversation || store.page == .chat ? store.selected : nil
   }
 
   var body: some View {
@@ -53,8 +53,6 @@ struct DeskSidebar: View {
         ScrollView {
           VStack(spacing: compact ? 0 : 3) {
             navigation(.today).id(DeskPage.today)
-            navigation(.chat, count: store.unread.contains(store.mainBotID) ? "●" : nil,
-                       detail: store.mainBot?.name)
             navigation(.requests)
             navigation(.schedules)
             rule
@@ -77,8 +75,11 @@ struct DeskSidebar: View {
                 .buttonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 7)
             }
+            if let main = store.mainBot, let index = store.bots.firstIndex(of: main) {
+              botRow(main, colorIndex: index).id(main.id)
+            }
             ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
-              botRow(bot, colorIndex: index).id(bot.id)
+              if bot.id != store.mainBotID { botRow(bot, colorIndex: index).id(bot.id) }
             }
           }
           .padding(.bottom, compact ? 4 : 10)
@@ -108,7 +109,7 @@ struct DeskSidebar: View {
   }
 
   private func navigation(
-    _ page: DeskPage, count: String? = nil, warning: Bool = false, detail: String? = nil
+    _ page: DeskPage, count: String? = nil, warning: Bool = false
   ) -> some View {
     Button {
       store.navigate(page, push: false)
@@ -118,8 +119,7 @@ struct DeskSidebar: View {
     }
     .buttonStyle(DeskRowStyle(selected: current == page))
     .accessibilityAddTraits(current == page ? .isSelected : [])
-    .accessibilityHint(detail.map { "メイン担当は" + $0 } ?? "")
-    .help(page.title + (detail.map { " · " + $0 } ?? "")
+    .help(page.title
           + (count == "–" ? " · 未接続" : count == "…" ? " · 未確認" : ""))
   }
 
@@ -161,20 +161,20 @@ struct DeskSidebar: View {
   }
 
   private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
-    let selected = bot.id == store.selected && (store.page == .profile || store.page == .conversation)
+    let selected = bot.id == selectedBot
     let count = store.pendingByBot[bot.id, default: 0]
     let main = bot.id == store.mainBotID
     let working = store.turns.values.contains { $0.botID == bot.id && !$0.cancelled }
       || store.library.jobs.contains { $0.botID == bot.id && $0.active }
     return Button {
-      store.navigate(.profile, botID: bot.id, push: false)
+      store.navigate(main ? .chat : .profile, botID: bot.id, push: false)
     } label: {
       HStack(spacing: 11) {
         BotAvatar(size: 36, colorIndex: colorIndex)
         VStack(alignment: .leading, spacing: 4) {
           Text(bot.name).font(display.ui(compact ? 14 : 15, .bold)).lineLimit(1).truncationMode(.middle)
           if main || display.showsStatus {
-            Text(main ? "メイン担当" : bot.responsibility).font(display.ui(compact ? 11 : 12, .medium))
+            Text(main ? "メインチャット" : bot.responsibility).font(display.ui(compact ? 11 : 12, .medium))
               .foregroundStyle(main ? display.accent.ink : Color.mantaMuted).lineLimit(1)
           }
         }
@@ -190,9 +190,12 @@ struct DeskSidebar: View {
       .help(bot.name + " · " + bot.responsibility + (main ? " · メイン担当" : "") + (working ? " · 実行中" : ""))
       .accessibilityAddTraits(selected ? .isSelected : [])
       .contextMenu {
-        Button("チャットを開く") { store.navigate(.conversation, botID: bot.id) }
+        if main {
+          Button("Bot の概要を開く") { store.navigate(.profile, botID: bot.id) }
+        }
+        Button("チャットを開く") { store.navigate(main ? .chat : .conversation, botID: bot.id) }
         Button("履歴を検索…") {
-          store.navigate(.conversation, botID: bot.id)
+          store.navigate(main ? .chat : .conversation, botID: bot.id)
           store.sheet = .search
         }
         Button("Bot の設定…") {

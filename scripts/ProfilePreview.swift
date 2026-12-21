@@ -145,6 +145,20 @@ extension Preview {
     store.navigate(.chat)
     store.pending = [first, second]
     try render(ContentView(), store, "profile-chat-large", 860, 600, dark: true)
+
+    store.pending = []
+    store.setAppearance(DisplayPreferences())
+    let icon = NSImage(contentsOfFile: "Assets/Manta.icns")
+    guard let bytes = icon?.tiffRepresentation else { throw MantaError("Preview icon missing") }
+    let sent = try ChatImage(data: bytes)
+    let file = try sent.save(in: store.folder(source.id))
+    let link = "![アイコン](attachments/\(file.lastPathComponent))"
+    let question = try store.record(source.id, "user", "このアイコンを確認して\n" + link)
+    _ = try store.record(source.id, "assistant", "こちらが現在の画像です。\n" + link, requestID: question)
+    store.draftImages = [try ChatImage(data: bytes)]
+    store.draft = "この画像と比較して"
+    try render(ContentView(), store, "media-wide", 1280, 820)
+    try render(ContentView(), store, "media-compact", 860, 600, dark: true)
     try render(BotRequest(request: task, selected: [dev.id, qa.id]), store, "profile-assign-large", 532, 540)
   }
 }
