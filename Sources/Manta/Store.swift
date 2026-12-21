@@ -116,7 +116,7 @@ final class Store: ObservableObject {
     self.home = home
     profileID = profile?.id
     scheduler = Scheduler(home: home)
-    services = ServiceHub(home: home, keychainScope: profile?.legacy == false ? profile?.id : nil)
+    services = ServiceHub(home: home, profile: profile)
     do {
       appearance = try DisplayPreferences.load(home)
     } catch {

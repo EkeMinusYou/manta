@@ -99,7 +99,7 @@ struct GitHubOAuthTests {
   private let owner = GitHubAccount(login: "akari", id: 4242, clientID: clientID)
 
   private func hub(_ api: GitHubAPI) -> ServiceHub {
-    ServiceHub(home: root, credentials: keychain.storage, transport: { try await api.call($0) })
+    ServiceHub(home: root, credentials: { _ in keychain.storage }, transport: { try await api.call($0) })
   }
 
   private func credential(expiring: Bool = false) -> GitHubGrant {
@@ -120,7 +120,7 @@ struct GitHubOAuthTests {
   @Test func sharedRegistrationSuggestsTheAppButNeverAnAccount() throws {
     defer { cleanup() }
     let app = try #require(GitHubAppRegistration(clientID: clientID, slug: "manta-demo"))
-    let services = ServiceHub(home: root, credentials: keychain.storage, gitHubApp: app)
+    let services = ServiceHub(home: root, credentials: { _ in keychain.storage }, gitHubApp: app)
     #expect(services.gitHubClientID == clientID)
     #expect(services.connections.isEmpty)
     #expect(!services.hasLogin(.draft(for: .github)))

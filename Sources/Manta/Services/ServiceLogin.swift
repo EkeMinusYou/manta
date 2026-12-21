@@ -7,10 +7,9 @@ struct ServiceCredentialStore: Sendable {
   let store: @Sendable (String, ServiceConnection) throws -> Void
   let remove: @Sendable (ServiceConnection) throws -> Void
 
-  static func keychain(scope: String?) -> Self {
-    let login = ServiceLogin(scope: scope)
-    return Self(read: { try login.read($0) }, store: { try login.store($0, for: $1) },
-                remove: { try login.remove($0) })
+  static func keychain(_ login: ServiceLogin) -> Self {
+    Self(read: { try login.read($0) }, store: { try login.store($0, for: $1) },
+         remove: { try login.remove($0) })
   }
 }
 
@@ -18,9 +17,13 @@ struct ServiceCredentialStore: Sendable {
 struct ServiceLogin: Sendable {
   let serviceName: String
 
-  init(scope: String?) {
+  init(profile: ProfileRecord?) {
     let legacy = "com.ekeminusyou.manta.services"
-    serviceName = scope.map { legacy + ".profile." + $0 } ?? legacy
+    if let profile, !profile.legacy {
+      serviceName = legacy + ".profile." + profile.id
+    } else {
+      serviceName = legacy
+    }
   }
 
   private func query(_ connection: ServiceConnection) -> [CFString: Any] {

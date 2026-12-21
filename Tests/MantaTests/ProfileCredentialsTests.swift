@@ -6,14 +6,17 @@ import Testing
 @MainActor
 struct ProfileCredentialsTests {
   @Test func keychainNamesReserveTheLegacyServiceForTheLegacyProfile() {
-    let first = UUID().uuidString
-    let second = UUID().uuidString
-    let legacy = ServiceLogin(scope: nil).serviceName
-    let firstService = ServiceLogin(scope: first).serviceName
-    let secondService = ServiceLogin(scope: second).serviceName
+    var first = ProfileRecord(id: UUID().uuidString, name: "仕事", symbol: "briefcase", legacy: false)
+    let second = ProfileRecord(id: UUID().uuidString, name: "個人", symbol: "person", legacy: false)
+    let existing = ProfileRecord(id: UUID().uuidString, name: "旧版", symbol: "archivebox", legacy: true)
+    let legacy = ServiceLogin(profile: existing).serviceName
+    let firstService = ServiceLogin(profile: first).serviceName
+    let secondService = ServiceLogin(profile: second).serviceName
+    first.name = "プロジェクト"
 
     #expect(legacy == "com.ekeminusyou.manta.services")
-    #expect(firstService == ServiceLogin(scope: first).serviceName)
+    #expect(legacy == ServiceLogin(profile: nil).serviceName)
+    #expect(firstService == ServiceLogin(profile: first).serviceName)
     #expect(Set([legacy, firstService, secondService]).count == 3)
   }
 
@@ -29,36 +32,42 @@ struct ProfileCredentialsTests {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let keychain = ProfileCredentialFixture()
-    let first = UUID().uuidString
-    let second = UUID().uuidString
+    try Library().save(root)
+    var catalog = try ProfileCatalog(root: root)
+    let legacy = try #require(catalog.profiles.first)
+    let first = try catalog.create(name: "仕事", symbol: "briefcase")
+    let second = try catalog.create(name: "個人", symbol: "person")
+    #expect(legacy.legacy)
     let connection = ServiceConnection(kind: .gitea, name: "work", server: "https://example.org",
                                        scopes: ["team/app"], keepLogin: true)
 
-    func hub(_ scope: String?, token: String) -> ServiceHub {
-      ServiceHub(home: scope.map { root.appendingPathComponent($0) } ?? root, keychainScope: scope,
-                 credentials: keychain.store(for: scope), transport: { request in
+    func hub(_ profile: ProfileRecord, token: String) throws -> ServiceHub {
+      try ServiceHub(home: catalog.home(for: profile), profile: profile,
+                 credentials: keychain.store(for:), transport: { request in
         #expect(request.value(forHTTPHeaderField: "Authorization") == "token " + token)
         let json = request.url?.lastPathComponent == "user" ? #"{"login":"\#(token)"}"# : "[]"
         return try ServiceTests.response(request, json)
       })
     }
 
-    try hub(nil, token: "legacy-fixture").configure(connection, token: "legacy-fixture")
-    let firstHub = hub(first, token: "first-fixture")
+    try hub(legacy, token: "legacy-fixture").configure(connection, token: "legacy-fixture")
+    let firstHub = try hub(first, token: "first-fixture")
     try firstHub.configure(connection, token: "first-fixture")
     try hub(second, token: "second-fixture").configure(connection, token: "second-fixture")
 
-    let restoredFirst = hub(first, token: "first-fixture")
+    try catalog.update(id: first.id, name: "開発", symbol: "laptopcomputer")
+    let renamed = try #require(catalog.profiles.first { $0.id == first.id })
+    let restoredFirst = try hub(renamed, token: "first-fixture")
     restoredFirst.refresh()
     try await FlowTests().wait { restoredFirst.loading.isEmpty }
     #expect(restoredFirst.snapshots[connection.id]?.account == "first-fixture")
 
     try firstHub.disconnect(connection)
-    #expect(hub(first, token: "first-fixture").connections.isEmpty)
+    #expect(try hub(first, token: "first-fixture").connections.isEmpty)
     #expect(throws: ServiceFailure.self) { try restoredFirst.configure(connection, token: "") }
     restoredFirst.refresh()
-    let restoredLegacy = hub(nil, token: "legacy-fixture")
-    let restoredSecond = hub(second, token: "second-fixture")
+    let restoredLegacy = try hub(legacy, token: "legacy-fixture")
+    let restoredSecond = try hub(second, token: "second-fixture")
     restoredLegacy.refresh()
     restoredSecond.refresh()
     try await FlowTests().wait {
@@ -74,8 +83,8 @@ private final class ProfileCredentialFixture: @unchecked Sendable {
   private let lock = NSLock()
   private var passwords = [String: [String: String]]()
 
-  func store(for scope: String?) -> ServiceCredentialStore {
-    let service = ServiceLogin(scope: scope).serviceName
+  func store(for login: ServiceLogin) -> ServiceCredentialStore {
+    let service = login.serviceName
     return ServiceCredentialStore(read: { connection in
       try self.lock.withLock {
         guard let token = self.passwords[service]?[connection.identity] else {
