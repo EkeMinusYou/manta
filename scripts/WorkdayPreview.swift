@@ -122,6 +122,10 @@ extension Preview {
     try screen("mention", .external(question.id))
     try screen("replies", .replies)
     try screen("waiting", .waiting)
+    store.services.preview([github, gitea, calendar, slack], items, at: now.addingTimeInterval(-600),
+                           warnings: [slack.id: "通信できませんでした。接続を確認して再試行してください。"])
+    try screen("stale", .replies)
+    store.services.preview([github, gitea, calendar, slack], items, at: now)
     try render(ShareReference(item: review, event: meeting), store, "desk-share", 510, 535)
     try render(ConnectionEditor(value: gitea), store, "desk-connection", 560, 500)
     try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 448)

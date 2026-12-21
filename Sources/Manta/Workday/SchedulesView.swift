@@ -175,7 +175,7 @@ struct ScheduleDetails: View {
           let name = run.botName ?? store.bots.first { $0.id == run.botID }?.name ?? "以前の担当"
           let label = run.outcome?.rawValue ?? (run.finishedAt == nil ? "実行中" : "終了")
           DeskRow(symbol: "clock.arrow.circlepath",
-                  title: run.startedAt.formatted(date: .abbreviated, time: .shortened),
+                  title: run.startedAt.workTimestamp,
                   caption: name + " · " + (run.result ?? run.name), status: label) {
             store.navigate(.request(run.workID))
           }

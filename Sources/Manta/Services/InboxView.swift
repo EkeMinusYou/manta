@@ -68,9 +68,10 @@ struct InboxRow: View {
     let connection = hub.connections.first { $0.id == item.connectionID }
     let name = connection.map { $0.kind.rawValue + " · " + $0.name } ?? ""
     let tracked = item.thread.map(hub.preferences.watching.contains) == true
-    let stamp = item.date.formatted(date: .abbreviated, time: .shortened)
+    let stamp = item.allDay ? item.date.workDay + " 終日" : item.date.workTimestamp
     DeskRow(symbol: connection?.kind.icon ?? "doc", title: item.title,
-            caption: [name, item.scope, stamp].joined(separator: "　·　"),
+            caption: [name, connection?.name == item.scope ? "" : item.scope, stamp]
+              .filter { !$0.isEmpty }.joined(separator: "　·　"),
             status: tracked ? (item.response == nil ? "相手待ち" : "返信あり") : nil) {
       store.navigate(.external(item.id))
     }
@@ -90,15 +91,18 @@ struct InboxDetails: View {
         ServiceWarnings(kinds: [connection.kind])
         DeskTitle(item.kind == .mention ? "あなた宛ての投稿" :
                     item.kind == .sent ? "自分の投稿" : item.title, size: 23)
-        DeskNote([connection.kind.rawValue, connection.name, item.scope].joined(separator: "　·　"))
+        let scope = item.scope == connection.name ? "" : item.scope
+        DeskNote([connection.kind.rawValue, connection.name, scope].filter { !$0.isEmpty }.joined(separator: "　·　"))
         if item.kind == .event, let end = item.end {
-          let range = item.allDay ? item.date.formatted(date: .long, time: .omitted) + "　終日" :
-            item.date.formatted(date: .abbreviated, time: .shortened) + " – "
-            + end.formatted(date: Calendar.current.isDate(item.date, inSameDayAs: end) ? .omitted : .abbreviated,
-                            time: .shortened)
+          let sameDay = Calendar.current.isDate(item.date, inSameDayAs: end)
+          let lastDay = end.addingTimeInterval(-1)
+          let dayRange = Calendar.current.isDate(item.date, inSameDayAs: lastDay)
+            ? item.date.workDay : item.date.workDay + " – " + lastDay.workDay
+          let range = item.allDay ? dayRange + "　終日"
+            : item.date.workTimestamp + " – " + (sameDay ? end.workTime : end.workTimestamp)
           DeskNote(range + "　" + TimeZone.current.identifier + (item.tentative ? "　仮の予定" : ""))
         } else {
-          DeskNote(item.date.formatted(date: .abbreviated, time: .shortened))
+          DeskNote(item.date.workTimestamp)
         }
         if !item.detail.isEmpty { DeskNote(item.detail) }
         if item.kind == .mention || item.kind == .sent {
@@ -175,7 +179,7 @@ struct RelatedItems: View {
         Label("共有内容を選ぶ", systemImage: "bubble.left")
       }.buttonStyle(.manta(.primary))
       if let last = hub.snapshots[item.connectionID]?.checkedAt {
-        DeskNote("前回の確認　" + last.formatted(date: .abbreviated, time: .shortened))
+        DeskNote("前回の確認　" + last.workTimestamp)
       }
     }
     .sheet(isPresented: $share) {
@@ -198,7 +202,7 @@ struct ShareReference: View {
     var text = item.draftReference
     if includeLink, let url = item.url { text += "\n" + url.absoluteString }
     if includeTime, let event {
-      text += "\n会議開始　" + event.date.formatted(date: .abbreviated, time: .shortened)
+      text += "\n会議開始　" + event.date.workTimestamp
     }
     return text
   }

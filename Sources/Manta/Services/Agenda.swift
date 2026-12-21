@@ -13,7 +13,7 @@ struct Agenda: View {
       VStack(alignment: .leading, spacing: 18) {
         HStack {
           if store.agendaDay == 0 {
-            DeskTitle("今日の予定", size: 19)
+            DeskTitle("今日の予定", size: 20)
           } else {
             Text(day, format: .dateTime.month().day().weekday()).font(display.ui(18, .bold))
           }
@@ -34,8 +34,8 @@ struct Agenda: View {
           if let next, store.agendaDay == 0 {
             let minutes = Int(ceil(next.date.timeIntervalSince(clock.date) / 60))
             Label("次の予定まで \(minutes) 分", systemImage: "clock")
-              .font(display.ui(15, .bold)).foregroundStyle(display.accent.ink)
-              .padding(.horizontal, 15).frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+              .font(display.ui(17, .bold)).foregroundStyle(display.accent.ink)
+              .padding(.horizontal, 15).frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
               .background(display.accent.tint, in: RoundedRectangle(cornerRadius: 12))
           }
           if entries.isEmpty && hub.connections(for: [.calendar]).allSatisfy({ hub.snapshots[$0.id]?.complete == true }) {
@@ -86,11 +86,11 @@ struct Agenda: View {
               } else { Text("翌日まで") }
             }
             if item.tentative { Text("仮").foregroundStyle(Color.mantaWarning) }
-          }.font(display.ui(13, .semibold)).monospacedDigit()
+          }.font(display.ui(15, .semibold)).monospacedDigit()
             .foregroundStyle(next ? display.accent.ink : Color.mantaMuted)
-          Text(verbatim: item.title).font(display.ui(15, .semibold)).lineLimit(2)
+          Text(verbatim: item.title).font(display.ui(16, .semibold)).lineLimit(2)
           Text(verbatim: item.detail.isEmpty ? item.scope : item.detail)
-            .font(display.ui(12)).foregroundStyle(Color.mantaMuted).lineLimit(1)
+            .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(1)
           if let review = hub.matching(item).first(where: { $0.kind == .review }) {
             Text("関連するレビュー　" + review.scope)
               .font(display.ui(12, .medium)).foregroundStyle(display.accent.ink).lineLimit(1)
@@ -99,7 +99,7 @@ struct Agenda: View {
         Spacer(minLength: 0)
         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.mantaMuted)
       }
-      .padding(.vertical, 13).padding(.horizontal, 5).fixedSize(horizontal: false, vertical: true)
+      .padding(.vertical, 18).padding(.horizontal, 5).fixedSize(horizontal: false, vertical: true)
     }.buttonStyle(DeskRowStyle())
   }
 }

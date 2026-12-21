@@ -18,7 +18,7 @@ extension ServiceClient {
     let github = connection.kind == .github
     let limit = github ? 100 : 30
     var result = ServiceSnapshot(checkedAt: now, account: me.login)
-    let site = github ? "https://github.com" : String(connection.server.drop(while: { $0 == " " }))
+    let site = github ? "https://github.com" : connection.server
     let base = site.hasSuffix("/") ? String(site.dropLast()) : site
     let iso = ISO8601DateFormatter()
     var seen = Set<String>()
@@ -30,10 +30,14 @@ extension ServiceClient {
           query: ["state": "open", "page": String(page), github ? "per_page" : "limit": String(limit)])
         let count = found.count
         for pull in pulls where found.insert(pull.number).inserted {
-          guard pull.state == nil || pull.state == "open",
-                pull.requested_reviewers?.contains(where: {
-                  $0.login.caseInsensitiveCompare(me.login) == .orderedSame
-                }) == true else { continue }
+          guard pull.state == nil || pull.state == "open" else { continue }
+          guard let reviewers = pull.requested_reviewers else {
+            result.warning = "依頼先が確認できない PR があります。リポジトリでレビュー依頼を確認してください。"
+            continue
+          }
+          guard reviewers.contains(where: {
+            $0.login.caseInsensitiveCompare(me.login) == .orderedSame
+          }) else { continue }
           let link = base + "/" + repo + (github ? "/pull/" : "/pulls/") + String(pull.number)
           let id = connection.id.uuidString + "/" + link.lowercased()
           guard seen.insert(id).inserted else { continue }

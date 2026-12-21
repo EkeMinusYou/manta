@@ -173,4 +173,88 @@ struct ServiceTests {
     #expect(throws: MantaError.self) { try hub.configure(modified, token: "") }
     #expect(hub.connections == [connection])
   }
+
+  @Test func incompleteThreadsAndBotTokensCannotBeCountedAsPersonalMentions() async throws {
+    let connection = ServiceConnection(kind: .slack, name: "work", scopes: ["C012345"])
+    let client = try ServiceClient(connection: connection, token: "opaque", transport: { request in
+      switch request.url?.lastPathComponent {
+      case "auth.test":
+        #expect(request.httpMethod == "POST")
+        return try Self.response(request, #"{"ok":true,"user_id":"me","url":"https://work.slack.com/"}"#)
+      case "conversations.history":
+        return try Self.response(request, #"""
+          {"ok":true,"messages":[{"ts":"100.1","user":"other","text":"<@me> maybe","reply_count":4},
+          {"ts":"110.2","user":"other","text":"<@me> unresolved"}]}
+          """#)
+      case "conversations.replies":
+        return try Self.response(request, #"""
+          {"ok":true,"has_more":true,"messages":[{"ts":"100.1","user":"other","text":"<@me> maybe"}]}
+          """#)
+      default: throw MantaError("unexpected request")
+      }
+    }, now: Date(timeIntervalSince1970: 120))
+    let result = try await client.fetch()
+    #expect(!result.complete)
+    #expect(result.items.map(\.title) == ["あなた unresolved"])
+    let bot = try ServiceClient(connection: connection, token: "bot", transport: { request in
+      #expect(request.url?.lastPathComponent == "auth.test")
+      return try Self.response(request, #"{"ok":true,"user_id":"me","bot_id":"b","url":"https://work.slack.com/"}"#)
+    })
+    await #expect(throws: ServiceFailure.self) { try await bot.fetch() }
+  }
+
+  @Test func missingReviewersIsNotAConfirmedEmptyInbox() async throws {
+    let connection = ServiceConnection(kind: .gitea, name: "work", server: "https://code.example.org",
+                                       scopes: ["team/app"])
+    let client = try ServiceClient(connection: connection, token: "opaque", transport: { request in
+      if request.url?.lastPathComponent == "user" { return try Self.response(request, #"{"login":"me"}"#) }
+      return try Self.response(request, #"[{"number":83,"title":"upgrade"}]"#)
+    })
+    let result = try await client.fetch()
+    #expect(result.warning != nil && !result.complete)
+    #expect(result.items.isEmpty)
+  }
+
+  @MainActor
+  @Test func expiredTokensKeepTheLastSuccessfulReviewAndEditsInvalidateIt() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let connection = ServiceConnection(kind: .github, name: "work", scopes: ["team/app"])
+    let api = ReviewStub()
+    let hub = ServiceHub(home: home, transport: { request in try await api.call(request) })
+    try hub.configure(connection, token: "fixture")
+    let date = Date()
+    hub.refresh(now: date)
+    try await FlowTests().wait { hub.loading.isEmpty }
+    #expect(hub.count(hub.reviews.count, for: [.github]) == "1")
+    hub.refresh(force: false, now: date.addingTimeInterval(25))
+    #expect(hub.loading.isEmpty)
+    hub.refresh(now: date.addingTimeInterval(70))
+    try await FlowTests().wait { hub.loading.isEmpty }
+    #expect(hub.snapshots[connection.id]?.complete == false)
+    #expect(hub.snapshots[connection.id]?.checkedAt == date)
+    #expect(hub.reviews.first?.title == "keep")
+    #expect(hub.count(hub.reviews.count, for: [.github]) != "1")
+    var updated = connection
+    updated.scopes = ["other/project"]
+    try hub.configure(updated, token: "")
+    #expect(hub.items.isEmpty && hub.snapshots.isEmpty)
+    hub.refresh()
+    try hub.disconnect(updated)
+    await Task.yield()
+    #expect(hub.loading.isEmpty && hub.items.isEmpty && hub.snapshots.isEmpty)
+  }
+
+  private actor ReviewStub {
+    var requests = 0
+    func call(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+      requests += 1
+      if requests == 1 { return try ServiceTests.response(request, #"{"login":"me"}"#) }
+      if requests == 2 {
+        return try ServiceTests.response(request,
+          #"[{"number":1,"title":"keep","requested_reviewers":[{"login":"me"}]}]"#)
+      }
+      return try ServiceTests.response(request, "expired", status: 401)
+    }
+  }
 }

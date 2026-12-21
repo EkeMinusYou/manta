@@ -76,7 +76,7 @@ final class ServiceHub: ObservableObject {
     let selected = connections(for: kinds)
     guard !selected.isEmpty else { return "–" }
     if selected.contains(where: { snapshots[$0.id]?.complete != true }) {
-      return total == 0 ? "…" : "\(total)＋"
+      return total == 0 ? "…" : "要確認"
     }
     return String(total)
   }
@@ -111,6 +111,10 @@ final class ServiceHub: ObservableObject {
       next.connections[index] = value
     } else {
       next.connections.append(value)
+    }
+    if let prior, prior.kind == .slack {
+      let allowed = Set(value.scopes)
+      next.watching = next.watching.filter { $0.connectionID != value.id || allowed.contains($0.channel) }
     }
     if value.keepLogin { try ServiceLogin.store(login, for: value) }
     do {
@@ -150,7 +154,7 @@ final class ServiceHub: ObservableObject {
   }
 
   func dismiss(_ item: InboxItem, _ dismissed: Bool) {
-    guard item.kind == .mention else { return }
+    guard item.kind == .mention, snapshots[item.connectionID]?.items.contains(item) == true else { return }
     var next = preferences
     if dismissed { next.dismissed.insert(item.id) } else { next.dismissed.remove(item.id) }
     do { try persist(next) } catch { self.error = error.localizedDescription }
@@ -158,7 +162,11 @@ final class ServiceHub: ObservableObject {
 
   func track(_ watch: ThreadWatch, _ active: Bool) {
     var next = preferences
-    if active { next.watching.insert(watch) } else { next.watching.remove(watch) }
+    if active {
+      guard snapshots[watch.connectionID]?.items.contains(where: { $0.kind == .sent && $0.thread == watch }) == true
+      else { return }
+      next.watching.insert(watch)
+    } else { next.watching.remove(watch) }
     do { try persist(next) } catch { self.error = error.localizedDescription }
   }
 
@@ -201,11 +209,12 @@ final class ServiceHub: ObservableObject {
     }
   }
   #if MANTA_PREVIEW
-  func preview(_ connections: [ServiceConnection], _ items: [InboxItem], at: Date) {
+  func preview(_ connections: [ServiceConnection], _ items: [InboxItem], at: Date, warnings: [UUID: String] = [:]) {
     preferences.connections = connections
     for connection in connections {
       snapshots[connection.id] = ServiceSnapshot(
-        items: items.filter { $0.connectionID == connection.id }, checkedAt: at, account: connection.name)
+        items: items.filter { $0.connectionID == connection.id }, checkedAt: at, account: connection.name,
+        warning: warnings[connection.id])
     }
   }
   #endif

@@ -1,5 +1,17 @@
 import Foundation
 
+extension Date {
+  var workDay: String {
+    formatted(.dateTime.year().month().day().locale(Locale(identifier: "ja_JP")))
+  }
+
+  var workTime: String {
+    formatted(.dateTime.hour().minute().locale(Locale(identifier: "ja_JP")))
+  }
+
+  var workTimestamp: String { workDay + " " + workTime }
+}
+
 enum DeskPage: Hashable {
   case today, chat, requests, request(String), schedules, schedule(String)
   case profile, conversation, approvals

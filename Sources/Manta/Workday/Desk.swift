@@ -17,12 +17,12 @@ struct DeskHeader: View {
           .buttonStyle(PanelButton()).help("サイドバーを表示").accessibilityLabel("サイドバーを表示")
       }
       if !store.backStack.isEmpty { DeskBackButton() }
-      Text(store.page.title).font(display.ui(17, .bold)).lineLimit(1).fixedSize()
+      Text(store.page.title).font(display.ui(18, .bold)).lineLimit(1).fixedSize()
         .accessibilityAddTraits(.isHeader)
       if store.page == .today {
         TimelineView(.everyMinute) { clock in
           Text(clock.date, format: .dateTime.month().day().weekday())
-            .font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
+            .font(display.ui(14, .medium)).foregroundStyle(Color.mantaMuted)
         }.padding(.leading, 8)
       }
       Spacer(minLength: 0)
@@ -43,8 +43,8 @@ struct DeskHeader: View {
         Button("進行中の仕事へ") { store.todayChatVisible = false }.buttonStyle(.manta(.link))
       }
       TimelineView(.everyMinute) { clock in
-        Label(clock.date.formatted(date: .omitted, time: .shortened), systemImage: "clock")
-          .font(display.ui(14, .semibold)).monospacedDigit()
+        Label(clock.date.workTime, systemImage: "clock")
+          .font(display.ui(17, .bold)).monospacedDigit()
       }
     case .chat:
       Button { store.sheet = .search } label: { Image(systemName: "magnifyingglass") }
@@ -165,7 +165,7 @@ struct DeskTitle: View {
   let text: String
   var size: CGFloat = 21
 
-  init(_ text: String, size: CGFloat = 21) {
+  init(_ text: String, size: CGFloat = 22) {
     self.text = text
     self.size = size
   }
@@ -241,9 +241,9 @@ struct DeskRow: View {
           .foregroundStyle(warning ? Color.mantaWarning : display.accent.ink)
           .background(warning ? Color.mantaCaution : display.accent.tint, in: RoundedRectangle(cornerRadius: 11))
         VStack(alignment: .leading, spacing: 7) {
-          Text(verbatim: title).font(display.ui(15, .semibold)).lineLimit(2)
+          Text(verbatim: title).font(display.ui(layout.compactHeight ? 15 : 17, .semibold)).lineLimit(2)
           if !caption.isEmpty {
-            Text(verbatim: caption).font(display.ui(13, .medium)).foregroundStyle(Color.mantaMuted)
+            Text(verbatim: caption).font(display.ui(layout.compactHeight ? 13 : 14, .medium)).foregroundStyle(Color.mantaMuted)
               .lineLimit(2).lineSpacing(3)
           }
         }
@@ -252,7 +252,7 @@ struct DeskRow: View {
         Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium))
           .foregroundStyle(Color.mantaMuted)
       }
-      .frame(minHeight: 52).padding(.vertical, layout.compactHeight ? 8 : 15).padding(.horizontal, 10)
+      .frame(minHeight: layout.compactHeight ? 52 : 60).padding(.vertical, layout.compactHeight ? 8 : 17).padding(.horizontal, 10)
     }
     .buttonStyle(DeskRowStyle())
     .overlay(alignment: .bottom) { Hairline().padding(.leading, 65) }

@@ -94,7 +94,8 @@ extension ServiceClient {
         for event in events.items where event.status != "cancelled" {
           let rsvp = event.attendees?.first { $0.isSelf == true }?.responseStatus
           if rsvp == "declined" { continue }
-          guard let start = event.start?.resolved(calendar), let end = event.end?.resolved(calendar) else {
+          guard let start = event.start?.resolved(calendar), let end = event.end?.resolved(calendar),
+            end > start else {
             result.warning = "日時を読み取れない予定があります。"
             continue
           }
@@ -105,6 +106,8 @@ extension ServiceClient {
               ? $0 : nil
           }
           let references = InboxItem.pullLinks(in: event.description ?? "")
+            .union(InboxItem.pullLinks(in: event.summary ?? ""))
+            .union(InboxItem.pullLinks(in: event.location ?? ""))
           result.items.append(InboxItem(
             id: id, connectionID: connection.id, kind: .event, scope: name, title: event.summary ?? "予定",
             detail: event.location ?? "", date: start, url: url, end: end, allDay: event.start?.date != nil,

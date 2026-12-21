@@ -128,8 +128,8 @@ struct WorkRow: View {
           .font(display.ui(13, .medium)).monospacedDigit().foregroundStyle(Color.mantaMuted)
           .frame(width: 63, alignment: .leading)
           VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: title).font(display.ui(16, .semibold)).lineLimit(2)
-            Text(verbatim: summary).font(display.ui(13)).lineLimit(1).foregroundStyle(Color.mantaMuted)
+            Text(verbatim: title).font(display.ui(17, .semibold)).lineLimit(2)
+            Text(verbatim: summary).font(display.ui(14)).lineLimit(1).foregroundStyle(Color.mantaMuted)
           }
           Spacer(minLength: 0)
           StatusPill(value: item.status)

@@ -93,7 +93,8 @@ struct DeskSidebar: View {
     Button {
       store.navigate(page, push: false)
     } label: {
-      rowLabel(page.title, icon: page.symbol, count: count, warning: warning, selected: current == page)
+      rowLabel(page.title, icon: page.symbol, count: count,
+               warning: warning || count == "要確認", selected: current == page)
     }
     .buttonStyle(DeskRowStyle(selected: current == page))
     .accessibilityAddTraits(current == page ? .isSelected : [])
@@ -107,7 +108,7 @@ struct DeskSidebar: View {
       Image(systemName: icon).font(.system(size: 15, weight: .medium)).frame(width: 18)
         .foregroundStyle(warning && count != nil ? Color.mantaWarning :
           (selected ? display.accent.ink : Color.mantaMuted))
-      Text(text).font(display.ui(14, .semibold)).lineLimit(1)
+      Text(text).font(display.ui(compact ? 14 : 15, .semibold)).lineLimit(1)
       Spacer(minLength: 0)
       if let count {
         Text(count).font(display.ui(13, .semibold)).monospacedDigit().fixedSize()
@@ -147,9 +148,9 @@ struct DeskSidebar: View {
       HStack(spacing: 11) {
         BotAvatar(size: 36, colorIndex: colorIndex)
         VStack(alignment: .leading, spacing: 4) {
-          Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
+          Text(bot.name).font(display.ui(compact ? 14 : 15, .bold)).lineLimit(1).truncationMode(.middle)
           if display.showsStatus {
-            Text(bot.responsibility).font(display.ui(11, .medium))
+            Text(bot.responsibility).font(display.ui(compact ? 11 : 12, .medium))
               .foregroundStyle(Color.mantaMuted).lineLimit(1)
           }
         }

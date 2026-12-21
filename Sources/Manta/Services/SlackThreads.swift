@@ -16,6 +16,7 @@ extension ServiceClient {
     let ok: Bool
     let error: String?
     let user_id: String?
+    let bot_id: String?
     let team: String?
     let url: String?
     let messages: [SlackMessage]?
@@ -59,6 +60,9 @@ extension ServiceClient {
 
   func slack(watching: Set<ThreadWatch>) async throws -> ServiceSnapshot {
     let identity = try await slackAPI("auth.test", [:])
+    guard identity.bot_id == nil else {
+      throw ServiceFailure(message: "自分宛ての投稿を確認するには Slack のユーザートークンを使用してください。")
+    }
     guard let me = identity.user_id, !me.isEmpty,
       let site = identity.url.flatMap(URL.init(string:)), ServiceConnection.secure(site),
       site.host?.hasSuffix(".slack.com") == true
@@ -79,6 +83,8 @@ extension ServiceClient {
       var expanded = known
       expanded.formUnion(roots.filter { ($0.reply_count ?? 0) > 0 }.map(\.ts))
       expanded.formUnion(history.entries.compactMap(\.thread_ts))
+      // Never infer an unanswered mention from a parent without its full thread.
+      for parent in expanded { threads[parent] = nil }
       // A mention can be in a reply even when the parent never mentioned the owner.
       for parent in expanded.sorted(by: { a, b in
         if known.contains(a) != known.contains(b) { return known.contains(a) }
@@ -88,15 +94,19 @@ extension ServiceClient {
         remaining -= 1
         let thread = try await messages(
           "conversations.replies", parameters: ["channel": channel, "ts": parent], limit: 5)
-        if thread.partial { result.warning = partial }
-        threads[parent] = thread.entries
+        guard !thread.partial, thread.entries.contains(where: { $0.ts == parent }) else {
+          result.warning = partial
+          continue
+        }
+        threads[parent] = thread.entries.filter { $0.ts == parent || $0.thread_ts == nil || $0.thread_ts == parent }
       }
       for (parent, entries) in threads {
-        let ordered = entries.sorted { $0.time < $1.time }
+        let ordered = entries.filter {
+          $0.subtype != "message_deleted" && $0.time.isFinite && $0.time > 0
+        }.sorted { $0.time < $1.time }
         let lastMine = ordered.last(where: { $0.user == me })?.time ?? 0
         for entry in ordered {
-          guard let user = entry.user, let text = entry.text, !text.isEmpty,
-            entry.subtype != "message_deleted", entry.time > 0 else { continue }
+          guard let user = entry.user, let text = entry.text, !text.isEmpty else { continue }
           let watch = ThreadWatch(connectionID: connection.id, channel: channel,
                                   parent: parent, message: entry.ts)
           if entry.time < cutoff && !watching.contains(watch) { continue }

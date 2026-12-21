@@ -124,14 +124,18 @@ struct InboxItem: Identifiable, Equatable {
   var draftReference: String {
     switch kind {
     case .review: return scope + "　" + title
-    case .event: return (allDay ? "終日" : date.formatted(date: .abbreviated, time: .shortened)) + "　" + title
+    case .event: return (allDay ? date.workDay + " 終日" : date.workTimestamp) + "　" + title
     case .mention, .sent: return scope + "　" + title
     }
   }
 
-  static func pullLinks(in text: String) -> Set<String> {
+  private static let linkMatcher: NSRegularExpression? = {
     let pattern = #"https://[A-Za-z0-9.-]+(?::[0-9]+)?/(?:[A-Za-z0-9_.-]+/){2,}pulls?/[0-9]+(?=$|[/?#\s<>"|)\]、。])"#
-    guard let matcher = try? NSRegularExpression(pattern: pattern) else { return [] }
+    return try? NSRegularExpression(pattern: pattern)
+  }()
+
+  static func pullLinks(in text: String) -> Set<String> {
+    guard let matcher = linkMatcher else { return [] }
     return Set(matcher.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
       guard let range = Range($0.range, in: text) else { return nil }
       return String(text[range])

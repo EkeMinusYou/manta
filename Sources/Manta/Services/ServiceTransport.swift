@@ -69,7 +69,7 @@ struct ServiceClient {
     }
     let value = bearer ?? token
     guard let url = components.url, url.host == root.host, ServiceConnection.secure(url),
-      value.utf8.allSatisfy({ (33...126).contains($0) }) else {
+      !value.isEmpty, value.utf8.allSatisfy({ (33...126).contains($0) }) else {
       throw ServiceFailure(message: "接続先と認証情報の形式を確認してください。")
     }
     var request = URLRequest(url: url)
@@ -87,7 +87,8 @@ struct ServiceClient {
     switch response.statusCode {
     case 200..<300: break
     case 429:
-      let seconds = Double(response.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
+      let value = Double(response.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
+      let seconds = value.isFinite ? value : 60
       throw ServiceFailure(message: "取得回数の上限に達しました。しばらくしてから再確認してください。",
                            retryAfter: now.addingTimeInterval(max(1, seconds)))
     case 401, 403: throw ServiceFailure(message: "認証または読み取り権限を確認してください。")

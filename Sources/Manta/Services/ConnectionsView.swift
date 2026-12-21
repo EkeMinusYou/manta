@@ -60,7 +60,8 @@ struct ConnectionsView: View {
         Button("編集") { editing = connection }.buttonStyle(.manta(.link))
         Button("解除…") { removal = connection }.buttonStyle(.manta(.plain))
       }
-      let info = [state?.account ?? "", connection.server, connection.scopes.joined(separator: "、")]
+      let account = state?.account == connection.name ? "" : state?.account ?? ""
+      let info = [account, connection.server, connection.scopes.joined(separator: "、")]
       DeskNote(info.filter { !$0.isEmpty }.joined(separator: " · "))
       if let warning = state?.warning {
         DeskNote(warning, warning: true)
@@ -121,7 +122,7 @@ struct ConnectionEditor: View {
           set: { value.scopes = $0.replacingOccurrences(of: "、", with: ",").components(separatedBy: ",") }
         )).modifier(MantaField())
       }
-      DeskNote("複数ある場合はカンマで区切ります。")
+      DeskNote(existing && value.kind == .slack ? "対象から外したチャンネルの追跡も解除されます。" : "複数ある場合はカンマで区切ります。")
       Hairline()
       DeskNote(value.kind.loginHint)
       SecureField(existing && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力", text: $token)
@@ -164,12 +165,18 @@ struct ServiceWarnings: View {
         VStack(alignment: .leading, spacing: 7) {
           DeskNote(connection.name + "　" + warning, warning: true)
           if let date = hub.snapshots[connection.id]?.checkedAt {
-            DeskNote("前回の値　" + date.formatted(date: .abbreviated, time: .shortened))
+            DeskNote("最終取得　" + date.workTimestamp)
           }
-          HStack {
-            Button("再確認") { hub.refresh(connection.id) }.buttonStyle(.manta(.link))
-              .disabled(hub.loading.contains(connection.id))
-            Button("接続設定") { store.navigate(.services) }.buttonStyle(.manta(.link))
+          TimelineView(.periodic(from: .now, by: 10)) { clock in
+            let retry = hub.snapshots[connection.id]?.retryAfter
+            VStack(alignment: .leading, spacing: 7) {
+              if let retry, clock.date < retry { DeskNote(retry.workTime + " 以降に再確認できます。") }
+              HStack {
+                Button("再確認") { hub.refresh(connection.id) }.buttonStyle(.manta(.link))
+                  .disabled(hub.loading.contains(connection.id) || clock.date < (retry ?? .distantPast))
+                Button("接続設定") { store.navigate(.services) }.buttonStyle(.manta(.link))
+              }
+            }
           }
         }.padding(12).background(Color.mantaCaution, in: RoundedRectangle(cornerRadius: 10))
       } else if hub.loading.contains(connection.id) {
@@ -198,7 +205,7 @@ struct ServiceFooter: View {
         } else if complete.count != hub.connections.count {
           Text("未確認の接続があります").foregroundStyle(Color.mantaWarning)
         } else if let checked {
-          Text("\(complete.count) 件の連携先を \(checked.formatted(date: .omitted, time: .shortened)) に確認")
+          Text("\(complete.count) 件の連携先を \(checked.workTime) に確認")
         }
         Spacer()
         Button { store.navigate(.services) } label: {
