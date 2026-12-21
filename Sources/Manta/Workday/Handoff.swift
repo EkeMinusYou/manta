@@ -40,8 +40,8 @@ extension Store {
     let handoff = Handoff(origin: origin, projectHint: hint, instructions: instructions,
                           choices: choices, suggestedID: matched.count == 1 ? matched.first?.id : nil)
     return Approval(
-      botID: Library.chatID, detail: instructions, options: ["ワーカーを開始", "下書きに戻す"],
-      workID: WorkItem.key(Library.chatID, origin), handoff: handoff)
+      botID: mainBotID, detail: instructions, options: ["ワーカーを開始", "下書きに戻す"],
+      workID: WorkItem.key(mainBotID, origin), handoff: handoff)
   }
 
   @discardableResult
@@ -69,7 +69,7 @@ extension Store {
       handoffTargets[approvalID] = nil
       let job = Job(botID: assignment.botID, project: assignment.project, choice: assignment.choice,
                     prompt: task, originMessageID: origin, workID: item.workID,
-                    chatOrigin: handoff.origin)
+                    chatOrigin: handoff.origin, chatBotID: item.botID)
       dispatch(job)
     }
   }
@@ -78,19 +78,9 @@ extension Store {
     guard let index = pending.firstIndex(where: { $0.id == id }),
       let handoff = pending[index].handoff else { return }
     let approval = pending.remove(at: index)
-    appendDraft(text ?? handoffText[id] ?? handoff.instructions, to: Library.chatID)
+    appendDraft(text ?? handoffText[id] ?? handoff.instructions, to: approval.botID)
     handoffText[id] = nil
     handoffTargets[id] = nil
     concludeReceipt(approval.workID, .rejected)
-  }
-
-  func concludeReceipt(_ key: String?, _ outcome: WorkOutcome) {
-    guard let key, let i = library.receipts?.firstIndex(where: { $0.id == key }) else { return }
-    if let prior = library.receipts?[i].outcome {
-      library.receipts?[i].outcome = .combined([prior, outcome])
-    } else {
-      library.receipts?[i].outcome = outcome
-    }
-    save()
   }
 }

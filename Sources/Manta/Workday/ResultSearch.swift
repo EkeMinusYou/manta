@@ -17,8 +17,13 @@ struct ResultSearch: Equatable {
     var targets: [Link] = []
     for item in items {
       if let receipt = item.receipt {
-        for message in [receipt.origin, receipt.response].compactMap({ $0 }) {
+        for message in [receipt.origin, receipt.response, receipt.reportID].compactMap({ $0 }) {
           targets.append(Link(workID: item.id, conversation: receipt.botID, message: message))
+        }
+        for delegation in item.delegations {
+          for message in [delegation.requestID, delegation.resultID].compactMap({ $0 }) {
+            targets.append(Link(workID: item.id, conversation: delegation.botID, message: message))
+          }
         }
       }
       for job in item.jobs {

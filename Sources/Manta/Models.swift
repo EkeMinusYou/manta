@@ -137,6 +137,8 @@ struct Job: Identifiable, Codable {
   var botName: String?
   var resultMessageID: String?
   var chatOrigin: String?
+  var chatBotID: String?
+  var delegationID: String?
   var active: Bool { ["準備中", "実行中", "承認待ち"].contains(status) }
 }
 struct Approval: Identifiable {
@@ -149,7 +151,12 @@ struct Approval: Identifiable {
   var scheduled: String?
   var workID: String?
   var handoff: Handoff?
+  var delegation: Delegation?
+  var runKey: String?
   var reply: ((Int?) -> Void)?
 
-  var turnKey: String? { proposal == nil && handoff == nil ? jobID ?? botID : nil }
+  var turnKey: String? {
+    guard proposal == nil, handoff == nil, delegation == nil else { return nil }
+    return runKey ?? jobID ?? botID
+  }
 }

@@ -111,7 +111,8 @@ extension Job {
     Job(
       botID: botID, project: project, choice: choice,
       prompt: instruction, originMessageID: originMessageID, previousJobID: id,
-      workID: workID, botName: botName, chatOrigin: chatOrigin)
+      workID: workID, botName: botName, chatOrigin: chatOrigin,
+      chatBotID: chatBotID, delegationID: delegationID)
   }
 }
 

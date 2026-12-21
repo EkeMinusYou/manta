@@ -48,6 +48,7 @@ struct Library: Codable {
         throw MantaError("設定に不正な識別子があります。")
       }
       library.restoreProjectAssignments()
+      library.recoverDelegations()
       for i in library.receipts?.indices ?? 0..<0 where library.receipts?[i].outcome == nil {
         library.receipts?[i].outcome = .interrupted
       }

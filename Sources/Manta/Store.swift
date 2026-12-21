@@ -27,6 +27,7 @@ final class Store: ObservableObject {
   @Published var editingSchedule: Automation?
   @Published var agendaDay = 0
   @Published var todayChatVisible = false
+  @Published var delegationText = [UUID: String]()
   @Published var handoffText = [UUID: String]()
   @Published var handoffTargets = [UUID: String]()
   @Published var jobFocus: String?
@@ -128,6 +129,7 @@ final class Store: ObservableObject {
       if prepared || recovered { try loaded.save(home) }
       library = loaded
       if opensToday { navigate(.today, push: false) } else { selectFirst() }
+      recoverReports()
     } catch {
       readable = false
       self.error = "設定の読み込みに失敗しました。保存を停止しています。\n" + error.localizedDescription
@@ -303,15 +305,23 @@ final class Store: ObservableObject {
     pauseInvalidSchedules(previous: old)
     for item in pending where item.botID == old.id || item.proposal?.botID == old.id {
       if let proposal = item.proposal,
-        accountChanged || old.worker != updated.worker || !assigned.contains(proposal.project.id)
+        accountChanged || old.worker != updated.worker || !canAssign(proposal.project, to: old.id)
       {
         answer(item, nil)
       }
     }
-    if restart { cancel(old.id) }
+    if restart {
+      cancel(old.id)
+      for item in pending where item.delegation?.botID == old.id {
+        declineDelegation(item.id, outcome: .notStarted)
+      }
+      for turn in turns.values where turn.botID == old.id && turn.assignment != nil {
+        cancel(turn.executionKey)
+      }
+    }
     for job in library.jobs
     where job.botID == old.id && job.active
-      && (!updated.allowed.contains(job.choice.accountID) || !assigned.contains(job.project.id)) {
+      && (!updated.allowed.contains(job.choice.accountID) || !canAssign(job.project, to: old.id)) {
       stopJob(job.id)
     }
     return true
@@ -470,10 +480,11 @@ final class Store: ObservableObject {
   @discardableResult
   func record(
     _ id: String, _ role: String, _ text: String, source: String? = nil, quote: String? = nil,
-    requestID: String? = nil, suggestion: ScheduleSuggestion? = nil, choice: Choice? = nil
+    requestID: String? = nil, suggestion: ScheduleSuggestion? = nil, choice: Choice? = nil,
+    messageID: String = UUID().uuidString
   ) throws -> String
   {
-    let message = Message(role: role, text: text, sourceID: source, quote: quote, requestID: requestID,
+    let message = Message(id: messageID, role: role, text: text, sourceID: source, quote: quote, requestID: requestID,
                           suggestion: suggestion)
     let author = choice.flatMap { choice in
       library.conversation(id).map { AnswerAuthor(name: $0.name, choice: choice) }
