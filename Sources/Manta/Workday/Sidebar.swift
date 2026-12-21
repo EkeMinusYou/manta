@@ -41,10 +41,15 @@ struct DeskSidebar: View {
           .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
           .padding(.leading, 11).padding(.bottom, 7)
       }
+      if let controller = store.profiles, let profileID = store.profileID {
+        ProfileSwitcher(controller: controller, profileID: profileID)
+          .padding(.horizontal, 4).padding(.vertical, compact ? 6 : 8)
+      }
       ScrollView {
         VStack(spacing: compact ? 1 : 3) {
           navigation(.today)
-          navigation(.chat, count: store.unread.contains(Library.chatID) ? "●" : nil)
+          navigation(.chat, count: store.unread.contains(store.mainBotID) ? "●" : nil,
+                     detail: store.profileID == nil ? nil : store.mainBot?.name)
           navigation(.requests)
           navigation(.schedules)
           rule
@@ -89,7 +94,9 @@ struct DeskSidebar: View {
     Hairline().padding(.horizontal, 10).padding(.vertical, compact ? 4 : 7)
   }
 
-  private func navigation(_ page: DeskPage, count: String? = nil, warning: Bool = false) -> some View {
+  private func navigation(
+    _ page: DeskPage, count: String? = nil, warning: Bool = false, detail: String? = nil
+  ) -> some View {
     Button {
       store.navigate(page, push: false)
     } label: {
@@ -98,7 +105,9 @@ struct DeskSidebar: View {
     }
     .buttonStyle(DeskRowStyle(selected: current == page))
     .accessibilityAddTraits(current == page ? .isSelected : [])
-    .help(page.title + (count == "–" ? " · 未接続" : count == "…" ? " · 未確認" : ""))
+    .accessibilityHint(detail.map { "メイン担当は" + $0 } ?? "")
+    .help(page.title + (detail.map { " · " + $0 } ?? "")
+          + (count == "–" ? " · 未接続" : count == "…" ? " · 未確認" : ""))
   }
 
   private func rowLabel(
@@ -141,6 +150,7 @@ struct DeskSidebar: View {
   private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
     let selected = bot.id == store.selected && (store.page == .profile || store.page == .conversation)
     let count = store.pendingByBot[bot.id, default: 0]
+    let main = store.profileID != nil && bot.id == store.mainBotID
     let working = store.library.jobs.contains { $0.botID == bot.id && $0.active } || store.turns[bot.id] != nil
     return Button {
       store.navigate(.profile, botID: bot.id, push: false)
@@ -149,9 +159,9 @@ struct DeskSidebar: View {
         BotAvatar(size: 36, colorIndex: colorIndex)
         VStack(alignment: .leading, spacing: 4) {
           Text(bot.name).font(display.ui(compact ? 14 : 15, .bold)).lineLimit(1).truncationMode(.middle)
-          if display.showsStatus {
-            Text(bot.responsibility).font(display.ui(compact ? 11 : 12, .medium))
-              .foregroundStyle(Color.mantaMuted).lineLimit(1)
+          if main || display.showsStatus {
+            Text(main ? "メイン担当" : bot.responsibility).font(display.ui(compact ? 11 : 12, .medium))
+              .foregroundStyle(main ? display.accent.ink : Color.mantaMuted).lineLimit(1)
           }
         }
         Spacer(minLength: 0)
@@ -163,7 +173,7 @@ struct DeskSidebar: View {
       }
       .padding(.horizontal, 10).padding(.vertical, compact ? 3 : 7)
     }.buttonStyle(DeskRowStyle(selected: selected))
-      .help(bot.name + " · " + bot.responsibility + (working ? " · 実行中" : ""))
+      .help(bot.name + " · " + bot.responsibility + (main ? " · メイン担当" : "") + (working ? " · 実行中" : ""))
       .accessibilityAddTraits(selected ? .isSelected : [])
       .contextMenu {
         Button("チャットを開く") { store.navigate(.conversation, botID: bot.id) }

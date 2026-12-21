@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
   case bot = "Bot"
+  case profiles = "プロフィール"
   case appearance = "外観"
   case accounts = "アカウント"
   case projects = "プロジェクト"
@@ -13,6 +14,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   var icon: String {
     switch self {
     case .bot: "cpu"
+    case .profiles: "person.crop.circle"
     case .appearance: "paintpalette"
     case .accounts: "key"
     case .projects: "folder"
@@ -38,7 +40,7 @@ struct SettingsView: View {
 
   private enum Destination {
     case conversation
-    case bot(Bot.ID)
+    case bot(Bot.ID, tab: BotSettingsTab? = nil)
     case newBot
   }
 
@@ -139,13 +141,15 @@ struct SettingsView: View {
       .help("Manta に戻る（Esc）")
       .padding(.top, 38).padding(.bottom, 16)
       Hairline().padding(.horizontal, 8)
-      Text("共通設定")
+      Text(store.profiles == nil ? "共通設定" : "このプロフィールの設定")
         .font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
         .accessibilityAddTraits(.isHeader)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.leading, 12).padding(.top, 21).padding(.bottom, 10)
       VStack(spacing: 4) {
-        ForEach(SettingsPage.allCases.filter { $0 != .bot }) { entry in
+        ForEach(SettingsPage.allCases.filter {
+          $0 != .bot && ($0 != .profiles || store.profiles != nil)
+        }) { entry in
           Button {
             store.settingsPage = entry
           } label: {
@@ -254,8 +258,13 @@ struct SettingsView: View {
           Button("新しい Bot を作成…") { navigate(.newBot) }
             .buttonStyle(.manta(.primary)).padding(.top, 16)
         }
+      case .profiles:
+        if let controller = store.profiles, let profileID = store.profileID {
+          ProfileSettingsPane(controller: controller, profileID: profileID)
+        }
       case .appearance: AppearancePane(tab: $appearanceTab)
-      case .accounts: AccountSettings()
+      case .accounts:
+        AccountSettings { navigate(.bot($0, tab: .agents)) }
       case .projects: ProjectSettings()
       case .cleanup: CleanupPane()
       }
@@ -277,8 +286,9 @@ struct SettingsView: View {
   }
 
   private func navigate(_ target: Destination) {
-    if case .bot(let id) = target, id == original?.id {
+    if case .bot(let id, let tab) = target, id == original?.id {
       store.settingsPage = .bot
+      if let tab { store.settingsBotTab = tab }
     } else if changed {
       destination = target
     } else {
@@ -290,10 +300,10 @@ struct SettingsView: View {
     destination = nil
     switch target {
     case .conversation: store.showsSettings = false
-    case .bot(let id):
+    case .bot(let id, let tab):
       store.settingsBotID = id
       store.settingsPage = .bot
-      store.settingsBotTab = .basics
+      store.settingsBotTab = tab ?? .basics
     case .newBot: store.sheet = .newBot
     }
   }

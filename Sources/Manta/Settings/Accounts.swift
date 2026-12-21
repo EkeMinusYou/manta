@@ -84,21 +84,25 @@ struct AccountSettings: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   @State private var added: Account?
+  let editMainBot: (Bot.ID) -> Void
 
   var body: some View {
-    HStack(spacing: 15) {
-      SettingsIcon(systemName: "bubble.left.and.bubble.right")
-      VStack(alignment: .leading, spacing: 6) {
-        Text("自分用チャット").font(display.ui(16, .semibold))
-        let account = store.accounts.first { $0.id == store.library.chatChoice?.accountID }
-        Text(account?.label ?? "「今日」と「チャット」で使うアカウントを指定できます。")
-          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
+    if let bot = store.mainBot {
+      HStack(spacing: 15) {
+        SettingsIcon(systemName: "bubble.left.and.bubble.right")
+        VStack(alignment: .leading, spacing: 6) {
+          Text("メイン担当 · " + bot.name).font(display.ui(16, .semibold))
+            .lineLimit(1).truncationMode(.middle).help(bot.name)
+          let account = store.accounts.first { $0.id == bot.main.accountID && bot.allowed.contains($0.id) }
+          Text(account?.label ?? "会話に使うアカウントを選んでください。")
+            .font(display.ui(13)).foregroundStyle(Color.mantaMuted).lineLimit(2)
+        }
+        Spacer(minLength: 0)
+        Button("Bot の会話設定…") { editMainBot(bot.id) }
+          .buttonStyle(.manta(.secondary)).fixedSize()
       }
-      Spacer(minLength: 0)
-      Button("チャットの設定…") { store.sheet = .chatSetup }
-        .buttonStyle(.manta(.secondary)).fixedSize()
+      Hairline().padding(.vertical, 22)
     }
-    Hairline().padding(.vertical, 22)
     Text("アカウントを追加").font(display.ui(17, .bold))
       .accessibilityAddTraits(.isHeader).frame(minHeight: 34)
       .padding(.bottom, 16)
