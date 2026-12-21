@@ -379,6 +379,8 @@ extension Store {
         var source: String?
         var rejected = [String]()
         var proposals = [Approval]()
+        let reservation = turn.scheduled == nil ? directives.compactMap(\.schedule).first : nil
+        let suggestion = reservation.flatMap { ScheduleSuggestion($0) }
         for cmd in directives {
           if id != Library.chatID, let value = cmd.remember, !value.isEmpty, value.count <= 500 {
             if let old = cmd.replace {
@@ -392,7 +394,7 @@ extension Store {
           {
             source = candidate
           }
-          if let path = cmd.project, let task = cmd.task {
+          if reservation == nil, let path = cmd.project, let task = cmd.task {
             do {
               if id == Library.chatID, let origin = turn.requestID {
                 proposals.append(try proposeHandoff(project: path, task: task, origin: origin))
@@ -404,11 +406,20 @@ extension Store {
         }
         if selected == id { refreshNotes() }
         result = answer
+        if reservation != nil {
+          if suggestion == nil {
+            result += (result.isEmpty ? "" : "\n\n")
+              + "予約の日時か内容を確認できませんでした。元の発言のカレンダーから設定できます。"
+          } else if result.isEmpty {
+            result = "予約案を作りました。担当と日時を確認して保存してください。"
+          }
+        }
         if result.isEmpty && !proposals.isEmpty { result = "作業の依頼先を確認してください。" }
         if result.isEmpty && rejected.isEmpty { result = "処理が終了しました。" }
         if !result.isEmpty {
-          let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID)
-          let title = directives.compactMap(\.resultTitle).first
+          let origin = try record(id, "assistant", result, source: source, requestID: turn.requestID,
+                                  suggestion: suggestion)
+          let title = reservation == nil ? directives.compactMap(\.resultTitle).first : nil
           if turn.scheduled == nil, turn.requestID != nil, title != nil || !proposals.isEmpty,
              let response = try h.message(origin) {
             try keepResult(response, in: id, title: title, choice: turn.choice,

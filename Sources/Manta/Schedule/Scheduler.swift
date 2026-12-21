@@ -50,6 +50,7 @@ struct Automation: Identifiable, Codable {
     var nextRunAt: Date?
     var pauseReason: String?
     var confirmedChoice: Choice?
+    var source: ScheduleSource?
     static let permissionChange = "担当のアカウント、モデルまたは権限が変わりました。次回の設定を確認して再開してください。"
 
     var assigned: Bool { !botID.isEmpty }
@@ -156,6 +157,11 @@ final class Scheduler: ObservableObject {
         automation.startsAt = Calendar.current.dateInterval(of: .minute, for: value.startsAt)?.start ?? value.startsAt
         guard !automation.name.isEmpty && !automation.prompt.isEmpty else { return false }
 
+        if let source = automation.source,
+           state.automations.contains(where: { $0.id != automation.id && $0.source == source }) {
+            error = "この発言から作った予約があります。スケジュールから確認してください。"
+            return false
+        }
         if !automation.assigned { automation.unassign() }
         else if automation.enabled { automation.pauseReason = nil }
         else if let prior = state.automations.first(where: { $0.id == value.id }),

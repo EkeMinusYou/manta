@@ -74,6 +74,9 @@ struct ConversationTimeline: View {
               .accessibilityAddTraits(.isHeader)
             }
             row(message, showsTime: !newDay && !pause)
+            if let suggestion = message.suggestion {
+              ScheduleSuggestionLink(conversation: bot.id, messageID: message.id, suggestion: suggestion)
+            }
             if let linked = jobs[message.id] { workLinks(linked) }
           }
           .id(message.id)
@@ -273,7 +276,7 @@ struct ConversationTimeline: View {
     .buttonStyle(MessageActionStyle())
     .help("この発言に返信").accessibilityLabel("この発言に返信")
     CopyButton(value: message.text)
-    if message.role == "assistant", let request = message.requestID {
+    if message.role == "assistant", message.suggestion == nil, let request = message.requestID {
       let run = store.scheduler.runs.last { $0.botID == bot.id && $0.originMessageID == request }
       let key = run?.workID ?? WorkItem.key(bot.id, request)
       let saved = run != nil || store.library.receipts?.contains { $0.id == key } == true

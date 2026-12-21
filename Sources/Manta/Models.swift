@@ -91,6 +91,7 @@ struct Message: Codable, Identifiable, Hashable {
   var sourceID: String? = nil
   var quote: String? = nil
   var requestID: String? = nil
+  var suggestion: ScheduleSuggestion? = nil
 }
 
 struct MessageReply: Equatable {

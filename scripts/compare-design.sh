@@ -91,6 +91,7 @@ desk-handoff|nffa34a95c0f843a7a25f9525974e4dab|チャットから依頼
 desk-requests|nce701bc612d9495a96ef0ed77ade0586|依頼と結果
 desk-result|n5f99b7cfebdb44ef8fbaa86292387611|実行時の担当と結果
 desk-schedules|nf2fa7e1bba054604a3cf7678a4ee3e0c|スケジュール
+desk-confirmed|n56c1c8c2241848c580831e447e10e329|会話から予約を開く
 desk-schedule|n09c9a3f3ab884e9280bbfae753440889|予約の詳細
 desk-profile|nda9b495073c34c2cb35ec4504566bb59|Bot の担当と記憶
 desk-services|nffc31c0cd586429cae1d779f5aac31bb|サービス連携

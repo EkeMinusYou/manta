@@ -58,6 +58,9 @@ final class History {
                     message_id TEXT PRIMARY KEY, excerpt TEXT, request_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS answer_request ON message_context(request_id);
+                CREATE TABLE IF NOT EXISTS schedule_suggestion (
+                    answer_id TEXT PRIMARY KEY, suggestion TEXT NOT NULL
+                );
                 """)
             try importLegacy()
         } catch {
@@ -72,7 +75,8 @@ final class History {
     }
 
     func append(_ message: Message) throws {
-        guard message.quote != nil || message.requestID != nil else { return try insert(message) }
+        guard message.quote != nil || message.requestID != nil || message.suggestion != nil
+        else { return try insert(message) }
         try transaction {
             if message.quote != nil {
                 guard let source = message.sourceID, try position(of: source) != nil else {
@@ -87,6 +91,13 @@ final class History {
                 "INSERT INTO message_context(message_id, excerpt, request_id) SELECT ?, ?, ? WHERE changes() = 1",
                 [.text(message.id), message.quote.map(Value.text) ?? .null, message.requestID.map(Value.text) ?? .null]
             ) { _ in }
+            if let suggestion = message.suggestion, message.role == "assistant", message.requestID != nil {
+                let data = try JSONEncoder().encode(suggestion)
+                _ = try query(
+                    "INSERT INTO schedule_suggestion(answer_id, suggestion) SELECT ?, ? WHERE changes() = 1",
+                    [.text(message.id), .text(String(decoding: data, as: UTF8.self))]
+                ) { _ in }
+            }
         }
     }
 
@@ -245,15 +256,20 @@ final class History {
 
     private func messages(_ clause: String, _ values: [Value]) throws -> [Message] {
         try query("""
-            SELECT id, date, role, text, source, message_context.excerpt, message_context.request_id
+            SELECT id, date, role, text, source, message_context.excerpt, message_context.request_id,
+                   schedule_suggestion.suggestion
             FROM conversation_message LEFT JOIN message_context ON message_context.message_id = id
+            LEFT JOIN schedule_suggestion ON schedule_suggestion.answer_id = id
             """ + " " + clause, values) { row in
             Message(
                 id: Self.string(row, 0) ?? "",
                 date: Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
                 role: Self.string(row, 2) ?? "",
                 text: Self.string(row, 3) ?? "",
-                sourceID: Self.string(row, 4), quote: Self.string(row, 5), requestID: Self.string(row, 6)
+                sourceID: Self.string(row, 4), quote: Self.string(row, 5), requestID: Self.string(row, 6),
+                suggestion: Self.string(row, 7).flatMap {
+                    try? JSONDecoder().decode(ScheduleSuggestion.self, from: Data($0.utf8))
+                }
             )
         }
     }

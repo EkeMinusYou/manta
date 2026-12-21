@@ -133,6 +133,18 @@ extension Preview {
                store, "desk-work", 500, 525)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
                "desk-editor", 560, 552)
+    let source = try store.record(mina.id, "user", "毎週金曜9時にリリース件数と翌週の確認事項をまとめて。")
+    let proposal = ScheduleSuggestion.Proposal(
+      name: reassigned.name, prompt: reassigned.prompt,
+      start: ScheduleSuggestion.localTime(in: .current).string(from: reassigned.startsAt), recurrence: "weekly")
+    if let suggestion = ScheduleSuggestion(proposal) {
+      let reply = try store.record(mina.id, "assistant", "毎週金曜の9時に週報を作る予約案を用意しました。担当と日時を確認してください。",
+                                   requestID: source, suggestion: suggestion)
+      try screen("proposal", .conversation, botID: mina.id)
+      reassigned.source = ScheduleSource(conversation: mina.id, message: reply)
+      store.saveSchedule(reassigned)
+      try screen("confirmed", .conversation, botID: mina.id)
+    }
     var large = DisplayPreferences()
     large.uiScale = 120
     large.sidebarWidth = 200

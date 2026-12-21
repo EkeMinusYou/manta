@@ -215,6 +215,11 @@ struct ScheduleOwner: View {
         DeskNote("担当なし。実行するには Bot を選んでください。", warning: true)
         Button("担当を選ぶ") { store.editSchedule(entry) }.buttonStyle(.manta(.secondary))
       }
+      if let source = entry.source {
+        Button("元の会話を読む") {
+          store.showMessage(in: source.conversation, id: source.message)
+        }.buttonStyle(.manta(.link))
+      }
       DeskLabel("作業先")
       Text(entry.project?.path ?? "Bot の会話").textSelection(.enabled).lineSpacing(4)
       Hairline()
