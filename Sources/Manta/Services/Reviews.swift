@@ -1,7 +1,10 @@
 import Foundation
 
 extension ServiceClient {
-  private struct User: Decodable { let login: String }
+  private struct User: Decodable {
+    let login: String
+    let id: Int64?
+  }
   private struct PullMarker: Decodable {}
   private struct Pull: Decodable {
     let number: Int
@@ -28,13 +31,49 @@ extension ServiceClient {
     let items: [Pull]
   }
 
+  private struct Installations: Decodable {
+    struct Installation: Decodable {
+      struct Permissions: Decodable { let pull_requests: String? }
+      let permissions: Permissions?
+      let suspended_at: String?
+      var readable: Bool {
+        suspended_at == nil && ["read", "write"].contains(permissions?.pull_requests ?? "")
+      }
+    }
+    let total_count: Int
+    let installations: [Installation]
+  }
+
+  private func checkInstallation() async throws -> String? {
+    let (page, _): (Installations, _) = try await get("user/installations", query: ["per_page": "100"])
+    guard page.total_count > 0 else {
+      throw ServiceFailure(message: "GitHub App が未インストールです。「Install App」で確認先を選び、再確認してください。")
+    }
+    let readable = page.installations.filter(\.readable).count
+    if readable == 0 && page.total_count <= page.installations.count {
+      throw ServiceFailure(message: "GitHub App の停止状態と「Pull requests」の読み取り権限を確認してください。")
+    }
+    return readable < page.total_count ? "すべてのインストール先で GitHub App の読み取り権限を確認できませんでした。" : nil
+  }
+
   func reviews() async throws -> ServiceSnapshot {
     let (me, _): (User, _) = try await get("user")
     guard !me.login.isEmpty else { throw ServiceFailure(message: "ユーザーを確認できませんでした。") }
-    if connection.searchesGitHubAccount { return try await accountReviews(me) }
+    var warning: String?
+    if let expected = connection.gitHubAccount {
+      guard expected.matches(me.login), expected.id == me.id else {
+        throw GitHubAccount.mismatch
+      }
+      warning = try await checkInstallation()
+    }
+    if connection.searchesGitHubAccount {
+      var snapshot = try await accountReviews(me)
+      snapshot.warning = snapshot.warning ?? warning
+      return snapshot
+    }
     let github = connection.kind == .github
     let limit = github ? 100 : 30
-    var result = ServiceSnapshot(checkedAt: now, account: me.login)
+    var result = ServiceSnapshot(checkedAt: now, account: me.login, warning: warning)
     let iso = ISO8601DateFormatter()
     var seen = Set<String>()
     for repo in connection.scopes {
@@ -76,10 +115,11 @@ extension ServiceClient {
     var seen = Set<String>()
     var received = 0
     var missingOrganizations = false
+    let type = connection.gitHubAccount == nil ? "is:pr" : "is:pull-request"
     // GitHub's issue search returns at most 1,000 hits. The user-only qualifier excludes team reviews.
     for page in 1...10 {
       let (batch, response): (SearchPage, _) = try await get("search/issues", query: [
-        "q": "is:pr is:open user-review-requested:@me", "sort": "updated", "order": "desc",
+        "q": "\(type) is:open user-review-requested:@me", "sort": "updated", "order": "desc",
         "per_page": "100", "page": String(page)
       ])
       if response.value(forHTTPHeaderField: "X-GitHub-SSO")?.hasPrefix("partial-results") == true {
@@ -111,7 +151,7 @@ extension ServiceClient {
       }
     }
     if missingOrganizations {
-      result.warning = "一部の組織の依頼を取得できません。GitHub でトークンの SSO 承認を確認してください。"
+      result.warning = "一部の組織の依頼を取得できません。GitHub で組織の SSO 承認を確認してください。"
     }
     return result
   }

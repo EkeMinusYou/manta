@@ -9,15 +9,25 @@ final class ServiceHub: ObservableObject {
   @Published var error: String?
   private let file: URL
   private let transport: ServiceTransport
+  let gitHub: GitHubOAuth
+  let gitHubApp: GitHubAppRegistration?
+  private let credentials: ServiceCredentialStore
+  private var renewing = Set<UUID>()
+  private var pendingWrites = Set<UUID>()
   private var readable = true
   private var tokens = [UUID: String]()
   private var tasks = [UUID: Task<Void, Never>]()
   private var nextCheck = [UUID: Date]()
   private var revisions = [UUID: UUID]()
 
-  init(home: URL, transport: @escaping ServiceTransport = ServiceClient.live) {
+  init(home: URL, credentials: ServiceCredentialStore = .keychain,
+       gitHubApp: GitHubAppRegistration? = .bundled,
+       transport: @escaping ServiceTransport = ServiceClient.live) {
     file = home.appendingPathComponent("services.json")
     self.transport = transport
+    self.gitHub = GitHubOAuth(transport: transport)
+    self.gitHubApp = gitHubApp
+    self.credentials = credentials
     do {
       let data = try Data(contentsOf: file)
       var saved = try JSONDecoder().decode(ServicePreferences.self, from: data)
@@ -107,7 +117,13 @@ final class ServiceHub: ObservableObject {
   }
 
   func hasLogin(_ connection: ServiceConnection) -> Bool {
-    tokens[connection.id] != nil || connection.keepLogin
+    tokens[connection.id] != nil || connections.contains { $0.id == connection.id && $0.keepLogin }
+  }
+
+  var gitHubClientID: String? {
+    if let gitHubApp { return gitHubApp.clientID }
+    let ids = Set(connections.compactMap { $0.gitHubAccount?.clientID })
+    return ids.count == 1 ? ids.first : nil
   }
 
   private func persist(_ next: ServicePreferences) throws {
@@ -120,17 +136,34 @@ final class ServiceHub: ObservableObject {
   }
 
   @discardableResult
-  func configure(_ input: ServiceConnection, token: String) throws -> ServiceConnection {
+  func configure(_ input: ServiceConnection, token: String, grant: GitHubGrant? = nil) throws -> ServiceConnection {
     guard readable else { throw MantaError("サービス設定を読み込めません。") }
     let value = try input.validated()
+    guard !renewing.contains(value.id) else {
+      throw MantaError("GitHub の認証情報を更新しています。少し待ってから保存してください。")
+    }
     let prior = connections.first { $0.id == value.id }
     if let prior, prior.identity != value.identity {
       throw MantaError("接続先を変更するときは別の接続を追加してください。")
     }
     let supplied = token.trimmingCharacters(in: .whitespacesAndNewlines)
-    var login = supplied.isEmpty ? tokens[value.id] : supplied
-    if login == nil, let prior, prior.keepLogin { login = try ServiceLogin.read(prior) }
-    guard let login, !login.isEmpty else { throw MantaError("認証情報を入力してください。") }
+    let login: String
+    if let grant {
+      guard supplied.isEmpty, value.gitHubAccount == grant.account else { throw GitHubAccount.mismatch }
+      login = try grant.stored()
+    } else if !supplied.isEmpty {
+      guard value.gitHubAccount == nil else { throw MantaError("OAuth とトークンは同時に使用できません。") }
+      login = supplied
+    } else {
+      guard let prior, prior.gitHubAccount == value.gitHubAccount else {
+        throw MantaError(value.gitHubAccount == nil ? "認証情報を入力してください。" : "GitHub でログインしてください。")
+      }
+      if let current = tokens[value.id] { login = current }
+      else if prior.keepLogin { login = try credentials.read(prior) }
+      else { throw MantaError(value.gitHubAccount == nil ? "認証情報を入力してください。" : "GitHub でログインしてください。") }
+    }
+    guard !login.isEmpty else { throw MantaError("認証情報を入力してください。") }
+    if let account = value.gitHubAccount { _ = try GitHubGrant.load(login, for: account) }
     var next = preferences
     if let index = next.connections.firstIndex(where: { $0.id == value.id }) {
       next.connections[index] = value
@@ -141,16 +174,18 @@ final class ServiceHub: ObservableObject {
       let allowed = Set(value.scopes)
       next.watching = next.watching.filter { $0.connectionID != value.id || allowed.contains($0.channel) }
     }
-    if value.keepLogin { try ServiceLogin.store(login, for: value) }
+    // Persist public metadata first so a failed write never replaces a working secret.
+    let previous = preferences
+    try persist(next)
     do {
-      try persist(next)
+      if value.keepLogin { try credentials.store(login, value) }
+      else if let prior, prior.keepLogin { try credentials.remove(prior) }
     } catch {
-      if value.keepLogin && prior?.keepLogin != true { try? ServiceLogin.remove(value) }
+      try persist(previous)
       throw error
     }
     reset(value.id)
     tokens[value.id] = login
-    if let prior, prior.keepLogin && !value.keepLogin { try ServiceLogin.remove(prior) }
     error = nil
     return value
   }
@@ -162,8 +197,12 @@ final class ServiceHub: ObservableObject {
     next.connections.removeAll { $0.id == id }
     next.dismissed = next.dismissed.filter { !$0.hasPrefix(id.uuidString + "/") }
     next.watching = next.watching.filter { $0.connectionID != id }
-    if current.keepLogin { try ServiceLogin.remove(current) }
+    let previous = preferences
     try persist(next)
+    if current.keepLogin {
+      do { try credentials.remove(current) }
+      catch { try persist(previous); throw error }
+    }
     reset(id)
     error = nil
   }
@@ -173,6 +212,7 @@ final class ServiceHub: ObservableObject {
     tasks[id] = nil
     revisions[id] = nil
     tokens[id] = nil
+    pendingWrites.remove(id)
     nextCheck[id] = nil
     loading.remove(id)
     snapshots[id] = nil
@@ -195,6 +235,36 @@ final class ServiceHub: ObservableObject {
     do { try persist(next) } catch { self.error = error.localizedDescription }
   }
 
+  private func bearer(for connection: ServiceConnection, revision: UUID, at now: Date) async throws -> String {
+    let key = connection.id
+    let login: String
+    if let token = tokens[key] { login = token }
+    else if connection.keepLogin {
+      login = try await Task.detached { [credentials] in try credentials.read(connection) }.value
+    } else if connection.gitHubAccount != nil {
+      throw ServiceFailure(message: "接続を編集して GitHub にログインしてください。")
+    } else {
+      throw ServiceFailure(message: "接続を編集して今回の認証情報を入力してください。")
+    }
+    guard let account = connection.gitHubAccount else { return login }
+    try Task.checkCancellation()
+    var grant = try GitHubGrant.load(login, for: account)
+    if try grant.needsRefresh(at: now) {
+      renewing.insert(key)
+      defer { renewing.remove(key) }
+      grant = try await gitHub.renew(grant)
+      guard revisions[key] == revision, !Task.isCancelled else { throw CancellationError() }
+      // GitHub invalidates the previous refresh token. Retain the replacement even if Keychain is locked.
+      tokens[key] = try grant.stored()
+      if connection.keepLogin { pendingWrites.insert(key) }
+    }
+    if pendingWrites.contains(key), let updated = tokens[key] {
+      try credentials.store(updated, connection)
+      pendingWrites.remove(key)
+    }
+    return grant.access
+  }
+
   func refresh(_ id: UUID? = nil, force: Bool = true, now: Date = Date()) {
     for connection in connections where id == nil || id == connection.id {
       let key = connection.id
@@ -203,19 +273,12 @@ final class ServiceHub: ObservableObject {
       let revision = UUID()
       revisions[key] = revision
       loading.insert(key)
-      let sessionToken = tokens[key]
       let prior = snapshots[key] ?? ServiceSnapshot()
       let watching = preferences.watching
       tasks[key] = Task { [weak self, transport] in
         let fresh: ServiceSnapshot
         do {
-          let token: String
-          if let sessionToken { token = sessionToken }
-          else if connection.keepLogin {
-            token = try await Task.detached { try ServiceLogin.read(connection) }.value
-          } else {
-            throw ServiceFailure(message: "接続を編集して今回の認証情報を入力してください。")
-          }
+          guard let token = try await self?.bearer(for: connection, revision: revision, at: now) else { return }
           let client = try ServiceClient(connection: connection, token: token, transport: transport, now: now)
           fresh = try await client.fetch(watching: watching)
         } catch {

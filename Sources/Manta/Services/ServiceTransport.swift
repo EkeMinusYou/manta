@@ -90,8 +90,10 @@ struct ServiceClient {
     let exhausted = github && response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
     switch response.statusCode {
     case 200..<300: break
+    case 401 where connection.gitHubAccount != nil:
+      throw ServiceFailure(message: "GitHub の認証が切れました。接続を編集してログインし直してください。")
     case 403 where github && response.value(forHTTPHeaderField: "X-GitHub-SSO") != nil:
-      throw ServiceFailure(message: "GitHub でトークンの SSO 承認を確認してください。")
+      throw ServiceFailure(message: "GitHub で組織の SSO 承認を確認してください。")
     case 429,
          403 where github && (exhausted || retry != nil):
       let reset = exhausted ? response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) : nil

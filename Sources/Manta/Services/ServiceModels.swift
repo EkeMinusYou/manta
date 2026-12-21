@@ -39,6 +39,8 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
   var keepLogin = false
   // Missing in 0.7.0. An empty or missing repository list must never broaden an existing connection.
   var allGitHubRepositories: Bool?
+  // Only public identifiers are part of the connection. Older connections use manual tokens.
+  var gitHubAccount: GitHubAccount?
 
   static func draft(for kind: ServiceKind) -> Self {
     switch kind {
@@ -83,6 +85,11 @@ struct ServiceConnection: Identifiable, Codable, Equatable {
     value.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     value.server = kind == .gitea ? server.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     guard !value.name.isEmpty else { throw MantaError("接続の表示名を入力してください。") }
+    if let account = gitHubAccount {
+      guard kind == .github, account.valid else {
+        throw MantaError("GitHub の接続方法とアカウントを確認してください。")
+      }
+    }
     guard value.serviceRoot != nil else { throw MantaError("Gitea の HTTPS アドレスを確認してください。") }
     var seen = Set<String>()
     value.scopes = scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
