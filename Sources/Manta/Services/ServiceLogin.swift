@@ -7,25 +7,34 @@ struct ServiceCredentialStore: Sendable {
   let store: @Sendable (String, ServiceConnection) throws -> Void
   let remove: @Sendable (ServiceConnection) throws -> Void
 
-  static let keychain = Self(
-    read: { try ServiceLogin.read($0) }, store: { try ServiceLogin.store($0, for: $1) },
-    remove: { try ServiceLogin.remove($0) })
+  static func keychain(scope: String?) -> Self {
+    let login = ServiceLogin(scope: scope)
+    return Self(read: { try login.read($0) }, store: { try login.store($0, for: $1) },
+                remove: { try login.remove($0) })
+  }
 }
 
 // These items are opt-in. An unavailable keychain must never interrupt a background refresh.
-enum ServiceLogin {
-  private static func query(_ connection: ServiceConnection) -> [CFString: Any] {
+struct ServiceLogin: Sendable {
+  let serviceName: String
+
+  init(scope: String?) {
+    let legacy = "com.ekeminusyou.manta.services"
+    serviceName = scope.map { legacy + ".profile." + $0 } ?? legacy
+  }
+
+  private func query(_ connection: ServiceConnection) -> [CFString: Any] {
     let context = LAContext()
     context.interactionNotAllowed = true
     return [
       kSecClass: kSecClassGenericPassword,
-      kSecAttrService: "com.ekeminusyou.manta.services",
+      kSecAttrService: serviceName,
       kSecAttrAccount: connection.identity,
       kSecUseAuthenticationContext: context,
     ]
   }
 
-  static func read(_ connection: ServiceConnection) throws -> String {
+  func read(_ connection: ServiceConnection) throws -> String {
     var search = query(connection)
     search[kSecReturnData] = true
     var value: CFTypeRef?
@@ -39,7 +48,7 @@ enum ServiceLogin {
     return text
   }
 
-  static func store(_ token: String, for connection: ServiceConnection) throws {
+  func store(_ token: String, for connection: ServiceConnection) throws {
     var attributes = query(connection)
     let data = Data(token.utf8)
     var status = SecItemUpdate(attributes as CFDictionary, [kSecValueData: data] as CFDictionary)
@@ -53,7 +62,7 @@ enum ServiceLogin {
     }
   }
 
-  static func remove(_ connection: ServiceConnection) throws {
+  func remove(_ connection: ServiceConnection) throws {
     let status = SecItemDelete(query(connection) as CFDictionary)
     if status != errSecSuccess && status != errSecItemNotFound {
       throw ServiceFailure(message: "保存した認証情報をキーチェーンから削除できませんでした。")

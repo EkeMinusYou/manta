@@ -20,14 +20,14 @@ final class ServiceHub: ObservableObject {
   private var nextCheck = [UUID: Date]()
   private var revisions = [UUID: UUID]()
 
-  init(home: URL, credentials: ServiceCredentialStore = .keychain,
+  init(home: URL, keychainScope: String? = nil, credentials: ServiceCredentialStore? = nil,
        gitHubApp: GitHubAppRegistration? = .bundled,
        transport: @escaping ServiceTransport = ServiceClient.live) {
     file = home.appendingPathComponent("services.json")
     self.transport = transport
     self.gitHub = GitHubOAuth(transport: transport)
     self.gitHubApp = gitHubApp
-    self.credentials = credentials
+    self.credentials = credentials ?? .keychain(scope: keychainScope)
     do {
       let data = try Data(contentsOf: file)
       var saved = try JSONDecoder().decode(ServicePreferences.self, from: data)
