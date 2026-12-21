@@ -15,6 +15,7 @@ extension Preview {
     try render(ChatSetup(choice: Choice()), store, "desk-first-login", 518, 343)
     try screen("no-chat", .chat)
     try screen("no-services", .services)
+    try screen("no-reviews", .reviews)
     try screen("no-requests", .requests)
     let personal = Account(provider: .codex, name: "personal")
     let work = Account(provider: .claude, name: "work")
@@ -37,13 +38,17 @@ extension Preview {
     func time(_ hour: Int, _ minute: Int = 0) -> Date {
       day.addingTimeInterval(Double(hour * 3600 + minute * 60))
     }
-    let github = ServiceConnection(kind: .github, name: "開発チーム", scopes: ["team/web", "team/docs"])
+    var github = ServiceConnection.draft(for: .github)
+    github.name = "開発チーム"
+    var selectedRepos = github
+    selectedRepos.allGitHubRepositories = false
+    selectedRepos.scopes = ["team/web", "team/docs"]
     let gitea = ServiceConnection(kind: .gitea, name: "社内サーバー", server: "https://git.example.org",
                                   scopes: ["team/api"])
     let calendar = ServiceConnection(kind: .calendar, name: "仕事用", scopes: ["primary"])
     let slack = ServiceConnection(kind: .slack, name: "社内", scopes: ["C012345678"])
     let pull = "https://github.com/team/web/pull/482"
-    let review = InboxItem(id: "review", connectionID: github.id, kind: .review, scope: "web #482",
+    let review = InboxItem(id: "review", connectionID: github.id, kind: .review, scope: "team/web #482",
                            title: "ログインのエラー表示", detail: "高橋", date: time(9,12),
                            url: URL(string: pull), references: [pull])
     let meeting = InboxItem(id: "meeting", connectionID: calendar.id, kind: .event, scope: "仕事用",
@@ -123,12 +128,19 @@ extension Preview {
     try screen("mention", .external(question.id))
     try screen("replies", .replies)
     try screen("waiting", .waiting)
+    var personalGitHub = github
+    personalGitHub.name = "GitHub"
+    store.services.preview([personalGitHub, gitea, calendar, slack], items, at: now,
+                           warnings: [github.id: "一部の組織の依頼を取得できません。GitHub でトークンの SSO 承認を確認してください。"])
+    try screen("github-partial", .reviews)
     store.services.preview([github, gitea, calendar, slack], items, at: now.addingTimeInterval(-600),
                            warnings: [slack.id: "通信できませんでした。接続を確認して再試行してください。"])
     try screen("stale", .replies)
     store.services.preview([github, gitea, calendar, slack], items, at: now)
     try render(ShareReference(item: review, event: meeting), store, "desk-share", 510, 535)
     try render(ConnectionEditor(value: gitea), store, "desk-connection", 560, 500)
+    try render(ConnectionEditor(value: github), store, "desk-github", 560, 452)
+    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected", 560, 500)
     try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 462)
     try render(WorkRequest(request: "API のテストを追加", selected: [web.id, api.id], chosen: dev.id),
                store, "desk-work", 500, 525)
@@ -152,6 +164,8 @@ extension Preview {
     store.setAppearance(large)
     store.settingsPage = .accounts
     try render(SettingsView(), store, "desk-accounts-compact", 860, 600, dark: true)
+    try render(ConnectionEditor(value: github), store, "desk-github-large", 560, 510, dark: true)
+    try render(ConnectionEditor(value: selectedRepos), store, "desk-github-selected-large", 560, 560, dark: true)
     try screen("large", .today)
     try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
                store, "desk-share-large", 510, 554)

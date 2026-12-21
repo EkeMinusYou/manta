@@ -17,7 +17,7 @@ struct ConnectionsView: View {
             Label(kind.rawValue, systemImage: kind.icon).font(display.ui(17, .semibold))
             Spacer()
             Button {
-              editing = ServiceConnection(kind: kind, scopes: kind == .calendar ? ["primary"] : [])
+              editing = .draft(for: kind)
             } label: {
               Label("接続を追加", systemImage: "plus")
             }.buttonStyle(.manta(.link))
@@ -61,7 +61,7 @@ struct ConnectionsView: View {
         Button("解除…") { removal = connection }.buttonStyle(.manta(.plain))
       }
       let account = state?.account == connection.name ? "" : state?.account ?? ""
-      let info = [account, connection.server, connection.scopes.joined(separator: "、")]
+      let info = [account, connection.server, connection.scopeSummary]
       DeskNote(info.filter { !$0.isEmpty }.joined(separator: " · "))
       if let warning = state?.warning {
         DeskNote(warning, warning: true)
@@ -77,7 +77,8 @@ struct ConnectionsView: View {
 extension ServiceKind {
   var explanation: String {
     switch self {
-    case .github, .gitea: "指定したリポジトリで自分宛てに届いたレビュー依頼を確認します。"
+    case .github: "自分に直接届いたレビュー依頼を確認します。"
+    case .gitea: "指定したリポジトリで自分宛てに届いたレビュー依頼を確認します。"
     case .calendar: "今日から7日分の予定を表示します。辞退・取り消しは除きます。"
     case .slack: "直近7日間の投稿とその返信から、未返信のメンションと返事待ちの投稿を確認します。"
     }
@@ -104,7 +105,7 @@ struct ConnectionEditor: View {
   private var existing: Bool { hub.connections.contains { $0.id == value.id } }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 15) {
+    VStack(alignment: .leading, spacing: value.kind == .github ? 12 : 15) {
       DeskTitle(value.kind.rawValue + " の接続")
       DeskNote(value.kind.explanation)
       SettingsLine(title: "接続の表示名") {
@@ -116,13 +117,25 @@ struct ConnectionEditor: View {
             .disabled(existing)
         }
       }
-      SettingsLine(title: value.kind.scopeLabel) {
-        TextField(value.kind.example, text: Binding(
-          get: { value.scopes.joined(separator: ",") },
-          set: { value.scopes = $0.replacingOccurrences(of: "、", with: ",").components(separatedBy: ",") }
-        )).modifier(MantaField())
+      if value.kind == .github {
+        SettingsLine(title: "確認範囲") {
+          Segments(label: "確認範囲", selection: Binding(
+            get: { value.searchesGitHubAccount },
+            set: { value.allGitHubRepositories = $0; problem = nil }
+          ), items: [(true, "アカウント全体"), (false, "個別に指定")])
+        }
       }
-      DeskNote(existing && value.kind == .slack ? "対象から外したチャンネルの追跡も解除されます。" : "複数ある場合はカンマで区切ります。")
+      if value.searchesGitHubAccount {
+        DeskNote("トークンで検索できるすべてのリポジトリが対象です。")
+      } else {
+        SettingsLine(title: value.kind.scopeLabel) {
+          TextField(value.kind.example, text: Binding(
+            get: { value.scopes.joined(separator: ",") },
+            set: { value.scopes = $0.replacingOccurrences(of: "、", with: ",").components(separatedBy: ",") }
+          )).modifier(MantaField()).accessibilityLabel(value.kind.scopeLabel)
+        }
+        DeskNote(existing && value.kind == .slack ? "対象から外したチャンネルの追跡も解除されます。" : "複数ある場合はカンマで区切ります。")
+      }
       Hairline()
       DeskNote(value.kind.loginHint)
       SecureField(existing && hub.hasLogin(value) ? "変更する場合だけ入力" : "認証情報を入力", text: $token)

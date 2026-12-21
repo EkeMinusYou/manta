@@ -15,7 +15,7 @@ struct InboxView: View {
       if sources.isEmpty {
         DeskTitle(store.page == .reviews ? "レビュー依頼を確認する" : "Slack の投稿を確認する")
         DeskNote(store.page == .reviews
-                 ? "GitHub または Gitea のリポジトリを選ぶと、あなたがレビューを依頼された PR がここに並びます。"
+                 ? "GitHub または Gitea を連携すると、自分宛てのレビュー依頼がここに並びます。GitHub はアカウント全体から探せます。"
                  : ServiceKind.slack.explanation)
         Button("サービスを連携") { store.navigate(.services) }.buttonStyle(.manta(.secondary))
       } else if store.page == .reviews {
@@ -66,7 +66,7 @@ struct InboxRow: View {
 
   var body: some View {
     let connection = hub.connections.first { $0.id == item.connectionID }
-    let name = connection.map { $0.kind.rawValue + " · " + $0.name } ?? ""
+    let name = connection.map { hub.sourceTitle($0) } ?? ""
     let tracked = item.thread.map(hub.preferences.watching.contains) == true
     let stamp = item.allDay ? item.date.workDay + " 終日" : item.date.workTimestamp
     DeskRow(symbol: connection?.kind.icon ?? "doc", title: item.title,
@@ -92,7 +92,7 @@ struct InboxDetails: View {
         DeskTitle(item.kind == .mention ? "あなた宛ての投稿" :
                     item.kind == .sent ? "自分の投稿" : item.title, size: 23)
         let scope = item.scope == connection.name ? "" : item.scope
-        DeskNote([connection.kind.rawValue, connection.name, scope].filter { !$0.isEmpty }.joined(separator: "　·　"))
+        DeskNote([hub.sourceTitle(connection), scope].filter { !$0.isEmpty }.joined(separator: "　·　"))
         if item.kind == .event, let end = item.end {
           let sameDay = Calendar.current.isDate(item.date, inSameDayAs: end)
           let lastDay = end.addingTimeInterval(-1)

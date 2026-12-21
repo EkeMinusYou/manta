@@ -95,6 +95,8 @@ desk-confirmed|n56c1c8c2241848c580831e447e10e329|会話から予約を開く
 desk-schedule|n09c9a3f3ab884e9280bbfae753440889|予約の詳細
 desk-profile|nda9b495073c34c2cb35ec4504566bb59|Bot の担当と記憶
 desk-services|nffc31c0cd586429cae1d779f5aac31bb|サービス連携
+desk-github|n55edeca52c3b48cea23958a1f908b807|GitHub のアカウント全体
+desk-github-selected|n12942288766b447c92fabb141e152384|GitHub のリポジトリ指定
 desk-review|n96827324b17b4f458f11cef09a9355d9|レビューと関連する仕事
 desk-gitea|nea72a6f5253d46d5a69dd1b000ea1e79|Gitea のレビュー
 desk-meeting|nefe08f3536114a93afd2e8ee25f65f66|予定の詳細
