@@ -102,27 +102,36 @@ final class AgentRun: @unchecked Sendable {
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        var environment = Self.environment(account, home: home)
         let command = account.provider.command
         guard let executable = executable ?? Workspace.executable(account.provider) else {
             throw AgentFailure(message: "\(command) が見つかりません。CLI をインストールしてください。")
+        }
+        var environment = Self.environment(account, home: home)
+        if account.provider != .codex {
+            try account.link?.configure(account.provider, executable: executable, environment: &environment)
         }
 
         var arguments: [String]
         switch account.provider {
         case .codex:
-            arguments = ["-c", "cli_auth_credentials_store=\"file\"", "app-server"]
+            arguments = CodexAuthentication.arguments(linked: account.link != nil)
         case .claude:
             arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
                          "--verbose", "--include-partial-messages", "--permission-prompts", "host"]
+            if account.link != nil { arguments += ["--setting-sources", "user"] }
             if choice.mode.isEmpty { arguments += ["--permission-mode", "manual"] }
             else if choice.mode == "bypassPermissions" { arguments += ["--dangerously-skip-permissions"] }
             else { arguments += ["--permission-mode", choice.mode] }
             if !choice.model.isEmpty { arguments += ["--model", choice.model] }
             if let session { arguments += ["--resume", session] }
         case .agy:
-            try Workspace.requireAgyKeychain(home: directory)
             arguments = ["acp"]
+            if account.link != nil {
+                arguments += ["--gemini-dir", directory.appendingPathComponent(".gemini").path,
+                              "--app-data-dir", "antigravity-cli"]
+            } else {
+                try Workspace.requireAgyKeychain(home: directory)
+            }
         case .go:
             let model = try GoModel.resolve(choice.model)
             var config: WireObject = [
@@ -160,7 +169,8 @@ final class AgentRun: @unchecked Sendable {
         do {
             switch account.provider {
             case .codex:
-                try CodexTurn(wire: connection, emit: event)
+                let authentication = account.link.map { CodexAuthentication(source: $0.codexTokens) }
+                try CodexTurn(wire: connection, authentication: authentication, emit: event)
                     .run(cwd: cwd, choice: choice, session: session, prompt: prompt, images: promptImages)
             case .claude:
                 try ClaudeTurn(wire: connection, emit: event).run(prompt: prompt, images: promptImages)
@@ -170,6 +180,9 @@ final class AgentRun: @unchecked Sendable {
             }
         } catch {
             if state.withLock({ cancellationRequested }) { throw CancellationError() }
+            if account.provider == .codex, account.link != nil, !(error is CodexAuthentication.Failure) {
+                throw AgentFailure(message: "連携アカウントで Codex の実行を完了できませんでした。")
+            }
             throw error
         }
         if state.withLock({ cancellationRequested }) { throw CancellationError() }

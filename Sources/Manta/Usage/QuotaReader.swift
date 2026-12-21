@@ -4,10 +4,16 @@ import Foundation
 enum QuotaReader {
   static func read(_ account: Account, home: URL, executable: URL) throws -> UsageReading {
     guard account.provider != .claude else { return UsageReading() }
+    if account.provider == .go, account.link != nil {
+      throw MantaError("OpenCode Go の API キー連携では使用枠を取得できません。")
+    }
     let directory = try accountDirectory(account, home: home)
     var environment = AgentRun.environment(account, home: home)
     environment["HOME"] = directory.path
     environment["SSH_AUTH_SOCK"] = nil
+    if account.provider != .codex {
+      try account.link?.configure(account.provider, executable: executable, environment: &environment)
+    }
 
     func command(_ arguments: [String]) -> Process {
       let process = Process()
@@ -21,20 +27,20 @@ enum QuotaReader {
 
     switch account.provider {
     case .codex:
-      let process = command(["-c", "cli_auth_credentials_store=\"file\"", "app-server"])
+      let authentication = account.link.map { CodexAuthentication(source: $0.codexTokens) }
+      let process = command(CodexAuthentication.arguments(linked: authentication != nil))
       let wire = AgentWire(process: process)
       defer { wire.close() }
       do {
         return try withProcess(process) { _ in
-          _ = try wire.rpc(
-            "initialize",
-            [
-              "clientInfo": ["name": "manta", "title": "Manta", "version": "0.1.0"]
-            ], jsonRPC: false, timeout: 5)
-          try wire.write(["method": "initialized"])
+          try CodexAuthentication.initialize(wire, authentication: authentication, timeout: 5)
           return UsageReading.codex(
-            try wire.rpc("account/rateLimits/read", [:], jsonRPC: false, timeout: 15))
+            try wire.rpc("account/rateLimits/read", [:], jsonRPC: false, timeout: 15) { message in
+              _ = try authentication?.receive(message, wire: wire)
+            })
         }
+      } catch let error as CodexAuthentication.Failure {
+        throw error
       } catch {
         throw MantaError("Codex の使用量を取得できませんでした。")
       }

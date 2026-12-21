@@ -26,8 +26,9 @@ enum Provider: String, Codable, CaseIterable, Identifiable {
 struct Account: Codable, Identifiable, Hashable {
   var provider: Provider
   var name: String
+  var link: CLILink? = nil
   var id: String { provider.rawValue + "/" + name }
-  var label: String { provider.title + " · " + name }
+  var label: String { provider.title + " · " + (link?.label ?? name) }
 }
 struct Choice: Codable, Hashable {
   var accountID = ""

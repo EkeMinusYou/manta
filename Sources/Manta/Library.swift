@@ -43,7 +43,7 @@ struct Library: Codable {
     if FileManager.default.fileExists(atPath: url.path) {
       library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: url))
       guard library.bots.allSatisfy({ valid($0.id) || $0.id == Self.initialBotID }),
-        library.accounts.allSatisfy({ valid($0.name) })
+        library.accounts.allSatisfy({ valid($0.name) && ($0.link == nil || $0.link?.provider == $0.provider) })
       else {
         throw MantaError("設定に不正な識別子があります。")
       }

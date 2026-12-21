@@ -2,22 +2,21 @@ import Foundation
 
 final class CodexTurn {
     private let wire: AgentWire
+    private let authentication: CodexAuthentication?
     private let emit: (AgentEvent) -> Void
     private var threadID = ""
     private var turnID: String?
     private var completion: WireObject?
     private var streamedItems: Set<String> = []
 
-    init(wire: AgentWire, emit: @escaping (AgentEvent) -> Void) {
+    init(wire: AgentWire, authentication: CodexAuthentication? = nil, emit: @escaping (AgentEvent) -> Void) {
         self.wire = wire
+        self.authentication = authentication
         self.emit = emit
     }
 
     func run(cwd: URL, choice: Choice, session: String?, prompt: String, images: [PromptImage] = []) throws {
-        _ = try wire.rpc("initialize", [
-            "clientInfo": ["name": "manta", "title": "Manta", "version": "0.1.0"]
-        ], jsonRPC: false)
-        try wire.write(["method": "initialized"])
+        try CodexAuthentication.initialize(wire, authentication: authentication)
         let sandbox = choice.mode.isEmpty ? "workspace-write" : choice.mode
         var params: WireObject = [
             "cwd": cwd.path, "sandbox": sandbox, "approvalPolicy": sandbox == "danger-full-access" ? "never" : "on-request"
@@ -51,6 +50,7 @@ final class CodexTurn {
     }
 
     private func receive(_ message: WireObject) throws {
+        if try authentication?.receive(message, wire: wire) == true { return }
         let method = str(message["method"])
         let params = dict(message["params"])
         if let id = message["id"], !method.isEmpty {

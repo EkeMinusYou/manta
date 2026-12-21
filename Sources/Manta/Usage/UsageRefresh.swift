@@ -52,7 +52,7 @@ extension Store {
     let result = await Task.detached(priority: .utility) {
       [home] () -> Result<UsageReading, MantaError> in
       do {
-        if account.provider == .agy {
+        if account.provider == .agy && account.link == nil {
           try AgyKeychain.prepareForUsage(home: AgentRun.accountDirectory(account, home: home))
         }
         let reading = try read(account, home, binary)
