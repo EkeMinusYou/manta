@@ -3,7 +3,7 @@ import SwiftUI
 
 struct QuotableText: NSViewRepresentable {
   enum Style: Equatable {
-    case body, heading, code, plain, title
+    case body, heading, code, sent, title
   }
 
   @Environment(\.display) private var display
@@ -12,7 +12,8 @@ struct QuotableText: NSViewRepresentable {
   let text: String
   let style: Style
   var lineLimit: Int? = nil
-  let onQuote: (String) -> Void
+  var language = ""
+  let onQuote: ((String) -> Void)?
 
   func makeNSView(context: Context) -> QuoteTextView {
     QuoteTextView()
@@ -23,7 +24,12 @@ struct QuotableText: NSViewRepresentable {
     view.animatesOffer = !display.reduceEffects && !reduceMotion
     let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
     if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
-    view.update(text: text, style: style, display: display, lineLimit: lineLimit)
+    view.update(
+      text: text, style: style, display: display, lineLimit: lineLimit, language: language)
+  }
+
+  static func dismantleNSView(_ view: QuoteTextView, coordinator: ()) {
+    view.highlighting?.cancel()
   }
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: QuoteTextView, context: Context)
@@ -50,8 +56,18 @@ struct QuotableText: NSViewRepresentable {
       case .title: 0
       default: display.lineSpacing
       }
+    let ink = NSColor(style == .title ? .mantaInk : display.textColor)
+    if style == .code || (style == .sent && !text.contains("`")) {
+      return NSAttributedString(
+        string: text,
+        attributes: [
+          .font: style == .code ? mono : regular, .paragraphStyle: paragraph, .foregroundColor: ink,
+        ])
+    }
     let parsed: AttributedString
-    if style == .body || style == .heading {
+    if style == .sent {
+      parsed = literalTextWithInlineCode(text)
+    } else if style == .body || style == .heading {
       parsed =
         (try? AttributedString(
           markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -60,10 +76,9 @@ struct QuotableText: NSViewRepresentable {
       parsed = AttributedString(text)
     }
     let rendered = NSMutableAttributedString()
-    let ink = NSColor(style == .title ? .mantaInk : display.textColor)
     for run in parsed.runs {
       let intent = run.inlinePresentationIntent ?? []
-      var font = style == .code || intent.contains(.code) ? mono : regular
+      var font = intent.contains(.code) ? mono : regular
       if style == .title {
         font =
           customFont(display.appFont, size: size, traits: .boldFontMask)
@@ -77,6 +92,10 @@ struct QuotableText: NSViewRepresentable {
       var attributes: [NSAttributedString.Key: Any] = [
         .font: font, .paragraphStyle: paragraph, .foregroundColor: ink,
       ]
+      if intent.contains(.code) {
+        attributes[.foregroundColor] = NSColor(Color.pair(0xAB2853, 0xFF9FBC))
+        attributes[.backgroundColor] = InlineCodeLayoutManager.background
+      }
       if intent.contains(.strikethrough) {
         attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
       }
@@ -87,6 +106,28 @@ struct QuotableText: NSViewRepresentable {
         NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
     }
     return rendered
+  }
+
+  private static let inlineCode = try? NSRegularExpression(
+    pattern: #"(?<![\\`])`([^`\r\n]+)`(?!`)"#)
+
+  private static func literalTextWithInlineCode(_ text: String) -> AttributedString {
+    let original = text as NSString
+    var result = AttributedString()
+    var start = 0
+    inlineCode?.enumerateMatches(in: text, range: NSRange(location: 0, length: original.length)) {
+      match, _, _ in
+      guard let match else { return }
+      result.append(
+        AttributedString(
+          original.substring(with: NSRange(location: start, length: match.range.location - start))))
+      var code = AttributedString(original.substring(with: match.range(at: 1)))
+      code.inlinePresentationIntent = .code
+      result.append(code)
+      start = NSMaxRange(match.range)
+    }
+    result.append(AttributedString(original.substring(from: start)))
+    return result
   }
 
   private static func customFont(
@@ -112,20 +153,54 @@ struct QuotableText: NSViewRepresentable {
   }
 }
 
+private final class InlineCodeLayoutManager: NSLayoutManager {
+  static let background = NSColor(Color.pair(0xEFF1F3, 0x30383D))
+
+  override func fillBackgroundRectArray(
+    _ rects: UnsafePointer<NSRect>, count: Int, forCharacterRange range: NSRange, color: NSColor
+  ) {
+    guard color == Self.background, range.location < (textStorage?.length ?? 0) else {
+      super.fillBackgroundRectArray(rects, count: count, forCharacterRange: range, color: color)
+      return
+    }
+    color.setFill()
+    let font = textStorage?.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
+    for index in 0..<count {
+      var rect = rects[index].insetBy(dx: -2, dy: 0)
+      if let font { rect.size.height = min(rect.height, defaultLineHeight(for: font) + 4) }
+      NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
+    }
+  }
+}
+
 final class QuoteTextView: NSTextView, NSTextViewDelegate {
   private static let quoteTitle = "選択範囲を引用"
   private static let unconstrained: CGFloat = 1_000_000
   private let storage = NSTextStorage()
   private var source: String?
   private var style: QuotableText.Style?
+  private var language = ""
+  private var spans = [CodeSyntax.Span]()
+  private(set) var highlighting: Task<Void, Never>?
   private var display: DisplayPreferences?
   private var offerTask: Task<Void, Never>?
   private var offer: NSPopover?
-  var onQuote: (String) -> Void = { _ in }
+  var onQuote: ((String) -> Void)? {
+    didSet {
+      guard (oldValue == nil) != (onQuote == nil) else { return }
+      setAccessibilityCustomActions(
+        onQuote == nil
+          ? []
+          : [
+            NSAccessibilityCustomAction(
+              name: Self.quoteTitle, target: self, selector: #selector(quoteFromAccessibility))
+          ])
+    }
+  }
   var animatesOffer = true
 
   init() {
-    let manager = NSLayoutManager()
+    let manager = InlineCodeLayoutManager()
     let container = NSTextContainer(
       containerSize: NSSize(width: Self.unconstrained, height: Self.unconstrained))
     storage.addLayoutManager(manager)
@@ -142,36 +217,87 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
     drawsBackground = false
     isAutomaticLinkDetectionEnabled = false
     delegate = self
-    setAccessibilityCustomActions([
-      NSAccessibilityCustomAction(
-        name: Self.quoteTitle, target: self, selector: #selector(quoteFromAccessibility))
-    ])
   }
 
   required init?(coder: NSCoder) { nil }
 
-  func update(text: String, style: QuotableText.Style, display: DisplayPreferences, lineLimit: Int?)
-  {
+  func update(
+    text: String, style: QuotableText.Style, display: DisplayPreferences, lineLimit: Int?,
+    language: String = ""
+  ) {
     let maximumLines = lineLimit ?? 0
     if let container = textContainer, container.maximumNumberOfLines != maximumLines {
       container.maximumNumberOfLines = maximumLines
       container.lineBreakMode = lineLimit == nil ? .byWordWrapping : .byTruncatingTail
       invalidateIntrinsicContentSize()
     }
-    guard source != text || self.style != style || self.display != display else { return }
-    let sameText = source == text && self.style == style
+    let sameText = self.style == style && source?.utf8.elementsEqual(text.utf8) == true
+    let changed = !sameText || self.language != language
+    guard changed || self.display != display else { return }
     let ranges = selectedRanges
+    if changed {
+      highlighting?.cancel()
+      highlighting = nil
+    }
+    if style == .code, self.style == style, self.display == display, self.language == language,
+      let source, text.utf8.starts(with: source.utf8)
+    {
+      let suffix = String(decoding: text.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+      storage.append(QuotableText.attributedText(suffix, style: style, display: display))
+    } else {
+      let reusable = changed ? [] : spans
+      spans = []
+      textContainer?.lineFragmentPadding = style != .code && text.contains("`") ? 2 : 0
+      storage.setAttributedString(QuotableText.attributedText(text, style: style, display: display))
+      applyColors(reusable)
+    }
     source = text
     self.style = style
     self.display = display
-    textStorage?.setAttributedString(
-      QuotableText.attributedText(text, style: style, display: display))
+    self.language = language
     linkTextAttributes = [
       .foregroundColor: NSColor(display.accent.ink),
       .underlineStyle: NSUnderlineStyle.single.rawValue,
     ]
     if sameText { selectedRanges = ranges }
     invalidateIntrinsicContentSize()
+    if changed, style == .code, !language.isEmpty {
+      highlighting = Task { [weak self] in
+        let spans = await CodeSyntax.shared.spans(in: text, language: language)
+        guard !Task.isCancelled, let self else { return }
+        self.applyColors(spans)
+      }
+    }
+  }
+
+  private static let palette: [CodeSyntax.Ink: NSColor] = [
+    .keyword: NSColor(Color.pair(0xA32D65, 0xFF91B6)),
+    .function: NSColor(Color.pair(0x5944A8, 0xC4AEFF)),
+    .type: NSColor(Color.pair(0x006A69, 0x72D8CC)),
+    .literal: NSColor(Color.pair(0x934615, 0xFFB572)),
+    .string: NSColor(Color.pair(0x196638, 0x9AD695)),
+    .property: NSColor(Color.pair(0x145BA0, 0x8DC7FF)),
+    .comment: NSColor(Color.mantaMuted),
+  ]
+
+  private func applyColors(_ next: [CodeSyntax.Span]) {
+    var common = 0
+    while common < min(spans.count, next.count), spans[common] == next[common] { common += 1 }
+    guard common < max(spans.count, next.count) else { return }
+    storage.beginEditing()
+    if common < spans.count, let display {
+      let start = spans[common].range.location
+      storage.addAttribute(
+        .foregroundColor, value: NSColor(display.textColor),
+        range: NSRange(location: start, length: storage.length - start))
+    }
+    for span in next.dropFirst(common) {
+      if let color = Self.palette[span.ink] {
+        storage.addAttribute(.foregroundColor, value: color, range: span.range)
+      }
+    }
+    storage.endEditing()
+    spans = next
   }
 
   private func constrain(to width: CGFloat) {
@@ -220,7 +346,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
     let menu = super.menu(for: event) ?? NSMenu()
     let id = NSUserInterfaceItemIdentifier("quoteSelection")
     if let existing = menu.items.first(where: { $0.identifier == id }) { menu.removeItem(existing) }
-    if selectedExcerpt != nil {
+    if onQuote != nil, selectedExcerpt != nil {
       let item = NSMenuItem(
         title: Self.quoteTitle, action: #selector(quoteFromMenu), keyEquivalent: "u")
       item.identifier = id
@@ -256,7 +382,7 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
   }
 
   @objc private func quoteFromAccessibility() -> Bool {
-    guard let excerpt = selectedExcerpt else { return false }
+    guard let onQuote, let excerpt = selectedExcerpt else { return false }
     dismissOffer()
     onQuote(excerpt)
     return true
@@ -264,7 +390,8 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
 
   func textViewDidChangeSelection(_ notification: Notification) {
     dismissOffer()
-    guard window?.isKeyWindow == true, window?.firstResponder === self, selectedRange().length > 0
+    guard onQuote != nil, window?.isKeyWindow == true, window?.firstResponder === self,
+      selectedRange().length > 0
     else {
       return
     }
@@ -282,7 +409,8 @@ final class QuoteTextView: NSTextView, NSTextViewDelegate {
   }
 
   private func showOffer() {
-    guard window?.isKeyWindow == true, window?.firstResponder === self, selectedExcerpt != nil,
+    guard onQuote != nil, window?.isKeyWindow == true, window?.firstResponder === self,
+      selectedExcerpt != nil,
       let manager = layoutManager, let container = textContainer
     else { return }
     let glyphs = manager.glyphRange(forCharacterRange: selectedRange(), actualCharacterRange: nil)

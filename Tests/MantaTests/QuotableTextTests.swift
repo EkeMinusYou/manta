@@ -9,7 +9,7 @@ struct QuotableTextTests {
     let text = "先頭\n太字と🙆🏽‍♀️を含む\n 次の行\n末尾"
     let expected = "🙆🏽‍♀️を含む\n 次の行"
     let rendered = QuotableText.attributedText(
-      text, style: .plain, display: DisplayPreferences())
+      text, style: .sent, display: DisplayPreferences())
     let selection = (rendered.string as NSString).range(of: expected)
     #expect(
       QuotableText.excerpt(
@@ -61,7 +61,7 @@ struct QuotableTextTests {
     let text = Array(repeating: "本文の読める範囲だけを引用します。", count: 20).joined(separator: "\n")
     let view = QuoteTextView()
     let settings = DisplayPreferences()
-    view.update(text: text, style: .plain, display: settings, lineLimit: nil)
+    view.update(text: text, style: .sent, display: settings, lineLimit: nil)
     #expect(view.isSelectable)
     #expect(!view.isEditable)
     #expect(view.string == text)
@@ -70,7 +70,7 @@ struct QuotableTextTests {
     #expect(wide.width > 150)
     #expect(narrow.width <= 150)
     #expect(narrow.height > wide.height)
-    view.update(text: text, style: .plain, display: settings, lineLimit: 2)
+    view.update(text: text, style: .sent, display: settings, lineLimit: 2)
     let folded = view.fittingSize(width: 150)
     #expect(folded.height < narrow.height)
     #expect(folded.height > 0)
@@ -79,10 +79,106 @@ struct QuotableTextTests {
     #expect(excerpt.hasPrefix("本文の読める範囲"))
     #expect(excerpt.count < text.count)
 
-    view.update(text: "短文", style: .plain, display: settings, lineLimit: nil)
+    view.update(text: "短文", style: .sent, display: settings, lineLimit: nil)
     let short = view.fittingSize(width: 600)
     #expect(short.width < 150)
     #expect(short.height > 0)
+  }
+
+  @Test func inlineCodeHasItsOwnInkWithoutChangingTheQuotedText() throws {
+    let original = "**原文** [例](https://example.com) `path/to/値`、`🍣`"
+    let sent = QuotableText.attributedText(original, style: .sent, display: DisplayPreferences())
+    #expect(sent.string == "**原文** [例](https://example.com) path/to/値、🍣")
+    let response = QuotableText.attributedText(
+      original, style: .body, display: DisplayPreferences())
+    #expect(response.string == "原文 例 path/to/値、🍣")
+    for text in [sent, response] {
+      let token = (text.string as NSString).range(of: "path/to/値")
+      let font = try #require(
+        text.attribute(.font, at: token.location, effectiveRange: nil) as? NSFont)
+      #expect(font.isFixedPitch)
+      #expect(text.attribute(.backgroundColor, at: token.location, effectiveRange: nil) != nil)
+      #expect(text.attribute(.backgroundColor, at: 0, effectiveRange: nil) == nil)
+      #expect(
+        QuotableText.excerpt(in: text.string, selection: token, visibleLength: text.length)
+          == "path/to/値")
+    }
+    for raw in ["`unfinished", "cost = 1 * 2 ** 3", "`two\nlines`"] {
+      #expect(
+        QuotableText.attributedText(raw, style: .sent, display: DisplayPreferences()).string == raw)
+    }
+  }
+
+  @Test func tokenColorsPreserveSelectionFontAndNaturalWidth() async throws {
+    let view = QuoteTextView()
+    let code = "let name = \"🌿 日 本\"\n// user\nprint(name)  "
+    let target = (code as NSString).range(of: "🌿 日 本")
+    var preferences = DisplayPreferences()
+    view.update(text: code, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    let size = view.fittingSize(width: nil)
+    view.setSelectedRange(target)
+    await view.highlighting?.value
+    let storage = try #require(view.textStorage)
+    let keyword = try #require(
+      storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+    let literal = try #require(
+      storage.attribute(.foregroundColor, at: target.location, effectiveRange: nil) as? NSColor)
+    #expect(keyword != literal)
+    #expect(view.fittingSize(width: nil) == size)
+    #expect(view.selectedRange() == target)
+    #expect(view.selectedExcerpt == "🌿 日 本")
+    #expect(view.string == code)
+    preferences.codeSize = 19
+    view.update(text: code, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    let font = try #require(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+    #expect(font.pointSize == 19 && font.isFixedPitch)
+    #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == keyword)
+    #expect(view.selectedRange() == target)
+  }
+
+  @Test func streamingPreservesCompletedTokensAndRevisesPartialOnes() async throws {
+    let view = QuoteTextView()
+    let preferences = DisplayPreferences()
+    let start = "let n = 1\nlet"
+    let storage = try #require(view.textStorage)
+    view.update(text: start, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    await view.highlighting?.value
+    let keyword = try #require(
+      storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+    let last = storage.length - 3
+    #expect(
+      storage.attribute(.foregroundColor, at: last, effectiveRange: nil) as? NSColor == keyword)
+    let complete = start + "ter = \"日本語\""
+    view.update(
+      text: complete, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == keyword)
+    #expect(view.string == complete)
+    await view.highlighting?.value
+    #expect(
+      storage.attribute(.foregroundColor, at: last, effectiveRange: nil) as? NSColor != keyword)
+    #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == keyword)
+  }
+
+  @Test func replacingAStreamingBlockCancelsPreviousColors() async throws {
+    let view = QuoteTextView()
+    let preferences = DisplayPreferences()
+    let code = "let x = 42"
+    view.update(text: code, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    let original = view.highlighting
+    view.update(text: code, style: .code, display: preferences, lineLimit: nil, language: "text")
+    await original?.value
+    await view.highlighting?.value
+    #expect(original?.isCancelled == true)
+    let storage = try #require(view.textStorage)
+    let plain = try #require(
+      storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+    #expect(storage.attribute(.foregroundColor, at: 8, effectiveRange: nil) as? NSColor == plain)
+    view.update(text: code, style: .code, display: preferences, lineLimit: nil, language: "swift")
+    await view.highlighting?.value
+    #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor != plain)
+    view.update(text: "ok", style: .body, display: preferences, lineLimit: nil)
+    #expect(view.string == "ok")
+    #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == plain)
   }
 
   @Test func codeRetainsSpacingAndHasNaturalWidthForHorizontalScrolling() {

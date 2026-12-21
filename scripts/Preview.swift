@@ -39,6 +39,7 @@ enum Preview {
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
       ], accounts: [personal, work], projects: projects)
     store.selected = bot.id
+    try codeExamples(home: home.appendingPathComponent("code"), bot: bot, account: personal)
     let now = Date()
     let sampleTokens = UsageTokens(
       input: 2_840, output: 310, cacheRead: 1_024, contextUsed: 3_150, contextLimit: 128_000)
@@ -648,6 +649,66 @@ enum Preview {
       AutomationEditor(value: older, scheduler: scheduler), store, "schedule-past", 560, 552)
   }
 
+  static func codeExamples(home: URL, bot: Bot, account: Account) throws {
+    let names = CommandLine.arguments.dropFirst()
+    if !names.isEmpty && !names.contains(where: { $0.hasPrefix("syntax-") || $0.hasPrefix("code-") }) { return }
+    let store = Store(home: home, executable: { _ in nil })
+    store.library = Library(bots: [bot], accounts: [account], projects: [])
+    store.selected = bot.id
+    let sample = #"""
+      `badge` で未読が 0 件のときは空欄にします。
+
+      ```swift
+      // Hide empty badges.
+      func badge(_ count: Int) -> String {
+          if count == 0 { return "" }
+          return "\(count) 件"
+      }
+      ```
+      """#
+    let snippet = MessageBody(text: sample, chat: true, onQuote: { _ in })
+      .padding(18).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.mantaSurface)
+    try render(snippet, store, "syntax-light", 628, 242)
+    try render(snippet, store, "syntax-dark", 390, 242, dark: true)
+    let request = Message(date: Date(), role: "user", text: """
+      この TypeScript を Swift に書き換えて。関数名は `badge` のままで。
+      ```ts
+      const badge = (n: number) => n ? n + " 件" : "";
+      ```
+      """)
+    let response = Message(date: Date(), role: "assistant", text: sample)
+    store.messages = [request, response]
+    try render(ContentView(), store, "code-conversation", 1280, 820)
+    try render(ContentView(), store, "code-compact", 860, 600, dark: true)
+    store.setChatChoice(account.chatDefault)
+    store.navigate(.chat, push: false)
+    store.messages = [request]
+    var stream = Turn(botID: Library.chatID, jobID: nil, scheduled: nil)
+    stream.output = String(sample.dropLast(5))
+    stream.activity = "回答を作成中"
+    store.turns[Library.chatID] = stream
+    try render(ContentView(), store, "code-streaming", 960, 720, dark: true)
+    store.turns = [:]
+    let long = "以下の処理を確認して。\n```py\n" + (1...28).map { "print(\"行\", \($0))" }.joined(separator: "\n") + "\n```"
+    store.messages = [Message(date: Date(), role: "user", text: long)]
+    try render(ContentView(), store, "code-folded", 860, 600)
+    var large = DisplayPreferences()
+    large.codeSize = 19
+    large.codeFont = "Menlo"
+    large.fontSize = 19
+    large.uiScale = 120
+    store.setAppearance(large)
+    store.messages = [Message(date: Date(), role: "assistant", text: """
+      ```sh
+      npm test -- --coverage --runInBand --testPathPattern=components/LoginForm.test.tsx
+      ```
+      ```text
+      12 passed · 0 failed
+      ```
+      """)]
+    try render(ContentView(), store, "code-large", 860, 600, dark: true)
+  }
+
   static func render<V: View>(
     _ view: V, _ store: Store, _ name: String, _ width: CGFloat, _ height: CGFloat,
     dark: Bool = false
@@ -670,7 +731,8 @@ enum Preview {
     defer { window.contentView = nil }
     host.frame = frame
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(name.hasPrefix("search") ? 0.4 : 0.08))
+    let deferred = name.hasPrefix("search") || name.hasPrefix("syntax-") || name.hasPrefix("code")
+    RunLoop.main.run(until: Date().addingTimeInterval(deferred ? 0.4 : 0.08))
     host.layoutSubtreeIfNeeded()
     guard
       let bitmap = NSBitmapImageRep(

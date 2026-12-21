@@ -344,6 +344,8 @@ struct ConversationTimeline: View {
         }
         if let message {
           MessageBody(text: text, chat: true) { store.replyTo(message, selection: $0) }
+        } else if text.contains("`") || text.contains("~~~") {
+          MessageBody(text: text, chat: true)
         } else {
           Text(text).font(display.chatFont).lineSpacing(display.lineSpacing).foregroundStyle(
             display.textColor
@@ -379,8 +381,12 @@ struct UserMessageBubble: View {
   var body: some View {
     let canFold = !isSource && Self.canFold(text)
     VStack(alignment: .leading, spacing: 12) {
-      QuotableText(
-        text: text, style: .plain, lineLimit: canFold && !expanded ? 8 : nil, onQuote: onQuote)
+      let limit = canFold && !expanded ? 8 : nil
+      if text.contains("```") || text.contains("~~~") {
+        MessageBody(text: text, chat: true, sent: true, lineLimit: limit, onQuote: onQuote)
+      } else {
+        QuotableText(text: text, style: .sent, lineLimit: limit, onQuote: onQuote)
+      }
       if canFold {
         Button {
           expanded.toggle()

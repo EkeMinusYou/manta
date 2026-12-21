@@ -4,6 +4,8 @@ struct MessageBody: View {
   @Environment(\.display) private var display
   let text: String
   var chat = false
+  var sent = false
+  var lineLimit: Int?
   var onQuote: ((String) -> Void)?
 
   enum Block: Equatable {
@@ -12,7 +14,7 @@ struct MessageBody: View {
     case code(String, String)
   }
 
-  static func blocks(_ text: String) -> [Block] {
+  static func blocks(_ text: String, preserveProse: Bool = false) -> [Block] {
     var result: [Block] = []
     var lines: [String] = []
     var fence: String?
@@ -40,8 +42,15 @@ struct MessageBody: View {
       } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
         flush()
         let marker = String(trimmed.prefix { $0 == trimmed.first })
-        language = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
-        fence = marker
+        let info = trimmed.dropFirst(marker.count)
+        if info.hasSuffix(marker) {
+          result.append(.code("", String(info.dropLast(marker.count))))
+        } else {
+          language = info.trimmingCharacters(in: .whitespaces)
+          fence = marker
+        }
+      } else if preserveProse {
+        lines.append(line)
       } else if trimmed.isEmpty {
         flush()
       } else if let space = line.firstIndex(of: " "), (1...6).contains(line[..<space].count),
@@ -59,6 +68,22 @@ struct MessageBody: View {
     return result
   }
 
+  static func blocksForDisplay(_ blocks: [Block], lineLimit: Int?) -> [(
+    block: Block, lineLimit: Int?
+  )] {
+    guard var remaining = lineLimit else { return blocks.map { ($0, nil) } }
+    var result = [(Block, Int?)]()
+    for block in blocks {
+      guard remaining > 0 else { break }
+      result.append((block, remaining))
+      switch block {
+      case .code(_, let text), .heading(let text), .text(let text):
+        remaining -= 1 + text.lazy.filter(\.isNewline).prefix(remaining).count
+      }
+    }
+    return result
+  }
+
   private func inline(_ text: String) -> Text {
     let string = try? AttributedString(
       markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
@@ -66,41 +91,43 @@ struct MessageBody: View {
   }
 
   var body: some View {
+    let blocks = Self.blocksForDisplay(Self.blocks(text, preserveProse: sent), lineLimit: lineLimit)
     VStack(alignment: .leading, spacing: 11) {
-      ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
+      ForEach(Array(blocks.enumerated()), id: \.offset) { _, part in
+        let (block, limit) = part
         switch block {
         case .heading(let value):
-          if let onQuote {
+          if chat {
             QuotableText(text: value, style: .heading, onQuote: onQuote)
           } else {
-            inline(value).font(chat ? display.chatFont.bold() : display.ui(16, .semibold))
+            inline(value).font(display.ui(16, .semibold))
           }
         case .text(let value):
-          if let onQuote {
-            QuotableText(text: value, style: .body, onQuote: onQuote)
+          if chat {
+            QuotableText(
+              text: value, style: sent ? .sent : .body, lineLimit: limit, onQuote: onQuote)
           } else {
             inline(value).fixedSize(horizontal: false, vertical: true)
           }
         case .code(let language, let value):
           VStack(spacing: 0) {
             HStack {
-              Text(language.isEmpty ? "コード" : language).font(display.ui(12)).lineLimit(1)
-                .foregroundStyle(
-                  Color.mantaMuted)
+              Text(verbatim: language.isEmpty ? "コード" : language)
+                .font(display.ui(12, .semibold)).lineLimit(1).foregroundStyle(Color.mantaMuted)
               Spacer()
               CopyButton(value: value)
             }.padding(.horizontal, 10).padding(.vertical, 5)
             Hairline()
             ScrollView(.horizontal) {
-              if let onQuote {
-                QuotableText(text: value, style: .code, onQuote: onQuote).padding(12)
-              } else {
-                Text(verbatim: value).font(display.monospace).fixedSize()
-                  .lineSpacing(CGFloat(display.codeSize) * 0.28)
-                  .padding(12)
-              }
+              QuotableText(
+                text: value, style: .code, lineLimit: limit, language: language, onQuote: onQuote
+              )
+              .padding(12)
             }
           }.background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+              RoundedRectangle(cornerRadius: 10).strokeBorder(Color.mantaLine).allowsHitTesting(
+                false))
         }
       }
     }
@@ -153,7 +180,8 @@ struct MessageActionStyle: ButtonStyle {
       .contentShape(Rectangle())
       .background(
         Color.secondary.opacity(configuration.isPressed ? 0.21 : hover ? 0.12 : 0),
-        in: RoundedRectangle(cornerRadius: 6))
+        in: RoundedRectangle(cornerRadius: 6)
+      )
       .onHover { hover = $0 }
   }
 }

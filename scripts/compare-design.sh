@@ -108,6 +108,8 @@ desk-meeting|nefe08f3536114a93afd2e8ee25f65f66|予定の詳細
 desk-mention|naa75794caa2d446d94231e4ac04e4235|返信の候補
 desk-waiting|na38dd4ab9d434fe7b55e4730e0b224c1|相手待ち
 conversation|n06e22714dbad45e888c8b3a1c3342ff7|会話と並行作業
+syntax-light|nf1cc8d531bf641b6a5562287bdb71ecd|会話のコード · ライト
+syntax-dark|na32c5fe6c2c948c29c21fcd52114480c|会話のコード · 狭幅ダーク
 reading-width|n4a2a956ac7db4e8ba43e69834ce9ce19|読み幅の微調整
 wide-usage|n80d86f2944fe430ba03f92fe42e6b8bf|広い画面と使用量
 usage-detail|n0fa48e6bd56f4f01b9380f510361d699|使用量の内訳
