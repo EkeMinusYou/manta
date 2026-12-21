@@ -82,39 +82,6 @@ struct WorkspaceTests {
         #expect(throws: (any Error).self) { try Workspace.prepare(job: job, home: base) }
     }
 
-    @Test func codexLoginUsesTheAccountHomeAndQuotesShellArguments() throws {
-        let base = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: base) }
-        let home = base.appendingPathComponent("Manta ' Data")
-        let account = Account(provider: .codex, name: "work")
-        let folder = AgentRun.accountDirectory(account, home: home)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let binary = base.appendingPathComponent("fake ' codex")
-        try """
-        #!/bin/sh
-        printf '%s\\n' "$CODEX_HOME" "$PWD" "$@" > received.txt
-        """.write(to: binary, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
-        let scriptDir = base.appendingPathComponent("Script")
-        try FileManager.default.createDirectory(at: scriptDir, withIntermediateDirectories: false)
-        let script = scriptDir.appendingPathComponent("Manta Login.command")
-        try Workspace.loginScript(account: account, home: home, folder: folder, binary: binary)
-            .write(to: script, atomically: true, encoding: .utf8)
-
-        let command = Process()
-        command.executableURL = URL(fileURLWithPath: "/bin/sh")
-        command.arguments = [script.path]
-        try command.run()
-        command.waitUntilExit()
-        #expect(command.terminationStatus == 0)
-        let lines = try String(contentsOf: folder.appendingPathComponent("received.txt"), encoding: .utf8)
-        let received = lines.split(separator: "\n").map(String.init)
-        #expect(received.first == folder.path)
-        #expect(received.dropFirst(2).elementsEqual(["-c", "cli_auth_credentials_store=\"file\"", "login"]))
-        let cwd = try #require(received.dropFirst().first)
-        #expect(URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path)
-    }
-
     private func temporaryDirectory() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("Manta-Workspace-Test-" + UUID().uuidString)

@@ -88,7 +88,7 @@ struct BotSettings: View {
       HStack(spacing: 16) {
         VStack(alignment: .leading, spacing: 4) {
           Text(account.provider.title).font(display.ui(15, .semibold)).lineLimit(1)
-          Text(account.name).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+          Text(verbatim: account.link?.label ?? account.name).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
             .lineLimit(1).truncationMode(.middle)
         }
         Spacer(minLength: 0)

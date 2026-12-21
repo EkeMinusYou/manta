@@ -12,7 +12,7 @@ enum Preview {
     try workday(home: home.appendingPathComponent("workday"))
     let store = Store(home: home, executable: { _ in URL(fileURLWithPath: "/example/agent") })
     try render(ContentView(), store, "empty", 1060, 680)
-    try render(NewBotView(), store, "first", 500, 419)
+    try render(NewBotView(), store, "first", 500, 510)
     try render(SettingsView(), store, "settings-empty", 860, 600)
     try render(WorkRequest(), store, "picker-empty", 500, 250)
     let offline = Store(home: home.appendingPathComponent("offline"), executable: { _ in nil })
@@ -59,18 +59,20 @@ enum Preview {
       UsageDetails(usage: store.usage, accountID: personal.id), store, "usage-detail", 400, 452)
     try render(NewBotView(), store, "new-bot", 500, 390)
     try render(NewBotView(name: "ヤッチョ", accountID: personal.id), store, "new-bot-filled", 500, 390)
-    try render(
-      RegisterAccount(name: "personal", added: { _ in }).padding(20), store, "account-duplicate",
-      565, 170)
-    try render(
-      RegisterAccount(name: "日本語", added: { _ in }).padding(20), store, "account-invalid", 565, 185)
+    try render(RegisterAccount(added: { _ in }).padding(20), store, "account-discovery", 565, 280)
     try render(
       FontList(placeholder: "システム等幅", name: .constant("Menlo"), monospaced: true), store, "fonts",
       315, 336)
     try dropdowns(store, projects: projects)
     try settingsVariants(store, projects: projects)
     store.settingsPage = .accounts
+    let existingAccount = store.library.accounts[1]
+    store.library.accounts[1].link = CLILink(
+      provider: .claude, directory: URL(fileURLWithPath: "/example/.claude"),
+      subject: "2", label: "personal@example.com")
     try render(SettingsView(), store, "accounts", 1120, 740)
+    try render(SettingsView(), store, "accounts-compact", 860, 600, dark: true)
+    store.library.accounts[1] = existingAccount
     store.settingsPage = .projects
     try render(SettingsView(), store, "projects", 1120, 740)
     store.settingsPage = .appearance

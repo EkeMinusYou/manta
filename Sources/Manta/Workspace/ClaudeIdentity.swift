@@ -47,8 +47,7 @@ enum ClaudeIdentity {
               effective.loggedIn, effective.authMethod == "claude.ai" else { throw failure }
 
         if effective.email == nil && effective.orgId == nil {
-            // The account metadata can be absent in a fresh config directory. Show that
-            // the status changes when only the credential store selection changes.
+            // Claude Code can omit account metadata in a fresh config directory.
             var unlinked = isolated
             unlinked["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = destination.appendingPathComponent(".auth-check-\(UUID())").path
             guard let empty = status(directory: destination, executable: executable, environment: unlinked, exitCode: 1),

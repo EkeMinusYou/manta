@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import AppKit
 
 enum Workspace {
     static var searchPath: String {
@@ -109,78 +108,8 @@ enum Workspace {
         return fstat(fd, &info) == 0 && info.st_uid == getuid() && info.st_mode & 0o077 == 0
     }
 
-    static func login(account: Account, home: URL) throws {
-        guard let binary = executable(account.provider) else {
-            throw WorkspaceError("\(account.provider.title) の CLI が見つかりません。")
-        }
-        let folder = try accountFolder(account, home: home)
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-        )
-
-        if account.provider == .agy { try AgyKeychain.prepare(home:folder, create:true) }
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Manta-Login-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-        )
-        let script = directory.appendingPathComponent("Manta Login.command")
-        do {
-            let body = loginScript(account: account, home: home, folder: folder, binary: binary)
-            try body.write(to: script, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-
-            guard NSWorkspace.shared.open(script) else {
-                throw WorkspaceError("ログイン用のターミナルを開けませんでした。")
-            }
-        } catch {
-            try? FileManager.default.removeItem(at: directory)
-            throw error
-        }
-    }
-
     static func requireAgyKeychain(home: URL) throws {
         try AgyKeychain.prepare(home:home, create:false)
-    }
-
-    static func loginScript(account: Account, home: URL, folder: URL, binary: URL) -> String {
-        let arguments: [String]
-        switch account.provider {
-        case .claude: arguments = ["auth", "login", "--claudeai"]
-        case .codex: arguments = ["-c", "cli_auth_credentials_store=\"file\"", "login"]
-        case .agy: arguments = ["acp", "--login"]
-        case .go: arguments = ["auth", "login", "--standalone"]
-        }
-        let keys = Set([
-            "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TMPDIR",
-            "CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_CLI_DISABLE_AUTO_UPDATE",
-            "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-            "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_PROJECT_CONFIG"
-        ])
-        let environment = AgentRun.environment(account, home: home)
-            .filter { keys.contains($0.key) }
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-        let variables = environment.map(quote).joined(separator: " ")
-        let command = ([binary.path] + arguments).map(quote).joined(separator: " ")
-        return """
-        #!/bin/sh
-        trap '/bin/rm -f -- "$0"; /bin/rmdir -- "$(/usr/bin/dirname "$0")"' EXIT
-        cd -- \(quote(folder.path)) || exit 1
-        run_account() { /usr/bin/env -i "TERM=${TERM:-xterm-256color}" \(variables) "$@"; }
-        run_account \(command)
-        status=$?
-        if [ "$status" -ne 0 ]; then
-            printf '\\nログインに失敗しました（終了コード %s）。Return キーで閉じます。' "$status"
-            read -r ignored
-        fi
-        exit "$status"
-
-        """
-    }
-
-    private static func quote(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func executable(named name: String) -> URL? {
@@ -192,19 +121,6 @@ enum Workspace {
             }
         }
         return nil
-    }
-
-    private static func accountFolder(_ account: Account, home: URL) throws -> URL {
-        guard account.name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil else {
-            throw WorkspaceError("アカウント名が無効です。")
-        }
-        let accounts = canonical(home).appendingPathComponent("accounts", isDirectory: true)
-        let folder = accounts.appendingPathComponent(account.provider.rawValue, isDirectory: true)
-            .appendingPathComponent(account.name, isDirectory: true)
-        guard canonical(folder).path == folder.path else {
-            throw WorkspaceError("アカウントの保存場所が変更されています。")
-        }
-        return folder
     }
 
     private static func checkoutPath(job: Job, home: URL) throws -> URL {

@@ -343,6 +343,11 @@ final class Store: ObservableObject {
 
   func addAccount(_ account: Account) {
     attempt {
+      if let link = account.link {
+        guard account.provider == link.provider, !accounts.contains(where: {
+          $0.provider == account.provider && $0.link?.subject == link.subject
+        }) else { throw MantaError("このアカウントはすでに登録されています。") }
+      }
       let dir = home.appendingPathComponent("accounts/\(account.id)")
       guard Library.valid(account.name), account.name.first != "-", account.name.first != "_",
         !FileManager.default.fileExists(atPath: dir.path),
@@ -371,13 +376,6 @@ final class Store: ObservableObject {
         _ = rmdir(dir.path)
         throw error
       }
-    }
-  }
-
-  func login(_ account: Account) {
-    guard accounts.contains(account) else { return }
-    if attempt({ try Workspace.login(account: account, home: home) }) {
-      usage.clear(account.id)
     }
   }
 

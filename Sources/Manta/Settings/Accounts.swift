@@ -39,7 +39,7 @@ struct NewBotView: View {
           Text("会話に使うアカウント").font(display.ui(14, .bold))
           Spacer()
           if !store.accounts.isEmpty {
-            Button(adding ? "登録済みから選ぶ" : "＋ 新しく登録") { adding.toggle() }
+            Button(adding ? "登録済みから選ぶ" : "＋ Mac から追加") { adding.toggle() }
               .buttonStyle(.manta(.link))
           }
         }.padding(.top, 19).padding(.bottom, 9)
@@ -52,15 +52,10 @@ struct NewBotView: View {
           ChoiceMenu(
             label: "会話に使うアカウント", selection: $accountID,
             options: [.init("", "選んでください")] + store.accounts.map(DropdownOption.account))
-          HStack(spacing: 8) {
-            Text("ワーカーも同じアカウントで開始します。あとから変更できます。")
-              .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
-              .fixedSize(horizontal: false, vertical: true)
-            if let account {
-              Spacer(minLength: 0)
-              LoginButton(account: account, compact: true)
-            }
-          }.frame(minHeight: 26).padding(.top, 12)
+          Text("ワーカーも同じアカウントで開始します。あとから変更できます。")
+            .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading).padding(.top, 12)
         }
       }.padding(.horizontal, 28).padding(.top, 28).padding(.bottom, 12)
       Hairline()
@@ -104,14 +99,14 @@ struct AccountSettings: View {
       }
       Hairline().padding(.vertical, 22)
     }
-    Text("アカウントを追加").font(display.ui(17, .bold))
+    Text("この Mac のアカウント").font(display.ui(17, .bold))
       .accessibilityAddTraits(.isHeader).frame(minHeight: 34)
       .padding(.bottom, 16)
     RegisterAccount { account in added = account }
     if !store.accounts.isEmpty {
       Hairline().padding(.top, 27).padding(.bottom, 18)
       HStack {
-        Text("登録済み").font(display.ui(17, .bold))
+        Text("このプロフィールで使用中").font(display.ui(17, .bold))
           .accessibilityAddTraits(.isHeader)
         Spacer()
         if !store.bots.isEmpty {
@@ -126,12 +121,8 @@ struct AccountSettings: View {
         if account.id != accounts.first?.id { Hairline() }
         accountRow(account)
       }
-      Text(
-        store.accounts.contains { store.executable($0.provider) == nil }
-          ? "見つからない CLI は、インストールしてからログインしてください。"
-          : "初回はターミナルで認証してください。"
-      )
-      .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 11)
+      Text("利用を許可した Bot とそのワーカーだけが、このプロフィールで使用できます。")
+        .font(display.ui(13)).foregroundStyle(Color.mantaMuted).padding(.top, 11)
     }
   }
 
@@ -150,36 +141,15 @@ struct AccountSettings: View {
           .lineLimit(1).help(subtitle)
       }
       Spacer(minLength: 0)
-      LoginButton(account: account)
-    }.frame(minHeight: 75)
-  }
-}
-
-struct LoginButton: View {
-  @Environment(\.display) private var display
-  @EnvironmentObject private var store: Store
-  let account: Account
-  var compact = false
-  @State private var requested = false
-
-  var body: some View {
-    let installed = store.executable(account.provider) != nil
-    VStack(alignment: .trailing, spacing: 4) {
-      if installed {
-        Button("ログイン…") {
-          store.login(account)
-          requested = store.error == nil
-        }.buttonStyle(.manta(compact ? .link : .secondary, width: compact ? 0 : 106))
-          .accessibilityLabel(account.label + "でログイン")
-        if requested {
-          Text("ターミナルで認証してください。")
-            .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
-        }
+      if store.executable(account.provider) == nil {
+        Label("CLI がありません", systemImage: "exclamationmark.circle").foregroundStyle(Color.mantaWarning)
+      } else if let link = account.link {
+        Label("CLI 連携", systemImage: "link").foregroundStyle(display.accent.ink)
+          .help(link.directory.path)
       } else {
-        Label("\(account.provider.command) が見つかりません", systemImage: "exclamationmark.circle")
-          .font(display.ui(12)).foregroundStyle(Color.mantaWarning)
+        Text("既存の設定").foregroundStyle(Color.mantaMuted)
       }
-    }.fixedSize().onChange(of: account.id) { requested = false }
+    }.frame(minHeight: 75)
   }
 }
 
@@ -187,60 +157,87 @@ struct RegisterAccount: View {
   @Environment(\.display) private var display
   @EnvironmentObject private var store: Store
   var compact = false
-  @State private var provider: Provider = .codex
-  @State var name = ""
   let added: (Account) -> Void
-
-  private var account: Account {
-    Account(provider: provider, name: name.trimmingCharacters(in: .whitespacesAndNewlines))
-  }
-  private var validation: String? {
-    if !Library.valid(account.name) || account.name.first == "-" || account.name.first == "_" {
-      return "英数字で始め、英数字・ハイフン・下線を使って64文字以内で入力してください。"
-    }
-    if store.accounts.contains(where: { $0.id.caseInsensitiveCompare(account.id) == .orderedSame })
-    {
-      return "同じエージェントにこの名前が登録されています。"
-    }
-    return nil
-  }
+  @State private var scanning = false
+  @State private var result: CLIAccounts?
+  @State private var details = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      SettingsLine(title: "エージェント") {
-        ChoiceMenu(
-          label: "エージェント", selection: $provider,
-          options: Provider.allCases.map { .init($0, $0.title) })
+      HStack(spacing: 10) {
+        Text("CLI の認証を使います。設定と会話は Manta 専用です。")
+          .layoutPriority(1)
+          .font(display.ui(13)).foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        if scanning { ProgressView().controlSize(.small) }
+        Button(result == nil ? "Mac を検索" : "再検索") { scanning = true }
+          .buttonStyle(.manta(.secondary)).disabled(scanning).fixedSize()
       }
-      SettingsLine(title: "識別名") {
-        HStack(spacing: 10) {
-          TextField(
-            "識別名", text: $name,
-            prompt: Text(compact ? "例　work" : "例　personal、work").foregroundStyle(Color.mantaMuted)
-          )
-          .modifier(MantaField()).accessibilityLabel("アカウントの識別名")
-          .onSubmit(register)
-          Button("登録", action: register).buttonStyle(.manta(.secondary, width: 86))
-            .disabled(validation != nil)
+      if let result {
+        let available = result.links.filter { link in
+          !store.accounts.contains { $0.provider == link.provider && $0.link?.subject == link.subject }
         }
-      }
-      if !name.isEmpty, let validation {
-        Label(validation, systemImage: "exclamationmark.circle")
-          .font(display.ui(13)).foregroundStyle(Color.mantaWarning)
-      } else {
-        Text("ログイン情報はアカウントごとに分けて保存します。")
-          .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+        if available.isEmpty {
+          Text(result.links.isEmpty ? "追加できるアカウントが見つかりません。" : "検出したアカウントはすべて登録済みです。")
+            .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+        } else if compact {
+          ScrollView { rows(available) }.frame(height: min(126, CGFloat(available.count) * 63))
+        } else {
+          rows(available)
+        }
+        if !result.unavailable.isEmpty {
+          DisclosureGroup("検出できなかった CLI（\(result.unavailable.count)）", isExpanded: $details) {
+            VStack(alignment: .leading, spacing: 5) {
+              ForEach(result.unavailable, id: \.self) { issue in Text(issue) }
+              Text("普段使う CLI でログインを確認し、再検索してください。")
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
+          }.font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+        }
+      } else if !scanning {
+        Text("Codex、Claude Code、Antigravity、OpenCode Go のログイン状態を確認します。")
+          .font(display.ui(12)).foregroundStyle(Color.mantaMuted).fixedSize(horizontal: false, vertical: true)
       }
     }
+    .task(id: scanning) {
+      guard scanning else { return }
+      #if !MANTA_PREVIEW
+      let scan = await Task.detached(priority: .userInitiated) { CLIAccounts.scan() }.value
+      guard !Task.isCancelled else { return }
+      result = scan
+      #endif
+      scanning = false
+    }
+    #if MANTA_PREVIEW
+    .onAppear {
+      result = CLIAccounts(links: [
+        CLILink(provider: .codex, directory: URL(fileURLWithPath: "/example/.codex"),
+                subject: "1", label: "work@example.com"),
+        CLILink(provider: .claude, directory: URL(fileURLWithPath: "/example/.claude"),
+                subject: "2", label: "personal@example.com"),
+      ], unavailable: ["Antigravity の CLI が見つかりません。"])
+    }
+    #endif
   }
 
-  private func register() {
-    guard validation == nil else { return }
-    let value = account
-    store.addAccount(value)
-    if store.accounts.contains(value) && store.error == nil {
-      name = ""
-      added(value)
+  private func rows(_ links: [CLILink]) -> some View {
+    VStack(spacing: 0) {
+      ForEach(links, id: \.self) { link in
+        HStack(spacing: 13) {
+          SettingsIcon(systemName: "person.crop.circle")
+          VStack(alignment: .leading, spacing: 4) {
+            Text(link.provider.title).font(display.ui(14, .semibold))
+            Text(verbatim: link.label).font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+              .lineLimit(1).truncationMode(.middle)
+          }.help(link.label + "\n" + link.directory.path)
+          Spacer(minLength: 0)
+          Button("追加") {
+            let account = link.account()
+            store.addAccount(account)
+            if store.accounts.contains(account) { added(account) }
+          }.buttonStyle(.manta(.secondary, width: 76)).disabled(scanning)
+            .accessibilityLabel(link.label + " を追加")
+        }.frame(height: 63)
+      }
     }
   }
 }
