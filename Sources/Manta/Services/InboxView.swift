@@ -194,9 +194,11 @@ struct ShareReference: View {
   @Environment(\.display) private var display
   let item: InboxItem
   let event: InboxItem?
-  @State var destination = Library.chatID
+  @State private var chosenDestination: String?
   @State var includeTime = false
   @State var includeLink = false
+
+  private var destination: String { chosenDestination ?? store.mainBotID }
 
   private var reference: String {
     var text = item.draftReference
@@ -210,11 +212,14 @@ struct ShareReference: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       DeskTitle("チャットに添える情報")
-      ChoiceMenu(label: "宛先", selection: $destination,
-                 options: [.init(Library.chatID, "チャット", symbol: "bubble.left")] +
-                   store.bots.map { .init($0.id, $0.name, detail: $0.responsibility) })
-      let account = store.library.conversation(destination)?.main.accountID
-      DeskNote(store.accounts.first { $0.id == account }?.label ?? "アカウント未設定")
+      ChoiceMenu(label: "宛先", selection: Binding(
+        get: { destination }, set: { chosenDestination = $0 }
+      ), options: store.bots.map { bot in
+        .init(bot.id, bot.name, detail: bot.id == store.mainBotID ? "メイン担当" : bot.responsibility)
+      })
+      let bot = store.library.conversation(destination)
+      let account = store.accounts.first { $0.id == bot?.main.accountID && bot?.allowed.contains($0.id) == true }
+      DeskNote(account?.label ?? "アカウント未設定")
       if item.kind == .review {
         if item.url != nil { Toggle("PR のリンクを含める", isOn: $includeLink).toggleStyle(SelectionBox()) }
         if let event, !event.allDay {
@@ -226,15 +231,17 @@ struct ShareReference: View {
         Text(verbatim: reference).font(display.ui(14, .medium)).lineSpacing(4)
           .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(13)
       }.frame(height: 108).background(Color.mantaInspector, in: RoundedRectangle(cornerRadius: 9))
-      DeskNote("送信するとこの内容が宛先の会話に残り、表示したアカウントに送られます。")
+      DeskNote(account == nil
+        ? "送信するには宛先の Bot に会話用のアカウントを設定してください。"
+        : "送信するとこの内容が宛先の会話に残り、表示したアカウントに送られます。")
       HStack {
         Spacer()
         Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
         Button("下書きに追加") {
           store.appendDraft(reference, to: destination)
           dismiss()
-          store.navigate(destination == Library.chatID ? .chat : .conversation, botID: destination)
-        }.buttonStyle(.manta(.primary))
+          store.navigate(destination == store.mainBotID ? .chat : .conversation, botID: destination)
+        }.buttonStyle(.manta(.primary)).disabled(bot == nil)
       }
     }.padding(26).frame(width: 510).background(Color.mantaSurface)
   }

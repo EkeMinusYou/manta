@@ -17,6 +17,18 @@ struct ApprovalPanel: View {
   }
 
   var body: some View {
+    if let delegation = item.delegation {
+      DelegationPanel(approval: item, delegation: delegation)
+        .padding(.horizontal, 28).padding(.vertical, layout.compactHeight ? 8 : 15)
+        .frame(maxWidth: layout.columnWidth)
+    } else if let handoff = item.handoff {
+      HandoffPanel(approval: item, handoff: handoff)
+    } else {
+      regularApproval
+    }
+  }
+
+  @ViewBuilder private var regularApproval: some View {
     let commandText = item.commandText
     let compact = layout.compactHeight
     let maxHeight: CGFloat = compact ? 76 : 100
@@ -84,7 +96,7 @@ struct ApprovalPanel: View {
 
   private func approvalOption(_ entry: Approval) -> DropdownOption<UUID> {
     let work = entry.proposal ?? store.jobs.first { $0.id == entry.jobID }
-    let title = work?.project.name ?? store.bot?.name ?? "Bot"
+    let title = entry.delegation?.name ?? work?.project.name ?? store.bot?.name ?? "Bot"
     let summary = entry.proposal?.prompt ?? entry.commandText ?? entry.detail
     return DropdownOption(
       entry.id, title, symbol: work == nil ? "bubble.left" : "folder",

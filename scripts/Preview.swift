@@ -17,6 +17,7 @@ enum Preview {
     try render(WorkRequest(), store, "picker-empty", 500, 250)
     let offline = Store(home: home.appendingPathComponent("offline"), executable: { _ in nil })
     offline.library.bots = [Bot(id: "offline", name: "ミナ")]
+    offline.library.mainBotID = "offline"
     let badFile = offline.folder("offline").appendingPathComponent("manta-history.sqlite3")
     try FileManager.default.createDirectory(at: badFile, withIntermediateDirectories: true)
     offline.selected = "offline"
@@ -37,7 +38,9 @@ enum Preview {
         bot, Bot(id: "mina", name: "ミナ", allowed: [work.id], main: Choice(accountID: work.id)),
         Bot(id: "sora", name: "ソラ", allowed: [work.id], main: Choice(accountID: work.id)),
         Bot(id: "haru", name: "ハル", allowed: [personal.id], main: choice),
-      ], accounts: [personal, work], projects: projects)
+      ], accounts: [personal, work], projects: projects, mainBotID: bot.id)
+    try profileExamples(home: home.appendingPathComponent("profile"), bot: bot, account: personal)
+    try teamExamples(home: home.appendingPathComponent("team"))
     store.selected = bot.id
     try codeExamples(home: home.appendingPathComponent("code"), bot: bot, account: personal)
     let now = Date()
@@ -114,7 +117,7 @@ enum Preview {
       main: Choice(accountID: long.id, mode: "bypassPermissions"), worker: choice)
     missing.library = Library(
       bots: [longBot], accounts: [long, personal, work],
-      projects: [Project(path: "/Projects/" + longName + "/" + longName)])
+      projects: [Project(path: "/Projects/" + longName + "/" + longName)], mainBotID: longBot.id)
     missing.selected = longBot.id
     missing.library.bots[0].projectIDs = missing.projects.map(\.id)
     missing.setAppearance(colors)
@@ -123,7 +126,7 @@ enum Preview {
     try render(SettingsView(), missing, "accounts-missing", 860, 600)
     missing.settingsPage = .projects
     try render(SettingsView(), missing, "projects-long", 860, 600)
-    try render(WorkRequest(), missing, "picker-long", 500, 470)
+    try render(WorkRequest(), missing, "picker-long", 500, 528)
     try render(NewBotView(name: longName, accountID: long.id), missing, "new-bot-missing", 500, 450)
     store.setAppearance(DisplayPreferences())
     store.settingsPage = .bot
@@ -272,7 +275,7 @@ enum Preview {
     store.draft = "修正後の画面と API の返り値も確認して、差分をまとめてください。"
     try render(ContentView(), store, "dispatch", 1060, 690)
     try render(WorkRequest(request: store.draft, selected: Set(projects.map(\.id))),
-               store, "picker", 500, 478)
+               store, "picker", 500, 558)
     store.draft = ""
     try render(ContentView(detail: .memory), store, "memory", 1280, 856)
     try render(ContentView(detail: .memory), store, "memory-compact", 860, 600, dark: true)
@@ -342,7 +345,7 @@ enum Preview {
     try store.record(bot.id, "system", "manta-api · 完了\n**テスト 12 件が成功**。認証エラーの文言を統一しました。")
     try render(ContentView(), store, "report", 1080, 700)
     let archive = Store(home: home.appendingPathComponent("outline"), executable: { _ in nil })
-    archive.library = Library(bots: [bot], accounts: [personal], projects: projects)
+    archive.library = Library(bots: [bot], accounts: [personal], projects: projects, mainBotID: bot.id)
     archive.selected = bot.id
     let archived = try archive.history(bot.id)
     try render(TimelineSearch(), archive, "search-empty", 620, 502)
@@ -654,6 +657,7 @@ enum Preview {
     if !names.isEmpty && !names.contains(where: { $0.hasPrefix("syntax-") || $0.hasPrefix("code-") }) { return }
     let store = Store(home: home, executable: { _ in nil })
     store.library = Library(bots: [bot], accounts: [account], projects: [])
+    _ = try store.library.prepareMainBot()
     store.selected = bot.id
     let sample = #"""
       `badge` で未読が 0 件のときは空欄にします。

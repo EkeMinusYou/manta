@@ -19,6 +19,9 @@ struct DeskHeader: View {
       if !store.backStack.isEmpty { DeskBackButton() }
       Text(store.page.title).font(display.ui(18, .bold)).lineLimit(1).fixedSize()
         .accessibilityAddTraits(.isHeader)
+      if store.page == .chat, let bot = store.mainBot {
+        ChatBotIdentity(bot: bot)
+      }
       if store.page == .today {
         TimelineView(.everyMinute) { clock in
           Text(clock.date, format: .dateTime.month().day().weekday())
@@ -27,9 +30,9 @@ struct DeskHeader: View {
       }
       Spacer(minLength: 0)
       if compact {
-        actions.labelStyle(.iconOnly)
+        actions.labelStyle(.iconOnly).fixedSize()
       } else {
-        actions
+        actions.fixedSize()
       }
     }
     .padding(.leading, showSidebar ? 28 : 80).padding(.trailing, 24)
@@ -42,14 +45,16 @@ struct DeskHeader: View {
       if store.todayChatVisible {
         Button("進行中の仕事へ") { store.todayChatVisible = false }.buttonStyle(.manta(.link))
       }
+      if let bot = store.mainBot { ChatMemoryButton(bot: bot).id(bot.id) }
       TimelineView(.everyMinute) { clock in
-        Label(clock.date.workTime, systemImage: "clock")
+        Label(clock.date.workTime, systemImage: "clock").labelStyle(.titleAndIcon)
           .font(display.ui(17, .bold)).monospacedDigit()
       }
     case .chat:
       Button { store.sheet = .search } label: { Image(systemName: "magnifyingglass") }
         .buttonStyle(PanelButton()).help("履歴を検索（⌘F）").accessibilityLabel("履歴を検索")
-        .keyboardShortcut("f")
+        .keyboardShortcut("f").disabled(store.mainBot == nil)
+      if let bot = store.mainBot { ChatMemoryButton(bot: bot).id(bot.id) }
       Button { adjustingWidth.toggle() } label: { Image(systemName: "arrow.left.and.right") }
         .buttonStyle(PanelButton(selected: adjustingWidth)).help("読み幅を調整")
         .accessibilityLabel("読み幅を調整")
@@ -86,6 +91,44 @@ struct DeskHeader: View {
     Button { store.navigate(page) } label: {
       Label(page.title, systemImage: page.symbol)
     }.buttonStyle(.manta(.link)).fixedSize().help(page.title)
+  }
+}
+
+struct ChatBotIdentity: View {
+  @Environment(\.display) private var display
+  @EnvironmentObject private var store: Store
+  let bot: Bot
+
+  var body: some View {
+    Button { store.navigate(.profile, botID: bot.id) } label: {
+      HStack(spacing: 8) {
+        BotAvatar(size: 28, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
+        Text(bot.name).font(display.ui(15, .bold)).lineLimit(1).truncationMode(.middle)
+      }
+    }.buttonStyle(.plain).help("\(bot.name) の担当を見る")
+  }
+}
+
+private struct ChatMemoryButton: View {
+  @EnvironmentObject private var store: Store
+  @State private var showingMemory = false
+  let bot: Bot
+
+  var body: some View {
+    Button { showingMemory.toggle() } label: {
+      Label("記憶", systemImage: "book")
+    }
+    .buttonStyle(PanelButton(selected: showingMemory))
+    .help("\(bot.name) の人格と記憶")
+    .popover(isPresented: $showingMemory, arrowEdge: .bottom) {
+      MemoryPanel(bot: bot).frame(width: 360, height: 430).background(Color.mantaInspector)
+    }
+    .onChange(of: store.historyJump) {
+      if showingMemory && store.historyJump != nil {
+        showingMemory = false
+        if store.page == .today { store.todayChatVisible = true }
+      }
+    }
   }
 }
 

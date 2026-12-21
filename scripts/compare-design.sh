@@ -85,6 +85,13 @@ while IFS='|' read -r name node title; do
 </div></details></section>
 HTML
 done <<'FRAMES'
+profile-switcher|nc60a7922427746ceae28599cd8baf660|プロフィールを切り替える
+profile-create|n0ee6aff4d67546d0a5bbd5e1000b858c|仕事用のプロフィールを追加
+profile-settings|nd231a3f502734c41a72c3323abc75b71|メイン担当と共有ノート
+profile-assign|nd836a05af7864f6d900614d5847c2b20|担当 Bot を選択
+profile-approval|n55c14a6eef3646c4a465d49b1c26cafe|専門 Bot への依頼文を確認
+profile-progress|nbb7c1f9a277d4e38b259b560a079ea09|並行する Bot とワーカー
+profile-standalone|n058d1bdd643c42e4bffe01a8cb4de7ed|ワーカー専用フォルダ
 desk-today|n2579a1f254a24f0bbfeab5ea4675c1f7|今日
 desk-chat|n9049c3d06cf7446ab5763cd7e1357108|チャット
 desk-handoff|nffa34a95c0f843a7a25f9525974e4dab|チャットから依頼
@@ -140,7 +147,7 @@ approval-prompt|n371b746695fe4d1fb02050d438025b8f|承認と入力欄
 approval-short|n05914cd31fe244209ef931adb20496e4|最小幅の承認と入力欄
 search|n9df0429529fe4c788b52e10405dc0a22|履歴を検索
 outline|nb6c440bf274646abb0b126e60a8acf5f|依頼の目次
-picker|n1259fd5747ee4ee8af49e8a8119b1df8|ワーカーへの依頼
+picker|na229379c34ee4e9cb78c91d9a2c4dcf7|ワーカーへの依頼
 FRAMES
 {
   echo '</nav>'

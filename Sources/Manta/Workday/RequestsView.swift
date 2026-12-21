@@ -131,6 +131,9 @@ struct WorkRow: View {
     let label: String
     if !item.approvals.isEmpty {
       label = "確認が必要です"
+    } else if !item.delegations.isEmpty {
+      let count = item.delegations.filter { $0.outcome == .completed }.count
+      label = "\(count) / \(item.delegations.count) 件完了"
     } else if let job = item.jobs.first(where: \.active) {
       label = store.turns[job.id]?.activity ?? job.status
     } else if let run = item.run {
@@ -140,7 +143,7 @@ struct WorkRow: View {
     } else if !item.jobs.isEmpty {
       label = item.jobs.map(\.project.name).joined(separator: "・")
     } else {
-      label = item.receipt?.botID == Library.chatID ? "チャット" : "会話から"
+      label = item.receipt?.botID == store.mainBotID ? "チャット" : "会話から"
     }
     return owner + "　·　" + label
   }
@@ -205,15 +208,21 @@ struct RequestDetails: View {
       .first { $0.id == id }
     DeskScroll {
       if let item {
-        HStack(alignment: .top) {
-          DeskTitle(String(item.title.prefix(160)), size: 23)
-          Spacer()
-          StatusPill(value: item.status)
+        if !item.delegations.isEmpty {
+          DelegationProgress(item: item)
+        } else {
+          HStack(alignment: .top) {
+            DeskTitle(String(item.title.prefix(160)), size: 23)
+            Spacer()
+            StatusPill(value: item.status)
+          }
         }
         if !hasInspector { RequestOrigin(item: item) }
-        if !item.approvals.isEmpty {
-          ForEach(item.approvals) { confirmation in PendingRow(approval: confirmation) }
-        }
+        ForEach(item.approvals.filter { approval in
+          approval.delegation == nil && approval.proposal?.delegationID == nil &&
+            !item.delegations.contains { $0.key == approval.turnKey } &&
+            !item.jobs.contains { $0.id == approval.jobID && $0.delegationID != nil }
+        }) { confirmation in PendingRow(approval: confirmation) }
         if let run = item.run {
           if let prompt = run.prompt {
             DeskLabel("依頼内容")
@@ -229,14 +238,17 @@ struct RequestDetails: View {
         }
         if let receipt = item.receipt {
           HistoryText(conversation: receipt.botID, id: receipt.origin, label: "依頼内容")
-          if let response = receipt.response {
+          if let report = receipt.reportID {
+            HistoryText(conversation: receipt.botID, id: report, label: "担当ごとの結果")
+          } else if let response = receipt.response {
             HistoryText(conversation: receipt.botID, id: response,
                         label: item.jobs.isEmpty && !item.active ? "回答" : "依頼時の回答")
           }
         }
-        if !item.jobs.isEmpty {
+        let directJobs = item.jobs.filter { $0.delegationID == nil }
+        if !directJobs.isEmpty {
           DeskTitle("ワーカー", size: 18)
-          ForEach(item.jobs) { job in
+          ForEach(directJobs) { job in
             VStack(alignment: .leading, spacing: 15) {
               DeskRow(symbol: job.icon, title: job.project.name,
                       caption: job.choice.accountID + " · " + job.prompt, status: job.status) {
@@ -343,7 +355,8 @@ struct PendingRow: View {
   var body: some View {
     let job = approval.proposal ?? store.library.jobs.first(where: { $0.id == approval.jobID })
     let name = store.library.conversation(approval.botID)?.name ?? "以前の担当"
-    let destination = job.map { $0.project.name + " · " + $0.choice.accountID } ?? "チャット"
+    let destination = approval.delegation.map { $0.name + " · " + $0.choice.accountID }
+      ?? job.map { $0.project.name + " · " + $0.choice.accountID } ?? "チャット"
     let title = approval.proposal?.prompt ?? approval.commandText ?? approval.detail
     DeskRow(symbol: "checkmark.shield", title: title, caption: name + " · " + destination,
             status: "承認待ち", warning: true) { store.showApproval(approval) }

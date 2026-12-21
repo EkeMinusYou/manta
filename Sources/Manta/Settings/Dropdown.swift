@@ -167,6 +167,7 @@ struct DropdownList<Value: Hashable>: View {
   var selection: Value?
   var width: CGFloat = 325
   var searchPrompt: String?
+  var minimumRowHeight: CGFloat = 36
   let select: (Value) -> Void
 
   @State private var query = ""
@@ -174,7 +175,10 @@ struct DropdownList<Value: Hashable>: View {
   @FocusState private var focus: FocusTarget?
 
   private var searchable: Bool { searchPrompt != nil || options.count > 8 }
-  private var rowHeight: CGFloat { max(36, 32 * CGFloat(display.uiScale) / 100) }
+  private func rowHeight(for option: Option) -> CGFloat {
+    let title = max(36, 32 * CGFloat(display.uiScale) / 100)
+    return max(minimumRowHeight, title + (option.detail == nil ? 0 : 18))
+  }
 
   var body: some View {
     let choices = DropdownChoices(options, selection: selection, query: query)
@@ -241,11 +245,10 @@ struct DropdownList<Value: Hashable>: View {
     if searchable { return 276 }
     var height = CGFloat(max(0, rows.count - 1)) * 2
     for row in rows {
-      height += rowHeight
-      if row.detail != nil { height += 18 }
+      height += rowHeight(for: row)
       if row.tone == .destructive && row != rows.first { height += 9 }
     }
-    return min(310, max(rowHeight, height))
+    return min(310, max(minimumRowHeight, height))
   }
 
   private func commit(_ choices: DropdownChoices<Value>) {
@@ -293,7 +296,7 @@ struct DropdownList<Value: Hashable>: View {
         }
       }
       .padding(.horizontal, 12).padding(.vertical, 5)
-      .frame(maxWidth: .infinity, minHeight: rowHeight + (option.detail == nil ? 0 : 18))
+      .frame(maxWidth: .infinity, minHeight: rowHeight(for: option))
       .contentShape(Rectangle())
     }
     .buttonStyle(DropdownRowStyle(selected: selected, highlighted: cursor == option))

@@ -117,7 +117,9 @@ struct ContentView: View {
             }
           } else {
             VStack(spacing: 0) {
-              DeskHeader(showSidebar: showSidebar, compact: geometry.size.width - panels.sidebar < 615, agenda: $showAgenda) {
+              let actionWidth: CGFloat = store.page == .chat ? 750 : 615
+              let compact = geometry.size.width - panels.sidebar < actionWidth * CGFloat(display.uiScale) / 100
+              DeskHeader(showSidebar: showSidebar, compact: compact, agenda: $showAgenda) {
                 if panels.sidebarCollapsed { showAgenda = false }
                 sidebarVisible = true
               }

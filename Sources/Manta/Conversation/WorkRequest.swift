@@ -8,21 +8,23 @@ struct WorkRequest: View {
   @State var selected = Set<String>()
   @State var chosen: String?
   @State private var creatingBot = false
-  private var owner: String { chosen ?? (store.page == .conversation || store.page == .profile ? store.selected : "") }
+  private var owner: String { chosen ?? store.bot?.id ?? "" }
   @FocusState private var focused: Bool
 
   private var account: Account? {
     guard let bot = store.bots.first(where: { $0.id == owner }) else { return nil }
-    let id = bot.worker.accountID.isEmpty ? bot.main.accountID : bot.worker.accountID
+    let id = bot.workerChoice.accountID
     return store.accounts.first { $0.id == id && bot.allowed.contains(id) }
   }
 
   var body: some View {
     let folders = store.projects(for: owner)
-    let ready = !folders.isEmpty && account != nil
+    let ready = account != nil
+    let taskFolderID = Project.taskFolder.id
     let chooseOwner = store.page != .conversation && store.page != .profile
     let maxRows = chooseOwner ? 2 : 3
-    let listHeight = CGFloat(min(folders.count, maxRows)) * 72 - 8 + (folders.count > maxRows ? 17 : 0)
+    let rowCount = folders.count + 1
+    let listHeight = CGFloat(min(rowCount, maxRows)) * 72 - 8 + (rowCount > maxRows ? 17 : 0)
     VStack(alignment: .leading, spacing: 0) {
       HStack {
         Text("ワーカーに依頼").font(display.ui(19, .bold)).fixedSize()
@@ -35,7 +37,7 @@ struct WorkRequest: View {
         ChoiceMenu(label: "担当する Bot", selection: Binding(get: { owner }, set: { id in
           chosen = id
           let projects = store.projects(for: id)
-          selected = projects.count == 1 ? Set(projects.map(\.id)) : []
+          selected = projects.isEmpty ? [taskFolderID] : []
         }), options: [.init("", "担当を選択")] + store.bots.map {
           .init($0.id, $0.name, detail: $0.responsibility)
         }).padding(.top, 18)
@@ -54,11 +56,24 @@ struct WorkRequest: View {
       if ready {
         ScrollView {
           VStack(spacing: 8) {
+            Toggle(isOn: Binding(
+              get: { selected.contains(taskFolderID) },
+              set: { selected = $0 ? [taskFolderID] : [] }
+            )) {
+              VStack(alignment: .leading, spacing: 3) {
+                Text("専用フォルダ").font(display.ui(14, .semibold))
+                Text("登録プロジェクトを使わない調査や資料作成")
+                  .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
+              }.frame(maxWidth: .infinity, alignment: .leading)
+            }.toggleStyle(SelectionBox())
             ForEach(folders) { project in
               Toggle(isOn: Binding(
                 get: { selected.contains(project.id) },
                 set: { on in
-                  if on { selected.insert(project.id) } else { selected.remove(project.id) }
+                  if on {
+                    selected.remove(taskFolderID)
+                    selected.insert(project.id)
+                  } else { selected.remove(project.id) }
                 }
               )) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -72,7 +87,9 @@ struct WorkRequest: View {
           }
         }
         .frame(height: listHeight).padding(.top, 12)
-        Text("選んだ作業先ごとに同じ依頼を送ります。Git では新しい worktree を作り、通常のフォルダでは直接編集します。")
+        Text(selected.contains(taskFolderID) || folders.isEmpty
+             ? "依頼ごとに空のフォルダを作り、追加指示でも同じ場所を使います。Git の worktree は作りません。"
+             : "選んだ作業先ごとに同じ依頼を送ります。Git では新しい worktree を作り、通常のフォルダでは直接編集します。")
           .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
           .fixedSize(horizontal: false, vertical: true).lineSpacing(3).padding(.top, 12)
         Text("依頼内容").font(display.ui(14, .bold)).padding(.top, 16)
@@ -83,8 +100,7 @@ struct WorkRequest: View {
       } else if store.bots.isEmpty {
         Button("Bot を作成") { creatingBot = true }.buttonStyle(.manta(.secondary)).padding(.vertical, 20)
       } else {
-        Text(owner.isEmpty ? "担当を選ぶと作業先を確認できます。" :
-          account == nil ? "Bot の設定で利用するアカウントを選んでください。" : "Bot の設定で担当するフォルダを選んでください。")
+        Text(owner.isEmpty ? "担当を選ぶと作業先を確認できます。" : "Bot の設定で利用するアカウントを選んでください。")
           .foregroundStyle(Color.mantaMuted).padding(.vertical, 24)
       }
       HStack(spacing: 12) {
@@ -95,7 +111,7 @@ struct WorkRequest: View {
         }
           .buttonStyle(.manta(.plain)).keyboardShortcut(.cancelAction)
         if ready {
-          Button(selected.isEmpty ? "依頼する" : "\(selected.count) 件に依頼") {
+          Button(selected.count > 1 ? "\(selected.count) 件に依頼" : "依頼する") {
             if store.requestWork(request, projectIDs: selected, for: owner) {
               store.workDrafts[store.selected] = nil
               dismiss()
@@ -116,8 +132,8 @@ struct WorkRequest: View {
       }.presentationSizing(.fitted)
     }
     .onAppear {
-      if folders.count == 1, let first = folders.first { selected = [first.id] }
-      focused = ready
+      if selected.isEmpty && folders.isEmpty { selected = [Project.taskFolder.id] }
+      focused = ready && request.isEmpty
     }
   }
 }

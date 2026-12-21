@@ -75,14 +75,15 @@ struct ProfileSwitcherPanel: View {
 
   var body: some View {
     let counts = liveCounts ?? otherCounts
-    let options = controller.profiles.map {
+    let ordered = controller.profiles.sorted { $0.id == profileID && $1.id != profileID }
+    let options = ordered.map {
       DropdownOption($0.id, $0.name, symbol: $0.symbol, detail: counts[$0.id])
     }
     VStack(alignment: .leading, spacing: 0) {
       Text("プロフィール").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
         .accessibilityAddTraits(.isHeader)
         .padding(.horizontal, 18).padding(.top, 14)
-      DropdownList(options: options, selection: profileID, width: width, select: select)
+      DropdownList(options: options, selection: profileID, width: width, minimumRowHeight: 52, select: select)
       Hairline().padding(.horizontal, 16).padding(.bottom, 6)
       action("プロフィールを追加", symbol: "plus", perform: add)
       action("プロフィールの設定", symbol: "gearshape", perform: settings)

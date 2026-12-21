@@ -49,7 +49,7 @@ struct DeskSidebar: View {
         VStack(spacing: compact ? 1 : 3) {
           navigation(.today)
           navigation(.chat, count: store.unread.contains(store.mainBotID) ? "●" : nil,
-                     detail: store.profileID == nil ? nil : store.mainBot?.name)
+                     detail: store.mainBot?.name)
           navigation(.requests)
           navigation(.schedules)
           rule
@@ -150,8 +150,9 @@ struct DeskSidebar: View {
   private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
     let selected = bot.id == store.selected && (store.page == .profile || store.page == .conversation)
     let count = store.pendingByBot[bot.id, default: 0]
-    let main = store.profileID != nil && bot.id == store.mainBotID
-    let working = store.library.jobs.contains { $0.botID == bot.id && $0.active } || store.turns[bot.id] != nil
+    let main = bot.id == store.mainBotID
+    let working = store.turns.values.contains { $0.botID == bot.id && !$0.cancelled }
+      || store.library.jobs.contains { $0.botID == bot.id && $0.active }
     return Button {
       store.navigate(.profile, botID: bot.id, push: false)
     } label: {

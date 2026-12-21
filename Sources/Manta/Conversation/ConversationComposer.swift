@@ -7,9 +7,13 @@ struct ConversationComposer: View {
   @FocusState private var focused: Bool
   let bot: Bot
 
+  private var account: Account? {
+    store.accounts.first { $0.id == bot.main.accountID && bot.allowed.contains($0.id) }
+  }
+
   var body: some View {
-    let personal = bot.id == Library.chatID
-    let hint = personal ? "質問する、仕事を頼む…" : "\(bot.name)にメッセージ"
+    let isMainChat = store.page.personal && bot.id == store.mainBotID
+    let hint = "\(bot.name)にメッセージ"
     let compact = layout.compactHeight
     let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     VStack(alignment: .leading, spacing: 12) {
@@ -32,21 +36,21 @@ struct ConversationComposer: View {
           .buttonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
         }.fixedSize(horizontal: false, vertical: true)
       }
-      if personal {
-        HStack {
-          Button { store.sheet = .chatSetup } label: {
-            let account = store.accounts.first { $0.id == bot.main.accountID }
-            Label(account?.label ?? "チャット用のアカウントを選択",
-                  systemImage: account == nil ? "person.crop.circle.badge.plus" : "person.crop.circle")
+      if isMainChat {
+        HStack(spacing: 8) {
+          Button { store.openSettings() } label: {
+            Label(account?.label ?? "アカウントを設定",
+                  systemImage: account == nil ? "person.crop.circle.badge.plus" : "gearshape")
               .lineLimit(1).truncationMode(.middle)
-            Image(systemName: "chevron.down").font(.caption)
-          }.buttonStyle(.manta(.link)).disabled(store.busy)
-          Spacer()
-          if !compact {
-            Button { store.sheet = .work } label: {
-              Label("ワーカーに依頼", systemImage: "square.stack.3d.up")
-            }.buttonStyle(.manta(.link))
-          }
+          }.buttonStyle(.manta(.link)).help("この Bot の設定を開く")
+          Spacer(minLength: 0)
+          Button { store.sheet = .work } label: {
+            Label("ワーカーに依頼", systemImage: "square.stack.3d.up")
+              .labelStyle(.iconOnly)
+          }.buttonStyle(.manta(.link)).help("ワーカーに依頼")
+          Button { store.sheet = .delegate } label: {
+            Label("Bot に依頼", systemImage: "arrow.turn.up.right").fixedSize()
+          }.buttonStyle(.manta(.secondary)).controlSize(.small)
         }
       }
       HStack(alignment: .bottom, spacing: 12) {
@@ -72,7 +76,7 @@ struct ConversationComposer: View {
               .lineLimit(1).frame(height: 36).accessibilityHidden(true)
           }
           Button {
-            if personal && bot.main.accountID.isEmpty { store.sheet = .chatSetup }
+            if isMainChat && account == nil { store.openSettings() }
             else { store.send() }
             focused = true
           } label: {

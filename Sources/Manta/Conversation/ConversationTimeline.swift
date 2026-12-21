@@ -19,12 +19,7 @@ struct ConversationTimeline: View {
   var body: some View {
     let messages = store.messages
     let messageIDs = Set(messages.map(\.id))
-    let personal = bot.id == Library.chatID
-    let linkedJobs = personal ? store.library.jobs.filter { $0.chatOrigin != nil } : store.jobs
-    let jobs = Dictionary(grouping: linkedJobs) { job -> String? in
-      guard let id = personal ? job.chatOrigin : job.originMessageID, messageIDs.contains(id) else { return nil }
-      return id
-    }
+    let jobs = workByMessage(messageIDs)
     if store.sourceMessageID != nil {
       HStack(spacing: 14) {
         Label("過去の会話", systemImage: "clock.arrow.circlepath")
@@ -42,17 +37,8 @@ struct ConversationTimeline: View {
       LazyVStack(spacing: display.messageSpacing) {
         if store.messages.isEmpty && store.streaming.isEmpty {
           VStack(spacing: 15) {
-            if personal {
-              Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 32))
-                .foregroundStyle(display.accent.ink)
-            } else {
-              BotAvatar(size: 58, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
-            }
-            Text(personal ? "チャット" : "\(bot.name)との会話").font(.title2.bold())
-            Text(personal ? "質問や下書きの作成を頼めます。プロジェクトの仕事は、担当と内容を確認してから始まります。"
-              : "話題が変わっても、この会話で続けられます。以前のやり取りは履歴から探せます。")
-              .foregroundStyle(Color.mantaMuted).multilineTextAlignment(.center)
-              .frame(maxWidth: 340).lineSpacing(4)
+            BotAvatar(size: 58, colorIndex: store.bots.firstIndex(of: bot) ?? 0)
+            Text("\(bot.name)との会話").font(.title2.bold())
           }.padding(.vertical, 36)
         }
         ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
@@ -157,6 +143,22 @@ struct ConversationTimeline: View {
         }.buttonStyle(.manta(.secondary)).padding(.bottom, 12)
       }
     }
+  }
+
+  private func workByMessage(_ messageIDs: Set<String>) -> [String?: [Job]] {
+    var grouped = [String?: [Job]]()
+    for job in store.library.jobs {
+      let origin: String?
+      if job.botID == bot.id {
+        origin = job.originMessageID
+      } else if let id = job.chatOrigin, (job.chatBotID ?? Library.chatID) == bot.id {
+        origin = id
+      } else {
+        continue
+      }
+      grouped[origin.flatMap { messageIDs.contains($0) ? $0 : nil }, default: []].append(job)
+    }
+    return grouped
   }
 
   private func workLinks(_ jobs: [Job]) -> some View {
@@ -330,12 +332,7 @@ struct ConversationTimeline: View {
 
   private func assistantRow(_ text: String, time: Date?, message: Message? = nil) -> some View {
     HStack(alignment: .top, spacing: 13) {
-      if bot.id == Library.chatID {
-        Image(systemName: "bubble.left.and.bubble.right").foregroundStyle(display.accent.ink)
-          .frame(width: 32, height: 22)
-      } else {
-        BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
-      }
+      BotAvatar(size: 32, colorIndex: store.bots.firstIndex(where: { $0.id == bot.id }) ?? 0)
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 9) {
           Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)

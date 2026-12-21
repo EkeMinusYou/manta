@@ -59,7 +59,8 @@ private struct MantaWindow: View {
           if let entry = store.editingSchedule {
             AutomationEditor(value: entry, scheduler: store.scheduler)
           }
-        case .chatSetup: ChatSetup(choice: store.library.chatChoice ?? Choice())
+        case .delegate:
+          BotRequest(request: store.delegationDrafts[store.mainBotID] ?? store.draft)
         }
       }
       .modifier(ErrorAlert(sheet: sheet))

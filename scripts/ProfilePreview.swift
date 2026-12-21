@@ -49,4 +49,83 @@ extension Preview {
     try render(SettingsView(), work, "profile-settings-wide", 1120, 740)
     try render(SettingsView(), work, "profile-settings-compact", 860, 600, dark: true)
   }
+
+  static func teamExamples(home: URL) throws {
+    let controller = ProfileController(root: home, executable: { _ in nil })
+    defer { withExtendedLifetime(controller) {} }
+    try controller.create(name: "仕事", symbol: "briefcase")
+    guard let store = controller.active else { throw MantaError("Preview work profile is missing") }
+    let account = Account(provider: .codex, name: "work")
+    store.addAccount(account)
+    store.setChatChoice(account.chatDefault)
+    guard let source = store.mainBot else { throw MantaError("Preview main bot is missing") }
+    var dev = Bot(id: "dev", name: "開発担当", allowed: [account.id], main: account.chatDefault)
+    var qa = Bot(id: "quality", name: "品質管理", allowed: [account.id], main: account.chatDefault)
+    dev.role = "Web・API 開発"
+    qa.role = "リリース判定"
+    store.navigate(.chat)
+    try render(BotRequest(), store, "profile-assign-empty", 532, 410)
+    store.library.bots.append(contentsOf: [dev, qa])
+    try render(BotRequest(request: "今週の変更点をまとめてください。", selected: [dev.id]),
+               store, "profile-assign", 532, 466)
+    store.navigate(.conversation, botID: dev.id)
+    try render(WorkRequest(request: "類似サービスのリリース情報を比較してください。",
+                           selected: [Project.taskFolder.id]), store, "profile-standalone", 500, 424, dark: true)
+    store.navigate(.chat)
+    let prompt = "今週のリリース準備"
+    let origin = try store.record(source.id, "user", prompt)
+    let response = try store.record(source.id, "assistant", "開発担当と品質管理に確認を依頼できます。",
+                                    requestID: origin)
+    let key = WorkItem.key(source.id, origin)
+    let task = "今週の変更点と、リリース前に確認すべき点をまとめてください。"
+    var first = try store.proposeDelegation(to: dev.id, task: task)
+    first.workID = key
+    var second = try store.proposeDelegation(to: qa.id, task: "テスト結果を確認")
+    second.workID = key
+    guard var one = first.delegation, var two = second.delegation else {
+      throw MantaError("Preview delegation failed")
+    }
+    store.pending = [first]
+    try render(DelegationPanel(approval: first, delegation: one), store,
+               "profile-approval", 596, 230, dark: true)
+    store.pending.append(second)
+    try render(ContentView(), store, "profile-chat-wide", 1280, 820)
+    try render(ContentView(), store, "profile-chat-compact", 860, 600, dark: true)
+    store.pending = []
+    one.requestID = try store.record(dev.id, "system", "Manta からの依頼\n今週の変更点を確認")
+    one.resultID = try store.record(dev.id, "assistant", "変更は 3 件です。", requestID: one.requestID)
+    one.state = .finished(.completed)
+    two.requestID = try store.record(qa.id, "system", "Manta からの依頼\nテスト結果を確認")
+    two.state = .workers(.completed)
+    let receipt = WorkReceipt(id: key, botID: source.id, botName: source.name, choice: source.main,
+       createdAt: .now, origin: origin, title: prompt, response: response, delegations: [one, two])
+    store.library.receipts = [receipt]
+    let job = Job(botID: qa.id, project: Project(path: "/Projects/アプリ"), choice: qa.workerChoice,
+                  prompt: "テスト結果を確認", status: "承認待ち", workID: key, botName: qa.name,
+                  delegationID: two.id)
+    store.library.jobs = [job]
+    guard let item = store.workItem(key) else { throw MantaError("Preview work item is missing") }
+    let progress = DelegationProgress(item: item).padding(.horizontal, 20).padding(.top, 17)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background(Color.mantaSurface)
+    try render(progress, store, "profile-progress", 592, 298)
+    store.pending = [
+      Approval(botID: qa.id, jobID: job.id, detail: "テストを実行", options: ["今回のみ許可", "拒否"], workID: key)
+    ]
+    store.navigate(.request(key))
+    try render(ContentView(), store, "profile-result-wide", 1280, 820)
+    try render(ContentView(), store, "profile-result-compact", 860, 600, dark: true)
+    store.navigate(.requests)
+    try render(ContentView(), store, "profile-requests-compact", 860, 600)
+    store.navigate(.today)
+    try render(ContentView(), store, "profile-today-wide", 1500, 900)
+    try render(ContentView(), store, "profile-today-compact", 860, 600, dark: true)
+    var large = store.appearance
+    large.uiScale = DisplayPreferences.uiScales.upperBound
+    store.setAppearance(large)
+    store.navigate(.chat)
+    store.pending = [first, second]
+    try render(ContentView(), store, "profile-chat-large", 860, 600, dark: true)
+    try render(BotRequest(request: task, selected: [dev.id, qa.id]), store, "profile-assign-large", 532, 540)
+  }
 }

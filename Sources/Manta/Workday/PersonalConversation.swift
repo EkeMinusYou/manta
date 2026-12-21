@@ -2,46 +2,35 @@ import SwiftUI
 
 struct PersonalConversation: View {
   @EnvironmentObject private var store: Store
-  @Environment(\.display) private var display
-  @Environment(\.conversationLayout) private var layout
   let hasInspector: Bool
 
   var body: some View {
     let overview = store.page == .today && !store.todayChatVisible && store.focusedApproval == nil
-    if let bot = store.bot {
-      VStack(spacing: 0) {
-        if overview {
-          TodayOverview(hasInspector: hasInspector)
-        } else {
-          if store.page == .today {
-            HStack {
-              DeskTitle("チャット", size: 18)
-              Spacer()
-              expandChat
-            }.padding(.horizontal, 32).padding(.top, 12)
-          }
+    VStack(spacing: 0) {
+      if overview {
+        TodayOverview(hasInspector: hasInspector)
+      }
+      if let bot = store.mainBot {
+        if store.page == .today {
+          HStack {
+            ChatBotIdentity(bot: bot)
+            Spacer(minLength: 0)
+            expandChat
+          }.padding(.horizontal, 32).padding(.vertical, 12)
+        }
+        if !overview {
           ConversationTimeline(bot: bot) { id in
             if let job = store.library.jobs.first(where: { $0.id == id }) { store.showJob(job) }
-          }
+          }.id(bot.id)
         }
         if let approval = store.focusedApproval {
-          Group {
-            if let handoff = approval.handoff {
-              HandoffPanel(approval: approval, handoff: handoff)
-            } else {
-              ApprovalPanel(item: approval)
-            }
-          }
-          .id(approval.id).fixedSize(horizontal: false, vertical: true)
-        }
-        if overview {
-          HStack {
-            DeskTitle("チャット", size: 20)
-            Spacer()
-            expandChat
-          }.padding(.horizontal, 36).padding(.vertical, 12)
+          ApprovalPanel(item: approval)
+            .id(approval.id).fixedSize(horizontal: false, vertical: true)
         }
         ConversationComposer(bot: bot)
+      } else if !overview {
+        Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.primary))
+          .frame(maxHeight: .infinity)
       }
     }
   }
@@ -132,7 +121,7 @@ private struct TodayOverview: View {
 
   @ViewBuilder private var idle: some View {
     if store.bots.isEmpty {
-      DeskNote("質問や資料の下書きは、下のチャットから始められます。プロジェクトの作業を任せるには、担当する Bot を作成してください。")
+      DeskNote("Bot を作成すると、チャットや作業の依頼を始められます。")
       Button("Bot を作成") { store.sheet = .newBot }.buttonStyle(.manta(.secondary))
     } else {
       DeskNote("今は実行中の仕事がありません。")
@@ -141,66 +130,6 @@ private struct TodayOverview: View {
         Button("仕事を予約") { store.editSchedule() }.buttonStyle(.manta(.link))
       }
     }
-  }
-}
-
-struct ChatSetup: View {
-  @EnvironmentObject private var store: Store
-  @Environment(\.display) private var display
-  @Environment(\.dismiss) private var dismiss
-  @State var choice: Choice
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      DeskTitle("チャットの設定")
-      DeskNote("「今日」と「チャット」で使います。Bot ごとの会話、記憶、作業先は共有しません。")
-      if store.accounts.isEmpty {
-        DeskNote("最初のアカウントを登録して、CLI にログインしてください。")
-        RegisterAccount(compact: true) { registered in choice = registered.chatDefault }
-      } else {
-        ChoiceMenu(
-          label: "チャットで使うアカウント",
-          selection: Binding(get: { choice.accountID }, set: { id in
-            choice = store.accounts.first { $0.id == id }?.chatDefault ?? Choice()
-          }), options: [.init("", "アカウントを選択")] + store.accounts.map(DropdownOption.account))
-        if let account = store.accounts.first(where: { $0.id == choice.accountID }) {
-          HStack {
-            DeskLabel("認証")
-            Spacer()
-            LoginButton(account: account, compact: true)
-          }
-          SettingsLine(title: "モデル") {
-            TextField("既定のモデル", text: $choice.model).modifier(MantaField())
-          }
-          SettingsLine(title: "権限") {
-            ChoiceMenu(label: "権限", selection: $choice.mode,
-                       options: DropdownOption.permissions(for: account.provider, current: choice.mode)
-                        .filter { account.chatModes.contains($0.id) })
-          }
-          DeskNote("会話を別のアカウントで続ける場合も履歴は残り、直近の発言が新しい利用先に送られます。")
-        }
-      }
-      if !store.showsSettings && !store.accounts.isEmpty {
-        Button("アカウントを登録・管理…") {
-          store.sheet = nil
-          store.openSettings(.accounts)
-        }.buttonStyle(.manta(.link))
-      }
-      if store.turns[Library.chatID] != nil {
-        DeskNote("応答が終わると設定を変更できます。")
-      }
-      Hairline()
-      HStack {
-        Spacer()
-        Button("キャンセル", role: .cancel) { dismiss() }.buttonStyle(.manta(.plain))
-          .keyboardShortcut(.cancelAction)
-        Button("保存") {
-          if store.setChatChoice(choice) { dismiss() }
-        }
-        .buttonStyle(.manta(.primary, width: 90)).keyboardShortcut("s")
-        .disabled(store.turns[Library.chatID] != nil || choice == (store.library.chatChoice ?? Choice()))
-      }
-    }.frame(width: 462).padding(28).background(Color.mantaSurface)
   }
 }
 

@@ -5,14 +5,15 @@ extension Preview {
   static func workday(home: URL) throws {
     let names = CommandLine.arguments.dropFirst()
     if !names.isEmpty && !names.contains(where: { $0.hasPrefix("desk-") }) { return }
-    let store = Store(home: home, opensToday: true, executable: { _ in nil })
+    let profiles = ProfileController(root: home, executable: { _ in nil })
+    defer { withExtendedLifetime(profiles) {} }
+    guard let store = profiles.active else { throw MantaError("Could not open sample profile") }
     func screen(_ name: String, _ page: DeskPage, botID: String? = nil) throws {
       store.navigate(page, botID: botID, push: false)
       try render(ContentView(), store, "desk-" + name, 1280, 820)
       try render(ContentView(), store, "desk-" + name + "-compact", 860, 600, dark: true)
     }
     try screen("empty", .today)
-    try render(ChatSetup(choice: Choice()), store, "desk-first-login", 518, 343)
     try screen("no-chat", .chat)
     try screen("no-services", .services)
     try screen("no-reviews", .reviews)
@@ -30,7 +31,7 @@ extension Preview {
     mina.role = "集計・週次レポート"
     var sora = Bot(id: "sora", name: "ソラ", allowed: [personal.id], main: personal.chatDefault, upkeepDays: 0)
     sora.role = "会議資料の作成"
-    store.library.bots = [dev, mina, sora]
+    store.library.bots += [dev, mina, sora]
     store.library.projects = [web, api]
     store.setChatChoice(personal.chatDefault)
     let now = Date()
@@ -157,7 +158,6 @@ extension Preview {
     try render(ConnectionEditor(value: oauth).environmentObject(shared), store, "desk-github-shared", 560, 422)
     try render(ConnectionEditor(value: manual), store, "desk-github-token", 560, 500)
     store.services.preview([github, gitea, calendar, slack], items, at: now)
-    try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 462)
     try render(WorkRequest(request: "API のテストを追加", selected: [web.id, api.id], chosen: dev.id),
                store, "desk-work", 500, 525)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
@@ -193,7 +193,6 @@ extension Preview {
     try screen("large", .today)
     try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
                store, "desk-share-large", 510, 554)
-    try render(ChatSetup(choice: personal.chatDefault), store, "desk-setup-large", 518, 511)
     try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
                "desk-editor-large", 560, 552)
     large.sidebarWidth = 380
