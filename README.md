@@ -55,20 +55,42 @@ Git プロジェクトでワーカーを使うには Git と [Worktrunk](https:/
 
 ## サービス連携
 
-左下の「サービス連携」で必要なサービスだけを追加します。接続ごとに表示名、確認対象と読み取り用の認証情報を指定します。対象はカンマで区切れます。サービス側で取得したトークンを使います。
+左下の「サービス連携」で必要なサービスだけを追加します。接続ごとに表示名、確認対象と認証方法を指定します。対象はカンマで区切れます。
 
 | 接続先 | 入力する対象と認証情報 | Manta で見える範囲 |
 | --- | --- | --- |
-| [GitHub](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) | 本人情報、対象の PR を読めるトークン。確認範囲は「アカウント全体」か「個別に指定」 | 開いている PR のうち自分に直接届いたレビュー依頼 |
+| [GitHub](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) | GitHub App の OAuth または本人情報と対象の PR を読める個人トークン。確認範囲は「アカウント全体」か「個別に指定」 | 開いている PR のうち自分に直接届いたレビュー依頼 |
 | [Gitea](https://docs.gitea.com/api/operations/repo-list-pull-requests/) | HTTPS のサーバー URL、`owner/repository` と本人情報、リポジトリ、PR を読めるトークン | 自分に直接届いたレビュー依頼。依頼先が返らない場合は要確認 |
 | [Google Calendar](https://developers.google.com/workspace/calendar/api/v3/reference/events/list) | `primary` またはカレンダー ID と、予定を読めるアクセストークンか更新用の OAuth JSON | 今日から7日分。辞退・取り消しを除く。会議の準備を別途予約できる |
 | [Slack](https://docs.slack.dev/reference/methods/conversations.history/) | チャンネル ID と対象の履歴を読めるユーザートークン | 直近7日間の投稿と[スレッド](https://docs.slack.dev/reference/methods/conversations.replies/)から未返信のメンションを抽出。自分の投稿を「相手待ち」に追加できる |
 
-**GitHub の新規接続は「アカウント全体」で始まります。** リポジトリ名を入力せず、トークンで検索できる範囲の[本人宛てのレビュー依頼](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-pull-request-review-status-and-reviewer)をまとめて確認できます。チーム宛てだけの依頼は含みません。
+### GitHub に OAuth で接続する
+
+「サービス連携」→ GitHub の「接続を追加」→「OAuth」を選びます。以前の接続は「編集」から変更できます。Manta が [GitHub のデバイス認証](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token)を直接行います。GitHub CLI のインストールやターミナルでの操作は不要です。
+
+**「GitHub App を設定」と表示された場合** は、最初に連携元のアプリを GitHub に一度登録します。すでに GitHub App を持っている場合は設定を確認して手順3へ進めます。
+
+1. 「登録画面を開く」を押します。[登録フォーム](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-using-url-parameters)にはアプリ名、PR の読み取り権限、Webhook オフが入ります。「Enable Device Flow」をオンにして作成してください。既定は自分のアカウントのみです。他の組織にもインストールする場合は [Any account（公開）](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)を選びます。
+2. 作成した GitHub App の「Install App」で確認先を選びます。「All repositories」を選ぶとそのアカウントのリポジトリをまとめて許可できます。非公開リポジトリを持つ組織ごとにインストールが必要で、[管理者の承認が必要な場合](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party)もあります。
+3. [GitHub App の設定](https://github.com/settings/apps)の「General」にある **Client ID** を Manta に入力し、「ログインに進む」を押します。App ID、Client secret、秘密鍵は入力しません。
+
+**「GitHub でログイン」と表示された場合** は、新規登録は不要です。組織や個人にまだインストールしていない場合は「GitHub でインストール先を選ぶ」または提供者のリンクから対象を選んでください。
+
+「GitHub でログイン」を押し、Manta に表示されたコードを「コピーして GitHub を開く」でコピーし、`github.com/login/device` で入力します。アプリ名とアカウントを確認して承認し、Manta に戻ってユーザー名を確認してから「保存して確認」を押します。次の起動でも使うには「次回も使うためにキーチェーンに保存」をオンにします。接続の解除はこの Mac にだけ反映されます。必要なら [GitHub 側の承認](https://github.com/settings/apps/authorizations)も取り消してください。
+
+**Manta を配布する場合** は、提供者が個人または組織のアカウントで GitHub App を一つ[登録](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)し、「Any account」を選びます。利用者は自分のアカウントでログインし、各組織が対象リポジトリを管理します。認証情報は利用者ごとに分かれます。
+
+`./scripts/package.sh` の実行時に `MANTA_GITHUB_CLIENT_ID` に公開用の Client ID を指定します。`MANTA_GITHUB_APP_SLUG` に [インストール用 URL](https://docs.github.com/en/apps/sharing-github-apps/sharing-your-github-app) `https://github.com/apps/APP-NAME/installations/new` の `APP-NAME` の部分も指定すると、Manta から対象の選択画面を開けます。配布用に組み込むのはこの二つの公開情報だけです。
+
+Client ID を組み込まない場合も、Mac 上の保存済みの GitHub App が一つなら次の接続でその ID を使えます。ログインするアカウントは接続ごとに確認します。
+
+### 確認範囲と認証情報
+
+**GitHub の新規接続は「アカウント全体」で始まります。** リポジトリ名を入力せず、本人と GitHub App の両方がアクセスできる範囲で[本人宛てのレビュー依頼](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-pull-request-review-status-and-reviewer)をまとめて確認できます。チーム宛てだけの依頼は含みません。
 
 以前の接続を切り替えるには「サービス連携」→ GitHub の「編集」→「アカウント全体」→「保存して確認」を選びます。「個別に指定」に戻すと、前に指定した `owner/repository` の一覧を使えます。
 
-トークンに許可した範囲は変わりません。[組織ごとにトークンを分けている場合](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)は、それぞれを別の接続として追加します。同じアカウントで重複した依頼は一件にまとめます。組織の結果が欠ける場合は、対象リポジトリの権限と [SSO 承認](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api)を確認してください。
+GitHub App を登録せずに使うには「トークン」を選びます。以前のトークン接続は維持されます。[組織ごとにトークンを分けている場合](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)は、それぞれを別の接続として追加します。同じアカウントで重複した依頼は一件にまとめます。組織の結果が欠ける場合は、対象リポジトリの権限と [SSO 承認](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api)を確認してください。
 
 Google の更新用 JSON は `client_id` と `refresh_token` を含む形式です。必要に応じて `client_secret` も指定できます。トークンは既定で今回の起動中だけ使い、明示的に選択した場合にキーチェーンに保存します。
 

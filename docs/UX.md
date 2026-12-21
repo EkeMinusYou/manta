@@ -35,10 +35,12 @@
 
 ## LazyPencil と SwiftUI を照合する
 
-`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む49組の比較を `.build/previews/comparison/index.html` に出力する。
+`lazypencil` と ImageMagick の `magick` が使える環境で `./scripts/compare-design.sh` を実行する。内部で `./scripts/preview.sh` を実行し、[仕事全体の画面](INTERACTION.md)を含む54組の比較を `.build/previews/comparison/index.html` に出力する。
 
 - `desk-today`、`desk-handoff`、`desk-requests`、`desk-result`、`desk-schedule`、`desk-profile` をそれぞれ `-compact` と比べる。予定、送信先、進行中の仕事、次の担当と実行時の担当が読めることを確認する。
 - `desk-proposal` と `desk-confirmed` は未登録と登録後の予約を区別する。`desk-no-services`、`desk-stale`、`desk-share` で未接続、取得失敗、送信前の確認を見る。
+- `desk-github-shared` は共通の GitHub App を設定した配布版。登録手順を経ずにインストール先を選び、ログインできることを確認する。
+- `desk-github-setup` で初回登録の手順と Client ID の入力欄、`desk-github-code` で承認先、期限、中止とコピーの導線を確認する。`desk-github-linked` と `desk-github-token` では認証方法、保存先と利用者を見分けられることを確認する。各画面の `-large` は文字を120%にしたダーク表示。
 - `desk-github` と `desk-github-selected` を比べ、リポジトリの入力欄は個別指定のときだけ表示されることを確かめる。`desk-services` と `desk-github-partial` は確認範囲と取得できなかった組織の警告を広幅・最小幅で見る。
 - 「重ねて見る」でスライダーを動かし、見出し、区切り線、入力欄、ボタン、本文の折り返しを確認する。記憶と自動化は右端のパネル、`usage-large` は下端の使用量バーを切り出す。
 - `wide-monitor`、`wide-message`、`narrow-column`、`compact-message` で同じ長文の折り返しと入力欄の位置を見る。`long-paste` と `long-source` で折りたたみと出典表示、`approval-short` で高さ600 ptの承認待ちを確認する。

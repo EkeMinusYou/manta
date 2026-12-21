@@ -1,6 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+client_id=${MANTA_GITHUB_CLIENT_ID:-}
+app_slug=${MANTA_GITHUB_APP_SLUG:-}
+if [[ -n "$client_id" && ! "$client_id" =~ ^Iv[A-Za-z0-9.]{14,30}$ ]]; then
+  echo "Expected the public Client ID of a GitHub App." >&2
+  exit 1
+fi
+if [[ -n "$app_slug" && ( -z "$client_id" || ! "$app_slug" =~ ^[a-z0-9][a-z0-9-]{0,33}$ ) ]]; then
+  echo "Supply a GitHub App slug and its public Client ID." >&2
+  exit 1
+fi
 swift build -c release
 bin=$(swift build -c release --show-bin-path)
 app=dist/Manta.app
@@ -16,8 +26,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>Manta.icns</string>
   <key>CFBundleIdentifier</key><string>com.ekeminusyou.manta</string>
   <key>CFBundleExecutable</key><string>Manta</string>
-  <key>CFBundleVersion</key><string>10</string>
-  <key>CFBundleShortVersionString</key><string>0.7.1</string>
+  <key>CFBundleVersion</key><string>11</string>
+  <key>CFBundleShortVersionString</key><string>0.7.2</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleDevelopmentRegion</key><string>ja</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
@@ -26,6 +36,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+if [[ -n "$client_id" ]]; then
+  plutil -insert MantaGitHubClientID -string "$client_id" "$app/Contents/Info.plist"
+fi
+if [[ -n "$app_slug" ]]; then
+  plutil -insert MantaGitHubAppSlug -string "$app_slug" "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
