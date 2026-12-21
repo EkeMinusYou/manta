@@ -1,0 +1,197 @@
+import SwiftUI
+
+struct DeskSidebar: View {
+  @Environment(\.display) private var display
+  @EnvironmentObject private var store: Store
+  @ObservedObject var hub: ServiceHub
+  let height: CGFloat
+  let hide: () -> Void
+
+  private var compact: Bool { height < 700 }
+  private var reviewLimit: Int {
+    if compact { return 0 }
+    let available = height - (display.uiScale > 105 ? 650 : 610)
+    return min(3, max(0, Int(available / 48)))
+  }
+
+  private var current: DeskPage {
+    if case .external(let id) = store.page, let item = hub.items.first(where: { $0.id == id }) {
+      switch item.kind {
+      case .review: return .reviews
+      case .mention: return .replies
+      case .sent: return .waiting
+      case .event: return .schedules
+      }
+    }
+    return store.page.section
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        if compact && display.showsTitle {
+          Text("Manta").font(display.ui(16, .bold)).padding(.leading, 69).lineLimit(1)
+        }
+        Spacer(minLength: 0)
+        Button(action: hide) { Image(systemName: "sidebar.left") }
+          .buttonStyle(PanelButton()).help("サイドバーを隠す").accessibilityLabel("サイドバーを隠す")
+      }.frame(height: compact ? 40 : 46).padding(.trailing, 2)
+      if display.showsTitle && !compact {
+        Text("Manta").font(display.ui(24, .bold))
+          .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+          .padding(.leading, 11).padding(.bottom, 7)
+      }
+      ScrollView {
+        VStack(spacing: compact ? 1 : 3) {
+          navigation(.today)
+          navigation(.chat, count: store.unread.contains(Library.chatID) ? "●" : nil)
+          navigation(.requests)
+          navigation(.schedules)
+          rule
+          navigation(.reviews, count: hub.count(hub.reviews.count, for: [.github, .gitea]))
+          ForEach(hub.reviews.prefix(reviewLimit)) { review in reviewLink(review) }
+          navigation(.approvals, count: String(store.pending.count), warning: !store.pending.isEmpty)
+          navigation(.replies, count: hub.count(hub.mentions.count, for: [.slack]))
+          navigation(.waiting, count: hub.count(hub.preferences.watching.count, for: [.slack]))
+          rule
+          HStack {
+            Text("Bot 一覧").font(display.ui(12, .bold)).foregroundStyle(Color.mantaMuted)
+              .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button { store.sheet = .newBot } label: { Image(systemName: "plus") }
+              .keyboardShortcut("n", modifiers: .command)
+              .buttonStyle(PanelButton()).help("新しい Bot（⌘N）").accessibilityLabel("新しい Bot")
+          }.frame(height: 29).padding(.leading, 12).padding(.trailing, 2)
+          if store.bots.isEmpty {
+            Button("最初の Bot を作成") { store.sheet = .newBot }
+              .buttonStyle(.manta(.link)).frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.leading, 7)
+          }
+          ForEach(Array(store.bots.enumerated()), id: \.element.id) { index, bot in
+            botRow(bot, colorIndex: index)
+          }
+        }
+        .padding(.bottom, 10)
+      }
+      .scrollIndicators(.automatic)
+      Hairline().padding(.horizontal, 10).padding(.vertical, 6)
+      navigation(.services, count: hub.snapshots.values.contains { $0.warning != nil } ? "!" : nil,
+                 warning: true)
+      Button { store.openSettings(store.bots.isEmpty ? .accounts : .bot) } label: {
+        rowLabel("設定", icon: "gearshape")
+      }.buttonStyle(DeskRowStyle()).help("設定（⌘,）")
+    }
+    .padding(.horizontal, 10).padding(.bottom, 9)
+    .background(SidebarBackground())
+  }
+
+  private var rule: some View {
+    Hairline().padding(.horizontal, 10).padding(.vertical, compact ? 4 : 7)
+  }
+
+  private func navigation(_ page: DeskPage, count: String? = nil, warning: Bool = false) -> some View {
+    Button {
+      store.navigate(page, push: false)
+    } label: {
+      rowLabel(page.title, icon: page.symbol, count: count, warning: warning, selected: current == page)
+    }
+    .buttonStyle(DeskRowStyle(selected: current == page))
+    .accessibilityAddTraits(current == page ? .isSelected : [])
+    .help(page.title + (count == "–" ? " · 未接続" : count == "…" ? " · 未確認" : ""))
+  }
+
+  private func rowLabel(
+    _ text: String, icon: String, count: String? = nil, warning: Bool = false, selected: Bool = false
+  ) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: icon).font(.system(size: 15, weight: .medium)).frame(width: 18)
+        .foregroundStyle(warning && count != nil ? Color.mantaWarning :
+          (selected ? display.accent.ink : Color.mantaMuted))
+      Text(text).font(display.ui(14, .semibold)).lineLimit(1)
+      Spacer(minLength: 0)
+      if let count {
+        Text(count).font(display.ui(13, .semibold)).monospacedDigit().fixedSize()
+          .foregroundStyle(warning ? Color.mantaWarning : Color.mantaMuted)
+      }
+    }
+    .foregroundStyle(selected ? display.accent.ink : .mantaInk)
+    .padding(.horizontal, 12).frame(minHeight: compact ? 30 : 34)
+  }
+
+  private func reviewLink(_ review: InboxItem) -> some View {
+    let provider = hub.connections.first { $0.id == review.connectionID }?.kind.rawValue ?? ""
+    let selected = store.page == .external(review.id)
+    return Button {
+      store.navigate(.external(review.id))
+    } label: {
+      HStack(alignment: .firstTextBaseline, spacing: 10) {
+        Circle().fill(Color.mantaMuted.opacity(0.6)).frame(width: 5, height: 5)
+          .padding(.leading, 6).padding(.trailing, 7)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(verbatim: review.title).font(display.ui(13, .semibold))
+          Text(verbatim: provider + " · " + review.scope).font(display.ui(11, .medium))
+            .foregroundStyle(Color.mantaMuted).truncationMode(.middle)
+        }.lineLimit(1)
+        Spacer(minLength: 0)
+      }.padding(.horizontal, 12).padding(.vertical, 4)
+    }.buttonStyle(DeskRowStyle(selected: selected)).help(review.scope + "\n" + review.title)
+  }
+
+  private func botRow(_ bot: Bot, colorIndex: Int) -> some View {
+    let selected = bot.id == store.selected && (store.page == .profile || store.page == .conversation)
+    let count = store.pendingByBot[bot.id, default: 0]
+    let working = store.library.jobs.contains { $0.botID == bot.id && $0.active } || store.turns[bot.id] != nil
+    return Button {
+      store.navigate(.profile, botID: bot.id, push: false)
+    } label: {
+      HStack(spacing: 11) {
+        BotAvatar(size: 36, colorIndex: colorIndex)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(bot.name).font(display.ui(14, .bold)).lineLimit(1).truncationMode(.middle)
+          if display.showsStatus {
+            Text(bot.responsibility).font(display.ui(11, .medium))
+              .foregroundStyle(Color.mantaMuted).lineLimit(1)
+          }
+        }
+        Spacer(minLength: 0)
+        if count > 0 {
+          Text("\(count)").font(display.ui(12, .bold)).foregroundStyle(Color.mantaWarning)
+        } else if store.unread.contains(bot.id) || working {
+          Circle().fill(display.accent.ink).frame(width: 7, height: 7)
+        }
+      }
+      .padding(.horizontal, 10).padding(.vertical, compact ? 3 : 7)
+    }.buttonStyle(DeskRowStyle(selected: selected))
+      .help(bot.name + " · " + bot.responsibility + (working ? " · 実行中" : ""))
+      .accessibilityAddTraits(selected ? .isSelected : [])
+      .contextMenu {
+        Button("チャットを開く") { store.navigate(.conversation, botID: bot.id) }
+        Button("履歴を検索…") {
+          store.navigate(.conversation, botID: bot.id)
+          store.sheet = .search
+        }
+        Button("Bot の設定…") {
+          store.openSettings()
+          store.settingsBotID = bot.id
+        }
+      }
+  }
+}
+
+struct DeskRowStyle: ButtonStyle {
+  @Environment(\.display) private var display
+  @State private var hover = false
+  var selected = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        selected ? display.sidebarSelection :
+          (configuration.isPressed || hover ? display.accent.ink.opacity(0.075) : .clear),
+        in: RoundedRectangle(cornerRadius: 9))
+      .contentShape(Rectangle())
+      .onHover { hover = $0 }
+  }
+}

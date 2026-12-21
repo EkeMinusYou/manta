@@ -130,13 +130,13 @@ struct SettingsView: View {
       Button {
         navigate(.conversation)
       } label: {
-        Label("会話に戻る", systemImage: "arrow.left")
+        Label("Manta に戻る", systemImage: "arrow.left")
           .font(display.ui(14, .semibold))
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       .buttonStyle(SettingsNavButton())
       .keyboardShortcut(.cancelAction)
-      .help("会話に戻る（Esc）")
+      .help("Manta に戻る（Esc）")
       .padding(.top, 38).padding(.bottom, 16)
       Hairline().padding(.horizontal, 8)
       Text("共通設定")

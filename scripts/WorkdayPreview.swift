@@ -1,0 +1,148 @@
+import Foundation
+import SwiftUI
+
+extension Preview {
+  static func workday(home: URL) throws {
+    let names = CommandLine.arguments.dropFirst()
+    if !names.isEmpty && !names.contains(where: { $0.hasPrefix("desk-") }) { return }
+    let store = Store(home: home, opensToday: true, executable: { _ in nil })
+    func screen(_ name: String, _ page: DeskPage, botID: String? = nil) throws {
+      store.navigate(page, botID: botID, push: false)
+      try render(ContentView(), store, "desk-" + name, 1280, 820)
+      try render(ContentView(), store, "desk-" + name + "-compact", 860, 600, dark: true)
+    }
+    try screen("empty", .today)
+    try screen("no-chat", .chat)
+    try screen("no-services", .services)
+    try screen("no-requests", .requests)
+    let personal = Account(provider: .codex, name: "personal")
+    let work = Account(provider: .claude, name: "work")
+    store.addAccount(personal)
+    store.addAccount(work)
+    let web = Project(path: "/Projects/web")
+    let api = Project(path: "/Projects/api")
+    var dev = Bot(id: "dev", name: "ヤッチョ", allowed: [personal.id], main: personal.chatDefault,
+                  worker: Choice(accountID: personal.id), upkeepDays: 0, projectIDs: [web.id, api.id])
+    dev.role = "Web・API 開発"
+    var mina = Bot(id: "mina", name: "ミナ", allowed: [work.id], main: work.chatDefault, upkeepDays: 0)
+    mina.role = "集計・週次レポート"
+    var sora = Bot(id: "sora", name: "ソラ", allowed: [personal.id], main: personal.chatDefault, upkeepDays: 0)
+    sora.role = "会議資料の作成"
+    store.library.bots = [dev, mina, sora]
+    store.library.projects = [web, api]
+    store.setChatChoice(personal.chatDefault)
+    let now = Date()
+    let day = Calendar.current.startOfDay(for: now)
+    func time(_ hour: Int, _ minute: Int = 0) -> Date {
+      day.addingTimeInterval(Double(hour * 3600 + minute * 60))
+    }
+    let github = ServiceConnection(kind: .github, name: "開発チーム", scopes: ["team/web", "team/docs"])
+    let gitea = ServiceConnection(kind: .gitea, name: "社内サーバー", server: "https://git.example.org",
+                                  scopes: ["team/api"])
+    let calendar = ServiceConnection(kind: .calendar, name: "仕事用", scopes: ["primary"])
+    let slack = ServiceConnection(kind: .slack, name: "社内", scopes: ["C012345678"])
+    let pull = "https://github.com/team/web/pull/482"
+    let review = InboxItem(id: "review", connectionID: github.id, kind: .review, scope: "web #482",
+                           title: "ログインのエラー表示", detail: "高橋", date: time(9,12),
+                           url: URL(string: pull), references: [pull])
+    let meeting = InboxItem(id: "meeting", connectionID: calendar.id, kind: .event, scope: "仕事用",
+                            title: "リリース判定", date: time(14), end: time(14,45), references: [pull])
+    let question = InboxItem(id: "mention", connectionID: slack.id, kind: .mention, scope: "開発",
+                             title: "あなた　再試行の文言も見てもらえますか？", detail: "高橋",
+                             date: time(9,48), references: [pull])
+    let watch = ThreadWatch(connectionID: slack.id, channel: "C012345678", parent: "100.2", message: "100.2")
+    let sent = InboxItem(id: watch.id, connectionID: slack.id, kind: .sent,
+                         scope: "開発環境", title: "検証アカウントの発行をお願いします。",
+                         date: time(-8), thread: watch)
+    let items = [
+      review, meeting, question, sent,
+      InboxItem(id: "api", connectionID: gitea.id, kind: .review, scope: "api #81", title: "決済リトライの上限",
+                date: time(9,2)),
+      InboxItem(id: "standup", connectionID: calendar.id, kind: .event, scope: "仕事用",
+                title: "開発チーム定例", detail: "オンライン", date: time(11), end: time(11,30)),
+      InboxItem(id: "one", connectionID: calendar.id, kind: .event, scope: "仕事用",
+                title: "1 on 1　佐藤さん", detail: "会議室 3", date: time(16), end: time(16,30))
+    ]
+    store.services.preview([github, gitea, calendar, slack], items, at: now)
+    store.services.track(watch, true)
+    let memo = try store.record(mina.id, "user", "レポートで分からない件数は未確認と書いてね。")
+    try store.history(mina.id).remember("どの集計でも、件数が不明なら「0件」とせず「未確認」と書く。", source: memo)
+    try store.history(mina.id).saveSoul("毎週の変更を集計し、先週との差が分かるようにまとめる。\n集計した期間と出典を添えて、数字を確かめられるようにする。")
+    let weekly = Automation(botID: sora.id, name: "週次レポートを作成", prompt: "今週のリリース件数を集計して、翌週に確認することと一緒に週報にまとめて。",
+                            recurrence: .weekly, startsAt: time(-159))
+    store.scheduler.save(weekly)
+    store.scheduler.tick(bots: store.bots, now: time(-159), run: { _, id, _ in
+      store.scheduler.finish(id, result: "リリースは3件でした。\n\n来週はログイン画面の表示を確認します。")
+    }, upkeep: { _ in })
+    var reassigned = weekly
+    reassigned.startsAt = time(105)
+    reassigned.botID = mina.id
+    store.scheduler.save(reassigned)
+    store.scheduler.save(Automation(botID: sora.id, name: "リリース判定の資料を準備", prompt: "会議資料をまとめて", startsAt: time(13)))
+    store.scheduler.save(Automation(botID: "", name: "リリース後の動作確認", prompt: "表示を確認", project: web, recurrence: .weekly, startsAt: time(177)))
+    let ask = try store.record(dev.id, "user", "web #482 のエラー文言を調べて\n" + pull)
+    let answer = try store.record(dev.id, "assistant", "次に何をするかが分かる「再試行」を推奨します。", requestID: ask)
+    if let response = try store.history(dev.id).message(answer) {
+      try store.keepResult(response, in: dev.id, title: "web #482 のエラー文言を調べて", choice: dev.main)
+    }
+    let first = Job(botID: dev.id, project: web, choice: dev.worker, prompt: "リリースノートの下書きを作って",
+                    status: "実行中", startedAt: time(10,27))
+    let second = Job(botID: dev.id, project: api, choice: dev.worker, prompt: "ログインのテストを実行して",
+                     status: "承認待ち", startedAt: time(9,52))
+    store.library.jobs = [first, second]
+    var running = Turn(botID: dev.id, jobID: first.id, scheduled: nil)
+    running.activity = "変更点を集めています"
+    store.turns[first.id] = running
+    store.pending = [Approval(botID: dev.id, jobID: second.id, detail: "npm test -- LoginForm",
+                              options: ["今回のみ許可", "拒否"])]
+    let q = try store.record(Library.chatID, "user", "「お手すきの際に」を英語で自然に言いたい")
+    try store.record(Library.chatID, "assistant", "同僚なら **when you get a chance** が自然です。\n\nCould you take a look when you get a chance?\n\n少し丁寧にしたければ **when you have a moment** も使えます。", requestID: q)
+    store.navigate(.today, push: false)
+    store.draft = "14時のリリース判定で、何を確認すればいい？"
+    try screen("today", .today)
+    try render(ContentView(), store, "desk-monitor", 1920, 1080, dark: true)
+    try screen("chat", .chat)
+    let approval = try store.proposeHandoff(project: "web", task: "ログインできない理由と、再試行の手順が分かるか確認して。", origin: q)
+    store.pending.append(approval)
+    try screen("handoff", .chat)
+    store.pending.removeLast()
+    try screen("requests", .requests)
+    if let run = store.scheduler.runs.first {
+      try screen("result", .request(run.workID))
+    }
+    try screen("approvals", .approvals)
+    try screen("schedules", .schedules)
+    try screen("schedule", .schedule(weekly.id))
+    try screen("profile", .profile, botID: mina.id)
+    try screen("services", .services)
+    try screen("reviews", .reviews)
+    try screen("review", .external(review.id))
+    try screen("gitea", .external("api"))
+    try screen("meeting", .external(meeting.id))
+    try screen("mention", .external(question.id))
+    try screen("replies", .replies)
+    try screen("waiting", .waiting)
+    try render(ShareReference(item: review, event: meeting), store, "desk-share", 510, 535)
+    try render(ConnectionEditor(value: gitea), store, "desk-connection", 560, 500)
+    try render(ChatSetup(choice: personal.chatDefault), store, "desk-chat-setup", 518, 448)
+    try render(WorkRequest(request: "API のテストを追加", selected: [web.id, api.id], chosen: dev.id),
+               store, "desk-work", 500, 525)
+    try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
+               "desk-editor", 560, 552)
+    var large = DisplayPreferences()
+    large.uiScale = 120
+    large.sidebarWidth = 200
+    store.setAppearance(large)
+    try screen("large", .today)
+    try render(ShareReference(item: review, event: meeting, includeTime: true, includeLink: true),
+               store, "desk-share-large", 510, 554)
+    try render(ChatSetup(choice: personal.chatDefault), store, "desk-setup-large", 518, 490)
+    try render(AutomationEditor(value: reassigned, scheduler: store.scheduler), store,
+               "desk-editor-large", 560, 552)
+    large.sidebarWidth = 380
+    store.setAppearance(large)
+    try screen("large-chat", .chat)
+    try screen("large-requests", .requests)
+    try screen("large-profile", .profile, botID: mina.id)
+  }
+}

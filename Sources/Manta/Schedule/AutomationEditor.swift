@@ -18,7 +18,9 @@ struct AutomationEditor: View {
     return !store.projects(for: value.botID).contains(project)
   }
   private var problem: String? {
-    if missingProject { return "この Bot の担当外です。別の作業先を選ぶか、Bot の設定で追加してください。" }
+    if !value.assigned, existing == nil { return "仕事を担当する Bot を選んでください。" }
+    if value.assigned && missingProject { return "この Bot の担当外です。別の作業先を選ぶか、Bot の設定で追加してください。" }
+    if value.assigned, let issue = store.scheduleProblem(value) { return issue }
     if changedTime, let first = value.firstRun,
       (value.calendar.dateInterval(of: .minute, for: first)?.start ?? first) <= Date()
     {
@@ -31,6 +33,13 @@ struct AutomationEditor: View {
       && !value.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && problem == nil
   }
   private var hint: String {
+    if !value.assigned {
+      return "この予約は停止します。以前の結果と実行中の仕事はそのまま残ります。"
+    }
+    if let prior = existing, prior.botID != value.botID && prior.nextRunAt != nil {
+      return prior.enabled ? "担当の変更は次回から適用します。元の担当の記憶や会話は渡しません。"
+        : "保存後も停止中です。予約の詳細で再開できます。"
+    }
     if let existing, existing.nextRunAt == nil, !changedTime {
       return "この予約は終了しました。再度実行するには開始日時を変更してください。"
     }
@@ -48,14 +57,30 @@ struct AutomationEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       Text(existing == nil ? "予約を追加" : "予約を編集")
-        .font(display.ui(19, .bold)).frame(height: 68).padding(.horizontal, 26)
+        .font(display.ui(19, .bold)).frame(height: 58).padding(.horizontal, 26)
       ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
           SettingsLine(title: "名前") {
             TextField(
               "予約名", text: $value.name, prompt: Text("例　週次報告").foregroundStyle(Color.mantaMuted)
             )
             .modifier(MantaField()).accessibilityLabel("予約名")
+          }
+          SettingsLine(title: "担当") {
+            ChoiceMenu(label: "次回の担当", selection: $value.botID,
+                       options: [.init("", existing == nil ? "担当を選択" : "担当なし・停止")] +
+                        store.bots.map { .init($0.id, $0.name, detail: $0.responsibility) })
+          }
+          if let bot = store.bots.first(where: { $0.id == value.botID }) {
+            let id = value.choice(for: bot).accountID
+            SettingsLine(title: "使用アカウント") {
+              Text(store.accounts.first { $0.id == id }?.label ?? "未設定")
+                .font(display.ui(13)).foregroundStyle(Color.mantaMuted)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+          } else if store.bots.isEmpty {
+            Button("担当する Bot を作成…") { store.sheet = .newBot }.buttonStyle(.manta(.link))
           }
           SettingsLine(title: "繰り返し") {
             ChoiceMenu(
@@ -80,22 +105,22 @@ struct AutomationEditor: View {
             TextEditor(text: $value.prompt)
               .font(display.ui(14)).lineSpacing(4).scrollContentBackground(.hidden)
               .focused($editingPrompt)
-              .frame(height: 67).padding(.vertical, 9).fieldBorder(focused: editingPrompt)
+              .frame(height: 54).padding(.vertical, 9).fieldBorder(focused: editingPrompt)
               .accessibilityLabel("依頼内容")
           }
-          Group {
-            if let message = problem ?? scheduler.error {
-              Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(
-                Color.mantaWarning)
-            } else {
-              Text(hint).foregroundStyle(Color.mantaMuted)
-            }
-          }.font(display.ui(13)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-        }.padding(.horizontal, 26).padding(.bottom, 10)
+        }.padding(.horizontal, 26).padding(.bottom, 3)
       }
+      Group {
+        if let message = scheduler.error ?? problem {
+          Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
+        } else {
+          Text(hint).foregroundStyle(Color.mantaMuted)
+        }
+      }.font(display.ui(12)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 26).padding(.vertical, 9)
       Hairline().padding(.horizontal, 26)
       footer
-    }.frame(width: 560, height: 530).background(Color.mantaSurface)
+    }.frame(width: 560, height: 552).background(Color.mantaSurface)
       .alert("「\(value.name)」を削除しますか？", isPresented: $deleting) {
         Button("削除", role: .destructive) {
           scheduler.remove(value.id)
@@ -113,6 +138,7 @@ struct AutomationEditor: View {
         ChoiceMenu(
           label: "作業先", selection: $value.project,
           options: DropdownOption.destinations(store.projects(for: value.botID), current: value.project))
+          .disabled(!value.assigned)
       }
       if let project = value.project {
         Text(project.path).font(display.ui(12))
@@ -135,9 +161,10 @@ struct AutomationEditor: View {
       Button(existing == nil ? "予約する" : "保存") {
         var updated = value
         if changedTime && existing?.nextRunAt == nil { updated.enabled = true }
-        if scheduler.save(updated) { dismiss() }
+        if !value.assigned { updated.unassign() }
+        if store.saveSchedule(updated) { dismiss() }
       }.buttonStyle(.manta(.primary, width: 86)).keyboardShortcut("s").disabled(!valid)
-    }.frame(height: 75).padding(.horizontal, 26)
+    }.frame(height: 64).padding(.horizontal, 26)
   }
 }
 

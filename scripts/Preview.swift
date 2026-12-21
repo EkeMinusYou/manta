@@ -9,6 +9,7 @@ enum Preview {
     NSApplication.shared.setActivationPolicy(.prohibited)
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
+    try workday(home: home.appendingPathComponent("workday"))
     let store = Store(home: home, executable: { _ in URL(fileURLWithPath: "/example/agent") })
     try render(ContentView(), store, "empty", 1060, 680)
     try render(NewBotView(), store, "first", 500, 419)
@@ -398,7 +399,7 @@ enum Preview {
     try render(ContentView(detail: .automation), store, "schedules-large", 860, 600)
     try render(
       AutomationEditor(value: store.scheduler.automations[1], scheduler: store.scheduler),
-      store, "edit-schedule-large", 560, 530)
+      store, "edit-schedule-large", 560, 552)
     colors.appFont = "Hiragino Sans"
     colors.font = "Hiragino Mincho ProN"
     colors.codeFont = "Menlo"
@@ -610,7 +611,7 @@ enum Preview {
     try render(ContentView(detail: .automation), store, "schedules-empty", 860, 600)
     try render(
       AutomationEditor(value: Automation(botID: bot.id), scheduler: scheduler), store,
-      "new-schedule", 560, 530)
+      "new-schedule", 560, 552)
     let older = Automation(
       botID: bot.id, name: "リリース前のチェック", prompt: "差分を確認して。", startsAt: yesterday)
     scheduler.save(older)
@@ -637,14 +638,14 @@ enum Preview {
         Color.mantaInspector), store, "schedule-history", 340, 820)
     try render(
       AutomationEditor(value: scheduler.automations[0], scheduler: scheduler), store,
-      "edit-schedule", 560, 530)
+      "edit-schedule", 560, 552)
     var removed = release
     removed.project = Project(path: "/Projects/archived-web")
     try render(
-      AutomationEditor(value: removed, scheduler: scheduler), store, "schedule-invalid", 560, 530,
+      AutomationEditor(value: removed, scheduler: scheduler), store, "schedule-invalid", 560, 552,
       dark: true)
     try render(
-      AutomationEditor(value: older, scheduler: scheduler), store, "schedule-past", 560, 530)
+      AutomationEditor(value: older, scheduler: scheduler), store, "schedule-past", 560, 552)
   }
 
   static func render<V: View>(
@@ -654,7 +655,8 @@ enum Preview {
     let names = CommandLine.arguments.dropFirst()
     guard names.isEmpty || names.contains(name) else { return }
     let frame = NSRect(x: 0, y: 0, width: width, height: height)
-    let content = view.environmentObject(store).mantaStyle(store.appearance)
+    let content = view.environmentObject(store).environmentObject(store.services)
+      .environmentObject(store.scheduler).mantaStyle(store.appearance)
       .frame(width: width, height: height).background(Color(nsColor: .windowBackgroundColor))
       .environment(\.locale, Locale(identifier: "ja_JP"))
       .environment(\.colorScheme, store.appearance.scheme ?? (dark ? .dark : .light))

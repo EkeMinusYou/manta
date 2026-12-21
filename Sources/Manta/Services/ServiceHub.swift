@@ -200,4 +200,13 @@ final class ServiceHub: ObservableObject {
       }
     }
   }
+  #if MANTA_PREVIEW
+  func preview(_ connections: [ServiceConnection], _ items: [InboxItem], at: Date) {
+    preferences.connections = connections
+    for connection in connections {
+      snapshots[connection.id] = ServiceSnapshot(
+        items: items.filter { $0.connectionID == connection.id }, checkedAt: at, account: connection.name)
+    }
+  }
+  #endif
 }

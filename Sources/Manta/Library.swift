@@ -58,6 +58,11 @@ struct Library: Codable {
         }
         library.jobs[i].log += "\nアプリ終了により中断しました。"
       }
+      if let choice = library.chatChoice, let account = library.accounts.first(where: { $0.id == choice.accountID }),
+         !account.chatModes.contains(choice.mode) {
+        library.chatChoice = nil
+        library.sessions[Self.chatID] = nil
+      }
       return library
     }
 
@@ -119,6 +124,9 @@ struct Library: Codable {
     else {
       if botID == Self.chatID { throw MantaError("チャット用のアカウントを選んでください。") }
       throw MantaError("Bot 設定で利用を許可したアカウントを選んでください。")
+    }
+    if botID == Self.chatID, choice != chatChoice || !account.chatModes.contains(choice.mode) {
+      throw MantaError("チャット用のアカウントと権限を確認してください。")
     }
     let url = home.appendingPathComponent("accounts/\(account.id)")
     guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,

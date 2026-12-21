@@ -23,6 +23,7 @@ struct WorkReceipt: Codable, Identifiable {
   var title: String
   var response: String?
   var outcome: WorkOutcome?
+  var references: Set<String>?
 }
 
 extension Job {
@@ -48,6 +49,13 @@ struct WorkItem: Identifiable {
 
   static func key(_ conversation: String, _ origin: String) -> String {
     "message/" + conversation + "/" + origin
+  }
+
+  func relates(to item: InboxItem) -> Bool {
+    guard !item.references.isEmpty else { return false }
+    if let links = receipt?.references, !item.references.isDisjoint(with: links) { return true }
+    let fields = [run?.prompt, run?.result].compactMap { $0 } + jobs.map(\.prompt)
+    return fields.contains { field in !InboxItem.pullLinks(in: field).isDisjoint(with: item.references) }
   }
 
   var startedAt: Date? {
@@ -144,7 +152,8 @@ extension Store {
     let receipt = WorkReceipt(
       id: key, botID: id, botName: bot.name, choice: choice ?? Choice(), createdAt: prompt.date,
       origin: original, title: String((label.isEmpty ? prompt.text : label).prefix(140)),
-      response: message.id, outcome: outcome)
+      response: message.id, outcome: outcome,
+      references: InboxItem.pullLinks(in: prompt.text).union(InboxItem.pullLinks(in: message.text)))
     guard library.receipts?.contains(where: { $0.id == key }) != true else { return key }
     var updated = library
     updated.receipts = (updated.receipts ?? []) + [receipt]
@@ -153,7 +162,7 @@ extension Store {
     return key
   }
 
-  func pauseInvalidSchedules() {
+  func pauseInvalidSchedules(previous: Bot? = nil) {
     scheduler.pauseInvalidAssignments { entry in
       guard let bot = self.bots.first(where: { $0.id == entry.botID }) else {
         return "担当が見つかりません。"
@@ -161,7 +170,11 @@ extension Store {
       if let project = entry.project, !self.projects(for: bot.id).contains(project) {
         return self.unassignedProjectMessage(project)
       }
-      guard bot.allowed.contains(entry.choice(for: bot).accountID) else {
+      let selected = entry.choice(for: bot)
+      if let previous, previous.id == bot.id, entry.choice(for: previous) != selected {
+        return Automation.permissionChange
+      }
+      guard bot.allowed.contains(selected.accountID) else {
         return "担当の利用できるアカウントがありません。"
       }
       return nil
@@ -181,12 +194,34 @@ extension Store {
     return nil
   }
 
+  @discardableResult
+  func saveSchedule(_ entry: Automation) -> Bool {
+    var value = entry
+    if let bot = bots.first(where: { $0.id == entry.botID }) {
+      if let problem = scheduleProblem(entry) { error = problem; return false }
+      value.confirmedChoice = entry.choice(for: bot)
+    } else if entry.assigned {
+      error = "担当の Bot が見つかりません。"
+      return false
+    } else {
+      value.unassign()
+    }
+    return scheduler.save(value)
+  }
+
   func toggleSchedule(_ entry: Automation) {
     guard let current = scheduler.automations.first(where: { $0.id == entry.id }) else { return }
     if !current.enabled, let problem = scheduleProblem(current) {
       error = problem
       return
     }
-    scheduler.setEnabled(!current.enabled, for: current.id)
+    let choice = bots.first { $0.id == current.botID }.map { current.choice(for: $0) }
+    if !current.enabled {
+      guard let choice, (try? library.account(choice, for: current.botID, home: home)) != nil else {
+        error = "担当のアカウントを確認してください。"
+        return
+      }
+    }
+    scheduler.setEnabled(!current.enabled, for: current.id, confirming: choice)
   }
 }

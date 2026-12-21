@@ -46,6 +46,12 @@ struct BotSettings: View {
         Label("表示名を入力してください。", systemImage: "info.circle")
           .foregroundStyle(Color.mantaWarning).padding(.top, 8)
       }
+      SettingsLine(title: "役割") {
+        TextField("例　Web・API 開発", text: Binding(
+          get: { configuration.role ?? "" },
+          set: { configuration.role = $0.isEmpty ? nil : $0 }
+        )).modifier(MantaField()).accessibilityLabel("Bot の役割")
+      }.padding(.top, 12)
       Hairline().padding(.top, 25).padding(.bottom, 20)
       HStack {
         Text("利用できるアカウント").font(display.ui(17, .bold))

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AppSheet: Identifiable {
-  case newBot, search, work
+  case newBot, search, work, schedule, chatSetup
   var id: Self { self }
 }
 
@@ -19,6 +19,13 @@ final class Store: ObservableObject {
   @Published private var previewWidth: DisplayPreferences.Width?
   var readingWidth: DisplayPreferences.Width { previewWidth ?? appearance.width }
   @Published var page = DeskPage.conversation
+  @Published var scheduledOnly = false
+  @Published var requestFilter = ""
+  @Published var editingSchedule: Automation?
+  @Published var agendaDay = 0
+  @Published var todayChatVisible = false
+  @Published var handoffText = [UUID: String]()
+  @Published var handoffTargets = [UUID: String]()
   @Published var jobFocus: String?
   var backStack: [DeskLocation] = []
   @Published var selected = "" {
@@ -277,11 +284,12 @@ final class Store: ObservableObject {
     }
     let old = bots[index]
     let accountChanged = old.main != updated.main || old.allowed != updated.allowed
-    let restart = accountChanged || old.name != updated.name || Set(old.projectIDs) != assigned
+    let restart = accountChanged || old.name != updated.name || old.role != updated.role
+      || Set(old.projectIDs) != assigned
     candidate.bots[index] = updated
     if restart { candidate.sessions.removeValue(forKey: old.id) }
     guard saveSettings(candidate) else { return false }
-    pauseInvalidSchedules()
+    pauseInvalidSchedules(previous: old)
     for item in pending where item.botID == old.id || item.proposal?.botID == old.id {
       if let proposal = item.proposal,
         accountChanged || old.worker != updated.worker || !assigned.contains(proposal.project.id)
@@ -505,8 +513,14 @@ final class Store: ObservableObject {
       bots: bots, canRun: { self.turns[$0] == nil },
       run: { id, runID, prompt in
         guard let run = self.scheduler.runs.last(where: { $0.id == runID }) else { return }
-        if let project = run.project, let choice = run.choice
-        {
+        guard let choice = run.choice, let bot = self.bots.first(where: { $0.id == id }),
+          choice == (run.project == nil ? bot.main : bot.workerChoice),
+          (try? self.library.account(choice, for: id, home: self.home)) != nil
+        else {
+          self.notStarted(id, scheduled: runID, reason: "担当のアカウントと権限を確認してください。")
+          return
+        }
+        if let project = run.project {
           guard self.projects(for: id).contains(project) else {
             self.notStarted(id, scheduled: runID, reason: self.unassignedProjectMessage(project))
             return

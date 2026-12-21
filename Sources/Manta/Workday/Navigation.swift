@@ -1,6 +1,6 @@
 import Foundation
 
-enum DeskPage: Equatable {
+enum DeskPage: Hashable {
   case today, chat, requests, request(String), schedules, schedule(String)
   case profile, conversation, approvals
   case reviews, replies, waiting, services, external(String)
@@ -12,6 +12,21 @@ enum DeskPage: Equatable {
 struct DeskLocation {
   let page: DeskPage
   let selected: String
+}
+
+extension Account {
+  var chatModes: [String] {
+    switch provider {
+    case .codex: ["read-only"]
+    case .claude: ["plan", "manual"]
+    case .agy: ["ask", "plan"]
+    case .go: ["ask"]
+    }
+  }
+
+  var chatDefault: Choice {
+    Choice(accountID: id, mode: chatModes[0])
+  }
 }
 
 extension Store {
@@ -28,6 +43,8 @@ extension Store {
     default: destination = ""
     }
     if !push { backStack.removeAll() }
+    if target == .today && !push { todayChatVisible = false }
+    if target == .today && page == .chat && push { todayChatVisible = true }
     if push && (page != target || selected != destination),
        page != .conversation || !selected.isEmpty {
       backStack.append(DeskLocation(page: page, selected: selected))
@@ -76,23 +93,89 @@ extension Store {
   }
 
   @discardableResult
-  func setChatChoice(_ choice: Choice) -> Bool {
+  func setChatChoice(_ requested: Choice) -> Bool {
+    var choice = requested
     guard turns[Library.chatID] == nil else {
       error = "チャットの応答が終わってから変更してください。"
       return false
     }
     if !choice.accountID.isEmpty {
       guard let account = accounts.first(where: { $0.id == choice.accountID }),
-            choice.mode.isEmpty || AgentRun.modes(account.provider).contains(choice.mode)
+            choice.mode.isEmpty || account.chatModes.contains(choice.mode)
       else {
         error = "チャットで利用するアカウントと権限を確認してください。"
         return false
       }
+      if choice.mode.isEmpty { choice.mode = account.chatDefault.mode }
     }
     guard library.chatChoice != choice else { return true }
     var updated = library
     updated.chatChoice = choice.accountID.isEmpty ? nil : choice
     updated.sessions[Library.chatID] = nil
     return saveSettings(updated)
+  }
+  func editSchedule(_ entry: Automation? = nil, botID: String = "", prompt: String = "") {
+    editingSchedule = entry ?? Automation(botID: botID, prompt: prompt)
+    sheet = .schedule
+  }
+}
+
+extension Bot {
+  var responsibility: String {
+    let label = role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !label.isEmpty { return label }
+    if !projectIDs.isEmpty { return projectIDs.map { Project(path: $0).name }.joined(separator: "・") }
+    return main.accountID.isEmpty ? "アカウントを設定" : "役割を設定"
+  }
+}
+
+extension DeskPage {
+  static let primary: [Self] = [.today, .chat, .requests, .schedules]
+  var title: String {
+    switch self {
+    case .today: "今日"
+    case .chat: "チャット"
+    case .requests: "依頼と結果"
+    case .request: "依頼の詳細"
+    case .schedules: "スケジュール"
+    case .schedule: "予約の詳細"
+    case .profile: "Bot 一覧"
+    case .conversation: "会話"
+    case .approvals: "承認待ち"
+    case .reviews: "レビュー依頼"
+    case .replies: "返信の候補"
+    case .waiting: "相手待ち"
+    case .services: "サービス連携"
+    case .external: "詳細"
+    }
+  }
+  var symbol: String {
+    switch self {
+    case .today: "sun.max"
+    case .chat, .conversation: "bubble.left.and.bubble.right"
+    case .requests, .request: "checklist"
+    case .schedules, .schedule: "calendar.badge.clock"
+    case .profile: "person.crop.square"
+    case .approvals: "checkmark.shield"
+    case .reviews: "arrow.triangle.branch"
+    case .replies: "bubble.left"
+    case .waiting: "clock"
+    case .services: "link"
+    case .external: "doc.text"
+    }
+  }
+  var section: Self {
+    switch self {
+    case .request: .requests
+    case .schedule: .schedules
+    default: self
+    }
+  }
+
+  var hasInspector: Bool {
+    switch self {
+    case .today, .schedules, .schedule, .profile, .request, .external: true
+    default: false
+    }
   }
 }

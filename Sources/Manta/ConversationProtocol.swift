@@ -24,6 +24,7 @@ struct Turn {
   var choice: Choice?
   var request: String = ""
   var requestID: String?
+  var replyToChat: String?
   var reply: MessageReply?
   var cancelled = false
   var prefix: String { "MANTA[\(nonce)]" }
@@ -210,6 +211,7 @@ extension Turn {
     }
     return """
       You are \(bot.name) in Manta. Reply in the user's language. Stay in your Bot home.
+      Assigned role: \(bot.role ?? "")
       Do not modify Manta files directly. Delegate project work to workers. Do not run shell commands to inspect other bots, accounts or history.
       \(try history.soul().prefix(6000))
 

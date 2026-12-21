@@ -29,6 +29,7 @@ extension Automation {
 struct AutomationPanel: View {
   @Environment(\.display) private var display
   @ObservedObject var scheduler: Scheduler
+  @EnvironmentObject private var store: Store
   let botID: String
   @State private var editing: Automation?
   @State var showingHistory = false
@@ -52,6 +53,7 @@ struct AutomationPanel: View {
         InspectorHeading(title: "予約", action: "予約を追加") {
           editing = Automation(botID: botID)
         }
+        Button("すべてのスケジュール") { store.navigate(.schedules) }.buttonStyle(.manta(.link))
         if let error = scheduler.error {
           Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color.mantaWarning)
         }
@@ -101,7 +103,7 @@ struct AutomationPanel: View {
     let running = last != nil && last?.finishedAt == nil
     let schedule = value.scheduleText()
     return Button {
-      editing = value
+      store.navigate(.schedule(value.id))
     } label: {
       VStack(alignment: .leading, spacing: 15) {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -139,13 +141,13 @@ struct AutomationPanel: View {
     .onHover { inside in
       if inside { hovered = value.id } else if hovered == value.id { hovered = nil }
     }
-    .help(([value.project?.path, "予約を確認・編集"].compactMap { $0 }).joined(separator: "\n"))
+    .help(([value.project?.path, "予約を開く"].compactMap { $0 }).joined(separator: "\n"))
     .accessibilityHint("予約を確認・編集")
     .overlay(alignment: .topTrailing) {
       if value.nextRunAt != nil {
         Toggle(
           value.name + "の予約を有効にする",
-          isOn: Binding(get: { value.enabled }, set: { scheduler.setEnabled($0, for: value.id) })
+          isOn: Binding(get: { value.enabled }, set: { _ in store.toggleSchedule(value) })
         )
         .toggleStyle(MantaSwitch(showsLabel: false)).padding(.trailing, 16).padding(.top, 12)
       }
@@ -167,6 +169,7 @@ struct AutomationPanel: View {
         .font(display.ui(12)).foregroundStyle(Color.mantaMuted)
       if expanded == run.id {
         MessageBody(text: run.result ?? "実行中")
+        Button("依頼と結果で開く") { store.navigate(.request(run.workID)) }.buttonStyle(.manta(.link))
       } else {
         Text(run.result ?? "実行中").lineLimit(2).foregroundStyle(Color.mantaMuted)
       }

@@ -49,6 +49,8 @@ struct Automation: Identifiable, Codable {
     var enabled = true
     var nextRunAt: Date?
     var pauseReason: String?
+    var confirmedChoice: Choice?
+    static let permissionChange = "担当のアカウント、モデルまたは権限が変わりました。次回の設定を確認して再開してください。"
 
     var assigned: Bool { !botID.isEmpty }
 
@@ -58,6 +60,7 @@ struct Automation: Identifiable, Codable {
 
     mutating func unassign() {
         botID = ""
+        confirmedChoice = nil
         enabled = false
         pauseReason = "担当が外れたため停止中です。担当を選び、内容を確認して再開してください。"
     }
@@ -129,6 +132,7 @@ final class Scheduler: ObservableObject {
             } catch let failure as CocoaError where failure.code == .fileReadNoSuchFile {
                 saved = ScheduleState()
             }
+            let interrupted = saved.runs.contains { $0.finishedAt == nil }
             for index in saved.runs.indices where saved.runs[index].finishedAt == nil {
                 saved.runs[index].finishedAt = Date()
                 saved.runs[index].result = "アプリ終了により中断しました"
@@ -136,6 +140,7 @@ final class Scheduler: ObservableObject {
             }
             state = saved
             readable = true
+            if interrupted { persist(saved) }
         } catch {
             state = ScheduleState()
             self.error = "予約を読み込めませんでした。\(error.localizedDescription)"
@@ -176,11 +181,12 @@ final class Scheduler: ObservableObject {
         return persist(updated)
     }
 
-    func setEnabled(_ enabled: Bool, for id: String) {
+    func setEnabled(_ enabled: Bool, for id: String, confirming choice: Choice? = nil) {
         var updated = state
         guard let index = updated.automations.firstIndex(where: { $0.id == id }),
               updated.automations[index].nextRunAt != nil,
               !enabled || updated.automations[index].assigned else { return }
+        if enabled, let choice { updated.automations[index].confirmedChoice = choice }
         updated.automations[index].enabled = enabled
         updated.automations[index].pauseReason = nil
         persist(updated)
@@ -227,6 +233,12 @@ final class Scheduler: ObservableObject {
             let reservation = reconciled.automations[index]
             if reservation.nextRunAt != nil, reservation.assigned, !eligible.contains(reservation.botID) {
                 reconciled.automations[index].unassign()
+                missing = true
+            } else if reservation.enabled, let confirmed = reservation.confirmedChoice,
+                      let bot = bots.first(where: { $0.id == reservation.botID }),
+                      confirmed != reservation.choice(for: bot) || !bot.allowed.contains(confirmed.accountID) {
+                reconciled.automations[index].enabled = false
+                reconciled.automations[index].pauseReason = Automation.permissionChange
                 missing = true
             }
         }

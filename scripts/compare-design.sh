@@ -85,6 +85,20 @@ while IFS='|' read -r name node title; do
 </div></details></section>
 HTML
 done <<'FRAMES'
+desk-today|n2579a1f254a24f0bbfeab5ea4675c1f7|今日
+desk-chat|n9049c3d06cf7446ab5763cd7e1357108|チャット
+desk-handoff|nffa34a95c0f843a7a25f9525974e4dab|チャットから依頼
+desk-requests|nce701bc612d9495a96ef0ed77ade0586|依頼と結果
+desk-result|n5f99b7cfebdb44ef8fbaa86292387611|実行時の担当と結果
+desk-schedules|nf2fa7e1bba054604a3cf7678a4ee3e0c|スケジュール
+desk-schedule|n09c9a3f3ab884e9280bbfae753440889|予約の詳細
+desk-profile|nda9b495073c34c2cb35ec4504566bb59|Bot の担当と記憶
+desk-services|nffc31c0cd586429cae1d779f5aac31bb|サービス連携
+desk-review|n96827324b17b4f458f11cef09a9355d9|レビューと関連する仕事
+desk-gitea|nea72a6f5253d46d5a69dd1b000ea1e79|Gitea のレビュー
+desk-meeting|nefe08f3536114a93afd2e8ee25f65f66|予定の詳細
+desk-mention|naa75794caa2d446d94231e4ac04e4235|返信の候補
+desk-waiting|na38dd4ab9d434fe7b55e4730e0b224c1|相手待ち
 conversation|n06e22714dbad45e888c8b3a1c3342ff7|会話と並行作業
 reading-width|n4a2a956ac7db4e8ba43e69834ce9ce19|読み幅の微調整
 wide-usage|n80d86f2944fe430ba03f92fe42e6b8bf|広い画面と使用量

@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct MantaApp: App {
   @StateObject private var store = Store(
-    home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"),
+    home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".manta"), opensToday: true,
     readUsage: { try QuotaReader.read($0, home: $1, executable: $2) })
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
 
@@ -25,6 +25,11 @@ struct MantaApp: App {
           case .newBot: NewBotView()
           case .search: TimelineSearch(saved: store.historyIndex)
           case .work: WorkRequest(request: store.workDrafts[store.selected] ?? "")
+          case .schedule:
+            if let entry = store.editingSchedule {
+              AutomationEditor(value: entry, scheduler: store.scheduler)
+            }
+          case .chatSetup: ChatSetup(choice: store.library.chatChoice ?? Choice())
           }
         }
         .modifier(ErrorAlert(sheet: sheet))
@@ -45,13 +50,24 @@ struct MantaApp: App {
       CommandGroup(after: .newItem) {
         Button("ワーカーに依頼…") { store.sheet = .work }
           .keyboardShortcut("n", modifiers: [.command, .shift])
-          .disabled(store.bot == nil || store.sheet != nil || store.showsSettings)
+          .disabled(store.sheet != nil || store.showsSettings)
+        Button("仕事を予約…") { store.editSchedule() }
+          .keyboardShortcut("n", modifiers: [.command, .option])
+          .disabled(store.sheet != nil || store.showsSettings)
       }
       CommandGroup(replacing: .appSettings) {
         Button("設定…") { store.openSettings() }.keyboardShortcut(",")
           .disabled(store.sheet != nil || store.showsSettings)
       }
       CommandGroup(after: .toolbar) {
+        ForEach(Array(DeskPage.primary.enumerated()), id: \.offset) { index, destination in
+          Button(destination.title) { store.navigate(destination, push: false) }
+            .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+            .disabled(store.sheet != nil || store.showsSettings)
+        }
+        Button("戻る") { store.goBack() }.keyboardShortcut("[")
+          .disabled(store.sheet != nil || store.showsSettings || store.backStack.isEmpty)
+        Divider()
         Button("画面の文字を大きくする") { scale(by: 5) }
           .keyboardShortcut("=")
           .disabled(store.appearance.uiScale >= DisplayPreferences.uiScales.upperBound)
@@ -97,8 +113,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
     guard timer == nil else { return }
     self.store = store
     store.tick()
+    store.services.refresh(force: false)
     timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
-      Task { @MainActor in store.tick() }
+      Task { @MainActor in
+        store.tick()
+        if NSApp.isActive { store.services.refresh(force: false) }
+      }
     }
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

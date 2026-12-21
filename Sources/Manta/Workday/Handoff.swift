@@ -65,6 +65,8 @@ extension Store {
       }
       let origin = try record(assignment.botID, "user", task)
       let item = pending.remove(at: index)
+      handoffText[approvalID] = nil
+      handoffTargets[approvalID] = nil
       let job = Job(botID: assignment.botID, project: assignment.project, choice: assignment.choice,
                     prompt: task, originMessageID: origin, workID: item.workID,
                     chatOrigin: handoff.origin)
@@ -76,7 +78,9 @@ extension Store {
     guard let index = pending.firstIndex(where: { $0.id == id }),
       let handoff = pending[index].handoff else { return }
     let approval = pending.remove(at: index)
-    appendDraft(text ?? handoff.instructions, to: Library.chatID)
+    appendDraft(text ?? handoffText[id] ?? handoff.instructions, to: Library.chatID)
+    handoffText[id] = nil
+    handoffTargets[id] = nil
     concludeReceipt(approval.workID, .rejected)
   }
 

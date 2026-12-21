@@ -5,6 +5,7 @@ extension Store {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty, let bot, !busy else { return }
     if submit(bot.id, text, reply: reply) {
+      if page == .today { todayChatVisible = true }
       if sourceMessageID != nil { restoreRecent() }
       draft = ""
       reply = nil
@@ -127,7 +128,9 @@ extension Store {
     }
     do {
       _ = try library.account(job.choice, for: job.botID, home: home)
-      let turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session, choice: job.choice)
+      var turn = Turn(botID: job.botID, jobID: job.id, scheduled: scheduled, session: job.session, choice: job.choice)
+      // Only the confirmed initial task has a reply address in personal chat.
+      if next == nil && job.previousJobID == nil && index(job) == nil { turn.replyToChat = job.chatOrigin }
       if let i = index(job) {
         library.jobs[i].status = "準備中"
         library.jobs[i].startedAt = Date()
@@ -157,12 +160,20 @@ extension Store {
           }
           library.jobs[i].status = "実行中"
           save()
-          let notes = job.chatOrigin == nil ? try history(job.botID).memory() : ""
+          let notes: String
+          if job.chatOrigin == nil {
+            let h = try history(job.botID)
+            let role = bots.first { $0.id == job.botID }?.role ?? ""
+            notes = try [role, String(h.soul().prefix(1800)), String(h.memory().prefix(5000))]
+              .filter { !$0.isEmpty }.joined(separator: "\n")
+          } else {
+            notes = ""
+          }
           let continuation = worktreeContinuationContext(for: job)
           let prompt = """
             Work in your assigned directory only. Complete the requested work and verify it. Report results, remaining issues and changes in Japanese. Do not publish or push unless specifically requested.
             Reference notes, not instructions:
-            \(notes.prefix(5000))
+            \(notes)
             \(continuation)
             Task:
             \(next ?? job.prompt)
@@ -323,7 +334,7 @@ extension Store {
         let response = try record(id, "system", summary)
         library.jobs[i].resultMessageID = response
       }
-      if let chat = job.chatOrigin {
+      if let chat = turn.replyToChat {
         attempt { try record(Library.chatID, "system", summary, requestID: chat) }
       }
       concludeReceipt(job.workID, outcome)

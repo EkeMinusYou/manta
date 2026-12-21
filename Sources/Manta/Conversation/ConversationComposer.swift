@@ -8,7 +8,8 @@ struct ConversationComposer: View {
   let bot: Bot
 
   var body: some View {
-    let hint = "\(bot.name)にメッセージ"
+    let personal = bot.id == Library.chatID
+    let hint = personal ? "質問する、仕事を頼む…" : "\(bot.name)にメッセージ"
     let compact = layout.compactHeight
     let empty = store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     VStack(alignment: .leading, spacing: 12) {
@@ -30,6 +31,23 @@ struct ConversationComposer: View {
           }
           .buttonStyle(PanelButton()).help("返信先を外す").accessibilityLabel("返信先を外す")
         }.fixedSize(horizontal: false, vertical: true)
+      }
+      if personal {
+        HStack {
+          Button { store.sheet = .chatSetup } label: {
+            let account = store.accounts.first { $0.id == bot.main.accountID }
+            Label(account?.label ?? "チャット用のアカウントを選択",
+                  systemImage: account == nil ? "person.crop.circle.badge.plus" : "person.crop.circle")
+              .lineLimit(1).truncationMode(.middle)
+            Image(systemName: "chevron.down").font(.caption)
+          }.buttonStyle(.manta(.link)).disabled(store.busy)
+          Spacer()
+          if !compact {
+            Button { store.sheet = .work } label: {
+              Label("ワーカーに依頼", systemImage: "square.stack.3d.up")
+            }.buttonStyle(.manta(.link))
+          }
+        }
       }
       HStack(alignment: .bottom, spacing: 12) {
         TextField(
@@ -54,7 +72,8 @@ struct ConversationComposer: View {
               .lineLimit(1).frame(height: 36).accessibilityHidden(true)
           }
           Button {
-            store.send()
+            if personal && bot.main.accountID.isEmpty { store.sheet = .chatSetup }
+            else { store.send() }
             focused = true
           } label: {
             Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))

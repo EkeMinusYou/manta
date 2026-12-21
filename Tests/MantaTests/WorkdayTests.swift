@@ -26,7 +26,12 @@ struct WorkdayTests {
     #expect(store.bot?.main.accountID == "")
     #expect(store.draft.isEmpty && store.memory.isEmpty)
     #expect(try store.search("社内用").isEmpty)
+    #expect(!store.setChatChoice(Choice(accountID: chat.id, mode: "danger-full-access")))
     #expect(store.setChatChoice(Choice(accountID: chat.id)))
+    #expect(store.library.chatChoice == chat.chatDefault)
+    #expect(throws: MantaError.self) {
+      try store.library.account(Choice(accountID: chat.id, mode: "workspace-write"), for: Library.chatID, home: root)
+    }
     #expect(store.usageAccounts == [chat])
     #expect(throws: MantaError.self) {
       try store.library.account(Choice(accountID: work.id), for: Library.chatID, home: root)
@@ -169,6 +174,66 @@ struct WorkdayTests {
     #expect(restored.runs.last?.outcome == .interrupted)
   }
 
+  @Test func revokingWorkerAccountDoesNotRedirectScheduledWorkToTheMainAccount() throws {
+    defer { cleanup() }
+    let store = Store(home: root)
+    store.addAccount(chat)
+    store.addAccount(work)
+    store.addBot("資料作成", accountID: chat.id)
+    let folder = root.appendingPathComponent("project")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    store.addProject(folder)
+    var bot = try #require(store.bot)
+    let project = try #require(store.projects.first)
+    bot.projectIDs = [project.id]
+    bot.allowed.append(work.id)
+    bot.worker = Choice(accountID: work.id, mode: "manual")
+    #expect(store.saveBot(bot))
+    let task = Automation(botID: bot.id, name: "週報", prompt: "集計", project: project)
+    let conversation = Automation(botID: bot.id, name: "連絡", prompt: "準備")
+    #expect(store.saveSchedule(task))
+    #expect(store.saveSchedule(conversation))
+    bot.allowed = [chat.id]
+    bot.worker = Choice()
+    #expect(store.saveBot(bot))
+    let paused = try #require(store.scheduler.automations.first)
+    #expect(!paused.enabled)
+    #expect(paused.confirmedChoice?.accountID == work.id)
+    #expect(store.scheduler.automations.last?.enabled == true)
+    let restored = Store(home: root)
+    #expect(restored.scheduler.automations.first?.pauseReason != nil)
+    restored.toggleSchedule(paused)
+    #expect(restored.scheduler.automations.first?.enabled == true)
+    #expect(restored.scheduler.automations.first?.confirmedChoice == bot.main)
+    bot.main.mode = "read-only"
+    var saved = try Library.load(root)
+    saved.bots = [bot]
+    try saved.save(root)
+    let reopened = Store(home: root)
+    reopened.scheduler.tick(bots: [bot], now: Date().addingTimeInterval(9000),
+      run: { _, _, _ in Issue.record("Unexpected dispatch") }, upkeep: { _ in })
+    #expect(reopened.scheduler.automations.allSatisfy { !$0.enabled && $0.pauseReason != nil })
+    #expect(reopened.scheduler.runs.isEmpty)
+  }
+
+  @Test func botRoleOnlyAppliesToItsOwnSession() throws {
+    defer { cleanup() }
+    let store = Store(home: root)
+    store.addAccount(chat)
+    store.addBot("担当", accountID: chat.id)
+    var bot = try #require(store.bot)
+    store.library.sessions[bot.id] = "old"
+    bot.role = "集計・週報"
+    #expect(store.saveBot(bot))
+    #expect(store.library.sessions[bot.id] == nil)
+    let turn = Turn(botID: bot.id, jobID: nil, scheduled: nil)
+    let text = try turn.prompt(bot: bot, history: store.history(bot.id), projects: [], context: "")
+    #expect(text.contains("集計・週報"))
+    store.navigate(.today)
+    let prompt = try turn.prompt(bot: #require(store.bot), history: store.history(Library.chatID), projects: [], context: "")
+    #expect(!prompt.contains("集計・週報"))
+  }
+
   @Test func missingAssigneePausesEvenIfTheyReturnLater() throws {
     defer { cleanup() }
     let scheduler = Scheduler(home: root)
@@ -250,6 +315,13 @@ struct WorkdayTests {
     #expect(store.messages.last?.text.contains("worker result") == true)
     #expect(store.messages.last?.requestID == handoff.origin)
     #expect(try store.history(bot.id).search("request-private-chat").isEmpty)
+    let chatHistory = store.messages.map(\.id)
+    store.navigate(.conversation, botID: bot.id)
+    let job = try #require(store.jobs.first)
+    store.followUp(job.id, "private-extra-step")
+    try await FlowTests().wait { store.jobs.first?.active == false }
+    #expect(try store.history(bot.id).search("worker result").count == 2)
+    #expect(try store.history(Library.chatID).recent(limit: 100).map(\.id) == chatHistory)
     let restored = Store(home: root, opensToday: true)
     #expect(restored.workItem(workID)?.source?.conversation == Library.chatID)
     #expect(restored.workItem(workID)?.jobs.count == 1)
