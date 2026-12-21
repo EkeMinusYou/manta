@@ -389,4 +389,61 @@ struct DelegationTests {
     store.answer(live, 0)
     #expect(replies == [nil, 0] && store.pending.isEmpty)
   }
+
+  @Test func twoProfilesRunTheSameBotAndAccountConcurrentlyWithoutCrossingApprovalsOrResults() async throws {
+    defer { cleanup() }
+    let cli = try fixture()
+    let app = ProfileController(root: root, executable: { _ in cli })
+    let first = try #require(app.active)
+    let specialist = Bot(id: "design", name: "設計", allowed: [work.id], main: work.chatDefault)
+    func start(_ store: Store, marker: String) throws {
+      store.addAccount(work)
+      store.library.bots.append(specialist)
+      #expect(store.setChatChoice(work.chatDefault))
+      try store.saveSharedNote(marker, note: .memory, expecting: "")
+      #expect(store.requestDelegation(to: [specialist], task: "調査を分担 / " + marker))
+    }
+    try start(first, marker: "personal-514")
+    try app.create(name: "仕事", symbol: "briefcase")
+    let second = try #require(app.active)
+    try start(second, marker: "work-276")
+    let wait = FlowTests().wait
+    try await wait { first.turns.isEmpty && second.turns.isEmpty }
+    for store in [first, second] {
+      let approval = try #require(store.pending.first)
+      #expect(approval.proposal?.project == .taskFolder)
+      store.answer(approval, 0)
+    }
+    try await wait { !first.pending.isEmpty && !second.pending.isEmpty }
+    let firstPermission = try #require(first.pending.first)
+    let secondPermission = try #require(second.pending.first)
+    second.answer(firstPermission, 0)
+    first.answer(secondPermission, 0)
+    #expect(first.pending.count == 1 && second.pending.count == 1)
+    try app.select(try #require(first.profileID))
+    second.answer(secondPermission, 0)
+    try await wait { second.turns.isEmpty }
+    #expect(first.workItems.first?.status == "承認待ち")
+    #expect(second.workItems.first?.status == "完了")
+    first.stopJob(try #require(firstPermission.jobID))
+    try await wait { first.turns.isEmpty }
+    #expect(first.workItems.first?.status == "中断")
+    for (store, own, other) in [(first, "personal-514", "work-276"), (second, "work-276", "personal-514")] {
+      let directory = try #require(store.library.jobs.first?.path)
+      #expect(directory.hasPrefix(store.home.path + "/tasks/"))
+      let worker = try String(contentsOfFile: directory + "/worker-prompt", encoding: .utf8)
+      let prompt = try String(contentsOf: store.folder(specialist.id).appendingPathComponent("specialist-prompt"),
+                              encoding: .utf8)
+      #expect(prompt.contains(store.home.path + "/accounts/" + work.id))
+      #expect(worker.contains(own) && !worker.contains(other))
+      #expect(prompt.contains(own) && !prompt.contains(other))
+      #expect(try store.history(store.mainBotID).search(other).isEmpty)
+      #expect(try store.history(specialist.id).search(other).isEmpty)
+    }
+    let restored = ProfileController(root: root, executable: { _ in nil })
+    #expect(restored.active?.workItems.first?.status == "中断")
+    try restored.select(try #require(second.profileID))
+    #expect(restored.active?.workItems.first?.status == "完了")
+    #expect(restored.active?.messages.last?.text.contains("検証結果-43") == true)
+  }
 }
